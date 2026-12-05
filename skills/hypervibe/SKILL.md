@@ -415,8 +415,11 @@ the primary service unless they specify their own. When the environment has
 one public web service, the hostname needs only its name. Each name has its
 own DNS selection and HTTPS status. For an existing user-owned domain, start
 with the requested hostnames. On `needs_dns`, save the connected zone selection
-for the returned hostname using `hv_spec`, keeping the other routes, and
-continue. Ask the user for access or a choice only when discovery needs it.
+for every returned hostname (`hostnames` when batched, otherwise `hostname`) in
+one `hv_spec` update, keeping the other routes, and continue. Pending DNS
+changes for multiple hostnames are batched into one reviewed plan while still
+verifying each hostname separately. Ask the user for access or a choice only
+when discovery needs it.
 
 AWS uses CloudFront in front of the existing public web service. The estimate
 includes requests and data transfer. A zone apex on AWS requires Route 53 or

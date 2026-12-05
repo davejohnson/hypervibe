@@ -870,8 +870,9 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
   }
   // A moved address is decided from the copy teammates share. Bring this computer's copy up to date before any step reads it.
-  const movedDnsSource = planScope === 'dns-engine' && loaded.document.dns?.source?.kind === 'domain-handoff'
-    ? handoffReviewSchema.safeParse(loaded.document.dns.source.review).data?.targetEnvironment : undefined;
+  const singleDnsSource = loaded.document.dns && 'source' in loaded.document.dns ? loaded.document.dns.source : undefined;
+  const movedDnsSource = planScope === 'dns-engine' && singleDnsSource?.kind === 'domain-handoff'
+    ? handoffReviewSchema.safeParse(singleDnsSource.review).data?.targetEnvironment : undefined;
   const movedTarget = movedDnsSource ?? envName;
   for (const environmentName of new Set([envName, movedTarget])) {
     const shared = await syncMovedDomainRecord(ctx, { project, spec, environmentName });
@@ -883,7 +884,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const unpublished = await publishMovedDomainRecord(ctx, { project, spec, environmentName: envName });
     return { kind: 'executed', envName, result, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
-  if (planScope !== 'dns-engine' || loaded.document.dns?.source?.kind !== 'domain-handoff') {
+  if (planScope !== 'dns-engine' || singleDnsSource?.kind !== 'domain-handoff') {
     const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
       (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
     if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };

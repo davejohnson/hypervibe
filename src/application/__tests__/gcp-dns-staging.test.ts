@@ -17,7 +17,7 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
-import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
+import { ConvergeExecutor, dnsPlanEntries } from '../../domain/plan/converge.executor.js';
 vi.mock('../../adapters/providers/gcp/gcp-image-repository.js', async (original) => ({ ...await original<typeof import('../../adapters/providers/gcp/gcp-image-repository.js')>(),
   observeImageRepository: async () => ({ state: 'present' as const }) }));
 
@@ -54,15 +54,20 @@ function fixture(options: { owned?: boolean; mapping?: boolean; apiMapping?: boo
   vi.spyOn(install, 'ensureEngineBinary').mockResolvedValue({ ok: true, binary: '/not-executed' });
   vi.spyOn(install, 'enginePluginCacheDir').mockReturnValue(directory);
   const segment = { id: 'saved-dns-segment', engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { aws: '6.44.0' } };
-  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockImplementation(async input => ({ ready: false,
-    actions: [{ id: 'dns:fixture', type: input.remove ? 'destroy' : 'create', verified: true,
-      resource: { kind: 'domain', name: input.domain, provider: `dns-${identity.provider}` }, reason: 'Exact reviewed DNS stage',
-      ...(input.remove ? { requiresConfirm: true, dataBearing: true } : {}),
-      metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: ['aws_route53_record.fixture'] } } }],
-    descriptor: { version: 1, planId: 'saved-dns-plan', segment, zone: identity,
-      state: { provider: 'dns-aws', projectId: project.id, environmentId: environment.id, partition: 'environment' },
-      owner: input.owner, domain: input.domain, connectionId: 'aws-connection', zoneFingerprint: 'observed-zone', payloadEncrypted: 'encrypted' },
-  }));
+  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockImplementation(async input => {
+    const planId = `saved-dns-plan-${input.owner}`;
+    const hostSegment = { ...segment, id: `opentofu:${planId}` };
+    const address = `aws_route53_record.${input.owner.replace(/[^a-z0-9_]/gi, '_')}`;
+    return { ready: false,
+      actions: [{ id: `dns:${address}`, type: input.remove ? 'destroy' : 'create', verified: true,
+        resource: { kind: 'domain', name: input.domain, provider: `dns-${identity.provider}` }, reason: 'Exact reviewed DNS stage',
+        ...(input.remove ? { requiresConfirm: true, dataBearing: true } : {}),
+        metadata: { operation: 'dnsEngine', engineSegment: { ...hostSegment, addresses: [address] } } }],
+      descriptor: { version: 1, planId, segment: hostSegment, zone: identity,
+        state: dns.dnsEngineState(environment, identity.provider, input.owner),
+        owner: input.owner, domain: input.domain, connectionId: 'aws-connection', zoneFingerprint: 'observed-zone', payloadEncrypted: 'encrypted' },
+    };
+  });
   const engine = vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(async ({ configuration }) => {
     const hostingSegment = { ...segment, id: 'saved-hosting-segment', providerVersions: { google: '8.9.0' } };
     return { ok: true, segmentId: hostingSegment.id, segment: hostingSegment, planFile: '/not-executed', blockers: [], unmanagedDeletes: [],
@@ -245,22 +250,47 @@ describe('Google hosting and DNS stage composition', () => {
     });
   });
 
-  it('reports only the GCP hostnames checked before the next DNS stage', async () => {
+  it('batches multiple mapped GCP hostnames into one reviewed DNS plan', async () => {
     const f = fixture({ owned: true, mapping: true, apiMapping: true });
     const env = f.spec.environments.staging!;
     env.services.api = { ...env.services.web! };
     env.domainService = 'web';
     env.domains = [{ domain: 'api.example.com', dns: env.dns, service: 'api' }, { domain: 'later.example.com', dns: env.dns }];
-    f.prepare.mockResolvedValueOnce({ ready: true, actions: [] });
-    f.mapping.status.conditions = [{ type: 'Ready', status: 'True' }, { type: 'CertificateProvisioned', status: 'True' }];
-    const original = globalThis.fetch;
-    vi.stubGlobal('fetch', vi.fn(async (input: string | Request | URL, init?: RequestInit) =>
-      String(input) === 'https://app.example.com/' ? new Response('healthy') : original(input, init)));
     const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
     if ('blocked' in result) throw Error(result.blocked.join(' '));
-    expect(result.customDomains).toEqual([{ name: 'app.example.com', status: 'serving' }, { name: 'api.example.com', status: 'pending' }]);
-    expect(result.customDomain).toEqual({ name: 'app.example.com', status: 'serving' });
-    expect(f.requests.some(request => request.url.includes('later.example.com'))).toBe(false);
+    expect(result.customDomains).toEqual([
+      { name: 'app.example.com', status: 'pending' },
+      { name: 'api.example.com', status: 'pending' },
+      { name: 'later.example.com', status: 'pending' },
+    ]);
+    const loaded = new ConvergeExecutor().loadPlan(result.planRunId);
+    if ('error' in loaded) throw Error(loaded.error);
+    const entries = dnsPlanEntries(loaded.document.dns);
+    expect(entries.map(entry => entry.descriptor.domain)).toEqual(['app.example.com', 'api.example.com']);
+    expect(loaded.document.actions.map(action => action.resource.name)).toEqual(['app.example.com', 'api.example.com']);
+    for (const entry of entries) {
+      expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, entry.source!)).toEqual({ ready: true });
+    }
+  });
+
+  it('batches multiple retired GCP hostnames into one DNS removal plan', async () => {
+    const f = fixture({ owned: true, mapping: true, apiMapping: true, remove: true });
+    const identity = { provider: 'aws' as const, zoneId: 'Z123456', zoneName: 'example.com', scope: { accountId: '123456789012' } };
+    const apiOwner = dns.gcpDomainDnsOwner(f.environment, 'api.example.com');
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+      engine: { kind: 'opentofu', domains: ['app.example.com', 'api.example.com'] },
+      [`dnsEngine_${apiOwner}`]: { version: 1, zone: identity, domain: 'api.example.com', ownedOwners: [apiOwner],
+        recordsEncrypted: f.ctx.secretStore.encryptObject([]), ownersEncrypted: f.ctx.secretStore.encryptObject({}),
+        configurationEncrypted: f.ctx.secretStore.encryptObject({}), zoneFingerprint: 'observed-zone' },
+    });
+    const result = await planInfrastructureEngine(f.ctx, { ...f, specRevision: 1, environmentName: 'staging' });
+    if ('blocked' in result) throw Error(result.blocked.join(' '));
+    const loaded = new ConvergeExecutor().loadPlan(result.planRunId);
+    if ('error' in loaded) throw Error(loaded.error);
+    const entries = dnsPlanEntries(loaded.document.dns);
+    expect(entries.map(entry => entry.descriptor.domain)).toEqual(['api.example.com', 'app.example.com']);
+    expect(entries.every(entry => entry.source?.remove === true)).toBe(true);
+    expect(f.engine).not.toHaveBeenCalled();
   });
 
   it('rechecks the DNS stage for an alias against its selected service', async () => {
@@ -277,7 +307,7 @@ describe('Google hosting and DNS stage composition', () => {
     expect(result.customDomains).toEqual([{ name: 'api.example.com', status: 'pending' }, { name: 'app.example.com', status: 'pending' }]);
     const plan = new ConvergeExecutor().loadPlan(result.planRunId);
     if ('error' in plan) throw Error(plan.error);
-    const source = plan.document.dns!.source!;
+    const source = dnsPlanEntries(plan.document.dns)[0]!.source!;
     expect(source).toMatchObject({ serviceName: 'native-web-staging', domain: 'app.example.com' });
     expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, source)).toEqual({ ready: true });
     env.domains[0]!.service = 'api';
@@ -298,7 +328,7 @@ describe('Google hosting and DNS stage composition', () => {
     }));
     const saved = new ConvergeExecutor().loadPlan(result.planRunId);
     if ('error' in saved) throw Error(saved.error);
-    expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, saved.document.dns!.source!)).toEqual({ ready: true });
+    expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, dnsPlanEntries(saved.document.dns)[0]!.source!)).toEqual({ ready: true });
     expect(f.engine).not.toHaveBeenCalled();
   });
 
@@ -585,7 +615,7 @@ describe('Google hosting and DNS stage composition', () => {
     if ('blocked' in result) throw Error(result.blocked.join('; '));
     const plan = new ConvergeExecutor().loadPlan(result.planRunId);
     if ('error' in plan) throw Error(plan.error);
-    const source = plan.document.dns!.source!;
+    const source = dnsPlanEntries(plan.document.dns)[0]!.source!;
     expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, source)).toEqual({ ready: true });
     f.mapping.metadata.uid = 'replacement-mapping-uid';
     expect(await verifyGcpDnsSource(f.ctx, f.project, f.spec, source)).toMatchObject({ ready: false });

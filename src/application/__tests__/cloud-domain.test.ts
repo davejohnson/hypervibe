@@ -48,24 +48,75 @@ it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engin
   }
 });
 
-it.each(['aws', 'azure'] as const)('reports only the %s hostnames checked before the next DNS stage', async provider => {
+it.each(['aws', 'azure'] as const)('batches pending %s hostnames into one reviewed DNS plan while reporting each hostname status', async provider => {
   const input = params(provider);
   const env = input.spec.environments.site!;
   const waiting = 'api.example.org';
-  env.domains = [{ domain: waiting, dns: env.dns }, { domain: 'later.example.org', dns: env.dns }];
+  const third = 'later.example.org';
+  env.domains = [{ domain: waiting, dns: env.dns }, { domain: third, dns: env.dns }];
   const observe = vi.fn(async (_ctx, _params, name) => ({
     identity: name, records: [{ ...records[0]!, name }], serving: true,
   }));
   vi.spyOn(network, 'fetchWithRetry').mockResolvedValue(new Response('healthy'));
-  vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValueOnce({ ready: true, actions: [] })
-    .mockResolvedValueOnce({ ready: false, actions: [], descriptor: {} as never });
-  vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue({ ...saved, planRunId: 'next-dns' });
+  vi.spyOn(dns, 'prepareDnsEnginePlan')
+    .mockResolvedValueOnce({ ready: true, actions: [] })
+    .mockResolvedValueOnce({ ready: false, actions: [], descriptor: { domain: waiting } as never })
+    .mockResolvedValueOnce({ ready: false, actions: [], descriptor: { domain: third } as never });
+  const persistBatch = vi.spyOn(hosting, 'persistDnsPlanBatch').mockReturnValue({ ...saved, planRunId: 'batched-dns' });
   const result = await planCloudDomain(ctx, input, saved, observe);
   if ('blocked' in result) throw Error(result.blocked.join(' '));
-  expect(result.planRunId).toBe('next-dns');
-  expect(result.customDomains).toEqual([{ name: domain, status: 'serving' }, { name: waiting, status: 'pending' }]);
+  expect(result.planRunId).toBe('batched-dns');
+  expect(persistBatch).toHaveBeenCalledOnce();
+  expect(persistBatch.mock.calls[0]![1].entries.map(entry => entry.source?.domain)).toEqual([waiting, third]);
+  expect(result.customDomains).toEqual([
+    { name: domain, status: 'serving' },
+    { name: waiting, status: 'pending' },
+    { name: third, status: 'pending' },
+  ]);
   expect(result.customDomain).toEqual({ name: domain, status: 'serving' });
-  expect(observe.mock.calls.map(([, , name]) => name)).toEqual([domain, waiting]);
+  expect(observe.mock.calls.map(([, , name]) => name)).toEqual([domain, waiting, third]);
+});
+
+it.each(['aws', 'azure'] as const)('collects all %s suggestedDns record adoptions in one pass', async provider => {
+  const input = params(provider);
+  const env = input.spec.environments.site!;
+  const second = 'www.example.org';
+  env.domains = [{ domain: second, dns: env.dns }];
+  const observe = vi.fn(async (_ctx, _params, name) => ({
+    identity: name, records: [{ ...records[0]!, name }], serving: false,
+  }));
+  const firstSuggested = { ...env.dns!, adoptRecords: [{ id: 'rec-1', name: domain, type: 'CNAME' as const, values: ['old-1.example.net'] }] };
+  const secondSuggested = { ...env.dns!, adoptRecords: [{ id: 'rec-2', name: second, type: 'CNAME' as const, values: ['old-2.example.net'] }] };
+  vi.spyOn(dns, 'prepareDnsEnginePlan')
+    .mockResolvedValueOnce({ actions: [], ready: false, blocked: ['save records'], suggestedDns: firstSuggested })
+    .mockResolvedValueOnce({ actions: [], ready: false, blocked: ['save records'], suggestedDns: secondSuggested });
+  const result = await planCloudDomain(ctx, input, saved, observe);
+  expect(result).toEqual({
+    blocked: ['save records'],
+    suggestedDns: firstSuggested,
+    suggestedDnsHostname: domain,
+    suggestedDnsEntries: [
+      { hostname: domain, dns: firstSuggested },
+      { hostname: second, dns: secondSuggested },
+    ],
+  });
+});
+
+it('batches multiple retired hostnames into one DNS removal plan', async () => {
+  const input = params('aws');
+  const retired = ['shop.example.org', 'www.example.org', 'env.example.org'];
+  vi.spyOn(dns, 'ownedCloudDnsDomains').mockReturnValue(retired);
+  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockImplementation(async ({ domain: name }) => ({
+    actions: [], ready: false, descriptor: { domain: name } as never,
+  }));
+  const persistBatch = vi.spyOn(hosting, 'persistDnsPlanBatch').mockReturnValue({ ...saved, planRunId: 'batched-remove' });
+  const result = await planCloudDomainRemoval(ctx, input, true);
+  expect(result).toEqual({ ...saved, planRunId: 'batched-remove' });
+  expect(prepare).toHaveBeenCalledTimes(3);
+  expect(persistBatch).toHaveBeenCalledOnce();
+  expect(persistBatch.mock.calls[0]![1].entries.map(entry => entry.source)).toEqual(
+    retired.map(name => ({ kind: 'cloud-domain', provider: 'aws', domain: name, operation: 'teardown' })),
+  );
 });
 
 it('rechecks issuer authorization before applying Azure traffic and leaves an already-issued certificate alone', async () => {

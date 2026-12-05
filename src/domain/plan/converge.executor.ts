@@ -223,6 +223,13 @@ const dnsPlanDescriptorSchema = z.object({
   zoneFingerprint: z.string().min(1), payloadEncrypted: z.string().min(1),
 }).strict();
 
+const dnsPlanEntrySchema = z.object({
+  descriptor: dnsPlanDescriptorSchema,
+  source: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+export type DnsPlanEntry = z.infer<typeof dnsPlanEntrySchema>;
+
 export const planRunDocumentSchema = z.object({
   productionSource: productionSourceSchema.nullish(),
   kind: z.literal('hv_plan'),
@@ -256,7 +263,10 @@ export const planRunDocumentSchema = z.object({
     'domain-registration',
   ]).optional(),
   environmentName: z.string().min(1),
-  dns: z.object({ descriptor: dnsPlanDescriptorSchema, source: z.record(z.string(), z.unknown()).optional() }).strict().optional(),
+  dns: z.union([
+    dnsPlanEntrySchema,
+    z.object({ entries: z.array(dnsPlanEntrySchema).min(2) }).strict(),
+  ]).optional(),
   specRevision: z.number().int().nonnegative(),
   /** Immutable application revision reviewed with this deployment plan. */
   sourceCommitSha: z.string().regex(/^[0-9a-f]{40}$/).optional(),
@@ -408,34 +418,107 @@ export const planRunDocumentSchema = z.object({
     return;
   }
   if (document.scope === 'dns-engine') {
-    const descriptor = document.dns?.descriptor;
-    const handoff = document.dns?.source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(document.dns.source.review) : undefined;
-    // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
-    const releasing = ['release','direct','restore-worker'].includes(String(document.dns?.source?.stage));
-    const handoffLocks = handoff?.success && descriptor?.domain === handoff.data.hostname
-      && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
-      && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
-      && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
-        : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
-          && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
-    const reconciliation = descriptor && document.actions.length === 1
-      && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
-      && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
-      && !engineSegmentOf(document.actions[0]) && document.actions[0]?.resource.kind === 'domain'
-      && document.actions[0]?.resource.name === descriptor.domain
-      && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
-    if (!descriptor || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || (handoff ? !handoffLocks : document.lockEnvironmentIds?.length)
-      || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
-      || descriptor.state.partition !== 'environment'
-      || !reconciliation && document.actions.some(action => {
-        if (action.resource.kind !== 'domain' || action.resource.provider !== `dns-${descriptor.zone.provider}`) return true;
-        if (action.type === 'noop') return Boolean(action.metadata?.engineSegment);
+    const entries = dnsPlanEntries(document.dns);
+    if (!entries.length || document.overrides || document.inputRequired?.length || document.sourceCommitSha || document.integrationFingerprints) {
+      ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+      return;
+    }
+    if (entries.length === 1) {
+      const { descriptor, source } = entries[0]!;
+      const handoff = source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(source.review) : undefined;
+      // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
+      const releasing = ['release','direct','restore-worker'].includes(String(source?.stage));
+      const handoffLocks = handoff?.success && descriptor.domain === handoff.data.hostname
+        && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
+        && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
+        && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
+          : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
+            && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
+      const reconciliation = document.actions.length === 1
+        && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
+        && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
+        && !engineSegmentOf(document.actions[0]) && document.actions[0]?.resource.kind === 'domain'
+        && document.actions[0]?.resource.name === descriptor.domain
+        && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
+      if ((handoff ? !handoffLocks : document.lockEnvironmentIds?.length)
+        || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
+        || descriptor.state.partition !== 'environment'
+        || !reconciliation && document.actions.some(action => {
+          if (action.resource.kind !== 'domain' || action.resource.provider !== `dns-${descriptor.zone.provider}`) return true;
+          if (action.type === 'noop') return Boolean(action.metadata?.engineSegment);
+          const member = engineSegmentOf(action);
+          if (!member) return true;
+          const { addresses: _addresses, ...reviewed } = member;
+          return !isDeepStrictEqual(reviewed, descriptor.segment);
+        })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+      return;
+    }
+    const planIds = new Set<string>();
+    const segmentIds = new Set<string>();
+    const states = new Set<string>();
+    const owners = new Set<string>();
+    const domains = new Set<string>();
+    const providers = new Set<string>();
+    const bySegment = new Map<string, number>();
+    const byReconcile = new Map<string, number>();
+    let invalid = Boolean(document.lockEnvironmentIds?.length)
+      || new Set(document.actions.map(action => action.id)).size !== document.actions.length;
+    for (const [index, entry] of entries.entries()) {
+      const { descriptor, source } = entry;
+      const provider = `dns-${descriptor.zone.provider}`;
+      const stateKey = `${descriptor.state.provider}:${descriptor.state.projectId}:${descriptor.state.environmentId}`;
+      const domainKey = descriptor.domain.toLowerCase().replace(/\.$/, '');
+      if (source?.kind === 'domain-handoff' || descriptor.state.provider !== provider || descriptor.state.partition !== 'environment'
+        || planIds.has(descriptor.planId) || segmentIds.has(descriptor.segment.id) || states.has(stateKey)
+        || owners.has(descriptor.owner) || domains.has(domainKey)) {
+        invalid = true;
+        break;
+      }
+      planIds.add(descriptor.planId);
+      segmentIds.add(descriptor.segment.id);
+      states.add(stateKey);
+      owners.add(descriptor.owner);
+      domains.add(domainKey);
+      providers.add(provider);
+      bySegment.set(descriptor.segment.id, index);
+      byReconcile.set(`dns-reconcile:${descriptor.owner}`, index);
+    }
+    const matched = new Set<number>();
+    const reconciled = new Set<number>();
+    const segmented = new Set<number>();
+    if (!invalid) {
+      for (const action of document.actions) {
+        if (action.resource.kind !== 'domain') { invalid = true; break; }
+        if (action.type === 'noop') {
+          if (action.metadata?.engineSegment || !providers.has(action.resource.provider)) { invalid = true; break; }
+          continue;
+        }
+        if (action.metadata?.operation === 'dnsOwnershipReconcile') {
+          const index = byReconcile.get(action.id);
+          const entry = index === undefined ? undefined : entries[index];
+          if (!entry || action.type !== 'update' || action.verified !== true || engineSegmentOf(action)
+            || action.resource.name !== entry.descriptor.domain || action.resource.provider !== `dns-${entry.descriptor.zone.provider}`
+            || reconciled.has(index!) || segmented.has(index!)) { invalid = true; break; }
+          reconciled.add(index!);
+          matched.add(index!);
+          continue;
+        }
         const member = engineSegmentOf(action);
-        if (!member) return true;
+        const index = member ? bySegment.get(member.id) : undefined;
+        const entry = index === undefined ? undefined : entries[index];
+        if (!member || !entry || action.resource.provider !== `dns-${entry.descriptor.zone.provider}` || reconciled.has(index!)) {
+          invalid = true;
+          break;
+        }
         const { addresses: _addresses, ...reviewed } = member;
-        return !isDeepStrictEqual(reviewed, descriptor.segment);
-      })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+        if (!isDeepStrictEqual(reviewed, entry.descriptor.segment)) { invalid = true; break; }
+        segmented.add(index!);
+        matched.add(index!);
+      }
+    }
+    if (invalid || matched.size !== entries.length) {
+      ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+    }
     return;
   }
   if (document.scope === 'domain-handoff') {
@@ -912,10 +995,17 @@ function dnsZoneLockKey(zone: z.infer<typeof dnsPlanDescriptorSchema>['zone']): 
   return `dns-zone:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`;
 }
 
+export function dnsPlanEntries(dns: PlanRunDocument['dns']): DnsPlanEntry[] {
+  if (!dns) return [];
+  return 'entries' in dns ? dns.entries : [dns];
+}
+
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
-  if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];
+  if (document.scope === 'dns-engine' && document.dns) {
+    return [...new Set(dnsPlanEntries(document.dns).map(entry => dnsZoneLockKey(entry.descriptor.zone)))].sort();
+  }
   if (document.scope !== 'infrastructure-engine') return undefined;
   const locks = new Set<string>();
   const domains = new Set<string>();

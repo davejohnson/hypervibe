@@ -3,12 +3,13 @@ import { isDeepStrictEqual } from 'node:util';
 import { dnsHostnameSchema, dnsHostnameBelongsToZone } from '../domain/spec/dns.schema.js';
 import { environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
+import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { DomainReadiness } from './infrastructure-engine.js';
 import type { CloudEngine, EnginePlanParams, EnginePlanOutcome } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
 import { cloudDomainDnsOwner, ownedCloudDnsDomains, prepareDnsEnginePlan, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
-import { persistDnsPlanRun } from './dns-hosting.js';
+import { persistDnsPlanBatch, persistDnsPlanRun, type PreparedDnsEntry } from './dns-hosting.js';
 import { domainHttpsReady } from './infrastructure-engine-domain.js';
 import { certificateIssuerProblem, inspectDomainSecurity } from '../domain/services/domain-security.service.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
@@ -36,19 +37,25 @@ function retired(environment: Environment | null | undefined, provider: Cloud, e
   return ownedCloudDnsDomains(environment, provider).filter(domain => !retained.has(domain));
 }
 
-/** Retire the exact owned DNS contribution before the endpoint or its certificate disappears. */
+/** Retire the exact owned DNS contributions before the endpoints or certificates disappear. */
 export async function planCloudDomainRemoval(ctx: CommandContext, params: EnginePlanParams, teardown = false): Promise<EnginePlanOutcome | undefined> {
   const env = params.spec.environments[params.environmentName];
   const cloud = env?.hosting.provider;
   if (cloud !== 'aws' && cloud !== 'azure') return;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  const domain = retired(environment, cloud, env, teardown)[0];
-  if (!environment || !domain) return;
-  const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: env,
-    owner: cloudDomainDnsOwner(cloud, domain), domain, records: [], remove: true });
-  if (prepared.blocked) return { blocked: prepared.blocked };
-  if (!prepared.ready) return persistDnsPlanRun(ctx, { ...params, environment, prepared,
-    source: { kind: 'cloud-domain', provider: cloud, domain, operation: teardown ? 'teardown' : 'remove' } });
+  const domains = retired(environment, cloud, env, teardown);
+  if (!environment || !domains.length) return;
+  const pending: PreparedDnsEntry[] = [];
+  for (const domain of domains) {
+    const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: env,
+      owner: cloudDomainDnsOwner(cloud, domain), domain, records: [], remove: true });
+    if (prepared.blocked) return { blocked: prepared.blocked };
+    if (!prepared.ready) {
+      pending.push({ prepared, source: { kind: 'cloud-domain', provider: cloud, domain, operation: teardown ? 'teardown' : 'remove' } });
+    }
+  }
+  if (pending.length === 1) return persistDnsPlanRun(ctx, { ...params, environment, prepared: pending[0]!.prepared, source: pending[0]!.source });
+  if (pending.length > 1) return persistDnsPlanBatch(ctx, { ...params, environment, entries: pending });
 }
 
 export function cloudDomainRemovalPending(environment: Environment | null, env: EnvironmentSpec | undefined, teardown: boolean): boolean {
@@ -80,10 +87,14 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
   if (!environment) return { blocked: ['The web environment must be bound before its DNS can change.'] };
   const customDomains: DomainReadiness[] = [];
   const primary = env.domain && routes[0]?.domain;
+  const pending: PreparedDnsEntry[] = [];
+  const suggested: Array<{ hostname: string; dns: DnsSpec }> = [];
+  let suggestedBlocked: string[] | undefined;
   for (const { domain, service } of routes) {
     const observation = domainObservations?.[domain] ?? await observe(ctx, params, domain);
     if ('blocked' in observation) return { blocked: [observation.blocked] };
     const traffic = observation.records.some(record => record.purpose === 'traffic' && record.name === domain);
+    let dnsReady = true;
     if (observation.records.length) {
       const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: routeEnvironment(env, domain),
         owner: cloudDomainDnsOwner(cloud, domain), domain, records: observation.records,
@@ -92,16 +103,40 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
           trafficChangeNotice: 'Azure issues the certificate after public traffic points to the app. HTTPS on this hostname may be unavailable while Azure issues it.',
         }),
         ...(!traffic && { retainExistingTypes: ['A', 'AAAA', 'CNAME'] }) });
-      if (prepared.blocked) return { blocked: prepared.blocked, ...(prepared.suggestedDns && { suggestedDns: prepared.suggestedDns, suggestedDnsHostname: domain }) };
-      if (!prepared.ready) {
-        const stage = persistDnsPlanRun(ctx, { ...params, environment, prepared,
-          source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach', fingerprint: sourceDigest(observation) } });
-        customDomains.push({ name: domain, status: 'pending' });
-        return withDomainReadiness(stage, customDomains, primary);
+      if (prepared.blocked) {
+        if (prepared.suggestedDns) {
+          suggested.push({ hostname: domain, dns: prepared.suggestedDns });
+          suggestedBlocked ??= prepared.blocked;
+          customDomains.push({ name: domain, status: 'pending' });
+          continue;
+        }
+        return { blocked: prepared.blocked };
       }
+      if (!prepared.ready) {
+        dnsReady = false;
+        pending.push({ prepared, source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach', fingerprint: sourceDigest(observation) } });
+      }
+    }
+    if (!dnsReady) {
+      customDomains.push({ name: domain, status: 'pending' });
+      continue;
     }
     const ready = traffic && observation.serving && !!service && await domainHttpsReady(domain, env.services[service]!.healthCheckPath ?? '/', observation.responseHeader);
     customDomains.push({ name: domain, status: ready ? 'serving' : 'pending' });
+  }
+  if (suggested.length) {
+    return {
+      blocked: suggestedBlocked!,
+      suggestedDns: suggested[0]!.dns,
+      suggestedDnsHostname: suggested[0]!.hostname,
+      ...(suggested.length > 1 && { suggestedDnsEntries: suggested }),
+    };
+  }
+  if (pending.length) {
+    const stage = pending.length === 1
+      ? persistDnsPlanRun(ctx, { ...params, environment, prepared: pending[0]!.prepared, source: pending[0]!.source })
+      : persistDnsPlanBatch(ctx, { ...params, environment, entries: pending });
+    return withDomainReadiness(stage, customDomains, primary);
   }
   return withDomainReadiness(plan, customDomains, primary);
 }

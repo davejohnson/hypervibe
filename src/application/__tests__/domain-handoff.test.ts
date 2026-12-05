@@ -553,7 +553,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const loaded = new ConvergeExecutor().loadPlan(plan.planRunId);
     if ('error' in loaded) throw new Error(loaded.error);
     const document = loaded.document;
-    const dns = document.dns!;
+    const dns = document.dns;
+    if (!dns || !('descriptor' in dns)) throw new Error('Expected single DNS descriptor');
     const payload = f.ctx.secretStore.decryptObject<{ records: DnsRecordIntent[]; retired: DnsRecordIntent[] }>(dns.descriptor.payloadEncrypted);
     payload.records[0]!.values = ['different-origin.example.net'];
     f.ctx.repos.runs.updatePlan(plan.planRunId, { ...document, dns: { ...dns, descriptor: { ...dns.descriptor, payloadEncrypted: f.ctx.secretStore.encryptObject(payload) } } });
