@@ -184,6 +184,10 @@ async function applyEnginePlan(context: StepContext): Promise<ActionResult> {
         : `The app's shared database server (${instanceName}) is ready.` };
   }
   const settled = !states.includes('unknown');
+  // Google can take longer over a major upgrade than the engine waits. It carries on by itself.
+  if (step === 'upgrade-server' && !settled) {
+    return { success: false, status: 'pending', message: `Google is still upgrading the app's shared database server (${instanceName}) to PostgreSQL ${context.metadata.upgradeTo}; on the smallest server this took about 45 minutes. Its databases are unavailable until it finishes. Nothing more needs approving: run hv_plan again later, and it shows nothing left to do once the server is ready.` };
+  }
   return { success: false, ...(settled ? {} : { status: 'pending' as const }),
     message: `The change to the app's shared database server was not ${settled ? 'made' : 'confirmed'}: ${outcome.diagnostics.join(' ') || 'the engine gave no reason.'} Run hv_plan again.` };
 }

@@ -305,8 +305,8 @@ That server has one PostgreSQL version for all of the app's environments. When
 an environment on it needs a newer one (for example to receive a database moved
 from another host), set that `database.version` with `hv_spec`; the next
 `hv_plan` shows one step that upgrades the whole server in place. Tell the user
-which environments it names, that they are unavailable for roughly 10 to 30
-minutes, and that it cannot be undone, and apply it only with their
+which environments it names, that they are unavailable for up to an hour
+(about 45 minutes on the smallest server), and that it cannot be undone, and apply it only with their
 confirmation. Never give one environment a server of its own just to get a
 different version: environments on different versions stop testing the same
 database.

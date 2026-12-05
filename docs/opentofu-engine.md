@@ -945,7 +945,7 @@ Accepted limits of that job:
   job can mount two database servers, and that Cloud Run fails a run whose
   task exits non-zero, which is why every refusal exits 0.
 
-### The shared server's PostgreSQL version (implemented 2026-12-04, upgrade not yet run live)
+### The shared server's PostgreSQL version (implemented, upgrade run live once 2026-12-04)
 
 The server has one PostgreSQL version for every environment on it: the one
 Google reports. A new server starts on 16 unless the first environment's
@@ -956,8 +956,10 @@ Google reports. A new server starts on 16 unless the first environment's
   `hv_plan` shows one confirmed step, `shared-database:upgrade-server`, which
   upgrades the whole server in place and names every environment whose
   database is on it. Those databases are unavailable while Google does this
-  (Google's guidance is 10 to 30 minutes for a small server). It cannot be
-  undone: a server's version never goes down.
+  (about 45 minutes on the smallest server in the live run). It cannot be
+  undone: a server's version never goes down. The engine waits 30 minutes;
+  when Google takes longer the step reports "still upgrading", Google carries
+  on, and the next `hv_plan` shows nothing left to do once the server is ready.
 - The step is accepted only when OpenTofu's plan is an in-place update of that
   exact server that changes its version and nothing else. A replacement, or a
   plan that carries any other change or unknown value, is refused.
@@ -973,9 +975,14 @@ Google reports. A new server starts on 16 unless the first environment's
   which can be older than the server's. Restoring with older tools into a newer
   server is the supported direction, but it has not been run.
 
-Live status: on 2026-12-04 the real OpenTofu plan for Invoice Perfect's server
-(16 to 18) passed the check above. The upgrade itself has **not been applied
-live** yet.
+Live run, 2026-12-04, Invoice Perfect: the real OpenTofu plan (16 to 18)
+passed the check and was applied. Google took about 46 minutes, during which
+staging's database was unavailable; Hypervibe's wait ended at 30 minutes and
+reported the step as not confirmed. Afterwards Google reported PostgreSQL 18
+with deletion protection on, staging answered again without a redeploy, and a
+fresh plan had nothing to do. Not run live: the "still upgrading" wording added
+after that run, an upgrade with more than one environment on the server, and
+17 as a target.
 
 ### Moving a database off the shared server (implemented, run live once 2026-11-25)
 

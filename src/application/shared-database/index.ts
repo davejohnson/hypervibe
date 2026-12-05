@@ -272,7 +272,7 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
       const everyone = [...new Set([...(bound ? [name] : []), ...sharing])].sort();
       actions.push({ id: 'shared-database:upgrade-server', type: 'update', resource, verified: true, requiresConfirm: true, dataBearing: true,
         reason: `Upgrade the app's shared database server (${instanceName}) from PostgreSQL ${runs} to ${upgradeTo}, in place. `
-          + `${everyone.length ? `Every database on it is upgraded with it (${everyone.join(', ')}) and is unavailable while Google does this, usually 10 to 30 minutes.` : 'No environment has a database on it yet.'} `
+          + `${everyone.length ? `Every database on it is upgraded with it (${everyone.join(', ')}) and is unavailable while Google does this, which took about 45 minutes on the smallest server.` : 'No environment has a database on it yet.'} `
           + 'Google takes a backup first. This cannot be undone: a server\'s version never goes down.',
         metadata: serverMetadata(scope, 'upgrade-server', instanceName, upgradeTo) });
     }

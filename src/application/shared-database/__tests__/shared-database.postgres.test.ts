@@ -370,6 +370,11 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(google.servers[0]!.majorVersion).toBe(16);
     saved.shown = honest;
     const before = await databases();
+    // Google outlasting the engine's wait is reported as still under way, with nothing more to approve.
+    const realApply = engine.apply;
+    engine.apply = async (_state, _planId, segment) => ({ outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'unknown' as const])), diagnostics: ['OpenTofu apply timed out.'] });
+    expect(await applyOne(staging, plan.actions[0]!, plan.reviewed)).toMatchObject({ success: false, status: 'pending', message: expect.stringMatching(/Google is still upgrading.*Nothing more needs approving/) });
+    engine.apply = realApply;
     expect((await applyAll(staging, plan)).map((result) => [result.success, result.message])).toEqual([[true, expect.stringMatching(/now runs PostgreSQL 18/)]]);
     expect(google.servers[0]).toMatchObject({ majorVersion: 18, deletionProtection: true });
     expect(await databases()).toEqual(before);
