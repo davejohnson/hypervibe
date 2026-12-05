@@ -158,7 +158,7 @@ describe('GCP engine public routing', () => {
     expect(f.plan).not.toHaveBeenCalled();
   });
 
-  it.each(['retained-cleanup', 'secrets', 'database-credential-aliases'])('rejects unsupported GCP scope=%s before either planner', async scope => {
+  it.each(['retained-cleanup', 'secrets'])('rejects unsupported GCP scope=%s before either planner', async scope => {
     const f = fixture('cloudrun');
     new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope });

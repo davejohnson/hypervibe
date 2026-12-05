@@ -67,7 +67,6 @@ import {
   type NormalizedDnsRecord,
 } from '../../../domain/services/domain-dns-records.js';
 import { inspectRailwayResources } from './railway-inspection.driver.js';
-import { createRailwayCredentialAliases } from './railway-credential-aliases.js';
 import { compareDatabaseCredentials, type DatabaseCredentialConsumer, type DatabaseVariableEvidence } from './railway-database-credential-alignment.js';
 import type {
   IWorkloadMaintenanceAdapter,
@@ -92,7 +91,6 @@ import type {
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from '../../../domain/services/recovery-source.js';
 import { isRailwayPostgresImage, railwayDatabaseReferences, railwayPostgresTemplate, railwayTemplateServices } from './railway-postgres-template.js';
-import { RailwayDatabaseProvisionRecovery } from './railway-database-provision-recovery.js';
 
 // Credentials schema for self-registration
 export const RailwayCredentialsSchema = z.object({
@@ -285,13 +283,6 @@ export class RailwayAdapter implements
   IProviderEnvironmentVariablesAdapter {
   readonly name = 'railway';
   readonly registryCredentialLifecycle = createRailwayRegistryCredentialLifecycle(() => this.client);
-  readonly railwayCredentialAliases = createRailwayCredentialAliases(() => this.client);
-  readonly railwayDatabaseProvisionRecovery = new RailwayDatabaseProvisionRecovery({
-    client: () => this.client,
-    inspectInstance: (serviceId, environmentId) => this.inspectServiceInstance(serviceId, environmentId),
-    inspectPersistence: (target, options) => this.observeDatabasePersistence(target, options),
-    aliases: this.railwayCredentialAliases,
-  });
   readonly privateMigrationSourceInspection = {
     programHash: railwayInspectionProgramHash,
     ...createRailwayVersionInspection(() => this.client, target => this.resolveBackupVolume(target),
@@ -1233,10 +1224,17 @@ export class RailwayAdapter implements
       const attempts = Number.isInteger(configuredAttempts) && configuredAttempts > 0 ? Math.min(configuredAttempts, 300) : 60;
       const delay = Number.isFinite(configuredDelay) && configuredDelay >= 0 ? Math.min(configuredDelay, 5000) : 1000;
       for (let attempt = 0; attempt < attempts; attempt++) {
-        const verified = await this.railwayDatabaseProvisionRecovery.verify({ environment, component: unresolved() },
-          { template, onCorrelated: value => { component = value; } });
-        if (verified.state === 'ready' || verified.state === 'candidate') {
-          component = { ...empty(), externalId: verified.source.primaryExternalId, bindings: verified.bindings };
+        const verified = await this.verifyPostgresTemplateCreation({
+          client,
+          scope,
+          template,
+          workflowId,
+          priorServiceIds: previousIds,
+          baseComponent: empty(),
+          onCorrelated: value => { component = value; },
+        });
+        if (verified.state === 'ready') {
+          component = { ...empty(), externalId: verified.externalId, bindings: verified.bindings };
           return { component, receipt: { success: true,
             message: `Created Railway PostgreSQL database (${component.bindings.pluginName}) from the official database template and verified its persistent data mount.`,
             data: { serviceId: component.externalId, serviceName: component.bindings.pluginName, workflowId, templateId: template.templateId } } };
@@ -1253,6 +1251,65 @@ export class RailwayAdapter implements
         message: 'Railway database template creation was not verified. No fallback creation or follow-up mutation was attempted.',
         data: { mutationAttempted: attempted, ...(workflowId ? { workflowId } : {}) } } };
     }
+  }
+
+  private async verifyPostgresTemplateCreation(input: {
+    client: GraphQLClient;
+    scope: { projectId: string; environmentId: string };
+    template: Awaited<ReturnType<typeof railwayPostgresTemplate>>;
+    workflowId: string;
+    priorServiceIds: ReadonlySet<string>;
+    baseComponent: Component;
+    onCorrelated: (component: Component) => void;
+  }): Promise<{ state: 'ready'; externalId: string; bindings: Record<string, unknown> } | { state: 'pending' | 'blocked' | 'unknown'; phase: string }> {
+    const { client, scope, template, workflowId, priorServiceIds, baseComponent, onCorrelated } = input;
+    let workflowStatus: unknown;
+    try {
+      const observed = await client.request<{ workflowStatus?: { status?: unknown } }>(gql`
+        query DatabaseTemplateWorkflow($workflowId: String!) { workflowStatus(workflowId: $workflowId) { status } }
+      `, { workflowId });
+      workflowStatus = observed.workflowStatus?.status;
+    } catch { return { state: 'unknown', phase: 'workflow' }; }
+    if (workflowStatus === 'Running' || workflowStatus === 'NotFound') return { state: 'pending', phase: 'workflow' };
+    if (workflowStatus === 'Error') return { state: 'blocked', phase: 'workflow' };
+    if (workflowStatus !== 'Complete') return { state: 'unknown', phase: 'workflow' };
+    let inventory: Awaited<ReturnType<typeof railwayTemplateServices>>;
+    try { inventory = await railwayTemplateServices(client, scope.projectId); }
+    catch { return { state: 'unknown', phase: 'inventory' }; }
+    const candidates = inventory.filter(service => !priorServiceIds.has(service.id)
+      && service.templateId === template.templateId && service.templateServiceId === template.serviceKey);
+    if (candidates.length > 1) return { state: 'blocked', phase: 'inventory' };
+    const database = candidates[0];
+    if (!database) return { state: 'pending', phase: 'inventory' };
+    let instance: RailwayServiceInstanceInspection;
+    try { instance = await this.inspectServiceInstance(database.id, scope.environmentId); }
+    catch { return { state: 'unknown', phase: 'instance' }; }
+    if (instance.state === 'unknown') return { state: 'unknown', phase: 'instance' };
+    if (instance.state !== 'present' || instance.serviceId !== database.id
+      || instance.environmentId !== scope.environmentId || !instance.instanceId
+      || instance.sourceImage !== template.image) return { state: 'blocked', phase: 'instance' };
+    const databaseTemplate = { templateId: template.templateId, templateServiceId: template.serviceKey,
+      workflowId, priorServiceIds: [...priorServiceIds] };
+    const bindings: Record<string, unknown> = {
+      provider: 'railway', providerScope: scope, resourceKind: 'service', pluginName: database.name,
+      directUrlVariable: template.directUrlVariable, databaseTemplate,
+    };
+    onCorrelated({ ...baseComponent, externalId: database.id, bindings: { ...bindings, provisioningIncomplete: true } });
+    try { railwayDatabaseReferences(database.name, template.directUrlVariable); }
+    catch { return { state: 'blocked', phase: 'references' }; }
+    let persistence: RailwayDatabasePersistenceObservation;
+    try { persistence = await this.observeDatabasePersistence({ ...scope, serviceId: database.id }, { image: template.image }); }
+    catch { return { state: 'unknown', phase: 'persistence' }; }
+    const volume = persistence.volume;
+    if (persistence.persistence.state !== 'configured' || !volume || !volume.volumeId || !volume.instanceId
+      || volume.projectId !== scope.projectId || volume.environmentId !== scope.environmentId
+      || volume.serviceId !== database.id || volume.mountPath !== template.mountPath
+      || persistence.serviceName !== database.name || !persistence.dataPath) {
+      return { state: 'unknown', phase: 'persistence' };
+    }
+    bindings.volumeId = volume.volumeId;
+    bindings.volumeTarget = { ...scope, serviceId: database.id, mountPath: volume.mountPath };
+    return { state: 'ready', externalId: database.id, bindings };
   }
 
   private async createServiceBackedDatastore(

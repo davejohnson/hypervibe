@@ -9,11 +9,9 @@ import { productionSourceSchema } from '../../lib/production-source.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
-import { databaseCredentialAliasesActionSchema, databaseCredentialAliasesMetadataSchema,
-  DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
 import { isDeepStrictEqual } from 'node:util';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
-import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
+import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
 import { createHash } from 'crypto';
 import { z } from 'zod';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from '../spec/dns.schema.js';
@@ -241,7 +239,6 @@ export const planRunDocumentSchema = z.object({
     'managed-ci-bindings',
     'hosting-bindings',
     'service-volumes',
-    'database-credential-aliases',
     'database-bindings',
     'migration-source-version',
     'spend',
@@ -262,8 +259,6 @@ export const planRunDocumentSchema = z.object({
   ]).optional(),
   environmentName: z.string().min(1),
   dns: z.object({ descriptor: dnsPlanDescriptorSchema, source: z.record(z.string(), z.unknown()).optional() }).strict().optional(),
-  databaseCredentialAliasesReady: z.boolean().optional(),
-  databaseCredentialAliasesVerification: databaseCredentialAliasesMetadataSchema.optional(),
   specRevision: z.number().int().nonnegative(),
   /** Immutable application revision reviewed with this deployment plan. */
   sourceCommitSha: z.string().regex(/^[0-9a-f]{40}$/).optional(),
@@ -281,7 +276,6 @@ export const planRunDocumentSchema = z.object({
     envFileVarsEncrypted: z.string().optional(),
     envVarKeys: z.array(z.string()).optional(),
     envVarsEncrypted: z.string().optional(),
-    databaseCredentialAliasesEncrypted: z.string().min(1).optional(),
     delegatedSecretKeys: z.array(z.string()).optional(),
     delegatedSecretVarsEncrypted: z.string().optional(),
     recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
@@ -546,20 +540,6 @@ export const planRunDocumentSchema = z.object({
   } else if (document.actions.some(a => a.metadata?.operation === CREDENTIAL_OPERATION)) {
     ctx.addIssue({ code: 'custom', message: 'Credential updates require their isolated scope.' });
   }
-  if (document.scope === 'database-credential-aliases') {
-    const m = document.databaseCredentialAliasesVerification;
-    if (document.actions.length > 1 || document.actions.some(action => !databaseCredentialAliasesActionSchema.safeParse(action).success
-      || !isDeepStrictEqual(action.metadata, m)) || document.databaseCredentialAliasesReady === true
-        && (!m || !document.overrides?.databaseCredentialAliasesEncrypted || (m.changeNames.length > 0) !== (document.actions.length === 1))
-      || document.overrides && Object.keys(document.overrides).some(key => key !== 'databaseCredentialAliasesEncrypted')
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length || document.sourceCommitSha || document.integrationFingerprints
-      || document.observedFingerprint !== null) {
-      ctx.addIssue({ code: 'custom', message: 'Credential alias plans require one exact database action or verified noop and encrypted private evidence only.' });
-    }
-  } else if (document.databaseCredentialAliasesReady !== undefined || document.databaseCredentialAliasesVerification
-    || document.overrides?.databaseCredentialAliasesEncrypted || document.actions.some(action => action.metadata?.operation === DATABASE_CREDENTIAL_ALIASES_OPERATION)) {
-    ctx.addIssue({ code: 'custom', message: 'Credential alias repair requires its isolated scope.' });
-  }
   if (document.scope === 'secrets') {
     const keys = document.overrides?.delegatedSecretKeys ?? [];
     if (!keys.length || new Set(keys).size !== keys.length || document.actions.length !== keys.length
@@ -583,12 +563,11 @@ export const planRunDocumentSchema = z.object({
     return;
   }
   if (document.scope !== 'database-bindings' && document.actions.some(action =>
-    action.metadata?.operation === DATABASE_SCOPE_BIND_OPERATION || action.metadata?.operation === DATABASE_PROVISION_RECOVERY_OPERATION
-    || action.metadata?.operation === DATABASE_PROVISION_CANDIDATE_OPERATION)) {
+    action.metadata?.operation === DATABASE_SCOPE_BIND_OPERATION)) {
     ctx.addIssue({ code: 'custom', message: 'Database scope binding requires its isolated database-bindings stage.' });
   }
   if (document.scope === 'database-bindings') {
-    if (document.actions.length !== 1 || document.actions.some(action => !isDatabaseScopeBindingAction(action) && !isDatabaseProvisionRecoveryAction(action))
+    if (document.actions.length !== 1 || document.actions.some(action => !isDatabaseScopeBindingAction(action))
       || document.observedFingerprint !== null || document.overrides || document.integrationFingerprints
       || document.sourceCommitSha || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
       ctx.addIssue({ code: 'custom', message: 'Database binding plans contain only one confirmed local scope repair and no rollout inputs.' });

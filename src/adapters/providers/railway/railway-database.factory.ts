@@ -23,8 +23,6 @@ import type {
 } from './railway.adapter.js';
 
 interface RailwayHostingOps {
-  railwayDatabaseProvisionRecovery?: import('../../../domain/ports/database-provision-recovery.port.js').IDatabaseProvisionRecovery;
-  railwayCredentialAliases?: import('../../../domain/ports/database-credential-aliases.port.js').IDatabaseCredentialAliases;
   observeDatabaseRecoverySource?: (input: { target: RailwayVolumeTarget; externalId?: string }) => Promise<RecoverySourceIdentity>;
   ensureProject: (projectName: string, environment: Environment) => Promise<{
     success: boolean;
@@ -429,9 +427,7 @@ export function createRailwayDatabaseAdapter(params: {
 
   const databaseAdapter: IDatabaseAdapter = {
     name: 'railway',
-    ...(railway.railwayDatabaseProvisionRecovery ? { provisionRecovery: railway.railwayDatabaseProvisionRecovery } : {}),
     ...(railway.getServiceVariables ? { observeRuntimeReferenceBinding } : {}),
-    ...(railway.railwayCredentialAliases ? { credentialAliases: railway.railwayCredentialAliases } : {}),
     ...(railway.observeDatabaseRecoverySource ? { observeRecoverySource: async (environment: Environment, component: Component) => {
       try { return await railway.observeDatabaseRecoverySource!(recoverySourceTarget({ environment, component })); }
       catch { return undefined; }

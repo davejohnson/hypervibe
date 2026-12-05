@@ -5,7 +5,6 @@ import path from 'node:path';
 import '../providers.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext, type CommandContext } from '../context.js';
-import { createCommandRegistry } from '../commands.js';
 import { AdapterFactory } from '../../domain/services/adapter.factory.js';
 import { PlanService, type PlanOptions } from '../../domain/plan/plan.service.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
@@ -41,7 +40,7 @@ describe('reviewed legacy database scope binding', () => {
     SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true });
   });
 
-  async function fixture(options: Parameters<typeof railwayHttpFixture>[0] = {}, credentialAliases = false, backupMode: 'daily' | 'disabled' = 'daily') {
+  async function fixture(options: Parameters<typeof railwayHttpFixture>[0] = {}, backupMode: 'daily' | 'disabled' = 'daily') {
     const http = await railwayHttpFixture(options);
     const nativeService = http.addService('staging-postgres', 'postgres', stagingId);
     Object.assign(nativeService.instances.get(stagingId)!, { source: { image: 'ghcr.io/railwayapp-templates/postgres-ssl:16' },
@@ -57,7 +56,7 @@ describe('reviewed legacy database scope binding', () => {
       runtime: { kind: 'node', version: '24', installCommand: 'npm ci --omit=dev' },
       environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} },
         backups: backupMode === 'disabled' ? { mode: 'disabled', reason: 'Daily backups are not wanted for staging.' } : { mode: 'daily' },
-        database: { provider: 'railway', ...(credentialAliases ? { credentialAliases: { mode: 'issuer-references' } } : {}) },
+        database: { provider: 'railway' },
         email: { enabled: false }, envVars: {} } } });
     const stored = new SpecStore().replace(project, spec);
     const checkpoints = { preserved: { source: { provider: 'railway', primaryExternalId: 'staging-postgres',
@@ -90,7 +89,7 @@ describe('reviewed legacy database scope binding', () => {
   }
 
   it.each(['daily', 'disabled'] as const)('repairs scope locally and preserves accepted state with %s backups', async backupMode => {
-    const f = await fixture({}, false, backupMode);
+    const f = await fixture({}, backupMode);
     const result = await f.plan();
     expect(result).not.toHaveProperty('error');
     if ('error' in result) throw new Error(result.error);
@@ -133,8 +132,16 @@ describe('reviewed legacy database scope binding', () => {
     expect(f.http.backupSchedules.size).toBe(backupMode === 'disabled' ? 0 : 1);
   });
 
-  it.each(['missing', 'provided'] as const)('normalizes legacy scope, repairs aliases and resumes %s deployment input', async input => {
-    const f = await fixture({ renderVariableReferences: true }, true);
+  it('rejects removed database.credentialAliases with clear upgrade guidance', () => {
+    expect(() => projectSpecSchema.parse({ version: 1, project: 'legacy-scope',
+      runtime: { kind: 'node', version: '24', installCommand: 'npm ci --omit=dev' },
+      environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} },
+        database: { provider: 'railway', credentialAliases: { mode: 'issuer-references' } },
+        email: { enabled: false }, envVars: {} } } })).toThrow(/database\.credentialAliases has been removed/);
+  });
+
+  it.each(['missing', 'provided'] as const)('normalizes legacy scope and resumes %s deployment input', async input => {
+    const f = await fixture({ renderVariableReferences: true });
     const { directUrlVariable: _direct, ...legacyBindings } = f.component.bindings;
     ctx.repos.components.update(f.component.id, { bindings: { ...legacyBindings, providerScope: { projectId } } });
     f.spec = projectSpecSchema.parse({ ...f.spec, secrets: {
@@ -162,24 +169,9 @@ describe('reviewed legacy database scope binding', () => {
     expect(f.http.mutations).toEqual([]);
     expect(ctx.repos.components.findById(f.component.id)?.bindings.providerScope).toEqual({ projectId, environmentId: stagingId });
     expect(ctx.repos.components.findById(f.component.id)?.bindings.directUrlVariable).toBe('DATABASE_URL');
-    const aliases = await f.plan(options);
-    if ('error' in aliases) throw new Error(aliases.error);
-    expect(aliases.scope).toBe('database-credential-aliases');
-    expect(aliases.blocked).toEqual([]);
-    expect(aliases.actions).toHaveLength(1);
-    const aliasDocument = ctx.repos.runs.findById(aliases.planRunId)!.plan as Record<string, any>;
-    expect(Object.keys(aliasDocument.overrides)).toEqual(['databaseCredentialAliasesEncrypted']);
-    expect(aliasDocument).not.toHaveProperty('inputRequired');
-    expect(await executePlanApply(ctx, { project: f.project, spec: f.spec, specRevision: aliases.specRevision,
-      planId: aliases.planRunId, confirmActions: [aliases.actions[0].id] }))
-      .toMatchObject({ kind: 'executed', result: { success: true } });
-    expect(f.http.mutations).toHaveLength(1);
-    expect(f.http.mutations[0]).toMatchObject({ field: 'variableCollectionUpsert', args: { input: { skipDeploys: true, replace: false } } });
     const resumed = await f.plan(options);
     if ('error' in resumed) throw new Error(resumed.error);
     const resumedDocument = ctx.repos.runs.findById(resumed.planRunId)!.plan as Record<string, any>;
-    // Identity/alias repair resumes the same deployment input contract regardless
-    // of optional backup policy; backup health belongs to explicit diagnostics.
     expect(resumed.scope).toBe('full');
     expect(resumed).not.toHaveProperty('backupReadiness');
     expect(resumed).not.toHaveProperty('backupCoverage');
@@ -193,54 +185,8 @@ describe('reviewed legacy database scope binding', () => {
       expect(getSecretStore().decryptObject(resumedDocument.overrides.delegatedSecretVarsEncrypted))
         .toEqual({ ANTHROPIC_API_KEY: 'synthetic-delegated-secret' });
     }
-    expect(f.http.mutations).toHaveLength(1);
+    expect(f.http.mutations).toEqual([]);
     expect(f.http.contractErrors).toEqual([]);
-  });
-
-  it.each([
-    ['hv_plan', 'absent'], ['hv_status', 'absent'], ['hv_plan', 'partial'], ['hv_status', 'partial'],
-  ] as const)('%s directs a user with %s database scope to the ordinary plan', async (command, state) => {
-    const f = await fixture({}, true);
-    if (state === 'partial') ctx.repos.components.updateBindings(f.component.id, { providerScope: { projectId } });
-    const component = ctx.repos.components.findById(f.component.id);
-    const commands = createCommandRegistry(ctx);
-    const response = await commands.execute(command, { project: f.project.name, env: 'staging',
-      ...(command === 'hv_plan' ? { scope: 'database-credential-aliases' } : {}) });
-    const guidance = expect.stringMatching(/hv_plan.*legacy-scope.*staging.*without (?:a )?scope/i);
-    if (command === 'hv_plan') {
-      expect(response).toMatchObject({ ok: true, data: { scope: 'database-credential-aliases', actions: [],
-        blocked: [{ category: 'prerequisite', reason: guidance }] } });
-    } else {
-      expect(response).toMatchObject({ ok: true, data: { inSync: false, verified: false,
-        databaseAliases: { state: 'unknown', reason: guidance } } });
-      expect(ctx.repos.runs.findByProjectId(f.project.id)).toEqual([]);
-    }
-    expect(ctx.repos.components.findById(f.component.id)).toEqual(component);
-    expect(ctx.repos.environments.findById(f.environment.id)).toEqual(f.environment);
-    expect(new SpecStore().get(f.project)?.spec).toEqual(f.spec);
-    expect(f.http.mutations).toEqual([]);
-  });
-
-  it.each(['unknown', 'conflicting-partial', 'malformed', 'unsupported', 'rotation'] as const)('keeps %s scope blocked when aliases are declared', async state => {
-    const f = await fixture(state === 'unknown' ? { responseOverride: ({ query }) => query.includes('DatabaseCheckpointTarget')
-      ? Response.json({ errors: [{ message: 'synthetic unavailable scope' }] }, { status: 403 }) : undefined } : {}, true);
-    if (state === 'conflicting-partial') ctx.repos.components.updateBindings(f.component.id, { providerScope: { projectId: 'different-project' } });
-    if (state === 'malformed') ctx.repos.components.updateBindings(f.component.id, { providerScope: null });
-    if (state === 'unsupported') vi.mocked(AdapterFactory.prototype.getDatabaseOperations)
-      .mockResolvedValue({ success: true, adapter: { ...f.database, credentialAliases: undefined } });
-    if (state === 'rotation') ctx.repos.components.updateBindings(f.component.id, { credentialRotation: { phase: 'attempted' } });
-    const planned = await f.plan();
-    if ('error' in planned) throw new Error(planned.error);
-    expect(planned.scope).toBe('database-credential-aliases');
-    expect(planned.actions).toEqual([]);
-    expect(planned.blocked.length).toBeGreaterThan(0);
-    if (state === 'unknown' || state === 'conflicting-partial') {
-      expect(planned.blocked[0].reason).toContain('could not be independently verified');
-    }
-    const narrow = await f.plan({ scope: 'database-credential-aliases' });
-    expect(narrow).toMatchObject({ scope: 'database-credential-aliases', actions: [],
-      blocked: [{ category: 'prerequisite', reason: expect.not.stringContaining('without a scope') }] });
-    expect(f.http.mutations).toEqual([]);
   });
 
   function bindOtherDatabase(f: Awaited<ReturnType<typeof fixture>>, providerScope: Record<string, string>) {
@@ -254,20 +200,18 @@ describe('reviewed legacy database scope binding', () => {
     { projectId, environmentId: stagingId }, { projectId }, { projectId, environmentId: ' ' },
     { projectId, environmentId: stagingId, region: 'extra-field' },
   ];
-  it.each(ambiguousScopes)('blocks both plans for an ambiguous legacy database identity %j', async otherScope => {
-    const f = await fixture({}, true);
+  it.each(ambiguousScopes)('blocks scope repair for an ambiguous legacy database identity %j', async otherScope => {
+    const f = await fixture();
     bindOtherDatabase(f, otherScope);
-    const blocked = { actions: [], blocked: [{ reason: expect.stringContaining('another environment') }] };
-    expect(await f.plan()).toMatchObject(blocked);
-    expect(await f.plan({ scope: 'database-credential-aliases' })).toMatchObject(blocked);
+    const planned = await planDatabaseScopeBinding({ ...f.context(), databaseBindings: ctx.repos.components });
+    expect(planned.actions).toEqual([]);
+    expect(planned.warnings).toEqual([expect.stringContaining('another environment')]);
     expect(f.http.mutations).toEqual([]);
   });
 
   it('can repair a legacy scope when a second database has a distinct complete provider scope', async () => {
-    const f = await fixture({}, true);
+    const f = await fixture();
     bindOtherDatabase(f, { projectId, environmentId: 'different-environment-id' });
-    const narrow = await f.plan({ scope: 'database-credential-aliases' });
-    expect(narrow).toMatchObject({ actions: [], blocked: [{ reason: expect.stringContaining('without a scope') }] });
     const r = await reviewed(f);
     expect(await r.apply()).toMatchObject({ success: true, data: { applied: 1, providerMutations: 0 } });
     expect(ctx.repos.components.findById(f.component.id)?.bindings.providerScope).toEqual({ projectId, environmentId: stagingId });
@@ -283,7 +227,7 @@ describe('reviewed legacy database scope binding', () => {
         bindOtherDatabase(f, { projectId, environmentId: stagingId });
       }
       return undefined;
-    } }, true);
+    } });
     const r = await reviewed(f);
     acquire = true;
     expect(await r.apply()).toMatchObject({ success: false, status: 'blocked', data: { applied: 0, providerMutations: 0 } });
@@ -294,34 +238,12 @@ describe('reviewed legacy database scope binding', () => {
   });
 
   it('blocks a conflicting primary identity before offering a legacy binding repair', async () => {
-    const f = await fixture({}, true);
+    const f = await fixture();
     ctx.repos.environments.updatePlatformBindings(f.environment.id, { databaseTopology: {
       primary: { provider: 'railway', externalId: 'other-postgres' }, replicas: {} } });
-    expect(await f.plan()).toMatchObject({ actions: [], blocked: [{ reason: expect.stringContaining('different database') }] });
-    ctx.repos.components.updateBindings(f.component.id, { providerScope: { projectId, environmentId: stagingId } });
-    expect(await f.plan({ scope: 'database-credential-aliases' })).toMatchObject({ actions: [],
-      blocked: [{ reason: expect.stringContaining('different database') }] });
-    expect(f.http.mutations).toEqual([]);
-  });
-
-  it('preserves pending alias recovery and blocks an earlier unrelated scope-repair plan', async () => {
-    const f = await fixture({}, true);
-    const before = await f.plan();
-    if ('error' in before) throw new Error(before.error);
-    expect(before.scope).toBe('database-bindings');
-    const recovery = { phase: 'attempted', inspectionEncrypted: 'preserved-local-evidence' };
-    ctx.repos.components.updateBindings(f.component.id, { credentialAliasRepair: recovery });
-    const pending = await f.plan();
-    if ('error' in pending) throw new Error(pending.error);
-    expect(pending.scope).toBe('database-credential-aliases');
-    expect(pending.actions).toEqual([]);
-    expect(pending.blocked.length).toBeGreaterThan(0);
-    expect(await f.plan({ scope: 'database-credential-aliases' })).toMatchObject({ actions: [],
-      blocked: [{ reason: expect.stringContaining('pending alias repair') }] });
-    expect(await executePlanApply(ctx, { project: f.project, spec: f.spec, specRevision: before.specRevision,
-      planId: before.planRunId, confirmActions: [before.actions[0].id] })).toMatchObject({ kind: 'blocked' });
-    expect(ctx.repos.components.findById(f.component.id)?.bindings.credentialAliasRepair).toEqual(recovery);
-    expect(ctx.repos.components.findById(f.component.id)?.bindings).not.toHaveProperty('providerScope');
+    const planned = await planDatabaseScopeBinding({ ...f.context(), databaseBindings: ctx.repos.components });
+    expect(planned.actions).toEqual([]);
+    expect(planned.warnings).toEqual([expect.stringContaining('different database')]);
     expect(f.http.mutations).toEqual([]);
   });
 
