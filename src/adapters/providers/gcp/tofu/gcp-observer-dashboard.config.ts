@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
-import type { RuntimeObserverBinding } from '../../../../domain/spec/runtime-observation.js';
+import type { MonitoredGcpService } from '../../../../domain/spec/runtime-observation.js';
 
 export interface GcpMetricTarget {
   kind: 'database' | 'cache' | 'queue' | 'storage';
@@ -11,7 +11,7 @@ export interface GcpMetricTarget {
   tenantDatabase?: string;
 }
 
-type DashboardScope = Pick<Extract<RuntimeObserverBinding, { provider: 'gcp' }>, 'repository' | 'environmentName' | 'services'> & { gcp: { projectId: string } };
+type DashboardScope = { repository: string; environmentName: string; services: Record<string, MonitoredGcpService>; gcp: { projectId: string } };
 
 /** Project-owner-reviewed charts and alert policies for one environment’s applied resource identities. */
 export function buildGcpObservationDashboard(binding: DashboardScope, key: string, targets: GcpMetricTarget[] = []): EngineConfiguration {

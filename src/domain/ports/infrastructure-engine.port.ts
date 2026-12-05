@@ -216,4 +216,5 @@ export interface EngineReleaseResult {
   health?: { status: number; path: string };
   message: string;
   buildLogsUrl?: string;
+  buildId?: string;
 }

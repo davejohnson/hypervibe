@@ -282,7 +282,7 @@ export async function readBootstrappedProject(backend: InfrastructureEngineBacke
   if (!read.ok) return { ok: false, error: read.error };
   return read.present && read.value ? { ok: true, created: true, projectNumber: read.value } : { ok: true, created: false };
 }
-export function composeGcpProjectConfiguration(contributions: Record<string, EngineConfiguration>): EngineConfiguration {
+export function composeGcpProjectConfiguration(contributions: Record<string, EngineConfiguration>, purpose?: string): EngineConfiguration {
   const merged: EngineConfiguration = { files: {}, resources: {}, imports: {} };
   for (const configuration of Object.values(contributions)) {
     for (const [file, document] of Object.entries(configuration.files)) {
@@ -296,6 +296,16 @@ export function composeGcpProjectConfiguration(contributions: Record<string, Eng
   if (Object.keys(merged.imports!).length) merged.files['setup-imports.tf.json'] = {
     import: Object.entries(merged.imports!).map(([to, id]) => ({ to, id })),
   };
+  // An HTTPS access review owns only its APIs and IAM members. Preserve the current payer
+  // in the one saved engine plan, without editing the durable bootstrap contribution.
+  if (purpose === 'prepare-https-frontend' && merged.files['bootstrap.tf.json']) {
+    merged.files['bootstrap.tf.json'] = structuredClone(merged.files['bootstrap.tf.json']);
+    const project = configuredBootstrapProject(merged);
+    const lifecycle = project.lifecycle as { prevent_destroy?: boolean; ignore_changes?: string[] | 'all' } | undefined;
+    if (lifecycle?.prevent_destroy && lifecycle.ignore_changes !== 'all') {
+      lifecycle.ignore_changes = [...new Set([...(lifecycle.ignore_changes ?? []), 'billing_account'])];
+    }
+  }
   composeBackupArchiveAccess(merged, backupAccessScopes(contributions));
   return merged;
 }
@@ -418,7 +428,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const protectedAddresses = new Set(scopes.flatMap(scope => isolationGrants(scope).map(grant => grant.address)));
     const archiveGuards = backupAccessScopes(manifest.contributions);
     for (const guard of archiveGuards) protectedAddresses.add(backupAccessAddress(guard.runtimeEmail));
-    const configuration = composeGcpProjectConfiguration(manifest.contributions);
+    const configuration = composeGcpProjectConfiguration(manifest.contributions, params.contribution.id);
     if (backupAccess) {
       const runtime = backupAccess.scope.runtimeEmail;
       const beforeContributions = { ...existing.contributions };

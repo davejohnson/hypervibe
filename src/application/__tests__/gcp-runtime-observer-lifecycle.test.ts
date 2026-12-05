@@ -44,7 +44,7 @@ it('reviews the applied Pub/Sub resource in the normal saved infrastructure plan
   }) });
   ctx.repos.connections.updateStatus(conn.id, 'verified');
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { test: {
-    hosting: { provider: 'cloudrun', region: 'us-central1' }, services: {}, queues: { mail: {} }, runtimeObservation: { branch: 'main' },
+    hosting: { provider: 'cloudrun', region: 'us-central1' }, services: {}, queues: { mail: {} }, alarms: true,
   } } });
   const input = { project, environmentName: 'test', spec, specRevision: 1 };
   vi.spyOn(CloudRunAdapter.prototype, 'engineAccessToken').mockResolvedValue('synthetic-read');

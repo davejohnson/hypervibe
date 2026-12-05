@@ -234,9 +234,7 @@ Database creation uses the official PostgreSQL template and verifies exact
 service, environment, image, volume and credential-reference evidence. Unknown
 creation outcomes retain recovery identity and block another create. Missing or
 ambiguous persistence must never trigger replacement, restart or an empty-volume
-repair. Explicit fresh initialization remains confined to the eligibility and
-confirmation boundaries in [database provisioning recovery](../database-provision-recovery.md)
-and [initialization/bootstrap](../database-initialization-bootstrap.md).
+repair. See [database provisioning recovery](../database-provision-recovery.md).
 
 Railway can detach a datastore volume when its service is deleted. A reviewed
 PostgreSQL or Redis teardown can resume using the bound volume ID after verifying
@@ -319,7 +317,6 @@ External sender verification remains pending until observed complete. Follow
 [delivery-event signing](../sendgrid-webhook-signing.md) and
 [Inbound Parse signing](../sendgrid-inbound-signing.md); their unsupported security
 transitions must not be replaced with deletion and recreation.
-[Disposable test inboxes](../disposable-inbound-email.md) use separate SendGrid creation and DNS approvals for a new Google staging hostname. An unacknowledged private creation attempt can support a DNS-only browser review if fresh account and exact-route reads agree on the original configuration. Applying or recovering the single MX preserves the unacknowledged attempt. The route stays externally managed. After verified replacement delivery, separate retirement approvals remove the exact old MX and test-only parse setting.
 
 Declared generic webhooks are configuration only; they do not authorize vendor
 API calls. Compose callbacks from the exact public-service binding and a

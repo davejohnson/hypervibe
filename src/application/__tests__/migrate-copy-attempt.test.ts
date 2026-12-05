@@ -96,6 +96,19 @@ function fixture(kind: 'database' | 'files' | 'both') {
   return { ctx, project, target, current, migrate, releaseCalls };
 }
 
+it('stops a replacement copy before anything is paused while the target runs a fixed worker', async () => {
+  const f = fixture('database');
+  const worker = (workerPaused?: boolean) => new SpecStore().merge(f.project, { environments: { target: { services: {
+    worker: { workloadKind: 'worker', public: false, ...(workerPaused === undefined ? {} : { workerPaused }) } } } } });
+  worker();
+  for (const options of [{ copyData: true, refreshData: true }, { cutover: true }]) {
+    expect(await f.migrate(options)).toMatchObject({ status: 'blocked', message: expect.stringMatching(/target's worker \(worker\).*workerPaused to true.*Nothing was paused or copied/) });
+  }
+  expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  worker(true);
+  expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'migrated' });
+});
+
 describe('cutover under a verified pause', () => {
   function cutover(kind: 'database' | 'both' = 'database') {
     const f = fixture(kind);
@@ -910,6 +923,14 @@ describe('private source values of a Railway copy', () => {
       expect(f.versionInspection.inspect).not.toHaveBeenCalled();
     });
 
+    it('says why the read of the source database failed instead of pointing at a saved result', async () => {
+      const f = inspection();
+      f.versionInspection.inspect.mockRejectedValue(new Error('ssh refused'));
+      const result = await f.call(await f.preview());
+      expect(result.ok).toBe(false);
+      expect(result.error?.message).toMatch(/SSH connection.*passphrase.*ssh-add/);
+    });
+
     it('reports why the private export inside Railway refused, which ends normally with its reason (#854)', async () => {
       const f = inspection();
       expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
@@ -1022,10 +1043,11 @@ describe('private source values of a Railway copy', () => {
         expect(transfer.runTransferJob).not.toHaveBeenCalled();
       });
 
-      it('refuses a newer source version in plain words instead of proposing a version the shared server cannot have', async () => {
+      it('offers to upgrade the whole shared server for a newer source version, instead of sending the environment to a server of its own', async () => {
         const f = sharedTarget(170002);
         expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
-        expect(await f.migrate({ refreshData: true })).toEqual({ status: 'blocked', message: expect.stringMatching(/source runs PostgreSQL 17.*shared database server runs PostgreSQL 16.*Nothing was copied/) });
+        expect(await f.migrate({ refreshData: true })).toMatchObject({ status: 'needs_setup_approval', confirmSetup: expect.stringMatching(/^postgres-17:/),
+          message: expect.stringMatching(/Save PostgreSQL 17.*shared database server, so the whole server is upgraded in place.*unless it already runs that version.*nothing is upgraded by saving this/) });
         expect(f.exports()).toEqual([]);
       });
 

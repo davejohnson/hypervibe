@@ -145,6 +145,27 @@ describe('the migration source’s recorded placement', () => {
     expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16 });
   });
 
+  it('puts a new target on the app\'s existing shared database server, found through the sibling\'s saved Google project', async () => {
+    const f = fixture(providers[0]);
+    // The sibling was set up through the repository's connection: its setup names no Google project, its saved record does.
+    f.store.merge(f.project, { environments: { 'staging-gcp': { production: false, hosting: { provider: 'cloudrun', region: 'us-central1', managementState: 'project' }, services: { web: {} }, database: { provider: 'cloudsql', placement: 'app' } } } });
+    const sibling = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging-gcp' });
+    f.ctx.repos.environments.updatePlatformBindings(sibling.id, { projectId: 'demo-project', region: 'us-central1' });
+    const request = { to: 'replacement', gcpProjectId: 'demo-project' };
+    const review = await f.migrate(request);
+    if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
+    expect(review.message).toMatch(/with its database on the app's shared database server alongside staging-gcp/);
+    expect(await f.migrate({ ...request, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'app' });
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).not.toHaveProperty('size');
+    // The sibling keeps its records in the project's shared store, so the new environment does too.
+    expect(f.store.get(f.project)!.spec.environments.replacement?.hosting).toMatchObject({ managementState: 'project', gcpProjectId: 'demo-project' });
+    // Another Google project has its own server, so a target there still gets a database of its own.
+    const elsewhere = await f.migrate({ to: 'elsewhere', gcpProjectId: 'other-project' });
+    if (elsewhere.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
+    expect(elsewhere.message).not.toMatch(/shared database server/);
+  });
+
   it.each(['declaration', 'binding'])('refuses a shared Google source recorded only in its %s before creating a target', async evidence => {
     const f = fixture(providers[1]);
     if (evidence === 'declaration') {

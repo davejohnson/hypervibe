@@ -1,6 +1,7 @@
 import { describe, it } from 'vitest';
 import { spawn } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
@@ -19,7 +20,8 @@ import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
 
 type Json = Record<string, any>;
 const selected = process.env.HYPERVIBE_LIVE_ENGINE_ENVIRONMENT?.trim();
-const live = selected ? describe : describe.skip;
+const verifyExisting = selected === 'verify-existing';
+const live = selected && !verifyExisting ? describe : describe.skip;
 const cliPath = path.resolve(import.meta.dirname, '../../dist/index.js');
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -36,7 +38,7 @@ async function processOutput(executable: string, args: string[], cwd: string, da
     const { HYPERVIBE_DISABLE_REPO_SPEC: _spec, HYPERVIBE_DISABLE_IMPLICIT_DEPLOY_ENV_FILE: _envFile, ...inherited } = process.env;
     const child = spawn(executable, args, { cwd, env: { ...inherited, HYPERVIBE_DATA_DIR: dataDir }, stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = ''; let bytes = 0;
-    const timer = setTimeout(() => child.kill('SIGTERM'), 75 * 60_000); // An Azure apply may run 60 minutes.
+    const timer = setTimeout(() => child.kill('SIGTERM'), verifyExisting ? 90_000 : 75 * 60_000); // An Azure apply may run 60 minutes.
     child.stdout.on('data', (chunk) => { bytes += chunk.length; if (bytes > 8 * 1024 * 1024) child.kill('SIGTERM'); else stdout += chunk; });
     child.stderr.resume(); // Provider diagnostics can echo secrets. Do not persist or print them.
     child.once('error', () => { clearTimeout(timer); reject(new Error('The fixture command could not start.')); });
@@ -44,6 +46,96 @@ async function processOutput(executable: string, args: string[], cwd: string, da
     child.stdin.end(input ? JSON.stringify(input) : undefined);
   });
 }
+
+function fixtureCli(workspace: string, dataDir: string) {
+  return async (command: string[], input: Json): Promise<Json> => {
+    let envelope: Json;
+    try { envelope = JSON.parse(await processOutput(process.execPath, [cliPath, ...command, '--input', '-', '--json'], workspace, dataDir, input)); }
+    catch { throw new Error(`Hypervibe ${command.join(' ')} failed; fixture recovery state was preserved.`); }
+    if (envelope.ok !== true) {
+      const blocked = (envelope.error?.details?.blocked ?? []).map((entry: unknown) => String(entry).slice(0, 800)).join('\n');
+      throw new Error(`Hypervibe ${command.join(' ')} did not succeed (${envelope.error?.code ?? 'unknown'}): ${String(envelope.error?.message ?? '').slice(0, 600)}${blocked ? `\n${blocked}` : ''}`);
+    }
+    return envelope;
+  };
+}
+
+async function webAnswer(url: string, problemOf: (status: number, body: unknown) => string | undefined, attempts = 45) {
+  let problem: string | undefined = 'the web service did not answer';
+  for (let attempt = 0; attempt < attempts && problem; attempt++) {
+    if (attempt) await sleep(20_000);
+    try {
+      const response = await fetch(new URL('/', url), { signal: AbortSignal.timeout(30_000), redirect: 'error' });
+      problem = problemOf(response.status, await response.json());
+    } catch { problem = 'the web service did not answer'; }
+  }
+  if (problem) throw new Error(problem);
+}
+
+const verify = verifyExisting ? describe : describe.skip;
+verify('already deployed cloud fixtures', () => {
+  it('checks all selected test environments and reports each outcome', async () => {
+    const workspace = required('HYPERVIBE_LIVE_REPOSITORY_WORKTREE');
+    const dataDir = required('HYPERVIBE_LIVE_DATA_DIR');
+    const project = required('HYPERVIBE_LIVE_PROJECT');
+    if (!path.isAbsolute(workspace) || !path.isAbsolute(dataDir)) throw new Error('Use absolute repository and state directories.');
+    const fixture = JSON.parse(readFileSync(path.join(workspace, 'package.json'), 'utf8'));
+    const spec = JSON.parse(readFileSync(path.join(workspace, '.hypervibe', 'spec.json'), 'utf8'));
+    if (fixture.name !== 'hypervibe-provider-conformance-database-fixture' || spec.project !== project) {
+      throw new Error('Use the dedicated database fixture checkout for the selected Hypervibe project.');
+    }
+    const supported = new Set(['cloudrun', 'aws', 'azure']);
+    const names = (process.env.HYPERVIBE_LIVE_VERIFY_ENVIRONMENTS ?? '').split(',').map(name => name.trim()).filter(Boolean);
+    const environments = Object.entries(spec.environments ?? {}).flatMap(([env, value]) => {
+      const settings = value as Json;
+      if (settings.production !== false || !supported.has(settings.hosting?.provider) || (names.length && !names.includes(env))) return [];
+      const revision = settings.envVars?.CONFORMANCE_APP_REVISION;
+      return typeof revision === 'string' && revision ? [{ env, provider: settings.hosting.provider as string, revision }] : [];
+    });
+    if (!environments.length || names.some(name => !environments.some(({env}) => env === name))) {
+      throw new Error('Select deployed, nonproduction fixture environments with a declared revision.');
+    }
+    if (process.env.HYPERVIBE_SECRET_KEY === '00'.repeat(32)) delete process.env.HYPERVIBE_SECRET_KEY;
+    // The recorded resources own these read-only health and log observations.
+    const cli = fixtureCli(tmpdir(), dataDir);
+    const release = process.env.HYPERVIBE_LIVE_VERIFY_RELEASE?.trim();
+    const verifyLogs = process.env.HYPERVIBE_LIVE_VERIFY_LOGS === '1';
+    const results = await Promise.allSettled(environments.map(async ({ env, provider, revision }) => {
+      const input = { project, env, service: 'web' };
+      const { data } = await cli(['health'], { ...input, path: '/health', timeoutMs: 5000 });
+      if (typeof data?.baseUrl !== 'string' || new URL(data.baseUrl).protocol !== 'https:') {
+        throw new Error('Hypervibe did not report an HTTPS address for the web service.');
+      }
+      if (!data.deploymentHealth?.environments?.some((bound: Json) => bound.environment === env && bound.provider === provider)) {
+        throw new Error('Hypervibe reported a different hosting provider for this fixture.');
+      }
+      await webAnswer(data.baseUrl, (status, body) => engineFixtureResponseProblem(status, body, revision), 12);
+      if (release) await readReleaseProof(data.baseUrl, release);
+      if (!verifyLogs) return;
+      const marker = randomUUID();
+      const response = await fetch(new URL('/health', data.baseUrl), { redirect: 'error', signal: AbortSignal.timeout(15_000),
+        headers: { 'x-hypervibe-fixture-log': marker } });
+      if (!response.ok || (await response.json()).fixtureLog !== marker) throw new Error('Deploy the current fixture before verifying log delivery.');
+      let logError: unknown;
+      for (let attempt = 0; attempt < 12; attempt++) {
+        if (attempt) await sleep(15_000);
+        try {
+          const { data: logs } = await cli(['logs'], { ...input, source: 'service', limit: 100 });
+          if (logs?.logs?.some((row: Json) => row.message?.trim() === `Hypervibe fixture log ${marker}`)) return;
+          logError = undefined;
+        } catch (error) { logError = error; }
+      }
+      throw logError ?? new Error('The fixture’s log message did not appear in Hypervibe.');
+    }));
+    const evidence = results.map((result, index) => {
+      const { env, provider } = environments[index]!;
+      return { env, provider, passed: result.status === 'fulfilled',
+        ...(result.status === 'rejected' && { problem: result.reason instanceof Error ? result.reason.message : 'Fixture verification failed.' }) };
+    });
+    console.log(JSON.stringify({ checkedLogs: verifyLogs, expectedRelease: release, environments: evidence }, null, 2));
+    if (evidence.some(result => !result.passed)) throw new Error('One or more cloud fixtures failed verification.');
+  }, 10 * 60_000);
+});
 
 /**
  * AWS, Azure and Google Cloud testing environment with a web service, workers, a scheduled job,
@@ -149,17 +241,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       const inventory = async () => sinceBaseline(await inventoryNow(), baseline);
 
       const repoSpecFile = path.join(workspace, '.hypervibe', 'spec.json');
-      const cli = async (command: string[], input: Json): Promise<Json> => {
-        let envelope: Json;
-        try { envelope = JSON.parse(await processOutput(process.execPath, [cliPath, ...command, '--input', '-', '--json'], workspace, dataDir, input)); }
-        catch { throw new Error(`Hypervibe ${command.join(' ')} failed; fixture recovery state was preserved.`); }
-        if (envelope.ok !== true) {
-          // Hypervibe's own redacted blockers say what to fix; nothing else from the failed command is shown.
-          const blocked = (envelope.error?.details?.blocked ?? []).map((entry: unknown) => String(entry).slice(0, 800)).join('\n');
-          throw new Error(`Hypervibe ${command.join(' ')} did not succeed (${envelope.error?.code ?? 'unknown'}): ${String(envelope.error?.message ?? '').slice(0, 600)}${blocked ? `\n${blocked}` : ''}`);
-        }
-        return envelope;
-      };
+      const cli = fixtureCli(workspace, dataDir);
       if (!existsSync(path.join(workspace, '.git'))) {
         cpSync(path.join(import.meta.dirname, 'fixture-database'), workspace, { recursive: true });
         if (cloud === 'aws') {
@@ -252,19 +334,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         if (typeof url !== 'string' || new URL(url).protocol !== 'https:') throw new Error(`Hypervibe recorded no HTTPS address for the web service of ${name}.`);
         return new URL(url).origin;
       };
-      const webAnswer = async (name: string, problemOf: (status: number, body: unknown) => string | undefined) => {
-        const url = webOrigin(name);
-        // A new revision and the worker's first write take a few minutes to show.
-        let problem: string | undefined = 'the web service did not answer';
-        for (let attempt = 0; attempt < 45 && problem; attempt++) {
-          if (attempt) await sleep(20_000);
-          try {
-            const response = await fetch(new URL('/', url), { signal: AbortSignal.timeout(30_000), redirect: 'error' });
-            problem = problemOf(response.status, await response.json());
-          } catch { problem = 'the web service did not answer'; }
-        }
-        if (problem) throw new Error(`${name} is not running as expected: ${problem}.`);
-      };
+      const assertWebAnswer = (name: string, problemOf: (status: number, body: unknown) => string | undefined) => webAnswer(webOrigin(name), problemOf);
       const assertUnchanged = async (name: string) => {
         if (changesOf(await plan({}, name)).length) throw new Error(`${name} has changes to make although its desired state did not change.`);
       };
@@ -281,13 +351,13 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           if (!await apply(envelope)) throw new Error('The second environment could not be applied.');
         }
         await cli(['deploy'], { project: projectName, env: siblingName, confirm: true });
-        await webAnswer(siblingName, engineFixtureSiblingResponseProblem);
+        await assertWebAnswer(siblingName, engineFixtureSiblingResponseProblem);
         // One database server or cluster still: `exposure` refuses any other count.
         if ((await exposure(await inventory())).problems.length) throw new Error('The database is exposed after a second environment joined.');
-        await webAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
+        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
         await assertUnchanged(environmentName);
         await tearDown(siblingName);
-        await webAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
+        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
         await assertUnchanged(environmentName);
         journal.checks.sibling = true; save(journal);
       };
@@ -348,7 +418,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
             for (const word of ['gained', 'changed']) {
               await setEnvironment('create', `node server.mjs ${word}`);
               await settle();
-              await webAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create', { entrypoint: false, startedWith: word }));
+              await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create', { entrypoint: false, startedWith: word }));
             }
             journal.checks.webCommand = true; save(journal);
           }
@@ -356,7 +426,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           await settle();
         },
         verifyRunning: async (revision) => {
-          await webAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, revision, imageStart));
+          await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, revision, imageStart));
           // After the start command is dropped the image's own startup is back, and nothing is left to change.
           if (revision === 'update' && cloud === 'aws') await assertUnchanged(environmentName);
           // The app reached its database above. From this computer the same database must be closed.

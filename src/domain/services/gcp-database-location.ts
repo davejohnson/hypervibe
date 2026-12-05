@@ -53,12 +53,6 @@ export interface GcpDatabaseBinding {
     connectionLimitPending?: true;
     /** 'started': written before anything was created, so an interrupted creation can always be found. Absent once finished. */
     allocation?: 'started';
-    /** On a shared server, while the database is being moved to an instance of the environment's own: that instance. The app still uses the shared one. */
-    move?: { instanceName: string };
-    /** On the environment's own instance, after such a move: the record of the database it left, kept until that one is deleted. */
-    movedFrom?: Record<string, unknown>;
-    /** On the environment's own instance, while the database is being moved onto a shared server: the record of the database made for it there. The app still uses its own instance. */
-    moveTo?: Record<string, unknown>;
   };
 }
 
@@ -136,30 +130,20 @@ export function gcpDatabasePlanBlocker(environmentGcpProjectId: string, binding:
 export function gcpDatabaseRecoverySource(scope: { projectId: string; cloudProject: string; region: string; environmentId: string }, binding: GcpDatabaseBinding) {
   const location = gcpDatabaseLocation(scope.cloudProject, binding);
   if (binding.database?.hostEnvironment || !location || location.gcpProjectId !== scope.cloudProject || !/^[a-z][a-z0-9-]*$/.test(location.instanceName)
-    || (location.region && location.region !== scope.region) || binding.database?.allocation === 'started' || binding.database?.move || binding.database?.moveTo) return;
+    || (location.region && location.region !== scope.region) || binding.database?.allocation === 'started') return;
   const owner = gcpDatabaseOnSharedServer(binding)
     ? { tag: GCP_SHARED_DATABASE_LABEL, value: scope.projectId.toLowerCase() } as const
     : { tag: 'hv-environment', value: scope.environmentId.toLowerCase() } as const;
   return { ...location, owner };
 }
 
-/**
- * What to save when the environment's own instance is created or changed. An
- * environment whose database is still on a shared server keeps that record and
- * notes the instance beside it; one that left a shared server keeps the record
- * of what it left until that is cleaned up.
- */
+/** What to save when the environment's own instance is created or changed. */
 export function gcpOwnInstanceRecord(binding: GcpDatabaseBinding | undefined, instanceName: string): NonNullable<GcpDatabaseBinding['database']> {
-  const now = binding?.database;
-  // A database that has just arrived on a shared server keeps its record as it is: the instance is the one it left.
-  if (now && gcpDatabaseOnSharedServer(binding)) return now.movedFrom !== undefined ? now : { ...now, move: { instanceName } };
-  const same = now?.instanceName === instanceName;
-  return { instanceName, ...(same && now?.movedFrom ? { movedFrom: now.movedFrom } : {}), ...(same && now?.moveTo ? { moveTo: now.moveTo } : {}) };
+  if (binding?.database && gcpDatabaseOnSharedServer(binding)) return binding.database;
+  return { instanceName };
 }
 
-/** What to save once the environment's own instance is gone: nothing, or the shared record without the note of the instance it left. */
+/** What to save once the environment's own instance is gone. */
 export function gcpRecordWithoutOwnInstance(binding: GcpDatabaseBinding | undefined): GcpDatabaseBinding['database'] {
-  if (!binding?.database || !gcpDatabaseOnSharedServer(binding)) return undefined;
-  const { movedFrom: _left, ...rest } = binding.database;
-  return rest;
+  return binding?.database && gcpDatabaseOnSharedServer(binding) ? binding.database : undefined;
 }

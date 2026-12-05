@@ -14,6 +14,9 @@ import * as dns from '../dns-engine.js';
 import * as googleOrigin from '../google-direct-origin.js';
 import * as googleMapping from '../infrastructure-engine-domain.js';
 import * as googleOwnership from '../gcp-domain-ownership.js';
+import * as googleFrontend from '../google-https-route.js';
+import * as dnsConnections from '../../adapters/dns-observation/connections.js';
+import * as engineShared from '../engine-shared.js';
 import { planDomainHandoff } from '../domain-handoff.js';
 import { movedDomainRecordDeps } from '../moved-domain-record.js';
 import { executePlanApply } from '../apply-plan.js';
@@ -109,6 +112,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     });
     vi.spyOn(cloudflare, 'getCloudflareAdapter').mockImplementation(() => (mutable.cloudflareMissing ? { error: 'No Cloudflare connection found.' } : { adapter: {
       verifyTrafficScript: vi.fn(async () => mutable.script && mutable.edge === 'present'),
+      inspectRetiredForwarder: vi.fn(async () => mutable.script ? 'owned' : 'absent'),
+      deleteRetiredForwarder: vi.fn(async () => { mutable.script = false; writes.push('remove-unused-script'); }),
       withdrawTrafficRoute: vi.fn(async () => { mutable.edge = 'gone'; writes.push('withdraw-route'); return { success: true, message: 'withdrawn' }; }),
       prepareTrafficEdge: vi.fn(async () => { if (mutable.edge !== 'present') throw new Error('The exact retained maintenance route is missing, changed or shadowed.'); }),
       ensureTrafficEdge: vi.fn(), ensureMaintenanceEdge: vi.fn(), removeMaintenanceEdge,
@@ -198,8 +203,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { outcomes: { [address!]: 'succeeded' }, diagnostics: [] };
     });
     const params = { project: app, spec: saved.spec, environmentName: 'next', specRevision: saved.revision };
-    const plan = async (allowPendingCertificate = false) => {
-      const p = await planDomainHandoff(ctx, params, allowPendingCertificate);
+    const plan = async (allowPendingCertificate = false, retireForwarder = false) => {
+      const p = await planDomainHandoff(ctx, params, allowPendingCertificate, retireForwarder);
       if ('blocked' in p) throw new Error(p.blocked.join(' '));
       return p;
     };
@@ -601,14 +606,19 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(domainHandoffBlocker(f.params.spec, 'next', target(), true)).toMatch(/hostname|forward/i);
     });
 
-    it.each([{ dnsFirst: false, rollback: false }, { dnsFirst: false, rollback: true }, { dnsFirst: true, rollback: false }, { dnsFirst: true, rollback: true }])('switches the DNS record and keeps the Worker until HTTPS is verified (DNS first $dnsFirst, rollback $rollback)', async ({ dnsFirst, rollback }) => {
+    it.each([
+      { dnsFirst: false, rollback: false, balancer: false }, { dnsFirst: false, rollback: true, balancer: false },
+      { dnsFirst: true, rollback: false, balancer: false }, { dnsFirst: true, rollback: true, balancer: false },
+      { dnsFirst: false, rollback: false, balancer: true }, { dnsFirst: false, rollback: true, balancer: true },
+    ])('switches the DNS record and keeps the Worker until HTTPS is verified (DNS first $dnsFirst, rollback $rollback, load balancer $balancer)', async ({ dnsFirst, rollback, balancer }) => {
       const { f, target } = await moved();
       const env = f.params.spec.environments.next!;
       delete env.edgeDomain;
       delete f.params.spec.environments.production;
       env.domain = hostname;
       env.dns = { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'account' }, policy: { proxy: 'off' } };
-      const additional = dnsFirst && rollback;
+      const additional = balancer || (dnsFirst && rollback);
+      if (balancer) env.googleHttpsLoadBalancer = { hostname, service: 'web', dns: env.dns, redirectHttp: true };
       if (additional) {
         env.domains = [{ domain: hostname, service: 'web', dns: env.dns }];
         env.domain = 'other.example.com';
@@ -618,6 +628,15 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       const mapping = { state: 'present' as const, domain: hostname, uid: 'mapping-1', namespace: 'demo-project', serviceName: 'web-next', ready: false, certificate: 'pending',
         sourceFingerprint: 'mapped-native-identity', dnsRecords: [{ name: hostname, key: 'gcp_domain_a', type: 'A' as const, values: ['216.239.32.21'], ttl: 300, proxied: false }] };
       vi.spyOn(googleMapping, 'observeDomainMapping').mockResolvedValue(mapping);
+      const redirect = vi.spyOn(googleOrigin, 'verifyDirectHttpRedirect').mockResolvedValue(true);
+      if (balancer) {
+        vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue({} as Awaited<ReturnType<typeof engineShared.openTofuEngine>>);
+        vi.spyOn(googleFrontend, 'observeGoogleHttps').mockImplementation(async (_ctx, _selected, _path, _engine, _probe, host) => ({
+          phase: mapping.ready ? 'serve' : 'certificate',
+          records: mapping.ready ? [{ key: 'traffic', purpose: 'traffic', type: 'A', ttl: 300, proxied: false, name: host!, values: ['216.239.32.21'] }] : [],
+          publicReady: false, httpReady: mapping.ready, fingerprint: 'observed-load-balancer',
+        }));
+      }
       vi.spyOn(googleOwnership, 'verifyGcpDomainEngineOwnership').mockResolvedValue({ ready: true });
       vi.spyOn(googleOrigin, 'directAddresses').mockResolvedValue(['216.239.32.21']);
       const probe = vi.spyOn(googleOrigin, 'verifyDirectHttps').mockResolvedValue(true);
@@ -631,8 +650,14 @@ describe('retaining a live hostname when retiring its old hosting environment', 
         await expect(f.plan(true)).rejects.toThrow(/certificate/i);
         Object.assign(mapping, { waitingForCertificate: true });
       } else mapping.ready = true;
+      if (balancer) {
+        redirect.mockResolvedValueOnce(false);
+        await expect(f.plan()).rejects.toThrow(/HTTP-to-HTTPS redirect/);
+        expect(f.writes).toEqual([]);
+      }
       const plan = await f.plan(dnsFirst);
       expect(plan.confirmActions).toEqual(['dns:' + f.trafficAddress]);
+      if (balancer) expect(plan.actions.find(action => action.requiresConfirm)?.reason).toMatch(/restore the Worker/i);
       if (dnsFirst) {
         const warning = plan.actions.find(action => action.requiresConfirm)?.reason;
         expect(warning).toMatch(/HTTPS.*unavailable/);
@@ -645,6 +670,21 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       probe.mockResolvedValue(!dnsFirst);
       expect(await f.apply(await f.plan(dnsFirst))).toMatchObject({ result: { success: true } });
       expect(f.writes).toEqual(['switch-cname-in-place']);
+      if (balancer) expect(f.mutable.routeTo).toMatch(/^hv-lb-[a-f0-9]{12}\.example\.com$/);
+      const checkRetirement = async () => {
+        const original = { hostname, service: 'web', zone: { provider: 'cloudflare' as const, zoneName: hostname, zoneId: 'zone', scope: { accountId: 'account' } } };
+        const ctx = { environment: target() } as engine.EngineContext;
+        for (const removingDns of [true, false]) {
+          await expect(googleFrontend.verifyFrontendRelease(f.ctx, f.params, ctx, original, removingDns)).rejects.toThrow(/public hostname still points/);
+        }
+      };
+      if (balancer) {
+        vi.spyOn(dnsConnections, 'resolveDnsConnection').mockResolvedValue({ observer: {
+          observeZone: async () => ({ status: 'present', value: { visibility: 'public' } }),
+          observeRecordSets: async () => ({ status: 'present', value: [{ values: [f.mutable.routeTo] }] }),
+        } } as unknown as Awaited<ReturnType<typeof dnsConnections.resolveDnsConnection>>);
+        await checkRetirement();
+      }
       if (dnsFirst) {
         await expect(f.plan(true)).rejects.toThrow(/certificate/i);
         expect(f.mutable.script).toBe(true);
@@ -660,6 +700,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       if (rollback) {
         env.edgeDomain = { ...route };
         expect(projectSpecSchema.safeParse(f.params.spec).success).toBe(false);
+        if (balancer) delete env.googleHttpsLoadBalancer;
         if (additional) env.domains = env.domains!.filter(item => item.domain !== hostname);
         else {
           delete env.domain;
@@ -685,12 +726,19 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(withdraw.confirmActions).toEqual(['domain-handoff:withdraw:' + hostname]);
       expect(await f.apply(withdraw)).toMatchObject({ result: { success: true } });
       expect(f.writes).toEqual(['switch-cname-in-place', 'withdraw-route']);
+      if (balancer) await checkRetirement();
       expect(target().platformBindings.directDomain).toBeDefined();
       expect(target().platformBindings.edgeDomain).toBeUndefined();
       const complete = await f.plan();
       expect(complete.confirmActions).toEqual([]);
       expect(complete.actions[0]?.reason).toContain('directly');
       expect(await f.apply(complete)).toMatchObject({ result: { success: true } });
+      const cleanup = await f.plan(false, true);
+      expect(cleanup.confirmActions).toEqual(['domain-handoff:retire-forwarder:' + hostname]);
+      expect(await f.apply(cleanup)).toMatchObject({ result: { success: true } });
+      expect(f.writes.at(-1)).toBe('remove-unused-script');
+      expect(target().platformBindings.directDomain).toBeDefined();
+      expect((await f.plan(false, true)).confirmActions).toEqual([]);
     });
 
     it('refuses to tear down an environment that still forwards a moved hostname and names the way out', async () => {

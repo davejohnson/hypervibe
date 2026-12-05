@@ -37,7 +37,7 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
     } else if (command === 'hv_connections') {
       if (input.action === 'bootstrap' && !options.bootstrapConnection) return undefined;
       browser = 'Continue the same hv_connections call with gcpSetupPlanId ' + id + ', omitting confirm and recoverProjectState.';
-      if (input.action === 'prepare' && input.provider === 'cloudrun' && !input.migrationAccess) browser += ' Use adminAuth="default" to use the existing Google login.';
+      if (input.action === 'prepare' && input.provider === 'cloudrun' && !input.migrationAccess && !input.frontendAccess) browser += ' Use adminAuth="default" to use the existing Google login.';
     } else {
       browser = 'Resume the original setup or access-check command with gcpSetupPlanId ' + id + ' and its original scope.';
     }
@@ -96,7 +96,6 @@ export async function withCommandReview(command: string, input: Fields, result: 
 
     const guidance = approvalGuidance(command, id, shown, input, artifact.approval, {
       bootstrapConnection: Boolean(artifact.report?.bootstrapConnection || artifact.report?.setupPurpose === 'google-project-rename'),
-      browserOnly: Boolean(artifact.report?.externalInboxMx),
     });
     if (!guidance) return response;
     const waitForApproval = { planId: artifact.id, reviewDigest: artifact.approval.digest,

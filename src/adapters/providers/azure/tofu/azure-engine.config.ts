@@ -3,13 +3,11 @@ import type { ServiceSpec } from '../../../../domain/spec/spec.schema.js';
 import { addAzureRecoveryCopy, type AzureRecoverySource } from './azure-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAzureMonitoring, addAzureDatabaseMonitoring, dedicatedServerAlertMapping } from './azure-monitoring.config.js';
-import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
 import { azureCiRegistry, azureSelectedBuildRegistry, type AzureBuildRegistry } from '../azure-ci-registry.js';
 import { azureBuildTaskContent, azureBuildTaskName } from '../azure-build-task.js';
 import crypto from 'crypto';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
 import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
-import { addAzureObserverConfiguration } from './azure-observer.config.js';
 import { addAzureCiConfiguration } from './azure-engine-ci.config.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 
@@ -69,10 +67,8 @@ export interface AzureEngineInput extends AzurePlacement {
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
-  observation?: ObserverFederation & { workspaceResourceId: string };
   /** `logsEnvironmentPending`: the shared app environment is created by this same apply, so the alert that reads its generated name waits for the next plan. */
   monitoring?: { project: string; postgresServerId?: string; workspaceResourceId?: string; logsEnvironmentPending?: boolean };
-  previousObserverServices?: string[];
   kind?: 'environment';
   /** Environment id stamped on owned resources so adoption can prove ownership. */
   environmentId: string;
@@ -573,9 +569,6 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   }
   if (Object.keys(jobs).length) files['jobs.tf.json'] = { resource: { azurerm_container_app_job: jobs } };
   addAzureCiConfiguration(input, files, resources);
-  if (input.observation || input.previousObserverServices) {
-    addAzureObserverConfiguration(input, files, resources);
-  }
   const warning = input.spendWarning;
   if (warning || input.retireSpendWarning) resources['azurerm_consumption_budget_resource_group.environment'] = budgetMapping(warning, 'in the billing account currency');
   if (warning) files['budget.tf.json'] = { resource: { azurerm_consumption_budget_resource_group: { environment: {
@@ -587,7 +580,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     notification: ['Actual', 'Forecasted'].map(threshold_type => ({ threshold_type, threshold: 100,
       operator: 'GreaterThanOrEqualTo', contact_emails: [warning.ownerEmail], enabled: true })),
   } } } };
-  if (input.monitoring || input.observation || input.previousObserverServices) addAzureMonitoring(input, files, resources);
+  if (input.monitoring) addAzureMonitoring(input, files, resources);
 
   files['outputs.tf.json'] = { output: {
     runtime_identity_client_id: { value: '${azurerm_user_assigned_identity.runtime.client_id}' },

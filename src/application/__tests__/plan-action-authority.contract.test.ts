@@ -1178,21 +1178,6 @@ describe('plan action mutation-authority contract', () => {
     expect(resolvePlanActionAuthority({ ...candidate, requiresConfirm: undefined })).toBeNull();
   });
 
-  it('rejects restore-drill infrastructure changes when billing metadata is stripped', () => {
-    const candidate = authorized.find((entry) => entry.label === 'GitHub infrastructure')!.action;
-    const restoreDrillAction: PlanAction = {
-      ...candidate,
-      billable: true,
-      diff: [{ field: 'file:.github/workflows/hypervibe-db-restore-drill-production.yml' }],
-      metadata: {
-        ...candidate.metadata,
-        desiredFiles: [{ path: '.github/workflows/hypervibe-db-restore-drill-production.yml' }],
-      },
-    };
-    expect(resolvePlanActionAuthority(restoreDrillAction)).not.toBeNull();
-    expect(resolvePlanActionAuthority({ ...restoreDrillAction, billable: undefined })).toBeNull();
-  });
-
   it.each([
     'database provision',
     CACHE_OPERATIONS.ensure,

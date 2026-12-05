@@ -31,17 +31,13 @@ export async function migrationInboundHandoff(project: Project, source: Environm
   }
   const inbox = declared ?? previous!;
   const hostname = inbox.hostname.toLowerCase();
-  const replacement = targetSpec.inboundTestEmail;
-  const testHelp = replacement?.fromEnvironment === source.name
-    ? ` If this mail is disposable, review hv_plan env="${target.name}" scope="test-inbound-email" for @${replacement.hostname}. Switch the consumers of @${hostname} and send and retrieve a test message through each changed workflow. Keep the original route available to anyone still using it. Hypervibe can create the replacement inbox. It currently has no reviewed operation to retire the old route.`
-    : '';
   let actual: URL;
   try {
     const sendgrid = getSendGridAdapter([sourceSpec.domain ?? domain, ...getProjectScopeHints(project)]);
     if ('error' in sendgrid) throw new Error();
     actual = new URL((await sendgrid.adapter.getInboundParseWebhook(hostname)).url);
   } catch {
-    return { state: 'blocked', problem: `Verify SendGrid read access and the current Inbound Parse destination for @${hostname} before cutover.` + testHelp };
+    return { state: 'blocked', problem: `Verify SendGrid read access and the current Inbound Parse destination for @${hostname} before cutover.` };
   }
   const recipient = declared?.aliases[0] ? declared.aliases[0] + '@' + hostname : 'an existing recipient on ' + hostname;
   const deliveryCheck = `send a message to ${recipient} and verify that ${target.name} receives and processes it with the expected security settings.`;
@@ -62,5 +58,5 @@ export async function migrationInboundHandoff(project: Project, source: Environm
     : `The SendGrid destination for @${hostname} could not be matched to the receiving path on ${domain} or the verified Google service.`;
   const next = ownsDomain ? `Review hv_plan for ${source.name}. If it offers an update for @${hostname}, confirm it uses the receiving path on ${domain} and preserves the existing security settings.`
     : `Review the receiving service ${inbox.service} on ${target.name} and preserve the route's security settings when moving it.`;
-  return { state: 'blocked', problem: [problem, next, 'Verify delivery through the app. Keep the source receiver available if a safe route change is unavailable.'].join(' ') + testHelp };
+  return { state: 'blocked', problem: [problem, next, 'Verify delivery through the app. Keep the source receiver available if a safe route change is unavailable.'].join(' ') };
 }

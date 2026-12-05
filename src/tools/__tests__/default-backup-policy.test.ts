@@ -70,25 +70,6 @@ describe('retained backup archives through the public status boundary', () => {
     return { project, result, data, store, before };
   }
 
-  it('keeps an implicitly desired daily archive out of removal warnings in status and ordinary planning', async () => {
-    const f = await fixture({ backups: { mode: 'daily' } });
-    expect(f.result.warnings?.filter(warning => warning.includes('Retaining backup storage'))).toEqual([]);
-    expect(f.data.backupCoverage.complete).toBe(false);
-    expect(f.data.backupReadiness.ready).toBe(false);
-    expect(f.before.spec!.spec.environments.production.storage).not.toHaveProperty('hypervibe-backups');
-    const plan = await new PlanService().plan(f.project, 'production', { includeEnvFile: false });
-    if ('error' in plan) throw new Error(plan.error);
-    expect(plan.warnings.filter(warning => warning.includes('Retaining backup storage'))).toEqual([]);
-    expect(plan.actions.some(action => action.resource.name === 'hypervibe-backups')).toBe(false);
-    const backupPlan = await new PlanService().plan(f.project, 'production', { includeEnvFile: false, scope: 'backups' });
-    if ('error' in backupPlan) throw new Error(backupPlan.error);
-    expect(backupPlan.warnings.filter(warning => warning.includes('Retaining backup storage'))).toEqual([]);
-    expect(backupPlan.actions.some(action => action.resource.name === 'hypervibe-backups'
-      && (action.type === 'destroy' || action.metadata?.operation === 'storageUnwire'))).toBe(false);
-    expect(f.store.get(f.project)).toEqual(f.before.spec);
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
   it('describes omitted intent as unmanaged and preserves retained history', async () => {
     const f = await fixture();
     expect(f.result.warnings).toContainEqual(expect.stringMatching(/Retaining backup storage .*not managed/));
@@ -100,19 +81,6 @@ describe('retained backup archives through the public status boundary', () => {
     const f = await fixture({ backups: { mode: 'disabled', reason: 'This environment is disposable' } });
     expect(f.result.warnings).toContainEqual(expect.stringMatching(/Retaining backup storage .*excluded/));
     expect(f.result.data).toMatchObject({ backupCoverage: { policy: { mode: 'disabled', source: 'explicit' } } });
-  });
-
-  it('retains an old archive when a different destination is explicitly selected', async () => {
-    const f = await fixture({ backups: { mode: 'daily', destination: 'archive' }, explicitDestination: true });
-    expect(f.result.warnings).toContainEqual(expect.stringMatching(/Retaining backup storage "hypervibe-backups".*not selected/));
-    expect(f.result.warnings?.some(warning => warning.includes('Retaining backup storage "archive"'))).toBe(false);
-  });
-
-  it('preserves the application-storage collision blocker and separate retained archive', async () => {
-    const f = await fixture({ backups: { mode: 'daily' }, collision: true });
-    expect(f.result.warnings).toContainEqual(expect.stringMatching(/Retaining backup storage "retained-history".*not selected/));
-    expect(JSON.stringify(f.result)).toContain('The default backup destination name is already used by application storage');
-    expect(f.before.spec!.spec.environments.production.storage?.['hypervibe-backups']).not.toHaveProperty('purpose');
   });
 
   it('does not turn a missing implicit archive into ordinary storage drift', async () => {

@@ -1,5 +1,3 @@
-import { POSTGRES_DATABASE_IDENTITY_SQL, parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
-import type { HostRestoreReview } from './gcp-host-restore-rehearsal.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { readGcpProjectLifecycle } from '../adapters/providers/gcp/gcp-project-removal.client.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
@@ -100,9 +98,8 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   const declaration = Object.hasOwn(spec.environments, name) ? spec.environments[name] : undefined;
   if ((!removing && !desired) || child.environment.projectId !== project.id || !owner || owner.projectId !== project.id || owner.id === child.environment.id
     || declaration?.database?.appAccess !== 'database-only' || !owner.platformBindings.projectId || declaration.database.hostEnvironment
-    || (binding?.database && !recorded && (removing || binding.database.placement || binding.database.moveTo || binding.database.move || binding.database.movedFrom || saved)) || (owner.platformBindings.engine as EngineBinding | undefined)?.database?.moveTo
-    || (owner.platformBindings.engine as EngineBinding | undefined)?.database?.movedFrom) {
-    return { blocked: 'Choose a fresh consumer and a dedicated database-only Cloud SQL host in this app. Existing databases and unfinished moves keep their current bindings.' };
+    || (binding?.database && !recorded)) {
+    return { blocked: 'Choose a fresh consumer and a dedicated database-only Cloud SQL host in this app. Existing databases keep their current bindings.' };
   }
   const ownerContext = await resolveEngineContext(ctx, project, spec, name);
   if ('blocked' in ownerContext) return ownerContext;
@@ -111,40 +108,6 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
     return { blocked: 'Choose a separate Google project and runtime identity for the consumer in the same region as its database host.' };
   }
   const observed = await observeDedicatedCloudSql(project, owner, declaration, ownerContext.adapter);
-  if (binding?.database && !recorded) {
-    // The requested declaration describes the future host. The persisted dedicated binding
-    // identifies the original instance; the declared consumer version is no evidence about it.
-    const source = await observeDedicatedCloudSql(project, child.environment, {
-      ...env, database: { provider: 'cloudsql', engine: 'postgres' },
-    }, child.adapter);
-    if (!source || !observed) return { blocked: 'Verify the owned dedicated source and destination Cloud SQL instances before rehearsing a database move.' };
-    const versions = `${child.environment.name} runs PostgreSQL ${source.majorVersion}; ${name} runs PostgreSQL ${observed.majorVersion}.`;
-    if (![source, observed].every(item => item.majorVersion >= 15 && item.majorVersion <= 18 && item.createdAt && Number.isFinite(Date.parse(item.createdAt)))
-      || (env.database?.version && env.database.version !== observed.majorVersion)) {
-      return { blocked: versions + ' The rehearsal needs verified instance creation times and PostgreSQL 15 through 18. The requested tenant version must match the host.' };
-    }
-    const unavailable = { blocked: versions + ' Verify the current source database login and identity before rehearsing its restore.' };
-    const sourceToken = await child.adapter.engineAccessToken();
-    const secret = engineSecretId(child.environment.name, ENGINE_DATABASE_URL_KEY);
-    const sourceLocation = source.database;
-    const hostLocation = observed.database;
-    const current = await observeDatabaseCredential(sourceToken, sourceLocation.gcpProjectId, secret, sourceLocation.instanceName, child.environment.id.toLowerCase());
-    if ('blocked' in current || !current.ready || !current.latestVersion || current.retirePending) return unavailable;
-    const value = await readSecretVersionValue(sourceToken, child.gcpProjectId, secret, current.latestVersion);
-    const login = value.state === 'present' && parseConnectionUrl(value.value);
-    if (!login || login.login !== current.login || login.connectionName !== sourceLocation.connectionName || login.databaseName !== sourceLocation.databaseName) return unavailable;
-    const auth = child.adapter.engineConnection();
-    const databaseIdentity = await withCloudSqlSession(JSON.parse(auth.credentials) as Record<string, unknown>, login.connectionName, login.login, login.password, login.databaseName,
-      async client => parsePostgresDatabaseIdentity((await client.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity), auth.operatorToken).catch(() => undefined);
-    if (!databaseIdentity) return unavailable;
-    const rehearsal: HostRestoreReview = {
-      source: { project: sourceLocation.gcpProjectId, instance: sourceLocation.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
-        databaseIdentity, secret, version: current.latestVersion },
-      host: { environment: owner.id, project: hostLocation.gcpProjectId, instance: hostLocation.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
-      runtime: child.runtimeServiceAccountEmail,
-    };
-    return { rehearsal };
-  }
   if (!observed || !observed.createdAt || !Number.isFinite(Date.parse(observed.createdAt)) || observed.majorVersion < 15
     || desired && env.database?.version && env.database.version !== observed.majorVersion) {
     return {
@@ -210,7 +173,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   const clientAccounts = [...new Set(Object.keys(env.services).map(key => accounts[key] ?? child.runtimeServiceAccountEmail))].sort();
   const receipt: HostReceipt = {
     identity, consumerProjectId: child.gcpProjectId, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail,
-    clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand: removing && saved ? saved.onDemand : onDemand
+    clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand: removing && saved ? saved.onDemand : onDemand,
   };
   if (saved && !isDeepStrictEqual(receipt, saved)) return { blocked: 'The hosted database has a different set of runtime identities or on-demand workers. Keep its recorded identities until the tenant is released.' };
   const accessTarget = {
@@ -223,7 +186,15 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   const ownerCloud = googleSharedDatabaseCloud({ token, credentials, operatorToken: auth.operatorToken });
   const attachment = { identity, administrator, ...(loginTarget.workerEmail && { workerLogin: iamDatabaseUser(loginTarget.workerEmail) }) };
   const cloud = (childCloud: SharedDatabaseCloud): SharedDatabaseCloud => ({
-    ...childCloud, listServers: ownerCloud.listServers, withSession: ownerCloud.withSession,
+    ...childCloud,
+    listServers: async projectId => {
+      if (projectId === identity.gcpProjectId) return ownerCloud.listServers(projectId);
+      return { state: 'unknown', reason: changed };
+    },
+    withSession: (target, work) => {
+      if (target.connectionName === location.connectionName) return ownerCloud.withSession(target, work);
+      throw new Error(changed);
+    },
     async setServerLogin(projectId, instanceName, user, password) {
       if (projectId !== identity.gcpProjectId || instanceName !== identity.instanceName || user !== administrator
         || await planHostLogins(loginTarget, token, engine, false) !== undefined) {
@@ -236,7 +207,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud };
 }
 
-export type ResolvedHost = Exclude<Awaited<ReturnType<typeof resolveDatabaseHost>>, undefined | { blocked: string } | { rehearsal: HostRestoreReview }>;
+export type ResolvedHost = Exclude<Awaited<ReturnType<typeof resolveDatabaseHost>>, undefined | { blocked: string }>;
 /** Reconcile host resources separately so failed or interrupted setup/release is reachable even without a tenant database. */
 export async function hostPrerequisite(host: ResolvedHost, childToken: string, removing: boolean, hasDatabase: boolean) {
   const { planDatabaseHostAccess } = await import('./gcp-database-host-access.js');

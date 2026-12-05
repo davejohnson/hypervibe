@@ -6,7 +6,6 @@ import { providerRegistry } from '../registry/provider.registry.js';
 import { bindingIdentityFingerprint, providerIdentityScopeMatches } from './binding-identity.js';
 import { resolveBackupTarget, type BackupPolicyContext } from './backup-policy.service.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from './recovery-source.js';
-import { hasPendingDatabaseInitialization } from '../plan/database-initialization.contract.js';
 import { databaseProvisionRecoveryDiagnosticSchema, type DatabaseProvisionRecoveryObservation } from '../ports/database-provision-recovery.port.js';
 
 export const DATABASE_SCOPE_BIND_OPERATION = 'databaseScopeBind';
@@ -58,7 +57,7 @@ export function currentDatabaseProvisionRecoveryComponent(context: BackupPolicyC
   if (candidates.length !== 1) return undefined;
   const component = candidates[0];
   if (component.bindings.provider !== context.spec.database.provider || component.bindings.provisioningIncomplete !== true
-    || component.bindings.retainedCleanup === true || hasPendingDatabaseInitialization(component.bindings)) return undefined;
+    || component.bindings.retainedCleanup === true) return undefined;
   return component;
 }
 

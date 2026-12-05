@@ -70,9 +70,11 @@ Before a backup mutation, persist its exact scoped source and unique operation i
 
 ## DG-107
 
-Recurring recovery programs require exact source and destination identities and a pinned helper artifact. The cloud bucket program records the files in each successful daily copy and exposes its latest backup on demand. The managed GitHub workflow for tested restores runs its restore during the daily backup and reports the result in GitHub Actions. Health checks between runs are on demand.
-
-Keep schedule, retained-point and restore evidence separate. Backup setup and health are independent of ordinary rollout admission; report prerequisite-only backup applies as pending and skipped backup work as skipped, never complete. Ordinary repository publication preserves accepted backup programs and never creates, updates or retires them, even if a new program is ready. Explicit `scope="backups"` selects only the requested environment's program independently of the canonical repository environment; it must not publish unrelated repository policy or another environment's backup files. Validate that scope and exact file authority again when loading the persisted plan. Program retirement needs an explicitly disabled declaration and a separate backup-scoped review; it never deletes provider snapshots or retained recovery data. Re-observe native source identity in scheduled consumers as well as local planning. A selected resource ID does not attenuate a credential: require provider-proven credential scope before private-worker handoff. Write completion last, attest provider cleanup separately, and require complete sets for retention and recovery health. A database/files set must verify the restored database's references against retained file bytes; successful independent copies do not establish application consistency.
+Prefer native cloud backups and native cloud alarms over Hypervibe-managed
+GitHub Actions cron workflows. Never generate recurring GitHub Actions polling
+schedules to watch backups, alarms or other workflows; check backup freshness
+and runtime health on demand through `hv_status` and `hv_health`. Keep backup
+setup and health independent of ordinary rollout admission.
 
 ## DG-108
 

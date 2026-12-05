@@ -51,9 +51,11 @@ export async function readPublishedSetup(root: string) {
 }
 
 export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
-  { published, localReleaseExport, ownWrites }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean;
+  { published, localReleaseExport, ownWrites, moveHint }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean;
     /** Files this command, or the command that started it, wrote itself after the checkout was found published and clean. Workflows are never among them. */
-    ownWrites?: (admitted: { repository: string; commit: string }) => { bindings?: boolean; spec?: boolean } } = {}): Promise<ProductionSource> {
+    ownWrites?: (admitted: { repository: string; commit: string }) => { bindings?: boolean; spec?: boolean };
+    /** Say how a move continues, when the only unpublished file is the one a move writes. */
+    moveHint?: boolean } = {}): Promise<ProductionSource> {
   const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
   const repository = repositoryIdentity(detectGitRemoteUrl(root));
   if (!repository || !defaultCommit || !defaultBranch || spec?.project !== project || !spec.environments[environment]) {
@@ -82,7 +84,9 @@ export async function verifyProductionCheckout(root: string, project: string, en
   const own = changes.ok && changes.out ? ownWrites?.({ repository, commit }) : undefined;
   const written = (line: string) => (own?.bindings && line.trim() === 'M .hypervibe/bindings.json') || (own?.spec && line.trim() === 'M .hypervibe/spec.json');
   if (!changes.ok || changes.out && !(changes.out === 'M .hypervibe/bindings.json' && localReleaseExport?.(commit)) && !changes.out.split('\n').every(written)) {
-    throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.`);
+    const move = moveHint && changes.ok && changes.out.trim() === 'M .hypervibe/bindings.json'
+      ? ' If a move between environments wrote these records, continue it with hv_migrate and the same planId instead: it accepts the records it wrote itself.' : '';
+    throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.${move}`);
   }
   return { repository, environment, branch, commit };
 }

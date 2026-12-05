@@ -41,15 +41,102 @@ provider mock is not proof of the user's outcome.
 
 ## Who we build and write for
 
-Our primary customer is a **vibe coder**: someone building an app with a coding
-agent who knows the outcome they want but may have no cloud administration or
-DevOps experience. Respect their judgment. Make the decision understandable
-without making them learn our implementation.
+Hypervibe exists to make cloud infrastructure **boring and easy** for people
+who might otherwise manage a Railway account by hand (and contend with its
+outages, security incidents and ad-hoc setup) but have no interest in learning
+raw GCP, AWS, Azure or OpenTofu.
 
-The app builder, person paying for hosting, cloud administrator and person
-providing a secret may be different people. Address whoever takes the current
-action. Keep exact permissions available to administrators without making every
-app owner learn those details.
+We design and prioritize every feature around **two primary personas** and
+**one secondary actor** on the other side of client handoffs:
+
+### 1. Solo Vibe Coder
+- **Who:** An individual building fun projects, tools or early MVPs with a
+  coding agent. Low user count, no DevOps interest, wants infrastructure to
+  disappear into the background while staying powerful enough to grow.
+- **Priorities:** Cheap by default (scale-to-zero or economical capacity, no
+  surprise bills), one-breath deployment (web + Postgres + uploads + worker/cron
+  + custom domain + deploy on push), effortless rollback, and clean teardown
+  that actually stops all charges.
+- **Dealbreakers:** Multi-round setup ceremonies for routine choices, exposing
+  database placement or connection-cap tuning, leftover billed resources after
+  teardown, or copying tokens across cloud dashboards.
+
+### 2. Consulting CTO Vibe Coder
+- **Who:** A technical builder or fractional CTO helping friends, startups or
+  companies build real apps with real users and revenue, setting up the
+  infrastructure and guardrails so non-technical owners can keep vibing with
+  confidence.
+- **Priorities:** Clean client isolation (each client owns their cloud account
+  and pays their own bill), real guardrails (isolated staging/production,
+  least-privilege identities, secret scoping, backups and tested restores,
+  rollback, spend visibility, exact approval boundaries), multi-computer and
+  teammate continuity via committed repo state, and boring migrations off
+  Railway with minimal downtime and zero data loss. Less price-sensitive than a
+  solo builder; reliability and blast-radius isolation beat saving a few dollars
+  per month.
+- **Dealbreakers:** Sharing production infrastructure with staging to save a
+  few dollars, single-laptop state, fragile bespoke migration choreography, or
+  offline-only claims that fail on a real client account.
+
+### Secondary actor: Non-Technical Client / App Owner
+- **Who:** The person on the receiving end of a Consulting CTO's setup who holds
+  the billing account, approves spending or access in the browser, pastes
+  external API keys privately, checks status and costs, and may vibe small
+  feature changes inside the guardrails.
+- **Priorities:** Plain-language decisions ("this adds a database for ~$12/mo"),
+  one obvious action, zero IAM or OpenTofu jargon, and hard safety rails that
+  prevent accidentally breaking production or leaking secrets.
+
+Respect every actor's judgment. Address whoever takes the current action, and
+keep exact permissions available to administrators without making every app
+owner learn those details.
+
+### Product decisions and scope gates
+
+Every product manager and engineering agent must check proposed work against
+these gates before designing or writing code:
+
+1. **Persona fit:** Every new feature, `hv_plan` scope, spec field or workflow
+   must directly serve the **Solo Vibe Coder**, the **Consulting CTO Vibe
+   Coder**, or the **Client handoff boundary**. Common app building blocks that
+   help real apps ship safely (such as managed bot protection like reCAPTCHA or
+   Turnstile) belong when they stay simple and reusable; bespoke single-app
+   workflows (such as disposable staging signup-test mail receivers) do not.
+2. **Boringness and complexity budget:** Every new `hv_plan` scope, user-facing
+   flag or paragraph added to [the customer skill](../../skills/hypervibe/SKILL.md)
+   is a complexity tax on both users and agents. Prefer automating, simplifying
+   or removing steps over adding special-case modes.
+3. **Live proof before expansion:** Prioritize proving the core
+   [common cloud user journey](user-journey.md) against live cloud accounts over
+   adding niche offline-verified features. Offline unit coverage is not user
+   value.
+4. **Keep solo and consulting defaults clean:** Optimize solo paths for low cost
+   and zero routine choices, and consulting paths for isolation, auditability
+   and reversibility. Do not blur the two into fragile hybrids (such as sharing
+   a production database server with staging across projects to save a few
+   dollars).
+5. **Cloud parity over single-cloud snowflakes:** Before building a complex
+   single-cloud workaround, check whether the problem is solved natively on
+   other clouds or through a cleaner shared default.
+6. **No polling crons or meta-watchdogs:** Never generate a recurring workflow
+   or cron job to poll cloud health, alarms or backups, and never create a
+   watchdog to check another watchdog. Rely on native cloud features (native
+   backups, native alarms, native budgets) and read their status on demand when
+   asked (`hv_status`, `hv_health`).
+7. **Simple failure recovery by default:** This is a general engineering rule
+   across every command, adapter and provider—not limited to any single tool or
+   engine. When a network or provider call fails or its response is lost, stop
+   honestly, say the outcome is unconfirmed, and let the next normal read or
+   plan observe current live state (for example, OpenTofu refresh or re-running
+   `hv_plan`). Do not invent custom SQLite attempt journals, two-phase
+   `submitted`/`created` state machines, attempt tokens or dedicated
+   reconciliation `hv_plan` scopes for routine provider writes. Reserve
+   persisted attempt journals strictly for genuinely non-idempotent financial
+   purchases or one-time irreplaceable secret handoffs. If defensive recovery
+   plumbing would be larger or more complex than the feature itself, stop and
+   simplify the design instead.
+
+### Experience and writing principles
 
 Apply these principles to pages, browser handoffs, emails, notifications, chat,
 CLI/MCP explanations, approvals and errors:
@@ -60,7 +147,8 @@ CLI/MCP explanations, approvals and errors:
   person is finished.
 - **Have the agent do routine work.** Infer safe defaults from the repository,
   reuse verified access within its authorized scope and ask only for information
-  or consent the person must supply. Missing automation is a product gap.
+  or consent the person must supply. Missing routine automation within our
+  persona scope is a product gap.
   Return the app’s status promptly when an optional service such as billing is slow.
 - **Use familiar words and focused choices.** Say “app's API key” instead of
   “credential request.” Give each step one primary action. Put IDs, exact IAM

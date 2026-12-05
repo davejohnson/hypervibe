@@ -143,11 +143,7 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment' | 'externalInboxMx'>): { title: string; effect?: string; more?: string[] } {
-  // Mail destinations can contain long hexadecimal labels. Show the exact reviewed URL.
-  if (report?.externalInboxMx && action.reason) {
-    return { title: report.externalInboxMx === 'recover' ? 'Save the MX receipt for ' + action.name : actionLabel(action), effect: action.reason };
-  }
+export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment'>): { title: string; effect?: string; more?: string[] } {
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
   const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'

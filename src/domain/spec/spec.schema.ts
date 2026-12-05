@@ -1,10 +1,10 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { turnstileSpecSchema } from './turnstile.js';
-import { repositoryEnvironment } from './repository-environment.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
-import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
@@ -223,26 +223,6 @@ const databaseBackupPolicySchema = z.object({
   }
 });
 
-const databaseRestoreDrillSchema = z.object({
-  /** Managed GitHub Actions schedule for the isolated restore verification. */
-  schedule: githubScheduleSpecSchema,
-  /** Existing repository secret containing a minimal-role GCP service-account JSON key. */
-  credentialsSecret: z.string().regex(
-    /^[A-Z_][A-Z0-9_]*$/,
-    'restore-drill credentialsSecret must be a valid uppercase GitHub Actions secret name'
-  ).default('HYPERVIBE_CLOUDSQL_DRILL_CREDENTIALS'),
-  /** One read-only SQL statement executed against the restored temporary instance. */
-  verificationQuery: z.string().min(1).max(4096)
-    .refine((value) => !value.includes('${{'), 'verificationQuery cannot contain GitHub expression interpolation')
-    .refine((value) => /^(select|with)\b/i.test(value.trim()), 'verificationQuery must begin with SELECT or WITH')
-    .refine((value) => !value.trim().replace(/;\s*$/, '').includes(';'), 'verificationQuery must contain one SQL statement')
-    .default('SELECT 1'),
-  /** Restore far enough behind now that the PITR log has reached durable storage. */
-  restoreLagMinutes: z.number().int().min(5).max(1440).default(5),
-  /** Failed labeled drill instances remain inspectable until a later run collects them. */
-  retainFailedInstanceDays: z.number().int().min(1).max(14).default(3),
-}).strict();
-
 const databaseResilienceSchema = z.object({
   /** Named one-use provider snapshot; removing intent never deletes its backup. */
   checkpoint: z.object({
@@ -260,13 +240,13 @@ const databaseResilienceSchema = z.object({
       tier: z.string().min(1).optional(),
     }).strict()
   ).optional(),
-  /** Scheduled restore into an isolated temporary instance, followed by SQL verification. */
-  restoreDrill: databaseRestoreDrillSchema.optional(),
+  /** Removed: scheduled GitHub Actions restore drills. Use database.automatedBackups and database.restoreCopy. */
+  restoreDrill: z.unknown().optional(),
 }).strict().superRefine((resilience, ctx) => {
-  if (resilience.restoreDrill && !resilience.backups) {
+  if (resilience.restoreDrill !== undefined) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'restoreDrill requires a declared backups policy with point-in-time recovery',
+      message: 'Scheduled database restoreDrill workflows were removed. Use database.automatedBackups: true and database.restoreCopy for native cloud backups and restores, and delete any .github/workflows/hypervibe-restore-drill-*.yml files.',
       path: ['restoreDrill'],
     });
   }
@@ -307,8 +287,8 @@ export const databaseSpecSchema = z.object({
   resilience: databaseResilienceSchema.optional(),
   /** Keep provider-managed connection aliases tied to its existing issuer password. */
   credentialAliases: z.object({ mode: z.literal('issuer-references') }).strict().optional(),
-  /** One-use destructive initialization of empty persistence on an exact existing database. */
-  freshInitialization: databaseFreshInitializationIntentSchema.optional(),
+  /** Removed: accepted transiently so spec validation emits an upgrade message. */
+  freshInitialization: z.unknown().optional(),
   /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
   passwordGeneration: z.number().int().positive().optional(),
   /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
@@ -1725,26 +1705,19 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     monthlyAmount: z.number().int().positive().max(1_000_000_000),
     ownerEmail: z.email().max(254).refine(value => !/[{}]/.test(value)),
   }).strict().optional(),
-  /** A scheduled, read-only observer for this environment on the repository's default branch. */
-  runtimeObservation: z.object({
-    hostedReview: z.boolean().optional(),
-    intervalMinutes: z.union([z.literal(5), z.literal(10), z.literal(15), z.literal(30)]).optional(),
-    branch: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9._/-]*$/).refine(branch => !branch.includes('..') && !branch.endsWith('/')),
-  }).strict().optional(),
+  /** Removed: scheduled GitHub Actions runtime observation. Use `alarms: true` for native cloud alarms. */
+  runtimeObservation: z.unknown().optional(),
   /**
    * Cloud alarms and a dashboard for this environment's services, database and storage. They notify nobody: their
-   * state is read on demand by hv_status. No GitHub repository is needed, unlike runtimeObservation, which adds a
-   * scheduled job that reads the environment and includes these alarms.
+   * state is read on demand by hv_status. No GitHub repository or cron workflow is needed.
    */
   alarms: z.boolean().optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),
-      destination: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/).optional(),
-      /** Published Hypervibe helper artifact; a mutable tag cannot authorize recovery work. */
-      runnerImage: z.string().regex(/^[^@\s]+@sha256:[a-f0-9]{64}$/).optional(),
-      fileReferenceQueries: z.array(z.object({ storageName: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),
-        query: z.string().trim().min(1).max(16000) }).strict()).max(32).optional(),
+      destination: z.unknown().optional(),
+      runnerImage: z.unknown().optional(),
+      fileReferenceQueries: z.unknown().optional(),
     }).strict(),
     z.object({
       mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500),
@@ -1758,6 +1731,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   domain: z.string().min(1).optional(),
   /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
   domainService: z.string().trim().min(1).optional(),
+  /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
+  googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
@@ -1766,11 +1741,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Route this hostname through its owned Cloudflare Worker to a verified service in a separate environment. */
   domainTarget: z.object({ environment: z.string().min(1), service: z.string().min(1) }).strict().optional(),
   /** Continue serving a previously forwarded hostname on its existing Cloudflare Worker. */
-  /** A dedicated new test-mail hostname using an existing environment's DNS and SendGrid authorization. */
-  inboundTestEmail: z.object({
-    hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1),
-    path: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/, 'Enter an absolute callback path without query parameters.'),
-  }).strict().optional(),
+  /** Removed disposable staging test-inbox desired state; kept only to explain removal. */
+  inboundTestEmail: z.unknown().optional(),
   edgeDomain: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1) }).strict().optional(),
   /** One-time custom-domain replacement revision. A new value plans a confirmation-gated provider delete/recreate. */
   domainRecreateRevision: z.string().min(1).max(100).optional(),
@@ -1897,24 +1869,19 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
         message: 'Traffic switching requires a domainTarget, a Cloudflare-proxied domain, and enabled application maintenance. Explicit DNS intent must enable its Cloudflare proxy. Keep the original app paused while routing to its replacement.' });
     }
   }
-  const databaseBootstrap = environment.database?.freshInitialization?.bootstrap;
-  if (databaseBootstrap && !Object.hasOwn(environment.services, databaseBootstrap.service)) {
-    ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization', 'bootstrap', 'service'],
-      message: 'Database bootstrap requires an explicitly declared application service.' });
+  if (environment.database?.freshInitialization !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization'],
+      message: 'database.freshInitialization has been removed. To initialize or replace a database, provision a fresh database or use database.releaseCommand / hv_migrate.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
   }
   if (environment.backups?.mode === 'daily') {
-    const destination = environment.backups.destination;
-    if (destination && environment.storage?.[destination]?.purpose !== 'backup') ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['backups', 'destination'], message: 'The backup destination must name separate storage declared with purpose="backup".' });
-    const seen = new Set<string>();
-    for (const [index, reference] of (environment.backups.fileReferenceQueries ?? []).entries()) {
-      if (seen.has(reference.storageName) || !environment.database || !environment.storage?.[reference.storageName]
-        || environment.storage[reference.storageName].purpose === 'backup') ctx.addIssue({ code: z.ZodIssueCode.custom,
-        path: ['backups', 'fileReferenceQueries', index], message: 'Each file reference query requires a database and a unique application storage source.' });
-      seen.add(reference.storageName);
+    for (const field of ['destination', 'runnerImage', 'fileReferenceQueries'] as const) {
+      if (environment.backups[field] !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['backups', field],
+          message: `The legacy GitHub Actions backup runner (backups.${field}) was removed. Use native database.automatedBackups: true and storage.<name>.automatedBackups: true, and delete any .github/workflows/hypervibe-backup-*.yml and .hypervibe/backups-*.json files.` });
+      }
     }
   }
   if (environment.autofix !== undefined) {
@@ -2382,11 +2349,15 @@ export const projectSpecFieldsSchema = z.object({
   gitRemoteUrl: z.string().min(1).optional(),
   primaryEnvironment: z.string().min(1).optional(),
   environmentNames: z.record(z.string().min(1), z.string().regex(/^[a-z][a-z0-9-]{0,62}$/)).optional(),
+  /** USD per modeled month for optional Google frontends across this app. */
+  googleRoutingBudgetUsd: z.number().nonnegative().finite().optional(),
   databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
   projectCare: z.object({
-    runtimeObservation: z.boolean(),
+    alarms: z.boolean().optional(),
+    /** @deprecated Accepted for compatibility with older specs; no scheduled GitHub observer is created. */
+    runtimeObservation: z.boolean().optional(),
     backups: z.boolean(),
-    /** Retry branch discovery on the next spec write for these new environments. */
+    /** @deprecated Ignored; cleared on spec write. */
     pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
   }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
@@ -2413,6 +2384,8 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     }
     usedNames.add(name);
   }
+  const routingProblem = googleRoutingBudgetProblem(spec);
+  if (routingProblem) ctx.addIssue({ code: 'custom', path: ['googleRoutingBudgetUsd'], message: routingProblem });
   if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }
@@ -2489,10 +2462,9 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'server'],
         message: 'Per-environment server settings belong to a dedicated database on the selected provider. Configure shared servers in databaseServers.' });
     }
-    if (env.runtimeObservation && (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(environmentName)
-      || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider))) {
+    if (env.runtimeObservation !== undefined) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'runtimeObservation'],
-        message: 'Runtime monitoring requires Cloud Run, AWS or Azure and a lowercase environment name using letters, digits and hyphens.' });
+        message: 'Scheduled runtime observation (runtimeObservation) was removed. Use alarms: true for native cloud alarms and dashboards read on demand by hv_status, and delete any .github/workflows/hypervibe-observe-*.yml workflow files.' });
     }
   }
   for (const [key, slot] of Object.entries(spec.secrets)) for (const [index, check] of (slot.credential?.verification ?? []).entries()) {
@@ -2532,20 +2504,26 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
     }
-    if (environment.inboundTestEmail) {
-      const { hostname, service, fromEnvironment } = environment.inboundTestEmail;
-      const owner = spec.environments[fromEnvironment];
+    if (environment.googleHttpsLoadBalancer) {
+      const { hostname, service, dns } = environment.googleHttpsLoadBalancer;
       const web = environment.services[service];
-      const conflicts = Object.entries(spec.environments).some(([name, candidate]) =>
-        candidate.domain?.toLowerCase() === hostname || candidate.email.inbound?.hostname.toLowerCase() === hostname
-        || candidate.edgeDomain?.hostname === hostname || candidate.domains?.some(extra => extra.domain === hostname)
-        || name !== environmentName && candidate.inboundTestEmail?.hostname === hostname);
-      if (environment.production !== false || environment.hosting.provider !== 'cloudrun' || !web || web.workloadKind !== 'web'
-        || web.public === false || environmentName === fromEnvironment || conflicts
-        || owner?.domain && (owner.dns?.provider !== 'cloudflare' || !owner.email.enabled || !hostname.endsWith(`.${owner.domain.toLowerCase().replace(/\.$/, '')}`))) {
-        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
-          message: 'Choose an unused subdomain of a separate email-enabled Cloudflare domain owner and a public nonproduction Cloud Run web service.' });
+      const conflict = Object.entries(spec.environments).some(([name, other]) =>
+        (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)
+          || other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname))
+        || (name === environmentName && other.domains?.some(alias => alias.domain === hostname
+          && (alias.service !== service || !isDeepStrictEqual(alias.dns, dns))))
+        || (name === environmentName && other.domain === hostname));
+      if (environment.hosting.provider !== 'cloudrun' || !web || web.public === false || web.workloadKind !== 'web'
+        || !dnsHostnameBelongsToZone(hostname, dns.zone.name) || dns.policy?.proxy === 'on' || conflict
+        || dns.policy?.tls === 'disabled' || dns.policy?.exposure === 'private' || environment.domainProxy
+        || environment.edgeDomain?.hostname === hostname) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'googleHttpsLoadBalancer'],
+          message: 'Choose one public Cloud Run service and its DNS-only hostname in the selected zone. The hostname can have only one Google frontend.' });
       }
+    }
+    if (environment.inboundTestEmail !== undefined) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
+        message: 'inboundTestEmail (disposable staging test inbox) is no longer managed by Hypervibe. Remove inboundTestEmail from the spec.' });
     }
     if (environment.edgeDomain) {
       const { hostname, service, fromEnvironment } = environment.edgeDomain;
@@ -2777,33 +2755,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       message: `github.canonicalEnvironment targets unknown environment "${spec.github.canonicalEnvironment}"`,
       path: ['github', 'canonicalEnvironment'],
     });
-  }
-  const restoreDrillEnvironments = Object.entries(spec.environments)
-    .filter(([, environment]) => Boolean(environment.database?.resilience?.restoreDrill))
-    .map(([environmentName]) => environmentName);
-  if (restoreDrillEnvironments.length > 0 && (!spec.github || spec.github.enabled === false)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'database restoreDrill requires enabled top-level github desired state for its managed scheduled workflow',
-      path: ['github'],
-    });
-  }
-  if (restoreDrillEnvironments.length > 1) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'the first restore-drill slice supports one canonical environment per repository',
-      path: ['environments'],
-    });
-  }
-  if (restoreDrillEnvironments.length === 1) {
-    const canonicalEnvironment = repositoryEnvironment(spec);
-    if (restoreDrillEnvironments[0] !== canonicalEnvironment) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `database restoreDrill must target the GitHub canonical environment "${canonicalEnvironment}" in the first slice`,
-        path: ['environments', restoreDrillEnvironments[0], 'database', 'resilience', 'restoreDrill'],
-      });
-    }
   }
   const deliveryEventOwners = Object.entries(spec.environments)
     .filter(([, environment]) => Boolean(environment.email.deliveryEvents))

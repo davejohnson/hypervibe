@@ -1,7 +1,4 @@
-import { retirementLocks, retirementReview } from '../domain/plan/test-inbound-retirement.js';
-import { browserApprovedRunActions } from './browser-approved-run.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
-import { testInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { CommandContext } from './context.js';
@@ -39,8 +36,6 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
   }
   const document: PlanRunDocument = {
     kind: 'hv_plan', scope: 'dns-engine', environmentName: params.environmentName, specRevision: params.specRevision,
-    ...(params.source?.kind === 'test-inbound-email' && { lockEnvironmentIds: [testInboundReview.parse(params.source.review).sourceId] }),
-    ...(params.source?.kind === 'test-inbound-retirement' && { lockEnvironmentIds: retirementLocks(retirementReview.parse(params.source.review)) }),
     ...(params.source?.kind === 'domain-handoff' && !['release','direct','restore-worker'].includes(String(params.source.stage)) && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
     observedFingerprint: null, actions: params.prepared.actions,
     dns: { descriptor: params.prepared.descriptor, ...(params.source ? { source: params.source } : {}) },
@@ -328,23 +323,13 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
   const descriptor = loaded.document.dns?.descriptor;
   const environmentName = loaded.document.environmentName;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, environmentName);
-  const savedSource = loaded.document.dns?.source;
-  const retiring = savedSource?.kind === 'test-inbound-retirement' && retirementReview.safeParse(savedSource.review).data?.delivery === 'discard';
-  const spec = params.spec.environments[environmentName] ?? (environment && retiring
-    ? (await import('./test-inbound-retirement.js')).retiredInboxEnvironment(environment)?.spec : undefined);
+  const spec = params.spec.environments[environmentName];
   if (loaded.document.scope !== 'dns-engine' || !descriptor || !environment || !spec
     || loaded.run.projectId !== params.project.id || loaded.run.environmentId !== environment.id
     || descriptor.state.projectId !== params.project.id || descriptor.state.environmentId !== dnsEngineState(environment, descriptor.zone.provider, descriptor.owner).environmentId) {
     return { kind: 'blocked', reason: 'The saved DNS plan does not match this project and environment. Run hv_plan again.' };
   }
   const source = loaded.document.dns?.source;
-  if ((descriptor.owner === 'test-inbound-email') !== (source?.kind === 'test-inbound-email' || source?.kind === 'test-inbound-retirement')) {
-    return { kind: 'blocked', reason: 'A dedicated test inbox DNS plan requires its exact recorded source.' };
-  }
-  if (source?.kind === 'test-inbound-email' && source.routeProvenance === 'externally_observed'
-    && !isDeepStrictEqual(browserApprovedRunActions(loaded.run, params.project.id), loaded.document.actions.map(action => action.id))) {
-    return { kind: 'blocked', reviewPlanId: loaded.run.id, reason: 'Open the saved MX review and approve using this externally managed SendGrid route.' };
-  }
   if (source?.kind === 'hosting-domain') {
     const adapterResult = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, params.project);
     if (!adapterResult.success || !adapterResult.adapter?.observe) return { kind: 'blocked', reason: 'The hosting attachment cannot be re-observed before DNS apply.' };
@@ -378,13 +363,16 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
     const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
-  } else if (source && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email' && source.kind !== 'test-inbound-retirement') {
+  } else if (source && source.kind !== 'google-https-frontend' && source.kind !== 'cloud-domain') {
     const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
     const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
     if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
   } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
   const checkSource = async () => {
-    if (source.kind === 'gcp-domain' && (source.forwarded || source.retainedAlias)) {
+    if (source.kind === 'google-https-frontend') {
+      const { checkGoogleHttpsDns } = await import('./google-https-route.js');
+      await checkGoogleHttpsDns(ctx, { ...params, environmentName }, descriptor, source);
+    } else if (source.kind === 'gcp-domain' && (source.forwarded || source.retainedAlias)) {
       const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
       const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
       if (!verification.ready) throw new Error(verification.reason ?? 'The reviewed hostname or its Google mapping changed.');
@@ -394,15 +382,6 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       const { verifyCloudDomainDns } = await import('./cloud-domain.js');
       const issue = await verifyCloudDomainDns(ctx, { ...params, environmentName }, descriptor, source, cloudEngineFor(params.spec, environmentName)?.observeDomain);
       if (issue) throw new Error(issue);
-    }
-    if (source.kind === 'test-inbound-retirement') {
-      const { verifyRetiringMx } = await import('./test-inbound-retirement.js');
-      await verifyRetiringMx(ctx, { ...params, environmentName }, source, descriptor);
-    }
-    if (source.kind === 'test-inbound-email') {
-      const { verifyTestInboundMx } = await import('./test-inbound-email.js');
-      try { await verifyTestInboundMx(ctx, { ...params, environmentName }, source, descriptor); }
-      catch { throw new Error('The SendGrid route, Google service or exact Cloudflare MX no longer matches this review or could not be verified. Run the test inbox plan again.'); }
     }
     if (source.kind === 'domain-handoff') {
       const { verifyHandoffDnsSource } = await import('./domain-handoff.js');
@@ -421,11 +400,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
     },
     segmentHandler: async (segment, members) => {
       await checkSource();
-      const result = await executeDnsEngineSegment({ ctx, project: params.project, environment, descriptor, segment, members });
-      if (source.kind === 'test-inbound-email' && source.routeProvenance === 'externally_observed' && result.diagnostics.length) {
-        return { ...result, diagnostics: ['Run the test inbox plan again to check the exact MX and the saved DNS attempt.'] };
-      }
-      return result;
+      return executeDnsEngineSegment({ ctx, project: params.project, environment, descriptor, segment, members });
     },
   });
   const executed = result.success && loaded.document.actions.some(action => action.type !== 'noop');

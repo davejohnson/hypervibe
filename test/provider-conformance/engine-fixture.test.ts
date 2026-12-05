@@ -21,6 +21,10 @@ function azure(answers: Record<string, Array<{ status: number; body: unknown }>>
 }
 
 describe('engine fixture desired state', () => {
+  it('declares the disposable Google database removable from the first plan', () => {
+    expect(engineFixtureEnvironment('gcp', 'create', 'us-central1').database).toMatchObject({ deletionProtection: false });
+  });
+
   it.each([['aws', awsEngineProblems], ['azure', azureEngineProblems]] as const)('is a testing environment the %s planner admits', (cloud, problems) => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'fixture', environments: { 'fx-0a1b2c3d': engineFixtureEnvironment(cloud, 'create', cloud === 'aws' ? 'us-east-1' : 'eastus2') } });
     expect(problems(spec, 'fx-0a1b2c3d')).toEqual([]);

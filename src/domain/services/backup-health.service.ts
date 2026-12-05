@@ -2,9 +2,6 @@ import { z } from 'zod';
 import type { RecoverySourceIdentity } from '../ports/recovery-source.port.js';
 import { observeBackupPolicy, resolveBackupTarget, type BackupPolicyContext, type BackupResource } from './backup-policy.service.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentityMatches, recoverySourceIdentitySchema } from './recovery-source.js';
-import { managedRecoverySource, observeManagedBackupProgram } from './managed-backup-policy.service.js';
-import { openRecoveryStorage } from './managed-backup-target.service.js';
-import { observeManagedRecoverySet } from './recovery-set-health.service.js';
 
 export type BackupHealthState = 'verified' | 'missing' | 'stale' | 'unknown' | 'unsupported';
 export interface BackupResourceHealth {
@@ -79,35 +76,8 @@ export async function observeBackupHealth(context: BackupPolicyContext): Promise
   const coverage = await observeBackupPolicy(context);
   if (coverage.policy.mode === 'disabled') return { observedAt: now.toISOString(), resources: [] };
   const resources: BackupResourceHealth[] = [];
-  let managed: Awaited<ReturnType<typeof observeManagedBackupProgram>> | undefined;
-  let retained: Awaited<ReturnType<typeof observeManagedRecoverySet>> | undefined;
-  if (context.spec.backups?.mode === 'daily' && context.spec.backups.runnerImage && context.environment) {
-    managed = await observeManagedBackupProgram(context);
-    if (managed.state === 'ready') {
-      let archive: Awaited<ReturnType<typeof openRecoveryStorage>> | undefined;
-      try {
-        const destination = managed.target.destination.identity;
-        const adapter = await context.adapterFactory.getStorageOperations(destination.provider, context.project, { environment: context.environment, hosting: context.spec.hosting });
-        if (!adapter.success || !adapter.adapter) throw new Error('Unavailable archive');
-        archive = await openRecoveryStorage(adapter.adapter, context.environment, destination);
-        retained = await observeManagedRecoverySet({ target: managed.target, archive, now });
-      } catch { /* An unknown archive never certifies recovery readiness. */ }
-      finally { archive?.destroy(); }
-    }
-  }
   for (const item of coverage.resources) {
     const fallback: BackupResourceHealth = { resource: item.resource, state: 'unknown', reason: 'The current backup source identity is unverified.' };
-    const managedSource = managed?.state === 'ready' ? managedRecoverySource(managed.target, item.resource) : undefined;
-    if (managedSource) {
-      const manifest = retained?.status !== 'unknown' ? retained?.manifest : undefined;
-      const proof = item.resource.kind === 'database' ? manifest?.database : manifest?.objects.find(object => object.name === item.resource.name);
-      if (!manifest || !proof) { resources.push({ ...fallback, state: retained?.status === 'unhealthy' ? 'missing' : 'unknown', reason: 'A completed retained recovery set and execution cleanup could not be verified.' }); continue; }
-      resources.push(evaluateRecoveryHealth(item.resource, managedSource, { state: 'complete', source: managedSource,
-        recoveryPointId: manifest.setId, dataTime: manifest.dataTime, completedAt: manifest.completedAt,
-        restore: { state: 'verified', source: managedSource, recoveryPointId: manifest.setId, verifiedAt: proof.restoreVerifiedAt,
-          isolationVerified: true, cleanupVerified: true } }, now));
-      continue;
-    }
     if (item.observation?.state !== 'known') { resources.push(fallback); continue; }
     const target = await resolveBackupTarget(context, item.resource);
     if (target.state !== 'ready' || !target.observeRecovery) {

@@ -252,7 +252,7 @@ govern ongoing backups. Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
-For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. If the Google environment declares a replacement disposable inbox, use `hv_plan scope="test-inbound-email"` there. Switch the actual test consumers and verify that a message sent through each changed workflow reaches the Google app. Other senders may still use the old mailbox. Keep its receiver available until its route has moved or been deliberately retired through a separately supported operation. Hypervibe's test inbox plan creates a new route and MX only. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
+For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
 
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
@@ -296,8 +296,6 @@ rights. To apply that policy to an existing dedicated instance, set the field
 with `hv_spec`, then review and confirm `database-access:postgres` in the
 environment's plan. The change preserves the active password and removes
 public access to the app database. An on-demand worker keeps its read access.
-Moving a restricted dedicated database onto the shared server is currently
-blocked because the move cannot preserve its explicit connection grants.
 
 An app whose environments use `database.placement: "app"` on Google Cloud shares
 one database server. Tearing down an environment removes only its own database;
@@ -308,42 +306,27 @@ same `hv_plan` again and delete), each confirmed by the user, and is refused
 while any environment still has a database on the server. Offer it when a
 result says the server is still running and billed; never delete it another way.
 
+That server has one PostgreSQL version for all of the app's environments. When
+an environment on it needs a newer one (for example to receive a database moved
+from another host), set that `database.version` with `hv_spec`; the next
+`hv_plan` shows one step that upgrades the whole server in place. Tell the user
+which environments it names, that they are unavailable for up to an hour
+(about 45 minutes on the smallest server), and that it cannot be undone, and apply it only with their
+confirmation. Never give one environment a server of its own just to get a
+different version: environments on different versions stop testing the same
+database.
+
 Each environment's database on that server accepts 5 connections at once unless
 its setup says otherwise. An app with a web service plus a worker or scheduled
 jobs usually needs more: "too many connections" in its logs means the cap was
 reached. Set `database.connections` (up to 20) with `hv_spec`, then `hv_plan`
 and `hv_apply`; the app does not restart. The server is the smallest size and
-has room for 20 across all of the app's environments. When they do not fit,
-give the busiest environment its own server with `"placement": "dedicated"`,
-which costs about the same as the shared one. AWS and Azure do not cap an
+has room for 20 across all of the app's environments. AWS and Azure do not cap an
 environment's connections; there the shared server's size is the limit.
 
-Removing `"placement": "app"` from such a database moves it to a server of its
-own in three rounds of `hv_plan` and `hv_apply`: create the server (billable),
-switch (the app returns database errors while its data is copied and checked;
-tell the user before they confirm), then delete the old copy. Run `hv_plan`
-again after each round until nothing is left; a started move cannot be
-cancelled. It was run on Google Cloud once (2026-11-25, a small two-table app,
-about two minutes of errors during the switch); larger databases are untried.
-
-Adding `"placement": "app"` to a database that has its own server moves it the
-other way, onto the shared server, in the same manner: make the database there
-(and the shared server, billable, if the app has none), switch with the same
-short outage, then delete the own server, which takes one more round when it
-has deletion protection on. Extensions beyond `plpgsql` and non-default `size`
-or `version` are refused before anything is created. It was run on Google
-Cloud once (2026-11-26, the same small app, about one minute of errors during
-the switch); larger databases are untried.
-
-When an environment already owns a dedicated Cloud SQL database, selecting
-another environment with `database.hostEnvironment` can produce an optional
-restore rehearsal in `hv_plan`. Approval runs one temporary Cloud Run job in
-the source project. It reads up to 256 MiB of source data and tries a restore
-into private scratch storage using the host's PostgreSQL major version. Review
-the source load and runtime cost before applying. The result covers schema
-restore, table contents and source grant checks. Both applications keep their
-existing connections. A successful rehearsal alone cannot switch workloads
-or retire the old instance.
+Changing database placement (`placement: "app"`, `dedicated`, or `database.hostEnvironment`)
+on an already-provisioned Cloud SQL database is not supported in place; choose the
+placement when creating the environment (or provision a fresh environment).
 
 For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
@@ -376,10 +359,6 @@ retained versions and applicable encryption key usage. Personal credentials
 and the Hypervibe database stay local.
 
 ## Domains and DNS
-
-For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. If creation was unconfirmed and both SendGrid reads now match, share the DNS-only browser review for the externally managed route. After browser approval, use `hv_apply useBrowserApproval=true` with its exact plan ID. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery. To replace an existing receiver, use a fresh permanent hostname, obtain the new application’s synthetic delivery receipt, then remove the old test declaration. On the still-running old service, use `hv_plan scope="test-inbound-retirement"` with `replacementDelivery` to review the exact Cloudflare MX and permanent SendGrid route deletion in separate steps. Explain any unknown route security-policy association before requesting approval.
-
-When Google has confirmed teardown of the old nonproduction app and the owner wants to stop receiving its disposable test mail, use `hv_plan scope="test-inbound-retirement" intent="remove"` with that environment's old name. Apply the exact MX removal, then review removal of the SendGrid route. Use `replacementDelivery` for a handoff that must keep test mail working.
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,
@@ -436,6 +415,8 @@ and stop the forwarding. This is not yet verified against a live account. With
 Hypervibe says this computer's record differs from the shared copy, ask the
 user which to keep and pass their answer as `sharedRecord` on
 `hv_plan scope="domain-handoff"`; never choose for them.
+
+After a hostname serves HTTPS directly from Google, `hv_plan scope="domain-handoff" retireForwarder=true` reviews removal of its unused Cloudflare Worker script. Use this when the user requests cleanup. Hypervibe verifies the script, its callers and routes before deletion.
 
 For SendGrid, read the capability evidence in `hv_inspect({})`. The October 15,
 2026 Email Logs check covered one account search and one message timeline.

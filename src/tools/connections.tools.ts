@@ -215,6 +215,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       gcpSetupPlanId: z.string().min(1).optional().describe('Exact saved Google Cloud setup or access-check plan. Supply it without confirm to continue using its recorded browser approval.'),
       deployServiceAccountEmail: z.string().optional().describe('action="prepare": deploy service account email (defaults to the Cloud Run connection service account)'),
       gcsAccess: z.enum(['inspect', 'lifecycle', 's3']).optional().describe('action="prepare" for cloudrun: explicitly add project-scoped GCS access. "inspect" grants the deploy identity roles/storage.viewer; "lifecycle" grants it roles/storage.admin and grants the distinct configured runtime identity roles/storage.objectUser in this GCP project with any approved migration exclusions preserved; "s3" grants it roles/storage.hmacKeyAdmin so S3-compatible bucket access keys can be created.'),
+      frontendAccess: z.literal('lifecycle').optional().describe('Prepare the deployment identity for a Google-managed HTTPS frontend in the selected project.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly add Memorystore access to the reused service account. "inspect" grants roles/redis.viewer; "lifecycle" grants roles/redis.admin.'),
       queueAccess: z.enum(['lifecycle', 'remove']).optional().describe('action="prepare" for cloudrun: explicitly grant Pub/Sub queue lifecycle access or remove that exact role from the reused service account.'),
       migrationAccess: z.enum(migrationAccessModes).optional().describe('With action="prepare" and provider="cloudrun", reserve an empty secret and copy account, restrict app access, test both accounts with disposable data, retest file access, or prepare a documents copy job for one selected storage bucket. Select project, migrationSourceEnvironment and destination environment. Each operation has its own saved plan and uses existing Google Application Default Credentials.'),
@@ -258,7 +259,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         gcpSetupPlanId,
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess,
+        memorystoreAccess, frontendAccess,
         queueAccess,
         migrationAccess,
         migrationSourceEnvironment,
@@ -417,7 +418,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           || billingAccountName !== undefined
           || deployServiceAccountEmail !== undefined
           || gcsAccess !== undefined
-          || memorystoreAccess !== undefined
+          || frontendAccess !== undefined || memorystoreAccess !== undefined
           || queueAccess !== undefined
           || workerAccess !== undefined || budgetAccess !== undefined
           || secretScopeAccess !== undefined
@@ -550,7 +551,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'describe') {
         const incompatible = suppliedOptionNames({ credentials, credentialsRef, credentialsKey, credentialsMap,
           gcpProjectId, region, billingAccountName, deployServiceAccountEmail,
-          gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
+          gcsAccess, memorystoreAccess, frontendAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
         if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
         const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
@@ -577,7 +578,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const prepareOnlyFields = {
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess,
+        memorystoreAccess, frontendAccess,
         queueAccess,
         workerAccess, budgetAccess,
         secretScopeAccess,
@@ -631,6 +632,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && gcsAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'gcsAccess is supported only when preparing the shared cloudrun connection.');
       }
+      if (frontendAccess && (!environment || !projectRef || suppliedOptionNames(input).some(key =>
+        !['action', 'provider', 'project', 'environment', 'region', 'gcpProjectId', 'frontendAccess', 'gcpSetupPlanId'].includes(key)))) {
+        return commandError('VALIDATION', 'Select the project and environment. Use the saved deployment identity and approve HTTPS frontend access on the review page.');
+      }
+      if (frontendAccess && (provider !== 'cloudrun' || requestedAction !== 'prepare' || secretScopeAccess || migrationAccess || queueAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
+        return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a Google HTTPS frontend.');
+      }
       if (requestedAction === 'prepare' && memorystoreAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'memorystoreAccess is supported only when preparing the shared cloudrun connection.');
       }
@@ -645,7 +653,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
-        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
+        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, frontendAccess, queueAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
         if (other.length) return commandError('VALIDATION', `secretScopeAccess is reviewed on its own and signs in with adminAuth="default" or an access token; remove: ${other.join(', ')}.`);
       }
       if (requestedAction === 'prepare' && queueAccess && provider !== 'cloudrun') {
@@ -668,7 +676,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
         });
       }
-      if (requestedAction === 'prepare' && !migrationAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
+      if (requestedAction === 'prepare' && !migrationAccess && !frontendAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
         return commandError('VALIDATION', 'confirm=true requires one admin authentication method for action="prepare".', {
           hint: 'Prefer adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.',
         });
@@ -816,13 +824,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcpProjectId,
           deployServiceAccountEmail,
           gcsAccess,
-          memorystoreAccess,
+          memorystoreAccess, frontendAccess,
           queueAccess,
           workerAccess, budgetAccess,
           ...(migrationAccess ? { migrationAccess, migrationSourceEnvironment, ...(migrationStorage && { migrationStorage }) } : {}),
           ...(gcpSetupPlanId && { gcpSetupPlanId }),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
-          adminAuth,
+          adminAuth: frontendAccess && confirm ? 'default' : adminAuth,
           adminCredentialsJson: resolvedAdminCredentialsJson,
           adminAccessToken: resolvedAdminAccessToken,
           adminCredentialSource: adminAuth === 'default'
@@ -840,6 +848,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         });
         if (!payload.success) {
           return commandError('PROVIDER_ERROR', String(payload.error ?? 'Cloud preparation failed'), { details: payload });
+        }
+        if (frontendAccess && !confirm) {
+          if (payload.mode !== 'preview' || typeof payload.planId !== 'string') {
+            return commandError('PROVIDER_ERROR', 'The Google HTTPS access preview did not return a saved plan.');
+          }
+          const message = 'Approve the Google certificate and load-balancer permissions for the deployment identity in ' + (selection.environmentProjectId ?? gcpProjectId ?? targetProject.name) + '.';
+          return { ...commandSuccess({ ...projectContext, ...payload }, { agentInstruction: { action: 'ask_user', message } }),
+            confirmation: { message, retryInput: { action: 'prepare', provider, project: projectRef!, environment: environment!, frontendAccess,
+              ...(gcpProjectId && { gcpProjectId }), ...(region && { region }), gcpSetupPlanId: payload.planId }, completeInput: true } };
         }
         if (migrationAccess && !confirm) {
           if (payload.mode !== 'preview' || typeof payload.planId !== 'string' || !payload.planId.trim()) {

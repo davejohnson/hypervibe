@@ -10,6 +10,12 @@ export const normalizeDnsName = (name: string): string => name.toLowerCase().rep
 
 /** Account-free public DNS observation. No connection credentials enter requests. */
 export class PublicDnsClient {
+  /** Keep the DNSSEC validation outcome while comparing only records that carry application data. */
+  async queryRecords(name: string, type: Parameters<PublicDnsClient['query']>[1], signal: AbortSignal): Promise<PublicDnsRead> {
+    const read = await this.query(name, type, signal);
+    return read.status === 'known' ? { ...read, answers: read.answers.filter(row => row.type !== 46) } : read;
+  }
+
   async query(name: string, type: 1 | 2 | 5 | 6 | 15 | 16 | 28 | 257, signal: AbortSignal): Promise<PublicDnsRead> {
     try {
       const url = new URL('https://dns.google/resolve');

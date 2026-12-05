@@ -47,14 +47,6 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   }
   if (command === 'hv_migrate') return [input.from, input.to];
   if (command === 'hv_plan' && input.scope === 'shared-database' && !input.env) return envs.map(([name]) => name);
-  if (command === 'hv_plan' && input.scope === 'test-inbound-retirement') {
-    const replacement = (input.replacementDelivery as { environment?: string } | undefined)?.environment;
-    return [input.env, replacement, replacement && spec?.environments[replacement]?.inboundTestEmail?.fromEnvironment];
-  }
-  if (command === 'hv_plan' && input.scope === 'test-inbound-email') {
-    const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, input.scope) : undefined;
-    return [name, name && spec?.environments[name]?.inboundTestEmail?.fromEnvironment];
-  }
   if (command === 'hv_plan' && input.scope === 'domain-handoff') {
     const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : undefined;
     return [name, name && spec?.environments[name]?.edgeDomain?.fromEnvironment];
@@ -104,7 +96,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     }
   }
   const knownTargets = [...savedTargets, input.env, input.from, input.to];
-  const crossEnvironment = ['credentials', 'domain-handoff', 'test-inbound-email', 'test-inbound-retirement', 'shared-database'].includes(String(input.scope));
+  const crossEnvironment = ['credentials', 'domain-handoff', 'shared-database'].includes(String(input.scope));
 
   const roots = new Set((currentWorkspaceDirectories() ?? [process.cwd()]).map(dir => findRepoRoot(dir)));
   const stored = project ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(project.id)?.document) : undefined;
@@ -162,7 +154,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
       const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
         ? { bindings: true, spec: true }
         : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites });
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites, moveHint: command === 'hv_apply' || command === 'hv_launch' });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }

@@ -7,14 +7,12 @@ import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import { isDeepStrictEqual } from 'node:util';
-import { readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
-import { buildGcpObserverConfiguration, disableGcpObserverConfiguration, googleObserverBinding, observerKey, retainObserverRemovals, type GoogleObserver } from '../adapters/providers/gcp/tofu/gcp-observer.config.js';
+import { disableGcpObserverConfiguration, observerKey, retainObserverRemovals } from '../adapters/providers/gcp/tofu/gcp-observer.config.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { GCP_ALARM_READER_ROLE } from '../adapters/providers/gcp/gcp-alarms.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
-import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { monitorsEnvironment, runtimeObservationIntent, runtimeObserverSchema } from '../domain/spec/runtime-observation.js';
+import { monitorsEnvironment, type MonitoredGcpService } from '../domain/spec/runtime-observation.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from './context.js';
@@ -101,38 +99,34 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   const { project, spec, environmentName } = params;
   const environment = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   const env = spec.environments[environmentName]!;
-  const collector = Boolean(env.runtimeObservation && Object.keys(env.services).length);
-  const intent = collector ? runtimeObservationIntent(spec, environmentName) : undefined;
   const scope = environment?.platformBindings;
   const disappeared = params.gcpSetupPlanId ? { status: 'blocked' as const, message: 'The saved monitoring target changed. Run hv_plan again.' } : undefined;
-  // Alarms and the dashboard are wanted by the scheduled observer or by "alarms" alone. Only the observer needs GitHub.
   const monitored = monitorsEnvironment(env);
-  const alarmServices = Boolean(env.alarms && !env.runtimeObservation && Object.keys(env.services).length);
+  const alarmServices = Boolean(env.alarms && Object.keys(env.services).length);
   const hasNativeTargets = env.database || env.cache || Object.keys(env.storage ?? {}).length || Object.keys(env.queues ?? {}).length || alarmServices;
-  if ((!monitored || !collector && !hasNativeTargets) && !scope?.projectId && !scope?.runtimeObserver && !scope?.runtimeObserverSetupPending) return disappeared;
+  if ((!monitored || !hasNativeTargets) && !scope?.projectId && !scope?.runtimeObserver && !scope?.runtimeObserverSetupPending) return disappeared;
   const gcpProject = scope?.projectId;
   if (!environment || !scope || typeof gcpProject !== 'string' || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(gcpProject)
     || scope.provider !== 'cloudrun' || (env.hosting.gcpProjectId && env.hosting.gcpProjectId !== gcpProject)) {
     if (!monitored && !scope?.runtimeObserver) return disappeared;
-    return { status: 'blocked', message: 'The observer needs the applied Google Cloud project and workload bindings. Review and apply the environment infrastructure first.' };
+    return { status: 'blocked', message: 'Cloud Monitoring alarms need the applied Google Cloud project and workload bindings. Review and apply the environment infrastructure first.' };
   }
   const key = observerKey(project.id, environmentName);
   const previous = getGcpProjectSetupContribution(project.id, gcpProject, key);
   if (!monitored && !previous) {
-    if (scope.runtimeObserver) return { status: 'blocked', message: 'The observer binding has no matching Google setup record. Restore the project setup state before removing access.' };
+    if (scope.runtimeObserver) return { status: 'blocked', message: 'The legacy observer binding has no matching Google setup record. Restore the project setup state before removing access.' };
     return disappeared;
   }
   let config;
-  let binding: GoogleObserver | null = null;
+  const binding = null;
   let access: string[];
-  let admin: string | undefined;
   let readerGrants: string[] = [];
   const region = scope.environmentId;
-  if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) || (env.hosting.region && env.hosting.region !== region)) throw new Error('The observer region does not match the applied Google environment.');
+  if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) || (env.hosting.region && env.hosting.region !== region)) throw new Error('The monitoring region does not match the applied Google environment.');
   const targets = monitored ? appliedGcpMetricTargets(env, environmentName, scope, gcpProject, region, environment.id) : [];
-  const appliedServices = (): GoogleObserver['services'] => {
+  const appliedServices = (): Record<string, MonitoredGcpService> => {
     const resources = scope.services as Record<string, { serviceId?: string; workerPoolName?: string; jobName?: string }> | undefined;
-    const services: GoogleObserver['services'] = {};
+    const services: Record<string, MonitoredGcpService> = {};
     for (const [name, service] of Object.entries(env.services)) {
       const kind = service.workloadKind ?? 'web';
       const native = resources?.[name];
@@ -149,44 +143,20 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   const prepare = (deploy: string, grantRoles: string[]) => buildGcpPreparationConfiguration({
     gcpProjectId: gcpProject, deployServiceAccountEmail: deploy, enableApis: ['monitoring.googleapis.com'], grantRoles, runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
   const readerAccess = reader ? [`Grant ${reader} ${GCP_ALARM_READER_ROLE}, read-only, so hv_status can read the state of these alert policies.`] : [];
-  if (intent) {
-    const services = appliedServices();
-    const github = getGitHubAdapter(intent.repository);
-    if ('error' in github) throw new Error(github.error);
-    const [owner, repo] = intent.repository.split('/');
-    const repository = await github.adapter.getRepository(owner!, repo!);
-    if (repository.full_name !== intent.repository || !Number.isSafeInteger(repository.id) || repository.id! <= 0 || repository.default_branch !== intent.branch) {
-      throw new Error('GitHub must verify the observer’s repository ID, exact repository name and current default branch before access is granted.');
-    }
-    admin = await getDefaultAdminAccessToken();
-    const response = await readGcpProject(admin, gcpProject);
-    const target = response.ok && await response.json() as { name?: string; projectId?: string; state?: string };
-    if (!target || target.projectId !== gcpProject || target.state !== 'ACTIVE' || !/^projects\/[1-9]\d*$/.test(target.name ?? '')) throw new Error('Google could not verify the exact active project for the observer.');
-    binding = googleObserverBinding({ key, project: gcpProject, number: target.name!.slice(9), intent, environmentId: environment.id, services });
-    runtimeObserverSchema.parse(binding);
-    config = withResources(buildGcpObserverConfiguration(binding, key, String(repository.id), targets), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
-    access = [
-      ...readerAccess,
-      `Only ${intent.repository}/.github/workflows/hypervibe-observe-${environmentName}.yml on refs/heads/${intent.branch} in GitHub repository ${repository.id} can mint ${binding.gcp.serviceAccount}, on a hosted first-attempt schedule or manual run.`,
-      `Grant logging.logEntries.list across ${gcpProject}. Google grants this read at project scope. The collector queries only the bound workloads and can read non-private project logs.`,
-      ...Object.values(services).filter(s => s.workloadKind === 'cron').map(s => 'Grant run.executions.list on ' + s.serviceId + '.'),
-      `Create the native monitoring dashboard and alert policies. The collector runs every ${env.runtimeObservation?.intervalMinutes ?? 5} minutes on GitHub-hosted runners. Provider monitoring operations may incur charges.`,
-      ...(env.runtimeObservation?.hostedReview ? ['Send redacted findings and terminal job results to the hosted daily review for this repository and environment.'] : []),
-    ];
-  } else if (monitored && (targets.length || alarmServices)) {
-    // An earlier observer is switched off exactly as before; the read grant is added beside whatever that leaves.
+  if (monitored && (targets.length || alarmServices)) {
+    // An earlier observer is switched off cleanly; the alarm read grant is added beside whatever that leaves.
     const base = withResources(previous ? disableGcpObserverConfiguration(previous, key) : prepare('', []), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
     const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: alarmServices ? appliedServices() : {}, gcp: { projectId: gcpProject } }, key, targets);
     config = { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } };
     access = [alarmServices ? 'Create the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. They notify nobody; hv_status reads their state. No GitHub repository is used.'
       : 'Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
       ...readerAccess,
-      ...(scope.runtimeObserver ? ['Revoke all workload collector access, disable its identity and stop the generated workflow.'] : [])];
+      ...(scope.runtimeObserver ? ['Revoke legacy workload collector access and disable its identity.'] : [])];
   } else {
     if (!previous) return disappeared;
     config = disableGcpObserverConfiguration(previous, key);
     readerGrants = withoutAlarmReader(config);
-    access = [...(readerGrants.length ? ['Remove the read-only Cloud Monitoring access given to the deployment identity for these alarms.'] : []), 'Revoke impersonation and all observer log and execution grants. Disable the dedicated identity, pool and provider. Remove the observer dashboard and alert policies. Keep disabled identity names available for reactivation.'];
+    access = [...(readerGrants.length ? ['Remove the read-only Cloud Monitoring access given to the deployment identity for these alarms.'] : []), 'Revoke impersonation and all legacy observer log and execution grants. Disable the dedicated identity, pool and provider. Remove the monitoring dashboard and alert policies.'];
   }
   access.push(...targets.map(t => `Monitor ${t.kind} ${t.name} (${t.native}) in Google project ${gcpProject}.`));
   for (const t of targets) if (t.tenantDatabase) access.push('Monitor deadlocks for PostgreSQL database ' + t.tenantDatabase + ' on ' + t.native + '. Its server CPU is shared across tenants.');
@@ -195,7 +165,7 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   const browser = params.browserAccess === 'runtime-observer' && Boolean(params.gcpSetupPlanId);
   const confirm = browser || Boolean(params.approveAccess?.includes('runtime-observer'));
   if (confirm && !params.gcpSetupPlanId) return { status: 'blocked', message: 'Confirm runtime monitoring with the gcpSetupPlanId from its saved access preview.' };
-  const token = admin ?? await getDefaultAdminAccessToken();
+  const token = await getDefaultAdminAccessToken();
   // The setup manifest is written before native apply. A failed reactivation must still be revocable even if the
   // last published binding was null. Record the in-flight operation without changing the exported identity.
   if (confirm && scope.runtimeObserver === null) ctx.repos.environments.updatePlatformBindings(environment.id, { runtimeObserverSetupPending: true });

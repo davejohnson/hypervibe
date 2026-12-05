@@ -331,22 +331,86 @@ any writes made since the switch before proposing a return to the source, and
 never call traffic restoration a data rollback. Verify provider and application
 results for this move; offline tests are not proof of live compatibility.
 
-## Observe an existing environment on a schedule
+## Opt in to a dedicated Google HTTPS load balancer
 
-When the user requests ongoing cloud runtime observation, set
-`runtimeObservation: { "branch": "<default branch>" }` on the selected
+For a public Cloud Run web service, `hv_spec` accepts an environment `googleHttpsLoadBalancer` and an optional app-wide
+`googleRoutingBudgetUsd`.
+The frontend needs a hostname, logical service and an independently selected
+existing DNS zone. For example:
+
+```json
+{
+  "googleRoutingBudgetUsd": 30,
+  "environments": {
+    "production": {
+      "googleHttpsLoadBalancer": {
+        "hostname": "app.example.com",
+        "service": "web",
+        "dns": {
+          "provider": "cloudflare",
+          "zone": { "id": "existing-zone-id", "accountId": "existing-account-id", "name": "example.com" },
+          "policy": { "proxy": "off" }
+        }
+      }
+    }
+  }
+}
+```
+
+Honor the app's ceiling when the owner sets one. Show the cost review for every paid route. Hypervibe models each
+dedicated frontend independently at USD 0.025 per hour for forwarding, about
+USD 18.25 for 730 hours or USD 18.60 for a 31-day month. Processing, transfer,
+the service and other Google charges are additional. The routing budget gates
+the configured fixed estimate. Cloud billing can exceed it with usage. Keep a
+working lower-cost route if the app's ceiling is below these amounts.
+[Google Cloud network pricing](https://cloud.google.com/vpc/network-pricing)
+
+Use `hv_connections provider="cloudrun" action="prepare" frontendAccess="lifecycle"`
+with the selected project and environment to review the Google APIs and the
+deployment identity's project-scoped load-balancing and certificate permissions.
+Use the ordinary target infrastructure plan and apply steps. First Google supplies
+a per-project certificate DNS authorization. The saved DNS plan publishes it and
+Hypervibe waits for public DNS and an issued certificate before preparing the paid
+listener. Traffic uses IPv4, HTTPS on port 443, and the declared regional Cloud
+Run backend. Set `redirectHttp: true` when existing HTTP links should redirect to
+the same hostname over HTTPS. Hypervibe checks that redirect directly at Google
+before moving an existing Worker route. The redirect adds a forwarding rule to the same IP address. Google’s forwarding-rule tier determines any additional cost. The traffic plan checks the live certificate, Google routing chain
+and direct HTTPS. Review any adoption of an existing IPv4 record. Public DNS and
+the application health check both need to verify before the hostname is serving.
+[Google's serverless load balancer](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless)
+and [DNS-authorized certificates](https://docs.cloud.google.com/certificate-manager/docs/deploy-google-managed-dns-auth).
+
+When Hypervibe owns the forwarding Worker and its traffic record, select the
+same hostname, public Cloud Run service and DNS zone for the load balancer.
+The infrastructure plan stages Google's address on a separate name while the
+Worker serves. Once Google serves healthy HTTPS directly for the public hostname,
+use the domain-handoff plan to move its existing CNAME. After the previous DNS
+TTL and a healthy public HTTPS response, withdraw the Worker route. Review
+`retireForwarder=true` to remove its unused script. The DNS switch review
+includes instructions to restore the Worker before its route is withdrawn. If
+Google no longer has the HTTPS certificate or listener and still has redirect
+resources, move any remaining traffic to a working route before reviewing
+frontend retirement and recreation.
+
+For a different serving CNAME or IPv6 route, identify its owner and prepare its
+hostname handoff before provisioning the listener. To retire a dedicated
+frontend, first move or release any public traffic that still depends on it. Remove the
+frontend from the spec and apply its reviewed DNS retirement before deleting
+the Google resources. The final ownership check confirms each Google resource is
+gone. The generated configuration and synthetic provider stages are exercised in
+CI. Live provisioning and production traffic require verification in the target
+account.
+
+## Monitor an environment with native cloud alarms
+
+When the user wants cloud monitoring alerts, set `alarms: true` on the selected
 Cloud Run, AWS ECS or Azure Container Apps environment through `hv_spec`.
-Use `hv_launch stopAfter="infrastructure"` to review access, plan and apply
-the observer and native monitoring resources. Plan again after a Google Cloud infrastructure change to review monitoring for its applied targets. An enrolled environment can keep its native storage, database, cache or queue monitoring after the final workload is retired. Show the plan’s coverage gaps and the cloud resource each alert measures. For environments with workloads, GitHub runs a separate
-observer every five minutes by default. Set `intervalMinutes` to 10, 15 or 30 for a lower polling frequency. Explain the runner usage, retained artifacts
-and potential cloud monitoring charges when reviewing costs.
-Commit the resulting spec, applied bindings and generated
-`.github/workflows/hypervibe-observe-<environment>.yml` to the default
-branch. Verify a subsequent scheduled report’s log and job coverage.
-Provider read failures or delayed runs can leave a monitoring gap.
-To retire it, remove the option, apply the reviewed removal and commit the
-binding and workflow changes. Use a released runner that includes the
-observer command before enrolling an application.
+Use `hv_launch stopAfter="infrastructure"` (or `hv_plan` / `hv_apply`) to
+review and apply native dashboards and alert policies. Plan again after a
+Google Cloud infrastructure change to review monitoring for its applied targets.
+`hv_status` reads alarm state on demand with no scheduled GitHub Actions cron.
+Show the plan’s coverage gaps and any cloud monitoring charges when reviewing
+costs. To retire alarms, set `alarms: false` and apply the reviewed removal.
 
 ## Diagnose, inspect, and adopt
 
@@ -456,24 +520,6 @@ or application tasks. Do not temporarily change a release command to run a data
 operation. Preserve the exact environment, provider target, and deployment lock;
 an uncertain previous execution must be reconciled before any repeat that might
 duplicate effects.
-
-For an explicitly discarded database with completed `freshInitialization`, the
-optional `database.freshInitialization.bootstrap: { service, image }` selects a
-declared application service and an exact immutable configured image. The image
-must be independently observed; this review does not claim a successful release
-or a source commit. Preserve the application's existing canonical migration
-release command. Run `hv_plan` and confirm its private authentication action,
-then plan and confirm the separate schema-bootstrap action. Each action creates
-and removes one private temporary task through the supported provider capability.
-No public database access or standalone migration command is needed.
-
-Resume retained attempts through their reviewed plans; never clear recovery
-markers or rerun an uncertain migration manually. Report authentication,
-command exit, task cleanup and application operation separately. A successful
-bootstrap preserves application-deployment requirements and any explicit
-destructive-operation checkpoint. It does not require ordinary rollout to wait
-for backup health. Providers without the exact private task capability remain
-unsupported.
 
 For rollback or restore, inspect existing evidence through the supported
 Hypervibe workflow before proposing the action. Keep source identity, retained

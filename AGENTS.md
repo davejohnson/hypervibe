@@ -15,12 +15,17 @@ evidence until the code, requirements or conditions change.
 
 - Use `hv_spec` → `hv_plan` → approved `hv_apply` → verification. Approval covers
   the exact actions and dependencies. A noop makes zero mutations. Fix missing
-  capabilities in Hypervibe. Explain the gap and tradeoff before asking for a
-  workaround exception. Only an explicit exception permits a bypass.
+  in-scope capabilities in Hypervibe only when they pass our
+  [personas and scope gates](docs/development/product.md#product-decisions-and-scope-gates);
+  do not build single-app snowflakes. Explain the gap and tradeoff before asking
+  for a workaround exception. Only an explicit exception permits a bypass.
 - Verify native identity, scope and ownership. Only provider-confirmed absence
   permits treating a resource as absent. Verify convergence before dependent
   effects. Stop on failure, uncertainty or pending approval unless the contract
-  specifies a bounded continuation.
+  specifies a bounded continuation. Keep failure recovery simple by default and
+  never add polling crons or meta-watchdogs; re-observe live state on the next
+  plan instead of inventing bespoke local attempt journals or reconciliation
+  scopes for routine API calls.
 - Confirm billable and data-bearing actions. Keep account, billing, invitation,
   secret import and apply approvals distinct. Preserve secret redaction and
   credential scope, including in plans, state and diagnostics. Follow the
@@ -36,7 +41,7 @@ evidence until the code, requirements or conditions change.
 | Task | Read |
 | --- | --- |
 | Cloud scope, installation or support claims | [Common journey and acceptance evidence](docs/development/user-journey.md), [support matrix](docs/development/support-matrix.md) |
-| Customer-facing changes | [Audience](docs/development/product.md#who-we-build-and-write-for), [design guide](.agents/shared/product-design/SKILL.md) for substantive design |
+| New features, scope decisions or customer-facing changes | [Personas and scope gates](docs/development/product.md#who-we-build-and-write-for), [design guide](.agents/shared/product-design/SKILL.md) for substantive design |
 | Provider APIs or resource changes | [Provider evidence](docs/development/provider-evidence.md), [lifecycle](docs/development/lifecycle.md) |
 | Access, deployment or recovery | [Connections](docs/development/connections.md), [CI](docs/development/ci.md) or [recovery](docs/development/recovery.md) |
 | Interfaces, macOS, PRs or releases | [Development workflow](docs/development/workflow.md) |

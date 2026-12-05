@@ -23,8 +23,6 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext, type CommandContext } from '../context.js';
 import * as hosts from '../gcp-database-host.js';
-import * as transfer from '../migration-transfer-gcp.js';
-import type { HostRestoreReview } from '../gcp-host-restore-rehearsal.js';
 import * as access from '../gcp-database-host-access.js';
 import * as logins from '../gcp-database-host-logins.js';
 import { applyGcpInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../infrastructure-engine.js';
@@ -457,39 +455,6 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     expect([...google.secrets.keys()]).toEqual(['hv-production-database-url']);
     expect(JSON.stringify(ctx.repos.environments.findById(environments.production!.id)!.platformBindings)).not.toMatch(/hv_admin|password/i);
     expect(JSON.stringify(ctx.repos.runs.findByEnvironmentId(environments.production!.id, 100))).not.toMatch(/hv_admin/);
-  });
-  it('requires approval for a disposable restore, rechecks the native target and records only a completed rehearsal', async () => {
-    const child = ctx.repos.environments.create({ projectId: project.id, name: 'populated' });
-    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-      populated: { hosting: { provider: 'cloudrun' }, services: { web: {} }, database: { hostEnvironment: 'host' } },
-      host: { hosting: { provider: 'cloudrun' }, services: {}, database: { appAccess: 'database-only' } },
-    } });
-    const original = { kind: 'opentofu', database: { instanceName: 'staging-instance' } };
-    ctx.repos.environments.updatePlatformBindings(child.id, { provider: 'cloudrun', environmentId: REGION, projectId: GCP, engine: original });
-    const review: HostRestoreReview = { source: { project: GCP, instance: 'staging-instance', connection: GCP + ':' + REGION + ':staging-instance',
-      createdAt: '2026-11-01T00:00:00Z', major: 18, databaseIdentity: '12345:617070', secret: 'hv-populated-database-url', version: '2' },
-      host: { environment: 'production', project: 'host-project', instance: 'own-server', createdAt: '2026-10-01T00:00:00Z', major: 16 },
-      runtime: 'runtime@demo-project.iam.gserviceaccount.com' };
-    const observer = vi.spyOn(hosts, 'resolveDatabaseHost').mockResolvedValue({ rehearsal: review });
-    const job = vi.spyOn(transfer, 'runTransferJob').mockResolvedValue({ ok: false, stage: 'grants' } as never);
-    try {
-      const reviewed = await plan(spec, 'populated');
-      expect(reviewed.confirmActions).toEqual(['database-host:rehearse-restore']);
-      expect((await apply(reviewed, [])).success).toBe(false);
-      expect(job).not.toHaveBeenCalled();
-      observer.mockResolvedValue({ rehearsal: { ...review, host: { ...review.host, createdAt: '2026-12-01T00:00:00Z' } } });
-      const stale = await applyGcpInfrastructureEngine(ctx, { project, spec, specRevision: revision, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
-      expect(stale).toMatchObject({ kind: 'blocked' });
-      expect(job).not.toHaveBeenCalled();
-      observer.mockResolvedValue({ rehearsal: review });
-      expect((await apply(await plan(spec, 'populated'))).success).toBe(false);
-      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toEqual(original);
-      job.mockResolvedValue({ ok: true, stage: 'restored' } as never);
-      expect((await apply(await plan(spec, 'populated'))).success).toBe(true);
-      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toEqual({ ...original, hostRestoreReview: review });
-      const next = await planGcpInfrastructureEngine(ctx, { project, spec, specRevision: ++revision, environmentName: 'populated' });
-      expect(next).toMatchObject({ blocked: [expect.stringMatching(/cutover/)] });
-    } finally { job.mockRestore(); observer.mockRestore(); }
   });
   it('routes the saved consumer plan and releases its data before forgetting the owner lock', async () => {
     const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });

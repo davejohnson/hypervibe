@@ -211,14 +211,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -593,14 +585,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -1364,6 +1348,7 @@
               "For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. The user-token template initially selects all accounts/zones because Cloudflare template URLs accept ids, not domain names; narrow both selectors before creating the token.",
               "For email routing only: grant Zone -> Email Routing Rules -> Edit.",
               "For email routing only: grant Account -> Email Routing Addresses -> Edit.",
+              "For Turnstile widgets only: grant Account -> Turnstile -> Edit, with Account Resources including the account declared in the environment's turnstile settings.",
               "For accountId auto-resolution: grant Account -> Account Settings -> Read; otherwise pass accountId/CLOUDFLARE_ACCOUNT_ID explicitly.",
               "For Registrar/domain purchase: grant Registrar write permissions on a Cloudflare User API Token. If apiToken is already that User API Token, no second token is needed. If apiToken is an Account API Token, add a User API Token as registrarApiToken/CLOUDFLARE_REGISTRAR_API_TOKEN because Account API Tokens cannot be used for Registrar."
             ],
@@ -1927,14 +1912,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -2309,14 +2286,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -3080,6 +3049,7 @@
               "For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. The user-token template initially selects all accounts/zones because Cloudflare template URLs accept ids, not domain names; narrow both selectors before creating the token.",
               "For email routing only: grant Zone -> Email Routing Rules -> Edit.",
               "For email routing only: grant Account -> Email Routing Addresses -> Edit.",
+              "For Turnstile widgets only: grant Account -> Turnstile -> Edit, with Account Resources including the account declared in the environment's turnstile settings.",
               "For accountId auto-resolution: grant Account -> Account Settings -> Read; otherwise pass accountId/CLOUDFLARE_ACCOUNT_ID explicitly.",
               "For Registrar/domain purchase: grant Registrar write permissions on a Cloudflare User API Token. If apiToken is already that User API Token, no second token is needed. If apiToken is an Account API Token, add a User API Token as registrarApiToken/CLOUDFLARE_REGISTRAR_API_TOKEN because Account API Tokens cannot be used for Registrar."
             ],

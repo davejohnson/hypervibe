@@ -2,8 +2,6 @@ import { isDatabasePasswordAction, DATABASE_PASSWORD_OPERATIONS } from './databa
 import { isServiceInstanceAction } from '../services/service-instance.service.js';
 import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
 import { migrationVersionActionSchema } from './migration-version.contract.js';
-import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
-import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
 import { databaseCredentialAliasesActionSchema, DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
@@ -74,9 +72,7 @@ import {
 } from '../services/maintenance-plan.service.js';
 
 export type PlanMutationCapability =
-  | 'database.bootstrap'
   | 'database.source-version'
-  | 'database.fresh-initialization'
   | 'credential.lifecycle.update'
   | 'database.credential-aliases.repair'
   | 'database.scope.bind'
@@ -244,15 +240,6 @@ function hasServiceDeleteTarget(action: PlanAction): boolean {
   if (!metadataString(action, 'externalId') || !providerScope?.projectId) return false;
   return scope === 'project'
     || (scope === 'environment' && Boolean(providerScope.environmentId));
-}
-
-function githubInfrastructureIncludesRestoreDrill(action: PlanAction): boolean {
-  const files = action.metadata?.desiredFiles;
-  return Array.isArray(files) && files.some((file) => {
-    if (!file || typeof file !== 'object' || Array.isArray(file)) return false;
-    const path = (file as Record<string, unknown>).path;
-    return typeof path === 'string' && path.includes('restore-drill');
-  });
 }
 
 function metadataBoolean(action: PlanAction, key: string): boolean | undefined {
@@ -432,7 +419,6 @@ export function resolvePlanActionAuthority(
   if (action.type === 'noop') return null;
   if (isRepositoryVariableAction(action)) return authority(action, 'ci.repository-variable.sync');
   if (migrationVersionActionSchema.safeParse(action).success) return authority(action, 'database.source-version');
-  if (isDatabaseBootstrapAction(action)) return authority(action, 'database.bootstrap');
   if (DATABASE_PASSWORD_OPERATIONS.includes(action.metadata?.operation as typeof DATABASE_PASSWORD_OPERATIONS[number])) return isDatabasePasswordAction(action) ? authority(action, 'credential.lifecycle.update') : null;
   if (action.metadata?.operation === CREDENTIAL_OPERATION) return isCredentialAction(action) ? authority(action, 'credential.lifecycle.update') : null;
   if (!action.id.trim() || !action.resource.name.trim() || !action.resource.provider.trim()) {
@@ -452,9 +438,6 @@ export function resolvePlanActionAuthority(
   }
   if (action.metadata?.operation === DATABASE_PROVISION_CANDIDATE_OPERATION) {
     return isDatabaseProvisionRecoveryAction(action) ? authority(action, 'database.provision.candidate.bind') : null;
-  }
-  if (action.metadata?.operation === DATABASE_FRESH_INITIALIZATION_OPERATION) {
-    return isDatabaseInitializationAction(action) ? authority(action, 'database.fresh-initialization') : null;
   }
 
   if (action.metadata?.operation === DAILY_BACKUP_OPERATION) {
@@ -590,15 +573,9 @@ export function resolvePlanActionAuthority(
   }
   if (
     isGitHubInfrastructureAction(action)
-    && (action.metadata?.backupWorkflowPublicationRequired !== true || action.requiresConfirm === true
-      && (action.billable === true || Array.isArray(action.metadata?.desiredFiles) && action.metadata.desiredFiles.length === 0))
     && exactResource(action, 'repo', 'github')
     && action.type === 'update'
     && action.resource.name === metadataString(action, 'repository')
-    && (
-      !githubInfrastructureIncludesRestoreDrill(action)
-      || action.billable === true
-    )
   ) {
     return authority(action, 'github.infrastructure.sync');
   }

@@ -945,6 +945,45 @@ Accepted limits of that job:
   job can mount two database servers, and that Cloud Run fails a run whose
   task exits non-zero, which is why every refusal exits 0.
 
+### The shared server's PostgreSQL version (implemented, upgrade run live once 2026-12-04)
+
+The server has one PostgreSQL version for every environment on it: the one
+Google reports. A new server starts on 16 unless the first environment's
+`database.version` names a newer one (up to 18).
+
+- `database.version` on an environment with `"placement": "app"` means "at
+  least this version". When it is newer than the server, that environment's
+  `hv_plan` shows one confirmed step, `shared-database:upgrade-server`, which
+  upgrades the whole server in place and names every environment whose
+  database is on it. Those databases are unavailable while Google does this
+  (about 45 minutes on the smallest server in the live run). It cannot be
+  undone: a server's version never goes down. The engine waits 30 minutes;
+  when Google takes longer the step reports "still upgrading", Google carries
+  on, and the next `hv_plan` shows nothing left to do once the server is ready.
+- The step is accepted only when OpenTofu's plan is an in-place update of that
+  exact server that changes its version and nothing else. A replacement, or a
+  plan that carries any other change or unknown value, is refused.
+- A version older than the server's changes nothing and is reported as a
+  warning. Every other change to the server (protection, takeover, removal)
+  uses the version Google reports and is refused if it would change it.
+- `hv_migrate` from a source on a newer PostgreSQL offers to save that version
+  on the target, which leads to the step above. When the app already has a
+  shared server in the target's project and region, a newly proposed target
+  joins it instead of getting a server of its own, so the app's environments
+  cannot drift onto different versions.
+- Not covered: the copy's restore tools use the version in the target's setup,
+  which can be older than the server's. Restoring with older tools into a newer
+  server is the supported direction, but it has not been run.
+
+Live run, 2026-12-04, Invoice Perfect: the real OpenTofu plan (16 to 18)
+passed the check and was applied. Google took about 46 minutes, during which
+staging's database was unavailable; Hypervibe's wait ended at 30 minutes and
+reported the step as not confirmed. Afterwards Google reported PostgreSQL 18
+with deletion protection on, staging answered again without a redeploy, and a
+fresh plan had nothing to do. Not run live: the "still upgrading" wording added
+after that run, an upgrade with more than one environment on the server, and
+17 as a target.
+
 ### Moving a database off the shared server (implemented, run live once 2026-11-25)
 
 Removing `"placement": "app"` from the database of an environment that is on
@@ -1008,8 +1047,8 @@ rehearsal and no way back built in: moving back is the opposite move, below.
   cannot be cancelled once the own server exists; it has to be finished.
 - Refused before anything is created or paused: a database not fully set up, a
   password change still in progress, a migration or `dataMigration`, a worker
-  that counts pending work in the database, a `version` other than the shared
-  server's, a database over 2 GB (the copy job keeps the dump in 4 GiB of
+  that counts pending work in the database, a `version` other than the one the shared
+  server runs, a database over 2 GB (the copy job keeps the dump in 4 GiB of
   memory-backed working space; the limit is a cautious guess, not measured),
   services that do not all run one version of the connection secret, an
   environment with no service using the database, and, in the first round
@@ -1079,9 +1118,9 @@ copy job. Again the next round is read from what exists:
 1. **Prepare**: first the database is read as the app itself and refused,
    before anything is created, if the copy would refuse it, if it is too big,
    if its server runs another PostgreSQL version than the shared server
-   really does (as Google reports it; one not created yet gets version 16), or if
+   really does (as Google reports it; one not created yet gets the setup's version, or 16), or if
    it uses any extension beyond `plpgsql`. What the spec cannot have on the
-   shared server (`size`, `version`, `deletionProtection: true`, a worker that
+   shared server (`size`, a `version` below 16, `deletionProtection: true`, a worker that
    counts pending work) is refused where specs are checked. Move a newly
    defaulted database with `{"database":{"placement":"app","size":null,"deletionProtection":null}}`
    in its environment’s `hv_spec` patch. Then the shared server is created if the app has none

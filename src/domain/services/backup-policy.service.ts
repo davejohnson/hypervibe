@@ -9,8 +9,6 @@ import type { AdapterFactory } from './adapter.factory.js';
 import { parseServiceVolumeBindings } from './service-volume.service.js';
 import { withStorageInstanceScopes } from './storage-instance-identity.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from './recovery-source.js';
-import { managedRecoverySource, observeManagedBackupProgram } from './managed-backup-policy.service.js';
-import { resolveBackupStrategy } from './backup-strategy.service.js';
 
 export interface BackupResource {
   kind: 'database' | 'volume' | 'storage';
@@ -43,7 +41,6 @@ export interface BackupCoverageItem {
 export interface BackupPolicyObservation {
   policy: EffectiveBackupPolicy;
   resources: BackupCoverageItem[];
-  managedProgram?: ReturnType<typeof resolveBackupStrategy> & { state: 'ready' | 'blocked' };
 }
 
 export interface BackupPolicyContext {
@@ -195,8 +192,6 @@ const knownObservationSchema = z.object({ state: z.literal('known'), source: rec
 export async function observeBackupPolicy(context: BackupPolicyContext): Promise<BackupPolicyObservation> {
   const policy = resolveEnvironmentBackupPolicy(context.spec, context.environment, context.components);
   const resources: BackupCoverageItem[] = [];
-  let managedProgram: BackupPolicyObservation['managedProgram'] = policy.mode === 'daily' && policy.resources.length
-    ? { ...resolveBackupStrategy(context.spec), state: 'blocked' } : undefined;
   for (const resource of policy.resources) {
     const target = descriptor(resource);
     const base = { resource, ...(target ? { target } : {}) };
@@ -212,22 +207,7 @@ export async function observeBackupPolicy(context: BackupPolicyContext): Promise
     } catch { /* Unknown reads never imply no schedule. */ }
     resources.push({ ...base, state: 'unknown', reason: 'The provider did not return verified daily backup policy evidence for this exact resource.' });
   }
-  if (policy.mode === 'daily' && context.spec.backups?.mode === 'daily' && context.spec.backups.runnerImage) {
-    const managed = await observeManagedBackupProgram(context);
-    if (managedProgram) managedProgram = { ...managedProgram, state: managed.state,
-      issues: managed.state === 'ready' ? [] : managed.issues };
-    if (managed.state === 'ready') for (const item of resources) {
-      const source = managedRecoverySource(managed.target, item.resource);
-      if (!source) continue;
-      const prior = item.observation?.state === 'known' ? item.observation : undefined;
-      item.state = 'scheduled'; delete item.reason;
-      item.observation = { state: 'known', source, daily: true, mechanism: 'retained-copy',
-        policyFingerprint: prior?.policyFingerprint ?? managed.contractHash,
-        preservationFingerprint: prior?.preservationFingerprint ?? managed.contractHash,
-        retention: { unit: 'backups', value: 7 } };
-    }
-  }
-  return { policy, resources, ...(managedProgram ? { managedProgram } : {}) };
+  return { policy, resources };
 }
 
 export async function configureBackupPolicyItem(context: BackupPolicyContext & { item: BackupCoverageItem; reviewed: DailyBackupReview }): Promise<Receipt> {

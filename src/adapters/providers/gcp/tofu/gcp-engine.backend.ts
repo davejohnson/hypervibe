@@ -1,3 +1,4 @@
+import { addGoogleHttpsLoadBalancer } from './gcp-https-load-balancer.js';
 import { addGoogleRecoveryCopy, type GoogleRecoverySource } from './gcp-recovery-copy.js';
 import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
@@ -108,6 +109,8 @@ export interface GcpCloudRunServiceInput {
 }
 
 export interface GcpCloudRunEngineInput {
+  httpsLoadBalancer?: { hostname: string; service: string; phase: 'authorize' | 'certificate' | 'serve'; redirectHttp?: boolean };
+  retiredHttpsLoadBalancer?: string;
   recoveryCopy?: GoogleRecoverySource;
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
@@ -248,7 +251,7 @@ function wakerAddresses(key: string): string[] {
  * zero otherwise. If the count cannot be read it keeps one instance running,
  * so work is never stranded.
  */
-function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, key: string, query: GcpDatabaseConnection['workerQuery']): string {
+export function wakerWorkflow(input: Pick<GcpCloudRunEngineInput, 'projectId' | 'region'>, service: Pick<GcpCloudRunServiceInput, 'resourceName' | 'pendingWorkQuery'>, key: string, query: GcpDatabaseConnection['workerQuery']): string {
   const pool = `https://run.googleapis.com/v2/projects/${input.projectId}/locations/${input.region}/workerPools/${service.resourceName}`;
   return JSON.stringify({ main: { steps: [
     { count: { try: { steps: [
@@ -269,7 +272,7 @@ function wakerWorkflow(input: GcpCloudRunEngineInput, service: GcpCloudRunServic
       body: { scaling: { scalingMode: 'MANUAL', manualInstanceCount: '${want}' } },
     } } },
     { done: { return: '${outcome}' } },
-  ] } }).replace(/\$\{/g, () => '$${'); // Workflows expressions, escaped from OpenTofu interpolation.
+  ] } });
 }
 
 const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -602,7 +605,8 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
           service_account: service.runtimeServiceAccountEmail,
           deletion_protection: false,
           labels: { 'managed-by': 'hypervibe', ...(input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
-          source_contents: wakerWorkflow(input, service, key, connection.workerQuery),
+          // OpenTofu consumes the extra dollar; Google stores the original workflow expressions.
+          source_contents: wakerWorkflow(input, service, key, connection.workerQuery).replaceAll('${', () => '$${'),
         };
         schedules[`${key}_waker`] = {
           name: `${service.resourceName}-waker`.slice(0, 500),
@@ -889,6 +893,14 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     },
     resources,
   };
+  if (input.httpsLoadBalancer || input.retiredHttpsLoadBalancer) {
+    const frontend = input.httpsLoadBalancer;
+    const service = input.services.find(candidate => candidate.logicalName === frontend?.service && candidate.workload === 'web' && candidate.public);
+    if (frontend && !service) throw new Error('A Google HTTPS frontend requires a public Cloud Run web service.');
+    if (!input.environmentId) throw new Error('A Google HTTPS frontend requires a bound environment identity.');
+    addGoogleHttpsLoadBalancer(configuration, input.environmentId, input.projectId, input.region,
+      frontend?.hostname ?? input.retiredHttpsLoadBalancer!, service && engineKey(service.logicalName), frontend?.phase, frontend?.redirectHttp);
+  }
   addGoogleRecoveryCopy(configuration, input.recoveryCopy);
   return configuration;
 }

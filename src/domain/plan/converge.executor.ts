@@ -1,6 +1,4 @@
 import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
-import { retirementAction, retirementLocks, retirementOperation, retirementReview, retiringMxReason } from './test-inbound-retirement.js';
-import { externalRouteMxReason, inboundCreateAction, testInboundDnsSource, testInboundReview } from './test-inbound-email.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { turnstileAction } from './turnstile.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
@@ -11,8 +9,6 @@ import { productionSourceSchema } from '../../lib/production-source.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
-import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
-import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
 import { databaseCredentialAliasesActionSchema, databaseCredentialAliasesMetadataSchema,
   DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
@@ -34,8 +30,6 @@ import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { requiresActionConfirmation, type PlanAction } from './plan.types.js';
 import { isManagedCiCredentialAction } from './plan-stage.js';
 import { isScopedSecretAction } from './scoped-secrets.js';
-import { managedBackupTargetSchema } from '../services/managed-backup-target.service.js';
-import { managedBackupFilePaths, parseBackupRetirementFiles } from '../services/backup-workflow.service.js';
 import { additionalGcpDomainDnsOwner } from '../services/domain-scope.js';
 
 /**
@@ -86,7 +80,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
     // can never present a deletion as an update or a new server as free.
     const destroys = sharedStep === 'release' || sharedStep === 'remove-server';
-    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], switch: ['update'], 'confirm-moved': ['update'] };
+    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
     // Confirmation is given by action id, so the id must name the step it runs.
     // A cap is only ever one the setup can ask for, and the step that changes it must say which.
     const cap = action.metadata?.connectionLimit;
@@ -94,6 +88,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     const honest = capped && action.id === `shared-database:${sharedStep}` && action.resource.kind === 'database' && action.metadata?.engineSegment === undefined && (types[sharedStep] ?? []).includes(action.type)
       && (!destroys || (action.dataBearing === true && action.requiresConfirm === true))
       && (sharedStep !== 'unprotect-server' || action.requiresConfirm === true)
+      && (sharedStep !== 'upgrade-server' || (action.requiresConfirm === true && action.dataBearing === true))
       && (sharedStep !== 'allocate' || action.metadata?.host === undefined || action.requiresConfirm === true)
       && (action.metadata?.restoreProtection === undefined || (action.metadata.restoreProtection === true && sharedStep === 'allocate'
         && action.type === 'create' && action.metadata.host === undefined && action.requiresConfirm === true))
@@ -234,26 +229,6 @@ export function isBackupProvisioningAction(action: PlanAction): boolean {
     && resolvePlanActionAuthority(action)?.capability === 'storage.mutate';
 }
 
-/** A reviewed repository proposal may publish the initial backup program before a point exists. */
-export function isBackupProgramPublicationAction(action: PlanAction): boolean {
-  const environment = action.metadata?.backupEnvironment;
-  if (typeof environment !== 'string' || !managedBackupTargetSchema.shape.environment.safeParse(environment).success) return false;
-  const files = action.metadata?.desiredFiles;
-  if (!Array.isArray(files)) return false;
-  if (files.some(file => !file || typeof file !== 'object' || typeof file.content !== 'string'
-    || typeof file.hash !== 'string' || file.hash !== createHash('sha256').update(file.content, 'utf8').digest('hex'))) return false;
-  const paths = files.map(file => file && typeof file === 'object' ? (file as { path?: unknown }).path : undefined);
-  const expected = managedBackupFilePaths(environment);
-  if (paths.length !== 0 && (paths.length !== 2 || new Set(paths).size !== 2 || paths.some(path => !expected.includes(String(path))))) return false;
-  if (paths.length === 0 ? !parseBackupRetirementFiles(action.metadata?.retiredManagedFiles, environment)
-    : action.metadata?.retiredManagedFiles !== undefined) return false;
-  return action.type === 'update' && action.resource.kind === 'repo' && action.resource.provider === 'github'
-    && action.metadata?.operation === 'githubInfrastructurePullRequest'
-    && action.metadata?.backupWorkflowPublicationRequired === true && !action.metadata?.blockedReason
-    && action.verified && action.requiresConfirm === true && (files.length === 0 || action.billable === true)
-    && resolvePlanActionAuthority(action)?.capability === 'github.infrastructure.sync';
-}
-
 /** Runtime-validated document stored in runs.plan for type 'plan' runs. */
 const dnsPlanDescriptorSchema = z.object({
   version: z.literal(1), planId: z.string().min(1),
@@ -285,8 +260,6 @@ export const planRunDocumentSchema = z.object({
     'database-checkpoint',
     'database-credential-aliases',
     'database-bindings',
-    'database-initialization',
-    'database-bootstrap',
     'migration-source-version',
     'spend',
     'recaptcha',
@@ -296,7 +269,6 @@ export const planRunDocumentSchema = z.object({
     'backup-policy',
     'backup-provisioning',
     'backup-readiness',
-    'backup-program-publication',
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
@@ -304,8 +276,6 @@ export const planRunDocumentSchema = z.object({
     'infrastructure-engine',
     'project-engine-state',
     'domain-handoff',
-    'test-inbound-email',
-    'test-inbound-retirement',
     'dns-engine',
     'domain-adoption',
     'domain-registration',
@@ -313,7 +283,6 @@ export const planRunDocumentSchema = z.object({
   environmentName: z.string().min(1),
   dns: z.object({ descriptor: dnsPlanDescriptorSchema, source: z.record(z.string(), z.unknown()).optional() }).strict().optional(),
   databaseCredentialAliasesReady: z.boolean().optional(),
-  databaseBootstrapReady: z.boolean().optional(),
   databaseCredentialAliasesVerification: databaseCredentialAliasesMetadataSchema.optional(),
   specRevision: z.number().int().nonnegative(),
   /** Immutable application revision reviewed with this deployment plan. */
@@ -333,8 +302,6 @@ export const planRunDocumentSchema = z.object({
     envVarKeys: z.array(z.string()).optional(),
     envVarsEncrypted: z.string().optional(),
     databaseCredentialAliasesEncrypted: z.string().min(1).optional(),
-    databaseInitializationEncrypted: z.string().min(1).optional(),
-    databaseBootstrapEncrypted: z.string().min(1).optional(),
     delegatedSecretKeys: z.array(z.string()).optional(),
     delegatedSecretVarsEncrypted: z.string().optional(),
     recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
@@ -479,39 +446,6 @@ export const planRunDocumentSchema = z.object({
       && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
         : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
           && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
-    const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundDnsSource.safeParse(document.dns.source) : undefined;
-    const mx = document.actions[0];
-    const mxSegment = mx && engineSegmentOf(mx);
-    const recovery = document.dns?.source?.recoverId;
-    const retiring = document.dns?.source?.kind === 'test-inbound-retirement';
-    if (retiring) {
-      const review = retirementReview.safeParse(document.dns?.source?.review).data;
-      const old = review?.original.review;
-      const reconcile = document.dns?.source?.reconcile;
-      if (!review || !old || descriptor?.owner !== 'test-inbound-email' || descriptor.domain !== old.hostname || !isDeepStrictEqual(descriptor.zone, old.zone)
-        || descriptor.connectionId !== old.dnsId || descriptor.state.projectId !== old.projectId || descriptor.state.environmentId !== old.targetId + '-test-inbound-email'
-        || document.environmentName !== old.environment || !isDeepStrictEqual(document.lockEnvironmentIds, retirementLocks(review))
-        || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.kind !== 'domain' || mx.resource.provider !== 'dns-cloudflare'
-        || mx.reason !== retiringMxReason(review, reconcile === true)
-        || (reconcile === true ? mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment
-          : reconcile !== false || mx.id !== 'dns:' + review.address || mx.type !== 'destroy' || mx.metadata?.operation !== 'dnsEngine'
-            || !isDeepStrictEqual(mxSegment?.addresses, [review.address]) || mx.resource.name !== old.hostname + '. MX')) {
-        ctx.addIssue({ code: 'custom', message: 'MX retirement requires exactly the reviewed isolated native record and replacement.' });
-      }
-    }
-    if ((!retiring && descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
-      || descriptor.domain !== inbox.data.review.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.review.zone)
-      || descriptor.state.environmentId !== inbox.data.review.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.review.projectId
-      || document.environmentName !== inbox.data.review.environment || descriptor.connectionId !== inbox.data.review.dnsId
-      || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.provider !== 'dns-cloudflare' || mx.resource.kind !== 'domain'
-      || inbox.data.routeProvenance === 'externally_observed' && mx.reason !== externalRouteMxReason(inbox.data.review, recovery !== undefined)
-      || !isDeepStrictEqual(document.lockEnvironmentIds, [inbox.data.review.sourceId])
-      || (recovery === undefined ? mx.type !== 'create' || mx.metadata?.operation !== 'dnsEngine' || !mxSegment || mxSegment.addresses.length !== 1
-        || mx.id !== 'dns:' + mxSegment.addresses[0] || !/^cloudflare_dns_record\.record_[a-f0-9]+$/.test(mxSegment.addresses[0]!)
-        || mx.resource.name !== inbox.data.review.hostname + '. MX'
-        : typeof recovery !== 'string' || mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment))) {
-      ctx.addIssue({ code: 'custom', message: 'A dedicated test inbox requires its exact confirmed MX creation or local recovery, and both environment identities.' });
-    }
     const reconciliation = descriptor && document.actions.length === 1
       && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
       && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
@@ -519,7 +453,7 @@ export const planRunDocumentSchema = z.object({
       && document.actions[0]?.resource.name === descriptor.domain
       && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
     if (!descriptor || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || (handoff ? !handoffLocks : !inbox && !retiring && document.lockEnvironmentIds?.length)
+      || document.integrationFingerprints || (handoff ? !handoffLocks : document.lockEnvironmentIds?.length)
       || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
       || descriptor.state.partition !== 'environment'
       || !reconciliation && document.actions.some(action => {
@@ -532,38 +466,17 @@ export const planRunDocumentSchema = z.object({
       })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
     return;
   }
-  if (document.scope === 'test-inbound-retirement' || document.actions.some(action => action.metadata?.operation === 'testInboundRetire')) {
-    const action = document.actions[0];
-    const review = retirementReview.safeParse(action?.metadata?.review).data;
-    const step = retirementOperation.safeParse(action?.metadata?.step).data;
-    if (document.scope !== 'test-inbound-retirement' || !review || !step || !isDeepStrictEqual(document.actions, [retirementAction(review, step)])
-      || document.environmentName !== review.original.review.environment || !isDeepStrictEqual(document.lockEnvironmentIds, retirementLocks(review))
-      || document.engine || document.dns || document.overrides || document.inputRequired?.length || document.observedFingerprint !== null) {
-      ctx.addIssue({ code: 'custom', message: 'Test receiver retirement must contain one exact separately approved step.' });
-    }
-    return;
-  }
-  if (document.scope === 'test-inbound-email' || document.actions.some(action => action.metadata?.operation === 'testInboundCreate')) {
-    const review = testInboundReview.safeParse(document.actions[0]?.metadata?.review);
-    if (document.scope !== 'test-inbound-email' || !review.success ||
-      !isDeepStrictEqual(document.actions, [inboundCreateAction(review.data)]) || document.environmentName !== review.data.environment
-      || !isDeepStrictEqual(document.lockEnvironmentIds, [review.data.sourceId]) || document.engine || document.dns
-      || document.overrides || document.inputRequired?.length) {
-      ctx.addIssue({ code: 'custom', message: 'A test inbox must contain one confirmed creation for the reviewed hostname, destination and domain owner.' });
-    }
-    return;
-  }
   if (document.scope === 'domain-handoff') {
     const review = handoffReviewSchema.safeParse(document.handoff);
     const action = document.actions[0];
     const step = z.enum(handoffSteps).safeParse(action?.metadata?.step);
     if (!review.success || !step.success || !action || document.actions.length !== 1 || action.metadata?.operation !== 'domainHandoff'
       || action.id !== `domain-handoff:${step.data}:${review.data.hostname}` || action.resource.kind !== 'domain'
-      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy', withdraw: 'destroy', 'verify-direct': 'noop', 'forget-direct': 'destroy', 'resume-worker': 'update' } as const)[step.data] || !action.verified
+      || action.type !== ({ detach: 'destroy', claim: 'update', cancel: 'update', verify: 'noop', release: 'destroy', withdraw: 'destroy', 'retire-forwarder': 'destroy', 'verify-direct': 'noop', 'forget-direct': 'destroy', 'resume-worker': 'update' } as const)[step.data] || !action.verified
       || action.resource.name !== review.data.hostname || action.resource.provider !== (step.data === 'detach' ? review.data.sourceProvider : 'cloudflare')
       || action.type !== 'noop' && action.requiresConfirm !== true || action.metadata.engineSegment || document.dns || document.engine || document.overrides
       || document.inputRequired?.length || document.environmentName !== review.data.targetEnvironment
-      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], !['verify','verify-direct','release','withdraw','forget-direct','resume-worker'].includes(step.data) ? [review.data.sourceId] : [])) {
+      || !isDeepStrictEqual(document.lockEnvironmentIds ?? [], !['verify','verify-direct','release','withdraw','retire-forwarder','forget-direct','resume-worker'].includes(step.data) ? [review.data.sourceId] : [])) {
       ctx.addIssue({ code: 'custom', message: 'A domain handoff requires one exact reviewed action and both environment identities.' });
     }
     return;
@@ -572,8 +485,8 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A domain handoff requires its own plan.' });
   }
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
-  const engineOperations = ['gcpDatabaseHostRestoreRehearsal', 'gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
-    'gcpDomainVerify', 'gcpDomainDns', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
+  const engineOperations = ['gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
+    'gcpDomainVerify', 'gcpDomainDns', 'gcpHttpsForget', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
   const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
@@ -597,16 +510,6 @@ export const planRunDocumentSchema = z.object({
     const host = (engine as { databaseHost?: { identity?: { id?: string } } } | undefined)?.databaseHost;
     const hostLock = host === undefined ? !document.lockEnvironmentIds?.length : typeof host?.identity?.id === 'string'
       && isDeepStrictEqual(document.lockEnvironmentIds, [host.identity.id]);
-    const restore = document.actions.find(a => a.metadata?.operation === 'gcpDatabaseHostRestoreRehearsal' || a.id === 'database-host:rehearse-restore');
-    if (restore || (engine as { hostRestoreRehearsal?: unknown })?.hostRestoreRehearsal) {
-      if (!restore || !(engine as { hostRestoreRehearsal?: unknown }).hostRestoreRehearsal || document.actions.length !== 1
-        || !restore.verified || !restore.billable || !restore.requiresConfirm || restore.type !== 'create' || restore.id !== 'database-host:rehearse-restore'
-        || restore.metadata?.operation !== 'gcpDatabaseHostRestoreRehearsal' || restore.metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId
-        || restore.resource.kind !== 'database' || restore.resource.provider !== 'gcp' || restore.resource.name !== 'restore-rehearsal'
-        || engineSegmentOf(restore) || host || document.lockEnvironmentIds?.length || restore.dependsOn?.length) {
-        ctx.addIssue({ code: 'custom', message: 'A disposable database restore requires its exact, separately confirmed staging job.' });
-      }
-    }
     const hostStage = document.actions.find(action => ['gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
     if (hostStage && (!host || document.actions.length !== 1 || !hostStage.verified || hostStage.resource.provider !== 'gcp'
       || hostStage.resource.kind !== 'environment' || engineSegmentOf(hostStage)
@@ -650,35 +553,6 @@ export const planRunDocumentSchema = z.object({
   }
   if (document.actions.some((action) => engineSegmentOf(action) || engineOperations.includes(String(action.metadata?.operation)))) {
     ctx.addIssue({ code: 'custom', message: 'Infrastructure-engine actions require their isolated stage.' });
-  }
-  if (document.scope === 'database-bootstrap') {
-    if (document.actions.length > 1 || document.actions.some(action => !isDatabaseBootstrapAction(action))
-      || (document.actions.length === 1) !== (document.databaseBootstrapReady === true)
-      || (document.actions.length === 1) !== Boolean(document.overrides?.databaseBootstrapEncrypted)
-      || document.overrides && Object.keys(document.overrides).some(key => key !== 'databaseBootstrapEncrypted')
-      || document.observedFingerprint !== null || document.integrationFingerprints || document.sourceCommitSha
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Database bootstrap requires one exact confirmed action and encrypted private evidence, without rollout inputs.' });
-    }
-    return;
-  }
-  if (document.databaseBootstrapReady !== undefined || document.overrides?.databaseBootstrapEncrypted || document.actions.some(action =>
-    ['databaseBootstrapAuthenticate', 'databaseBootstrapMigrate'].includes(String(action.metadata?.operation)))) {
-    ctx.addIssue({ code: 'custom', message: 'Database bootstrap requires its isolated stage.' });
-  }
-  if (document.scope === 'database-initialization') {
-    if (document.actions.length > 1 || document.actions.some(action => !isDatabaseInitializationAction(action))
-      || (document.actions.length === 1) !== Boolean(document.overrides?.databaseInitializationEncrypted)
-      || document.overrides && Object.keys(document.overrides).some(key => key !== 'databaseInitializationEncrypted')
-      || document.observedFingerprint !== null || document.integrationFingerprints || document.sourceCommitSha
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Database initialization requires one exact confirmed action and encrypted private evidence, without rollout inputs.' });
-    }
-    return;
-  }
-  if (document.overrides?.databaseInitializationEncrypted
-    || document.actions.some(action => action.metadata?.operation === DATABASE_FRESH_INITIALIZATION_OPERATION)) {
-    ctx.addIssue({ code: 'custom', message: 'Fresh database initialization requires its isolated stage.' });
   }
   if (document.scope === 'credentials') {
     if (!document.actions.length || (!isDatabasePasswordPlan(document.actions) && document.actions.some(a => !isCredentialAction(a)))
@@ -738,19 +612,6 @@ export const planRunDocumentSchema = z.object({
       || document.observedFingerprint !== null || document.overrides || document.integrationFingerprints
       || document.sourceCommitSha || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
       ctx.addIssue({ code: 'custom', message: 'Database binding plans contain only one confirmed local scope repair and no rollout inputs.' });
-    }
-    return;
-  }
-  if (document.scope !== 'backup-program-publication' && document.actions.some(action => action.metadata?.backupWorkflowPublicationRequired === true
-    || action.metadata?.backupEnvironment !== undefined)) {
-    ctx.addIssue({ code: 'custom', message: 'Backup program publication requires its isolated selected-environment stage.' });
-  }
-  if (document.scope === 'backup-program-publication') {
-    if (document.actions.length !== 1 || document.actions.some(action => !isBackupProgramPublicationAction(action)
-      || action.metadata?.backupEnvironment !== document.environmentName || action.dependsOn?.length)
-      || document.observedFingerprint !== null || document.overrides || document.integrationFingerprints
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Backup program publication contains only its confirmed reviewed repository proposal and no provider or rollout inputs.' });
     }
     return;
   }
@@ -1140,8 +1001,6 @@ function dnsZoneLockKey(zone: z.infer<typeof dnsPlanDescriptorSchema>['zone']): 
 
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
-  if (document.scope === 'test-inbound-retirement') return [dnsZoneLockKey(retirementReview.parse(document.actions[0]?.metadata?.review).original.review.zone)];
-  if (document.scope === 'test-inbound-email') return [dnsZoneLockKey(testInboundReview.parse(document.actions[0]?.metadata?.review).zone)];
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
   if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];
   if (document.scope !== 'infrastructure-engine') return undefined;

@@ -325,3 +325,15 @@ export function isCloudPreparedForBudgets(project: Pick<Project, 'policies'> | n
   return Boolean(record?.gcpProjectId && record.requiredRoles.includes(environmentBudgetRole(record.gcpProjectId))
     && BUDGET_APIS.every(api => record.requiredApis.includes(api)));
 }
+
+/** Optional project-scoped preparation for one app's external HTTPS frontend. */
+export const HTTPS_FRONTEND_ACCESS = {
+  requiredApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
+  requiredRoles: ['roles/certificatemanager.owner', 'roles/compute.loadBalancerAdmin'],
+};
+
+export function isCloudPreparedForHttps(project: Pick<Project, 'policies'>, environmentProjectId?: string): boolean {
+  const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  return Boolean(record && HTTPS_FRONTEND_ACCESS.requiredApis.every(api => record.requiredApis.includes(api))
+    && HTTPS_FRONTEND_ACCESS.requiredRoles.every(role => record.requiredRoles.includes(role)));
+}
