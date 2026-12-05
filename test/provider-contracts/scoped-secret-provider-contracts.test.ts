@@ -6,7 +6,6 @@ import { CloudRunAdapter } from '../../src/adapters/providers/gcp/cloudrun.adapt
 import { AwsEngineAdapter } from '../../src/adapters/providers/aws/aws-engine.adapter.js';
 import { AzureEngineAdapter } from '../../src/adapters/providers/azure/azure-engine.adapter.js';
 import type { IHostingAdapter } from '../../src/domain/ports/hosting.port.js';
-import { registryCredentialLifecycle } from '../../src/domain/ports/registry-credential.port.js';
 
 const legacyReviewed: Array<[string, Pick<IHostingAdapter, 'capabilities'> & Partial<Pick<IHostingAdapter, 'observe' | 'setEnvVars'>>, boolean]> = [
   ['railway', new RailwayAdapter(), true],
@@ -17,7 +16,6 @@ const engineReviewed = [
   ['aws', new AwsEngineAdapter()],
   ['azure', new AzureEngineAdapter()],
 ] as const;
-const registryPasswordCopies = new Set(['railway', 'cloudrun']);
 
 describe('named-provider secret-only contract coverage', () => {
   it('covers every hosting provider', () => {
@@ -34,20 +32,11 @@ describe('named-provider secret-only contract coverage', () => {
     expect(typeof adapter.observe).toBe('function');
     expect(typeof adapter.setEnvVars).toBe('function');
   });
-  it.each(legacyReviewed)('%s has an explicit separate container-pull credential boundary', (_name, adapter) => {
-    const implemented = registryPasswordCopies.has(_name);
-    expect(Boolean(registryCredentialLifecycle(adapter))).toBe(implemented);
-    if (!implemented) {
-      expect(['native-workload-identity', 'build-input']).toContain(adapter.capabilities.registryCredentialModel);
-      expect(adapter.capabilities.registryCredentialGuidance).toBeTruthy();
-    }
-  });
-  it.each(engineReviewed)('%s engine access does not implement legacy secret writers or registry-password copying', (_name, adapter) => {
+  it.each(engineReviewed)('%s engine access does not implement legacy secret writers', (_name, adapter) => {
     expect(adapter).not.toHaveProperty('observe');
     expect(adapter).not.toHaveProperty('setEnvVars');
     expect(adapter.capabilities).not.toHaveProperty('supportsDeferredSecretUpdates');
     expect(adapter.capabilities).not.toHaveProperty('credentialUpdateActivation');
     expect(adapter.capabilities).not.toHaveProperty('credentialValueEvidence');
-    expect(registryCredentialLifecycle(adapter)).toBeUndefined();
   });
 });

@@ -4,7 +4,6 @@ import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
-import { applyCredentialLifecycle, pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
 import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
@@ -805,9 +804,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
 
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(planId);
-  // Validate only the plan's environment; credential plans span environments.
-  const validationEnvironment = 'error' in loaded || (loaded.document.scope ?? 'full') === 'credentials'
-    ? undefined : loaded.document.environmentName;
+  // Validate only the plan's environment.
+  const validationEnvironment = 'error' in loaded ? undefined : loaded.document.environmentName;
   const providerValidation = firstProviderSpecValidationFailure(spec, validationEnvironment);
   const invalidSpec = providerValidation ? { kind: 'invalid_spec' as const, message: providerValidation.message,
     hint: providerValidation.hint, details: providerValidation.details } : undefined;
@@ -842,8 +840,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github'));
   if (repositoryChanges) {
     const canonical = repositoryEnvironment(spec);
-    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), planScope === 'credentials' ? canonical : envName);
-    if (issue || planScope !== 'credentials' && envName !== canonical) {
+    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), envName);
+    if (issue || envName !== canonical) {
       return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
         reason: issue ?? 'This plan targets a different repository owner. Review the repository settings and plan again.' }] };
     }
@@ -973,23 +971,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: reviewedNamespace.resource.provider,
       reason: 'The shared project binding changed after the environment was reviewed. Run hv_plan again.' }] };
   }
-  if (invalidSpec && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
-  // These exceptions depend on the validated persisted scope. User-supplied
-  // scope labels cannot authorize infrastructure through the credential executor.
-  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository' && planScope !== 'credentials') {
+  if (invalidSpec && planScope !== 'repository') return invalidSpec;
+  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository') {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudrun',
       reason: 'Cloud Run infrastructure requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
   }
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };
   }
-  if (planScope === 'credentials') {
-    if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'Credential plans require the exact existing environment and cannot bootstrap.' }] };
-    const result = await applyCredentialLifecycle(ctx, { project: projectForPreflight, spec, specRevision: params.specRevision, planId, confirmActions: params.confirmActions });
-    return { kind: 'executed', envName, result, actionScopedWarnings: ['Use the managed rollout, then status/health. Configuration, authentication, deployment and application operation are separate outcomes. Revocation remains pending.'] };
-  }
-  const pendingCredential = pendingCredentialUpdate(project.id);
-  if (pendingCredential) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: `Recover credential plan ${pendingCredential} before other lifecycle mutations.` }] };
 
   const envSpec = spec.environments[envName];
   if (planScope === 'repository' || !envSpec) {

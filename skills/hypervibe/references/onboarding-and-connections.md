@@ -296,44 +296,11 @@ costs. Review any changes to the host instance separately with its owner.
 
 To save a delegated runtime key to a Google Cloud, AWS or Azure environment,
 run `hv_secrets action="collect" project="..." env="..."`. The private page
-offers each missing key. To replace an existing key, include its name with
-`key="INBOX_TOKEN"`. A delegated key can declare a source such as
-`credential.source="dotenv:.env.staging#INBOX_TOKEN"`. The name after
-`#` must match the key, and the file must be a regular dotenv file at the
-project checkout root. Review the filename, key and cloud destination on the
-page, then choose the file value to save it.
-
-For credential adoption or rotation, first inspect `hv_secrets` with an explicit
-environment and `view="inventory"`. Declare a non-secret `credential` descriptor
-on each related `spec.secrets` alias: role, label, purpose, kind, one safe source
-reference, and intended account/sandbox when applicable. Every alias of a role
-must share that descriptor; its environments/GitHub scopes remain explicit.
-Use `hv_plan scope="credentials" credential=<role> intent="adopt"` to review
-value-preserving adoption, or `intent="rotate"` to freeze one replacement.
-Never put values in the spec, URLs, command arguments or conversation.
-
-Apply only the reviewed action IDs, then use managed CI rollout and status/health.
-For pending or uncertain writes, inspect receipts and resume the same plan;
-do not regenerate or replace the input. An uncertainty-specific retry confirmation
-is a separate review decision. Keep configuration, new deployment, authentication,
-business operation and old-instance retirement distinct. Use returned creation
-URLs without changing their supported prefills. The plan states whether each
-cloud stages the value or immediately starts a new revision. Database-password
-roles change native authentication and then synchronize exact issuer/reference
-consumers; never substitute an environment-only edit. For Stripe webhook roles,
-use the returned same-endpoint Dashboard roll instructions and a private source
-for the replacement, preserving account/sandbox and endpoint identity. Leave
-old-key revocation pending until all consumers and application operations have
-evidence. Exact runtime service selections use `credential.runtimeConsumers`.
-
-For credential provenance, drift, or rotation requests, start with
-`hv_secrets project="..." env="..." view="inventory"`. Explain each role's local
-candidates, exact consumers, recorded synchronization, deployment identity and
-missing evidence. The inventory does not adopt or update values. Keep unknown
-rotation dates unknown; a successful deployment or homepage is not proof of
-credential authentication, application operation, or retirement of old instances.
-Use existing `hv_spec` → `hv_plan` → `hv_apply` for reviewed changes, then managed
-rollout and verification. Do not revoke an old credential on one consumer's success.
+offers each missing key (and lets you use a matching value from your local
+`.env` files or paste a new one). To replace an existing key, include its name
+with `key="API_KEY"`. To rotate rotatable secrets (including generated keys,
+database passwords, and third-party keys), run `hv_secrets action="rotate"`.
+To inspect secret ages without writing, run `hv_secrets action="ages"`.
 
 Declare application-owned opaque secrets with Hypervibe's supported versioned
 generator; users should not invent session keys or copy generated values.

@@ -2,9 +2,7 @@ import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repos
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
-import { credentialSourceInputKeys } from '../services/accepted-credential-inputs.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
-import { planCredentialLifecycle, pendingCredentialUpdate } from '../services/credential-lifecycle.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
 import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
 import { planApiPolicy } from '../services/api-policy.js';
@@ -131,9 +129,7 @@ import {
 
 export interface PlanOptions {
   /** Restrict the plan to one lifecycle stage. Omission preserves full-plan behavior. */
-  credential?: string;
-  intent?: 'adopt' | 'rotate';
-  scope?: 'full' | 'repository' | 'credentials' | 'retained-cleanup' | 'secrets' | 'backups' | 'pause-autodeploy';
+  scope?: 'full' | 'repository' | 'retained-cleanup' | 'secrets' | 'backups' | 'pause-autodeploy';
   /** Restrict the plan to these spec services (partial deploy); must be a subset of the spec. */
   serviceFilter?: string[];
   /** One-off env var overrides merged over spec.envVars, frozen (encrypted) into the plan. */
@@ -155,12 +151,11 @@ export interface PlanOptions {
 
 export interface EnvironmentPlan {
   databaseConsumers?: DatabaseConsumerReadiness[];
-  credentialReview?: { role: string; label: string; purpose: string; intent: 'adopt' | 'rotate'; source?: string; identity?: Record<string, unknown>; validation: import('../registry/credential-validation.registry.js').CredentialValidation; targets: Array<Record<string, unknown>> };
   domainSecurity?: DomainSecurityReadiness;
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
+  scope: 'full' | 'repository' | 'secrets' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
   environmentName: string;
@@ -1721,7 +1716,7 @@ export class PlanService {
     let observedHosting: ObservedState | undefined;
     if (pause) {
       if (options?.serviceFilter !== undefined || options?.envVarOverrides !== undefined || options?.envFile !== undefined
-        || options?.includeEnvFile !== undefined || options?.secretRefs !== undefined || options?.credential !== undefined || options?.intent !== undefined) {
+        || options?.includeEnvFile !== undefined || options?.secretRefs !== undefined) {
         return { error: 'scope="pause-autodeploy" takes only the project and environment. Remove deployment inputs and service filters.' };
       }
       if (!selectedEnvironment || desiredNativeAutoDeploy(selectedEnvironment, true) === undefined
@@ -1739,24 +1734,15 @@ export class PlanService {
     }
     const handoff = domainHandoffBlocker(specResult.spec, environmentName, this.envRepo.findByProjectAndName(project.id, environmentName));
     if (handoff) return { error: handoff };
-    // Existing credential values are separate from infrastructure ownership.
-    // Their isolated planners validate exact targets and cannot admit a service create/update as a side effect.
-    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'credentials') {
+    if (isEngineManaged(selectedEnvironment) && scope !== 'repository') {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {
       return { error: 'scope="backups" applies to native cloud automated backups (database.automatedBackups / storage.<name>.automatedBackups) on GCP, AWS, and Azure.' };
     }
-    // Existing credential operations have their own exact-target capability checks;
-    // they do not require permission to create the desired infrastructure.
-    const providerValidation = scope === 'credentials' || scope === 'repository'
+    const providerValidation = scope === 'repository'
       ? undefined : firstProviderSpecValidationFailure(specResult.spec, environmentName);
     if (providerValidation) return { error: providerValidation.message };
-    if (scope === 'credentials') return planCredentialLifecycle(projectWithSpecGitRemoteUrl(project, specResult.spec), specResult.spec, specResult.revision, environmentName, options!);
-    if (options?.credential || options?.intent) return { error: 'Credential review inputs require scope=credentials.' };
-    if (Object.keys(options?.secretRefs ?? {}).some(key => specResult.spec.secrets[key]?.credential)) return { error: 'Tracked credentials require a reviewed credential adoption or rotation plan.' };
-    const pendingCredential = pendingCredentialUpdate(project.id);
-    if (pendingCredential && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
     if (scope === 'repository') {
       const collaboration = collaborationCanonicalEnvironment(specResult.spec);
       if (!collaboration) {
@@ -1768,7 +1754,6 @@ export class PlanService {
       if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
       return this.planRepositoryInfrastructure(project, canonical, specResult, options);
     }
-    if (pendingCredential) return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
     if (scope === 'secrets') return this.planSecrets(projectWithSpecGitRemoteUrl(project, specResult.spec), environmentName, specResult, options!);
     if (scope === 'retained-cleanup') {
       const incompatibleInputs = [
@@ -1862,7 +1847,6 @@ export class PlanService {
       )
     )).sort();
     const reservedSecretKeys = new Set([
-      ...credentialSourceInputKeys(specResult.spec),
       ...managedSecretSlots.keys(),
       ...delegatedSecretSlots.keys(),
       ...immutableConflictKeys,

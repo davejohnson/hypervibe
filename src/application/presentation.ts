@@ -343,7 +343,7 @@ function planPresentation(data: DataRecord, envelope: CommandEnvelope): CommandP
   const lightTone = data.scope === 'full' && data.verified === true && !isBlocked && !actionScopedBlocked.length
     && !envelope.warnings?.length && !arrayValue(data.confirmActions).length && !arrayValue(data.unmanaged).length
     && !emailNotReady && !domainNeedsReview && !webhooksNeedReview
-    && !data.credentialReview && !arrayValue(data.databaseConsumers).length && !observation
+    && !arrayValue(data.databaseConsumers).length && !observation
     && complete && routinePlanActions(described);
   const emptyTitle = observation ? 'OBSERVATION' : verificationIncomplete ? 'VERIFICATION INCOMPLETE'
     : verifiedIdle ? 'IN SYNC' : 'NO CHANGES PROPOSED';

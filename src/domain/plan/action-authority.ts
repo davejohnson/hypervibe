@@ -1,5 +1,4 @@
 import { migrationVersionActionSchema } from './migration-version.contract.js';
-import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
 import { INBOUND_SIGNING_KEY_OPERATION } from '../services/email-inbound-signing.service.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
@@ -67,7 +66,6 @@ import {
 
 export type PlanMutationCapability =
   | 'database.source-version'
-  | 'credential.lifecycle.update'
   | 'database.scope.bind'
   | 'api.policy.accept'
   | 'hosting.volume.mutate'
@@ -405,7 +403,6 @@ export function resolvePlanActionAuthority(
 ): PlanActionAuthority | null {
   if (action.type === 'noop') return null;
   if (migrationVersionActionSchema.safeParse(action).success) return authority(action, 'database.source-version');
-  if (action.metadata?.operation === CREDENTIAL_OPERATION) return isCredentialAction(action) ? authority(action, 'credential.lifecycle.update') : null;
   if (!action.id.trim() || !action.resource.name.trim() || !action.resource.provider.trim()) {
     return null;
   }

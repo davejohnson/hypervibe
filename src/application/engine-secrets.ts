@@ -18,7 +18,6 @@ import { escapeHtml, serveMultiPastePage, type PasteField } from './local-paste-
 import { checkKnownSecret, keyHintHtml, KNOWN_SECRETS } from './local-secret-page.js';
 import { serveRevealPage } from './local-reveal-page.js';
 import { requestingAgent } from './requesting-agent.js';
-import { declaredDotenvCollection } from './declared-dotenv-collection.js';
 
 /**
  * Where an OpenTofu-managed environment keeps its runtime settings: Google
@@ -202,31 +201,11 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
     .find((other) => (other as { domainTarget?: { environment?: string } }).domainTarget?.environment === params.environmentName)?.domain;
   const domain = (forwardedFrom ?? environmentSpec.domain)?.trim().toLowerCase() ?? params.project.name;
   // Settings issued with a key (a reCAPTCHA site key) go on the same page, right after it.
-  const declaredKeys = keys.filter(key => params.spec.secrets?.[key]?.credential?.source?.startsWith('dotenv:'));
-  const defaults = keys.filter(key => !declaredKeys.includes(key));
-  const local: Record<string, { file: string; value: string }> = defaults.length ? localKeyValues(params.sourceDirectory, params.environmentName, defaults) : {};
-  const destinations = new Map<string, string>();
-  const sourceRows: Array<[string, string]> = [];
-  const declaredSource = (key: string) => declaredDotenvCollection(params.spec, params.environmentName, key, params.sourceDirectory, store, params.importedSecrets);
-  for (const key of declaredKeys) {
-    const selected = declaredSource(key)!;
-    if ('blocked' in selected && (!selected.destination || !missingOnly && keys.length === 1)) {
-      return { status: 'blocked', message: selected.blocked };
-    }
-    const destination = selected.destination!;
-    destinations.set(key, destination);
-    sourceRows.push([key + ' destination', destination]);
-    if ('blocked' in selected) {
-      sourceRows.push([key + ' source', selected.blocked]);
-      continue;
-    }
-    local[key] = selected;
-  }
+  const local: Record<string, { file: string; value: string }> = keys.length ? localKeyValues(params.sourceDirectory, params.environmentName, keys) : {};
   const companionOf = (key: string) => Object.entries(KNOWN_SECRETS).find(([, known]) => known.companions?.some((companion) => companion.key === key));
   const optional = (key: string) => { const declared = params.spec.secrets?.[key]; return Boolean(declared && 'required' in declared && declared.required === false); };
   const fields: PasteField[] = keys.map((key) => {
-    const purpose = params.spec.secrets?.[key]?.credential?.purpose;
-    const fromFile = { ...(purpose ? { description: purpose } : {}),
+    const fromFile = {
       ...(local[key] ? { fromFile: path.resolve(params.sourceDirectory ?? '.', local[key]!.file) } : {}), ...(optional(key) ? { optional: true } : {}) };
     const parent = companionOf(key);
     if (parent) return { id: key, ...fromFile, noteHtml: parent[1].companions!.find((companion) => companion.key === key)!.hintHtml };
@@ -237,18 +216,10 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   });
   const agent = requestingAgent();
   const collected = await serveMultiPastePage({
-    key: JSON.stringify(['collect', params.project.id, params.environmentName, missingOnly, keys,
-      [...destinations].map(([key, destination]) => [key, local[key]?.file, destination])]), provider: 'secret', scope: params.environmentName,
+    key: JSON.stringify(['collect', params.project.id, params.environmentName, missingOnly, keys]), provider: 'secret', scope: params.environmentName,
     ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}), ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
     accept: async (key, value) => {
-      let fromFile = typeof value === 'object' && 'fromFile' in value ? local[key] : undefined;
-      if (fromFile && destinations.has(key)) {
-        const current = declaredSource(key);
-        if (!current || 'blocked' in current || current.file !== fromFile.file || current.value !== fromFile.value || current.destination !== destinations.get(key)) {
-          return { ok: false, error: 'The declared source or destination changed. Reopen collection to review the current selection.' };
-        }
-        fromFile = current;
-      }
+      const fromFile = typeof value === 'object' && 'fromFile' in value ? local[key] : undefined;
       if (typeof value !== 'string' && !fromFile) return { ok: false, error: 'Paste the value from the service that issued it.' };
       const secret = fromFile ? fromFile.value : value as string;
       const known = KNOWN_SECRETS[key];
@@ -266,7 +237,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
       tabTitle: `Keys for ${params.environmentName}`, eyebrow: 'Add keys',
       titleHtml: `Add ${keys.length} key${keys.length === 1 ? '' : 's'} for ${escapeHtml(params.environmentName)}`,
       leadHtml: `${escapeHtml(agent)} needs ${keys.length === 1 ? 'this key' : 'these keys'} from the services ${escapeHtml(params.project.name)} uses${params.purpose ? ` to ${escapeHtml(params.purpose)}` : ''}. ${Object.keys(local).length ? 'Use a value your .env files already have, or create' : 'Create'} each one, paste it, and save.`,
-      rows: [...contextRows({ agent, project: params.project.name, environment: params.environmentName }), ['Domain', domain], ...sourceRows],
+      rows: [...contextRows({ agent, project: params.project.name, environment: params.environmentName }), ['Domain', domain]],
       fields, agent, storedWhere: `Saved to ${store.name} for ${params.environmentName}`, doneTitle: 'All keys are saved',
     },
   });
