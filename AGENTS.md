@@ -22,7 +22,10 @@ evidence until the code, requirements or conditions change.
 - Verify native identity, scope and ownership. Only provider-confirmed absence
   permits treating a resource as absent. Verify convergence before dependent
   effects. Stop on failure, uncertainty or pending approval unless the contract
-  specifies a bounded continuation.
+  specifies a bounded continuation. Keep failure recovery simple by default and
+  never add polling crons or meta-watchdogs; re-observe live state on the next
+  plan instead of inventing bespoke local attempt journals or reconciliation
+  scopes for routine API calls.
 - Confirm billable and data-bearing actions. Keep account, billing, invitation,
   secret import and apply approvals distinct. Preserve secret redaction and
   credential scope, including in plans, state and diagnostics. Follow the

@@ -118,6 +118,23 @@ these gates before designing or writing code:
 5. **Cloud parity over single-cloud snowflakes:** Before building a complex
    single-cloud workaround, check whether the problem is solved natively on
    other clouds or through a cleaner shared default.
+6. **No polling crons or meta-watchdogs:** Never generate a recurring workflow
+   or cron job to poll cloud health, alarms or backups, and never create a
+   watchdog to check another watchdog. Rely on native cloud features (native
+   backups, native alarms, native budgets) and read their status on demand when
+   asked (`hv_status`, `hv_health`).
+7. **Simple failure recovery by default:** This is a general engineering rule
+   across every command, adapter and provider—not limited to any single tool or
+   engine. When a network or provider call fails or its response is lost, stop
+   honestly, say the outcome is unconfirmed, and let the next normal read or
+   plan observe current live state (for example, OpenTofu refresh or re-running
+   `hv_plan`). Do not invent custom SQLite attempt journals, two-phase
+   `submitted`/`created` state machines, attempt tokens or dedicated
+   reconciliation `hv_plan` scopes for routine provider writes. Reserve
+   persisted attempt journals strictly for genuinely non-idempotent financial
+   purchases or one-time irreplaceable secret handoffs. If defensive recovery
+   plumbing would be larger or more complex than the feature itself, stop and
+   simplify the design instead.
 
 ### Experience and writing principles
 
