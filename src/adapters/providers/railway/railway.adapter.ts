@@ -5,8 +5,6 @@ import { railwayDeploySource } from './railway-deploy-source.js';
 import {
   observeRailwayNativeRelease, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy, verifyRailwayNativeCommitTarget,
 } from './railway-native-release.js';
-import { runRailwayDatabaseTask } from './railway-database-task.js';
-import { createRailwayDatabaseInitializationInspection } from './railway-database-initialization-inspection.js';
 import { GraphQLClient, gql } from 'graphql-request';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
 import { randomBytes } from 'crypto';
@@ -36,7 +34,6 @@ import { createRailwayVersionInspection } from './railway-version-inspection.js'
 import { createRailwayRuntimeEvidence, railwaySshCredentialsForProject, railwaySshProjectAllowed, readRailwayServerVersion, trustedRailwaySshCredentials } from './railway-runtime-evidence.js';
 import type { MigrationInspectionAccess } from '../../../domain/plan/migration-version.contract.js';
 import { createRailwayDatabaseRotationConfiguration } from './railway-database-rotation.js';
-import { createRailwayDatabaseInitialization } from './railway-database-initialization.js';
 import { railwayReplicaConfiguration } from './railway-replica-configuration.js';
 import {
   createHostingServiceCreateRecovery,
@@ -314,19 +311,6 @@ export class RailwayAdapter implements
   };
   readonly railwayRuntimeEvidence = createRailwayRuntimeEvidence(() => this.client, () => this.credentials);
   readonly railwayDatabaseRotationConfiguration = createRailwayDatabaseRotationConfiguration(() => this.client, this.railwayRuntimeEvidence);
-  readonly databaseInitialization = createRailwayDatabaseInitializationInspection(() => this.client, async source => {
-    const volume = await this.resolveBackupVolume({ projectId: source.providerScope.projectId!,
-      environmentId: source.providerScope.environmentId!, serviceId: source.primaryExternalId }, source.resourceIdentity.volumeId);
-    if (volume.instanceId !== source.resourceIdentity.volumeInstanceId) throw new Error('Database volume identity changed.');
-  });
-  readonly railwayDatabaseInitialization = createRailwayDatabaseInitialization(() => this.client,
-    async (target, expectedVolumeId, options) => {
-      // Reuse the existing exact target and multi-region replica checks for
-      // every volume admission; scalar numReplicas alone is insufficient.
-      const eligible = await this.observeWebServiceVolume(target, expectedVolumeId);
-      if (eligible.state === 'unknown') return { success: false, error: eligible.reason };
-      return this.resolveServiceVolume(target, expectedVolumeId, options);
-    });
 
   readonly capabilities: ProviderCapabilities = {
     supportedBuilders: ['nixpacks', 'dockerfile'],
@@ -4465,39 +4449,6 @@ export class RailwayAdapter implements
     if (!this.client) {
       throw new Error('Not connected. Call connect() first.');
     }
-    if (options?.declaredTask?.databaseTask) {
-      const source = options.declaredTask.databaseTask.source;
-      const phase = options.declaredTask.databaseTask.state?.phase;
-      const observeOrCleanupOnly = phase && ['deployed', 'terminal', 'cleanup-attempted', 'complete'].includes(phase);
-      let registryCredentials = options.declaredTask.registryCredentials;
-      const githubRepo = parseGitHubRepoFromRemote(options.gitRemoteUrl);
-      if (!observeOrCleanupOnly && !registryCredentials && options.declaredTask.expectedImage.startsWith('ghcr.io/')) {
-        try {
-          registryCredentials = (await import('../github/package-pull.js')).githubPackagePullCredentials({ githubRepo: githubRepo ?? undefined }) ?? undefined;
-        } catch { /* A credential selection failure remains a closed private task preflight. */ }
-      }
-      options = { ...options, declaredTask: { ...options.declaredTask, registryCredentials } };
-      return runRailwayDatabaseTask({ client: this.client, environment, service, command, options,
-        verifyVolume: async () => {
-          const volume = await this.resolveBackupVolume({ projectId: source.providerScope.projectId!,
-            environmentId: source.providerScope.environmentId!, serviceId: source.primaryExternalId }, source.resourceIdentity.volumeId);
-          if (volume.instanceId !== source.resourceIdentity.volumeInstanceId) throw new Error('Database volume identity changed.');
-        },
-        cleanup: async (id, instanceId, taskName) => {
-          const target = { scope: 'environment' as const, projectId: source.providerScope.projectId!, environmentId: source.providerScope.environmentId! };
-          const instance = await this.inspectServiceInstance(id, target.environmentId);
-          if (instance.state === 'absent') return { success: true };
-          if (instance.state !== 'present' || instance.instanceId !== instanceId) return { success: false };
-          const result = await this.client!.request<unknown>(gql`
-            query DatabaseTaskCleanupOwnership($id: String!) { service(id: $id) { id name projectId deletedAt } }
-          `, { id });
-          if (!isRecord(result) || !isRecord(result.service) || result.service.id !== id
-            || result.service.name !== taskName || result.service.projectId !== target.projectId || result.service.deletedAt !== null) return { success: false };
-          return this.deleteService(id, target, { allowMutation: true });
-        },
-        logs: id => this.getDeploymentLogs(id, 500),
-      });
-    }
     const client = this.client;
     const startedAt = Date.now();
     const cleanupWarnings: string[] = [];
@@ -8531,7 +8482,6 @@ providerRegistry.register({
         environmentTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live' },
         recoveryTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
         privateMigrationSourceInspection: 'railway-postgres-ssh',
-        databaseInitializationTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
         serviceVolumes: { workloadKinds: ['web'], retention: 'retain-only' } },
       databaseEngines: ['postgres'],
       databaseTeardownVolume: true,

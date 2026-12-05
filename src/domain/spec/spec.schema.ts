@@ -1,7 +1,6 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
-import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import { googleRoutingBudgetProblem } from './google-routing.js';
@@ -287,8 +286,8 @@ export const databaseSpecSchema = z.object({
   resilience: databaseResilienceSchema.optional(),
   /** Keep provider-managed connection aliases tied to its existing issuer password. */
   credentialAliases: z.object({ mode: z.literal('issuer-references') }).strict().optional(),
-  /** One-use destructive initialization of empty persistence on an exact existing database. */
-  freshInitialization: databaseFreshInitializationIntentSchema.optional(),
+  /** Removed: accepted transiently so spec validation emits an upgrade message. */
+  freshInitialization: z.unknown().optional(),
   /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
   passwordGeneration: z.number().int().positive().optional(),
   /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
@@ -1868,10 +1867,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
         message: 'Traffic switching requires a domainTarget, a Cloudflare-proxied domain, and enabled application maintenance. Explicit DNS intent must enable its Cloudflare proxy. Keep the original app paused while routing to its replacement.' });
     }
   }
-  const databaseBootstrap = environment.database?.freshInitialization?.bootstrap;
-  if (databaseBootstrap && !Object.hasOwn(environment.services, databaseBootstrap.service)) {
-    ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization', 'bootstrap', 'service'],
-      message: 'Database bootstrap requires an explicitly declared application service.' });
+  if (environment.database?.freshInitialization !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization'],
+      message: 'database.freshInitialization has been removed. To initialize or replace a database, provision a fresh database or use database.releaseCommand / hv_migrate.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });

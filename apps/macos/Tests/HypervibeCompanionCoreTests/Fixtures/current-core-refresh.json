@@ -211,14 +211,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -593,14 +585,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -1927,14 +1911,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"
@@ -2309,14 +2285,6 @@
                   ]
                 },
                 "privateMigrationSourceInspection": "railway-postgres-ssh",
-                "databaseInitializationTasks": {
-                  "variableMode": "references",
-                  "execution": "temporary-workload",
-                  "status": "ready-for-live",
-                  "databaseProviders": [
-                    "railway"
-                  ]
-                },
                 "serviceVolumes": {
                   "workloadKinds": [
                     "web"

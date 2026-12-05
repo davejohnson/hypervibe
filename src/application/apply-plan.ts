@@ -8,13 +8,8 @@ import { applyCredentialLifecycle, pendingCredentialUpdate } from '../domain/ser
 import { applyServiceInstanceAction } from '../domain/services/service-instance.service.js';
 import { applyRepositoryVariable, isRepositoryVariableAction, pendingRepositoryVariableEnvironment, repositoryVariablesEnvironment } from '../domain/services/repository-variables.service.js';
 import { applyDatabaseCredentialAliases, verifyDatabaseCredentialAliases } from '../domain/services/database-credential-aliases.service.js';
-import { applyDatabaseFreshInitialization } from '../domain/services/database-fresh-initialization.service.js';
-import { hasPendingDatabaseInitialization } from '../domain/plan/database-initialization.contract.js';
-import { databaseSeedGeneration } from '../domain/services/database-seed-generation.js';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
 import { applyMigrationSourceVersion } from './migration-version-inspection.js';
-import { databaseBootstrapActionSchema, hasPendingDatabaseBootstrap, matchesDatabaseBootstrapObservationOrCleanup } from '../domain/plan/database-bootstrap.contract.js';
-import { applyDatabaseBootstrap } from '../domain/services/database-bootstrap.service.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
@@ -985,18 +980,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
     }
   } catch { return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
     reason: 'Retained repository-variable ownership is malformed or ambiguous; no new mutation is authorized.' }] }; }
-  const bootstrapAction = loaded.document.actions[0];
-  const observationOrCleanup = planScope === 'database-bootstrap' && environment
-    && loaded.run.projectId === project.id && loaded.run.environmentId === environment.id
-    && loaded.document.actions.length === 1 && bootstrapAction
-    && ctx.repos.components.findByEnvironmentId(environment.id).some(component =>
-      component.id === bootstrapAction.metadata?.componentId
-      && matchesDatabaseBootstrapObservationOrCleanup(component.bindings, bootstrapAction));
-  if (invalidSpec && !observationOrCleanup && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
-  // These exceptions depend on the validated persisted scope and, for retained
-  // tasks, its exact acknowledged execution. User-supplied scope labels cannot
-  // authorize infrastructure through the credential/recovery executor.
-  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository' && planScope !== 'credentials' && !observationOrCleanup) {
+  if (invalidSpec && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
+  // These exceptions depend on the validated persisted scope. User-supplied
+  // scope labels cannot authorize infrastructure through the credential executor.
+  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository' && planScope !== 'credentials') {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudrun',
       reason: 'Cloud Run infrastructure requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
   }
@@ -1008,18 +995,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (pendingDatabaseAliases && planScope !== 'database-credential-aliases') {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'A database reference repair needs readback verification. Recover its isolated plan before other mutations.' }] };
-  }
-  const initializationEnvironments = planScope === 'credentials'
-    ? ctx.repos.environments.findByProjectId(project.id) : environment ? [environment] : [];
-  if (planScope !== 'database-bootstrap' && initializationEnvironments.some(candidate =>
-    ctx.repos.components.findByEnvironmentId(candidate.id).some(component => hasPendingDatabaseBootstrap(component.bindings)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'Private database bootstrap has a retained attempt. Recover its isolated stage before other mutations.' }] };
-  }
-  if (planScope !== 'database-initialization' && initializationEnvironments.some(candidate =>
-    ctx.repos.components.findByEnvironmentId(candidate.id).some(component => hasPendingDatabaseInitialization(component.bindings)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'Database initialization needs exact readback verification. Recover its isolated stage before other mutations.' }] };
   }
   if (planScope === 'credentials') {
     if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'Credential plans require the exact existing environment and cannot bootstrap.' }] };
@@ -1084,41 +1059,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
       handler: action => applyMigrationSourceVersion(ctx, { project, spec, source: environment, targetName: reviewed.data.metadata.targetEnvironment }, planId, action) });
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
-  if (planScope === 'database-bootstrap') {
-    const reviewedAction = databaseBootstrapActionSchema.safeParse(loaded.document.actions[0]);
-    if (loaded.document.databaseBootstrapReady !== true || !environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
-      || loaded.document.actions.length !== 1 || !reviewedAction.success || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Database bootstrap requires one exact action and the existing environment; it cannot deploy applications.' }] };
-    }
-    const blocked = planService.providerPreflight([reviewedAction.data.metadata.hostingProvider]);
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision,
-      confirmActions: params.confirmActions, handler: action =>
-        resolvePlanActionAuthority(action)?.capability === 'database.bootstrap'
-          ? applyDatabaseBootstrap({ project: projectForPreflight, spec: envSpec, environmentName: envName,
-            action, confirmed: new Set(params.confirmActions), encrypted: loaded.document.overrides?.databaseBootstrapEncrypted })
-          : Promise.resolve({ success: false, status: 'blocked' as const, message: 'Only the exact reviewed database bootstrap action is authorized.' }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [
-      'Private task authentication and schema bootstrap do not prove running application readiness. Future backups, restore verification and managed deployment remain separate.' ] };
-  }
-  if (planScope === 'database-initialization') {
-    if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
-      || loaded.document.actions.length !== 1 || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Initialization requires its exact ready plan and existing environment; it cannot bootstrap applications.' }] };
-    }
-    const blocked = planService.providerPreflight([envSpec.database?.provider ?? 'unconfigured']);
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision,
-      confirmActions: params.confirmActions, handler: action =>
-        resolvePlanActionAuthority(action)?.capability === 'database.fresh-initialization'
-          ? applyDatabaseFreshInitialization({ project: projectForPreflight, spec: envSpec, environmentName: envName,
-            action, confirmed: new Set(params.confirmActions), encrypted: loaded.document.overrides?.databaseInitializationEncrypted })
-          : Promise.resolve({ success: false, status: 'blocked' as const, message: 'Only the exact reviewed database initialization is authorized.' }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [
-      'This stage authorizes only database storage initialization. Application rollout, schema migrations, SQL access, backups and restore remain separate.' ] };
   }
   if (planScope === 'database-credential-aliases') {
     if (loaded.document.databaseCredentialAliasesReady !== true || !environment || loaded.run.projectId !== project.id
@@ -5191,10 +5131,6 @@ export async function applyDatabaseSeed(
     };
   }
 
-  const databaseGeneration = databaseSeedGeneration(component, environment.platformBindings);
-  if (databaseGeneration === null || action.metadata?.databaseGeneration !== databaseGeneration) {
-    return { success: false, status: 'blocked', message: 'The database generation changed or is unverified. Re-plan before running the seed command.' };
-  }
   const result = await runEnvironmentTask({
     project,
     environment,
@@ -5226,9 +5162,8 @@ export async function applyDatabaseSeed(
 
   const currentComponent = ctx.repos.components.findById(component.id);
   const currentEnvironment = ctx.repos.environments.findById(environment.id);
-  if (!currentComponent || !currentEnvironment || currentComponent.externalId !== component.externalId
-    || databaseSeedGeneration(currentComponent, currentEnvironment.platformBindings) !== databaseGeneration) {
-    return { success: false, status: 'blocked', message: 'The database generation changed during the seed task. Its outcome was not recorded as current seed completion.' };
+  if (!currentComponent || !currentEnvironment || currentComponent.externalId !== component.externalId) {
+    return { success: false, status: 'blocked', message: 'The database binding changed during the seed task. Its outcome was not recorded as current seed completion.' };
   }
   const seededAt = new Date().toISOString();
   ctx.repos.components.updateBindings(component.id, {
@@ -5236,7 +5171,6 @@ export async function applyDatabaseSeed(
       commandHash,
       seededAt,
       source: 'hv_apply',
-      ...(databaseGeneration ? { databaseGeneration } : {}),
     },
   });
 
