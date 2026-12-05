@@ -120,6 +120,7 @@ export interface ObservedMaintenanceEdge {
 export interface ObservedMaintenanceWorkload {
   state: 'running' | 'suspended' | 'unknown';
   serviceId: string;
+  environmentId?: string;
   workloadKind: string;
   /** Prior trigger/scaling state may differ from currently draining execution state. */
   wasRunning?: boolean;
