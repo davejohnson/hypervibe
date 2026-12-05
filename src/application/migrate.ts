@@ -473,9 +473,14 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       return { blocked: `Restore the hosting settings for ${params.to} with hv_spec before continuing. Its existing binding does not identify a Google Cloud project.` };
     }
     // One database server per app: where the app already has a shared one, the new environment's database joins it.
+    const boundGcpProject = (name: string) => {
+      const bound = (ctx.repos.environments.findByProjectAndName(params.project.id, name)?.platformBindings as { projectId?: unknown } | undefined)?.projectId;
+      return typeof bound === 'string' && bound ? bound : undefined;
+    };
     const sharing = Object.entries(specResult.spec.environments).filter(([name, environment]) => name !== params.to && environment.hosting.provider === 'cloudrun'
       && environment.database?.provider === 'cloudsql' && environment.database.placement === 'app' && !environment.database.hostEnvironment
-      && (environment.hosting.gcpProjectId ?? '') === (gcpProjectId ?? '') && (environment.hosting.region ?? 'us-central1') === region).map(([name]) => name);
+      // An environment set up through the repository's connection names its Google project only in its saved record.
+      && (environment.hosting.gcpProjectId ?? boundGcpProject(name) ?? '') === (gcpProjectId ?? '') && (environment.hosting.region ?? 'us-central1') === region).map(([name]) => name);
     const proposed = proposeTargetEnvironment(sourceSpec, { region, domain: params.domain, gcpProjectId,
       existingDatabase: Boolean((bindings?.engine as EngineBinding | undefined)?.database), joinSharedServer: sharing.length > 0 });
     return { patch: proposed, message: `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
