@@ -3,7 +3,7 @@ import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/s
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
-import { recordNewDatabaseSettings } from '../application/new-database-settings.js';
+import { recordNewCacheVersion, recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
@@ -624,6 +624,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const retained = project ? ctx.repos.environments.findByProjectId(project.id)
           : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
             .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
+        recordNewCacheVersion(candidateSpec, previousSpec ?? existingRepositorySpec?.spec);
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
           recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
             Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);

@@ -1,4 +1,5 @@
 import { addGoogleHttpsLoadBalancer } from './gcp-https-load-balancer.js';
+import { memorystoreVersionName } from '../../../../domain/spec/cache-defaults.js';
 import { addGoogleRecoveryCopy, type GoogleRecoverySource } from './gcp-recovery-copy.js';
 import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
@@ -190,6 +191,8 @@ export interface GcpCacheInput {
   instanceName: string;
   tier: 'BASIC' | 'STANDARD_HA';
   memorySizeGb: number;
+  /** Redis version such as "7.2". Omitted for a cache set up before versions were recorded. */
+  redisVersion?: string;
   /** VPC network and subnetwork names services use to reach the private Redis address. */
   network: string;
   subnetwork: string;
@@ -667,7 +670,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       region: input.region,
       tier: input.cache.tier,
       memory_size_gb: input.cache.memorySizeGb,
-      redis_version: 'REDIS_7_2',
+      redis_version: memorystoreVersionName(input.cache.redisVersion),
       authorized_network: `projects/${input.projectId}/global/networks/${input.cache.network}`,
       // AUTH stays on; the generated AUTH string lives only in encrypted engine state and in Secret Manager.
       auth_enabled: true,

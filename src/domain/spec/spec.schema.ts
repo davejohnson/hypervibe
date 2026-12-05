@@ -329,6 +329,8 @@ export const databaseSpecSchema = z.object({
 export const cacheSpecSchema = z.object({
   provider: providerIdSchema,
   engine: z.literal('redis').default('redis'),
+  /** Redis version, for example "7.2". No default: a new cache needs one, and an existing cache keeps what it runs. */
+  version: z.string().regex(/^\d+\.(?:\d+|x)$/, 'Use a Redis version such as "7.2".').optional(),
   /** Provider-native placement. Omitted values preserve an existing cache. */
   region: z.string().trim().min(1).optional(),
   /** Existing provider-native network name or full resource id. */
@@ -2072,6 +2074,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
         path: ['removeEnvVars'],
       });
     }
+  }
+  if (environment.cache?.version !== undefined && environment.cache.provider !== 'memorystore') {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
   }
   for (const [serviceName, service] of Object.entries(environment.services)) {
     if (service.workerPaused !== undefined && (!['cloudrun', 'aws'].includes(environment.hosting.provider) || service.workloadKind !== 'worker' || service.onDemand)) {

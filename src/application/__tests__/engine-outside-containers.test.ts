@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
 import * as domainPlanning from '../infrastructure-engine-domain.js';
+import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
 import { gcpSecretStore, planGcpTeardown, planInfrastructureEngine, strayStateResources } from '../infrastructure-engine.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -381,6 +382,28 @@ it.each(['example.com', 'other.org'])('keeps an existing primary DNS owner when 
     [old]: { owner: 'gcp-domain', zone: { zoneName: 'example.com' } }, [next]: { owner: expect.stringMatching(/^gcp-domain-[a-f0-9]+$/), zone: { zoneName } },
   } } });
   expect(f.configurations.at(-1)!.resources['google_cloud_run_domain_mapping.domain_a_example_com']?.name).toBe(old);
+});
+
+it('asks for the Redis version of a cache Google would create, and never for one that exists', async () => {
+  const f = fixture();
+  const cache = (version?: string) => projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, cache: { provider: 'memorystore', ...(version && { version }) } },
+  } });
+  const reports = (reason: string) => vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(async ({ configuration }) => {
+    f.configurations.push(configuration);
+    return { ok: true, segmentId: 's', planFile: '/not-executed', blockers: [], unmanagedDeletes: [], actions: configuration.resources['google_redis_instance.cache']
+      ? [{ id: 'cache:redis', type: reason.includes('create') ? 'create' as const : 'update' as const, resource: { kind: 'cache', name: 'redis', provider: 'gcp' }, verified: true, reason }] : [] } as never;
+  });
+  vi.spyOn(cloudPrepare, 'isCloudPreparedForCache').mockReturnValue(true);
+  const planned = (version?: string) => planInfrastructureEngine(f.ctx, { project: f.project, spec: cache(version), specRevision: 1, environmentName: 'staging' });
+  reports('OpenTofu will create google_redis_instance.cache.');
+  expect(await planned()).toEqual({ blocked: [expect.stringMatching(/^The new cache for staging needs a Redis version, and Hypervibe has no default version\. Agent: do not ask the user to pick\. Find Google's current stable version.*environments\.staging\.cache\.version/)] });
+  expect(await planned('8.0')).not.toHaveProperty('blocked');
+  expect(JSON.stringify(f.configurations.at(-1)!.files)).toContain('"redis_version":"REDIS_8_0"');
+  // An upgrade must not break an unchanged app: a cache that exists without a recorded version plans as before.
+  reports('OpenTofu will update google_redis_instance.cache.');
+  expect(await planned()).not.toHaveProperty('blocked');
+  expect(JSON.stringify(f.configurations.at(-1)!.files)).toContain('"redis_version":"REDIS_7_2"');
 });
 
 it('asks for the PostgreSQL version of a new server of its own instead of assuming one', async () => {

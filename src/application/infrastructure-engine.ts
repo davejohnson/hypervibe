@@ -1,4 +1,6 @@
 import { chooseCloudSqlVersion } from '../domain/spec/database-defaults.js';
+import { chooseMemorystoreVersion } from '../domain/spec/cache-defaults.js';
+import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
 import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
@@ -1625,6 +1627,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(cacheSpec ? { cache: {
       instanceName: cacheInstanceName, tier: (cacheSpec.tier === 'STANDARD_HA' ? 'STANDARD_HA' : 'BASIC') as 'BASIC' | 'STANDARD_HA',
       memorySizeGb: Math.max(1, parseInt(cacheSpec.size ?? '1', 10) || 1),
+      ...(cacheSpec.version ? { redisVersion: cacheSpec.version } : {}),
       network: cacheSpec.network ?? 'default', subnetwork: cacheSpec.subnetwork ?? cacheSpec.network ?? 'default', wireServices: cacheReady,
     } } : {}),
     ...(!cacheSpec && engineBinding.cache ? { retiredCache: true } : {}),
@@ -1871,6 +1874,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       secretId: databaseSecretId, iamUser: wakeUser, ...(workerAppAccess ? { appAccess: workerAppAccess, region: context.region, labels } : {}) },
   }] : [];
   const cacheAction = serviceActions.find((action) => action.id === 'cache:redis');
+  // No default version: a cache Google would really create needs one recorded. An existing cache is never asked.
+  if (cacheSpec && !cacheSpec.version && actionCreates(cacheAction, 'google_redis_instance.cache')) return { blocked: [chooseMemorystoreVersion(environmentName)] };
   const s3CredentialActions: PlanAction[] = pendingS3Storage.map((storageName) => {
     const bucketAction = serviceActions.find((action) => action.id === `storage:${storageName}`);
     return {
