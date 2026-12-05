@@ -78,14 +78,6 @@ reconstructed official REST/API responses through the real serialized clients
 and shared commands in ordinary CI. They are documentation-based semantic
 checks, not pinned-schema certification or live provider evidence.
 
-The [repository-variable contract](github/repository-variables/README.md) pins
-GitHub's numeric repository identity and Actions variable endpoints. The named
-CI-provider comparison covers GitHub Actions, the only registered CI provider.
-Normal acceptance exercises complete bounded inventory, serialized create/update
-acknowledgements, exact stale checks, explicit zero-write adoption, durable
-uncertain-outcome reconciliation, inspection and value-free command responses.
-These offline checks establish neither live permissions nor workflow execution.
-
 The [database provisioning review](../../docs/database-provisioning-evidence.md)
 and `database-provisioning-provider-matrix.json` cover every registered database
 provider, including hosting-backed databases. The normal acceptance test checks

@@ -1,4 +1,3 @@
-import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
 import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
@@ -78,7 +77,6 @@ export type PlanMutationCapability =
   | 'github.ci.rollback'
   | 'github.ci.release'
   | 'github.applied-spec-hash.sync'
-  | 'ci.repository-variable.sync'
   | 'github.collaboration.sync'
   | 'github.infrastructure.sync'
   | 'github.delegated-secret.sync'
@@ -406,7 +404,6 @@ export function resolvePlanActionAuthority(
   action: PlanAction
 ): PlanActionAuthority | null {
   if (action.type === 'noop') return null;
-  if (isRepositoryVariableAction(action)) return authority(action, 'ci.repository-variable.sync');
   if (migrationVersionActionSchema.safeParse(action).success) return authority(action, 'database.source-version');
   if (action.metadata?.operation === CREDENTIAL_OPERATION) return isCredentialAction(action) ? authority(action, 'credential.lifecycle.update') : null;
   if (!action.id.trim() || !action.resource.name.trim() || !action.resource.provider.trim()) {

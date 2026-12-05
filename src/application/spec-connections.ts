@@ -56,12 +56,6 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
   };
 
   const devops = resolveDevOpsSelection(spec);
-  if (devops?.ci && Object.keys(spec.devops?.ci?.repositoryVariables ?? {}).length > 0) {
-    const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
-    add(registration?.connectionProvider ?? devops.ci.provider,
-      repositoryEnvironment(spec),
-      'Repository configuration variables', [devops.code.scope]);
-  }
   for (const [envName, envSpec] of Object.entries(spec.environments)) {
     add(envSpec.hosting.provider, envName, 'hosting');
     if (envSpec.database) add(envSpec.database.provider, envName, 'database');
