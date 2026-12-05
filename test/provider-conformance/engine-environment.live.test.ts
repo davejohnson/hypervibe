@@ -228,7 +228,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         }
         if (google) return readGcpDatabaseExposure(google, created, environmentName);
         const auth = await awsEngineAuthentication(aws!);
-        return readAwsDatabaseExposure({ region: aws!.region, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } }, created);
+        return readAwsDatabaseExposure({ region: effectiveRegion, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } }, created);
       };
 
       const journalFile = path.join(workspace, 'fixture-evidence.json');
@@ -431,8 +431,8 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
                 if (aws) {
                   const auth = await awsEngineAuthentication(aws);
                   const name = `hv-${projectName}-${environmentName}`;
-                  process.stdout.write(`\n${await sampleAwsWebRelease({ region: aws.region, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } },
-                    `arn:aws:ecs:${aws.region}:${aws.accountId}:service/${name}/${name}-web`)}\n`);
+                  process.stdout.write(`\n${await sampleAwsWebRelease({ region: effectiveRegion, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } },
+                    `arn:aws:ecs:${effectiveRegion}:${aws.accountId}:service/${name}/${name}-web`)}\n`);
                 }
                 throw error;
               }
@@ -442,7 +442,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
               // Teardown deletes the services and their logs, so read why they are not running first.
               if (aws) {
                 const auth = await awsEngineAuthentication(aws);
-                process.stdout.write(`\n${await readAwsContainerTrouble({ region: aws.region, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } }, `/hypervibe/hv-${projectName}-${environmentName}/tasks`)}\n`);
+                process.stdout.write(`\n${await readAwsContainerTrouble({ region: effectiveRegion, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } }, `/hypervibe/hv-${projectName}-${environmentName}/tasks`)}\n`);
               }
               throw new Error('Fixture apply is incomplete; no dependent release is authorized.');
             }
