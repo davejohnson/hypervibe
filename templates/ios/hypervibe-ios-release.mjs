@@ -103,6 +103,9 @@ export function parseReleaseConfig(env = process.env, cwd = process.cwd()) {
     releaseSha,
     repository: required(env, "GITHUB_REPOSITORY"),
     serverEvidenceVersion,
+    cloudRunEvidenceRuntime: env.HYPERVIBE_CLOUD_RUN_EVIDENCE_RUNTIME,
+    expectedServerRelease: env.HYPERVIBE_EXPECTED_SERVER_RELEASE,
+    serverRunAttempt: env.HYPERVIBE_SERVER_RUN_ATTEMPT,
     serverEvidencePath: path.resolve(
       cwd,
       env.HYPERVIBE_SERVER_EVIDENCE_PATH?.trim() || "hypervibe-server-release.json"
@@ -447,6 +450,13 @@ async function submitBetaReview(config, build) {
 }
 
 function validateServerEvidence(config, serverEvidence) {
+  if (config.cloudRunEvidenceRuntime) {
+    const module = {exports: {}};
+    new Function('module', Buffer.from(config.cloudRunEvidenceRuntime, 'base64').toString('utf8'))(module);
+    return module.exports.verifyCloudRunReceipt(serverEvidence, JSON.parse(config.expectedServerRelease), {
+      repository: config.repository, sha: config.releaseSha, runId: config.serverRunId, attempt: config.serverRunAttempt,
+    });
+  }
   const resources = serverEvidence?.target?.resources;
   const services = Array.isArray(resources)
     ? resources.map((resource) => resource?.logicalName)
@@ -467,11 +477,11 @@ function validateServerEvidence(config, serverEvidence) {
   if (serverEvidence.credentialActivation !== undefined) {
     normalizeCredentialActivation(serverEvidence.credentialActivation, resources);
   }
-  return services;
+  return { services, source: serverEvidence.source };
 }
 
 export function buildReleaseManifest(config, serverEvidence, app, build, releasedAt) {
-  const services = validateServerEvidence(config, serverEvidence);
+  const { services, source } = validateServerEvidence(config, serverEvidence);
   if (!/^[0-9a-f]{64}$/.test(config.serverEvidenceSha256 || '')) {
     throw new Error("The exact original server evidence digest is required for mobile provenance");
   }
@@ -483,7 +493,7 @@ export function buildReleaseManifest(config, serverEvidence, app, build, release
       sha: config.releaseSha,
       buildContractFingerprint: config.buildContractFingerprint,
     },
-    server: {...serverEvidence.source, workflowRunId: config.serverRunId, evidenceSha256: config.serverEvidenceSha256},
+    server: {...source, workflowRunId: config.serverRunId, evidenceSha256: config.serverEvidenceSha256},
     services,
     app: {
       bundleId: config.bundleId,

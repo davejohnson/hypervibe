@@ -15,7 +15,7 @@ import { projectSpecSchema, type IosSpec } from '../spec/spec.schema.js';
 import { effectiveRuntimeInstallCommand, type ProjectRuntime } from '../spec/project-runtime.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
-import { buildIosReleaseWorkflow, IOS_RELEASE_WORKFLOW_RENDERER_REVISION } from './ios-release-workflow.service.js';
+import { buildIosReleaseWorkflow, CLOUD_RUN_IOS_RELEASE_RENDERER_REVISION, IOS_RELEASE_WORKFLOW_RENDERER_REVISION } from './ios-release-workflow.service.js';
 import { resolveReviewedBranchDeployTargets } from './managed-ci-targets.js';
 import {
   MANAGED_CI_DEPLOYMENT_CONTRACT_RUNTIME_SOURCE,
@@ -99,7 +99,7 @@ export function githubActionsWorkflowInputHash(params: {
   const providerRendererRevision = providerRegistry.getMetadata(params.provider)?.orchestration?.ci?.rendererRevision;
   const ios = params.ios?.release
     ? {
-        rendererRevision: IOS_RELEASE_WORKFLOW_RENDERER_REVISION,
+        rendererRevision: params.target.cloudRunIosRelease ? CLOUD_RUN_IOS_RELEASE_RENDERER_REVISION : IOS_RELEASE_WORKFLOW_RENDERER_REVISION,
         buildContractFingerprint: iosBuildContractFingerprint(params.ios!, params.target.runtime),
         bundleId: params.ios.bundleId,
         release: params.ios.release,
@@ -151,7 +151,7 @@ export function githubActionsServerProgramFingerprint(params: {
   });
 }
 
-export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }): {
+export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }, mobileEnvironment?: string): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -160,7 +160,7 @@ export function resolveBranchDeployTargets(project: Project, installedPromotion?
   const specRow = projectSpecRepo.findLatest(project.id);
   const parsedSpec = specRow ? projectSpecSchema.safeParse(specRow.document) : null;
   if (parsedSpec?.success) {
-    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, installedPromotion);
+    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, installedPromotion, mobileEnvironment);
     const byEnvironment = new Map(resolved.targets.map((target) => [target.environmentName, target]));
     const resolving = new Set<string>();
     const resolveProgram = (target: BranchDeployTarget): string => {

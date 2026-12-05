@@ -8,10 +8,13 @@ import type {
   BranchDeployReleaseTarget,
   BranchDeployRuntimeResource,
   BranchDeployTarget,
+  CloudRunIosReleaseSource,
 } from '../ports/ci-deploy.port.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 import { withMigrationReleaseCommand } from '../spec/spec-bootstrap.js';
 import { effectiveBranchCiAutoDeploy, type ProjectSpec } from '../spec/spec.schema.js';
+import { engineCiIntent } from '../spec/engine-ci.js';
+import { recordedReleaseWorkflows } from '../spec/release-workflow-record.js';
 import { environmentDeploymentContractHashForApply } from './deployment-contract.service.js';
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -210,7 +213,27 @@ export function managedCiEnvironmentBindings(
   };
 }
 
-export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec, installedPromotion?: { target: string; source: string }): {
+function resolveCloudRunIosRelease(project: Project, spec: ProjectSpec, source: string): CloudRunIosReleaseSource {
+  const intent = engineCiIntent(spec, source);
+  const recorded = new EnvironmentRepository().findByProjectAndName(project.id, source)?.platformBindings;
+  const bindings = parseHostingBindings(recorded ? { platformBindings: recorded } : null);
+  const problem = () => new Error(`iOS release needs the applied Google release workflow and workload identities for "${source}". Review and publish its Hypervibe release workflow first.`);
+  if (!intent || bindings.provider !== 'cloudrun' || !bindings.projectId || !bindings.region || !recorded) throw problem();
+  const workflowFingerprints = recordedReleaseWorkflows(recorded);
+  if (!workflowFingerprints.length) throw problem();
+  const resources = Object.keys(spec.environments[source]!.services).map(service => {
+    const bound = bindings.services?.[service];
+    const name = bound?.serviceId ?? bound?.jobName ?? bound?.workerPoolName;
+    const kind = bound?.serviceId ? 'services' : bound?.jobName ? 'jobs' : 'workerPools';
+    if (!name || !bound?.resourceUid) throw problem();
+    return { service, resourceUid: bound.resourceUid,
+      serviceId: `projects/${bindings.projectId}/locations/${bindings.region}/${kind}/${name}`,
+      imageRepository: `${bindings.region}-docker.pkg.dev/${bindings.projectId}/hypervibe/${source}-${service}`.toLowerCase() };
+  });
+  return { environment: intent.environmentName, branch: intent.branch, workflowFingerprints, resources };
+}
+
+export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec, installedPromotion?: { target: string; source: string }, mobileEnvironment?: string): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
   migration: { includeStep: boolean; command?: string; note?: string };
@@ -298,6 +321,7 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
       }));
     const target: BranchDeployTarget = {
       environmentName,
+      ...(environmentName === mobileEnvironment && environment.ios?.release?.serverEnvironment ? { cloudRunIosRelease: resolveCloudRunIosRelease(project, spec, environment.ios.release.serverEnvironment) } : {}),
       ...(environment.api ? { api: environment.api } : {}),
       kind,
       branch,

@@ -442,7 +442,13 @@ type WorkflowSelection = {
 type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string } | ({ ok: true } & ManagedWorkflowContract);
 
 export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' | 'rollback' = 'use-installed'): WorkflowResolution {
-  const { targets, migration } = resolveBranchDeployTargets(params.project);
+  let resolved: ReturnType<typeof resolveBranchDeployTargets>;
+  try { resolved = resolveBranchDeployTargets(params.project, undefined, params.environmentName); }
+  catch (error) {
+    if (!params.environmentSpec.ios?.release?.serverEnvironment || !(error instanceof Error)) throw error;
+    return { ok: false, reason: 'bindings-incomplete', error: error.message };
+  }
+  const { targets, migration } = resolved;
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
     return {
@@ -502,7 +508,7 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
         let upstream: string | undefined = source.environmentName;
         while (upstream && upstream !== target.environmentName) upstream = promotionSources.get(upstream);
         if (upstream === target.environmentName) continue;
-        const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName });
+        const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName }, params.environmentName);
         const promoted = historical.targets.find(t => t.environmentName === target.environmentName)!;
         const confirmed = accepted(promoted);
         if (confirmed) return confirmed;

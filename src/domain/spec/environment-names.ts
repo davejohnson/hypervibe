@@ -16,7 +16,7 @@ export function environmentName(names: EnvironmentNames | undefined, key: string
 const coordinates = [
   'primaryEnvironment', 'devops.canonicalEnvironment', 'github.canonicalEnvironment', 'collaboration.canonicalEnvironment',
   'github.actions.*.environment',
-  'environments.*.deploy.promoteFrom', 'environments.*.ios.release.promoteFrom',
+  'environments.*.deploy.promoteFrom', 'environments.*.ios.release.promoteFrom', 'environments.*.ios.release.serverEnvironment',
   'environments.*.database.hostEnvironment', 'environments.*.domainTarget.environment',
   'environments.*.dataMigration.fromEnvironment', 'environments.*.edgeDomain.fromEnvironment',
   'secrets.*.environments.*',

@@ -134,6 +134,17 @@ adopted by each exact deployment. Current managed workflows cannot establish
 that fact and reject versioned requests before deploying. Railway continues to
 emit native deployment IDs for unversioned operations.
 
+A TestFlight environment can retain its app identity and signing environment
+while declaring `ios.release.serverEnvironment` for a different Cloud Run
+backend. The named backend needs a published Hypervibe branch release workflow
+and applied workload identities. The generated mobile workflow verifies the
+producer at the deployed commit, selects the exact successful run attempt and
+checks the receipt against the recorded Cloud Run resources and image digests.
+It verifies the same evidence again before upload and records the digest of the
+original receipt. Existing deployments keep their v4 evidence contract.
+The Cloud Run receipt mode covers TestFlight builds and distribution. App Store
+review submission and API-version promotion still require their existing proof.
+
 ## DG-128
 
 The managed iOS runtime (`templates/ios/hypervibe-ios-release.mjs`) must validate server evidence before provider effects and must never reuse an existing Apple build solely by version/build number. Without original-upload identity proof, retries and collisions fail closed before distribution or success evidence. Advance the iOS-only renderer revision in `ios-release-workflow.service.ts` for intentional runtime migrations; the shared workflow input hash must preserve server-only projects. Keep source/emitted-runtime HTTP-boundary regressions and the deliberately old-contract workflow-lock regression in ordinary acceptance tests.

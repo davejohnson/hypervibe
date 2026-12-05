@@ -4,7 +4,7 @@ on:
 @@AUTOMATIC_TRIGGER@@  workflow_dispatch:
     inputs:
       commit_sha:
-        description: Exact monorepo commit already deployed to @@ENVIRONMENT@@
+        description: Exact monorepo commit already deployed to @@SERVER_ENVIRONMENT@@
         required: true
         type: string
       server_run_id:
@@ -40,7 +40,7 @@ jobs:
     env:
       HYPERVIBE_ENVIRONMENT: @@ENVIRONMENT_JSON@@
       HYPERVIBE_BUNDLE_ID: @@BUNDLE_ID_JSON@@
-      HYPERVIBE_EXPECTED_SERVER_RELEASE: @@EXPECTED_SERVER_RELEASE_JSON@@
+      HYPERVIBE_EXPECTED_SERVER_RELEASE: @@EXPECTED_SERVER_RELEASE_JSON@@@@CLOUD_RUN_EVIDENCE_ENV@@
       HYPERVIBE_IOS_BUILD_CONTRACT_FINGERPRINT: @@IOS_BUILD_FINGERPRINT_JSON@@
       HYPERVIBE_IOS_INPUT_PATHS: @@IOS_INPUT_PATHS_JSON@@
       HYPERVIBE_IOS_WORKFLOW_PATH: @@IOS_WORKFLOW_PATH_JSON@@
@@ -80,14 +80,18 @@ jobs:
                 || !Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) {
               throw new Error('Server release evidence must come from a successful run of the exact managed server workflow');
             }
+            if (expected.artifactName && (run.head_repository?.full_name !== context.payload.repository?.full_name
+              || run.head_branch !== expected.workflowRef.slice('refs/heads/'.length) || !['push', 'workflow_dispatch'].includes(run.event))) {
+              throw new Error('Cloud Run release evidence must come from the reviewed repository and branch');
+            }
             const { data } = await github.rest.actions.listWorkflowRunArtifacts({
               ...context.repo, run_id: numericRunId, per_page: 100,
             });
             if (!Array.isArray(data.artifacts) || data.total_count !== data.artifacts.length) throw new Error('Server artifact listing is incomplete');
             const matchingArtifacts = data.artifacts.filter(artifact => (
               Number.isSafeInteger(artifact.id) && artifact.id > 0
-              && String(artifact.name).startsWith(expected.artifactPrefix)
-              && /^[0-9a-f]{40}$/.test(artifact.name.slice(expected.artifactPrefix.length))
+              && (expected.artifactName ? artifact.name === expected.artifactName : String(artifact.name).startsWith(expected.artifactPrefix)
+                && /^[0-9a-f]{40}$/.test(artifact.name.slice(expected.artifactPrefix.length)))
               && artifact.expired === false && artifact.workflow_run?.id === numericRunId
               && String(artifact.workflow_run?.head_sha || '').toLowerCase() === workflowSha
             ));
@@ -95,10 +99,10 @@ jobs:
             const {data: jobs} = await github.rest.actions.listJobsForWorkflowRunAttempt({
               ...context.repo, run_id: numericRunId, attempt_number: run.run_attempt, per_page: 100,
             });
-            contract.exports.assertCurrentReleaseAttempt(run, matchingArtifacts[0], jobs, 'deploy');
+            contract.exports.assertCurrentReleaseAttempt(run, matchingArtifacts[0], jobs, expected.artifactName ? 'release' : 'deploy');
             const {data: currentRun} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: numericRunId});
             contract.exports.assertSameReleaseAttempt(run, currentRun, expected.workflowRef);
-            const sha = matchingArtifacts[0].name.slice(expected.artifactPrefix.length);
+            const sha = expected.artifactName ? workflowSha : matchingArtifacts[0].name.slice(expected.artifactPrefix.length);
             if (requestedSha && requestedSha.toLowerCase() !== sha) throw new Error('commit_sha does not match the server release artifact');
             const source = {exports: {}};
             new Function('module', Buffer.from(process.env.HYPERVIBE_RELEASE_SOURCE_RUNTIME, 'base64').toString('utf8'))(source);
@@ -120,11 +124,26 @@ jobs:
         id: gate
         shell: bash
         env:
-          HYPERVIBE_SERVER_EVIDENCE_PATH: ${{ runner.temp }}/hypervibe-server-evidence/hypervibe-server-release.json
+          HYPERVIBE_SERVER_EVIDENCE_PATH: ${{ runner.temp }}/hypervibe-server-evidence/@@SERVER_EVIDENCE_FILENAME@@
           HYPERVIBE_SERVER_EVIDENCE_VERSION: "@@SERVER_EVIDENCE_VERSION@@"
           HYPERVIBE_REQUESTED_SHA: ${{ steps.provenance.outputs.sha }}
+          HYPERVIBE_SERVER_RUN_ID: ${{ steps.provenance.outputs.server_run_id }}
+          HYPERVIBE_SERVER_RUN_ATTEMPT: ${{ steps.provenance.outputs.server_run_attempt }}
           HYPERVIBE_CREDENTIAL_ACTIVATION_VALIDATOR: @@CREDENTIAL_ACTIVATION_VALIDATOR_JSON@@
         run: |
+          if [[ -n "${HYPERVIBE_CLOUD_RUN_EVIDENCE_RUNTIME:-}" ]]; then
+            node <<'NODE'
+          const fs = require('node:fs');
+          const env = process.env;
+          const runtime = {exports: {}};
+          new Function('module', Buffer.from(env.HYPERVIBE_CLOUD_RUN_EVIDENCE_RUNTIME, 'base64').toString('utf8'))(runtime);
+          runtime.exports.verifyCloudRunReceipt(JSON.parse(fs.readFileSync(env.HYPERVIBE_SERVER_EVIDENCE_PATH, 'utf8')),
+            JSON.parse(env.HYPERVIBE_EXPECTED_SERVER_RELEASE), {repository: env.GITHUB_REPOSITORY,
+              sha: env.HYPERVIBE_REQUESTED_SHA, runId: env.HYPERVIBE_SERVER_RUN_ID, attempt: env.HYPERVIBE_SERVER_RUN_ATTEMPT});
+          fs.appendFileSync(env.GITHUB_OUTPUT, 'sha=' + env.HYPERVIBE_REQUESTED_SHA + '\n');
+          NODE
+            exit $?
+          fi
           node -e 'const fs=require("fs"); const evidence=JSON.parse(fs.readFileSync(process.env.HYPERVIBE_SERVER_EVIDENCE_PATH,"utf8")); const expected=JSON.parse(process.env.HYPERVIBE_EXPECTED_SERVER_RELEASE); const exact=(value,keys)=>value&&typeof value==="object"&&!Array.isArray(value)&&JSON.stringify(Object.keys(value).sort())===JSON.stringify([...keys].sort()); const canonical=(value)=>Array.isArray(value)?value.map(canonical):value&&typeof value==="object"?Object.fromEntries(Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([key,child])=>[key,canonical(child)])):value; const same=(left,right)=>JSON.stringify(canonical(left))===JSON.stringify(canonical(right)); if(!exact(evidence,["version","provider","environment","deploymentContractFingerprint","source","target","programFingerprint","verifiedAt",...(evidence&&evidence.credentialActivation!==undefined?["credentialActivation"]:[])])||evidence.version!==Number(process.env.HYPERVIBE_SERVER_EVIDENCE_VERSION)||evidence.provider!==expected.provider||evidence.environment!==process.env.HYPERVIBE_ENVIRONMENT||evidence.programFingerprint!==expected.programFingerprint||!/^[0-9a-f]{64}$/.test(evidence.deploymentContractFingerprint)||typeof evidence.verifiedAt!=="string"||Number.isNaN(Date.parse(evidence.verifiedAt))) throw new Error("server evidence contract mismatch"); if(!exact(evidence.source,["repository","sha"])||evidence.source.repository!==process.env.GITHUB_REPOSITORY||!/^[0-9a-f]{40}$/i.test(evidence.source.sha)) throw new Error("server evidence repository/SHA mismatch"); if(process.env.HYPERVIBE_REQUESTED_SHA&&evidence.source.sha!==process.env.HYPERVIBE_REQUESTED_SHA) throw new Error("server evidence does not match requested SHA"); if(!exact(evidence.target,["scope","bindingsFingerprint","resources"])||!/^[0-9a-f]{64}$/.test(evidence.target.bindingsFingerprint)||!Array.isArray(evidence.target.resources)||evidence.target.resources.length===0) throw new Error("server evidence target mismatch"); const resources=evidence.target.resources; for(const resource of resources) if(!exact(resource,["logicalName","workloadKind","providerResourceType","providerResourceId","imageUri"])||typeof resource.logicalName!=="string"||!resource.logicalName||typeof resource.providerResourceId!=="string"||!resource.providerResourceId||!(["web","worker","cron"].includes(resource.workloadKind))||!(["service","job"].includes(resource.providerResourceType))||(resource.providerResourceType==="job"&&resource.workloadKind!=="cron")||(resource.imageUri!==null&&!/^[^\s@]+@sha256:[0-9a-f]{64}$/.test(resource.imageUri))) throw new Error("server evidence resource mismatch"); const identities=resources.map(({imageUri,...identity})=>identity); if(evidence.target.bindingsFingerprint!==expected.target.bindingsFingerprint||!same(evidence.target.scope,expected.target.scope)||!same(identities,expected.target.resources)) throw new Error("server evidence does not match the exact reviewed deployment target"); if(evidence.credentialActivation!==undefined) { const normalize=new Function(Buffer.from(process.env.HYPERVIBE_CREDENTIAL_ACTIVATION_VALIDATOR,"base64").toString("utf8")+"\nreturn normalizeCredentialActivation;")(); normalize(evidence.credentialActivation, resources); } fs.appendFileSync(process.env.GITHUB_OUTPUT, "sha="+evidence.source.sha+"\n");'
       - name: Verify mobile source contract
         uses: actions/github-script@v9
@@ -132,7 +151,7 @@ jobs:
           HYPERVIBE_CANDIDATE_SHA: ${{ steps.gate.outputs.sha }}
           HYPERVIBE_BUILD_CONTRACT_RUNTIME: @@IOS_BUILD_CONTRACT_RUNTIME_JSON@@
           HYPERVIBE_SERVER_CONTRACT_RUNTIME: @@SERVER_CONTRACT_RUNTIME_JSON@@
-          HYPERVIBE_SERVER_EVIDENCE_PATH: ${{ runner.temp }}/hypervibe-server-evidence/hypervibe-server-release.json
+          HYPERVIBE_SERVER_EVIDENCE_PATH: ${{ runner.temp }}/hypervibe-server-evidence/@@SERVER_EVIDENCE_FILENAME@@
         with:
           script: |
             try {
@@ -143,6 +162,14 @@ jobs:
               new Function('module', 'require', Buffer.from(process.env.HYPERVIBE_BUILD_CONTRACT_RUNTIME, 'base64').toString('utf8'))(module, require);
               const fingerprint = module.exports.iosBuildContractFingerprint(spec.environments?.[process.env.HYPERVIBE_ENVIRONMENT]?.ios, spec.runtime);
               if (fingerprint !== process.env.HYPERVIBE_IOS_BUILD_CONTRACT_FINGERPRINT) throw new Error('different mobile contract');
+              const expected = JSON.parse(process.env.HYPERVIBE_EXPECTED_SERVER_RELEASE);
+              if (expected.artifactName) {
+                const {data: workflow} = await github.rest.repos.getContent({ ...context.repo, path: expected.workflowPath, ref: process.env.HYPERVIBE_CANDIDATE_SHA });
+                if (workflow.type !== 'file' || workflow.encoding !== 'base64' || typeof workflow.content !== 'string') throw new Error('missing release workflow');
+                const sha = require('node:crypto').createHash('sha256').update(Buffer.from(workflow.content, 'base64')).digest('hex');
+                if (!expected.workflowFingerprints.includes(sha)) throw new Error('different reviewed Cloud Run release workflow');
+                return;
+              }
               const serverEvidence = JSON.parse(require('fs').readFileSync(process.env.HYPERVIBE_SERVER_EVIDENCE_PATH, 'utf8'));
               const hashSource = Buffer.from(process.env.HYPERVIBE_SERVER_CONTRACT_RUNTIME, 'base64').toString('utf8');
               const sourceContract = new Function('spec', 'environmentName', 'createHash', hashSource + '\nreturn deploymentContractFingerprint(spec, environmentName);')(spec, process.env.HYPERVIBE_ENVIRONMENT, require('node:crypto').createHash);
@@ -411,7 +438,7 @@ jobs:
       HYPERVIBE_SERVER_RUN_ID: ${{ needs.build.outputs.server_run_id }}
       HYPERVIBE_SERVER_RUN_ATTEMPT: ${{ needs.build.outputs.server_run_attempt }}
       HYPERVIBE_SERVER_ARTIFACT_ID: ${{ needs.build.outputs.server_artifact_id }}
-      HYPERVIBE_EXPECTED_SERVER_RELEASE: @@EXPECTED_SERVER_RELEASE_JSON@@
+      HYPERVIBE_EXPECTED_SERVER_RELEASE: @@EXPECTED_SERVER_RELEASE_JSON@@@@CLOUD_RUN_EVIDENCE_ENV@@
       HYPERVIBE_RELEASE_ATTEMPT_RUNTIME: @@IOS_RELEASE_ATTEMPT_RUNTIME_JSON@@
       HYPERVIBE_MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
       HYPERVIBE_BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
@@ -501,10 +528,10 @@ jobs:
             if (run.id !== id || run.run_attempt !== attempt || contract.exports.normalizeWorkflowPath(run.path, expected.workflowRef) !== expected.workflowPath) throw new Error('The selected server attempt changed before upload');
             const {data: listed} = await github.rest.actions.listWorkflowRunArtifacts({...context.repo, run_id: id, per_page: 100});
             if (!Array.isArray(listed.artifacts) || listed.total_count !== listed.artifacts.length) throw new Error('Server artifact listing is incomplete');
-            const artifacts = listed.artifacts.filter(artifact => artifact.name === expected.artifactPrefix + process.env.HYPERVIBE_RELEASE_SHA);
+            const artifacts = listed.artifacts.filter(artifact => artifact.name === (expected.artifactName ?? expected.artifactPrefix + process.env.HYPERVIBE_RELEASE_SHA));
             if (artifacts.length !== 1 || artifacts[0].id !== artifactId) throw new Error('The selected server artifact changed before upload');
             const {data: jobs} = await github.rest.actions.listJobsForWorkflowRunAttempt({...context.repo, run_id: id, attempt_number: attempt, per_page: 100});
-            contract.exports.assertCurrentReleaseAttempt(run, artifacts[0], jobs, 'deploy');
+            contract.exports.assertCurrentReleaseAttempt(run, artifacts[0], jobs, expected.artifactName ? 'release' : 'deploy');
             const {data: currentRun} = await github.rest.actions.getWorkflowRun({...context.repo, run_id: id});
             contract.exports.assertSameReleaseAttempt(run, currentRun, expected.workflowRef);
       - name: Run Hypervibe-managed TestFlight release
@@ -513,7 +540,7 @@ jobs:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
           HYPERVIBE_IPA_PATH: ${{ steps.ipa.outputs.path }}
-          HYPERVIBE_SERVER_EVIDENCE_PATH: ${{ runner.temp }}/hypervibe-server-evidence/hypervibe-server-release.json
+          HYPERVIBE_SERVER_EVIDENCE_PATH: ${{ runner.temp }}/hypervibe-server-evidence/@@SERVER_EVIDENCE_FILENAME@@
           HYPERVIBE_IOS_RELEASE_OUTPUT: ${{ github.workspace }}/hypervibe-ios-release.json
         run: node "$HYPERVIBE_MANAGED_RELEASE_RUNTIME"
       - name: Upload iOS release manifest
