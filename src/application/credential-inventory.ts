@@ -29,7 +29,6 @@ import { credentialManagement } from '../domain/registry/credential-validation.r
 import { credentialRuntimeServices } from '../domain/services/credential-runtime-consumers.js';
 import { secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { importedCredentialProvenance } from './cloud-secret-import.js';
-import { credentialOperationEvidence, type CredentialOperationResult } from './credential-operation-verification.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 
 type Presence = 'present' | 'absent' | 'unknown';
@@ -84,7 +83,7 @@ interface Credential {
   identity: { state: 'unknown' | 'validated'; reason: string; intended?: Record<string, unknown> };
   management?: { managementUrl: string; creationUrl: string };
   lifecycle?: { state: string; planId?: string; revocation: 'pending' };
-  applicationOperation: { state: 'unknown'; reason: string } | CredentialOperationResult;
+  applicationOperation: { state: 'unknown'; reason: string };
   updates: Array<{ runId: string; actionId: string; at: string; outcome: RunReceipt['status']; writeOutcome: 'recorded-success' | 'unknown' }>;
   nextAction: string;
 }
@@ -498,14 +497,12 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
     if (sources.length) entry.source.acquisitions = sources;
     entry.aliases = [...new Set(entry.aliases)].sort();
     if (entry.id.startsWith('role:')) {
-      entry.applicationOperation = await credentialOperationEvidence(ctx, project, spec, entry.id.slice(5), { [env]: identityMatches ? observed : null });
       const prefix = `credential:${entry.id.slice(5)}:`;
       entry.updates.push(...credentialRuns.flatMap(run => run.receipts.filter(receipt => receipt.step.startsWith(prefix)).map(receipt => ({
         runId: run.id, actionId: receipt.step, at: receipt.timestamp, outcome: receipt.status,
         writeOutcome: receipt.status === 'success' ? 'recorded-success' as const : 'unknown' as const,
       }))));
     }
-    const role = entry.id.startsWith('role:') ? entry.id.slice(5) : undefined;
     const runtimeConsumers = entry.consumers.filter(consumer => consumer.kind === 'hosting' || consumer.kind === 'container-pull');
     const acceptedRole = entry.lifecycle?.state === 'accepted';
     if (entry.lifecycle?.state === 'pending') {
@@ -520,14 +517,6 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
       entry.nextAction = 'Finish the accepted configuration rollout: inspect hv_status and hv_ci_status, then complete the existing managed rollout through hv_ci_trigger if required. Verify the application operation after activation; preserve the accepted input.';
     } else if (acceptedRole && runtimeConsumers.some(consumer => consumer.activation.state === 'unknown')) {
       entry.nextAction = 'Inspect hv_status and hv_ci_status to confirm the exact accepted deployment for every runtime consumer. Complete any existing managed rollout before verifying application operations; preserve the accepted input.';
-    } else if (acceptedRole && role && runtimeConsumers.length && entry.applicationOperation.state !== 'verified') {
-      const health = `hv_health project=${JSON.stringify(project.name)} credential=${JSON.stringify(role)}`;
-      const checks = Object.values(spec.secrets).find(slot => slot.credential?.role === role)?.credential?.verification;
-      entry.nextAction = entry.applicationOperation.state === 'failed'
-        ? `Investigate the failed application assertion, perform the approved operation, then use ${health} to verify a fresh receipt for the accepted deployment.`
-        : checks?.length
-          ? `Use ${health} to verify declared application receipts for every runtime consumer. Declare any missing meaningful checks through hv_spec; authentication alone does not verify the application operation.`
-          : `Declare a meaningful application-operation check for every runtime consumer through hv_spec, then use ${health} to verify its receipt for the accepted deployment.`;
     } else if (entry.localCandidates.some(candidate => candidate.comparisonToAccepted === 'different')) {
       entry.nextAction = 'A local candidate differs from the accepted credential. Review an explicit replacement through hv_plan; do not overwrite accepted values automatically.';
     } else if (acceptedRole) {
