@@ -62,7 +62,6 @@ import { declaredInfrastructureKeys } from '../services/infrastructure-env-keys.
 import { buildCacheEnvVarsFromComponent } from '../services/cache-env.js';
 import { CACHE_OPERATIONS, planCache } from '../services/cache-plan.service.js';
 import { planDatabaseResilience, DATABASE_RESILIENCE_OPERATIONS } from '../services/database-resilience-plan.service.js';
-import { supportsDatabaseCheckpoint } from '../ports/database-checkpoint.port.js';
 import {
   addDomainRegistrationDependency,
   cloudflareRegistrarCredentialRequirement,
@@ -164,7 +163,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
   environmentName: string;
@@ -560,25 +559,6 @@ export class PlanService {
           }
         } catch {
           // Unknown observations preserve the cleanup record and block provider writes.
-        }
-      }
-
-      if (environmentSpec.database?.resilience?.checkpoint && localDatabase && dbProvider
-        && observed.completeness.databases === 'complete') {
-        const database = observed.databases.find(candidate =>
-          candidate.provider === dbProvider && candidate.externalId === localDatabaseExternalId);
-        if (database) {
-          try {
-            const result = await adapterFactory.getDatabaseAdapter(dbProvider, project, { environment, hosting: environmentSpec.hosting });
-            if (!result.success || !supportsDatabaseCheckpoint(result.adapter)) {
-              throw new Error('The database adapter cannot observe recovery checkpoints.');
-            }
-            const checkpointSource = await result.adapter.observeCheckpointSource(environment, localDatabase);
-            database.resilience = { ...database.resilience, checkpointSource };
-          } catch {
-            observed.partial = true;
-            observed.warnings.push('Database checkpoint observation is unavailable; checkpoint creation is blocked until its exact source and inventory can be verified.');
-          }
         }
       }
 
@@ -2378,19 +2358,13 @@ export class PlanService {
       capabilities: providerRegistry.getMetadata(environmentSpec.database?.provider ?? '')
         ?.lifecycle?.databaseResilience,
     });
-    const checkpointActions = databaseResilience.actions.filter(action =>
-      action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.checkpointCreate && action.type !== 'noop');
-    const checkpointStageActive = checkpointActions.length > 0;
     const databaseScopeBinding = await planDatabaseScopeBinding({ spec: environmentSpec, environment,
       components: local.components, project: projectForPlan, adapterFactory, databaseBindings: this.componentRepo });
-    if (checkpointStageActive && serviceFilter) {
-      return { error: 'A service-filtered plan cannot skip a pending database checkpoint. Run hv_plan without services to complete the isolated backup stage first.' };
-    }
     const nativeDeploySources = this.nativeDeploySourcePlan(projectForPlan, environmentName, environment, environmentSpec, observed);
     if (desiredNativeAutoDeploy(environmentSpec) !== undefined && nativeDeploySources.actions.length) {
       return { error: 'The provider-native deployment setting or target changed during planning. Run hv_plan again to review the trigger before other changes.' };
     }
-    const providerSafetyStageActive = checkpointStageActive || maintenanceStageActive
+    const providerSafetyStageActive = maintenanceStageActive
       || dataMigration.pending
       || nativeDeploySources.actions.length > 0;
     const databaseBindingStageActive = !providerSafetyStageActive && databaseScopeBinding.actions.length > 0;
@@ -2816,7 +2790,7 @@ export class PlanService {
     actions.push(...ios.actions);
     actions.push(...githubConfirmationActions);
 
-    const ciConfigurationPending = checkpointStageActive || ciBindingStage || ciWorkflowPublicationActions.length > 0;
+    const ciConfigurationPending = ciBindingStage || ciWorkflowPublicationActions.length > 0;
     const scheduleActivations = ciConfigurationPending ? [] : planScheduleActivations({ environment, environmentSpec, observed });
     actions.push(...scheduleActivations);
 
@@ -3013,13 +2987,7 @@ export class PlanService {
     const volumeStageActive = !providerSafetyStageActive && !databaseBindingStageActive && !ciBindingStageActive && !ciWorkflowPublicationStageActive
       && serviceVolumes.actions.some(action => action.type !== 'noop');
     let stagedLaterActions: PlanAction[] = [];
-    if (checkpointStageActive) {
-      // A recovery checkpoint acts only on an already-bound database. It must
-      // precede workflow publication and unrelated reconciliation, and must
-      // never carry their dependency edges or advance a deployment marker.
-      actions = checkpointActions.map(action => ({ ...action, dependsOn: undefined }));
-      databaseResilience.warnings.push('This plan is limited to the requested database checkpoint. After its provider completion is verified, re-run hv_plan for remaining infrastructure changes. A completed snapshot is not a tested restore.');
-    } else if (databaseBindingStageActive) {
+    if (databaseBindingStageActive) {
       actions = databaseScopeBinding.actions;
       databaseScopeBinding.warnings.push('This plan records only verified metadata for the existing database. Re-run hv_plan for remaining deployment work.');
     } else if (ciBindingStageActive) {
@@ -3174,7 +3142,7 @@ export class PlanService {
           : {}),
       }
       : undefined;
-    const isolatedCiStage = checkpointStageActive || databaseBindingStageActive || ciBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive;
+    const isolatedCiStage = databaseBindingStageActive || ciBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive;
     const ciSelection = resolveDevOpsSelection(specResult.spec)?.ci;
     const ciConnectionProvider = ciSelection
       ? devOpsProviderRegistry.ciProvider(ciSelection.provider)?.connectionProvider
@@ -3185,7 +3153,7 @@ export class PlanService {
     const planBlocked = isolatedCiStage
       ? this.providerPreflight(isolatedProviders)
       : blocked;
-    const planInputRequired = checkpointStageActive || databaseBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive
+    const planInputRequired = databaseBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive
       ? []
       // A volume's new workload identity is prepared with provisionOnly;
       // no application code runs until a later, separately reviewed full plan.
@@ -3196,15 +3164,15 @@ export class PlanService {
       : ciBindingStageActive
         ? ciBindingInputRequired
         : secretInputRequired;
-    const planOverrides = checkpointStageActive || databaseBindingStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive || instanceIdentityStage ? undefined : overrides;
-    const persistedScope = databaseBindingStageActive ? 'database-bindings' as const : checkpointStageActive ? 'database-checkpoint' as const
+    const planOverrides = databaseBindingStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive || instanceIdentityStage ? undefined : overrides;
+    const persistedScope = databaseBindingStageActive ? 'database-bindings' as const
       : ciBindingStageActive
       ? ((volumeIdentityStage || namespaceBindingStage || instanceIdentityStage) && !managedCiEnabled ? 'hosting-bindings' as const : 'managed-ci-bindings' as const)
       : ciWorkflowPublicationStageActive
         ? 'managed-ci-publication' as const
         : volumeStageActive ? 'service-volumes' as const : 'full' as const;
     const actionKinds = new Set(actions.map((action) => action.resource.kind));
-    const integrationFingerprints = checkpointStageActive || databaseBindingStageActive || ciWorkflowPublicationStageActive ? {} : {
+    const integrationFingerprints = databaseBindingStageActive || ciWorkflowPublicationStageActive ? {} : {
       ...((!ciBindingStageActive || actionKinds.has('payment')) && stripeSync.fingerprint
         ? { stripe: stripeSync.fingerprint } : {}),
       ...((!ciBindingStageActive || actionKinds.has('email')) && email.fingerprint
@@ -3229,7 +3197,7 @@ export class PlanService {
       observedFingerprint: instanceIdentityStage || databaseBindingStageActive || ciWorkflowPublicationStageActive
         ? null
         : observed ? fingerprintObservedState(observed) : null,
-      ...(!checkpointStageActive && dataMigration.pending && sourceEnvironment
+      ...(dataMigration.pending && sourceEnvironment
         ? { lockEnvironmentIds: [sourceEnvironment.id] }
         : {}),
       ...(Object.keys(integrationFingerprints).length > 0 ? { integrationFingerprints } : {}),

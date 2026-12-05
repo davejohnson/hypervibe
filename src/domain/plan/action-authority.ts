@@ -6,7 +6,6 @@ import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.cont
 import { databaseCredentialAliasesActionSchema, DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
 import { INBOUND_SIGNING_KEY_OPERATION } from '../services/email-inbound-signing.service.js';
-import { databaseCheckpointIdentitySchema } from '../services/database-checkpoint.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
@@ -106,7 +105,6 @@ export type PlanMutationCapability =
   | 'cache.retained.destroy'
   | 'database.provision'
   | 'database.availability.configure'
-  | 'database.checkpoint.create'
   | 'database.backup-policy.configure'
   | 'database.replica.provision'
   | 'database.replica.destroy'
@@ -860,18 +858,6 @@ export function resolvePlanActionAuthority(
   }
   if (exactResource(action, 'database')) {
     if (isDatabaseResilienceAction(action) && metadataString(action, 'primaryExternalId')) {
-      const checkpointSource = databaseCheckpointIdentitySchema.safeParse(action.metadata?.source);
-      if (action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.checkpointCreate
-        && ['create', 'update'].includes(action.type) && action.requiresConfirm === true
-        && action.billable === true && action.dataBearing === true
-        && metadataString(action, 'checkpointId')
-        && action.id === `database:${action.resource.provider}:checkpoint:${metadataString(action, 'checkpointId')}`
-        && checkpointSource.success
-        && checkpointSource.data.provider === action.resource.provider
-        && checkpointSource.data.primaryExternalId === metadataString(action, 'primaryExternalId')) {
-        return authority(action, 'database.checkpoint.create');
-      }
-
       if (
         action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.availabilityConfigure
         && action.type === 'update'

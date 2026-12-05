@@ -92,12 +92,6 @@ import type {
   ProviderEnvironmentVariablesResult,
 } from '../../../domain/ports/provider-env-vars.port.js';
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
-import {
-  DatabaseCheckpointObservationError,
-  type DatabaseCheckpointBackup, type DatabaseCheckpointIdentity, type DatabaseCheckpointSource,
-  type DatabaseCheckpointBinding, type DatabaseCheckpointObservation, type DatabaseCheckpointObservationFailure,
-} from '../../../domain/ports/database-checkpoint.port.js';
-import { checkpointIdentityMatches } from '../../../domain/services/database-checkpoint.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from '../../../domain/services/recovery-source.js';
 import { isRailwayPostgresImage, railwayDatabaseReferences, railwayPostgresTemplate, railwayTemplateServices } from './railway-postgres-template.js';
 import { RailwayDatabaseProvisionRecovery } from './railway-database-provision-recovery.js';
@@ -2259,156 +2253,19 @@ export class RailwayAdapter implements
     return volume;
   }
 
-  /** Snapshot APIs address a volume INSTANCE, never its parent volume ID.
-   * Pinned official CLI database/pitr.rs:1308-1437 establishes that distinction.
-   * Observation and creation never alter a service, volume mount, or database URL.
-   */
-  async observeDatabaseCheckpointSource(
-    target: Pick<RailwayVolumeTarget, 'projectId' | 'environmentId' | 'serviceId'>
-  ): Promise<DatabaseCheckpointSource> {
-    if (!this.client) throw new Error('Railway checkpoint observation requires a connected adapter.');
-    if (Object.values(target).some((value) => typeof value !== 'string' || !value.trim())) {
-      throw new Error('Railway checkpoints require exact project, environment and service identities.');
-    }
-    try {
-      const volume = await this.resolveBackupVolume(target);
-      const result = await this.client.request<unknown>(gql`
-        query DatabaseCheckpointBackups($volumeInstanceId: String!) {
-          volumeInstanceBackupList(volumeInstanceId: $volumeInstanceId) {
-            id externalId name createdAt expiresAt usedMB referencedMB volumeInstanceSizeMB
-          }
-        }
-      `, { volumeInstanceId: volume.instanceId });
-      if (!isRecord(result) || !Array.isArray(result.volumeInstanceBackupList)) {
-        throw new Error('Railway did not return a complete checkpoint inventory.');
-      }
-      const backups: DatabaseCheckpointBackup[] = [];
-      const ids = new Set<string>();
-      const externalIds = new Set<string>();
-      for (const entry of result.volumeInstanceBackupList) {
-        if (!isRecord(entry)
-          || typeof entry.id !== 'string' || !entry.id.trim()
-          || typeof entry.externalId !== 'string' || !entry.externalId.trim()
-          || (entry.name !== null && typeof entry.name !== 'string')
-          || typeof entry.createdAt !== 'string' || !Number.isFinite(Date.parse(entry.createdAt))
-          || (entry.expiresAt !== null && (typeof entry.expiresAt !== 'string' || !Number.isFinite(Date.parse(entry.expiresAt))))
-          || ['usedMB', 'referencedMB', 'volumeInstanceSizeMB'].some((key) => entry[key] !== null
-            && (typeof entry[key] !== 'number' || !Number.isSafeInteger(entry[key]) || entry[key] < 0))
-          || ids.has(entry.id) || externalIds.has(entry.externalId)) {
-          throw new Error('Railway returned incomplete, malformed or duplicate checkpoint evidence.');
-        }
-        ids.add(entry.id);
-        externalIds.add(entry.externalId);
-        backups.push({ id: entry.id, externalId: entry.externalId, name: entry.name as string | null,
-          createdAt: entry.createdAt, expiresAt: entry.expiresAt as string | null,
-          usedMB: entry.usedMB as number | null, referencedMB: entry.referencedMB as number | null,
-          volumeInstanceSizeMB: entry.volumeInstanceSizeMB as number | null });
-      }
-      return { provider: 'railway', providerScope: { projectId: target.projectId, environmentId: target.environmentId },
-        primaryExternalId: target.serviceId, resourceIdentity: { volumeId: volume.volumeId, volumeInstanceId: volume.instanceId }, backups };
-    } catch (error) {
-      throw this.checkpointObservationError(error, 'source_inventory');
-    }
-  }
-
-  private checkpointObservationError(error: unknown, stage: DatabaseCheckpointObservationFailure['stage']): DatabaseCheckpointObservationError {
-    if (error instanceof DatabaseCheckpointObservationError) return error;
+  private classifyTaskDiagnostic(stage: RecoveryDiagnostic['stage'], error: unknown): RecoveryDiagnostic {
     const response = isRecord(error) && isRecord(error.response) ? error.response : undefined;
     const httpStatus = typeof response?.status === 'number' ? response.status : undefined;
     const errors = Array.isArray(response?.errors) ? response.errors.filter(isRecord) : [];
-    let category: DatabaseCheckpointObservationFailure['category'] = 'unknown';
-    // Official CLI f60f3a7 src/client.rs parse_graphql_response recognizes this
-    // phrase. Classify it locally; the provider message itself must never escape.
+    let category: RecoveryDiagnostic['category'] = 'unknown';
     if (httpStatus === 401 || httpStatus === 403
       || errors.some((entry) => typeof entry.message === 'string' && entry.message.toLowerCase().includes('not authorized'))) {
       category = 'authorization';
-    } else if (httpStatus === 429) {
-      category = 'rate_limit';
-    } else if (this.isGraphqlSchemaCompatibilityError(error)) {
-      category = 'schema';
-    } else if ((httpStatus !== undefined && httpStatus >= 400 && httpStatus <= 599) || errors.length > 0) {
-      category = 'provider';
-    }
-    return new DatabaseCheckpointObservationError(stage, category, httpStatus);
-  }
-
-  private checkpointIdentity(source: DatabaseCheckpointIdentity): DatabaseCheckpointIdentity {
-    const id = z.string().trim().min(1);
-    return z.object({ provider: z.literal('railway'), primaryExternalId: id,
-      providerScope: z.object({ projectId: id, environmentId: id }).strict(),
-      resourceIdentity: z.object({ volumeId: id, volumeInstanceId: id }).strict(),
-    }).strict().parse(source);
-  }
-
-  async observeDatabaseCheckpointRequest(binding: DatabaseCheckpointBinding): Promise<DatabaseCheckpointObservation> {
-    const source = this.checkpointIdentity(binding.source);
-    if (binding.acknowledged !== true || !binding.operationId) return { state: 'unknown' };
-    const workflow = await this.observeDatabaseCheckpointWorkflow(binding.operationId);
-    if (workflow.state === 'error') return { state: 'failed' };
-    if (workflow.state === 'not-found') return { state: 'unknown' };
-    if (workflow.state !== 'complete') return { state: 'pending' };
-    const observed = await this.observeDatabaseCheckpointSource({ projectId: source.providerScope.projectId!,
-      environmentId: source.providerScope.environmentId!, serviceId: source.primaryExternalId });
-    if (!checkpointIdentityMatches(source, observed)) return { state: 'unknown' };
-    const matches = observed.backups.filter(backup => backup.name === binding.label
-      && !binding.beforeBackupIds.includes(backup.id)
-      && typeof backup.externalId === 'string' && !binding.beforeBackupExternalIds.includes(backup.externalId)
-      // The provider can round to seconds; allow only the original five-second tolerance.
-      && Date.parse(backup.createdAt) >= Date.parse(binding.requestStartedAt) - 5000
-      && (backup.expiresAt === null || Date.parse(backup.expiresAt) > Date.now()));
-    if (matches.length > 1) return { state: 'unknown' };
-    return matches.length === 1 ? { state: 'complete', source, backup: matches[0]! } : { state: 'pending' };
-  }
-
-  async createDatabaseCheckpoint(source: DatabaseCheckpointIdentity, label: string): Promise<{ workflowId: string | null }> {
-    if (!this.client) throw new Error('Railway checkpoint creation requires a connected adapter.');
-    source = this.checkpointIdentity(source);
-    if (!/^[a-z0-9-]{1,128}$/.test(label)) throw new Error('Invalid checkpoint operation label.');
-    const fresh = await this.observeDatabaseCheckpointSource({
-      projectId: source.providerScope.projectId!, environmentId: source.providerScope.environmentId!,
-      serviceId: source.primaryExternalId,
-    });
-    if (!checkpointIdentityMatches(fresh, source)
-      || fresh.backups.some((backup) => backup.name === label)) {
-      throw new Error('Railway checkpoint source changed or its operation label already exists. Creation refused.');
-    }
-    try {
-      const result = await this.client.request<unknown>(gql`
-        mutation DatabaseCheckpointCreate($volumeInstanceId: String!, $name: String!) {
-          volumeInstanceBackupCreate(volumeInstanceId: $volumeInstanceId, name: $name) { workflowId }
-        }
-      `, { volumeInstanceId: source.resourceIdentity.volumeInstanceId, name: label });
-      if (!isRecord(result) || !isRecord(result.volumeInstanceBackupCreate)
-        || (result.volumeInstanceBackupCreate.workflowId !== null
-          && (typeof result.volumeInstanceBackupCreate.workflowId !== 'string'
-            || !result.volumeInstanceBackupCreate.workflowId.trim()))) {
-        throw new Error('Missing checkpoint workflow acknowledgement.');
-      }
-      return { workflowId: result.volumeInstanceBackupCreate.workflowId as string | null };
-    } catch {
-      throw new Error('Railway checkpoint creation outcome is uncertain. Retain the operation record; do not retry creation.');
-    }
-  }
-
-  async observeDatabaseCheckpointWorkflow(workflowId: string): Promise<{ state: 'running' | 'complete' | 'error' | 'not-found' }> {
-    if (!this.client || typeof workflowId !== 'string' || !workflowId.trim()) {
-      throw new Error('Railway checkpoint workflow observation requires a connected adapter and exact workflow identity.');
-    }
-    try {
-      const result = await this.client.request<unknown>(gql`
-        query DatabaseCheckpointWorkflow($workflowId: String!) {
-          workflowStatus(workflowId: $workflowId) { status }
-        }
-      `, { workflowId });
-      const states = { Running: 'running', Complete: 'complete', Error: 'error', NotFound: 'not-found' } as const;
-      if (!isRecord(result) || !isRecord(result.workflowStatus)
-        || typeof result.workflowStatus.status !== 'string' || !Object.hasOwn(states, result.workflowStatus.status)) {
-        throw new DatabaseCheckpointObservationError('workflow_status', 'invalid_response');
-      }
-      return { state: states[result.workflowStatus.status as keyof typeof states] };
-    } catch (error) {
-      throw this.checkpointObservationError(error, 'workflow_status');
-    }
+    } else if (httpStatus === 429) category = 'rate-limit';
+    else if (this.isGraphqlSchemaCompatibilityError(error)) category = 'schema';
+    else if ((httpStatus !== undefined && httpStatus >= 400 && httpStatus <= 599) || errors.length > 0) category = 'provider';
+    const base = recoveryFailure(stage, category, error).diagnostic;
+    return httpStatus === undefined || base.httpStatus !== undefined ? base : { ...base, httpStatus };
   }
 
   private async waitForCreatedServiceVolume(
@@ -4502,7 +4359,7 @@ export class RailwayAdapter implements
         prepared = await this.prepareDeclaredTask(projectId, environmentId, sourceServiceId, declaredTask);
       } catch (error) {
         return fail('Declared environment task preflight failed', error instanceof Error ? error.message : String(error),
-          undefined, recoveryFailure(taskStage, 'unknown', this.checkpointObservationError(error, 'source_inventory')).diagnostic);
+          undefined, this.classifyTaskDiagnostic(taskStage, error));
       }
     } else {
       const sweepWarning = await this.sweepTaskServices(projectId, environmentId);
@@ -4603,7 +4460,7 @@ export class RailwayAdapter implements
         'Could not create the temporary Railway task service',
         error instanceof Error ? error.message : String(error),
         declaredTask ? { executionId: declaredTask.executionId, taskService: taskName, ambiguousCreate: true, ownershipVerified: false } : undefined,
-        recoveryFailure(taskStage, 'unknown', this.checkpointObservationError(error, 'source_inventory')).diagnostic
+        this.classifyTaskDiagnostic(taskStage, error)
       );
     }
 
@@ -4615,8 +4472,7 @@ export class RailwayAdapter implements
         'The created Railway task ownership could not be verified',
         'Inspect the exact execution before retrying; its acknowledged service has been retained.',
         { executionId: declaredTask.executionId, taskService: taskName, taskServiceId, ambiguousCreate: true, ownershipVerified: false },
-        recoveryFailure(taskStage, error === undefined ? 'invalid-response' : 'unknown',
-          error === undefined ? undefined : this.checkpointObservationError(error, 'source_inventory')).diagnostic
+        error === undefined ? recoveryFailure(taskStage, 'invalid-response').diagnostic : this.classifyTaskDiagnostic(taskStage, error)
       );
       try {
         const ownership = await client.request<unknown>(gql`
@@ -4837,7 +4693,7 @@ export class RailwayAdapter implements
         `Railway environment task failed for ${service.name}`,
         error instanceof Error ? error.message : String(error),
         declaredTask ? { executionId: declaredTask.executionId, taskService: taskName, taskServiceId } : undefined,
-        recoveryFailure(taskStage, 'unknown', this.checkpointObservationError(error, 'source_inventory')).diagnostic
+        this.classifyTaskDiagnostic(taskStage, error)
       );
     }
 
@@ -8470,7 +8326,6 @@ providerRegistry.register({
       databaseEngines: ['postgres'],
       databaseTeardownVolume: true,
       databaseConnectivity: nativeDatabaseConnectivity.railway,
-      databaseResilience: { checkpoints: true },
       cacheEngines: ['redis'],
       cacheConnectivity: { compatibleHostingProviders: ['railway'] },
       queue: { backend: 'postgres', resources: 'application-managed' },
