@@ -298,6 +298,10 @@ rule, for every provider and every kind of software:
   https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html;
   Azure, the newest version not marked preview on
   https://learn.microsoft.com/azure/postgresql/configure-maintain/concepts-supported-versions.
+  For a Redis cache on Google Cloud, save the newest version listed for
+  Memorystore for Redis on
+  https://cloud.google.com/memorystore/docs/redis/supported-versions as
+  `cache.version` (for example `"7.2"`).
 - Question old or mismatched versions whenever you see them, in a setup, a
   plan or a status. If an app runs something behind the provider's current
   stable version, or its environments disagree, say so and propose the fix.

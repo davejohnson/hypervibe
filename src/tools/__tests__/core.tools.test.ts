@@ -347,6 +347,25 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
+  it('records the Redis version the app already runs on a new cache, assumes none otherwise, and refuses one a provider cannot use', async () => {
+    const t = await makeClient();
+    const name = 'cache-version';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'cloudrun' });
+      const environment = (version?: string) => ({ hosting: { provider: 'cloudrun' }, cache: { provider: 'memorystore', ...(version && { version }) } });
+      new SpecStore().replace(project, { version: 1, project: name, environments: { older: environment('7.2') } });
+      expect((await t.call('hv_spec', { project: name, spec: { environments: { second: environment() } } })).ok).toBe(true);
+      const saved = async () => (await t.call('hv_spec', { project: name })).data.spec.environments;
+      expect((await saved()).second.cache.version).toBe('7.2');
+      expect((await t.call('hv_spec', { project: name, spec: { environments: { newer: environment('8.0') } } })).ok).toBe(true);
+      expect((await t.call('hv_spec', { project: name, spec: { environments: { third: environment() } } })).ok).toBe(true);
+      expect((await saved()).third.cache).not.toHaveProperty('version');
+      const railway = await t.call('hv_spec', { project: name, spec: { environments: { other: { hosting: { provider: 'railway' }, cache: { provider: 'railway', version: '8.0' } } } } });
+      expect(railway.ok).toBe(false);
+      expect(JSON.stringify(railway.error)).toContain('cache.version is used only by Google Memorystore caches');
+    } finally { await t.close(); }
+  });
+
   it.each(['aws', 'azure'])('assumes no version for a new %s environment when the server it joins records none, whatever is added beside it', async cloud => {
     const t = await makeClient();
     const name = 'unrecorded-shared-server';

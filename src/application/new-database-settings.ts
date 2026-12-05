@@ -74,6 +74,17 @@ function retainedDatabase(bindings: Bindings | undefined, provider: 'engine' | '
   return Boolean(record?.databasePlacement || record?.database || record?.databaseLoginAt || record?.sharedDatabase);
 }
 
+/** A new Google cache follows the app: the one Redis version its existing Google caches all record. Otherwise nothing is assumed. */
+export function recordNewCacheVersion(spec: ProjectSpec, previous: ProjectSpec | undefined) {
+  const environments = Object.entries(spec.environments);
+  for (const [name, { cache }] of environments) {
+    if (cache?.provider !== 'memorystore' || previous?.environments[name]?.cache) continue;
+    const running = environments.filter(([other, env]) => env.cache?.provider === 'memorystore' && previous?.environments[other]?.cache).map(([, env]) => env.cache!.version);
+    if (running.length) cache.version ??= versionTheAppRuns(running);
+    if (cache.version === undefined) delete cache.version;
+  }
+}
+
 /** Write provisioning choices only when a database is first requested. Reading a spec never fills these in. */
 export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>, gitRemoteUrl?: string) {
   const owner = primaryCloudSqlHost(spec);
