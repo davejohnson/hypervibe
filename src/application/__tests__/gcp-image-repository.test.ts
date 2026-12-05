@@ -1,8 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { imageRepositoryConfiguration, imageRepositoryState, observeImageRepository } from '../../adapters/providers/gcp/gcp-image-repository.js';
 
 const name = 'projects/demo-project/locations/us-west1/repositories/hypervibe';
 const reply = (status: number, body?: unknown) => (async () => new Response(body === undefined ? null : JSON.stringify(body), { status })) as unknown as typeof fetch;
+
+vi.mock('node:timers/promises', () => ({ setTimeout: vi.fn(async () => undefined) }));
 
 describe('image repository for the environment region', () => {
   it('treats only a confirmed 404 as absent', async () => {
@@ -14,6 +16,17 @@ describe('image repository for the environment region', () => {
     expect(JSON.stringify(await observeImageRepository('t', 'demo-project', 'us-west1', reply(500)))).not.toContain('try again in a minute');
     const offline = (async () => { throw new Error('offline'); }) as unknown as typeof fetch;
     expect((await observeImageRepository('t', 'demo-project', 'us-west1', offline)).state).toBe('unknown');
+  });
+
+  it('continues a first launch when Artifact Registry access becomes visible', async () => {
+    const request = vi.fn<typeof fetch>().mockImplementationOnce(reply(403)).mockImplementation(reply(200, { name, format: 'DOCKER' }));
+    expect(await observeImageRepository('t', 'demo-project', 'us-west1', request, true)).toEqual({ state: 'present' });
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+  it.each([403, 500])('keeps persistent HTTP %s unknown on first launch', async status => {
+    const request = vi.fn<typeof fetch>().mockImplementation(reply(status));
+    expect(await observeImageRepository('t', 'demo-project', 'us-west1', request, true)).toMatchObject({ state: 'unknown' });
+    expect(request).toHaveBeenCalledTimes(status === 403 ? 4 : 1);
   });
 
   it('accepts only the exact Docker repository', async () => {
