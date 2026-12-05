@@ -64,6 +64,9 @@ function projectStore(project: Project, spec: ProjectSpec, environment: Environm
   if (binding.store.provider !== 'gcp') throw new Error('The project state store belongs to a different cloud.');
   // Still on one computer until the reviewed move of its infrastructure records has finished.
   if (binding.stage !== 'active') return undefined;
+  if (hosting.gcpProjectId && binding.store.project !== hosting.gcpProjectId) {
+    throw new Error('The project state store belongs to a different Google project.');
+  }
   // The bucket name comes from a committed file. Accept only the one this repository and cloud project derive.
   withProjectState({ env: {}, redact: [] }, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl),
     { provider: 'gcp', project: binding.store.project, region: binding.store.region }, project.name);
@@ -81,7 +84,8 @@ export const movedDomainRecordDeps = {
   },
   async token(project: Project, environment: Environment, store: GcpStore): Promise<string> {
     const { engineGcpAdapter } = await import('./infrastructure-engine.js');
-    const adapter = await engineGcpAdapter(project, store.project, environment);
+    // projectStore already verified the saved bucket against this repository and environment.
+    const adapter = await engineGcpAdapter(project, { provider: 'cloudrun', gcpProjectId: store.project }, environment);
     if (!adapter) throw new Error('No Google Cloud sign-in for this project.');
     return adapter.engineAccessToken();
   },
