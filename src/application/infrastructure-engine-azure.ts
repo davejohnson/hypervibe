@@ -37,6 +37,7 @@ import {
 } from '../adapters/providers/azure/tofu/azure-engine.config.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
+import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -46,7 +47,7 @@ import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { EnvironmentSpec, ProjectSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
-import { azureDatabaseServerSettings, boundDatabasePlacement, effectiveDatabasePlacement, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { azureDatabaseServerSettings, boundDatabasePlacement, effectiveDatabasePlacement, newServerVersionProblem, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
@@ -230,9 +231,10 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   const environment = spec.environments[environmentName]!;
   const problems: string[] = [...azureOwnershipProblems(spec, environmentName, bindings), ...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName), ...azureSecretScopeProblems(spec, environmentName)];
   if (environment.database && environment.database.provider !== 'azure-postgres') problems.push('The Azure engine manages databases only with provider "azure-postgres".');
-  const versions = new Set(azureSharedTenants(spec, azureProjectEnvironments(spec), bindings).map((name) => spec.environments[name]!.database).filter(Boolean).map((database) => database!.version ?? sharedPostgresMajor));
+  const tenantVersions = azureSharedTenants(spec, azureProjectEnvironments(spec), bindings).map((name): [string, number | undefined] => [name, spec.environments[name]!.database!.version]);
+  const versions = new Set(tenantVersions.map(([, version]) => version ?? unrecordedAwsAzureMajor));
   if (versions.size > 1) {
-    problems.push(`Databases on the shared PostgreSQL server need one version; the spec asks for ${[...versions].sort().join(' and ')}.`);
+    problems.push(`Databases on the shared PostgreSQL server need one version; the spec asks for ${[...versions].sort().join(' and ')}.${unrecordedVersionNote(tenantVersions)}`);
   }
   if (environment.cache) problems.push('Redis caches are not available on the Azure engine yet.');
   if (Object.keys(environment.queues ?? {}).length) problems.push('Queues are not available on the Azure engine yet.');
@@ -412,7 +414,7 @@ export function buildAzureSharedInput(spec: ProjectSpec, context: Pick<AzureEngi
     deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(context.project.name),
     ...(!database && environments.some(name => spec.environments[name]?.database) ? { databaseDns: true } : {}),
     ...(database ? { database: {
-      version: database.version ?? sharedPostgresMajor,
+      version: database.version ?? unrecordedAwsAzureMajor,
       ...spec.databaseServers?.azure,
       ...(monitorStorage ? { monitorStorage: true as const } : {}),
     } } : {}),
@@ -471,7 +473,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
     throw new HvError('VALIDATION', 'Restoring a database requires its existing PostgreSQL server binding in this Azure subscription and resource group.');
   }
   return {
-    ...(database && target.placement === 'dedicated' ? { dedicatedDatabase: { ...azureDatabaseServerSettings(environmentSpec), version: database.version ?? sharedPostgresMajor, name: target.serverName,
+    ...(database && target.placement === 'dedicated' ? { dedicatedDatabase: { ...azureDatabaseServerSettings(environmentSpec), version: database.version ?? unrecordedAwsAzureMajor, name: target.serverName,
       subnetId: target.subnetId, dnsZoneId: target.dnsZoneId, deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(spec.project) } } : {}),
     ...(point && saved ? { recoveryCopy: { point, source: saved.serverId, database: saved.name, sharedLabel: context.shared.label,
       ...(target.placement === 'dedicated' ? { ownerEnvironmentId: context.environment.id.toLowerCase() } : {}),
@@ -799,6 +801,11 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const sharedPlanned = await engine.plan({ backend: azureEngineBackend, ...reviewAzureSharedMonitoring(buildAzureSharedConfiguration(sharedInput), sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
   if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
   if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
+  // No default version: a server Azure would really create needs one recorded by every environment that will use it.
+  const serverVersionProblem = (actions: PlanAction[], names: string[]) => actions.some((action) => actionCreates(action, 'azurerm_postgresql_flexible_server.postgres'))
+    ? newServerVersionProblem('azure', names.map((name) => [name, spec.environments[name]!.database?.version])) : undefined;
+  const sharedVersionProblem = serverVersionProblem(sharedPlanned.actions, azureSharedTenants(spec, members, bindings));
+  if (sharedVersionProblem) return { blocked: [sharedVersionProblem] };
   // A failed earlier attempt can leave the app environment in Azure but not in the engine's state.
   const repair = sharedPlanned.actions.some((action) => action.id === 'shared:apps' && action.type === 'create') ? await azureFailedEnvironmentAction(context) : undefined;
   const sharedActions = withRepairFirst(repair, sharedPlanned.actions);
@@ -818,6 +825,8 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const buildPlanned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureBuildConfiguration(buildInput), auth: context.auth, state: context.buildState, planId: buildPlanId });
   if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)] };
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
+  const dedicatedVersionProblem = serverVersionProblem(buildPlanned.actions, [environmentName]);
+  if (dedicatedVersionProblem) return { blocked: [dedicatedVersionProblem] };
   const buildInfrastructureActions = withDependencies(buildPlanned.actions, [...sharedChanging, ...changing(secretActions)]);
 
   // 2. The image. Built in this apply from the local commit when the environment has none, so the

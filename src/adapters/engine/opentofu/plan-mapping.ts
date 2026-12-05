@@ -268,3 +268,8 @@ export function interpretApplyEvents(stdout: string, addresses: string[]): Recor
   }
   return outcomes;
 }
+
+/** Whether a planned action creates this resource, read from the reason written above. A replacement does not count. */
+export function actionCreates(action: { reason?: string } | undefined, address: string): boolean {
+  return (action?.reason ?? '').split(/will |, /).some((part) => part.replace(/\.$/, '').replace(/\. .*$/, '') === `create ${address}`);
+}
