@@ -48,6 +48,39 @@ the release marker and the persisted database record. Set
 unique line and require Hypervibe to retrieve it from the cloud log stream.
 An empty log response does not pass the log check.
 
+## Run the same lifecycle across the three clouds
+
+Prepare the test connections and exact marker for each cloud as described below.
+Put them in one local JSON file, keyed by `gcp`, `aws`, and `azure`. Each entry
+contains `project`, `workspace`, `dataDir`, and `marker`, with absolute paths and a
+separate new workspace per cloud. Use `region` to override the default where
+needed. The file references the existing Hypervibe connection store. It carries
+no credentials.
+
+```sh
+HYPERVIBE_LIVE_PROFILE=cloud-journey \
+HYPERVIBE_LIVE_TARGETS=/absolute/targets.json \
+HYPERVIBE_LIVE_RESULT=/absolute/preview-result.json \
+npm run test:providers:fixtures
+```
+
+The default previews all three plans and saves the action list and cost breakdown
+in each workspace’s `fixture-preview.json`. Apply requires the operator’s exact
+approval of the test accounts, billable fixture lifecycle and destructive cleanup.
+Record each `fixture-preview.json` plan ID as `approvedPlanId` in its target.
+Run with `HYPERVIBE_LIVE_MODE=run`, `HYPERVIBE_LIVE_AUTHORIZE_LIFECYCLE=1`, and a
+new result path. The first plan is refreshed and must match the preview for the
+same native target. The report records the Hypervibe commit, the app release
+commits and each cloud’s checks. The other clouds still run if one fails. The existing `HYPERVIBE_LIVE_CLEANUP_ONLY=1` mode uses the same
+workspaces to recover and verify teardown, with a separate result file.
+
+This runs the local release and deliberate readiness failure drills, checks an
+emitted log, and restores the earlier verified image. Both healthy releases and the rollback must return the original database record. If a Cloud Run generation change blocks the Google fixture update before any
+writes, the runner refreshes the plan once and continues if it shows the same actions. The fixture requires a
+fresh inventory after teardown. GitHub workflow publishing and releases,
+Cloudflare DNS, SendGrid delivery, and isolated backup restores have separate
+prerequisites and are not covered by this command.
+
 ## Checks to run before retiring the fixtures
 
 | Capability | Live evidence to collect |
@@ -74,7 +107,7 @@ provider status or assert that a live run has passed.
 | Profile | Declared disposable resources | Release and verification |
 | --- | --- | --- |
 | `gcp-engine` | One public Cloud Run web service and its public-invoker IAM member | Committed local fixture archive through the installed Hypervibe release path; exact JSON body and `create`/`update` revision; encrypted engine-state identity projection and exact Cloud Run GET after teardown |
-| `gcp-environment` | One testing environment in a dedicated Google project: public web service, always-on worker, on-demand worker, scheduled job, a bucket, a Redis cache the app does not use and a Cloud SQL database; a second environment with its own database for part of the run | Same fixture and checks as `aws-engine` and `azure-engine`, including `hv_plan scope="teardown"`, with one difference. The database keeps a public address (#799), so the check is that no network is allowed to connect and that a connection from the test computer is refused. The fixture app leaves its test file in the bucket, so teardown has to empty the bucket before removing it. **One passing run on 2026-11-20 in us-central1 at 3fdaf2d8 (44 minutes), after a run that lost its network connection while the second environment's database was being deleted; a cleanup-only run then removed both environments with the teardown plan. One passing run with the cache on 2026-11-20 at 18420790 (49 minutes); the leftover check lists caches and queues. A queue is not in the fixture, so queue teardown has not been run live.** |
+| `gcp-environment` | One testing environment in a dedicated Google project: public web service, always-on worker, on-demand worker, scheduled job, a bucket and a Cloud SQL database; a second environment with its own database for part of the run | Same fixture and checks as `aws-engine` and `azure-engine`, including `hv_plan scope="teardown"`, with one difference. The database keeps a public address (#799), so the check is that no network is allowed to connect and that a connection from the test computer is refused. The fixture app leaves its test file in the bucket, so teardown has to empty the bucket before removing it. **One passing run on 2026-11-20 in us-central1 at 3fdaf2d8 (44 minutes), after a run that lost its network connection while the second environment's database was being deleted; a cleanup-only run then removed both environments with the teardown plan. An earlier run included a cache on 2026-11-20 at 18420790 (49 minutes). Cleanup of that fixture can still check its cache. A queue is not in the fixture, so queue teardown has not been run live.** |
 | `aws-engine`, `azure-engine` | One testing environment: public web service, always-on worker, on-demand worker, scheduled job, file storage and PostgreSQL database, plus whatever the project shares between testing environments (network, app environment, database cluster or server, registry) | Committed local fixture through `hv_plan` → `hv_apply` → `hv_deploy`; exact JSON body with the `create`/`update` revision, a database write from the web service, recent ones from the worker, the scheduled job and the on-demand worker, and a file written to storage and read back; the database must refuse a connection from the test computer; `hv_plan scope="teardown"`; between create and update a second environment with its own web service and database is added, must answer from its own database on the same shared server or cluster, and is removed again while the first keeps answering with no pending changes; on AWS the image has its own entrypoint and the web service starts as the image says, gains a start command, changes it and drops it, reporting each time how it was started, with no changes left to plan at the end; then everything in the dedicated account is compared with what was there before the run. **Azure: two passing runs on 2026-11-18 in West US 2, at d4cf72a0 without and at 2cdcb6a9 with storage, the scheduled job and the on-demand worker; one passing run with the second environment on 2026-11-19 at 3cec56fd, after an attempt whose two environment names were cut to the same cloud name (fixed in #773, not yet run live). AWS: one passing run with the second environment and the wider leftover inventory on 2026-11-19 in us-east-1 at 070adb62, after an attempt that mistook a restarted container's new network interface for a new resource; one passing run with the web start-command steps the same day at 048f9852 (126 minutes); before that, one passing run on 2026-11-19 in us-east-1, with the changes in b129c5a6, after seven attempts that found a zero build limit and two ordering faults.** |
 | `railway` | Web service, PostgreSQL, Redis, object bucket, associated volumes, PostgreSQL-backed queue wiring | Prepared repository and managed GitHub workflow, exact commit and release artifact; exact JSON revision and SQL probe; complete native project service/volume/bucket inventory before teardown and after deletion |
 
@@ -251,7 +284,7 @@ no environments of its own.
 Inputs are `HYPERVIBE_LIVE_PROJECT`, `HYPERVIBE_LIVE_DATA_DIR`,
 `HYPERVIBE_LIVE_FIXTURE_DIR` (a new absolute directory) and the marker. In the
 marker, `nativeProjectId` is the 12-digit AWS account or the Azure subscription ID,
-`region` is the connection's region or location, and `repository` is the project's
+`region` is the region the fixture is approved to use, and `repository` is the project's
 GitHub repository, or the project name when it has no remote. Omit
 `runtimeServiceAccountEmail`. The runner uses the saved connection whose account
 matches the marker.
@@ -309,15 +342,12 @@ a newly created record, an unknown rollout or a build rejection fails the drill.
 An empty final verification timestamp means the previous release was not verified.
 Teardown still uses the profile's normal cleanup and native inventory comparison.
 
-This measures the provider's behavior after a failed release. A successful
-`hv_rollback` to a different historical image is a distinct test. The local
-commit profiles cannot perform that operation. The AWS and Azure branch release
-workflow currently has no immutable rollback dispatch. For the managed workflow
-drill retain successful artifact/run IDs, the applied bindings and an explicit
-validation that the earlier app can use the current database schema. Do not
-reverse migrations as part of the drill. GitHub workflow dispatch, application
-data continuity, schema incompatibility and the subsequent noop plan still
-require separate live proof on each cloud. See [the rollback issue](https://github.com/davejohnson/hypervibe/issues/789).
+The combined journey also sets `HYPERVIBE_LIVE_ROLLBACK=1`. The fixture then
+selects the exact earlier healthy commit through `hv_rollback`, verifies the
+original release marker, startup settings and database record, and requires a
+noop plan. The two fixture images share a schema. The separate managed workflow
+drill still needs successful workflow run evidence and a current schema
+compatibility check for the earlier app. See [the rollback issue](https://github.com/davejohnson/hypervibe/issues/789).
 
 ## Railway prerequisites
 

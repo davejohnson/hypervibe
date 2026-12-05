@@ -3,7 +3,7 @@ import { awsEngineProblems } from '../../src/application/infrastructure-engine-a
 import { azureEngineProblems } from '../../src/application/infrastructure-engine-azure.js';
 import type { AzureTokenProvider } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { projectSpecSchema } from '../../src/domain/spec/spec.schema.js';
-import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAzureDatabaseExposure,
+import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, retryGoogleFixtureUpdate, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, isUnappliedGooglePlanConflict, probeDatabaseFromHere, readAzureDatabaseExposure,
   readAzureInventory, sinceBaseline } from './engine-fixture.js';
 import { resourceKey, runDisposableFixture, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
 import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
@@ -148,6 +148,45 @@ describe('leftover inventory', () => {
   });
 });
 
+it('refuses a saved AWS plan for a different approved account or region', async () => {
+  const { assertFixturePlanPlacement } = await import('./engine-fixture.js');
+  const scope = { cloud: 'aws' as const, nativeProjectId: '123456789012', region: 'us-west-2' };
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: '987654321098', region: scope.region } }, scope)).toThrow('approved fixture');
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: 'us-east-1' } }, scope)).toThrow('approved fixture');
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: scope.region } }, scope)).not.toThrow();
+});
+
+it('allows a fresh Google plan after a known generation conflict with zero applied actions', () => {
+  const conflict = { status: 'blocked', error: 'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.' };
+  expect(isUnappliedGooglePlanConflict([conflict, { status: 'skipped_noop' }, { status: 'aborted' }])).toBe(true);
+  expect(isUnappliedGooglePlanConflict([{ status: 'aborted' }])).toBe(false);
+  for (const status of ['succeeded', 'pending', 'failed']) {
+    expect(isUnappliedGooglePlanConflict([conflict, { status }])).toBe(false);
+  }
+  expect(isUnappliedGooglePlanConflict([conflict, { status: 'blocked', error: 'Missing permissions' }])).toBe(false);
+});
+
+it('refreshes a fixture update once and keeps a changed action out of the retry', async () => {
+  const target = { profile: 'gcp-environment', project: 'fixture', environment: 'testing' };
+  const actions = [{ id: 'service:worker', type: 'update', resource: { kind: 'service', name: 'worker', provider: 'gcp' } }];
+  const reviewed = { data: { planId: 'reviewed', actions } };
+  const fresh = { data: { planId: 'fresh', actions } };
+  const conflict = [{ status: 'blocked', message: 'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.' }];
+  let count = 0;
+  const retry = retryGoogleFixtureUpdate(async () => { count++; return fresh; }, target);
+  expect(await retry(reviewed, conflict)).toBe(fresh);
+  expect(await retry(fresh, conflict)).toBeUndefined();
+  expect(count).toBe(1);
+  const changed = retryGoogleFixtureUpdate(async () => ({ data: { ...fresh.data, actions: [{ ...actions[0]!, type: 'replace' }] } }), target);
+  expect(await changed(reviewed, conflict)).toBeUndefined();
+});
+
+it('uses the same cache-free fixture on all three clouds', () => {
+  for (const cloud of ['gcp', 'aws', 'azure'] as const) {
+    expect(engineFixtureEnvironment(cloud, 'create', 'test-region')).not.toHaveProperty('cache');
+  }
+});
+
 describe('web start command checks', () => {
   it('leaves the image in charge when no start command is given, and reports how the web service was started', async () => {
     const { engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureEntrypointDockerfile } = await import('./engine-fixture.js');
@@ -174,6 +213,21 @@ describe('Google Cloud fixture readers', () => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'fixture', environments: {
       one: engineFixtureEnvironment('gcp', 'create', 'us-central1'), two: engineFixtureSiblingEnvironment('gcp') } });
     expect(spec.environments.one).toMatchObject({ hosting: { provider: 'cloudrun', region: 'us-central1' }, database: { provider: 'cloudsql' }, storage: { files: { provider: 'gcs' } } });
+  });
+
+  it('reads Redis inventory only when cleaning up a fixture that included a cache', async () => {
+    const original = globalThis.fetch;
+    const hosts: string[] = [];
+    globalThis.fetch = (async (target: string | URL) => {
+      const host = new URL(target).hostname;
+      hosts.push(host);
+      return Response.json(host === 'redis.googleapis.com' ? { instances: [{ name: 'older-fixture-cache' }] } : {});
+    }) as typeof fetch;
+    try {
+      expect(await readGcpInventory(access)).toEqual([]);
+      expect(hosts).not.toContain('redis.googleapis.com');
+      expect(await readGcpInventory(access, true)).toMatchObject([{ type: 'cache', id: 'older-fixture-cache' }]);
+    } finally { globalThis.fetch = original; }
   });
 
   it('reports any network allowed to connect, on either environment, and refuses an unreadable or missing answer', async () => {
