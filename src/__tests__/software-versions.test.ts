@@ -26,7 +26,6 @@ const allowed: Record<string, string> = {
   'src/domain/spec/database-defaults.ts: unrecordedCloudSqlMajor = 16': 'What Cloud SQL servers set up before versions were recorded run. Never used for a new server.',
   'src/domain/spec/database-defaults.ts: unrecordedAwsAzureMajor = 17': 'What AWS and Azure servers set up before versions were recorded run. Never used for a new server.',
   'src/domain/spec/database-defaults.ts: sharedServerOldestMajor = 15': 'The oldest PostgreSQL the shared server design works on. A floor, not a default.',
-  'src/application/migrate.ts: postgres:18-alpine': 'Tool image for the source data check during a move. Tracked in #1134.',
   'src/adapters/providers/azure/azure-postgres.adapter.ts: POSTGRES_VERSION = \'16\'': 'Older Azure path that predates the engine. Tracked in #1134.',
   'src/domain/spec/cache-defaults.ts: unrecordedMemorystoreRedis = \'7.2\'': 'What Google caches set up before versions were recorded run. Never used for a new cache.',
   'src/adapters/providers/railway/railway.adapter.ts: redis:7.4': 'Fixed Redis image on Railway. Tracked in #1134.',
