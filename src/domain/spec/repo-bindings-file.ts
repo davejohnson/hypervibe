@@ -515,17 +515,38 @@ export function sameReleaseTargets(a: Record<string, unknown>, b: Record<string,
   return isDeepStrictEqual(releaseTargets(a), releaseTargets(b));
 }
 
-/** Rollback can use its own release receipt when the rest of the tracked export still matches HEAD. */
-export function matchesLocalReleaseExport(root: string, project: string, environment: Environment,
-  published: string, recorded: Record<string, unknown>): boolean {
+function matchesLocalBindingExport(root: string, project: string, environment: Environment,
+  published: string, recorded: Record<string, unknown>,
+  permitted: (before: Record<string, unknown>, after: Record<string, unknown>) => boolean): boolean {
   const file = bindingsPath(root);
   const raw = bindingGit(root, ['show', published + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
   const original = repoBindingsFileSchema.parse(parseBindingsJson(raw, file));
   const previous = original.environments[environment.name];
   if (original.project !== project || !previous || isDeepStrictEqual(previous.platformBindings, recorded)
-    || !sameReleaseTargets(previous.platformBindings, recorded)) return false;
+    || !permitted(previous.platformBindings, recorded)) return false;
   original.environments[environment.name] = { platformBindings: recorded };
   return readExistingBindingsFile(file) === JSON.stringify(original, null, 2) + '\n';
+}
+
+/** Rollback can use its own release receipt when the rest of the tracked export still matches HEAD. */
+export function matchesLocalReleaseExport(root: string, project: string, environment: Environment,
+  published: string, recorded: Record<string, unknown>): boolean {
+  return matchesLocalBindingExport(root, project, environment, published, recorded, sameReleaseTargets);
+}
+
+/** An in-progress handoff may have written only the source's already-managed DNS state. */
+export function matchesLocalHandoffDnsExport(root: string, project: string, environment: Environment,
+  published: string, recorded: Record<string, unknown>): boolean {
+  const withoutDnsReceipt = (bindings: Record<string, unknown>) => {
+    const dns = asRecord(bindings.dnsEngine);
+    if (!dns || typeof dns.recordsEncrypted !== 'string' || typeof dns.ownersEncrypted !== 'string'
+      || typeof dns.configurationEncrypted !== 'string') return undefined;
+    return { ...bindings, dnsEngine: { ...dns, recordsEncrypted: undefined, ownersEncrypted: undefined, configurationEncrypted: undefined } };
+  };
+  return matchesLocalBindingExport(root, project, environment, published, recorded, (before, after) => {
+    const original = withoutDnsReceipt(before);
+    return !!original && isDeepStrictEqual(original, withoutDnsReceipt(after));
+  });
 }
 
 /**
