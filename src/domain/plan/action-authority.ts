@@ -1,4 +1,3 @@
-import { isServiceInstanceAction } from '../services/service-instance.service.js';
 import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
 import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
@@ -135,7 +134,6 @@ export type PlanMutationCapability =
   | 'hosting.project.ensure'
   | 'hosting.schedule.activate'
   | 'hosting.service.converge'
-  | 'hosting.service-instance.create'
   | 'hosting.service.rollback';
 
 export interface PlanActionAuthority {
@@ -1099,7 +1097,6 @@ export function resolvePlanActionAuthority(
   ) {
     return authority(action, 'hosting.service.converge');
   }
-  if (isServiceInstanceAction(action)) return authority(action, 'hosting.service-instance.create');
   if (
     exactResource(action, 'service')
     && action.type === 'update'
