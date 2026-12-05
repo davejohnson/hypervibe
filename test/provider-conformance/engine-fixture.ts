@@ -13,6 +13,7 @@ import { ListBucketsCommand, S3Client } from '@aws-sdk/client-s3';
 import type { AwsAccess } from '../../src/adapters/providers/aws/aws-engine.client.js';
 import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { resourceKey, type NativeFixtureResource } from './lifecycle-live-harness.js';
+import { fixturePreview, type FixturePreview } from './fixture-authorization.js';
 
 export type EngineFixtureCloud = 'aws' | 'azure' | 'gcp';
 
@@ -25,6 +26,22 @@ export function assertFixturePlanPlacement(engine: Record<string, any> | undefin
       ? engine?.aws?.accountId === scope.nativeProjectId && engine.aws.region === scope.region
       : engine?.azure?.subscriptionId === scope.nativeProjectId && engine.azure.resourceGroup === scope.resourceGroup;
   if (!matches) throw new Error('The saved plan targets a different account, region or group from the approved fixture.');
+}
+
+export function isUnappliedGooglePlanConflict(receipts: Array<{ status: string; error?: string; message?: string }>): boolean {
+  const blocked = receipts.filter(receipt => receipt.status !== 'skipped_noop' && receipt.status !== 'aborted');
+  return blocked.length > 0 && blocked.every(receipt => receipt.status === 'blocked' && (receipt.error ?? receipt.message) ===
+    'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.');
+}
+
+export function retryGoogleFixtureUpdate<T extends Record<string, any>>(freshPlan: () => Promise<T>, target: Pick<FixturePreview, 'profile' | 'project' | 'environment'>) {
+  let used = false;
+  return async (previous: T, receipts: Parameters<typeof isUnappliedGooglePlanConflict>[0]): Promise<T | undefined> => {
+    if (used || !isUnappliedGooglePlanConflict(receipts)) return;
+    used = true;
+    const next = await freshPlan();
+    if (JSON.stringify(fixturePreview(previous, target).actions) === JSON.stringify(fixturePreview(next, target).actions)) return next;
+  };
 }
 
 /** What the spec calls each cloud's hosting, database and file storage. */

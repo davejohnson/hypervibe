@@ -3,7 +3,7 @@ import { awsEngineProblems } from '../../src/application/infrastructure-engine-a
 import { azureEngineProblems } from '../../src/application/infrastructure-engine-azure.js';
 import type { AzureTokenProvider } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { projectSpecSchema } from '../../src/domain/spec/spec.schema.js';
-import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAzureDatabaseExposure,
+import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, retryGoogleFixtureUpdate, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, isUnappliedGooglePlanConflict, probeDatabaseFromHere, readAzureDatabaseExposure,
   readAzureInventory, sinceBaseline } from './engine-fixture.js';
 import { resourceKey, runDisposableFixture, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
 import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
@@ -154,6 +154,31 @@ it('refuses a saved AWS plan for a different approved account or region', async 
   expect(() => assertFixturePlanPlacement({ aws: { accountId: '987654321098', region: scope.region } }, scope)).toThrow('approved fixture');
   expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: 'us-east-1' } }, scope)).toThrow('approved fixture');
   expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: scope.region } }, scope)).not.toThrow();
+});
+
+it('allows a fresh Google plan after a known generation conflict with zero applied actions', () => {
+  const conflict = { status: 'blocked', error: 'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.' };
+  expect(isUnappliedGooglePlanConflict([conflict, { status: 'skipped_noop' }, { status: 'aborted' }])).toBe(true);
+  expect(isUnappliedGooglePlanConflict([{ status: 'aborted' }])).toBe(false);
+  for (const status of ['succeeded', 'pending', 'failed']) {
+    expect(isUnappliedGooglePlanConflict([conflict, { status }])).toBe(false);
+  }
+  expect(isUnappliedGooglePlanConflict([conflict, { status: 'blocked', error: 'Missing permissions' }])).toBe(false);
+});
+
+it('refreshes a fixture update once and keeps a changed action out of the retry', async () => {
+  const target = { profile: 'gcp-environment', project: 'fixture', environment: 'testing' };
+  const actions = [{ id: 'service:worker', type: 'update', resource: { kind: 'service', name: 'worker', provider: 'gcp' } }];
+  const reviewed = { data: { planId: 'reviewed', actions } };
+  const fresh = { data: { planId: 'fresh', actions } };
+  const conflict = [{ status: 'blocked', message: 'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.' }];
+  let count = 0;
+  const retry = retryGoogleFixtureUpdate(async () => { count++; return fresh; }, target);
+  expect(await retry(reviewed, conflict)).toBe(fresh);
+  expect(await retry(fresh, conflict)).toBeUndefined();
+  expect(count).toBe(1);
+  const changed = retryGoogleFixtureUpdate(async () => ({ data: { ...fresh.data, actions: [{ ...actions[0]!, type: 'replace' }] } }), target);
+  expect(await changed(reviewed, conflict)).toBeUndefined();
 });
 
 it('uses the same cache-free fixture on all three clouds', () => {

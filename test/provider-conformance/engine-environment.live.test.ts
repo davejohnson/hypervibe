@@ -15,7 +15,7 @@ import { SqliteAdapter } from '../../src/adapters/db/sqlite.adapter.js';
 import { getSecretStore, SecretStore } from '../../src/adapters/secrets/secret-store.js';
 import { assertFixtureContinuation, assertFixtureLifecycleConsent, fixturePreview, readFixtureTarget, type FixturePreview } from './fixture-authorization.js';
 import { assertFixturePlanPlacement, ENGINE_FIXTURE_ENTRYPOINT, engineFixtureEntrypointDockerfile, engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAwsContainerTrouble, readAwsDatabaseExposure, readAwsInventory, sampleAwsWebRelease,
-  readAzureDatabaseExposure, readAzureInventory, readGcpDatabaseExposure, readGcpInventory, sinceBaseline, type DatabaseExposure, type EngineFixtureCloud } from './engine-fixture.js';
+  readAzureDatabaseExposure, retryGoogleFixtureUpdate, readAzureInventory, readGcpDatabaseExposure, readGcpInventory, sinceBaseline, type DatabaseExposure, type EngineFixtureCloud } from './engine-fixture.js';
 import { readFixtureJournal, resourceKey, runDisposableFixture, saveFixtureJournal, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
 import { assertFailedWebRelease, failingReadinessInstruction, readReleaseProof, readinessConfigurationChange } from './failed-release-proof.js';
 import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
@@ -312,13 +312,15 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         return envelope;
       };
       const changesOf = (envelope: Json): Json[] => envelope.data.actions.filter((action: Json) => action.type !== 'noop');
-      const apply = async (envelope: Json): Promise<boolean> => {
+      const apply = async (envelope: Json, refresh?: ReturnType<typeof retryGoogleFixtureUpdate<Json>>): Promise<boolean> => {
         const confirmActions = changesOf(envelope).filter((action) => action.billable || action.dataBearing || action.requiresConfirm).map((action) => action.id);
         const applied = await cli(['apply'], { project: projectName, planId: envelope.data.planId, confirmActions });
         if (!Array.isArray(applied.data?.receipts)) return false;
         const failed = applied.data.receipts.filter((receipt: Json) => !['succeeded', 'success', 'skipped_noop'].includes(receipt.status));
         // Hypervibe's own redacted reason for each step that did not finish; without it a failed run says nothing useful.
         for (const receipt of failed) process.stdout.write(`\nApply step ${receipt.step ?? receipt.action?.id ?? '?'}: ${receipt.status}. ${String(receipt.error ?? receipt.message ?? '').slice(0, 1200)}\n`);
+        const refreshed = await refresh?.(envelope, applied.data.receipts);
+        if (refreshed) return apply(refreshed);
         return failed.length === 0;
       };
 
@@ -421,6 +423,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           }
           // Between the first environment's checks and its update, a second one comes and goes.
           if (revision === 'update' && !journal.checks.sibling) await siblingJoinsAndLeaves();
+          const refreshPlan = google && revision === 'update' ? retryGoogleFixtureUpdate(() => plan(), previewTarget) : undefined;
           const settle = async () => {
           for (let attempt = 0; attempt < 8; attempt++) {
             const envelope = await plan();
@@ -441,7 +444,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
               }
               return;
             }
-            if (!await apply(envelope)) {
+            if (!await apply(envelope, refreshPlan)) {
               // Teardown deletes the services and their logs, so read why they are not running first.
               if (aws) {
                 const auth = await awsEngineAuthentication(aws);

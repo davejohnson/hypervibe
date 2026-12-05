@@ -75,7 +75,8 @@ commits and each cloud’s checks. The other clouds still run if one fails. The 
 workspaces to recover and verify teardown, with a separate result file.
 
 This runs the local release and deliberate readiness failure drills, checks an
-emitted log, and restores the earlier verified image. Both healthy releases and the rollback must return the original database record. The fixture requires a
+emitted log, and restores the earlier verified image. Both healthy releases and the rollback must return the original database record. If a Cloud Run generation change blocks the Google fixture update before any
+writes, the runner refreshes the plan once and continues if it shows the same actions. The fixture requires a
 fresh inventory after teardown. GitHub workflow publishing and releases,
 Cloudflare DNS, SendGrid delivery, and isolated backup restores have separate
 prerequisites and are not covered by this command.
