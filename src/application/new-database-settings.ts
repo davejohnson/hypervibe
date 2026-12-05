@@ -1,5 +1,6 @@
-import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, nativeDatabaseProvider, newCloudSqlSettings, requestedDatabasePlacement, sharedCloudSqlMajor, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, nativeDatabaseProvider, newCloudSqlSettings, requestedDatabasePlacement, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
 import { HvError } from './results.js';
+import { versionTheAppRuns } from '../domain/spec/software-versions.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
@@ -76,8 +77,7 @@ function retainedDatabase(bindings: Bindings | undefined, provider: 'engine' | '
 /** Write provisioning choices only when a database is first requested. Reading a spec never fills these in. */
 export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSpec | undefined, bindings: Record<string, Bindings>, gitRemoteUrl?: string) {
   const owner = primaryCloudSqlHost(spec);
-  const newOwner = owner && !previous?.environments[owner.name]?.database && !retainedDatabase(bindings[owner.name], 'engine');
-  const ownerVersion = owner?.database.version ?? (newOwner ? newCloudSqlSettings.version : undefined);
+  const ownerVersion = owner?.database.version;
   const environments = Object.entries(spec.environments);
   for (const [name, { hosting, database }] of environments) {
     if (hosting.provider !== 'cloudrun' || database?.provider !== 'cloudsql'
@@ -85,7 +85,7 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
     if (database.hostEnvironment) continue;
     if (owner && owner.name !== name && spec.environments[name]!.production === false
       && (!hosting.region || hosting.region === (owner.hosting.region ?? 'us-central1'))
-      && (!database.version || !ownerVersion || database.version === ownerVersion)
+      && (!database.version || database.version === ownerVersion)
       && !database.placement && !database.size && !database.server && !database.restoreCopy
       && !database.allowWorkerQueries && database.deletionProtection === undefined && !database.appAccess) {
       const boundOwner = bindings[owner.name]?.projectId;
@@ -101,7 +101,14 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
       continue;
     }
     database.placement ??= newCloudSqlSettings.placement;
-    database.version ??= database.placement === 'app' ? sharedCloudSqlMajor : newCloudSqlSettings.version;
+    // A new environment follows the app: the one version every existing database in the same Google project and region records.
+    // One that exists without a recorded version, or two that disagree, means nothing is assumed.
+    const place = (other: string, env: (typeof environments)[number][1]) => [env.hosting.gcpProjectId ?? bindings[other]?.projectId, env.hosting.region ?? 'us-central1'].join('|');
+    const existing = environments.filter(([other, env]) => other !== name && env.hosting.provider === 'cloudrun' && env.database?.provider === 'cloudsql' && !env.database.hostEnvironment
+      && (previous?.environments[other]?.database || retainedDatabase(bindings[other], 'engine'))
+      && place(other, env) === [hosting.gcpProjectId ?? bindings[name]?.projectId ?? bindings[other]?.projectId, hosting.region ?? 'us-central1'].join('|'));
+    database.version ??= versionTheAppRuns(existing.map(([, env]) => env.database!.version));
+    if (database.version === undefined) delete database.version;
     if (database.placement === 'dedicated') {
       database.size ??= newCloudSqlSettings.size;
       database.deletionProtection ??= newCloudSqlSettings.deletionProtection;

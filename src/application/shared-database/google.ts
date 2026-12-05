@@ -1,4 +1,4 @@
-import { sqlAdmin } from '../../adapters/providers/gcp/gcp-data.client.js';
+import { cloudSqlListedPostgresVersions, sqlAdmin } from '../../adapters/providers/gcp/gcp-data.client.js';
 import { readSecretVersionValue } from '../../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { setCloudSqlLoginPassword, withCloudSqlSession } from '../infrastructure-engine-database.js';
 import { observeRecordedSecret } from '../gcp-secret-recorded.js';
@@ -50,6 +50,8 @@ export function googleSharedDatabaseCloud(access: { token: string; operatorToken
       }
       return { state: 'unknown', reason: 'This project has more database servers than Hypervibe could list. Nothing was planned.' };
     },
+
+    listedVersions: () => cloudSqlListedPostgresVersions(token),
 
     async setServerLogin(gcpProjectId, instanceName, login, password) {
       const users = await sqlAdmin(token, gcpProjectId, `instances/${instanceName}/users`);

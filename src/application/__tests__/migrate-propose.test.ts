@@ -40,7 +40,7 @@ describe('proposed migration target', () => {
     } as unknown as EnvironmentSpec;
     const target = proposeTargetEnvironment(source, { domain: 'gcp.example.com' }) as unknown as Record<string, any>;
     expect(target.hosting).toEqual({ provider: 'cloudrun', region: 'us-central1' });
-    expect(target.database).toEqual({ provider: 'cloudsql', placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only' });
+    expect(target.database).toEqual({ provider: 'cloudsql', placement: 'dedicated', size: 'micro', deletionProtection: true, appAccess: 'database-only' });
     expect(target.storage.documents).toEqual({ provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: ['staging-web', 'staging-worker'], access: 's3' });
     expect(target.envVars.APP_URL).toBe('https://gcp.example.com');
     expect(target.migrations).toEqual({ mode: 'releaseCommand', command: 'npm run migrate' });
@@ -52,7 +52,7 @@ describe('proposed migration target', () => {
 
   it('gives a newly proposed standalone Google database the same explicit defaults as a new declaration', () => {
     const source = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, database: {} });
-    expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only' });
+    expect(proposeTargetEnvironment(source, {}).database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', size: 'micro', deletionProtection: true, appAccess: 'database-only' });
     // An app that already has a shared database server keeps one server, and so one PostgreSQL version.
     expect(proposeTargetEnvironment(source, { joinSharedServer: true }).database).toEqual({ provider: 'cloudsql', placement: 'app' });
     const retained = proposeTargetEnvironment(source, { existingDatabase: true }).database;
@@ -68,7 +68,7 @@ describe('proposed migration target', () => {
       storage: { documents: { ...bucket }, archive: { ...bucket, purpose: 'backup' } },
       database: { provider: 'railway', engine: 'postgres' }, backups: { mode: 'daily' } });
     const proposal = proposeTargetEnvironment(source, {});
-    expect(proposal.database).toEqual({ provider: 'cloudsql', placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only', automatedBackups: true });
+    expect(proposal.database).toEqual({ provider: 'cloudsql', placement: 'dedicated', size: 'micro', deletionProtection: true, appAccess: 'database-only', automatedBackups: true });
     expect(proposal.storage?.documents?.automatedBackups).toBe(true);
     expect(proposal.storage?.archive).toBeUndefined();
     expect(proposal.backups).toBeUndefined();

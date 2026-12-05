@@ -1,4 +1,4 @@
-import { sharedCloudSqlConnections } from '../../domain/spec/database-defaults.js';
+import { chooseCloudSqlVersion, sharedServerOldestMajor, sharedCloudSqlConnections } from '../../domain/spec/database-defaults.js';
 import crypto from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
@@ -10,7 +10,7 @@ import { gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, type GcpDatabaseBind
 import { Stop, blocked } from './administrator.js';
 import type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 import {
-  NEWEST_SERVER_MAJOR_VERSION, SERVER_ENGINE_ACTION, allocationProtectionProblem, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
+  SERVER_ENGINE_ACTION, allocationProtectionProblem, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
 } from './server.js';
 import {
   DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, recordedConnectionLimit, credentialState, recordedAllocation, runStep, tenantFor,
@@ -250,7 +250,12 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
     const restoreProtection = found.state === 'present' && !scope.host && recorded !== 'finished' && found.server.deletionProtection !== true;
     const runs = found.state === 'present' ? found.server.majorVersion : undefined;
     // On the shared server a version means "at least this": the server has one version for every environment and it never goes down.
-    if (!scope.host && desired.version !== undefined && desired.version > NEWEST_SERVER_MAJOR_VERSION) return { blocked: `Cloud SQL does not offer PostgreSQL ${desired.version} yet.` };
+    // Which versions exist is Google's to say, asked only when a server is about to be created or upgraded.
+    if (!scope.host && (found.state === 'absent' || (desired.version !== undefined && runs !== undefined && desired.version > runs))) {
+      const listed = (await cloud.listedVersions())?.filter((major) => major >= sharedServerOldestMajor);
+      if (desired.version === undefined) return { blocked: chooseCloudSqlVersion(name, listed) };
+      if (listed && !listed.includes(desired.version)) return { blocked: `Google does not accept PostgreSQL ${desired.version} for Cloud SQL. It currently accepts ${[...listed].sort((a, b) => b - a).join(', ')}.` };
+    }
     const upgradeTo = !scope.host && found.state === 'present' && desired.version !== undefined && runs !== undefined && desired.version > runs ? desired.version : undefined;
     if (found.state === 'present' && !scope.host && desired.version !== undefined && runs === undefined) {
       return { blocked: `Google did not report which PostgreSQL version the app's shared database server (${instanceName}) runs. Run hv_plan again.` };

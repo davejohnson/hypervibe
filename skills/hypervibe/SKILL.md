@@ -277,8 +277,25 @@ there is no engine setting, so never add one to a spec or ask the user about it.
 Resources reported as unsupported stay blocked; do not work around them.
 
 When adding PostgreSQL, let `hv_spec` record the defaults. A new standalone
-Cloud SQL instance starts at PostgreSQL 16 with micro capacity and deletion
-protection on.
+Cloud SQL instance gets micro capacity and deletion protection on.
+
+**Versions are yours to work out.** Hypervibe has no default version for any
+software it sets up, because versions change constantly. This is a general
+rule, for every provider and every kind of software:
+
+- Something new in an app that already runs that software follows the app.
+  A new environment gets the version the app's existing environments record;
+  do not pick a different one.
+- For something brand new, find the provider's current stable version on the
+  provider's own page (for Cloud SQL, the one marked "default" on
+  https://cloud.google.com/sql/docs/postgres/db-versions), save it in the setup
+  (`database.version`) and tell the user which you chose. Do not ask the user
+  to pick, and do not take the newest version a provider lists: it can be a
+  preview. Do this before the first `hv_plan`; a plan that still lacks a
+  version stops and says so.
+- Question old or mismatched versions whenever you see them, in a setup, a
+  plan or a status. If an app runs something behind the provider's current
+  stable version, or its environments disagree, say so and propose the fix.
 
 On AWS and Azure, new production and staging databases share one app-owned
 server, initially running PostgreSQL 17. Each environment gets its own database,

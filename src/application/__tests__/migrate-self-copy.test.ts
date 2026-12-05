@@ -142,7 +142,9 @@ describe('the migration source’s recorded placement', () => {
     const review = await f.migrate(request);
     if (review.status !== 'needs_setup_approval') throw new Error('Expected a target setup review');
     expect(await f.migrate({ ...request, confirmSetup: review.confirmSetup })).toMatchObject({ status: 'setup_saved' });
-    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated', version: 16 });
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).toMatchObject({ provider: 'cloudsql', placement: 'dedicated' });
+    // No default version: the target takes the source's once that is inspected, or the agent chooses.
+    expect(f.store.get(f.project)!.spec.environments.replacement?.database).not.toHaveProperty('version');
   });
 
   it('puts a new target on the app\'s existing shared database server, found through the sibling\'s saved Google project', async () => {

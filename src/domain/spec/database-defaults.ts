@@ -1,4 +1,5 @@
 import type { EnvironmentSpec, ProjectSpec } from './spec.schema.js';
+import { chooseVersion } from './software-versions.js';
 import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js';
 
 /** Applied on a new declaration, independently of the environment's name. */
@@ -7,8 +8,18 @@ import { nativeDatabaseConnectivity } from '../registry/database-connectivity.js
  * database gets a share; what is left over is for Google's own sessions and Hypervibe's administration.
  */
 export const sharedCloudSqlConnections = { perEnvironment: 5, max: 20, serverBudget: 20 } as const;
-export const newCloudSqlSettings = { placement: 'dedicated', version: 16, size: 'micro', deletionProtection: true, appAccess: 'database-only' } as const;
-export const sharedCloudSqlMajor = 16;
+/** No version here: Hypervibe has no default PostgreSQL version. A new server's version is chosen when it is set up. */
+export const newCloudSqlSettings = { placement: 'dedicated', size: 'micro', deletionProtection: true, appAccess: 'database-only' } as const;
+/** What existing Cloud SQL servers run when their setup predates recording a version. Never used for a new server. */
+export const unrecordedCloudSqlMajor = 16;
+/** The oldest PostgreSQL the shared server's per-environment databases work on. A capability floor, not a default. */
+export const sharedServerOldestMajor = 15;
+export const cloudSqlVersionsPage = 'https://cloud.google.com/sql/docs/postgres/db-versions';
+/** A new Cloud SQL server with no version; the agent works it out. The general rule in software-versions.ts, for PostgreSQL on Google Cloud. */
+export function chooseCloudSqlVersion(environmentName: string, listed?: number[]): string {
+  return chooseVersion({ software: 'PostgreSQL', subject: `The new database server for ${environmentName}`, field: `environments.${environmentName}.database.version`,
+    provider: 'Google', page: `${cloudSqlVersionsPage} (marked "default")`, ...(listed ? { listed: [...listed].sort((a, b) => b - a) } : {}) });
+}
 export const sharedPostgresMajor = 17;
 export const sharedDatabaseServerDefaults = {
   aws: { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false },

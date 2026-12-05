@@ -296,7 +296,7 @@ export const postgresToolsImage = (major: number) => `postgres:${major}-alpine`;
  * a dump made by the same or an older version and not a newer one, so the target may be newer than the source, never older.
  */
 export function databaseCopyTools(sourceMajor: number | undefined, targetMajor: number | undefined): { exportImage: string; restoreImage: string } | { problem: string } {
-  const known = (major: number | undefined): major is number => typeof major === 'number' && Number.isInteger(major) && major >= 10 && major <= 18;
+  const known = (major: number | undefined): major is number => typeof major === 'number' && Number.isInteger(major) && major >= 10;
   if (!known(sourceMajor)) return { problem: 'The PostgreSQL version of the source database is not known, so the tools for the copy cannot be chosen. Run hv_migrate with inspectSource=true and approve it, then copy again; nothing was exported or changed.' };
   if (!known(targetMajor)) return { problem: 'The PostgreSQL version of the new database is not known, so the tools for the copy cannot be chosen; nothing was exported or changed.' };
   if (sourceMajor > targetMajor) return { problem: `The source database runs PostgreSQL ${sourceMajor} and the new database PostgreSQL ${targetMajor}. A copy can only go to the same or a newer version; nothing was exported or changed.` };

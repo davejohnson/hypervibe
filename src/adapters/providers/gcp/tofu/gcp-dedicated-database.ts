@@ -1,3 +1,4 @@
+import { unrecordedCloudSqlMajor } from '../../../../domain/spec/database-defaults.js';
 import type { EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { gcpDedicatedDatabaseOwner } from '../../../../domain/services/gcp-database-location.js';
 import type { GcpDatabaseConnection } from './gcp-database-connection.js';
@@ -90,7 +91,7 @@ export function dedicatedDatabase(params: {
       name: params.database.instanceName,
       project: params.projectId,
       region: params.region,
-      database_version: `POSTGRES_${params.database.majorVersion ?? 16}`,
+      database_version: `POSTGRES_${params.database.majorVersion ?? unrecordedCloudSqlMajor}`,
       // Hypervibe's confirmation gate always governs deletion. A protected database also refuses
       // deletion here and in the Google console until protection is turned off in its own change.
       deletion_protection: params.database.deletionProtection === true,

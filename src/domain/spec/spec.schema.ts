@@ -299,7 +299,7 @@ export const databaseSpecSchema = z.object({
   /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
   appAccess: z.literal('database-only').optional(),
   /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
-  version: z.number().int().min(13).max(18).optional(),
+  version: z.number().int().min(13).optional(),
   /**
    * Cloud SQL capacity: micro uses shared CPU, small has one dedicated vCPU, medium two and large four.
    * New standalone databases record micro unless the owner selects a size.

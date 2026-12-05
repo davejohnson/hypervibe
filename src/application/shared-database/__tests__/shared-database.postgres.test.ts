@@ -119,6 +119,7 @@ const engine: SharedDatabaseEngine = {
 
 const cloud: SharedDatabaseCloud = {
   listServers: async () => ({ state: 'listed', servers: google.servers.map((server) => ({ ...server })) }),
+  listedVersions: async () => [16, 17, 18],
   async setServerLogin(_project, _instance, login, password) {
     // Google's API creates a login that may create roles and databases but is no superuser.
     google.administratorPasswords.push(password);
@@ -180,7 +181,7 @@ let running: string[] = [];
 const target = (environment: { id: string; name: string }) => ({ project, environment, gcpProjectId: GCP, region: REGION, binding: bindings.get(environment.id), engine, cloud,
   secret: { id: secretIdOf(environment), labels: labelsOf(environment) }, runningSecretVersions: async () => ({ versions: running }) });
 const planFor = (environment: { id: string; name: string }, desired: SharedDatabasePlanRequest['desired'], more: Partial<SharedDatabasePlanRequest> = {}) => sharedDatabase.plan({ ...target(environment), desired, ...more });
-const shared = { provider: 'cloudsql', engine: 'postgres', placement: 'app' } as NonNullable<SharedDatabasePlanRequest['desired']>;
+const shared = { provider: 'cloudsql', engine: 'postgres', placement: 'app', version: 16 } as NonNullable<SharedDatabasePlanRequest['desired']>;
 const planned = async (work: ReturnType<typeof planFor>): Promise<SharedDatabasePlan> => {
   const result = await work;
   if (!result || 'blocked' in result) throw new Error(`expected a plan, got ${JSON.stringify(result)}`);
@@ -391,7 +392,10 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     (carried.shown.resource_changes[0]!.change as { after_unknown?: unknown }).after_unknown = { settings: [{ tier: true }] };
     expect((await applyOne(staging, again.actions[0]!, again.reviewed)).message).toMatch(/would not upgrade exactly/);
     google.servers[0]!.majorVersion = 18;
-    expect(await refusal(planFor(production, { ...shared, version: 19 }))).toMatch(/does not offer PostgreSQL 19/);
+    expect(await refusal(planFor(production, { ...shared, version: 19 }))).toMatch(/Google does not accept PostgreSQL 19 for Cloud SQL\. It currently accepts 18, 17, 16\./);
+    // No default: a first server with no version asks for the choice, pointing at Google's page and listing what Google accepts.
+    const none = { ...cloud, listServers: async () => ({ state: 'listed' as const, servers: [] }) };
+    expect(await refusal(sharedDatabase.plan({ ...target({ id: 'env-fresh-1', name: 'fresh' }), cloud: none, desired: { ...shared, version: undefined } }))).toMatch(/The new database server for fresh needs a PostgreSQL version, and Hypervibe has no default version\. Agent: do not ask the user to pick\. Find Google's current stable version on .*db-versions.*save it as environments\.fresh\.database\.version, and tell the user which you chose\. Google currently accepts 18, 17, 16; the newest of these can be a preview/);
   });
 
   it('each environment\'s secret opens its own database and not the other\'s', async () => {
@@ -714,7 +718,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
 
   it('never changes a server that exists from an environment\'s plan, and takes over an interrupted create only when removing it', async () => {
     // Google has the labelled server; saved engine state does not (the create was cut off).
-    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
+    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, majorVersion: 16, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
     google.engineState.clear();
     const enginePlans = google.enginePlans;
     const plan = await planned(planFor(production, shared));
@@ -743,7 +747,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
   });
 
   it('reports an unexpected error by its kind and code only', async () => {
-    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
+    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, majorVersion: 16, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
     const loud: SharedDatabaseCloud = { ...cloud, withSession: async (session) => { throw Object.assign(new Error(`driver said: password=${session.password}`), { code: '53300' }); } };
     const plan = await planned(planFor(production, shared));
     const result = await sharedDatabase.apply({ ...target(production), cloud: loud, action: plan.actions[0]!, reviewed: plan.reviewed, record: () => {} });
