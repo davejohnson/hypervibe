@@ -10,13 +10,31 @@ import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selecti
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import { matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
+import { matchesLocalHandoffDnsExport, matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
+import { handoffReviewSchema, type HandoffReview } from '../domain/plan/domain-handoff.js';
+import type { Project } from '../domain/entities/project.entity.js';
 import { HvError } from './results.js';
 import { isDeepStrictEqual } from 'node:util';
 
 type Input = Record<string, unknown>;
 function production(name: unknown, spec?: ProjectSpec): name is string {
   return typeof name === 'string' && (!spec || !!spec.environments[name] && requiresPublishedSource(spec.environments[name].production));
+}
+
+function checkHandoffDnsExport(ctx: CommandContext, root: string, project: Project, spec: ProjectSpec,
+  targetName: string, reviewed?: HandoffReview): ((commit: string) => boolean) | undefined {
+  const intent = spec.environments[targetName]?.edgeDomain;
+  if (!intent) return undefined;
+  const source = ctx.repos.environments.findByProjectAndName(project.id, intent.fromEnvironment);
+  const target = ctx.repos.environments.findByProjectAndName(project.id, targetName);
+  const parsed = handoffReviewSchema.safeParse(source?.platformBindings.domainHandoffRoute);
+  if (!source || !target || !parsed.success) return undefined;
+  const receipt = parsed.data;
+  if (receipt.projectId !== project.id || receipt.sourceId !== source.id || receipt.sourceEnvironment !== source.name
+    || receipt.targetId !== target.id || receipt.targetEnvironment !== target.name || receipt.hostname !== intent.hostname || receipt.targetService !== intent.service
+    || !isDeepStrictEqual(receipt, target.platformBindings.domainHandoffIncoming) || reviewed && !isDeepStrictEqual(receipt, reviewed)) return undefined;
+  return commit => matchesLocalHandoffDnsExport(root, project.name, source, commit,
+    publicPlatformBindings(source, spec.environments[source.name]?.backups, () => ctx.repos.components.findByEnvironmentId(source.id)));
 }
 
 /**
@@ -83,6 +101,9 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   const saved = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;
   const plan = saved?.plan as Record<string, unknown> | undefined;
   if (['spend', 'migration-source-version'].includes(String(plan?.scope))) return;
+  const dnsSource = (plan?.dns as { source?: { kind?: unknown; review?: unknown } } | undefined)?.source;
+  const handoff = command === 'hv_apply' ? handoffReviewSchema.safeParse(plan?.scope === 'domain-handoff' ? plan.handoff
+    : plan?.scope === 'dns-engine' && dnsSource?.kind === 'domain-handoff' ? dnsSource.review : undefined).data : undefined;
   const reviewed = plan?.productionSource == null ? undefined : productionSourceSchema.parse(plan.productionSource);
   const project = saved ? ctx.repos.projects.findById(saved.projectId) : typeof input.project === 'string'
     ? ctx.repos.projects.findById(input.project) ?? ctx.repos.projects.findByName(input.project) : null;
@@ -141,6 +162,9 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     }).map(name => name.trim()))];
     if (!names.length) continue;
     if (saved && !reviewed) throw new HvError('VALIDATION', 'Preview production again to record the current published commit before applying.');
+    const handoffTarget = command === 'hv_plan' && input.scope === 'domain-handoff' && spec
+      ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : handoff?.targetEnvironment;
+    const localHandoffExport = matched && spec && handoffTarget ? checkHandoffDnsExport(ctx, root, matched, spec, handoffTarget, handoff) : undefined;
     for (const environment of names) {
       const checkRelease = command === 'hv_rollback' && matched ? (commit: string) => {
         const env = ctx.repos.environments.findByProjectAndName(matched.id, environment);
@@ -154,7 +178,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
       const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
         ? { bindings: true, spec: true }
         : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites, moveHint: command === 'hv_apply' || command === 'hv_launch' });
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localBindingExport: checkRelease ?? localHandoffExport, ownWrites, moveHint: command === 'hv_apply' || command === 'hv_launch' });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }
