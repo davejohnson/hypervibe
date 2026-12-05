@@ -213,6 +213,7 @@
               "cacheEngines": [
                 "redis"
               ],
+              "cacheCreation": "existing-only",
               "cacheConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"
@@ -580,6 +581,7 @@
               "cacheEngines": [
                 "redis"
               ],
+              "cacheCreation": "existing-only",
               "cacheConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"
@@ -1900,6 +1902,7 @@
               "cacheEngines": [
                 "redis"
               ],
+              "cacheCreation": "existing-only",
               "cacheConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"
@@ -2267,6 +2270,7 @@
               "cacheEngines": [
                 "redis"
               ],
+              "cacheCreation": "existing-only",
               "cacheConnectivity": {
                 "compatibleHostingProviders": [
                   "railway"

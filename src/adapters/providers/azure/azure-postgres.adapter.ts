@@ -1,6 +1,5 @@
 import { AzureEngineCredentialsSchema } from './azure-engine.adapter.js';
 import { environmentResourceName } from '../../../domain/services/resource-names.js';
-import { createHash } from 'crypto';
 import type { Component } from '../../../domain/entities/component.entity.js';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import type {
@@ -10,7 +9,7 @@ import type {
 } from '../../../domain/ports/database.port.js';
 import type { ObservedDatabase } from '../../../domain/ports/observe.port.js';
 import { parseHostingBindings } from '../../../domain/ports/hosting.port.js';
-import type { TemporaryDatabaseAccess, VerifyResult } from '../../../domain/ports/provider.port.js';
+import type { VerifyResult } from '../../../domain/ports/provider.port.js';
 import {
   providerRegistry,
   standardDatabaseRuntimeProjection,
@@ -34,12 +33,7 @@ import {
 } from './azure-environment-scope.js';
 
 const PROVIDER = 'azure-postgres';
-const PUBLIC_IP_ENDPOINT = 'https://checkip.amazonaws.com/';
 const RESOURCE_GROUP_API_VERSION = '2024-11-01';
-const DEFAULT_LOCATION = 'canadacentral';
-const POSTGRES_SKU_NAME = 'Standard_B1ms';
-const POSTGRES_SKU_TIER = 'Burstable';
-const POSTGRES_VERSION = '16';
 
 interface AzureResourceGroup {
   id: string;
@@ -55,15 +49,12 @@ export class AzurePostgresAdapter implements IDatabaseOperations {
     supportsReadReplicas: false,
     supportsPointInTimeRecovery: false,
     serverlessOptimized: false,
-    supportsTemporaryDatabaseAccess: true,
-    prefersTemporaryDatabaseAccess: true,
   };
 
   private credentials: AzurePostgresCredentials | null = null;
   private arm: AzureResourceManagerClient | null = null;
   private client: AzurePostgresClient | null = null;
   private target: DatabaseTargetOptions | null = null;
-  private temporaryFirewallRules = new Map<string, { resourceId: string; ruleName: string }>();
 
   async connect(credentials: unknown): Promise<void> {
     this.credentials = AzurePostgresCredentialsSchema.parse(credentials);
@@ -106,53 +97,6 @@ export class AzurePostgresAdapter implements IDatabaseOperations {
   async getConnectionUrl(component: Component): Promise<string | null> {
     const stored = component.bindings.connectionString;
     return typeof stored === 'string' ? stored : null;
-  }
-
-  async acquireTemporaryDatabaseAccess(
-    _environment: Environment,
-    component: Component,
-    _applicationPort: number
-  ): Promise<TemporaryDatabaseAccess> {
-    if (!this.client || !component.externalId) {
-      throw new Error('Azure PostgreSQL access requires a connected adapter and a tracked server.');
-    }
-    this.assertComponentScope(component, component.externalId);
-    const connectionUrl = await this.getConnectionUrl(component);
-    if (!connectionUrl) throw new Error('Azure PostgreSQL bindings are missing database credentials.');
-    const address = await this.resolvePublicIpv4();
-    const ruleName = `hypervibe-operation-${createHash('sha256').update(address).digest('hex').slice(0, 16)}`;
-    await this.client.upsertFirewallRule(component.externalId, ruleName, address);
-    const releaseToken = `${component.externalId}:${ruleName}`;
-    this.temporaryFirewallRules.set(releaseToken, { resourceId: component.externalId, ruleName });
-    try {
-      await this.waitForOperationFirewallRule(component.externalId, ruleName, address);
-    } catch (error) {
-      await this.client.deleteFirewallRule(component.externalId, ruleName).catch(() => undefined);
-      this.temporaryFirewallRules.delete(releaseToken);
-      throw error;
-    }
-    return {
-      connectionUrl,
-      source: 'temporary_firewall',
-      temporary: true,
-      releaseToken,
-    };
-  }
-
-  async releaseTemporaryDatabaseAccess(
-    _environment: Environment,
-    _component: Component,
-    access: TemporaryDatabaseAccess
-  ): Promise<void> {
-    if (!access.temporary) return;
-    if (!this.client || !access.releaseToken) {
-      throw new Error('Temporary Azure PostgreSQL access is missing its cleanup identity.');
-    }
-    const rule = this.temporaryFirewallRules.get(access.releaseToken);
-    if (!rule) return;
-    await this.client.deleteFirewallRule(rule.resourceId, rule.ruleName);
-    await this.waitForFirewallAbsence(rule.resourceId, rule.ruleName);
-    this.temporaryFirewallRules.delete(access.releaseToken);
   }
 
   async getStatus(component: Component): Promise<{
@@ -208,13 +152,6 @@ export class AzurePostgresAdapter implements IDatabaseOperations {
       server = matches[0] ?? null;
     }
     if (!server) return null;
-    const databaseName = typeof component?.bindings.database === 'string'
-      ? component.bindings.database
-      : 'app';
-    await this.assertRuntimeContract(client, server, databaseName, {
-      ...(this.target ? { location: this.target.region ?? DEFAULT_LOCATION } : {}),
-      skuName: POSTGRES_SKU_NAME,
-    });
     return {
       provider: PROVIDER,
       engine: 'postgres',
@@ -368,110 +305,6 @@ export class AzurePostgresAdapter implements IDatabaseOperations {
     }
   }
 
-  private async waitForOperationFirewallRule(
-    resourceId: string,
-    ruleName: string,
-    address: string
-  ): Promise<void> {
-    const attempts = this.positiveIntegerEnv('HYPERVIBE_AZURE_POSTGRES_POLL_ATTEMPTS', 180);
-    const interval = this.nonNegativeIntegerEnv('HYPERVIBE_AZURE_POSTGRES_POLL_INTERVAL_MS', 5000);
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      const rule = await this.client!.getFirewallRule(resourceId, ruleName);
-      if (rule?.properties?.startIpAddress === address && rule.properties.endIpAddress === address) return;
-      if (attempt < attempts) await this.delay(interval);
-    }
-    throw new Error(`Azure PostgreSQL operation-scoped firewall rule for ${resourceId} did not become observable.`);
-  }
-
-  private async waitForFirewallAbsence(
-    resourceId: string,
-    ruleName: string
-  ): Promise<void> {
-    const attempts = this.positiveIntegerEnv('HYPERVIBE_AZURE_POSTGRES_DELETE_ATTEMPTS', 180);
-    const interval = this.nonNegativeIntegerEnv('HYPERVIBE_AZURE_POSTGRES_POLL_INTERVAL_MS', 5000);
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      if (!(await this.client!.getFirewallRule(resourceId, ruleName))) return;
-      if (attempt < attempts) await this.delay(interval);
-    }
-    throw new Error(`Azure PostgreSQL firewall rule ${ruleName} still exists after deletion.`);
-  }
-
-  private async assertRuntimeContract(
-    client: AzurePostgresClient,
-    server: AzurePostgresServer,
-    databaseName: string,
-    desired: { location?: string; skuName: string }
-  ): Promise<void> {
-    if (server.properties?.state?.toLowerCase() !== 'ready') {
-      throw new Error(`Azure PostgreSQL server ${server.id} is not Ready.`);
-    }
-    this.assertServerShape(server, desired);
-    const [firewall, database] = await Promise.all([
-      client.getAzureServicesFirewallRule(server.id),
-      client.getDatabase(server.id, databaseName),
-    ]);
-    if (
-      firewall?.properties?.startIpAddress !== '0.0.0.0'
-      || firewall.properties.endIpAddress !== '0.0.0.0'
-    ) {
-      throw new Error(
-        `Azure PostgreSQL server ${server.id} is missing the exact Azure Container Apps connectivity firewall rule.`
-      );
-    }
-    if (
-      !database
-      || database.properties?.charset?.toUpperCase() !== 'UTF8'
-      || database.properties?.collation !== 'en_US.utf8'
-    ) {
-      throw new Error(
-        `Azure PostgreSQL logical database ${databaseName} is absent or has unsupported encoding drift.`
-      );
-    }
-  }
-
-  private assertServerShape(
-    server: AzurePostgresServer,
-    desired: { location?: string; skuName: string }
-  ): void {
-    if (server.properties?.network?.publicNetworkAccess?.toLowerCase() !== 'enabled') {
-      throw new Error(
-        `Azure PostgreSQL server ${server.id} no longer has publicNetworkAccess Enabled; Hypervibe will not report ACA runtime connectivity as converged.`
-      );
-    }
-    if (!server.properties.fullyQualifiedDomainName) {
-      throw new Error(`Azure PostgreSQL server ${server.id} has no observed runtime hostname.`);
-    }
-    if (server.properties.version !== POSTGRES_VERSION) {
-      throw new Error(
-        `Azure PostgreSQL server ${server.id} version is ${server.properties.version ?? 'unknown'}, expected ${POSTGRES_VERSION}.`
-      );
-    }
-    if (
-      server.sku?.name !== desired.skuName
-      || server.sku?.tier !== POSTGRES_SKU_TIER
-    ) {
-      throw new Error(
-        `Azure PostgreSQL server ${server.id} SKU drifted from ${POSTGRES_SKU_TIER}/${desired.skuName}.`
-      );
-    }
-    if (desired.location && server.location.toLowerCase() !== desired.location.toLowerCase()) {
-      throw new Error(
-        `Azure PostgreSQL server ${server.id} is in ${server.location}, expected ${desired.location}.`
-      );
-    }
-  }
-
-  private async resolvePublicIpv4(): Promise<string> {
-    const response = await fetch(PUBLIC_IP_ENDPOINT, { signal: AbortSignal.timeout(10_000) });
-    if (!response.ok) throw new Error(`Could not resolve operation source address (${response.status}).`);
-    const address = (await response.text()).trim();
-    const parts = address.split('.').map(Number);
-    if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) {
-      throw new Error('Operation source address was not a valid IPv4 address.');
-    }
-    return address;
-  }
-
   private serverScope(server: AzurePostgresServer): Record<string, string> {
     return this.resourceScope(server.id);
   }
@@ -505,22 +338,6 @@ export class AzurePostgresAdapter implements IDatabaseOperations {
     if (['failed', 'inaccessible'].includes(state ?? '')) return 'error';
     if (state) return 'provisioning';
     return 'unknown';
-  }
-
-  private positiveIntegerEnv(name: string, fallback: number): number {
-    const value = Number(process.env[name] ?? fallback);
-    return Number.isInteger(value) && value > 0 ? value : fallback;
-  }
-
-  private nonNegativeIntegerEnv(name: string, fallback: number): number {
-    const value = Number(process.env[name] ?? fallback);
-    return Number.isInteger(value) && value >= 0 ? value : fallback;
-  }
-
-  private async delay(ms: number): Promise<void> {
-    if (ms > 0) {
-      await new Promise((resolve) => setTimeout(resolve, ms));
-    }
   }
 
   private formatError(error: unknown): string {

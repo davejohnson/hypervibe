@@ -1,6 +1,5 @@
 import {
   AzureResourceManagerClient,
-  AzureResourceManagerError,
   type AzureArmResourceIdentity,
 } from './azure-resource-manager.client.js';
 
@@ -108,89 +107,6 @@ export class AzurePostgresClient {
       }
     }
     return server;
-  }
-
-  async updateAdministratorPassword(resourceId: string, password: string): Promise<void> {
-    const identity = this.parseServerId(resourceId);
-    await this.arm.request('PATCH', this.serverResourceIdForIdentity(identity), AZURE_POSTGRES_API_VERSION,
-      { properties: { administratorLoginPassword: password } });
-  }
-
-  async upsertFirewallRule(
-    serverResourceId: string,
-    ruleName: string,
-    address: string
-  ): Promise<void> {
-    const identity = this.parseServerId(serverResourceId);
-    await this.arm.request(
-      'PUT',
-      `${this.serverResourceIdForIdentity(identity)}/firewallRules/${encodeURIComponent(ruleName)}`,
-      AZURE_POSTGRES_API_VERSION,
-      { properties: { startIpAddress: address, endIpAddress: address } }
-    );
-  }
-
-  async getFirewallRule(
-    serverResourceId: string,
-    ruleName: string
-  ): Promise<AzurePostgresFirewallRule | null> {
-    const identity = this.parseServerId(serverResourceId);
-    const resourceId = `${this.serverResourceIdForIdentity(identity)}/firewallRules/${encodeURIComponent(ruleName)}`;
-    const rule = await this.arm.getNullable<AzurePostgresFirewallRule>(
-      resourceId,
-      AZURE_POSTGRES_API_VERSION
-    );
-    if (rule && (!rule.id || rule.id.toLowerCase() !== resourceId.toLowerCase())) {
-      throw new Error(`Azure PostgreSQL returned firewall rule ${rule.id ?? 'without an ID'} for ${resourceId}.`);
-    }
-    return rule;
-  }
-
-  async deleteFirewallRule(
-    serverResourceId: string,
-    ruleName: string
-  ): Promise<void> {
-    const identity = this.parseServerId(serverResourceId);
-    try {
-      await this.arm.request(
-        'DELETE',
-        `${this.serverResourceIdForIdentity(identity)}/firewallRules/${encodeURIComponent(ruleName)}`,
-        AZURE_POSTGRES_API_VERSION
-      );
-    } catch (error) {
-      if (!(error instanceof AzureResourceManagerError) || error.status !== 404) throw error;
-    }
-  }
-
-  async getAzureServicesFirewallRule(
-    serverResourceId: string
-  ): Promise<AzurePostgresFirewallRule | null> {
-    const identity = this.parseServerId(serverResourceId);
-    const resourceId = `${this.serverResourceIdForIdentity(identity)}/firewallRules/hypervibe-azure-services`;
-    const rule = await this.arm.getNullable<AzurePostgresFirewallRule>(
-      resourceId,
-      AZURE_POSTGRES_API_VERSION
-    );
-    if (rule && (!rule.id || rule.id.toLowerCase() !== resourceId.toLowerCase())) {
-      throw new Error(`Azure PostgreSQL returned firewall rule ${rule.id ?? 'without an ID'} for ${resourceId}.`);
-    }
-    return rule;
-  }
-
-  async getDatabase(
-    serverResourceId: string,
-    databaseName: string
-  ): Promise<AzurePostgresDatabase | null> {
-    const identity = this.parseServerId(serverResourceId);
-    const resourceId = `${this.serverResourceIdForIdentity(identity)}/databases/${encodeURIComponent(databaseName)}`;
-    const database = await this.arm.getNullable<AzurePostgresDatabase>(
-      resourceId,
-      AZURE_POSTGRES_API_VERSION
-    );
-    if (database && (!database.id || database.id.toLowerCase() !== resourceId.toLowerCase())) {
-      throw new Error(`Azure PostgreSQL returned database ${database.id ?? 'without an ID'} for ${resourceId}.`);
-    }
-    return database;
   }
 
   private serverResourceIdForIdentity(identity: AzureArmResourceIdentity): string {

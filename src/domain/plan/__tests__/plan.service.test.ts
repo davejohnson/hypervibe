@@ -516,7 +516,7 @@ describe('PlanService.plan', () => {
     expect(doc.observedFingerprint).toBeTruthy();
   });
 
-  it('plans Redis before service wiring through the shared provider lifecycle', async () => {
+  it('refuses to plan a new Redis cache on Railway, where Hypervibe keeps existing caches but creates none', async () => {
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -595,21 +595,13 @@ describe('PlanService.plan', () => {
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.actions.find((action) => action.id === 'cache:railway')).toMatchObject({
-      type: 'create',
-      verified: true,
-      billable: true,
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
-      metadata: {
-        operation: CACHE_OPERATIONS.ensure,
-        region: 'ca-central-1', network: 'default', subnetwork: 'default',
-        tier: 'BASIC', size: '1gb',
-      },
-    });
-    expect(plan.actions.find((action) => action.id === 'service:web')).toMatchObject({
       type: 'update',
-      dependsOn: expect.arrayContaining(['cache:railway']),
+      reason: expect.stringContaining('Hypervibe does not create new Redis caches on railway'),
+      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      metadata: { operation: CACHE_OPERATIONS.ensure, blockedReason: 'cache_creation_unsupported' },
     });
-    expect(plan.blocked).toEqual([]);
+    expect(plan.actions.some((action) => action.id === 'cache:railway' && (action.type === 'create' || action.billable))).toBe(false);
+    expect(JSON.stringify(plan.warnings)).toContain('Hypervibe does not create new Redis caches on railway');
     expect(configureCacheTarget).toHaveBeenCalledWith({
       projectName: project.name,
       region: 'ca-central-1', network: 'default', subnetwork: 'default',

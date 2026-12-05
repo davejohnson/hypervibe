@@ -76,18 +76,18 @@ describe('pinned provider API contract', () => {
     const fixture = await railwayHttpFixture({ stagingExists: false });
     expect(await fixture.adapter.ensureEnvironment(fixture.environment)).toMatchObject({ success: true });
     fixture.environment.platformBindings = { projectId, environmentId: stagingId };
-    for (const type of ['postgres', 'redis'] as const) {
-      expect((await fixture.adapter.ensureComponent(type, fixture.environment)).receipt.success).toBe(true);
-    }
+    expect((await fixture.adapter.ensureComponent('postgres', fixture.environment)).receipt.success).toBe(true);
+    // New Redis is no longer created on Railway; the refusal makes no request.
+    expect((await fixture.adapter.ensureComponent('redis', fixture.environment)).receipt).toMatchObject({ success: false, error: expect.stringContaining('does not create new redis datastores on Railway') });
     const service: Service = {
       id: 'local-web', projectId: 'local-project', name: 'web', buildConfig: { public: true }, envVarSpec: {},
       createdAt: new Date(), updatedAt: new Date(),
     };
     expect((await fixture.adapter.deploy(service, fixture.environment, {})).receipt.success).toBe(true);
-    expect([...fixture.services.values()].filter((entry) => entry.instances.has(stagingId))).toHaveLength(3);
+    expect([...fixture.services.values()].filter((entry) => entry.instances.has(stagingId))).toHaveLength(2);
     expect([...fixture.services.values()].filter((entry) => entry.instances.has(productionId))).toHaveLength(3);
     expect(fixture.mutations.filter(({ field }) => field === 'environmentCreate')).toHaveLength(1);
-    expect(fixture.mutations.filter(({ field }) => field === 'serviceCreate')).toHaveLength(2);
+    expect(fixture.mutations.filter(({ field }) => field === 'serviceCreate')).toHaveLength(1);
     expect(fixture.mutations.filter(({ field }) => field === 'templateDeployV2')).toHaveLength(1);
     expect(fixture.contractErrors).toEqual([]);
   });
@@ -136,7 +136,7 @@ describe('pinned provider API contract', () => {
     expect(fixture.contractErrors).toEqual([]);
   });
 
-  it.each(['postgres', 'redis', 'web'] as const)('creates staging %s through serialized requests, then retries safely', async (kind) => {
+  it.each(['postgres', 'web'] as const)('creates staging %s through serialized requests, then retries safely', async (kind) => {
     const fixture = await railwayHttpFixture();
     const service: Service = {
       id: 'local-web', projectId: 'local-project', name: 'web', buildConfig: { public: true }, envVarSpec: {},
@@ -163,21 +163,6 @@ describe('pinned provider API contract', () => {
       expect([...entry.instances.keys()]).toEqual([productionId]);
     }
     const stagingService = [...fixture.services.values()].find((entry) => entry.id.startsWith('staging-'))!;
-    if (kind === 'redis') {
-      expect(created[0].args.input.source).toEqual({ image: 'bitnami/redis:7.4' });
-      const variables = fixture.variables.get(`${stagingService.id}/${stagingId}`)!;
-      expect(variables.REDIS_PASSWORD).toMatch(/^[A-Za-z0-9_-]+$/);
-      expect(variables.ALLOW_EMPTY_PASSWORD).toBe('no');
-      expect(variables.REDIS_URL).toContain('@redis-db.railway.internal:6379');
-      const target = { projectId, environmentId: stagingId, serviceId: stagingService.id, mountPath: '/bitnami/redis/data' };
-      expect(fixture.mutations.map(({ field }) => field)).toEqual([
-        'serviceCreate', 'variableCollectionUpsert', 'volumeCreate', 'serviceInstanceRedeploy',
-      ]);
-      expect(fixture.mutations.find(({ field }) => field === 'volumeCreate')!.args.input).toEqual(target);
-      expect(first).toMatchObject({ component: { bindings: {
-        providerScope: { projectId, environmentId: stagingId }, volumeId: expect.any(String), volumeTarget: target,
-      } } });
-    }
     if (kind === 'web') {
       // Legacy provider names remain valid: runtime updates use the bound id.
       stagingService.name = 'web-staging';
@@ -375,26 +360,5 @@ describe('pinned provider API contract', () => {
     const result = await fixture.adapter.ensureComponent('postgres', fixture.environment).catch((error: Error) => error);
     expect(result instanceof Error || !result.receipt.success).toBe(true);
     expect(fixture.mutations).toEqual([]);
-  });
-
-  it('retains generic Redis service recovery identity without retrying a write whose response was lost', async () => {
-    const fixture = await railwayHttpFixture({ dropCreateResponse: true });
-    const result = await fixture.adapter.ensureComponent('redis', fixture.environment);
-    expect(result.receipt.success).toBe(false);
-    expect(result.component).toMatchObject({
-      externalId: 'staging-redis-db',
-      bindings: {
-        provider: 'railway',
-        providerScope: { projectId, environmentId: stagingId },
-        resourceKind: 'service',
-        pluginName: 'redis-db',
-      },
-    });
-    expect(result.receipt.data).toMatchObject({
-      mutationAttempted: true,
-      recoveredServiceId: 'staging-redis-db',
-    });
-    expect(fixture.mutations.map(({ field }) => field)).toEqual(['serviceCreate']);
-    expect(fixture.contractErrors).toEqual([]);
   });
 });

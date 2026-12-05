@@ -6,7 +6,6 @@ import {
 } from './railway-native-release.js';
 import { GraphQLClient, gql } from 'graphql-request';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
-import { randomBytes } from 'crypto';
 import { z } from 'zod';
 import { resourceName } from '../../../domain/services/resource-names.js';
 import { parseGitHubRepoFromRemote } from '../../../lib/git-remote.js';
@@ -1134,11 +1133,6 @@ export class RailwayAdapter implements
     // Match Railway's Add PostgreSQL flow. A generic service image is not the
     // provider's database provisioning contract (volumes, references, metadata).
     if (type === 'postgres') return this.createPostgresFromTemplate(environment, projectId);
-    const created = await this.createServiceBackedDatastore(type, environment, projectId);
-    if (created) {
-      return created;
-    }
-
     const emptyComponent: Component = {
       id: '',
       environmentId: environment.id,
@@ -1154,7 +1148,7 @@ export class RailwayAdapter implements
       receipt: {
         success: false,
         message: `Failed to create ${type} component`,
-        error: `Unable to create ${type} service-backed datastore on Railway project ${projectId}`,
+        error: `Hypervibe does not create new ${type} datastores on Railway. One that already exists there keeps working.`,
       },
     };
   }
@@ -1310,377 +1304,6 @@ export class RailwayAdapter implements
     return { state: 'ready', externalId: database.id, bindings };
   }
 
-  private async createServiceBackedDatastore(
-    type: ComponentType,
-    environment: Environment,
-    projectId: string
-  ): Promise<ComponentResult | null> {
-    const client = this.client;
-    if (!client) return null;
-
-    const imageMap: Partial<Record<ComponentType, string>> = {
-      redis: 'bitnami/redis:7.4',
-    };
-    const image = imageMap[type];
-    if (!image) return null;
-
-    const environmentId = await this.resolveRailwayEnvironmentId(projectId, environment);
-    if (!environmentId) {
-      return {
-        component: {
-          id: '',
-          environmentId: environment.id,
-          type,
-          bindings: {},
-          externalId: null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        },
-        receipt: {
-          success: false,
-          message: `No Railway environment resolved for ${environment.name}`,
-          error: `Could not resolve or create Railway environment "${environment.name}" on project ${projectId}`,
-          data: { phase: 'resolveEnvironment', projectId, environmentName: environment.name },
-        },
-      };
-    }
-    const baseServiceName = `${type}-db`;
-    const serviceName = resourceName(baseServiceName, { maxLength: 64 });
-    const serviceResolution = await this.resolveServiceIdForEnvironment(
-      projectId,
-      this.railwayServiceNameCandidates(baseServiceName, environment.name),
-      environmentId
-    );
-    const existingServiceId = serviceResolution.serviceId;
-    const existingServiceName = serviceResolution.serviceName ?? serviceName;
-    if (existingServiceId) {
-      return {
-        component: {
-          id: '',
-          environmentId: environment.id,
-          type,
-          bindings: {},
-          externalId: null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        },
-        receipt: {
-          success: false,
-          message: `Railway ${type} datastore service ${existingServiceName} already exists but is not bound locally`,
-          error: `Hypervibe will not mutate or adopt Railway service ${existingServiceId} from a create action. Use hv_import to adopt that exact datastore, then re-run hv_plan.`,
-          data: {
-            adoptionCandidateServiceId: existingServiceId,
-            serviceName: existingServiceName,
-            projectId,
-            environmentId,
-          },
-        },
-      };
-    }
-    const createMutation = gql`
-      mutation CreateService($input: ServiceCreateInput!) {
-        serviceCreate(input: $input) {
-          id
-          name
-        }
-      }
-    `;
-
-    let createdService: { id: string; name?: string } | undefined;
-    const emptyComponent = (): Component => ({
-      id: '',
-      environmentId: environment.id,
-      type,
-      bindings: {},
-      externalId: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    const unresolvedCreateComponent = (): Component => {
-      const providerScope = { projectId, environmentId };
-      return {
-        id: '',
-        environmentId: environment.id,
-        type,
-        bindings: {
-          provider: 'railway',
-          providerScope,
-          unresolvedMutation: {
-            resourceKind: type === 'redis' ? 'cache' : 'database',
-            operation: 'create',
-            resourceName: serviceName,
-            providerScope,
-          },
-        },
-        externalId: null,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-    };
-    const partialCreatedService = (
-      identity: { id: string; name?: string },
-      volumeId?: string,
-      volumeTarget?: RailwayVolumeTarget
-    ): Component => ({
-      id: '',
-      environmentId: environment.id,
-      type,
-      bindings: {
-        provider: 'railway',
-        providerScope: {
-          projectId,
-          ...(type === 'redis' ? { environmentId } : {}),
-        },
-        resourceKind: 'service',
-        ...(identity.name ? { pluginName: identity.name } : {}),
-        ...(volumeId ? { volumeId } : {}),
-        ...(volumeTarget ? { volumeTarget } : {}),
-      },
-      externalId: identity.id,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-
-    try {
-      const result = await client.request<{
-        serviceCreate?: { id?: unknown; name?: unknown } | null;
-      }>(
-        createMutation,
-        {
-          input: {
-            projectId,
-            environmentId,
-            name: serviceName,
-            source: {
-              image,
-            },
-          },
-        }
-      );
-      const returnedId = typeof result.serviceCreate?.id === 'string'
-        && result.serviceCreate.id.trim().length > 0
-        ? result.serviceCreate.id
-        : undefined;
-      const returnedName = typeof result.serviceCreate?.name === 'string'
-        && result.serviceCreate.name.trim().length > 0
-        ? result.serviceCreate.name
-        : undefined;
-
-      if (!returnedId) {
-        let recoveryError: string | undefined;
-        try {
-          createdService = await this.recoverServiceIdentityAfterCreate(
-            projectId,
-            serviceName,
-            environmentId
-          );
-        } catch (error) {
-          recoveryError = this.describeError(error);
-        }
-        return {
-          component: createdService
-            ? partialCreatedService(createdService)
-            : unresolvedCreateComponent(),
-          receipt: {
-            success: false,
-            message: createdService
-              ? `Railway created ${type} service ${createdService.name ?? serviceName}, but serviceCreate returned no valid id`
-              : `Railway serviceCreate returned no valid id for ${type}`,
-            error: 'The create acknowledgement was malformed, so Hypervibe stopped before any service-instance, variable, volume, or redeploy follow-up.',
-            data: {
-              phase: 'serviceCreate',
-              projectId,
-              environmentId,
-              image,
-              mutationAttempted: true,
-              ...(createdService
-                ? { recoveredServiceId: createdService.id, recoveredServiceName: createdService.name }
-                : { resourceCreated: 'unknown' }),
-              ...(recoveryError ? { recoveryError } : {}),
-            },
-          },
-        };
-      }
-
-      createdService = {
-        id: returnedId,
-        ...(returnedName ? { name: returnedName } : {}),
-      };
-      if (returnedName !== serviceName) {
-        return {
-          component: partialCreatedService(createdService),
-          receipt: {
-            success: false,
-            message: `Railway returned service ${returnedId} with an unexpected name after creating ${type}`,
-            error: returnedName
-              ? `Expected Railway service name "${serviceName}" but serviceCreate returned "${returnedName}". Hypervibe retained the returned id for cleanup and stopped before follow-up mutations.`
-              : `Expected Railway service name "${serviceName}" but serviceCreate returned no valid name. Hypervibe retained the returned id for cleanup and stopped before follow-up mutations.`,
-            data: {
-              phase: 'serviceCreate',
-              projectId,
-              environmentId,
-              image,
-              mutationAttempted: true,
-              returnedServiceId: returnedId,
-              ...(returnedName ? { returnedServiceName: returnedName } : {}),
-              expectedServiceName: serviceName,
-            },
-          },
-        };
-      }
-
-      const ensured = await this.ensureServiceInstanceForEnvironment(
-        createdService.id,
-        environmentId
-      );
-      if (!ensured.success) {
-        return {
-          component: partialCreatedService(createdService),
-          receipt: {
-            success: false,
-            message: `Created ${type} service ${createdService.name} but Railway did not expose an instance in ${environment.name}`,
-            error: ensured.error,
-          },
-        };
-      }
-
-      const bootstrapVars = this.buildDatastoreBootstrapVars(type, serviceName);
-      if (bootstrapVars) {
-        const varsSet = await this.upsertServiceVariables(projectId, createdService.id, environmentId, bootstrapVars);
-        if (!varsSet.success) {
-          return {
-            component: partialCreatedService(createdService),
-            receipt: {
-              success: false,
-              message: `Created ${type} service ${createdService.name} but failed to set bootstrap variables`,
-              error: varsSet.error,
-            },
-          };
-        }
-      }
-
-      // Persist data across redeploys; without a volume the datastore is ephemeral.
-      const mountPath = this.datastoreVolumeMountPath(type);
-      let volumeId: string | undefined;
-      let volumeTarget: RailwayVolumeTarget | undefined;
-      if (mountPath) {
-        volumeTarget = {
-          projectId,
-          environmentId,
-          serviceId: createdService.id,
-          mountPath,
-        };
-        const volume = await this.attachServiceVolume(volumeTarget);
-        if (!volume.success) {
-          return {
-            component: partialCreatedService(createdService, volume.volumeId, volumeTarget),
-            receipt: {
-              success: false,
-              message: `Created ${type} service ${createdService.name} but failed to attach a volume`,
-              error: volume.error,
-              data: {
-                phase: 'volumeCreate',
-                mutationAttempted: volume.mutationAttempted,
-                volumeTarget,
-                ...(volume.volumeId ? { volumeId: volume.volumeId } : {}),
-              },
-            },
-          };
-        }
-        volumeId = volume.volumeId;
-      }
-
-      // serviceCreate with source.image starts the first deployment before the
-      // variables/volume above exist (postgres crashloops with "superuser
-      // password is not specified"); redeploy so the container boots with them.
-      const redeploy = await this.redeployDatastoreService(createdService.id, environmentId);
-      if (!redeploy.success) {
-        return {
-          component: partialCreatedService(createdService, volumeId, volumeTarget),
-          receipt: {
-            success: false,
-            message: `Created ${type} service ${createdService.name} but failed to redeploy it with bootstrap configuration`,
-            error: redeploy.error,
-          },
-        };
-      }
-
-      const component: Component = {
-        id: '',
-        environmentId: environment.id,
-        type,
-        bindings: {
-          provider: 'railway',
-          providerScope: {
-            projectId,
-            ...(type === 'redis' ? { environmentId } : {}),
-          },
-          resourceKind: 'service',
-          pluginName: createdService.name,
-          ...(volumeId ? { volumeId } : {}),
-          ...(volumeTarget ? { volumeTarget } : {}),
-        },
-        externalId: createdService.id,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      return {
-        component,
-        receipt: {
-          success: true,
-          message: `Created ${type} datastore as Railway service (${createdService.name})`,
-          data: { serviceId: createdService.id, serviceName: createdService.name, serviceBacked: true },
-        },
-      };
-    } catch (error) {
-      const mutationOutcomeUncertain = !createdService && this.isMutationOutcomeUncertain(error);
-      let recoveryError: string | undefined;
-      if (!createdService && mutationOutcomeUncertain) {
-        try {
-          createdService = await this.recoverServiceIdentityAfterCreate(
-            projectId,
-            serviceName,
-            environmentId
-          );
-        } catch (recoveryFailure) {
-          recoveryError = this.describeError(recoveryFailure);
-        }
-      }
-      return {
-        component: createdService
-          ? partialCreatedService(createdService)
-          : mutationOutcomeUncertain
-            ? unresolvedCreateComponent()
-            : emptyComponent(),
-        receipt: {
-          success: false,
-          message: createdService
-            ? `Railway may have created ${type} service ${createdService.name}, but the create response or follow-up setup was not verified`
-            : `Failed to create ${type} service-backed datastore`,
-          error: this.describeError(error),
-          data: {
-            phase: 'serviceCreate',
-            projectId,
-            environmentId,
-            image,
-            mutationAttempted: true,
-            ...(createdService
-              ? { recoveredServiceId: createdService.id, recoveredServiceName: createdService.name }
-              : { resourceCreated: mutationOutcomeUncertain ? 'unknown' : false }),
-            ...(recoveryError ? { recoveryError } : {}),
-          },
-        },
-      };
-    }
-  }
-
-  /**
-   * A GraphQL transport failure can happen after Railway committed
-   * serviceCreate. The exact requested name was proved absent in the target
-   * environment before the mutation. Retain a later unique scoped match for
-   * explicit recovery/cleanup, never automatic adoption.
-   */
   private async recoverServiceIdentityAfterCreate(
     projectId: string,
     serviceName: string,
@@ -1714,27 +1337,6 @@ export class RailwayAdapter implements
       );
     }
     return undefined;
-  }
-
-  private buildDatastoreBootstrapVars(type: ComponentType, serviceName: string): Record<string, string> | null {
-    const serviceHost = `${serviceName}.railway.internal`;
-
-    if (type === 'redis') {
-      const password = randomBytes(18).toString('base64url');
-      const connectionUrl = `redis://default:${password}@${serviceHost}:6379`;
-      return {
-        REDIS_PASSWORD: password,
-        ALLOW_EMPTY_PASSWORD: 'no',
-        REDIS_URL: connectionUrl,
-      };
-    }
-
-    return null;
-  }
-
-  private datastoreVolumeMountPath(type: ComponentType): string | null {
-    if (type === 'redis') return '/bitnami/redis/data';
-    return null;
   }
 
   private async attachServiceVolume(
@@ -2455,61 +2057,6 @@ export class RailwayAdapter implements
       deleted: false,
       error: lastError ?? `volume ${volumeId} still exists after ${attempts} observation attempts.`,
     };
-  }
-
-  private async redeployDatastoreService(
-    serviceId: string,
-    environmentId: string
-  ): Promise<{ success: boolean; error?: string }> {
-    if (!this.client) {
-      return { success: false, error: 'Not connected. Call connect() first.' };
-    }
-    const mutation = gql`
-      mutation ServiceInstanceRedeploy($serviceId: String!, $environmentId: String!) {
-        serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId)
-      }
-    `;
-    try {
-      await this.client.request(mutation, { serviceId, environmentId });
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: this.describeError(error) };
-    }
-  }
-
-  private async upsertServiceVariables(
-    projectId: string,
-    serviceId: string,
-    environmentId: string,
-    variables: Record<string, string>
-  ): Promise<{ success: boolean; error?: string }> {
-    if (!this.client) {
-      return { success: false, error: 'Not connected. Call connect() first.' };
-    }
-
-    const mutation = gql`
-      mutation UpsertVariables($projectId: String!, $serviceId: String!, $environmentId: String!, $variables: EnvironmentVariables!) {
-        variableCollectionUpsert(
-          input: {
-            projectId: $projectId
-            serviceId: $serviceId
-            environmentId: $environmentId
-            variables: $variables
-          }
-        )
-      }
-    `;
-    try {
-      await this.client.request(mutation, {
-        projectId,
-        serviceId,
-        environmentId,
-        variables,
-      });
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: this.describeError(error) };
-    }
   }
 
   private async resolveRailwayEnvironmentId(
@@ -8355,6 +7902,7 @@ providerRegistry.register({
       databaseTeardownVolume: true,
       databaseConnectivity: nativeDatabaseConnectivity.railway,
       cacheEngines: ['redis'],
+      cacheCreation: 'existing-only',
       cacheConnectivity: { compatibleHostingProviders: ['railway'] },
       queue: { backend: 'postgres', resources: 'application-managed' },
     },
