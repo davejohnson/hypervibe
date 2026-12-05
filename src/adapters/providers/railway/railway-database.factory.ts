@@ -9,8 +9,7 @@ import type {
 } from '../../../domain/ports/provider.port.js';
 import type { DatabaseRuntimeReferenceBindingObservation, IDatabaseAdapter, ProvisionResult, ProvisionableType } from '../../../domain/ports/database.port.js';
 import type { ObservedDatabase, ObservedState } from '../../../domain/ports/observe.port.js';
-import type { DatabaseBackupTarget, DailyBackupReview, IDailyBackupPolicy } from '../../../domain/ports/daily-backup.port.js';
-import type { RailwayDailyBackupTarget } from './railway-daily-backup.js';
+import type { RecoverySourceIdentity } from '../../../domain/ports/recovery-source.port.js';
 import { createPostgresCredentialLifecycle } from '../database/database-credential.js';
 import { recoveryIdentityStringSchema } from '../../../domain/services/recovery-source.js';
 import { isRailwayPostgresImage, railwayDatabaseReferences, selectRailwayDatabaseDirectUrlVariable } from './railway-postgres-template.js';
@@ -31,7 +30,7 @@ interface RailwayHostingOps {
   railwayDatabaseRotationConfiguration?: import('../../../domain/ports/database-credential.port.js').DatabaseCredentialRuntimeConfiguration;
   synchronizeDatabasePasswordIssuer?: (target: { projectId: string; environmentId: string; serviceId: string }, password: string) => Promise<void>;
   railwayCredentialAliases?: import('../../../domain/ports/database-credential-aliases.port.js').IDatabaseCredentialAliases;
-  railwayDailyBackups?: IDailyBackupPolicy<RailwayDailyBackupTarget>;
+  observeDatabaseRecoverySource?: (input: { target: RailwayVolumeTarget; externalId?: string }) => Promise<RecoverySourceIdentity>;
   observeDatabaseCheckpointSource?: (target: { projectId: string; environmentId: string; serviceId: string }) => Promise<DatabaseCheckpointSource>;
   createDatabaseCheckpoint?: (source: DatabaseCheckpointIdentity, label: string) => Promise<{ workflowId: string | null }>;
   observeDatabaseCheckpointRequest?: (binding: DatabaseCheckpointBinding) => Promise<DatabaseCheckpointObservation>;
@@ -382,7 +381,7 @@ export function createRailwayDatabaseAdapter(params: {
     return candidates[0] ?? null;
   };
 
-  const dailyBackupTarget = ({ environment, component }: DatabaseBackupTarget): RailwayDailyBackupTarget => {
+  const recoverySourceTarget = ({ environment, component }: { environment: Environment; component: Component }): { target: RailwayVolumeTarget; externalId?: string } => {
     const current = envRepo.findById(environment.id) ?? environment;
     const projectId = assertCurrentProjectScope(current, component);
     const environmentId = current.platformBindings.environmentId;
@@ -410,7 +409,7 @@ export function createRailwayDatabaseAdapter(params: {
       reason: 'The exact database runtime URL variable selection could not be verified.' };
     try {
       const current = envRepo.findById(environment.id) ?? environment;
-      const target = dailyBackupTarget({ environment: current, component }).target;
+      const target = recoverySourceTarget({ environment: current, component }).target;
       if (!railway.getServiceVariables || !railway.observeDatabasePersistence) return unknown;
       const evidence = await railway.observeDatabasePersistence(target,
         { expectedVolumeId: typeof component.bindings.volumeId === 'string' ? component.bindings.volumeId : undefined });
@@ -455,7 +454,7 @@ export function createRailwayDatabaseAdapter(params: {
           if (aliases.changeNames.length) throw new Error('Database password aliases must follow their issuer before rotation. Run hv_plan scope="database-credential-aliases", review hv_apply, then resume the credential rotation plan.');
         },
         connectionUrl: async (environment, component) => {
-          const target = dailyBackupTarget({ environment, component }).target;
+          const target = recoverySourceTarget({ environment, component }).target;
           if (!railway.getServiceVariables) throw new Error('Database credential inspection is unavailable.');
           const variables = await railway.getServiceVariables(target.projectId, target.serviceId, target.environmentId);
           const key = typeof component.bindings.directUrlVariable === 'string' ? component.bindings.directUrlVariable
@@ -464,12 +463,12 @@ export function createRailwayDatabaseAdapter(params: {
         },
         synchronizeIssuer: async (environment, component, password) => {
           if (!railway.synchronizeDatabasePasswordIssuer) throw new Error('Database password issuer synchronization is unavailable.');
-          const target = dailyBackupTarget({ environment, component }).target;
+          const target = recoverySourceTarget({ environment, component }).target;
           await railway.synchronizeDatabasePasswordIssuer(target, password);
         },
         inspectIssuer: async (environment, component, password) => {
           if (!railway.getServiceVariables) return 'unknown';
-          const target = dailyBackupTarget({ environment, component }).target;
+          const target = recoverySourceTarget({ environment, component }).target;
           const variables = await railway.getServiceVariables(target.projectId, target.serviceId, target.environmentId);
           return variables.POSTGRES_PASSWORD === password ? 'match' : variables.POSTGRES_PASSWORD ? 'different' : 'unknown';
         },
@@ -477,16 +476,9 @@ export function createRailwayDatabaseAdapter(params: {
     },
     ...(railway.getServiceVariables ? { observeRuntimeReferenceBinding } : {}),
     ...(railway.railwayCredentialAliases ? { credentialAliases: railway.railwayCredentialAliases } : {}),
-    ...(railway.railwayDailyBackups ? { dailyBackups: {
-      observe: async (input: DatabaseBackupTarget) => {
-        try { return await railway.railwayDailyBackups!.observe(dailyBackupTarget(input)); }
-        catch { return { state: 'unknown' as const, reason: 'Railway daily backups require a verified bound database and volume scope.' }; }
-      },
-      configureDaily: async (input: DatabaseBackupTarget, reviewed: DailyBackupReview) => {
-        try { return await railway.railwayDailyBackups!.configureDaily(dailyBackupTarget(input), reviewed); }
-        catch { return { success: false, message: 'Railway daily backups require a verified bound database and volume scope.',
-          data: { mutationAttempted: false, applied: 0, skipped: 0 } }; }
-      },
+    ...(railway.observeDatabaseRecoverySource ? { observeRecoverySource: async (environment: Environment, component: Component) => {
+      try { return await railway.observeDatabaseRecoverySource!(recoverySourceTarget({ environment, component })); }
+      catch { return undefined; }
     } } : {}),
     async observeCheckpointSource(environment, component) {
       const current = envRepo.findById(environment.id) ?? environment;

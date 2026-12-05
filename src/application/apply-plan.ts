@@ -162,7 +162,6 @@ import {
   resolvePlanActionAuthority,
 } from '../domain/plan/action-authority.js';
 import { applyDatabaseResilienceAction } from './apply-database-resilience.js';
-import { applyBackupPolicyAction } from './apply-backup-policy.js';
 import { applyDataMigrationAction } from './apply-data-migration.js';
 import { applyMaintenanceAction } from './apply-maintenance.js';
 import { bindingIdentityFingerprint } from '../domain/services/binding-identity.js';
@@ -927,7 +926,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   }
   const secretsOnly = planScope === 'secrets';
   const retainedCleanupOnly = planScope === 'retained-cleanup';
-  const backupProvisioningOnly = planScope === 'backup-provisioning';
   const ciCredentialsOnly = planScope === 'managed-ci-credentials';
   const managedCiBindingsOnly = planScope === 'managed-ci-bindings' || planScope === 'hosting-bindings';
   const workflowPublicationOnly = planScope === 'managed-ci-publication';
@@ -1096,20 +1094,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
         reason: 'The hosting adapter cannot verify secret-only updates without restarting workloads.' }] };
     }
   }
-  if ((backupProvisioningOnly || ciCredentialsOnly) && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
+  if (ciCredentialsOnly && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The reviewed prerequisite plan belongs to another project or environment.' }] };
-  }
-  if (planScope === 'backup-readiness') {
-    if (asRecord(loaded.document.backupReadiness)?.ready === true) {
-      const result = await executor.execute({ planRunId: planId, confirmActions: [], currentSpecRevision: params.specRevision,
-        handler: async () => ({ success: false, status: 'blocked', message: 'Backup diagnostics authorize no provider mutations.' }) });
-      return { kind: 'executed', envName, result, actionScopedWarnings: ['This diagnostic plan performs no provider mutation or application deployment. Use hv_status for current backup health.'] };
-    }
-    // Saved diagnostics are not execution authority and may predate this field.
-    const savedGaps = asRecord(loaded.document.backupReadiness)?.gaps;
-    const gaps = Array.isArray(savedGaps) ? savedGaps.filter((gap): gap is string => typeof gap === 'string').join(' ') : '';
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: `Backup readiness is blocked. ${gaps} No provider mutation is authorized; run hv_plan after resolving the reported protection gaps.` }] };
   }
   if (planScope === 'domain-adoption') {
     if (!environment || params.alwaysRunBootstrap || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
@@ -1143,25 +1129,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const isDeferredIdentityCandidate = (action: PlanAction) => serviceIdentityOnly
     && resolvePlanActionAuthority(action)?.capability === 'hosting.service.converge'
     && (action.type === 'create' || action.type === 'update' && action.metadata?.workloadCreateRequired === true);
-  if (planScope === 'backup-policy') {
-    if (!environment) return { kind: 'env_missing', envName };
-    if (loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The reviewed backup policy plan belongs to another project or environment.' }] };
-    }
-    const blocked = planService.providerPreflight(loaded.document.actions.map(action => action.resource.provider));
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({
-      planRunId: planId, confirmActions: params.confirmActions, currentSpecRevision: params.specRevision,
-      handler: async action => {
-        if (resolvePlanActionAuthority(action)?.capability !== 'backup-policy.configure') {
-          return { success: false, status: 'blocked', message: 'The backup policy stage can only configure the reviewed daily schedule. Re-run hv_plan.' };
-        }
-        return applyBackupPolicyAction({ ctx, project, environmentName: envName, environmentSpec: envSpec,
-          action, confirmedActionIds: new Set(params.confirmActions) });
-      },
-    });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
   if (planScope === 'database-checkpoint') {
     if (!environment) return { kind: 'env_missing', envName };
     if (loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
@@ -1246,7 +1213,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     : ciCredentialsOnly
     ? planService.providerPreflight(credentialConnectionProvider ? [credentialConnectionProvider]
       : loaded.document.actions.map(action => action.resource.provider))
-    : managedCiBindingsOnly || backupProvisioningOnly
+    : managedCiBindingsOnly
     ? planService.providerPreflight(
         loaded.document.actions
           .filter((action) => action.type !== 'noop')
@@ -1269,7 +1236,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const shouldRefreshIntegration = (configured: boolean, planned?: string) =>
     !secretsOnly && !retainedCleanupOnly
     && !workflowPublicationOnly
-    && !backupProvisioningOnly
     && !ciCredentialsOnly
     && (managedCiBindingsOnly ? Boolean(planned) : configured || Boolean(planned));
   const stripeSpec = envSpec.payments?.stripe;

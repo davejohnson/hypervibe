@@ -208,8 +208,12 @@ export interface IDatabaseAdapter {
   readonly name: string;
   readonly credentialLifecycle?: import('./database-credential.port.js').DatabaseCredentialLifecycle;
   readonly credentialAliases?: import('./database-credential-aliases.port.js').IDatabaseCredentialAliases;
-  readonly dailyBackups?: import('./daily-backup.port.js').IDailyBackupPolicy<import('./daily-backup.port.js').DatabaseBackupTarget>;
   readonly provisionRecovery?: import('./database-provision-recovery.port.js').IDatabaseProvisionRecovery;
+
+  /** Optional read-only provider recovery source identity; absence means unsupported. */
+  observeRecoverySource?(
+    environment: Environment, component: Component
+  ): Promise<import('./recovery-source.port.js').RecoverySourceIdentity | undefined>;
 
   /** Optional read-only metadata normalization; absence means unsupported. */
   observeRuntimeReferenceBinding?(

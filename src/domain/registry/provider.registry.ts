@@ -282,12 +282,6 @@ export interface ProviderMetadata {
       /** Whether the provider owns external queue resources or only wiring. */
       resources: 'managed' | 'application-managed';
     };
-    /**
-     * Complete daily policy observation/configuration ports implemented by the adapter.
-     * Omitted flags mean unimplemented Hypervibe capability, not missing native backups.
-     * Policy support never certifies a recovery point or a tested restore.
-     */
-    dailyBackups?: { database?: true; volume?: true; storage?: true };
     /** Declarative database resilience features implemented by the adapter. */
     databaseResilience?: {
       /** Named one-use provider snapshots with durable uncertain-write recovery. */

@@ -23,10 +23,6 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import { adapterFactory } from '../services/adapter.factory.js';
 import { planDatabaseScopeBinding } from '../services/database-scope-binding.service.js';
-import { observeBackupPolicy, resolveBackupPolicies } from '../services/backup-policy.service.js';
-import { planBackupPolicy } from '../services/backup-policy-plan.service.js';
-import { observeBackupHealth } from '../services/backup-health.service.js';
-import { assessBackupReadiness, backupEvidenceSummary, type BackupReadiness } from '../services/backup-readiness.js';
 import { databaseTeardownVolumeProvider, providerRegistry } from '../registry/provider.registry.js';
 import { firstProviderSpecValidationFailure } from '../services/provider-spec-validation.js';
 import { SpecStore, type SpecResult } from '../spec/spec.store.js';
@@ -53,13 +49,11 @@ import { resolveGitDeploySource } from '../services/deploy-source.js';
 import { diffEnvironment, diffRetainedHostingCleanup } from './diff.engine.js';
 import type { DiffResult, LocalSnapshot, PlanAction } from './plan.types.js';
 import type { PlanBlock } from './plan-block.js';
-import { isManagedCiCredentialAction } from './plan-stage.js';
 import {
   actionDependencyClosure,
   fingerprintObservedState,
   isManagedCiBindingAction,
   isManagedCiBindingRoot,
-  isBackupProvisioningAction,
   orderActions,
   type PlanRunDocument,
 } from './converge.executor.js';
@@ -166,15 +160,11 @@ export interface PlanOptions {
 export interface EnvironmentPlan {
   databaseConsumers?: DatabaseConsumerReadiness[];
   credentialReview?: { role: string; label: string; purpose: string; intent: 'adopt' | 'rotate'; source?: string; identity?: Record<string, unknown>; validation: import('../registry/credential-validation.registry.js').CredentialValidation; targets: Array<Record<string, unknown>> };
-  backupCoverage?: Awaited<ReturnType<typeof observeBackupPolicy>> & {
-    complete: boolean;
-  } & ReturnType<typeof backupEvidenceSummary>;
   domainSecurity?: DomainSecurityReadiness;
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
-  backupReadiness?: BackupReadiness;
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
   environmentName: string;
@@ -1801,14 +1791,7 @@ export class PlanService {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {
-      if (options?.serviceFilter !== undefined || options?.envVarOverrides !== undefined || options?.envFile !== undefined
-        || options?.secretRefs !== undefined || options?.includeEnvFile === true) {
-        return { error: 'scope="backups" does not accept deployment inputs. Review backup setup separately from application deployment.' };
-      }
-      if (!specResult.spec.environments[environmentName]?.backups) {
-        return { error: 'scope="backups" requires explicit backup intent in this environment. Review backups.mode="daily" or "disabled" with hv_spec first.' };
-      }
-      options = { ...options, includeEnvFile: false };
+      return { error: 'scope="backups" applies to native cloud automated backups (database.automatedBackups / storage.<name>.automatedBackups) on GCP, AWS, and Azure.' };
     }
     try {
       const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
@@ -1862,28 +1845,6 @@ export class PlanService {
       }
     }
     const projectForPlan = projectWithSpecGitRemoteUrl(project, specResult.spec);
-    if (scope === 'backups') {
-      const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
-      const components = environment ? this.componentRepo.findByEnvironmentId(environment.id) : [];
-      const policy = resolveBackupPolicies(specResult.spec, environment ? [environment] : [], components)[environmentName];
-      if (policy.resources.some(resource => resource.bindingState === 'unknown' || resource.retained)
-        || components.some(component => component.bindings.unresolvedMutation !== undefined)) {
-        return { error: 'Resolve retained or uncertain data-resource identities through the full lifecycle before changing backup programs.' };
-      }
-      if (specResult.spec.environments[environmentName]?.backups?.mode === 'disabled') {
-        const readiness = { ready: true, policyReady: true, recoveryPointReady: true, restoreReady: true, resources: [], gaps: [] };
-        const document: PlanRunDocument = { kind: 'hv_plan', scope: 'backup-readiness', environmentName,
-          specRevision: specResult.revision, observedFingerprint: null, actions: [], unmanaged: [],
-          warnings: [], backupReadiness: readiness };
-        const record = environment ?? this.envRepo.create({ projectId: project.id, name: environmentName });
-        const run = this.runRepo.create({ projectId: project.id, environmentId: record.id, type: 'plan',
-          plan: document as unknown as Record<string, unknown> });
-        this.runRepo.updateStatus(run.id, 'succeeded');
-        return { planRunId: run.id, scope: 'backup-readiness', environmentName, specRevision: specResult.revision,
-          specSource: specResult.source ?? { kind: 'local' }, observed: null, verified: true,
-          actions: [], unmanaged: [], warnings: [], inputRequired: [], blocked: [], backupReadiness: readiness };
-      }
-    }
     if (scope === 'full') {
       const variables = await this.planRepositoryVariableStage(projectForPlan, environmentName, specResult, options);
       if (variables) return variables;
@@ -2420,19 +2381,8 @@ export class PlanService {
     const checkpointActions = databaseResilience.actions.filter(action =>
       action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.checkpointCreate && action.type !== 'noop');
     const checkpointStageActive = checkpointActions.length > 0;
-    const backupObservation = scope === 'backups' ? await observeBackupPolicy({ spec: environmentSpec, environment,
-      components: local.components, project: projectForPlan, adapterFactory }) : undefined;
     const databaseScopeBinding = await planDatabaseScopeBinding({ spec: environmentSpec, environment,
       components: local.components, project: projectForPlan, adapterFactory, databaseBindings: this.componentRepo });
-    const backupPolicy = backupObservation ? planBackupPolicy(backupObservation, {
-      explicitDatabaseBackups: Boolean(environmentSpec.database?.resilience?.backups),
-      attempts: environment?.platformBindings.backupPolicyAttempts,
-    }) : undefined;
-    const backupHealth = scope === 'backups' ? await observeBackupHealth({ spec: environmentSpec, environment,
-      components: local.components, project: projectForPlan, adapterFactory }) : undefined;
-    const backupReadiness = backupObservation && backupHealth ? assessBackupReadiness(backupObservation, backupHealth) : undefined;
-    const backupCoverage = backupObservation && backupPolicy && backupReadiness
-      ? { ...backupObservation, complete: backupPolicy.complete, ...backupEvidenceSummary(backupReadiness) } : undefined;
     if (checkpointStageActive && serviceFilter) {
       return { error: 'A service-filtered plan cannot skip a pending database checkpoint. Run hv_plan without services to complete the isolated backup stage first.' };
     }
@@ -2443,16 +2393,9 @@ export class PlanService {
     const providerSafetyStageActive = checkpointStageActive || maintenanceStageActive
       || dataMigration.pending
       || nativeDeploySources.actions.length > 0;
-    if (scope === 'backups' && providerSafetyStageActive) {
-      return { error: 'Complete the pending provider safety stage through hv_plan scope="full" before reviewing backup setup.' };
-    }
-    const backupPolicyStageActive = !providerSafetyStageActive && Boolean(backupPolicy?.actions.length);
-    const databaseBindingStageActive = !providerSafetyStageActive && !backupPolicyStageActive && databaseScopeBinding.actions.length > 0;
+    const databaseBindingStageActive = !providerSafetyStageActive && databaseScopeBinding.actions.length > 0;
     if (databaseBindingStageActive && serviceFilter) {
       return { error: 'A service-filtered plan cannot skip database binding reconciliation. Run hv_plan without services to review the local scope repair.' };
-    }
-    if (backupPolicyStageActive && serviceFilter) {
-      return { error: 'A service-filtered plan cannot skip pending daily backup policy configuration. Run hv_plan without services to review the isolated backup policy stage.' };
     }
     const blocked: EnvironmentPlan['blocked'] = maintenanceStageActive
       ? this.providerPreflight(maintenance.providers)
@@ -2969,10 +2912,6 @@ export class PlanService {
         if (
           action.type === 'noop'
           || prerequisiteIds.has(action.id)
-          // Durable namespace/data identities do not consume CI credentials.
-          // Preserve their own prerequisites without making backup bootstrap
-          // depend on a later CI sync that its isolated stage cannot execute.
-          || isBackupProvisioningAction(action)
         ) {
           return action;
         }
@@ -3069,13 +3008,10 @@ export class PlanService {
         action.metadata = { ...action.metadata, blockedReason: 'retained_service_volumes' };
       }
     }
-    const ciBindingStageActive = ciBindingStage && !providerSafetyStageActive && !backupPolicyStageActive && !databaseBindingStageActive;
-    const ciWorkflowPublicationStageActive = ciWorkflowPublicationStage && !providerSafetyStageActive && !backupPolicyStageActive && !databaseBindingStageActive;
-    const volumeStageActive = !providerSafetyStageActive && !backupPolicyStageActive && !databaseBindingStageActive && !ciBindingStageActive && !ciWorkflowPublicationStageActive
+    const ciBindingStageActive = ciBindingStage && !providerSafetyStageActive && !databaseBindingStageActive;
+    const ciWorkflowPublicationStageActive = ciWorkflowPublicationStage && !providerSafetyStageActive && !databaseBindingStageActive;
+    const volumeStageActive = !providerSafetyStageActive && !databaseBindingStageActive && !ciBindingStageActive && !ciWorkflowPublicationStageActive
       && serviceVolumes.actions.some(action => action.type !== 'noop');
-    let backupProvisioningStageActive = false;
-    let backupReadinessStageActive = false;
-    let ciCredentialsStageActive = false;
     let stagedLaterActions: PlanAction[] = [];
     if (checkpointStageActive) {
       // A recovery checkpoint acts only on an already-bound database. It must
@@ -3083,12 +3019,9 @@ export class PlanService {
       // never carry their dependency edges or advance a deployment marker.
       actions = checkpointActions.map(action => ({ ...action, dependsOn: undefined }));
       databaseResilience.warnings.push('This plan is limited to the requested database checkpoint. After its provider completion is verified, re-run hv_plan for remaining infrastructure changes. A completed snapshot is not a tested restore.');
-    } else if (backupPolicyStageActive && backupPolicy) {
-      actions = backupPolicy.actions;
-      backupPolicy.warnings.push('This plan configures only daily backup schedules on bound resources. Re-run hv_plan scope="backups" for remaining backup setup. Backup completion and restores remain unchecked.');
     } else if (databaseBindingStageActive) {
       actions = databaseScopeBinding.actions;
-      databaseScopeBinding.warnings.push('This plan records only verified metadata for the existing database. Re-run hv_plan for remaining backup provisioning, verification and deployment work.');
+      databaseScopeBinding.warnings.push('This plan records only verified metadata for the existing database. Re-run hv_plan for remaining deployment work.');
     } else if (ciBindingStageActive) {
       const closure = actionDependencyClosure(
         actions,
@@ -3120,38 +3053,6 @@ export class PlanService {
     } else if (volumeStageActive) {
       actions = serviceVolumes.actions;
       storage.warnings.push('This plan is limited to the current filesystem component stage. Apply and re-plan to review dependent resources and deployment; no application code is deployed by this stage.');
-    } else if (backupObservation && backupPolicy && backupReadiness && !providerSafetyStageActive) {
-      if (serviceFilter) {
-        return { error: 'A service-filtered plan cannot bypass backup readiness. Run hv_plan without services to review protection for every persistent resource.' };
-      }
-      const unbound = backupObservation.policy.resources.filter(resource => resource.bindingState === 'unbound');
-      const provisioningRoots = actions.filter(action => action.type !== 'noop' && isBackupProvisioningAction(action)
-        && (['project', 'environment'].includes(action.resource.kind) && unbound.length > 0
-          || unbound.some(resource => resource.kind === action.resource.kind && resource.name === action.resource.name
-            && resource.provider === action.resource.provider)));
-      // Native namespace identity is needed to observe and review resource
-      // creation. Do not request later billable confirmations in that stage.
-      const scaffolding = provisioningRoots.filter(action => ['project', 'environment'].includes(action.resource.kind));
-      const roots = scaffolding.length ? scaffolding : provisioningRoots;
-      const closure = actionDependencyClosure(actions, roots.map(action => action.id));
-      backupProvisioningStageActive = closure.some(action => action.type !== 'noop') && closure.every(isBackupProvisioningAction);
-      // Credentials are a prerequisite of the first recovery run. Preserve
-      // genuine dependencies: a missing database URL must provision first.
-      const credentials = actionDependencyClosure(actions, ciSyncActions.filter(isManagedCiCredentialAction).map(action => action.id));
-      const credentialIds = new Set(credentials.map(action => action.id));
-      ciCredentialsStageActive = !backupProvisioningStageActive && credentials.length > 0
-        && credentials.every(action => isManagedCiCredentialAction(action)
-          && (action.dependsOn ?? []).every(dependency => credentialIds.has(dependency)));
-      backupReadinessStageActive = !backupProvisioningStageActive && !ciCredentialsStageActive;
-      actions = backupProvisioningStageActive ? closure.map(action => action.type !== 'noop'
-        && ['database', 'storage'].includes(action.resource.kind)
-        ? { ...action, requiresConfirm: true, dataBearing: true } : action) : ciCredentialsStageActive ? credentials : [];
-      backupPolicy.warnings.push(backupProvisioningStageActive
-        ? 'This plan provisions only durable data identities for requested backups. Re-run hv_plan scope="backups" to review schedules and recovery verification.'
-        : ciCredentialsStageActive
-        ? 'This plan synchronizes only credentials for accepted CI workflows so recovery can run. Re-run hv_plan scope="backups" in this environment to publish its backup files.'
-        : backupReadiness.ready ? 'Requested backups are configured and current recovery evidence is verified. No application deployment is authorized by this plan.'
-        : `Requested backup setup is incomplete. ${backupReadiness.gaps.join(' ')}`);
     }
 
     const filterWarnings: string[] = [];
@@ -3273,19 +3174,18 @@ export class PlanService {
           : {}),
       }
       : undefined;
-    const isolatedCiStage = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive;
+    const isolatedCiStage = checkpointStageActive || databaseBindingStageActive || ciBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive;
     const ciSelection = resolveDevOpsSelection(specResult.spec)?.ci;
     const ciConnectionProvider = ciSelection
       ? devOpsProviderRegistry.ciProvider(ciSelection.provider)?.connectionProvider
       : undefined;
-    const isolatedProviders = (ciWorkflowPublicationStageActive || ciCredentialsStageActive) && ciConnectionProvider
+    const isolatedProviders = ciWorkflowPublicationStageActive && ciConnectionProvider
       ? [ciConnectionProvider]
       : actions.map((action) => action.resource.provider);
     const planBlocked = isolatedCiStage
       ? this.providerPreflight(isolatedProviders)
       : blocked;
-    if (backupReadinessStageActive && backupReadiness && !backupReadiness.ready) planBlocked.push({ category: 'prerequisite', provider: 'hypervibe', policy: 'hard', reason: `Requested backup setup is incomplete. ${backupReadiness.gaps.join(' ')}` });
-    const planInputRequired = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive || volumeStageActive
+    const planInputRequired = checkpointStageActive || databaseBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive
       ? []
       // A volume's new workload identity is prepared with provisionOnly;
       // no application code runs until a later, separately reviewed full plan.
@@ -3296,15 +3196,15 @@ export class PlanService {
       : ciBindingStageActive
         ? ciBindingInputRequired
         : secretInputRequired;
-    const planOverrides = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive || instanceIdentityStage ? undefined : overrides;
-    const persistedScope = databaseBindingStageActive ? 'database-bindings' as const : checkpointStageActive ? 'database-checkpoint' as const : backupPolicyStageActive ? 'backup-policy' as const
-      : backupProvisioningStageActive ? 'backup-provisioning' as const : ciCredentialsStageActive ? 'managed-ci-credentials' as const : backupReadinessStageActive ? 'backup-readiness' as const : ciBindingStageActive
+    const planOverrides = checkpointStageActive || databaseBindingStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive || instanceIdentityStage ? undefined : overrides;
+    const persistedScope = databaseBindingStageActive ? 'database-bindings' as const : checkpointStageActive ? 'database-checkpoint' as const
+      : ciBindingStageActive
       ? ((volumeIdentityStage || namespaceBindingStage || instanceIdentityStage) && !managedCiEnabled ? 'hosting-bindings' as const : 'managed-ci-bindings' as const)
       : ciWorkflowPublicationStageActive
         ? 'managed-ci-publication' as const
         : volumeStageActive ? 'service-volumes' as const : 'full' as const;
     const actionKinds = new Set(actions.map((action) => action.resource.kind));
-    const integrationFingerprints = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive ? {} : {
+    const integrationFingerprints = checkpointStageActive || databaseBindingStageActive || ciWorkflowPublicationStageActive ? {} : {
       ...((!ciBindingStageActive || actionKinds.has('payment')) && stripeSync.fingerprint
         ? { stripe: stripeSync.fingerprint } : {}),
       ...((!ciBindingStageActive || actionKinds.has('email')) && email.fingerprint
@@ -3325,9 +3225,8 @@ export class PlanService {
       scope: persistedScope,
       environmentName,
       specRevision: specResult.revision,
-      ...(!databaseBindingStageActive && !ciCredentialsStageActive && sourceCommitSha ? { sourceCommitSha } : {}),
-      ...(backupCoverage && backupReadiness ? { backupCoverage, backupReadiness } : {}),
-      observedFingerprint: instanceIdentityStage || databaseBindingStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive || backupPolicyStageActive || backupReadinessStageActive
+      ...(!databaseBindingStageActive && sourceCommitSha ? { sourceCommitSha } : {}),
+      observedFingerprint: instanceIdentityStage || databaseBindingStageActive || ciWorkflowPublicationStageActive
         ? null
         : observed ? fingerprintObservedState(observed) : null,
       ...(!checkpointStageActive && dataMigration.pending && sourceEnvironment
@@ -3354,7 +3253,7 @@ export class PlanService {
       });
       if (note) document.warnings = [note, ...(document.warnings ?? []).filter((warning) => !laterWarnings.has(warning))];
     }
-    document.warnings = [...(document.warnings ?? []), ...(backupPolicy?.warnings ?? []), ...databaseScopeBinding.warnings];
+    document.warnings = [...(document.warnings ?? []), ...databaseScopeBinding.warnings];
 
     // Plans for untracked environments can't reference an environment row;
     // create the local record now so runs can attach to it.
@@ -3372,7 +3271,6 @@ export class PlanService {
     return {
       planRunId: run.id,
       scope: persistedScope,
-      ...(backupCoverage && backupReadiness ? { backupCoverage, backupReadiness } : {}),
       databaseConsumers,
       ...(domainSecurity ? { domainSecurity } : {}),
       ...(webhookReadiness ? { webhookReadiness } : {}),

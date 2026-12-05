@@ -214,21 +214,6 @@ export function isManagedCiBindingAction(action: PlanAction): boolean {
   );
 }
 
-/** Provision durable data identities only; never wire them into application workloads. */
-export function isBackupProvisioningAction(action: PlanAction): boolean {
-  if (action.type === 'noop') return true;
-  if (action.type === 'destroy' || action.type === 'replace') return false;
-  if (['project', 'environment'].includes(action.resource.kind)) {
-    return ['hosting.project.ensure', 'hosting.environment.ensure', 'local.environment.record']
-      .includes(resolvePlanActionAuthority(action)?.capability ?? '');
-  }
-  if (action.resource.kind === 'database') return action.type === 'create'
-    && resolvePlanActionAuthority(action)?.capability === 'database.provision';
-  return action.resource.kind === 'storage'
-    && ['storageEnsure', 'storageCreateRecoveryFinalize', 'storageCreateRecoveryClear'].includes(String(action.metadata?.operation))
-    && resolvePlanActionAuthority(action)?.capability === 'storage.mutate';
-}
-
 /** Runtime-validated document stored in runs.plan for type 'plan' runs. */
 const dnsPlanDescriptorSchema = z.object({
   version: z.literal(1), planId: z.string().min(1),
@@ -266,9 +251,6 @@ export const planRunDocumentSchema = z.object({
     'recaptcha-install',
     'turnstile',
     'turnstile-install',
-    'backup-policy',
-    'backup-provisioning',
-    'backup-readiness',
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
@@ -612,27 +594,6 @@ export const planRunDocumentSchema = z.object({
       || document.observedFingerprint !== null || document.overrides || document.integrationFingerprints
       || document.sourceCommitSha || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
       ctx.addIssue({ code: 'custom', message: 'Database binding plans contain only one confirmed local scope repair and no rollout inputs.' });
-    }
-    return;
-  }
-  if (document.scope === 'backup-readiness' || document.scope === 'backup-provisioning') {
-    if ((document.scope === 'backup-readiness' ? document.actions.length !== 0
-      : !document.actions.some(action => action.type !== 'noop') || document.actions.some(action => !isBackupProvisioningAction(action)))
-      || document.scope === 'backup-readiness' && document.observedFingerprint !== null
-      || document.overrides || document.integrationFingerprints || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Backup prerequisite plans may provision only reviewed durable data identities and may not carry rollout inputs.' });
-    }
-    return;
-  }
-  if (document.scope !== 'backup-policy' && document.actions.some(action => action.metadata?.operation === 'dailyBackupConfigure')) {
-    ctx.addIssue({ code: 'custom', message: 'Daily backup policy actions require their isolated backup-policy stage.' });
-  }
-  if (document.scope === 'backup-policy') {
-    if (!document.actions.length || document.actions.some(action => action.metadata?.operation !== 'dailyBackupConfigure'
-      || action.type !== 'update' || action.dependsOn?.length)
-      || document.overrides || document.integrationFingerprints || document.observedFingerprint !== null
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'backup-policy plans contain only independent daily backup actions and no deployment inputs.' });
     }
     return;
   }

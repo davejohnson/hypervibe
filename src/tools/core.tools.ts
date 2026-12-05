@@ -18,12 +18,7 @@ import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
 import { classifyPlanBlocks } from '../domain/plan/plan-block.js';
 import { planApiPolicy } from '../domain/services/api-policy.js';
-import { adapterFactory } from '../domain/services/adapter.factory.js';
-import { observeBackupPolicy, resolveBackupPolicies } from '../domain/services/backup-policy.service.js';
-import { planBackupPolicy } from '../domain/services/backup-policy-plan.service.js';
 import { collectProjectDeploymentHealth } from '../domain/services/health.service.js';
-import { observeBackupHealth } from '../domain/services/backup-health.service.js';
-import { assessBackupReadiness, backupEvidenceSummary } from '../domain/services/backup-readiness.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
@@ -50,7 +45,7 @@ import { runtimeRolloutRequirements } from '../domain/services/runtime-rollout.s
 import { databaseConsumerReadiness, databaseConsumerRolloutRequirements, databaseConsumersUnknown } from '../domain/services/database-consumer-readiness.service.js';
 import { planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
-import { retainedDatabaseStatus, explicitBackupEvidence } from '../application/retained-diagnostics.js';
+import { retainedDatabaseStatus } from '../application/retained-diagnostics.js';
 import { requiredConnectionChecklist } from '../application/spec-connections.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from '../application/context.js';
@@ -511,8 +506,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           specSource: result.source ?? { kind: 'local' },
           spec: publicSpec(result.spec),
           ...(result.spec.environmentNames && { environmentKeys: Object.fromEntries(Object.entries(result.spec.environmentNames).map(([key, name]) => [name, key])) }),
-          backupPolicies: resolveBackupPolicies(result.spec, ctx.repos.environments.findByProjectId(project.id),
-            ctx.repos.environments.findByProjectId(project.id).flatMap(environment => ctx.repos.components.findByEnvironmentId(environment.id))),
           repositoryRuntime,
           runtimeReview,
           connections: requiredConnectionChecklist(ctx, result.spec, { gitRemoteUrl: project.gitRemoteUrl }),
@@ -902,13 +895,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             hint: 'Review database backup settings with an infrastructure plan. Periodic isolated restore tests are unavailable on this cloud.',
           });
         }
-        if (!selected.backups) return commandError('VALIDATION', cloud
-          ? 'Set database.automatedBackups or storage.<name>.automatedBackups to true on a source to request native backup protection.'
-          : 'Set explicit backups.mode in this environment before requesting a backup review.');
-        const evidence = await explicitBackupEvidence(ctx, project, retainedEnvironment, selected);
-        return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', ...evidence }, {
-          hint: 'Read the policy and recovery evidence for each resource. This review has no executable backup changes.',
-        });
+        if (selected.backups?.mode === 'disabled') {
+          return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', backups: selected.backups }, {
+            hint: 'Backups are explicitly disabled for this environment.',
+          });
+        }
+        if (!selected.backups) return commandError('VALIDATION',
+          'Set database.automatedBackups or storage.<name>.automatedBackups to true on a cloud source to request native backup protection.');
+        return commandError('VALIDATION',
+          'Legacy daily backup-policy reviews were removed. Use native database.automatedBackups / storage.<name>.automatedBackups on GCP, AWS, or Azure.');
       }
       if (scope === 'domain-handoff') {
         if ([services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
@@ -1158,10 +1153,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? 'The reviewed credential configuration matches or has recorded synchronization. Write-only values, deployment, application operation and revocation still need their own evidence.'
           : result.scope === 'secrets'
           ? 'The selected secrets already match. This does not verify deployment or other environment settings.'
-          : result.scope === 'backup-readiness'
-          ? result.backupReadiness?.ready
-            ? 'Requested backup setup is in sync. This diagnostic plan authorizes no application deployment; use hv_status for current recovery evidence.'
-            : 'Requested backup setup has gaps. Review backupCoverage and backupReadiness, then re-run hv_plan scope="backups". These gaps do not block ordinary deployment.'
           : result.databaseConsumers?.some(consumer => consumer.reason)
           ? 'No configuration mutation is planned, but database consumer activation is pending or unknown. Review databaseConsumers; fresh SQL authentication and application operation remain separate checks.'
           : result.databaseConsumers?.length
@@ -1198,8 +1189,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(result.domainSecurity ? { domainSecurity: result.domainSecurity } : {}),
           ...(result.webhookReadiness ? { webhookReadiness: result.webhookReadiness } : {}),
           scope: result.scope,
-          ...(result.backupCoverage ? { backupCoverage: result.backupCoverage } : {}),
-          ...(result.backupReadiness ? { backupReadiness: result.backupReadiness } : {}),
           ...(result.emailSenderReadiness ? { emailSenderReadiness: result.emailSenderReadiness } : {}),
           environment: result.environmentName,
           ...(!repositoryOnly && result.scope !== 'secrets' && plannedEnvironmentSpec && managedDatabaseContract(plannedEnvironmentSpec)
@@ -1325,9 +1314,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       });
 
       if (lifecycleFailure && envSpec) {
-        if (!retainedDatabases.length && !envSpec.backups) validateInstalledProviders(specResult.spec, envName);
-        const evidence = await explicitBackupEvidence(ctx, project, retainedEnvironment, envSpec);
-        return commandSuccess({ environment: envName, partial: true, verified: false, ...retained, ...evidence },
+        if (!retainedDatabases.length) validateInstalledProviders(specResult.spec, envName);
+        return commandSuccess({ environment: envName, partial: true, verified: false, ...retained },
           { warnings: [lifecycleFailure.message, 'Full infrastructure drift is unavailable. Only the listed operations were observed.'] });
       }
       if (!envSpec) {
@@ -1376,13 +1364,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const projectForStatus = projectWithSpecGitRemoteUrl(project, specResult.spec);
       const { observed, warnings } = await planService.observeEnvironment(projectForStatus, environment, envSpec);
       const local = planService.buildLocalSnapshot(projectForStatus, environment);
-      const backupCoverage = await observeBackupPolicy({ spec: envSpec, environment, components: local.components,
-        project: projectForStatus, adapterFactory });
-      const backupHealth = await observeBackupHealth({ spec: envSpec, environment, components: local.components,
-        project: projectForStatus, adapterFactory });
-      const backupReadiness = assessBackupReadiness(backupCoverage, backupHealth);
-      const backupPolicy = planBackupPolicy(backupCoverage, { explicitDatabaseBackups: Boolean(envSpec.database?.resilience?.backups),
-        attempts: environment?.platformBindings.backupPolicyAttempts });
       const managedDatabaseEnvVars = buildManagedDatabaseEnvVars(
         envSpec.database,
         local.components
@@ -1661,10 +1642,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           inSync: !observationIncomplete && !databaseRuntimeUnknown && databaseAliases?.state !== 'unknown' && !hasConfigurationDrift && !restartRequired,
           ...(databaseConsumers.length ? { databaseConsumers } : {}),
           ...(databaseAliases ? { databaseAliases } : {}),
-          backupCoverage: { ...backupCoverage, complete: backupPolicy.complete,
-            ...backupEvidenceSummary(backupReadiness) },
-          backupHealth,
-          backupReadiness,
           ...((envSpec.api || environment?.platformBindings.apiPolicy !== undefined) ? {
             apiReleasePolicy: {
               status: apiPolicy.error ? 'blocked' : apiPolicy.action ? 'drift' : 'configured',
@@ -1727,7 +1704,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           },
         },
         {
-          warnings: [...warnings, ...backupPolicy.warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
+          warnings: [...warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
           hint: blocked.length > 0
             ? connectionRecoveryHint(blocked, {
               project: project.name,

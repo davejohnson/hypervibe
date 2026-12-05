@@ -14,9 +14,8 @@ import { databaseCredentialAliasTargetSchema, databaseCredentialAliasesInspectio
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import { adapterFactory } from './adapter.factory.js';
 import { bindingIdentityFingerprint } from './binding-identity.js';
-import type { BackupPolicyContext } from './backup-policy.service.js';
 import { completeProviderScope, currentDatabaseScopeComponent, databaseBindingOwnershipConflict, DATABASE_PRIMARY_BINDING_CONFLICT,
-  planDatabaseScopeBinding, primaryDatabaseRecordState, recordedProviderScope } from './database-scope-binding.service.js';
+  planDatabaseScopeBinding, primaryDatabaseRecordState, recordedProviderScope, type DatabaseScopeContext as BackupPolicyContext } from './database-scope-binding.service.js';
 
 export const DATABASE_CREDENTIAL_ALIASES_OPERATION = 'databaseCredentialAliasesRepair';
 const namesSchema = z.array(z.string().regex(/^[A-Z][A-Z0-9_]*$/));

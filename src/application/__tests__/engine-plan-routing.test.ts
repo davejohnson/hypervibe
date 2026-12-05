@@ -157,15 +157,13 @@ describe('engine hv_plan command boundaries', () => {
     expect(f.scoped).not.toHaveBeenCalled();
   });
 
-  it('reports explicitly requested AWS backup coverage without creating a mutation plan', async () => {
+  it('rejects legacy backups.mode reviews without creating a mutation plan', async () => {
     const f = fixture('aws');
     const environment = f.spec.environments.staging!;
     const spec = { ...f.spec, environments: { staging: { ...environment, backups: { mode: 'daily' } } } };
     new ProjectSpecRepository().insert(f.project.id, 2, spec);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'backups' });
-    expect(result).toMatchObject({ ok: true, data: { mode: 'observation', scope: 'backups',
-      backupCoverage: { policy: { mode: 'daily', source: 'explicit' }, resources: [] } } });
-    expect(result.data).not.toHaveProperty('planId');
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
     expect(f.scoped).not.toHaveBeenCalled();
     expect(f.infrastructure).not.toHaveBeenCalled();
     expect(f.teardown).not.toHaveBeenCalled();

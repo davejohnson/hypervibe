@@ -57,7 +57,7 @@ OpenTofu and has been removed. A replacement must use the managed engine.
 An existing database whose `providerScope` is absent or a valid, nonconflicting
 partial identity may receive one
 confirmed `database-bindings` action. The shared planner uses the native
-`dailyBackups.observe` source, before any managed-program projection. Every
+`observeRecoverySource` adapter read. Every
 scope coordinate must agree with the legacy component or its same-provider
 environment binding. Missing, malformed or conflicting evidence is not authority
 to infer placement, adopt another database or overwrite existing scope.

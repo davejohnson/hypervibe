@@ -2511,13 +2511,6 @@ describe('hv_inspect / hv_import', () => {
     // Import does not opt resources into managed backups or certify recovery.
     // Remaining deployment convergence is independent of that optional policy.
     expect(status.data.inSync).toBe(false);
-    expect(status.data.backupCoverage).toMatchObject({ policy: { mode: 'disabled', source: 'default' }, complete: true,
-      backupObserved: 'not-applicable', restoreTested: 'not-applicable' });
-    expect(status.data.backupReadiness).toMatchObject({ ready: true, resources: [] });
-    expect(status.data.backupCoverage.resources).toEqual(expect.arrayContaining([
-      expect.objectContaining({ resource: expect.objectContaining({ kind: 'database', provider: 'railway' }), state: 'disabled' }),
-      expect.objectContaining({ resource: expect.objectContaining({ kind: 'storage', name: 'uploads' }), state: 'disabled' }),
-    ]));
 
     observe.mockResolvedValue({ ...observed, caches: [] });
     const missingCacheStatus = await t.call('hv_status', {
