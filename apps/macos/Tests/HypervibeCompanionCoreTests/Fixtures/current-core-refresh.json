@@ -210,9 +210,6 @@
                   "railway"
                 ]
               },
-              "databaseResilience": {
-                "checkpoints": true
-              },
               "cacheEngines": [
                 "redis"
               ],
@@ -579,9 +576,6 @@
                 "compatibleHostingProviders": [
                   "railway"
                 ]
-              },
-              "databaseResilience": {
-                "checkpoints": true
               },
               "cacheEngines": [
                 "redis"
@@ -1903,9 +1897,6 @@
                   "railway"
                 ]
               },
-              "databaseResilience": {
-                "checkpoints": true
-              },
               "cacheEngines": [
                 "redis"
               ],
@@ -2272,9 +2263,6 @@
                 "compatibleHostingProviders": [
                   "railway"
                 ]
-              },
-              "databaseResilience": {
-                "checkpoints": true
               },
               "cacheEngines": [
                 "redis"

@@ -224,10 +224,8 @@ const databaseBackupPolicySchema = z.object({
 });
 
 const databaseResilienceSchema = z.object({
-  /** Named one-use provider snapshot; removing intent never deletes its backup. */
-  checkpoint: z.object({
-    id: z.string().min(1).max(63).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'checkpoint id must be a lowercase slug'),
-  }).strict().optional(),
+  /** Removed: legacy Railway one-use checkpoint snapshots. */
+  checkpoint: z.unknown().optional(),
   /** Zonal uses one zone; regional provisions a synchronous standby. */
   availability: z.enum(['zonal', 'regional']).optional(),
   /** Provider-managed backups and point-in-time recovery retention. */
@@ -243,6 +241,13 @@ const databaseResilienceSchema = z.object({
   /** Removed: scheduled GitHub Actions restore drills. Use database.automatedBackups and database.restoreCopy. */
   restoreDrill: z.unknown().optional(),
 }).strict().superRefine((resilience, ctx) => {
+  if (resilience.checkpoint !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'database.resilience.checkpoint has been removed. Use native database.automatedBackups: true on GCP, AWS, or Azure, or create a manual snapshot directly in the provider console.',
+      path: ['checkpoint'],
+    });
+  }
   if (resilience.restoreDrill !== undefined) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,

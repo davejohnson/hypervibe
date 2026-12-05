@@ -17,7 +17,6 @@ import { withStorageInstanceScopes } from '../services/storage-instance-identity
 import { checkoutPreview, primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import { parseServiceVolumeBindings } from '../services/service-volume.service.js';
 import type { ServiceVolumeComponentBinding } from '../ports/service-volume.port.js';
-import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
 import { recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
 import { taskDefinitionIdentity } from './aws-task-definition.js';
@@ -210,15 +209,8 @@ export function mergeRepoPlatformBindings(
   }
   if (Object.keys(localInstances).length || Object.keys(incomingInstances).length)
     merged.serviceInstanceCreates = { ...incomingInstances, ...localInstances };
-  if (existing.databaseCheckpoints !== undefined || repoBindings.databaseCheckpoints !== undefined) {
-    merged.databaseCheckpoints = databaseCheckpointBindings(
-      { resilience: { checkpoints: existing.databaseCheckpoints } },
-      { databaseCheckpoints: repoBindings.databaseCheckpoints }
-    );
-  }
   for (const [key, repoValue] of Object.entries(repoBindings)) {
     if (key === 'serviceInstanceCreates') continue;
-    if (key === 'databaseCheckpoints') continue;
     if (key === 'serviceVolumes' && existing[key] !== undefined) {
       const retained = { ...incomingVolumes, ...localVolumes };
       for (const [name, next] of Object.entries(incomingVolumes)) {
@@ -424,11 +416,6 @@ function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, 
   if (raw.serviceInstanceCreates !== undefined) sanitized.serviceInstanceCreates = Object.fromEntries(
     Object.entries(serviceInstanceIntentsSchema.parse(raw.serviceInstanceCreates)).filter(([, intent]) => intent.completed !== true));
   if (raw.recoveryDatabases !== undefined) sanitized.recoveryDatabases = recoveryDatabaseBindings(raw.recoveryDatabases);
-  if (raw.databaseCheckpoints !== undefined) {
-    // Strict non-secret checkpoint identities must survive even when their
-    // reviewed logical intent id contains a word such as "token".
-    sanitized.databaseCheckpoints = databaseCheckpointBindings({}, raw);
-  }
   if (raw.serviceVolumes !== undefined) {
     const serviceVolumes = parseServiceVolumeBindings({ platformBindings: raw });
     if (!serviceVolumes) throw new Error('Malformed retained service-volume bindings cannot be exported or imported safely.');

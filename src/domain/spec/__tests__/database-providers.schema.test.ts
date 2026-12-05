@@ -79,4 +79,16 @@ describe('database provider schema', () => {
         && issue.message.includes('database.freshInitialization has been removed'))).toBe(true);
     }
   });
+
+  it('rejects removed database.resilience.checkpoint with clear upgrade guidance', () => {
+    const parsed = databaseSpecSchema.safeParse({
+      provider: 'railway',
+      resilience: { checkpoint: { id: 'pre-release' } },
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => issue.path.join('.') === 'resilience.checkpoint'
+        && issue.message.includes('database.resilience.checkpoint has been removed'))).toBe(true);
+    }
+  });
 });

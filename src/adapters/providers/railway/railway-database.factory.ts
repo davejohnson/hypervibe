@@ -16,8 +16,6 @@ import { isRailwayPostgresImage, railwayDatabaseReferences, selectRailwayDatabas
 import { bindingIdentityFingerprint } from '../../../domain/services/binding-identity.js';
 import { isExternallyUsableDatabaseUrl } from '../../../domain/services/database-ops.service.js';
 import type { EnvironmentRepository } from '../../db/repositories/environment.repository.js';
-import type { IDatabaseCheckpointAdapter, DatabaseCheckpointIdentity, DatabaseCheckpointSource,
-  DatabaseCheckpointBinding, DatabaseCheckpointObservation } from '../../../domain/ports/database-checkpoint.port.js';
 import type {
   RailwayDatabasePersistenceObservation,
   RailwayServiceInstanceInspection,
@@ -31,9 +29,6 @@ interface RailwayHostingOps {
   synchronizeDatabasePasswordIssuer?: (target: { projectId: string; environmentId: string; serviceId: string }, password: string) => Promise<void>;
   railwayCredentialAliases?: import('../../../domain/ports/database-credential-aliases.port.js').IDatabaseCredentialAliases;
   observeDatabaseRecoverySource?: (input: { target: RailwayVolumeTarget; externalId?: string }) => Promise<RecoverySourceIdentity>;
-  observeDatabaseCheckpointSource?: (target: { projectId: string; environmentId: string; serviceId: string }) => Promise<DatabaseCheckpointSource>;
-  createDatabaseCheckpoint?: (source: DatabaseCheckpointIdentity, label: string) => Promise<{ workflowId: string | null }>;
-  observeDatabaseCheckpointRequest?: (binding: DatabaseCheckpointBinding) => Promise<DatabaseCheckpointObservation>;
   ensureProject: (projectName: string, environment: Environment) => Promise<{
     success: boolean;
     data?: Record<string, unknown>;
@@ -77,7 +72,7 @@ export function createRailwayDatabaseAdapter(params: {
   hostingAdapter: IProviderAdapter;
   envRepo: Pick<EnvironmentRepository, 'findById'>;
   project?: Project;
-}): IDatabaseAdapter & IDatabaseCheckpointAdapter {
+}): IDatabaseAdapter {
   const { hostingAdapter, envRepo, project } = params;
   const railway = hostingAdapter as unknown as RailwayHostingOps;
 
@@ -435,7 +430,7 @@ export function createRailwayDatabaseAdapter(params: {
     } catch { return unknown; }
   };
 
-  const databaseAdapter: IDatabaseAdapter & IDatabaseCheckpointAdapter = {
+  const databaseAdapter: IDatabaseAdapter = {
     name: 'railway',
     ...(railway.railwayDatabaseProvisionRecovery ? { provisionRecovery: railway.railwayDatabaseProvisionRecovery } : {}),
     get credentialLifecycle() {
@@ -480,41 +475,6 @@ export function createRailwayDatabaseAdapter(params: {
       try { return await railway.observeDatabaseRecoverySource!(recoverySourceTarget({ environment, component })); }
       catch { return undefined; }
     } } : {}),
-    async observeCheckpointSource(environment, component) {
-      const current = envRepo.findById(environment.id) ?? environment;
-      const projectId = assertCurrentProjectScope(current, component);
-      const environmentId = current.platformBindings.environmentId;
-      const boundEnvironmentId = componentEnvironmentId(component);
-      if (component.bindings.provider !== 'railway' || component.type !== 'postgres'
-        || component.bindings.resourceKind !== 'service' || component.bindings.retainedCleanup === true
-        || component.environmentId !== current.id || !component.externalId
-        || typeof environmentId !== 'string' || !environmentId.trim()
-        || (boundEnvironmentId !== undefined && boundEnvironmentId !== environmentId)
-        || typeof railway.observeDatabaseCheckpointSource !== 'function') {
-        throw new Error('Railway checkpoint requires a currently bound PostgreSQL service in the exact environment.');
-      }
-      return railway.observeDatabaseCheckpointSource({ projectId, environmentId, serviceId: component.externalId });
-    },
-    async createCheckpoint(source, label) {
-      if (typeof railway.createDatabaseCheckpoint !== 'function') throw new Error('Railway checkpoint creation is unsupported.');
-      const response = await railway.createDatabaseCheckpoint(source, label);
-      return response.workflowId ? { acknowledged: true, operationId: response.workflowId } : { acknowledged: false };
-    },
-    async observeCheckpointRequest(environment, component, binding) {
-      const current = envRepo.findById(environment.id) ?? environment;
-      const projectId = assertCurrentProjectScope(current, component);
-      if (component.bindings.provider !== 'railway' || component.type !== 'postgres'
-        || component.bindings.resourceKind !== 'service' || component.bindings.retainedCleanup === true
-        || component.environmentId !== current.id
-        || (componentEnvironmentId(component) !== undefined && componentEnvironmentId(component) !== current.platformBindings.environmentId)
-        || binding.source.provider !== 'railway' || binding.source.primaryExternalId !== component.externalId
-        || binding.source.providerScope.projectId !== projectId
-        || binding.source.providerScope.environmentId !== current.platformBindings.environmentId
-        || typeof railway.observeDatabaseCheckpointRequest !== 'function') {
-        throw new Error('Railway checkpoint request no longer belongs to the bound database scope.');
-      }
-      return railway.observeDatabaseCheckpointRequest(binding);
-    },
     capabilities: {
       supportedDatabases: ['postgres'],
       supportsPooling: false,

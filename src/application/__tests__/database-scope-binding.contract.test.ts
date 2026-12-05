@@ -455,16 +455,10 @@ describe('reviewed legacy database scope binding', () => {
     expect(f.http.mutations).toEqual([]);
   });
 
-  it('keeps requested checkpoints ahead of metadata repair and rejects filtered plans', async () => {
+  it('rejects filtered plans when metadata repair is pending', async () => {
     const f = await fixture();
     expect(await new PlanService().plan(f.project, 'staging', { includeEnvFile: false, serviceFilter: ['web'] }))
       .toHaveProperty('error', expect.stringMatching(/binding reconciliation/));
-    f.spec.environments.staging.database!.resilience = { checkpoint: { id: 'before-release' } };
-    new SpecStore().replace(f.project, f.spec);
-    const result = await f.plan();
-    expect(result).toMatchObject({ scope: 'database-checkpoint' });
-    if ('error' in result) throw new Error(result.error);
-    expect(result.actions.every(action => action.metadata?.operation === 'databaseCheckpointCreate')).toBe(true);
     expect(f.http.mutations).toEqual([]);
   });
 

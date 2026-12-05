@@ -90,12 +90,9 @@ Define persisted safety evidence with one runtime schema and derive its type fro
 
 ## Retained data and operational recovery
 
-A checkpoint is a snapshot request, not a tested restore or independent copy.
-Preserve its source, operation identity, acknowledgement and uncertain state
-across export/import and retries. Railway snapshot restore replaces the source
-volume and must never be used as harmless verification. The
-[checkpoint contract](../database-checkpoints.md) and
-[shared recovery contract](../recovery-contract.md) define supported evidence.
+Railway snapshot restore replaces the source volume and must never be used as
+harmless verification. The [shared recovery contract](../recovery-contract.md)
+defines supported evidence.
 
 Data moves copy into fresh isolated targets and verify them before binding or
 consumer cutover; rollback targets are retained until a separate confirmed
