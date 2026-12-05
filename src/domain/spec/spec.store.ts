@@ -376,7 +376,7 @@ export class SpecStore {
 
   /** Replace the spec wholesale. Returns the new revision. */
   replace(project: Project, spec: unknown): SpecResult {
-    const parsed = currentProjectSpecSchema.parse(spec);
+    let parsed = currentProjectSpecSchema.parse(spec);
     if (parsed.project !== project.name) {
       throw new Error(`Spec project "${parsed.project}" does not match target project "${project.name}".`);
     }
@@ -386,6 +386,8 @@ export class SpecStore {
     const latest = this.repo.findLatest(project.id);
     const previous = latest && projectSpecSchema.safeParse(latest.document);
     this.withRepositoryOwner(project.id, parsed, previous?.success ? previous.data : undefined);
+    // Re-parse after in-place owner defaults so .hypervibe/spec.json keeps canonical schema key order across teammate clones.
+    parsed = currentProjectSpecSchema.parse(parsed);
     const preflight = preflightRepoSpecWrite(parsed, undefined, project.gitRemoteUrl);
     const written = preflight ? writePreflightedRepoSpecFile(parsed, preflight) : null;
     const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, parsed);

@@ -27,6 +27,7 @@ const heavyGroups = {
     'src/adapters/engine/opentofu/__tests__/project-store-providers.test.ts',
     'src/__tests__/macos-package-smoke.test.ts',
     'src/adapters/providers/gcp/__tests__/gcp-transfer-bucket-image.test.ts',
+    'test/collaboration/collaboration-opentofu.test.ts',
   ],
 };
 const heavyTests = Object.values(heavyGroups).flat();
