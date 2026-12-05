@@ -56,7 +56,7 @@ interface AzurePrivateServer extends AzureServerSettings {
   deployPrincipalId: string;
 }
 
-export interface AzureSharedNames { server: string; registry: string }
+export interface AzureSharedNames { server: string; registry: string; network: string }
 
 /** The shared Container Apps environment's name; a virtual network can only be chosen when it is created. */
 export const azureAppsEnvironmentName = (sharedPrefix: string): string => `${sharedPrefix}-apps`;
@@ -166,7 +166,7 @@ const compact = (value: string) => value.replace(/[^a-z0-9]/g, '');
 /** Globally unique names get a short suffix from the subscription, so they are stable and never collide with another tenant's. */
 export function azureSharedNames(input: Pick<AzureSharedInput, 'subscriptionId' | 'prefix' | 'label'>): AzureSharedNames {
   const suffix = suffixOf(input.subscriptionId, input.prefix, input.label);
-  return { server: `${input.prefix.slice(0, 56).replace(/-+$/, '')}-${suffix}`, registry: `${compact(input.prefix).slice(0, 44)}${suffix}` };
+  return { server: `${input.prefix.slice(0, 56).replace(/-+$/, '')}-${suffix}`, registry: `${compact(input.prefix).slice(0, 44)}${suffix}`, network: input.prefix + '-net' };
 }
 
 export function azureStorageAccountName(input: Pick<AzureEngineInput, 'subscriptionId' | 'environmentId' | 'prefix'>): string {
@@ -240,7 +240,7 @@ export function buildAzureSharedConfiguration(input: AzureSharedInput): EngineCo
     // environment can join a network only when it is created, which is why the group shares one.
     'network.tf.json': {
       resource: {
-        azurerm_virtual_network: { main: { name: `${input.prefix}-net`, ...placed, address_space: [AZURE_NETWORK.space] } },
+        azurerm_virtual_network: { main: { name: names.network, ...placed, address_space: [AZURE_NETWORK.space] } },
         azurerm_subnet: {
           apps: subnet('apps', AZURE_NETWORK.apps, { delegation: [{ name: 'apps', service_delegation: [{ name: 'Microsoft.App/environments',
             actions: ['Microsoft.Network/virtualNetworks/subnets/join/action'] }] }] }),

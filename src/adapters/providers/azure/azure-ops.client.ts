@@ -394,15 +394,73 @@ export async function observeFailedAppEnvironment(tokens: AzureTokenProvider, en
 
 /** Deletes the failed remnant and waits until Azure confirms it is gone; returns what went wrong, if anything. */
 export async function deleteFailedAppEnvironment(tokens: AzureTokenProvider, environmentId: string, options: { pollMs?: number } = {}): Promise<string | undefined> {
-  const url = `${ARM}${environmentId}?api-version=2024-03-01`;
-  const deleted = await azureRest(tokens, AZURE_SCOPES.arm, 'DELETE', url);
-  if (![200, 202, 204, 404].includes(deleted.status)) return `Azure refused to delete the failed shared app environment (${azureError(deleted)}).`;
+  return deleteAzureResourceAndWait(tokens, `${ARM}${environmentId}?api-version=2024-03-01`, 'failed shared app environment', options.pollMs);
+}
+
+async function deleteAzureResourceAndWait(tokens: AzureTokenProvider, url: string, description: string, pollMs = 5000, track?: (pending: boolean) => void): Promise<string | undefined> {
+  track?.(true);
+  const deleted = await azureRest(tokens, AZURE_SCOPES.arm, 'DELETE', url).catch(() => undefined);
+  if (!deleted || deleted.status === 408 || deleted.status >= 500) return `Azure did not confirm whether it accepted deletion of the ${description}. Plan again to see whether it still exists.`;
+  if (![200, 202, 204, 404].includes(deleted.status)) {
+    track?.(false);
+    return `Azure refused to delete the ${description} (${azureError(deleted)}).`;
+  }
   for (let attempt = 0; attempt < 240; attempt++) {
     const read = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', url).catch(() => undefined);
-    if (read?.status === 404) return undefined;
-    await new Promise((done) => setTimeout(done, options.pollMs ?? 5000));
+    if (read?.status === 404) {
+      track?.(false);
+      return undefined;
+    }
+    if (attempt < 239) await new Promise((done) => setTimeout(done, pollMs));
   }
-  return 'Azure did not confirm that the failed shared app environment is gone. Plan again to see whether it still exists.';
+  return `Azure did not confirm that the ${description} is gone. Plan again to see whether it still exists.`;
+}
+
+interface AzureSharedRemovalTarget { appEnvironmentId: string; networkId: string; label: string }
+
+/** The stuck app and the unused network must match the reviewed last-environment teardown. */
+export async function observeAzureScheduledRemoval(tokens: AzureTokenProvider, target: AzureSharedRemovalTarget): Promise<'absent' | 'not-ready' | { networkPresent: boolean }> {
+  const owned = (result: RestResult, id: string) => {
+    const tags = result.body.tags as Record<string, unknown> | undefined;
+    return result.status === 200 && typeof result.body.id === 'string' && result.body.id.toLowerCase() === id.toLowerCase()
+      && tags?.['managed-by'] === 'hypervibe' && tags['hv-shared'] === target.label;
+  };
+  const app = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${target.appEnvironmentId}?api-version=2024-03-01`);
+  if (app.status === 404) return 'absent';
+  const properties = app.body.properties as { provisioningState?: unknown; vnetConfiguration?: { infrastructureSubnetId?: unknown } } | undefined;
+  const networkId = target.networkId.toLowerCase();
+  const appsSubnet = `${networkId}/subnets/apps`;
+  const subnetId = properties?.vnetConfiguration?.infrastructureSubnetId;
+  if (!owned(app, target.appEnvironmentId) || properties?.provisioningState !== 'ScheduledForDelete'
+    || typeof subnetId !== 'string' || subnetId.toLowerCase() !== appsSubnet) return 'not-ready';
+  const network = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${target.networkId}?api-version=2024-05-01`);
+  if (network.status === 404) return { networkPresent: false };
+  const vnet = network.body.properties as { provisioningState?: unknown; virtualNetworkPeerings?: unknown; subnets?: Array<{ id?: string; properties?: Record<string, unknown> }> } | undefined;
+  const empty = (items: unknown) => items === undefined || (Array.isArray(items) && items.length === 0);
+  if (!owned(network, target.networkId) || vnet?.provisioningState !== 'Succeeded' || !empty(vnet.virtualNetworkPeerings)
+    || !Array.isArray(vnet.subnets) || !vnet.subnets.some(subnet => subnet?.id?.toLowerCase() === appsSubnet)
+    || vnet.subnets.some(subnet => ![appsSubnet, `${networkId}/subnets/endpoints`].includes(subnet?.id?.toLowerCase() ?? '')
+      || !subnet?.properties || ['ipConfigurations', 'privateEndpoints', 'serviceAssociationLinks', 'resourceNavigationLinks', 'serviceEndpoints']
+        .some(key => !empty(subnet.properties![key])))) return 'not-ready';
+  return { networkPresent: true };
+}
+
+/** Recover a provider-stuck teardown in Microsoft's documented order. A new attempt always observes Azure first. */
+export async function recoverAzureScheduledRemoval(tokens: AzureTokenProvider, target: AzureSharedRemovalTarget, options: {
+  removeNetwork: boolean; pollMs?: number; track: (pendingId?: string) => void;
+}): Promise<string | undefined> {
+  const observed = await observeAzureScheduledRemoval(tokens, target);
+  if (observed === 'absent') return;
+  if (observed === 'not-ready') return 'Azure did not confirm the reviewed stuck app environment and unused virtual network. Plan teardown again.';
+  if (observed.networkPresent) {
+    if (!options.removeNetwork) return 'The virtual network appeared after review. Plan teardown again.';
+    const failed = await deleteAzureResourceAndWait(tokens, `${ARM}${target.networkId}?api-version=2024-05-01`, 'stuck teardown’s virtual network', options.pollMs, pending => options.track(pending ? target.networkId : undefined));
+    if (failed) return failed;
+    const ready = await observeAzureScheduledRemoval(tokens, target);
+    if (ready === 'absent') return;
+    if (ready === 'not-ready' || ready.networkPresent) return 'The app environment or its network changed during recovery. Plan teardown again.';
+  }
+  return deleteAzureResourceAndWait(tokens, `${ARM}${target.appEnvironmentId}?api-version=2024-03-01`, 'scheduled app environment', options.pollMs, pending => options.track(pending ? target.appEnvironmentId : undefined));
 }
 
 /** Resources in the group still tagged for this environment; an unreadable answer is never "none". */
