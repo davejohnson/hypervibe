@@ -64,11 +64,13 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(commands.get('hv_plan')?.inputSchema.safeParse({ env: 'next', scope: 'domain-handoff' }).success).toBe(true);
   });
 
-  function fixture() {
+  function fixture(hostname = route.hostname) {
     const ctx = createCommandContext();
     const app = ctx.repos.projects.create({ name: project.project, defaultPlatform: 'railway' });
-    const saved = new SpecStore().replace(app, project);
-    const zone = { provider: 'cloudflare' as const, zoneId: 'zone', zoneName: hostname, scope: { accountId: 'account' } };
+    const saved = new SpecStore().replace(app, { ...project, environments: {
+      production: { ...source, domain: hostname }, next: { ...target, edgeDomain: { ...route, hostname } },
+    } });
+    const zone = { provider: 'cloudflare' as const, zoneId: 'zone', zoneName: source.dns.zone.name, scope: { accountId: 'account' } };
     const native = 'next-a1.run.app';
     const original = '123.up.railway.app';
     const edge = { hostname, accountId: 'account', zoneId: 'zone', routeId: 'route', scriptName: 'forwarder', contentHash: 'hash',
@@ -81,7 +83,8 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     } });
     const targetEnv = ctx.repos.environments.create({ projectId: app.id, name: 'next', platformBindings: { provider: 'cloudrun' } });
     const mutable = { running: false, present: true, marker: true, endpoint: 200, routeTo: original, proof: true, unknown: false, scopedReadUnknown: false, replacedAttachment: false, lostAck: false, refuseRoute: false, requiredCname: original, targetChanged: false, targetUnreadable: false, latestReady: true,
-      cloudflareMissing: false, proxied: true, modifiedAt: new Date(0).toISOString(), edge: 'present' as 'present' | 'changed' | 'unreadable' | 'gone', script: true, failAfterRouteRemoval: false, cname: true };
+      cloudflareMissing: false, proxied: true, modifiedAt: new Date(0).toISOString(), edge: 'present' as 'present' | 'changed' | 'unreadable' | 'gone', script: true, failAfterRouteRemoval: false, cname: true,
+      requiredProofName: `_railway-verify.${hostname}` };
     const railwayInstance = { activeDeployments: [] as { id: string }[] | undefined };
     const railway = new RailwayAdapter();
     Object.assign(railway, { client: { request: async (query: string, variables: unknown) => {
@@ -91,11 +94,11 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     } } });
     const trafficIntent: DnsRecordIntent = { name: hostname, key: 'hosting-domain:traffic.0', type: 'CNAME', values: [native], ttl: 1, proxied: true,
       authority: { kind: 'managed', nativeId: 'zone/record', preserveValues: [] } };
-    const proofIntent: DnsRecordIntent = { name: '_railway-verify.example.com', key: 'hosting-domain:verification.0', type: 'TXT',
+    const proofIntent: DnsRecordIntent = { name: mutable.requiredProofName, key: 'hosting-domain:verification.0', type: 'TXT',
       values: ['private-verification'], ttl: 300, authority: { kind: 'managed', nativeId: 'zone/proof', preserveValues: [] } };
     const trafficAddress = dnsRecordAddress(zone, trafficIntent);
     const proofAddress = dnsRecordAddress(zone, proofIntent);
-    const proof = { id: 'zone/proof', name: '_railway-verify.example.com', type: 'TXT' as const, value: 'private-verification', address: proofAddress, key: 'proof' };
+    const proof = { id: 'zone/proof', name: proofIntent.name, type: 'TXT' as const, purpose: 'verification', value: 'private-verification', address: proofAddress, key: 'proof' };
     const writes: string[] = [];
     vi.spyOn(origin, 'observeEngineDomainIdentity').mockImplementation(async () => mutable.targetUnreadable
       ? { unknown: 'Unable to read Cloud Run.' }
@@ -135,7 +138,7 @@ describe('retaining a live hostname when retiring its old hosting environment', 
         completeness: { project: 'complete', environment: 'complete', services: mutable.unknown ? 'unknown' : 'complete' },
         services: [{ name: 'web', externalId: 'web-id', workloadKind: 'web', url: 'https://source.up.railway.app', customDomains: mutable.present ? [hostname] : [],
           customDomainStatus: mutable.present ? { [hostname]: { providerDomainId: mutable.replacedAttachment ? 'new-claim' : 'attachment-id',
-            dnsRecords: [{ name: hostname, type: 'CNAME', value: mutable.requiredCname, purpose: 'TRAFFIC' }, proof] } } : {} }] }),
+            dnsRecords: [{ name: hostname, type: 'CNAME', value: mutable.requiredCname, purpose: 'TRAFFIC' }, { ...proof, name: mutable.requiredProofName }] } } : {} }] }),
       getCustomDomainStatus: async () => {
         if (mutable.scopedReadUnknown) throw new Error('The exact service instance omitted domains.');
         return mutable.present ? { id: mutable.replacedAttachment ? 'new-claim' : 'attachment-id', domain: hostname } : null;
@@ -215,6 +218,19 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     const report = () => commands.execute('hv_migrate', { project: app.id, from: 'production', to: 'next', retirementStatus: true });
     return { ctx, params, writes, sourceEnv, targetEnv, mutable, railwayInstance, plan, apply, report, detachCustomDomain, native, trafficAddress, proofAddress };
   }
+
+  it('matches a Railway verification record named relative to the adopted DNS zone', async () => {
+    const f = fixture('staging.example.com');
+    f.mutable.requiredProofName = '_railway-verify.staging';
+
+    await expect(f.plan()).resolves.toMatchObject({ actions: [{ id: `dns:${f.trafficAddress}`, type: 'update' }] });
+
+    f.mutable.requiredProofName = '_railway-verify.unrelated';
+    await expect(f.plan()).rejects.toThrow(/domain requirements do not identify/);
+    f.mutable.requiredProofName = '_railway-verify.staging.';
+    await expect(f.plan()).rejects.toThrow(/domain requirements do not identify/);
+    expect(f.writes).toEqual([]);
+  });
 
   async function expectTargetRepairPlan(f: ReturnType<typeof fixture>, commands: CommandRegistry) {
     const preview = vi.spyOn(cloudEngineFor(f.params.spec, 'next')!, 'plan').mockResolvedValue({

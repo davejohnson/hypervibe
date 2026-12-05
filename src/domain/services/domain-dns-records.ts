@@ -108,6 +108,17 @@ export function normalizeProviderDnsRecord(record: ProviderDnsRecord): Normalize
   };
 }
 
+/** Railway can report verification names relative to the DNS zone. Only complete names under the attached hostname. */
+export function normalizeProviderDnsRecordForDomain(input: ProviderDnsRecord, domain: string, zone?: string): NormalizedDnsRecord | null {
+  const record = normalizeProviderDnsRecord(input);
+  const zoneName = zone && normalizeName(zone);
+  const originalName = stringField(input.name) ?? stringField(input.host) ?? stringField(input.fqdn);
+  if (!record || !zoneName || originalName?.endsWith('.') || record.name === zoneName || record.name.endsWith(`.${zoneName}`)) return record;
+  const completed = `${record.name}.${zoneName}`;
+  const hostname = normalizeName(domain);
+  return completed === hostname || completed.endsWith(`.${hostname}`) ? { ...record, name: completed } : record;
+}
+
 /**
  * Cloudflare should proxy provider-declared traffic routes, while ownership
  * and certificate verification records must remain directly resolvable.

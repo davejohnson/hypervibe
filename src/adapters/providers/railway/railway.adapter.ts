@@ -5849,7 +5849,7 @@ export class RailwayAdapter implements
       records.push(normalized);
     }
 
-    const verificationHost = status?.verificationDnsHost?.trim().replace(/\.$/, '');
+    const verificationHost = status?.verificationDnsHost?.trim();
     const verificationToken = status?.verificationToken?.trim();
     if (verificationHost && verificationToken) {
       records.push({
