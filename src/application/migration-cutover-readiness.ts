@@ -101,14 +101,11 @@ export async function migrationCutoverReadiness(project: Project, environment: E
       problems.push(`The guided copy cannot move service volumes (${[...mountedServices].join(', ')}). Move their data before switching traffic.`);
     }
   }
-  const staging = source.deploy?.promoteFrom;
-  if (staging) {
-    const tests = source.deploy?.promotionTests;
+  const targetPromotion = target.deploy?.promoteFrom;
+  if (targetPromotion && isEngineManaged(target)) {
     const defaults = environmentSpecSchema.parse({ hosting: target.hosting });
-    if (isEngineManaged(target) && commonEngineProblems({ ...defaults, deploy: { strategy: 'branch', promoteFrom: staging, promotionTests: tests } }).length) {
-      problems.push(`The engine for ${to} cannot enforce promotion of the verified release from ${staging}${tests ? ' and its required test workflow' : ''}.`);
-    } else if (target.deploy?.promoteFrom !== staging || tests && target.deploy.promotionTests?.workflow !== tests.workflow) {
-      problems.push(`${to} needs verified release promotion from ${staging}${tests ? ' with the same required test workflow' : ''}.`);
+    if (commonEngineProblems({ ...defaults, deploy: target.deploy }).length) {
+      problems.push(`The engine for ${to} cannot enforce its configured promotion of a verified release from ${targetPromotion}.`);
     }
   }
   const hostname = dnsHostnameSchema.safeParse(source.domain);

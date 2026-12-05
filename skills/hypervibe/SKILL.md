@@ -260,7 +260,7 @@ the pause and the final copy, finishes the target release, then forwards traffic
 Resume a pending release or traffic move with the same approved cutover. If
 the source pause or destination changes, show the replacement copy for approval
 before using `refreshData=true`. Scheduled backups run independently of cutover.
-Preserve required staging promotion.
+Review the cutover using the destination's deployment settings.
 
 For supported operations the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
