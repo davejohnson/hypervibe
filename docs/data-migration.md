@@ -43,8 +43,9 @@ database and files match. It then finishes the Google Cloud release and
 forwards the hostname. If the release or traffic switch is still pending,
 continue the same cutover. Hypervibe reuses the matched copy while the
 same source pause and destination are in effect. If either changes, the
-next preview describes the replacement copy for approval. Any required
-staging promotion still applies. The guided copy covers PostgreSQL and application
+next preview describes the replacement copy for approval. The cutover uses the
+destination's deployment settings. Each environment's staging promotion policy
+applies to releases to that environment. The guided copy covers PostgreSQL and application
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
 
