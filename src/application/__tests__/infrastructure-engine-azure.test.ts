@@ -3,10 +3,11 @@ import { buildAzureBuildConfiguration, buildAzureEnvironmentConfiguration, build
 import * as sharedEngine from '../engine-shared.js';
 import { azureCiRegistry } from '../../adapters/providers/azure/azure-ci-registry.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { AzureTokens } from '../../adapters/providers/azure/azure-ops.client.js';
 import {
-  AZURE_DATABASE_LOGIN_OPERATION, AZURE_FAILED_ENVIRONMENT_OPERATION, AZURE_IMAGE_BUILD_OPERATION, azureFailedEnvironmentAction, AZURE_SECRET_OPERATION, AZURE_TEARDOWN_CLEANUP_OPERATION, azureBindingToSave, azureEngineLayout, azureLegacyNames, azureResourceName, azureEngineProblems,
-  azureEnvironmentSecretKeys, azureProjectEnvironments, buildAzureEngineInput, buildAzureSharedInput, runAzureAction, type AzureEngineContext, withRepairFirst } from '../infrastructure-engine-azure.js';
+  AZURE_DATABASE_LOGIN_OPERATION, AZURE_FAILED_ENVIRONMENT_OPERATION, AZURE_IMAGE_BUILD_OPERATION, AZURE_SCHEDULED_TEARDOWN_OPERATION, azureFailedEnvironmentAction, AZURE_SECRET_OPERATION, AZURE_TEARDOWN_CLEANUP_OPERATION, azureBindingToSave, azureEngineLayout, azureLegacyNames, azureResourceName, azureEngineProblems,
+  azureEnvironmentSecretKeys, azureProjectEnvironments, azureScheduledRemovalAction, buildAzureEngineInput, buildAzureSharedInput, runAzureAction, type AzureEngineContext, withRepairFirst } from '../infrastructure-engine-azure.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -314,6 +315,80 @@ describe('Azure apply actions', () => {
     return { azure, state };
   };
   const params = () => ({ project: project as never, spec: spec({ test: testing() }) });
+
+  it.each(['success', 'peer', 'extra-subnet', 'rejected', 'lost-network', 'lost-app'])('recovers a scheduled Azure teardown (%s)', async outcome => {
+    const shared = azureEngineLayout(project, 'test', 'ENV1', connection).shared;
+    const group = `/subscriptions/${connection.subscriptionId}/resourceGroups/${connection.resourceGroup}`;
+    const network = `${group}/providers/Microsoft.Network/virtualNetworks/${shared.prefix}-net`;
+    const subnet = network + '/subnets/apps';
+    const tags = { 'managed-by': 'hypervibe', 'hv-shared': shared.label };
+    let appPresent = true;
+    let networkPresent = true;
+    const bodies: string[] = [];
+    const azure = setup((method, url) => {
+      const id = url.replace('https://management.azure.com', '').split('?')[0];
+      if (id === network) {
+        if (method === 'DELETE') {
+          bodies.push('network');
+          if (outcome === 'rejected') return json(403);
+          if (outcome === 'lost-network') throw new Error('Connection closed');
+          networkPresent = false;
+          return json(202);
+        }
+        return !networkPresent ? json(404) : json(200, { id, tags, properties: { provisioningState: 'Succeeded',
+          subnets: [{ id: subnet, properties: {} }, ...(outcome === 'extra-subnet' ? [{ id: network + '/subnets/custom', properties: {} }] : [])],
+          virtualNetworkPeerings: outcome === 'peer' ? [{ id: network + '/virtualNetworkPeerings/unrelated' }] : [] } });
+      }
+      if (id === shared.appsEnvironmentId) {
+        if (method === 'DELETE') {
+          bodies.push('app');
+          if (outcome === 'lost-app') throw new Error('Connection closed');
+          appPresent = false;
+          return json(202);
+        }
+        return !appPresent ? json(404) : json(200, { id, tags, properties: { provisioningState: 'ScheduledForDelete',
+          vnetConfiguration: { infrastructureSubnetId: subnet } } });
+      }
+      return json(403);
+    });
+    const repair: PlanAction = { id: 'shared-repair:stuck-teardown', type: 'destroy', verified: true, requiresConfirm: true,
+      resource: { kind: 'service', name: 'shared app environment', provider: 'azure' }, reason: 'Remove the network before retrying the app environment.',
+      metadata: { operation: AZURE_SCHEDULED_TEARDOWN_OPERATION, subscriptionId: connection.subscriptionId, appEnvironmentId: shared.appsEnvironmentId, networkId: network, removeNetwork: true } };
+    const deletion = (id: string, address: string): PlanAction => ({ ...repair, id,
+      metadata: { engineSegment: { id: 'shared', engine: 'opentofu', planDigest: 'reviewed', addresses: [address] } } });
+    const appStep = deletion('shared:apps', 'azurerm_container_app_environment.main');
+    const networkStep = deletion('shared:network', 'azurerm_virtual_network.main');
+    await expect(azureScheduledRemovalAction(azure.context, [appStep])).resolves.toBeUndefined();
+    const planned = await azureScheduledRemovalAction(azure.context, [appStep, networkStep]);
+    const outsideScope = outcome === 'peer' || outcome === 'extra-subnet';
+    if (outsideScope) expect(planned).toBeUndefined();
+    else expect(planned).toMatchObject({ id: repair.id, requiresConfirm: true, metadata: repair.metadata });
+    expect(bodies).toEqual([]);
+    const reviewedWithoutNetwork = { ...repair, metadata: { ...repair.metadata, removeNetwork: false } };
+    await expect(runAzureAction(azure.ctx, azure.context, reviewedWithoutNetwork, params(), { pollMs: 0 })).resolves.toMatchObject({ success: false });
+    expect(bodies).toEqual([]);
+    const recover = (step: PlanAction) => runAzureAction(azure.ctx, azure.context, step, params(), { pollMs: 0 });
+    const result = await recover(repair);
+    expect(result.success).toBe(outcome === 'success');
+    const expected = outsideScope ? [] : outcome === 'success' || outcome === 'lost-app' ? ['network', 'app'] : ['network'];
+    expect(bodies).toEqual(expected);
+    if (outcome === 'lost-network' || outcome === 'lost-app') {
+      expect(result.message).toContain('Plan again');
+      await expect(recover(repair)).resolves.toMatchObject({ success: false, status: 'blocked' });
+      expect(bodies).toEqual(expected);
+      if (outcome === 'lost-app') {
+        appPresent = false;
+        await expect(recover(repair)).resolves.toMatchObject({ success: true });
+        expect(bodies).toEqual(expected);
+        return;
+      }
+      networkPresent = false;
+      const replanned = await azureScheduledRemovalAction(azure.context, [appStep]);
+      expect(replanned?.metadata?.removeNetwork).toBe(false);
+      await expect(recover(replanned!)).resolves.toMatchObject({ success: true });
+      expect(bodies).toEqual(['network', 'app']);
+    }
+  });
 
   it('plans to remove a shared app environment that Azure failed to create, and removes it', async () => {
     const { azure, state } = leftover({ provisioningState: 'Failed' });

@@ -50,7 +50,7 @@ import { azureDatabaseServerSettings, boundDatabasePlacement, effectiveDatabaseP
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import {
-  AzureTokens, azureDatabaseNames, azureKeyVaultSecretStore, deleteFailedAppEnvironment, emptyContainer, environmentDatabaseDrop, environmentDatabaseSetup, observeFailedAppEnvironment, purgeVaultSecrets, runAzureSetupSql, taggedResources,
+  AzureTokens, azureDatabaseNames, azureKeyVaultSecretStore, deleteFailedAppEnvironment, emptyContainer, environmentDatabaseDrop, environmentDatabaseSetup, observeAzureScheduledRemoval, observeFailedAppEnvironment, purgeVaultSecrets, recoverAzureScheduledRemoval, runAzureSetupSql, taggedResources,
 } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureCiSetupReady, azureMonitoringSetupReady, azureDeployAppName } from '../adapters/providers/azure/azure-setup.client.js';
 import type { CommandContext } from './context.js';
@@ -74,6 +74,7 @@ export const AZURE_IMAGE_BUILD_OPERATION = 'azureImageBuild';
 export const AZURE_STORAGE_EMPTY_OPERATION = 'azureStorageEmpty';
 export const AZURE_DATABASE_DROP_OPERATION = 'azureDatabaseDrop';
 export const AZURE_TEARDOWN_CLEANUP_OPERATION = 'azureTeardownCleanup';
+export const AZURE_SCHEDULED_TEARDOWN_OPERATION = 'azureScheduledTeardown';
 export const AZURE_FAILED_ENVIRONMENT_OPERATION = 'azureFailedAppEnvironment';
 
 export function isAzureEngineEnvironment(spec: ProjectSpec, environmentName: string): boolean {
@@ -100,6 +101,7 @@ export interface AzureEngineBinding {
   /** The read-only login on-demand workers count pending work with exists. */
   wakerLoginAt?: string;
   tornDownAt?: string;
+  scheduledTeardownPending?: string;
   /** 2: long names end in a distinguishing mark. Absent on environments made before that. */
   naming?: 2;
 }
@@ -296,7 +298,7 @@ export interface AzureEngineContext {
   legacyNames: boolean;
   state: EngineStateIdentity;
   buildState: EngineStateIdentity;
-  shared: { label: string; prefix: string; state: EngineStateIdentity; registryId: string; registryLoginServer: string; appsEnvironmentId: string; serverId: string; serverName: string; databaseHost: string };
+  shared: { label: string; prefix: string; state: EngineStateIdentity; registryId: string; registryLoginServer: string; appsEnvironmentId: string; networkId: string; serverId: string; serverName: string; databaseHost: string };
   vault: { name: string; id: string; uri: string };
 }
 
@@ -317,6 +319,7 @@ export function azureEngineLayout(project: Pick<Project, 'id' | 'name'>, environ
       state: { provider: 'azure', projectId: project.id, environmentId: `shared-${label}`.slice(0, 120), partition: 'project-shared' } as EngineStateIdentity,
       registryId: `${group}/providers/Microsoft.ContainerRegistry/registries/${names.registry}`, registryLoginServer: `${names.registry}.azurecr.io`,
       appsEnvironmentId: `${group}/providers/Microsoft.App/managedEnvironments/${azureAppsEnvironmentName(sharedPrefix)}`,
+      networkId: `${group}/providers/Microsoft.Network/virtualNetworks/${names.network}`,
       serverId: `${group}/providers/Microsoft.DBforPostgreSQL/flexibleServers/${names.server}`, serverName: names.server, databaseHost: `${names.server}.postgres.database.azure.com`,
     },
     vault: { name: vaultName, id: `${group}/providers/Microsoft.KeyVault/vaults/${vaultName}`, uri: azureVaultUri(vaultName) },
@@ -940,6 +943,8 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   if (blocked.length) return { blocked };
   const context = await resolveAzureInfrastructureContext(ctx, project, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
+  const pending = await azureScheduledTeardownPending(context);
+  if (pending) return { blocked: [pending] };
   const engine = await engineFor();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
   const domainPlan = await planAzureDomain(context, params, engine, true);
@@ -992,9 +997,15 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
     sharedActions = withDependencies(sharedPlanned.actions.filter((action) => action.type !== 'noop'), [...changing(environmentActions), ...changing(buildActions)]);
-    // The engine cannot destroy an app environment it never recorded; a failed one is removed directly,
-    // before the log workspace it points at (which the engine did record under the same step).
-    if (!remaining.length) sharedActions = withRepairFirst(await azureFailedEnvironmentAction(context), sharedActions, [...changing(environmentActions), ...changing(buildActions)]);
+    if (!remaining.length) {
+      if (!environmentActions.length && !buildActions.length) {
+        const recovery = await azureScheduledRemovalAction(context, sharedActions);
+        // Removing the VNet also removes its subnets. Refresh state before planning any other deletes.
+        if (recovery) return recordPlan(project, context, params, [recovery], [], { planId, teardown: true });
+      }
+      // The engine never recorded a failed create, but may have recorded its log workspace.
+      sharedActions = withRepairFirst(await azureFailedEnvironmentAction(context), sharedActions, [...changing(environmentActions), ...changing(buildActions)]);
+    }
     shared = { shared: { planId: sharedPlanId, state: context.shared.state } };
   }
   const dropActions: PlanAction[] = environmentSpec.database && target.placement === 'app' && !retiringSharedServer ? [{
@@ -1022,6 +1033,30 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
     `Hypervibe's access (resource group, Key Vault, deploy identity) stays, for other environments of ${project.name}.`,
   ];
   return recordPlan(project, context, params, actions, warnings, { planId, teardown: true, build: { planId: buildPlanId, state: context.buildState }, ...shared });
+}
+
+/** While Azure might still be processing a delete, no ordinary or recovery plan may send it again. */
+async function azureScheduledTeardownPending(context: AzureEngineContext, environment = context.environment): Promise<string | undefined> {
+  const pending = azureBinding(environment).scheduledTeardownPending;
+  if (!pending) return;
+  const network = pending === context.shared.networkId;
+  if (!network && pending !== context.shared.appsEnvironmentId) return 'An earlier Azure deletion is still unconfirmed. Reconnect to the Azure resource group used for that teardown.';
+  const response = await azureRest(context.tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${pending}?api-version=${network ? '2024-05-01' : '2024-03-01'}`).catch(() => undefined);
+  if (response?.status !== 404) return `Azure has not confirmed deletion of the ${network ? 'virtual network' : 'app environment'}. Check its status in Azure, then plan teardown again once it is gone.`;
+}
+
+export async function azureScheduledRemovalAction(context: Pick<AzureEngineContext, 'tokens' | 'shared' | 'connection'>, sharedActions: PlanAction[]): Promise<PlanAction | undefined> {
+  const destroys = (address: string) => sharedActions.some(action => action.type === 'destroy' && engineSegmentOf(action)?.addresses.includes(address));
+  if (!destroys('azurerm_container_app_environment.main')) return;
+  const { appsEnvironmentId: appEnvironmentId, networkId, label } = context.shared;
+  const observed = await observeAzureScheduledRemoval(context.tokens, { appEnvironmentId, networkId, label });
+  if (typeof observed !== 'object' || (observed.networkPresent && !destroys('azurerm_virtual_network.main'))) return;
+  return { id: 'shared-repair:stuck-teardown', type: 'destroy', verified: true, requiresConfirm: true,
+    resource: { kind: 'service', name: 'shared app environment', provider: 'azure' },
+    reason: observed.networkPresent ? 'Azure stopped partway through deleting the app environment. Remove its unused virtual network first, then retry deleting the environment.'
+      : 'Azure stopped partway through deleting the app environment. Its virtual network is gone. Retry deleting the environment.',
+    metadata: { operation: AZURE_SCHEDULED_TEARDOWN_OPERATION, subscriptionId: context.connection.subscriptionId, appEnvironmentId, networkId, removeNetwork: observed.networkPresent },
+  };
 }
 
 export interface AzureApplyDependencies {
@@ -1105,6 +1140,20 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
       if (target.placement !== 'app' || metadata.host !== target.host) return { success: false, status: 'blocked', message: 'The reviewed shared database target changed. Run hv_plan again.' };
       await setupSql(context, String(metadata.host), environmentDatabaseDrop(context.environmentName));
       return { success: true, message: `Deleted ${context.environmentName}'s database and logins.` };
+    }
+    case AZURE_SCHEDULED_TEARDOWN_OPERATION: {
+      const { appsEnvironmentId: appEnvironmentId, networkId, label } = context.shared;
+      const members = azureProjectEnvironments(params.spec);
+      if (action.type !== 'destroy' || !action.requiresConfirm || members.length !== 1 || members[0] !== context.environmentName
+        || metadata.appEnvironmentId !== appEnvironmentId || metadata.networkId !== networkId || typeof metadata.removeNetwork !== 'boolean') {
+        return { success: false, status: 'blocked', message: 'The approved Azure teardown scope changed. Plan teardown again.' };
+      }
+      const pending = await azureScheduledTeardownPending(context, ctx.repos.environments.findById(context.environment.id) ?? context.environment);
+      if (pending) return { success: false, status: 'blocked', message: pending };
+      const failed = await recoverAzureScheduledRemoval(context.tokens, { appEnvironmentId, networkId, label }, {
+        removeNetwork: metadata.removeNetwork, pollMs: deps.pollMs, track: scheduledTeardownPending => updateBinding(ctx, context, { scheduledTeardownPending }),
+      });
+      return failed ? { success: false, message: failed } : { success: true, message: 'Azure confirmed the stuck app environment is gone. Plan teardown again to finish cleanup.' };
     }
     case AZURE_FAILED_ENVIRONMENT_OPERATION: {
       // Checked again now: only an environment that is still failed, and still Hypervibe's, is deleted.
@@ -1192,6 +1241,10 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
     },
     segmentHandler: async (segment, members) => {
       const fresh = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+      if (reviewed.teardown) {
+        const pending = await azureScheduledTeardownPending(context, fresh);
+        if (pending) return { outcomes: {}, diagnostics: [pending] };
+      }
       const owners = azureDomainBindings(azureBinding(fresh));
       if (owners.some(({ scope }) => reviewed.teardown || members.some(a => a.id === 'service:' + scope.service && ['create', 'destroy', 'replace'].includes(a.type)))) {
         return { outcomes: {}, diagnostics: ['The Container App still holds an Azure hostname. Review its DNS and native retirement before replacing or deleting the app.'] };

@@ -417,6 +417,13 @@ carries Hypervibe's tags for this project's shared group, and it reads the
 environment again right before deleting. Seen and removed in a live run on
 2026-11-19.
 
+**A stuck teardown.** If Azure leaves the shared Container Apps environment in
+`ScheduledForDelete`, run `hv_plan scope="teardown"` again. Once the workloads
+are gone, Hypervibe can review removing the project’s unused virtual network
+and finishing the app environment deletion. Apply that recovery plan, then plan
+teardown again to finish with a fresh view of what remains. This follows
+[Microsoft’s recovery guidance](https://learn.microsoft.com/en-us/azure/container-apps/troubleshooting#manually-delete-the-vnet-being-used-by-the-azure-container-apps-environment).
+
 **No final snapshot.** Flexible Server has no manual snapshot of one database: a
 dropped database is gone, and the server's automatic backups (7 days) cover it only
 while the server exists. `deleteFinalSnapshot` is therefore refused on Azure, and the

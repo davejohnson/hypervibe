@@ -288,6 +288,50 @@ it.each([false, true])('rechecks Azure ownership before both plan and apply when
   expect(apply).not.toHaveBeenCalled();
 });
 
+it('reviews stuck Azure teardown separately, then refreshes the plan so Tofu does not delete the missing subnet', async () => {
+  const f = fixture();
+  f.connect();
+  const { appsEnvironmentId, networkId, label } = f.layout.shared;
+  const subnet = networkId + '/subnets/apps';
+  const tags = { 'managed-by': 'hypervibe', 'hv-shared': label };
+  const present = new Map([
+    [appsEnvironmentId, { provisioningState: 'ScheduledForDelete', vnetConfiguration: { infrastructureSubnetId: subnet } }],
+    [networkId, { provisioningState: 'Succeeded', subnets: [{ id: subnet, properties: {} }] }],
+  ]);
+  const deletes: string[] = [];
+  const fetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+    const id = new URL(input).pathname;
+    if (id !== appsEnvironmentId && id !== networkId) return fetch(input, init);
+    if (init?.method === 'DELETE') {
+      deletes.push(id);
+      present.delete(id);
+      return new Response(null, { status: 202 });
+    }
+    return present.has(id) ? Response.json({ id, tags, properties: present.get(id) }) : new Response(null, { status: 404 });
+  });
+  const apply = vi.fn();
+  const plan = vi.fn(async ({ state }: { state: EngineStateIdentity }) => ({ ok: true, blockers: [], actions:
+    state.partition === 'project-shared' && present.size ? [
+      ['shared:apps', 'azurerm_container_app_environment.main'], ['shared:network', 'azurerm_virtual_network.main'], ['shared:network', 'azurerm_subnet.apps'],
+    ].map(([id, address]) => ({ id, reason: 'Remove Azure resource.', resource: { kind: 'service', name: id, provider: 'azure' }, type: 'destroy', verified: true,
+      metadata: { engineSegment: { id: 'shared', engine: 'opentofu', planDigest: 'reviewed', addresses: [address] } } })) : [],
+  }));
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan, apply } as never);
+  const params = { project: f.project, spec: f.spec, environmentName: 'testing', specRevision: 1 };
+  const reviewed = await azure.planAzureTeardown(f.ctx, params);
+  if ('blocked' in reviewed) throw new Error(reviewed.blocked.join(' '));
+  expect(reviewed.actions.map(action => action.id)).toEqual(['shared-repair:stuck-teardown']);
+  expect(deletes).toEqual([]);
+  const applied = await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
+  if (applied.kind === 'blocked') throw new Error(applied.reason);
+  expect(applied.result.success, applied.result.error).toBe(true);
+  expect(deletes).toEqual([networkId, appsEnvironmentId]);
+  expect(apply).not.toHaveBeenCalled();
+  const refreshed = await azure.planAzureTeardown(f.ctx, params);
+  expect(refreshed).toMatchObject({ actions: [{ id: 'cleanup:leftovers' }] });
+});
+
 it.each(['app', 'dedicated'] as const)('tears down %s placement while retaining a sibling with the other placement', async (placement) => {
   const f = fixture(false, 'staging');
   f.connect();
