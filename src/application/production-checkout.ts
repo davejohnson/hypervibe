@@ -6,7 +6,6 @@ import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
-import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
@@ -68,17 +67,6 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   if (command === 'hv_plan' && input.scope === 'domain-handoff') {
     const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : undefined;
     return [name, name && spec?.environments[name]?.edgeDomain?.fromEnvironment];
-  }
-  if (command === 'hv_plan' && input.scope === 'credentials' && spec) {
-    const slots = Object.values(spec.secrets).filter(slot => slot.credential?.role === input.credential);
-    return [input.env, ...slots.flatMap(slot => {
-      const actions = slot.ownership === 'delegated' ? slot.githubActions : undefined;
-      return [
-        ...slot.environments, ...(actions?.environments ?? []), actions && githubActionsCanonicalEnvironment(spec),
-        ...(slot.credential?.containerPull ?? []).map(target => target.environment),
-        ...(slot.credential?.runtimeConsumers ?? []).map(target => target.environment), slot.credential?.stripeWebhook?.environment,
-      ];
-    })];
   }
   const requested = typeof input.env === 'string' ? input.env.trim() : undefined;
   if (spec && ['hv_launch', 'hv_deploy', 'hv_rollback'].includes(command)) return [commandEnvironment(spec, requested)];

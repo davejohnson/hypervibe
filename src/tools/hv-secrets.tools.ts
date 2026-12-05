@@ -20,7 +20,6 @@ import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { envField, projectField } from './schemas.js';
 import { suppliedOptionNames } from '../application/command-options.js';
-import { credentialInventory } from '../application/credential-inventory.js';
 
 const REDACTED = '[redacted]';
 
@@ -85,7 +84,7 @@ function resolveHostingService(
 export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_secrets',
-    'Secret read modes: {project?,env,view:"inventory"} reports credential sources, exact consumers, configuration, rollout and evidence gaps without writes; {} or {project} lists sources; {provider,pathPrefix?} lists one manager; {provider,path,key?,version?} checks one manager value; {include:["github"],project?,repo?} lists GitHub Actions names; {project?,env,service?,key?} inspects masked hosting variables. Hosting mode requires explicit env; inventory also requires env. Values and private fingerprints are never returned. {project?,env,action:"collect",key?|keys?,purpose?} opens one private page where the user reviews an available dotenv file or pastes a key for an OpenTofu-managed environment (Google Cloud, AWS or Azure; saved to Secret Manager, Parameter Store or Key Vault), each with a link to the issuing service\'s key page and a live check where known; values go straight to the environment\'s secret store, never through chat. Without key/keys it asks for every declared or imported key that has no value yet. Then run hv_launch to roll services onto them.',
+    'Secret read modes: {} or {project} lists sources; {provider,pathPrefix?} lists one manager; {provider,path,key?,version?} checks one manager value; {include:["github"],project?,repo?} lists GitHub Actions names; {project?,env,service?,key?} inspects masked hosting variables. Hosting mode requires explicit env. Values and private fingerprints are never returned. {project?,env,action:"collect",key?|keys?,purpose?} opens one private page where the user reviews an available dotenv file or pastes a key for an OpenTofu-managed environment (Google Cloud, AWS or Azure; saved to Secret Manager, Parameter Store or Key Vault), each with a link to the issuing service\'s key page and a live check where known; values go straight to the environment\'s secret store, never through chat. Without key/keys it asks for every declared or imported key that has no value yet. Then run hv_launch to roll services onto them.',
     {
       project: projectField.describe('Optional Hypervibe project name/id for validated context. Project-only still lists sources. Omit to use no project context for source/manager lists or auto-detect only in GitHub/hosting modes.'),
       action: z.enum(['collect', 'rotate', 'ages', 'reveal']).optional().describe('OpenTofu-managed environments. reveal: with env and key, opens a local page where the user copies one secret Hypervibe generated for their app (for example to give another app access); the value goes to their browser only and is never returned here. collect: one local page to add the missing outside keys (or the given key/keys). rotate: replace the rotatable secrets in env (or the selected key/keys) now. Default rotation skips immutable secrets. Selecting one blocks the request. For rotatable secrets: new generated values, a no-downtime database login change, one local page for all third-party keys, services moved onto them, old versions disabled. Call again after any stop; it resumes. ages: read-only list of each secret, its kind and age.'),
@@ -93,8 +92,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       generateInternal: z.boolean().optional().describe('Compatibility option for action="rotate". Only secrets explicitly declared with ownership="hypervibe" for this environment are generated; that happens automatically. Keys without that ownership require a replacement from their issuer.'),
       confirmActions: z.array(z.string().min(1)).optional().describe('action="rotate": exact confirmActions from a needs_confirmation result, after the user approved them.'),
       purpose: z.string().max(160).optional().describe('action="collect": why the value is needed, as a phrase after "to", shown on the page.'),
-      view: z.literal('inventory').optional().describe('Read-only credential inventory for the exact project/environment. Cannot combine with other secret-mode selectors. Does not adopt, synchronize, validate credentials, or deploy.'),
-      env: envField.describe('Exact environment for hosting-variable inspection or credential inventory. Required in both modes; never inferred from project alone.'),
+      env: envField.describe('Exact environment for hosting-variable inspection. Required for hosting reads; never inferred from project alone.'),
       key: z.string().min(1).optional().describe('Hosting variable name or key within a manager secret. For collect, name a runtime key to review its value even when it already has one.'),
       provider: z.enum(SECRET_MANAGER_PROVIDERS).optional(),
       path: z.string().min(1).optional().describe('Secret-manager path'),
@@ -104,7 +102,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       include: z.array(z.literal('github')).optional().describe('Also list GitHub Actions secret names'),
       repo: z.string().min(1).optional().describe('GitHub owner/name; defaults to the project git remote'),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, view, key, provider, path, version, service, pathPrefix, include, repo, action, purpose, keys, confirmActions, generateInternal }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, key, provider, path, version, service, pathPrefix, include, repo, action, purpose, keys, confirmActions, generateInternal }) => {
       if (action === 'rotate' || action === 'ages') {
         if (!env) throw new HvError('VALIDATION', `action="${action}" requires env.`);
         const project = ctx.resolveProjectOrThrow({ project: projectRef });
@@ -162,12 +160,6 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         }
         return commandSuccess(result, { hint: 'Tell the user the page is open in their browser and give them the link. Call again after they finish.',
           agentInstruction: { action: 'ask_user', message: 'Ask the user to add each key on the page that opened (never in chat), then continue.' } });
-      }
-      if (view === 'inventory') {
-        const incompatible = suppliedOptionNames({ key, provider, path, version, service, pathPrefix, include, repo });
-        if (!env || incompatible.length) throw new HvError('VALIDATION', 'Inventory requires env and accepts only project, env, and view.');
-        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
-        return commandSuccess(await credentialInventory(ctx, project, env));
       }
       const selectedProject = projectRef
         ? ctx.resolveProjectOrThrow({ project: projectRef })

@@ -218,9 +218,7 @@ service configuration is unconverged; deletion may activate a provider revision.
 Deferred code deployment does not prove whether runtime configuration activated.
 Preserve the provider's explicit rollout requirement and exact post-write
 baseline; pending activation keeps status out of sync. An ordinary rollout needs
-a different successful deployment identity. Credential rollouts additionally
-require the selected-key and active-consumer evidence in the
-[credential lifecycle](../credential-lifecycle.md).
+a different successful deployment identity.
 
 ## Existing Railway data resources
 
@@ -302,7 +300,7 @@ signing value and exact endpoint: verify consumer delivery before accepting the
 binding, or verify cleanup of that exact new endpoint and retain uncertain state.
 Webhook deletion verifies absence before removing its owned runtime key and
 binding. Existing endpoints are not recreated because a signing value drifted;
-follow the [same-endpoint rotation contract](../stripe-webhook-credential-rotation.md).
+update the signing secret directly via `hv_secrets` or `hv_plan scope="secrets"`.
 A seed consuming new integration configuration waits for those actions and the
 verified exact-source application release.
 

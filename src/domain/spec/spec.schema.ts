@@ -1,7 +1,6 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { turnstileSpecSchema } from './turnstile.js';
 import { billingExportSchema } from './billing-export.js';
-import { credentialTrackingSchema } from './credential.schema.js';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import { googleRoutingBudgetProblem } from './google-routing.js';
@@ -834,8 +833,12 @@ export const envFileSpecSchema = z.object({
 const secretServicesSchema = z.array(z.string().min(1)).min(1, 'services must name at least one service; omit it to target every service')
   .refine(names => new Set(names).size === names.length, 'services cannot contain duplicates');
 
+const REMOVED_CREDENTIAL_TRACKING_MESSAGE =
+  'Legacy secrets.*.credential role tracking (hv_plan scope="credentials" / hv_secrets view="inventory") was removed. Remove credential from secrets.* in hv_spec; use hv_secrets action="collect"|"rotate"|"ages" (or database.passwordGeneration for OpenTofu database passwords) instead.';
+
 export const delegatedSecretSpecSchema = z.object({
-  credential: credentialTrackingSchema.optional(),
+  /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
+  credential: z.unknown().optional(),
   /** Delegated values are supplied explicitly at plan time and never stored in the spec. */
   ownership: z.literal('delegated').default('delegated'),
   /** Non-secret identity that documents who is responsible for supplying and rotating the value. */
@@ -854,9 +857,15 @@ export const delegatedSecretSpecSchema = z.object({
   /** Never replace an accepted live value from a local env file or ordinary envVars input. */
   driftPolicy: z.literal('preserve').default('preserve'),
 }).strict().superRefine((secret, ctx) => {
+  if (secret.credential !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: REMOVED_CREDENTIAL_TRACKING_MESSAGE,
+      path: ['credential'],
+    });
+  }
   if (
     secret.environments.length === 0
-    && !(secret.credential?.kind === 'database-password' && secret.credential.database)
     && !secret.githubActions?.repository
     && (secret.githubActions?.environments.length ?? 0) === 0
   ) {
@@ -895,7 +904,8 @@ const generatedSecretConflictsSchema = z.array(environmentVariableNameSchema)
   .transform((keys) => [...keys].sort());
 
 export const hypervibeRandomSecretSpecSchema = z.object({
-  credential: credentialTrackingSchema.optional(),
+  /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
+  credential: z.unknown().optional(),
   /** Hypervibe generates and owns this value; users never supply it. */
   ownership: z.literal('hypervibe'),
   /** Stable, opinionated generation contract. */
@@ -914,6 +924,13 @@ export const hypervibeRandomSecretSpecSchema = z.object({
   /** Limit the secret to these services instead of every service in each environment. */
   services: secretServicesSchema.optional(),
 }).strict().superRefine((secret, ctx) => {
+  if (secret.credential !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: REMOVED_CREDENTIAL_TRACKING_MESSAGE,
+      path: ['credential'],
+    });
+  }
   if (secret.conflictsWith !== undefined && secret.replacementPolicy !== 'immutable') {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -2348,9 +2365,9 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         const otherNames = [...recaptchaReservedNames(env),
           ...Object.keys(spec.secrets).filter(key => key !== env.recaptcha![role] && spec.secrets[key]!.environments.includes(environmentName))];
         if (!recaptchaSlotAvailable(env, env.recaptcha[role], otherNames) || !slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
-          || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          || slot.githubActions?.repository || slot.githubActions?.environments.length) {
           ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', role],
-            message: 'Select a delegated runtime secret for this environment with no tracked credential or GitHub destination.' });
+            message: 'Select a delegated runtime secret for this environment with no GitHub destination.' });
         }
       }
       if (env.recaptcha.existingKey && Object.entries(spec.environments).some(([name, other]) =>
@@ -2367,9 +2384,9 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         const otherNames = [...recaptchaReservedNames(env),
           ...Object.keys(spec.secrets).filter(key => key !== env.turnstile![role] && spec.secrets[key]!.environments.includes(environmentName))];
         if (!recaptchaSlotAvailable(env, env.turnstile[role], otherNames) || taken.includes(env.turnstile[role]) || !slot || slot.ownership !== 'delegated'
-          || !slot.environments.includes(environmentName) || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          || !slot.environments.includes(environmentName) || slot.githubActions?.repository || slot.githubActions?.environments.length) {
           ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'turnstile', role],
-            message: 'Select a delegated runtime secret for this environment with no tracked credential or GitHub destination.' });
+            message: 'Select a delegated runtime secret for this environment with no GitHub destination.' });
         }
       }
       if (env.turnstile.existingWidget && Object.entries(spec.environments).some(([name, other]) =>
@@ -2706,30 +2723,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     });
   }
   for (const [key, secret] of Object.entries(spec.secrets)) {
-    const descriptor = secret.credential;
-    if (descriptor?.runtimeConsumers) {
-      const coordinates = new Set<string>();
-      for (const [index, consumer] of descriptor.runtimeConsumers.entries()) {
-        const target = spec.secrets[consumer.variable];
-        const coordinate = JSON.stringify([consumer.environment, consumer.service, consumer.variable]);
-        if (!spec.environments[consumer.environment]?.services[consumer.service]
-          || target?.credential?.role !== descriptor.role
-          || !target.environments.includes(consumer.environment)
-          || consumer.format === 'database-url' && descriptor.kind !== 'database-password'
-          || coordinates.has(coordinate)) {
-          ctx.addIssue({ code: z.ZodIssueCode.custom,
-            message: 'Credential consumers require unique declared environment/service/alias coordinates for this role; database-url format requires a database-password role.',
-            path: ['secrets', key, 'credential', 'runtimeConsumers', index] });
-        }
-        coordinates.add(coordinate);
-      }
-      for (const environmentName of secret.environments) {
-        if (!descriptor.runtimeConsumers.some(consumer => consumer.environment === environmentName && consumer.variable === key)) {
-          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Every declared runtime alias/environment needs an explicit consumer when runtimeConsumers is selected.',
-            path: ['secrets', key, 'credential', 'runtimeConsumers'] });
-        }
-      }
-    }
     if (isReservedRuntimeEnvKey(key) && secret.environments.length > 0) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: RESERVED_RUNTIME_ENV_ERROR, path: ['secrets', key, 'environments'] });
     }
@@ -2738,10 +2731,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       : 'Hypervibe-owned secret';
     const seen = new Set<string>();
     if (secret.services) {
-      if (secret.credential) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['secrets', key, 'services'],
-          message: `${secretKind} "${key}" cannot combine services with credential tracking; a tracked credential is not limited to named services yet` });
-      }
       for (const environmentName of new Set(secret.environments)) {
         const environment = spec.environments[environmentName];
         if (!environment) continue;
@@ -2881,10 +2870,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           : []),
         ...Object.values(stripe?.webhooks ?? {}).map((webhook) => webhook.envVar),
       ]);
-      const trackedWebhook = secret.ownership === 'delegated' && secret.credential?.kind === 'stripe-webhook'
-        && secret.credential.stripeWebhook?.environment === environmentName
-        && stripe?.webhooks?.[secret.credential.stripeWebhook.webhook]?.envVar === key;
-      if (stripeManagedKeys.has(key) && !trackedWebhook) {
+      if (stripeManagedKeys.has(key)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `${secretKind} "${key}" cannot also be managed by Stripe environment sync in "${environmentName}"`,

@@ -28,7 +28,7 @@ function destinationProblem({ spec, environmentName }: RecaptchaDeliveryTarget, 
   for (const key of [slots.siteKeySlot, slots.legacySecretSlot]) {
     const slot = spec.secrets[key];
     if (!slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
-      || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length
+      || slot.githubActions?.repository || slot.githubActions?.environments.length
       || isReservedRuntimeEnvKey(key) || isBuildTokenKey(key) || !recaptchaSlotAvailable(env, key, managed)
       || env.removeEnvVars?.includes(key) || Object.hasOwn(env.envVars ?? {}, key) || Object.values(env.services).some(service => service.removeEnvVars?.includes(key))) {
       return `Both destinations must be delegated runtime settings for this environment and available for ${issuer}.`;

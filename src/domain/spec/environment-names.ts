@@ -19,8 +19,7 @@ const coordinates = [
   'environments.*.deploy.promoteFrom', 'environments.*.ios.release.promoteFrom',
   'environments.*.database.hostEnvironment', 'environments.*.domainTarget.environment',
   'environments.*.dataMigration.fromEnvironment', 'environments.*.edgeDomain.fromEnvironment',
-  'secrets.*.environments.*', 'secrets.*.credential.database.environment', 'secrets.*.credential.stripeWebhook.environment',
-  'secrets.*.credential.runtimeConsumers.*.environment', 'secrets.*.credential.containerPull.*.environment', 'secrets.*.credential.verification.*.environment',
+  'secrets.*.environments.*',
 ].map(path => path.split('.'));
 
 export function mapSpecEnvironmentNames(document: Record<string, unknown>, map: (name: string) => string): Record<string, unknown> {

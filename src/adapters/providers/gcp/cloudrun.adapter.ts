@@ -1,5 +1,4 @@
 import { googleTokenError } from './google-key-rejection.js';
-import { createCloudRunRegistryCredentialLifecycle } from './cloudrun-registry-credential.js';
 import { readGcpProjectNumber } from './gcp-data.client.js';
 import { z } from 'zod';
 import type {
@@ -381,15 +380,6 @@ export class CloudRunAdapter implements
   IProviderDeploymentsAdapter,
   IProviderEnvironmentVariablesAdapter {
   readonly name = 'cloudrun';
-  readonly registryCredentialLifecycle = createCloudRunRegistryCredentialLifecycle(async (environment, service) => {
-    if (!this.credentials) throw new Error();
-    const binding = parseHostingBindings(environment); const workload = binding.services?.[service];
-    if (binding.provider !== this.name || binding.projectId !== this.credentials.projectId || binding.environmentId !== this.credentials.region || !workload) throw new Error();
-    const id = workload.jobName ?? workload.serviceId;
-    if (!id || !/^[a-z][a-z0-9-]*$/.test(id)) throw new Error();
-    const name = `projects/${this.credentials.projectId}/locations/${this.credentials.region}/${workload.jobName ? 'jobs' : 'services'}/${id}`;
-    return { name, projectId: this.credentials.projectId, environmentId: this.credentials.region, resourceUid: workload.resourceUid };
-  }, () => this.getAccessToken());
 
   readonly capabilities: ProviderCapabilities = {
     supportedBuilders: ['dockerfile'],

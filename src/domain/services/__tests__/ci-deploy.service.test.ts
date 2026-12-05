@@ -52,8 +52,6 @@ import {
   MATCH_SIGNING_REQUIRED_SECRETS,
 } from '../ios-release-workflow.service.js';
 import type { PlanAction } from '../../plan/plan.types.js';
-import { RunRepository } from '../../../adapters/db/repositories/run.repository.js';
-import { credentialActionId, type CredentialTarget } from '../../plan/credential-plan.contract.js';
 
 // Synthetic hosting isolates orchestration safety from removed cloud resource CRUD.
 const fixtureHostingMetadata = providerRegistry.getMetadata('railway')!;
@@ -606,32 +604,6 @@ describe('ci-deploy.service', () => {
       vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue({ sha: 'previous', content: previous.content });
       await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
       expect(createPull.mock.calls[0]?.[2].body).toContain('pushing code will no longer deploy to “production”');
-    });
-
-    it('preserves the accepted role input instead of restoring an older connection token', async () => {
-      const { project, envRepo, environmentId } = seedProjectWithSpec();
-      seedVerifiedConnections();
-      const descriptor = { role: 'package-downloads', label: 'Package downloads', purpose: 'Read application images', kind: 'opaque', source: 'env:NEXT_UNACCEPTED_CANDIDATE' };
-      const store = new SpecStore();
-      store.replace(project, { ...store.get(project)!.spec, github: { repository: 'davejohnson/billforge', canonicalEnvironment: 'production' }, secrets: {
-        IMAGE_REGISTRY_TOKEN: { ownership: 'delegated', principal: 'user:owner', environments: [], githubActions: { environments: ['production'] }, credential: descriptor },
-      } });
-      const target: CredentialTarget = { kind: 'github', provider: 'github', environment: 'production', environmentId, repository: 'davejohnson/billforge', scope: 'production', scopeId: 17, key: 'IMAGE_REGISTRY_TOKEN' };
-      const runs = new RunRepository();
-      const accepted = runs.create({ projectId: project.id, environmentId, type: 'plan', plan: { overrides: { delegatedSecretVarsEncrypted: getSecretStore().encryptObject({ value: 'replacement-accepted-token', descriptor, reviewedActions: [{ metadata: { target } }] }) } } });
-      runs.updateStatus(accepted.id, 'succeeded');
-      envRepo.updatePlatformBindings(environmentId, { credentialUpdates: { 'package-downloads': { state: 'accepted', planId: accepted.id, descriptor, completed: [credentialActionId('package-downloads', target)] } } });
-      const workflow = expectedWorkflow(project);
-      const binding = syncedBinding(project, workflow.content);
-      binding.syncedEnvironmentSecretHashes.IMAGE_REGISTRY_TOKEN = sha256('superseded-sync-record');
-      acceptWorkflow(project, envRepo, environmentId, workflow, { binding });
-      const plan = await planGitHubActionsDeploy({ project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) });
-      mockVerifiedGitHub();
-      const write = vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentSecret').mockResolvedValue();
-      const applied = await applyGitHubActionsDeploy({ project, environmentName: 'production', environmentSpec, action: plan.action!, authority: 'secret-sync' });
-      expect(applied).toMatchObject({ success: true });
-      expect(write).toHaveBeenCalledWith('davejohnson', 'billforge', 'production', 'IMAGE_REGISTRY_TOKEN', 'replacement-accepted-token');
-      expect(write.mock.calls.some(call => call[4] === 'pkg-token')).toBe(false);
     });
 
     it('returns no action when the environment does not use GitHub Actions deploys', async () => {

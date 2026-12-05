@@ -1,6 +1,5 @@
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
-import { createRailwayRegistryCredentialLifecycle } from './railway-registry-credential.js';
 import { railwayDeploySource } from './railway-deploy-source.js';
 import {
   observeRailwayNativeRelease, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy, verifyRailwayNativeCommitTarget,
@@ -282,7 +281,6 @@ export class RailwayAdapter implements
   IProviderBuildLogsAdapter,
   IProviderEnvironmentVariablesAdapter {
   readonly name = 'railway';
-  readonly registryCredentialLifecycle = createRailwayRegistryCredentialLifecycle(() => this.client);
   readonly privateMigrationSourceInspection = {
     programHash: railwayInspectionProgramHash,
     ...createRailwayVersionInspection(() => this.client, target => this.resolveBackupVolume(target),

@@ -163,11 +163,8 @@ that environment qualify; a key an outside service issued is read from that
 service. Do not widen this to other secrets, to command output or to injecting
 values into commands an agent runs.
 
-Keep inventory read-only and distinguish value acceptance, deployment activation,
-old-instance retirement, credential authentication and application operation.
-The [credential lifecycle](../credential-lifecycle.md) and
-[scoped secret updates](../scoped-secret-updates.md) define the existing review,
-retry and rollout contracts. [Owner requests](../cloud-credential-requests.md)
+[Scoped secret updates](../scoped-secret-updates.md) define the existing
+secret-only review and rollout contract. [Owner requests](../cloud-credential-requests.md)
 and [one-time import](../cloud-secret-import.md) have separate invitation, import
 and apply authority.
 

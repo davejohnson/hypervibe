@@ -3,7 +3,6 @@ import { SpecStore } from '../spec/spec.store.js';
 import { removedPushDeployNotice } from './workflow-deploy-notice.js';
 import { pendingCredentialOperations } from './runtime-rollout.service.js';
 import { prepareGitHubCredentialRollout, observeGitHubCredentialRollout } from '../../adapters/providers/github/github-credential-activation.js';
-import { acceptedCredentialCiInputs } from './accepted-credential-inputs.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { githubPackagePullSetup, githubPackagePullSource } from '../../adapters/providers/github/package-pull.js';
@@ -620,14 +619,6 @@ async function resolveManagedWorkflowSecrets(params: {
       params.environmentName
     );
     if (databaseUrlSecret) availableSecrets.push(databaseUrlSecret);
-  }
-  // An explicit accepted role owns these exact destinations. Future CI sync
-  // must not restore an older connection value or pick up a local file edit.
-  for (const tracked of acceptedCredentialCiInputs(params.project, params.repository, params.environmentName)) {
-    if (!params.workflow.requiredSecrets.includes(tracked.name)) continue;
-    availableSecrets = availableSecrets.filter(secret => secret.name !== tracked.name);
-    if (tracked.value !== undefined) availableSecrets.push({ name: tracked.name, value: tracked.value });
-    else providerError = 'A declared credential role has not completed reviewed synchronization. Recover its credential plan before CI synchronization.';
   }
   const availableSecretNames = availableSecrets.map((secret) => secret.name);
   const appStore = appStoreSecretsForGitHubActions(params.environmentSpec);

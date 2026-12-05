@@ -8,7 +8,6 @@ import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../se
 import { productionSourceSchema } from '../../lib/production-source.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
-import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
 import { isDeepStrictEqual } from 'node:util';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
 import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
@@ -232,7 +231,6 @@ export const planRunDocumentSchema = z.object({
     'full',
     'repository',
     'secrets',
-    'credentials',
     'api-policy',
     'retained-cleanup',
     'pause-autodeploy',
@@ -527,18 +525,6 @@ export const planRunDocumentSchema = z.object({
   }
   if (document.actions.some((action) => engineSegmentOf(action) || engineOperations.includes(String(action.metadata?.operation)))) {
     ctx.addIssue({ code: 'custom', message: 'Infrastructure-engine actions require their isolated stage.' });
-  }
-  if (document.scope === 'credentials') {
-    if (!document.actions.length || document.actions.some(a => !isCredentialAction(a))
-      || new Set(document.actions.map(a => a.id)).size !== document.actions.length
-      || !document.overrides?.delegatedSecretVarsEncrypted
-      || Object.keys(document.overrides).some(k => k !== 'delegatedSecretVarsEncrypted')
-      || !document.lockEnvironmentIds?.length || document.observedFingerprint !== null
-      || document.sourceCommitSha || document.integrationFingerprints || document.inputRequired?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Credential plans contain only reviewed credential actions, exact environment locks and one encrypted replacement.' });
-    }
-  } else if (document.actions.some(a => a.metadata?.operation === CREDENTIAL_OPERATION)) {
-    ctx.addIssue({ code: 'custom', message: 'Credential updates require their isolated scope.' });
   }
   if (document.scope === 'secrets') {
     const keys = document.overrides?.delegatedSecretKeys ?? [];

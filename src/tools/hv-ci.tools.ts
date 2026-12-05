@@ -23,7 +23,6 @@ import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 import type { CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
-import { pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
 
 type ConnectedGitHubAdapter = Extract<
   ReturnType<typeof getGitHubAdapter>,
@@ -581,8 +580,6 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
     },
     wrapCommandHandler(async ({ project: projectRef, repo: repoOverride, definition, workflow, ref, sha, inputs }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
-      const pending = pendingCredentialUpdate(project.id);
-      if (pending) throw new HvError('VALIDATION', `Credential synchronization is incomplete. Resume hv_apply planId="${pending}" before dispatching deployment.`);
       if (definition && workflow && definition !== workflow) {
         throw new HvError('VALIDATION', 'definition and workflow select different CI definitions.', {
           details: { definition, workflow },

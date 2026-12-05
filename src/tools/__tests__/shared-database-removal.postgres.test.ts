@@ -320,7 +320,7 @@ describe.runIf(major >= 15)('removing the app\'s shared database server with hv_
   });
 
   it('is its own scope and intent, and takes nothing else', async () => {
-    for (const input of [{ scope: 'shared-database' }, { intent: 'remove' }, { scope: 'credentials', intent: 'remove' }, { scope: 'shared-database', intent: 'rotate' }]) {
+    for (const input of [{ scope: 'shared-database' }, { intent: 'remove' }, { scope: 'full', intent: 'remove' }]) {
       const result = await registry.execute('hv_plan', { project: NAME, ...input }) as { ok: boolean; error?: { message?: string } };
       expect(result.ok).toBe(false);
       expect(result.error?.message).toMatch(/scope="shared-database" together with intent="remove"/);

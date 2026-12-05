@@ -488,13 +488,11 @@ or administrative SQL login does not verify application credentials, deployment
 provenance or operation. This exception authorizes no SQL mutations, credential
 rotation, deployment or other infrastructure changes.
 
-Password rotation requires the dedicated reviewed database credential lifecycle
-through `hv_spec`, `hv_plan scope="credentials"`, and exact confirmed `hv_apply`
-actions. Updating an initialization variable alone does not change the actual
-database password. Resume an uncertain attempt with its retained plan and same
-encrypted replacement; do not generate another password or bypass an unsupported
-native capability. Production diagnosis does not authorize rotation, deployment,
-new access paths, session termination or data changes.
+For OpenTofu-managed environments (GCP, AWS, Azure), rotate database passwords
+by incrementing `database.passwordGeneration` in `hv_spec` or running
+`hv_secrets action="rotate"`. Updating an initialization variable alone does not
+change an existing database password. Production diagnosis does not authorize
+rotation, deployment, new access paths, session termination or data changes.
 
 ## Operational tasks and recovery
 

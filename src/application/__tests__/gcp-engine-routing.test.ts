@@ -176,21 +176,6 @@ describe('GCP engine public routing', () => {
     expect(f.infrastructure).not.toHaveBeenCalled();
   });
 
-  it('routes exact credential operations to their scoped planner without admitting infrastructure', async () => {
-    const f = fixture('cloudrun');
-    const withUnsupportedFutureIntent = projectSpecSchema.parse({ ...f.spec, environments: { staging: {
-      ...f.spec.environments.staging, email: { enabled: true },
-    } } });
-    new ProjectSpecRepository().insert(f.project.id, 1, withUnsupportedFutureIntent);
-    const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'credentials',
-      credential: 'database-login', intent: 'rotate' });
-    expect(result).toMatchObject({ ok: false, error: { message: 'LEGACY_PLANNER_REACHED' } });
-    expect(f.plan).toHaveBeenCalledWith(expect.objectContaining({ id: f.project.id }), 'staging',
-      { scope: 'credentials', credential: 'database-login', intent: 'rotate' });
-    expect(f.infrastructure).not.toHaveBeenCalled();
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
   it('rejects infrastructure actions relabeled as a credential plan before any executor', async () => {
     const f = fixture('cloudrun');
     const environment = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });

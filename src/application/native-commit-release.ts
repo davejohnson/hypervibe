@@ -1,7 +1,6 @@
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings, type NativeCommitReleaseRequest, type NativeCommitReleaseResult } from '../domain/ports/hosting.port.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
-import { pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -22,8 +21,6 @@ export async function releaseNativeServices(ctx: CommandContext, params: {
   const names = [...new Set(params.services?.length ? params.services : Object.keys(env.services))];
   const readSource = () => readNativeReleaseSource(project, spec, environment.name, params.checkout);
   const safetyIssue = (current: Environment) => {
-    const pending = pendingCredentialUpdate(project.id);
-    if (pending) return `Finish the credential update with hv_apply planId="${pending}" before deploying.`;
     if (env.maintenance?.enabled || parseEnvironmentMaintenanceBinding(current)?.state) return 'Finish maintenance for this environment before deploying.';
   };
   const issue = safetyIssue(environment);
