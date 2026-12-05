@@ -4,8 +4,6 @@ import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs';
 import path from 'path';
 import { execFileSync } from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
-import { serviceInstanceIntentsSchema } from '../ports/service-instance.port.js';
-import { serviceInstanceHistory, serviceInstanceIntentFingerprint } from '../services/service-instance-recovery.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { bucketArchiveBindings, mergeBucketArchiveBindings } from './bucket-archive-bindings.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
@@ -192,25 +190,7 @@ export function mergeRepoPlatformBindings(
     }
   }
   const merged: Record<string, unknown> = { ...existing, ...repoBindings };
-  const localInstances = serviceInstanceIntentsSchema.parse(existing.serviceInstanceCreates ?? {});
-  const incomingInstances = serviceInstanceIntentsSchema.parse(repoBindings.serviceInstanceCreates ?? {});
-  for (const [name, intent] of Object.entries(incomingInstances)) {
-    const local = localInstances[name];
-    const identity = (value: typeof intent) => {
-      const { workflowId: _workflow, completed: _done, recoveryApproval: _approval, ...base } = value; return base;
-    };
-    if (intent.recoveryApproval && (!local?.recoveryApproval || canonicalJsonSha256(intent.recoveryApproval) !== canonicalJsonSha256(local.recoveryApproval)))
-      throw new Error('Repository data cannot introduce or change a private service instance recovery approval.');
-    if (local && (canonicalJsonSha256(identity(local)) !== canonicalJsonSha256(identity(intent))
-      || local.workflowId && intent.workflowId && local.workflowId !== intent.workflowId)
-      || intent.completed && !local?.completed)
-      throw new Error('Conflicting service instance recovery cannot replace accepted intent.');
-    if (local && !local.workflowId && intent.workflowId) localInstances[name] = { ...local, workflowId:intent.workflowId };
-  }
-  if (Object.keys(localInstances).length || Object.keys(incomingInstances).length)
-    merged.serviceInstanceCreates = { ...incomingInstances, ...localInstances };
   for (const [key, repoValue] of Object.entries(repoBindings)) {
-    if (key === 'serviceInstanceCreates') continue;
     if (key === 'serviceVolumes' && existing[key] !== undefined) {
       const retained = { ...incomingVolumes, ...localVolumes };
       for (const [name, next] of Object.entries(incomingVolumes)) {
@@ -249,54 +229,6 @@ export function mergeRepoPlatformBindings(
     merged.bucketArchives = mergeBucketArchiveBindings(existing.bucketArchives, repoBindings.bucketArchives);
   }
   retainDomainRecovery(existing, repoBindings, merged);
-  // The repository can still hold the pre-dispatch marker after a failed
-  // export. Only an exact, privately archived attempt with active local replacement
-  // intent and no new local recovery is suppressed; different
-  // or newly introduced recovery remains active and vetoes later writes.
-  const history = serviceInstanceHistory(existing.serviceInstanceCreateHistory);
-  const recoveries = asRecord(merged.serviceCreateRecovery);
-  if (recoveries) {
-    const retained = { ...recoveries };
-    for (const entry of history) {
-      const {record} = entry;
-      const name = record.serviceName;
-      const intent = localInstances[name];
-      const sameTarget = intent && canonicalJsonSha256(intent.target) === canonicalJsonSha256(record.target)
-        && intent.provider === record.marker.provider;
-      // An authoritative local marker remains active even if its bytes match.
-      if (asRecord(existing.serviceCreateRecovery)?.[name] !== undefined) continue;
-      if (retained[name] === undefined || canonicalJsonSha256(retained[name]) !== entry.digest) continue;
-      if (sameTarget && intent.priorCreateRecoverySha256 === entry.digest) {
-        if (intent.recoveryApproval && !history.some(receipt => receipt.record.disposition === 'operator-confirmed-unresolved-rearchive'
-          && receipt.record.serviceName === name && canonicalJsonSha256(receipt.record.target) === canonicalJsonSha256(intent.target)
-          && canonicalJsonSha256(receipt.record.approval) === canonicalJsonSha256(intent.recoveryApproval)
-          && intent.recoveryApproval!.intentSha256 === serviceInstanceIntentFingerprint(intent)))
-          throw new Error('Private service instance recovery approval could not be verified.');
-        delete retained[name];
-      } else if (record.disposition === 'operator-confirmed-unresolved-rearchive') {
-        // Completed recovery is a local receipt, not authority to import or
-        // erase a later unresolved attempt. Reject a stale file explicitly.
-        throw new Error('Repository recovery marker conflicts with a completed private instance recovery; refresh the accepted bindings export.');
-      }
-    }
-    merged.serviceCreateRecovery = retained;
-  }
-  // A completed local receipt remains authoritative until its export succeeds.
-  // Stale files cannot erase or redirect the service ID committed with it.
-  for (const [name, intent] of Object.entries(localInstances)) {
-    if (!intent.completed) continue;
-    if (intent.recoveryApproval && !history.some(entry => entry.record.disposition === 'operator-confirmed-unresolved-rearchive'
-      && entry.record.serviceName === name && canonicalJsonSha256(entry.record.target) === canonicalJsonSha256(intent.target)
-      && canonicalJsonSha256(entry.record.approval) === canonicalJsonSha256(intent.recoveryApproval)
-      && intent.recoveryApproval!.intentSha256 === serviceInstanceIntentFingerprint(intent)))
-      throw new Error('Private service instance recovery approval could not be verified.');
-    const localService = asRecord(asRecord(existing.services)?.[name]);
-    const incomingService = asRecord(asRecord(repoBindings.services)?.[name]);
-    if (localService?.serviceId !== intent.target.serviceId
-      || incomingService?.serviceId && incomingService.serviceId !== intent.target.serviceId)
-      throw new Error('Conflicting completed service instance identity.');
-    merged.services = { ...asRecord(merged.services), [name]:localService };
-  }
   const released = asRecord(existing.edgeDomainReleased);
   if (typeof released?.hostname === 'string') {
     // Export can lag the atomic move. Keep a stale source checkout from reclaiming the target's live hostname or DNS state.
@@ -413,8 +345,6 @@ function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, 
   const sanitized = sanitize(raw) as Record<string, unknown>;
   if (raw.bucketArchives !== undefined) sanitized.bucketArchives = bucketArchiveBindings.parse(raw.bucketArchives);
   if (raw.projectState !== undefined) sanitized.projectState = projectStateBindingSchema.parse(raw.projectState);
-  if (raw.serviceInstanceCreates !== undefined) sanitized.serviceInstanceCreates = Object.fromEntries(
-    Object.entries(serviceInstanceIntentsSchema.parse(raw.serviceInstanceCreates)).filter(([, intent]) => intent.completed !== true));
   if (raw.recoveryDatabases !== undefined) sanitized.recoveryDatabases = recoveryDatabaseBindings(raw.recoveryDatabases);
   if (raw.serviceVolumes !== undefined) {
     const serviceVolumes = parseServiceVolumeBindings({ platformBindings: raw });

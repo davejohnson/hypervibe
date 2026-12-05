@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { serviceInstanceIntentsSchema } from './service-instance.port.js';
 import { dnsSpecSchema } from '../spec/dns.schema.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Service } from '../entities/service.entity.js';
@@ -320,7 +319,6 @@ export const hostingBindingsSchema = z.object({
   providerScope: retainedProviderScopeSchema.optional(),
   services: hostingServicesSchema.optional(),
   serviceCreateRecovery: serviceCreateRecoveryMapSchema.optional(),
-  serviceInstanceCreates: serviceInstanceIntentsSchema.optional(),
   previousDatabase: previousDatabaseSchema.optional(),
   previousCache: previousCacheSchema.optional(),
   domainDns: z.object({
@@ -393,7 +391,6 @@ export interface NativeCommitReleaseResult {
  */
 export interface IHostingAdapter {
   readonly privateMigrationSourceInspection?: import('../plan/migration-version.contract.js').PrivateMigrationSourceInspection;
-  readonly serviceInstances?: import('./service-instance.port.js').IServiceInstances;
   readonly serviceVolumes?: import('./service-volume.port.js').IServiceVolumes;
   readonly name: string;
 

@@ -2,7 +2,6 @@ import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repos
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
-import { planServiceInstances } from '../services/service-instance.service.js';
 import { pendingRepositoryVariableEnvironment, planRepositoryVariables } from '../services/repository-variables.service.js';
 import { credentialSourceInputKeys } from '../services/accepted-credential-inputs.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
@@ -2393,7 +2392,6 @@ export class PlanService {
       ...diff.actions,
       ...maintenance.actions,
     ];
-    await planServiceInstances({ project: projectForPlan, environment, actions });
     if (databaseResilience.actions.length > 0) {
       const firstServiceIndex = actions.findIndex((action) => action.resource.kind === 'service');
       if (firstServiceIndex === -1) actions.push(...databaseResilience.actions);
@@ -2683,9 +2681,7 @@ export class PlanService {
           && action.verified && !action.metadata?.blockedReason)
       : [];
     const namespaceBindingStage = namespacePrerequisites.length > 0;
-    const serviceInstancePrerequisites = actions.filter(action => ['serviceInstanceCreate','serviceInstanceFinalize','serviceInstanceFinalizeRecovery'].includes(String(action.metadata?.operation)));
-    const instanceIdentityStage = serviceInstancePrerequisites.length > 0;
-    const ciBindingPrerequisites = namespaceBindingStage ? namespacePrerequisites : instanceIdentityStage ? serviceInstancePrerequisites : managedCiEnabled || volumeIdentityStage
+    const ciBindingPrerequisites = namespaceBindingStage ? namespacePrerequisites : managedCiEnabled || volumeIdentityStage
       ? ciProjectBootstrapStage ? [projectAction!] : actions.filter(action => isManagedCiBindingRoot(action)
         && !(pendingVolumes && action.metadata?.workloadCreateRequired === true))
       : [];
@@ -3159,15 +3155,15 @@ export class PlanService {
       // no application code runs until a later, separately reviewed full plan.
       // Keep runtime input requirements on that later plan, not this empty
       // identity stage. Ordinary managed-CI bindings still require their inputs.
-      : ciBindingStageActive && (volumeIdentityStage || instanceIdentityStage)
+      : ciBindingStageActive && volumeIdentityStage
         ? []
       : ciBindingStageActive
         ? ciBindingInputRequired
         : secretInputRequired;
-    const planOverrides = databaseBindingStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive || instanceIdentityStage ? undefined : overrides;
+    const planOverrides = databaseBindingStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive ? undefined : overrides;
     const persistedScope = databaseBindingStageActive ? 'database-bindings' as const
       : ciBindingStageActive
-      ? ((volumeIdentityStage || namespaceBindingStage || instanceIdentityStage) && !managedCiEnabled ? 'hosting-bindings' as const : 'managed-ci-bindings' as const)
+      ? ((volumeIdentityStage || namespaceBindingStage) && !managedCiEnabled ? 'hosting-bindings' as const : 'managed-ci-bindings' as const)
       : ciWorkflowPublicationStageActive
         ? 'managed-ci-publication' as const
         : volumeStageActive ? 'service-volumes' as const : 'full' as const;
@@ -3194,7 +3190,7 @@ export class PlanService {
       environmentName,
       specRevision: specResult.revision,
       ...(!databaseBindingStageActive && sourceCommitSha ? { sourceCommitSha } : {}),
-      observedFingerprint: instanceIdentityStage || databaseBindingStageActive || ciWorkflowPublicationStageActive
+      observedFingerprint: databaseBindingStageActive || ciWorkflowPublicationStageActive
         ? null
         : observed ? fingerprintObservedState(observed) : null,
       ...(dataMigration.pending && sourceEnvironment

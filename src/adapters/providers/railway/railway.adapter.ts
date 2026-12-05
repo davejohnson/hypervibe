@@ -10,7 +10,6 @@ import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js
 import { randomBytes } from 'crypto';
 import { z } from 'zod';
 import { resourceName } from '../../../domain/services/resource-names.js';
-import { railwayServiceInstances } from './railway-service-instance.js';
 import { parseGitHubRepoFromRemote } from '../../../lib/git-remote.js';
 import type {
   IProviderAdapter,
@@ -327,8 +326,6 @@ export class RailwayAdapter implements
   private client: GraphQLClient | null = null;
   private credentials: RailwayCredentials | null = null;
   private resolvedWorkspaceId: string | null | undefined;
-
-  readonly serviceInstances = railwayServiceInstances(() => this.client);
 
   readonly observeDatabaseRecoverySource = async ({ target, externalId }: { target: RailwayVolumeTarget; externalId?: string }) => {
     const volume = await this.resolveBackupVolume(target, externalId);
