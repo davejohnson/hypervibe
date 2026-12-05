@@ -156,11 +156,10 @@ it('refuses a saved AWS plan for a different approved account or region', async 
   expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: scope.region } }, scope)).not.toThrow();
 });
 
-it('requires runtime cache evidence for the fixture that provisions Redis', () => {
-  const body = { service: 'hypervibe-provider-conformance', revision: 'create', database: true, worker: true, storage: true, scheduled: true, onDemand: true };
-  expect(engineFixtureResponseProblem(200, body, 'create', undefined, true)).toContain('cache miss');
-  expect(engineFixtureResponseProblem(200, { ...body, cache: true }, 'create', undefined, true)).toBeUndefined();
-  expect(engineFixtureResponseProblem(200, body, 'create')).toBeUndefined();
+it('uses the same cache-free fixture on all three clouds', () => {
+  for (const cloud of ['gcp', 'aws', 'azure'] as const) {
+    expect(engineFixtureEnvironment(cloud, 'create', 'test-region')).not.toHaveProperty('cache');
+  }
 });
 
 describe('web start command checks', () => {
@@ -189,6 +188,21 @@ describe('Google Cloud fixture readers', () => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'fixture', environments: {
       one: engineFixtureEnvironment('gcp', 'create', 'us-central1'), two: engineFixtureSiblingEnvironment('gcp') } });
     expect(spec.environments.one).toMatchObject({ hosting: { provider: 'cloudrun', region: 'us-central1' }, database: { provider: 'cloudsql' }, storage: { files: { provider: 'gcs' } } });
+  });
+
+  it('reads Redis inventory only when cleaning up a fixture that included a cache', async () => {
+    const original = globalThis.fetch;
+    const hosts: string[] = [];
+    globalThis.fetch = (async (target: string | URL) => {
+      const host = new URL(target).hostname;
+      hosts.push(host);
+      return Response.json(host === 'redis.googleapis.com' ? { instances: [{ name: 'older-fixture-cache' }] } : {});
+    }) as typeof fetch;
+    try {
+      expect(await readGcpInventory(access)).toEqual([]);
+      expect(hosts).not.toContain('redis.googleapis.com');
+      expect(await readGcpInventory(access, true)).toMatchObject([{ type: 'cache', id: 'older-fixture-cache' }]);
+    } finally { globalThis.fetch = original; }
   });
 
   it('reports any network allowed to connect, on either environment, and refuses an unreadable or missing answer', async () => {

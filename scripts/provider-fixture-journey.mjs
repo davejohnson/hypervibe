@@ -38,7 +38,7 @@ export function runJourney({ targets, mode, cleanupOnly, resultFile, commit, sou
     const result = run(target);
     const evidence = readEvidence(workspace, profile, project);
     const checks = mode === 'preview' && !cleanupOnly ? {} : Object.fromEntries(
-      Object.entries(evidence?.checks ?? {}).filter(([key, value]) => (requiredChecks.includes(key) || ['webCommand', 'cache'].includes(key)) && typeof value === 'boolean'));
+      Object.entries(evidence?.checks ?? {}).filter(([key, value]) => (requiredChecks.includes(key) || key === 'webCommand') && typeof value === 'boolean'));
     const releaseCommits = Object.fromEntries(Object.entries(evidence?.releaseCommits ?? {}).filter(([key, value]) =>
       ['create', 'update'].includes(key) && typeof value === 'string' && /^[0-9a-f]{40}$/.test(value)));
     let outcome = 'failed';
@@ -48,7 +48,7 @@ export function runJourney({ targets, mode, cleanupOnly, resultFile, commit, sou
       if (evidence?.phase === 'cleaned' && checks.absent) outcome = 'cleaned';
     } else if (mode === 'preview') {
       outcome = 'previewed';
-    } else if (evidence?.phase === 'cleaned' && requiredChecks.every(key => checks[key] === true) && (cloud !== 'gcp' || checks.cache)) {
+    } else if (evidence?.phase === 'cleaned' && requiredChecks.every(key => checks[key] === true)) {
       outcome = 'passed';
     }
     report.clouds[cloud] = { status: outcome, checks,

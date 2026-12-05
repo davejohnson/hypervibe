@@ -216,7 +216,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       const tokens = azure ? new AzureTokens(azure) : undefined;
       const inventoryNow = async (): Promise<NativeFixtureResource[]> => {
         if (azure) return readAzureInventory(tokens!, azure.subscriptionId, azure.resourceGroup);
-        if (google) return readGcpInventory(google);
+        if (google) return readGcpInventory(google, includeLegacyCache);
         const auth = await awsEngineAuthentication(aws!); // One-hour role credentials; taken fresh for each read.
         return readAwsInventory({ region: effectiveRegion, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } });
       };
@@ -242,6 +242,10 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       const journal: FixtureJournal = existingJournal ?? { version: 1, profile: profile.id, project: projectName, environment: environmentName, phase: 'prepared', resources: [],
         checks: { created: false, noop: false, updated: false, absent: false } };
       if (journal.profile !== profile.id || journal.project !== projectName) throw new Error('The fixture journal identifies a different target.');
+      const repoSpecFile = path.join(workspace, '.hypervibe', 'spec.json');
+      // An interrupted older fixture can still own a cache, even if its inventory was not saved.
+      const includeLegacyCache = Boolean(google && cleanupOnly && (journal.resources.some(resource => resource.type === 'cache')
+        || (existsSync(repoSpecFile) && JSON.parse(readFileSync(repoSpecFile, 'utf8')).environments?.[environmentName]?.cache)));
       const save = (value: FixtureJournal) => saveFixtureJournal(journalFile, value);
       save(journal);
       // What the account held before this fixture; written once, before the first change, and kept for cleanup.
@@ -252,7 +256,6 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       const baseline = JSON.parse(readFileSync(baselineFile, 'utf8')) as string[];
       const inventory = async () => sinceBaseline(await inventoryNow(), baseline);
 
-      const repoSpecFile = path.join(workspace, '.hypervibe', 'spec.json');
       const cli = fixtureCli(workspace, dataDir);
       if (!existsSync(path.join(workspace, '.git'))) {
         cpSync(path.join(import.meta.dirname, 'fixture-database'), workspace, { recursive: true });
@@ -385,10 +388,10 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         await assertWebAnswer(siblingName, engineFixtureSiblingResponseProblem);
         // One database server or cluster still: `exposure` refuses any other count.
         if ((await exposure(await inventory())).problems.length) throw new Error('The database is exposed after a second environment joined.');
-        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create', undefined, cloud === 'gcp'));
+        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
         await assertUnchanged(environmentName);
         await tearDown(siblingName);
-        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create', undefined, cloud === 'gcp'));
+        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
         await assertUnchanged(environmentName);
         journal.checks.sibling = true; save(journal);
       };
@@ -471,11 +474,10 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           await settle();
         },
         verifyRunning: async (revision) => {
-          await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, revision, imageStart, cloud === 'gcp'));
+          await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, revision, imageStart));
           const origin = webOrigin(environmentName);
           const proof = await readReleaseProof(origin, releaseMarker(revision), originalRelease);
           if (revision === 'create') originalRelease = proof;
-          if (cloud === 'gcp') journal.checks.cache = true;
           journal.releaseCommits = { ...journal.releaseCommits, [revision]: (await git(['rev-parse', 'HEAD'])).trim() };
           save(journal);
           // After the start command is dropped the image's own startup is back, and nothing is left to change.
