@@ -624,7 +624,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     const prepared = await prepareMigrationBuckets(params.project, sourceEnvironment, buckets);
     if (!prepared.prepared) return { status: 'blocked', message: prepared.blocked };
     const result = await verifyMigratedCopy({ transfer, buckets: prepared.prepared, project: params.project, from: params.from, to: params.to, sourceEnvironment,
-      includeDatabase: !!sourceSpec.database, database: gcpDatabaseLocation(context.gcpProjectId, environment().platformBindings.engine as EngineBinding), copiedAt: copy.copiedAt });
+      includeDatabase: !!sourceSpec.database, database: gcpDatabaseLocation(context.gcpProjectId, environment().platformBindings.engine as EngineBinding), copiedAt: copy.copiedAt,
+      targetMajor: knownTargetMajor(spec.environments[params.to]!) ?? unrecordedCloudSqlMajor });
     if (!sameAttempt(copy)) return supersededResult;
     const change = selectionProblem();
     return change ? { status: 'blocked', message: change } : result;
@@ -1258,6 +1259,8 @@ async function verifyMigratedCopy(params: {
   transfer: TransferContext; project: Project; from: string; to: string; sourceEnvironment: Environment;
   buckets: NonNullable<Awaited<ReturnType<typeof prepareMigrationBuckets>>['prepared']>;
   includeDatabase: boolean; database?: GcpDatabaseLocation; copiedAt?: string;
+  /** The new database's PostgreSQL version. The check reads both databases with its tools: it is the same as the source or newer. */
+  targetMajor: number;
 }): Promise<MigrateResult> {
   const { transfer } = params;
   let database: Extract<MigrateResult, { status: 'verified' | 'differs' }>['database'];
@@ -1269,7 +1272,7 @@ async function verifyMigratedCopy(params: {
     let checked: DatabaseTransferResult;
     try {
       checked = await access.lease.withConnection((sourceUrl) => runTransferJob<DatabaseTransferResult>(transfer, {
-        purpose: 'database', image: 'postgres:18-alpine', script: databaseManifestScript(), env: {}, sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
+        purpose: 'database', image: postgresToolsImage(params.targetMajor), script: databaseManifestScript(), env: {}, sourceSecrets: { SOURCE_DATABASE_URL: sourceUrl },
         ...target, timeoutSeconds: 1800,
       }));
     } finally {

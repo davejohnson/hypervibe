@@ -1362,6 +1362,13 @@ describe('private source values of a Railway copy', () => {
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
 
+  it.each([16, 17])('checks a copied database with the tools of the new database\'s PostgreSQL %s, not a fixed version', async (version) => {
+    const f = fixture('database');
+    new SpecStore().merge(f.project, { environments: { target: { database: { version } } } });
+    await f.migrate({ verifyOnly: true });
+    expect(vi.mocked(transfer.runTransferJob).mock.calls[0]![1]).toMatchObject({ purpose: 'database', image: `postgres:${version}-alpine` });
+  });
+
   it('hands a bucket check the source access keys as private values only, and returns none of them', async () => {
     const f = fixture('files');
     const result = await f.migrate({ verifyOnly: true });
