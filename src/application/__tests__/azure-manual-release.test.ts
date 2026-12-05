@@ -189,6 +189,19 @@ it('retires old imported database names only after their plan is applied and kee
   expect(JSON.stringify(final!.files)).not.toMatch(/APP_DB|OLDER_DB|testing--app-db|testing--older-db/);
 });
 
+it.each(['production', 'staging'])('stops when Azure would create the shared server and no environment records a PostgreSQL version (planning %s)', async environmentName => {
+  const f = fixture(false, 'production');
+  f.connect();
+  const spec = await declareAppDatabases(f.ctx, f.project, 'azure');
+  // Planning any environment plans the shared server, so the stop does not depend on which one is selected.
+  delete spec.environments.production!.database;
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], actions: [{ id: 'shared:database', type: 'create', verified: true,
+    resource: { kind: 'database', name: 'shared database server', provider: 'azure' }, reason: 'OpenTofu will create azurerm_postgresql_flexible_server.postgres.' }] }));
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  const result = await azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 2, environmentName });
+  expect(result).toEqual({ blocked: [expect.stringMatching(/^The new database server for staging needs a PostgreSQL version.*do not ask the user to pick.*Azure's current stable version.*environments\.staging\.database\.version/)] });
+});
+
 it('plans both newly declared databases on one private Flexible Server and retires only the staging tenant', async () => {
   const f = fixture(false, 'production');
   f.connect();

@@ -287,18 +287,23 @@ rule, for every provider and every kind of software:
   A new environment gets the version the app's existing environments record;
   do not pick a different one.
 - For something brand new, find the provider's current stable version on the
-  provider's own page (for Cloud SQL, the one marked "default" on
-  https://cloud.google.com/sql/docs/postgres/db-versions), save it in the setup
+  provider's own page, save it in the setup
   (`database.version`) and tell the user which you chose. Do not ask the user
   to pick, and do not take the newest version a provider lists: it can be a
   preview. Do this before the first `hv_plan`; a plan that still lacks a
   version stops and says so.
+  The pages for PostgreSQL: Cloud SQL, the version marked "default" on
+  https://cloud.google.com/sql/docs/postgres/db-versions; Aurora on AWS, the
+  newest generally available major on
+  https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html;
+  Azure, the newest version not marked preview on
+  https://learn.microsoft.com/azure/postgresql/configure-maintain/concepts-supported-versions.
 - Question old or mismatched versions whenever you see them, in a setup, a
   plan or a status. If an app runs something behind the provider's current
   stable version, or its environments disagree, say so and propose the fix.
 
 On AWS and Azure, new production and staging databases share one app-owned
-server, initially running PostgreSQL 17. Each environment gets its own database,
+server, at the version you chose for the first one. Each environment gets its own database,
 login and workload credential. Change shared capacity once
 in `databaseServers.aws` (Aurora capacity units and idle delay) or
 `databaseServers.azure` (server SKU and storage in MiB). The next infrastructure

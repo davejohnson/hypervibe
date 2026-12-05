@@ -45,6 +45,7 @@ import { awsImageTag, awsLatestTaskImages, awsRequiredDockerfile, usesAwsWebComm
 import { localRepositoryFor } from './local-repository.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
+import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -52,7 +53,7 @@ import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
 import { hasDedicatedAwsCluster, reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -483,8 +484,8 @@ function awsAppDatabaseEnvironments(ctx: CommandContext, project: Project, spec:
 
 /** Resolve one Aurora version and scaling policy for the server being planned. */
 async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, environments: string[]): Promise<AwsSharedInput | { blocked: string[] }> {
-  const majors = [...new Set(environments.map((name) => spec.environments[name]?.database?.version ?? sharedPostgresMajor))];
-  if (majors.length > 1) return { blocked: [`Environments on the app Aurora cluster must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).`] };
+  const majors = [...new Set(environments.map((name) => spec.environments[name]?.database?.version ?? unrecordedAwsAzureMajor))];
+  if (majors.length > 1) return { blocked: [`Environments on the app Aurora cluster must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).${unrecordedVersionNote(environments.flatMap((name) => spec.environments[name]?.database ? [[name, spec.environments[name]!.database!.version] as [string, number | undefined]] : []))}`] };
   const major = majors[0]!;
   const engineVersion = await newestAuroraVersion(awsAccess(context), major).catch(() => undefined);
   if (!engineVersion) return { blocked: [`AWS does not offer Aurora PostgreSQL ${major} in ${context.connection.region}, or the versions could not be read.`] };
@@ -773,6 +774,11 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     const sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
+    // No default version: a cluster AWS would really create needs one recorded by every environment that will use it.
+    if (sharedPlanned.actions.some((action) => actionCreates(action, 'aws_rds_cluster.postgres'))) {
+      const versionProblem = newServerVersionProblem('aws', tenants.flatMap((name) => spec.environments[name]?.database ? [[name, spec.environments[name]!.database!.version] as [string, number | undefined]] : []));
+      if (versionProblem) return { blocked: [versionProblem] };
+    }
     // Creating the cluster takes about 10 minutes, so it runs while the image builds and the
     // environment is created; only the database login waits for it.
     sharedActions = sharedPlanned.actions.map((action) => action.type === 'noop' ? action : { ...action, background: true });

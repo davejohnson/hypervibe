@@ -55,6 +55,24 @@ it.each([
   expect(cluster).toHaveProperty('resource.aws_rds_cluster.postgres.deletion_protection', false);
 });
 
+it('stops when AWS would create the cluster and no environment records a PostgreSQL version, then asks only for the one that lacks it', async () => {
+  const { ctx, project } = awsProject();
+  const spec = await declareAppDatabases(ctx, project, 'aws');
+  // What the plan reports for a cluster that does not exist yet. An existing cluster reports no create and is never asked.
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], actions: [{ id: 'shared:database', type: 'create', verified: true,
+    resource: { kind: 'database', name: 'postgres', provider: 'aws' }, reason: 'OpenTofu will create aws_security_group.postgres, create aws_rds_cluster.postgres.' }] }));
+  vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  const planned = () => planAwsInfrastructureEngine(ctx, { project, spec, specRevision: 2, environmentName: 'staging' });
+  expect(await planned()).toEqual({ blocked: [expect.stringMatching(/^The new database server for production and staging needs a PostgreSQL version.*do not ask the user to pick.*AWS's current stable version.*environments\.production\.database\.version and environments\.staging\.database\.version/)] });
+  // One environment recording a version is not enough: the other is never left to follow silently.
+  spec.environments.production!.database!.version = 18;
+  expect(await planned()).toEqual({ blocked: [expect.stringMatching(/must use the same Postgres version \(production, staging use 18 and 17\)\. staging records no version, which is read as 17.*If this server is new, save the same version for every environment on it\./)] });
+  spec.environments.production!.database!.version = 17;
+  expect(await planned()).toEqual({ blocked: ['staging will use a new database server that the app\'s other environments record as PostgreSQL 17. Save 17 as environments.staging.database.version.'] });
+  spec.environments.staging!.database!.version = 17;
+  expect(await planned()).not.toHaveProperty('blocked');
+});
+
 it('plans both newly declared databases on one Aurora cluster and retires only the staging tenant', async () => {
   const { ctx, project } = awsProject();
   const spec = await declareAppDatabases(ctx, project, 'aws');

@@ -1,4 +1,4 @@
-import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, nativeDatabaseProvider, newCloudSqlSettings, requestedDatabasePlacement, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { awsDatabaseServerSettings, azureDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, nativeDatabaseProvider, newCloudSqlSettings, requestedDatabasePlacement, sharedDatabaseServerDefaults } from '../domain/spec/database-defaults.js';
 import { HvError } from './results.js';
 import { versionTheAppRuns } from '../domain/spec/software-versions.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -122,12 +122,15 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
     const provider = nativeDatabaseProvider(cloud);
     const databases = environments.filter(([, env]) => env.hosting.provider === cloud && env.database?.provider === provider);
     const isNew = (name: string) => !previous?.environments[name]?.database && !retainedDatabase(bindings[name], cloud);
+    // A new database follows the app: the one version its existing databases on this cloud all record. Otherwise nothing is assumed.
+    const running = databases.filter(([name]) => !isNew(name)).map(([, env]) => env.database!.version);
     for (const [name, env] of databases) {
       if (!isNew(name)) continue;
       const db = env.database!;
       db.placement = effectiveDatabasePlacement(env);
+      if (db.placement === 'dedicated' && running.length) db.version ??= versionTheAppRuns(running);
+      if (db.version === undefined) delete db.version;
       if (db.placement === 'dedicated') {
-        db.version ??= sharedPostgresMajor;
         db.server = cloud === 'aws' ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(env) }
           : { ...sharedDatabaseServerDefaults.azure, ...azureDatabaseServerSettings(env) };
       }
@@ -135,9 +138,12 @@ export function recordNewDatabaseSettings(spec: ProjectSpec, previous: ProjectSp
     const shared = databases.filter(([name, env]) => effectiveDatabasePlacement(env, bindings[name]?.[cloud] as Bindings) === 'app');
     const added = shared.filter(([name]) => isNew(name));
     if (!added.length) continue;
-    const versions = new Set(shared.flatMap(([name, env]) => env.database?.version !== undefined
-      ? [env.database.version] : !isNew(name) ? [sharedPostgresMajor] : []));
-    for (const [, env] of added) env.database!.version ??= versions.size === 1 ? [...versions][0]! : sharedPostgresMajor;
+    // On the app's server: what its existing environments all record. With none there yet, what the ones added together
+    // record, and failing that what the app's other databases on this cloud record.
+    const members = shared.filter(([name]) => !isNew(name)).map(([, env]) => env.database!.version);
+    const chosen = added.flatMap(([, env]) => env.database!.version === undefined ? [] : [env.database!.version]);
+    const follow = members.length ? versionTheAppRuns(members) : chosen.length ? versionTheAppRuns(chosen) : running.length ? versionTheAppRuns(running) : undefined;
+    if (follow !== undefined) for (const [, env] of added) env.database!.version ??= follow;
     const hadServer = Object.entries(previous?.environments ?? {}).some(([name, env]) => env.hosting.provider === cloud
       && env.database?.provider === provider && effectiveDatabasePlacement(env, bindings[name]?.[cloud] as Bindings) === 'app')
       || Object.values(bindings).some(binding => boundDatabasePlacement(cloud, binding[cloud] as Bindings) === 'app');

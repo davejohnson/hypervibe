@@ -275,8 +275,11 @@ describe('hv_spec', () => {
         aws: { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 600, deletionProtection: false },
         azure: { skuName: 'B_Standard_B1ms', storageMb: 32768 },
       });
-      expect(saved.aws.database).toMatchObject({ provider: 'rds', engine: 'postgres', version: 17, placement: 'app' });
-      expect(saved.azure.database).toMatchObject({ provider: 'azure-postgres', engine: 'postgres', version: 17, placement: 'app' });
+      expect(saved.aws.database).toMatchObject({ provider: 'rds', engine: 'postgres', placement: 'app' });
+      // No default version: a brand-new server's version is worked out when it is planned.
+      expect(saved.aws.database).not.toHaveProperty('version');
+      expect(saved.azure.database).toMatchObject({ provider: 'azure-postgres', engine: 'postgres', placement: 'app' });
+      expect(saved.azure.database).not.toHaveProperty('version');
       // Hypervibe has no default version: a first Google database records none, and planning asks for the choice.
       expect(saved.shared.database).toMatchObject({ placement: 'app' });
       for (const target of ['shared', 'production', 'sandbox', 'custom']) expect(saved[target].database).not.toHaveProperty('version');
@@ -344,6 +347,23 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
+  it.each(['aws', 'azure'])('assumes no version for a new %s environment when the server it joins records none, whatever is added beside it', async cloud => {
+    const t = await makeClient();
+    const name = 'unrecorded-shared-server';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: cloud });
+      const hosting = { provider: cloud };
+      new SpecStore().replace(project, { version: 1, project: name, environments: { older: { hosting, database: { placement: 'app' } } } });
+      const write = await t.call('hv_spec', { project: name, spec: { environments: {
+        chosen: { hosting, database: { placement: 'app', version: 18 } }, follower: { hosting, database: { placement: 'app' } },
+      } } });
+      expect(write.ok, JSON.stringify(write)).toBe(true);
+      const saved = (await t.call('hv_spec', { project: name })).data.spec.environments;
+      expect(saved.follower.database).not.toHaveProperty('version');
+      expect(saved.older.database).not.toHaveProperty('version');
+    } finally { await t.close(); }
+  });
+
   it('keeps existing shared database capacity implicit when a new tenant joins an older project spec', async () => {
     const t = await makeClient();
     const name = 'existing-shared-database';
@@ -363,7 +383,9 @@ describe('hv_spec', () => {
       expect(saved.environments['old-aws'].database).toEqual({ provider: 'rds', engine: 'postgres', version: 16 });
       expect(saved.environments['old-azure'].database).toEqual({ provider: 'azure-postgres', engine: 'postgres' });
       expect(saved.environments['new-aws'].database).toMatchObject({ version: 16, placement: 'app' });
-      expect(saved.environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
+      // The existing Azure database records no version, so nothing is assumed for the new one.
+      expect(saved.environments['new-azure'].database).toMatchObject({ placement: 'app' });
+      expect(saved.environments['new-azure'].database).not.toHaveProperty('version');
     } finally { await t.close(); }
   });
 
@@ -391,7 +413,10 @@ describe('hv_spec', () => {
       expect(await saved()).toEqual(original);
       const separate = await add({ placement: 'app' });
       expect(separate.ok, JSON.stringify(separate)).toBe(true);
-      expect((await saved()).environments.staging.database).toMatchObject({ placement: 'app', version: 17 });
+      // A new environment follows the version the app already records, and assumes none otherwise.
+      const staging = (await saved()).environments.staging.database;
+      expect(staging).toMatchObject({ placement: 'app' });
+      expect(staging.version).toBe(declared ? 16 : undefined);
       const extra = await t.call('hv_spec', { project: name, spec: { environments: { isolated: { hosting, database: { server } } } } });
       expect(extra.ok, JSON.stringify(extra)).toBe(true);
       expect((await saved()).environments.isolated.database).toMatchObject({ placement: 'dedicated', server });
@@ -427,8 +452,10 @@ describe('hv_spec', () => {
       const saved = JSON.parse(readFileSync(path.join(root, '.hypervibe', 'spec.json'), 'utf8'));
       expect(saved).not.toHaveProperty('databaseServers');
       const { environments } = saved;
-      expect(environments['new-aws'].database).toMatchObject({ version: 17, placement: 'app' });
-      expect(environments['new-azure'].database).toMatchObject({ version: 17, placement: 'app' });
+      expect(environments['new-aws'].database).toMatchObject({ placement: 'app' });
+      expect(environments['new-aws'].database).not.toHaveProperty('version');
+      expect(environments['new-azure'].database).toMatchObject({ placement: 'app' });
+      expect(environments['new-azure'].database).not.toHaveProperty('version');
       expect(environments.production.database).not.toHaveProperty('size');
       expect(environments.production.database).not.toHaveProperty('deletionProtection');
       expect(environments.production.database).not.toHaveProperty('appAccess');
@@ -638,7 +665,8 @@ describe('hv_spec', () => {
       expect(extra.ok, JSON.stringify(extra)).toBe(true);
       const saved = (await t.call('hv_spec', { project })).data.spec;
       expect(saved.primaryEnvironment).toBe('sandbox');
-      expect(saved.environments.sandbox).toMatchObject({ production: true, database: { placement: 'app', version: 17 } });
+      expect(saved.environments.sandbox).toMatchObject({ production: true, database: { placement: 'app' } });
+      expect(saved.environments.sandbox.database).not.toHaveProperty('version');
       expect(saved.environments.production).toMatchObject({ production: false, database: { placement: 'app' } });
     } finally { await t.close(); }
   });
