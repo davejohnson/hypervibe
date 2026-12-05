@@ -81,7 +81,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
     // can never present a deletion as an update or a new server as free.
     const destroys = sharedStep === 'release' || sharedStep === 'remove-server';
-    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], switch: ['update'], 'confirm-moved': ['update'] };
+    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
     // Confirmation is given by action id, so the id must name the step it runs.
     // A cap is only ever one the setup can ask for, and the step that changes it must say which.
     const cap = action.metadata?.connectionLimit;
@@ -89,6 +89,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     const honest = capped && action.id === `shared-database:${sharedStep}` && action.resource.kind === 'database' && action.metadata?.engineSegment === undefined && (types[sharedStep] ?? []).includes(action.type)
       && (!destroys || (action.dataBearing === true && action.requiresConfirm === true))
       && (sharedStep !== 'unprotect-server' || action.requiresConfirm === true)
+      && (sharedStep !== 'upgrade-server' || (action.requiresConfirm === true && action.dataBearing === true))
       && (sharedStep !== 'allocate' || action.metadata?.host === undefined || action.requiresConfirm === true)
       && (action.metadata?.restoreProtection === undefined || (action.metadata.restoreProtection === true && sharedStep === 'allocate'
         && action.type === 'create' && action.metadata.host === undefined && action.requiresConfirm === true))

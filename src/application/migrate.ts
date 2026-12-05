@@ -133,7 +133,11 @@ export function pointsAtSourceData(value: string): boolean {
 }
 
 /** A target environment equivalent to the source on OpenTofu-managed Google Cloud. */
-export function proposeTargetEnvironment(source: EnvironmentSpec, options: { region?: string; domain?: string; gcpProjectId?: string; existingDatabase?: boolean }): EnvironmentSpec {
+export function proposeTargetEnvironment(source: EnvironmentSpec, options: { region?: string; domain?: string; gcpProjectId?: string; existingDatabase?: boolean;
+  /** The app already has a shared database server where the target is going: its database joins it, so the app keeps one server and one PostgreSQL version. */
+  joinSharedServer?: boolean;
+  /** The target's saved record, or a sibling in the same Google project, keeps its infrastructure records in the project's shared store. */
+  projectState?: boolean }): EnvironmentSpec {
   // Declared settings follow the same rule as settings read from the running source: nothing the
   // provider manages, and nothing that points back at the source's own data, is carried over.
   const envVars = Object.fromEntries(Object.entries(source.envVars).filter(([key, value]) => !MANAGED_KEY.test(key) && !pointsAtSourceData(value)));
@@ -145,7 +149,7 @@ export function proposeTargetEnvironment(source: EnvironmentSpec, options: { reg
   }
   const target: Record<string, unknown> = {
     ...(source.production !== undefined && { production: source.production }),
-    hosting: { provider: 'cloudrun', region: options.region ?? 'us-central1', ...(options.gcpProjectId ? { gcpProjectId: options.gcpProjectId } : {}) },
+    hosting: { provider: 'cloudrun', region: options.region ?? 'us-central1', ...(options.projectState ? { managementState: 'project' } : {}), ...(options.gcpProjectId ? { gcpProjectId: options.gcpProjectId } : {}) },
     services: Object.fromEntries(Object.entries(source.services).map(([name, service]) => [name, {
       workloadKind: service.workloadKind,
       ...(service.databaseEnvAliases ? { databaseEnvAliases: { ...service.databaseEnvAliases } } : {}),
@@ -156,7 +160,7 @@ export function proposeTargetEnvironment(source: EnvironmentSpec, options: { reg
       ...(service.public !== undefined ? { public: service.public } : {}),
     }])),
     envVars,
-    ...(source.database ? { database: { provider: 'cloudsql', ...(!options.existingDatabase && newCloudSqlSettings),
+    ...(source.database ? { database: { provider: 'cloudsql', ...(options.existingDatabase ? {} : options.joinSharedServer ? { placement: 'app' } : newCloudSqlSettings),
       ...(source.backups?.mode === 'daily' || source.database.automatedBackups ? { automatedBackups: true } : {}) } } : {}),
     ...(source.cache ? { cache: { provider: 'memorystore', region: options.region ?? 'us-central1' } } : {}),
     ...(source.queues ? { queues: source.queues } : {}),
@@ -470,22 +474,35 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     if (bindings?.projectId !== undefined && !boundProject) {
       return { blocked: `Restore the hosting settings for ${params.to} with hv_spec before continuing. Its existing binding does not identify a Google Cloud project.` };
     }
+    // One database server per app: where the app already has a shared one, the new environment's database joins it.
+    const boundGcpProject = (name: string) => {
+      const bound = (ctx.repos.environments.findByProjectAndName(params.project.id, name)?.platformBindings as { projectId?: unknown } | undefined)?.projectId;
+      return typeof bound === 'string' && bound ? bound : undefined;
+    };
+    const sharing = Object.entries(specResult.spec.environments).filter(([name, environment]) => name !== params.to && environment.hosting.provider === 'cloudrun'
+      && environment.database?.provider === 'cloudsql' && environment.database.placement === 'app' && !environment.database.hostEnvironment
+      // An environment set up through the repository's connection names its Google project only in its saved record.
+      && (environment.hosting.gcpProjectId ?? boundGcpProject(name) ?? '') === (gcpProjectId ?? '') && (environment.hosting.region ?? 'us-central1') === region).map(([name]) => name);
     const proposed = proposeTargetEnvironment(sourceSpec, { region, domain: params.domain, gcpProjectId,
-      existingDatabase: Boolean((bindings?.engine as EngineBinding | undefined)?.database) });
+      existingDatabase: Boolean((bindings?.engine as EngineBinding | undefined)?.database), joinSharedServer: sharing.length > 0,
+      // Teammates find an environment's records in the project's store; a new environment beside one that uses it, or re-created under a name that did, uses it too.
+      projectState: Boolean((bindings as { projectState?: unknown } | undefined)?.projectState) || Object.entries(specResult.spec.environments).some(([name, environment]) => name !== params.to
+        && environment.hosting.provider === 'cloudrun' && environment.hosting.managementState === 'project' && (environment.hosting.gcpProjectId ?? boundGcpProject(name) ?? '') === (gcpProjectId ?? '')) });
     return { patch: proposed, message: `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
       + (gcpProjectId ? ` in project ${gcpProjectId}` : ' using the repository connection')
       + (params.domain ? ` with hostname ${params.domain}` : '')
+      + (sharing.length && proposed.database?.placement === 'app' ? `, with its database on the app's shared database server alongside ${sharing.join(', ')}` : '')
       + `, using the workloads and settings derived from ${params.from}. This updates the saved setup and prepares its local dotenv files.` };
   });
   const reviewDatabaseVersion = (version: number) => reviewSetup(`postgres-${version}`, () => ({
     patch: { database: { version } },
-    message: `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (currently configured for ${declaredTarget.database?.version ?? 16}).`,
+    message: `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (currently configured for ${declaredTarget.database?.version ?? 16}).${databaseVersionConsequence(specResult.spec, params.to, version, targetShared)}`,
   }));
   if (params.confirmSetup) {
     // Saving a reviewed local declaration never prepares cloud infrastructure or starts a source inspection.
     // The migration will inspect the source again before using this database version.
     const version = Number(/^postgres-(\d+):/.exec(params.confirmSetup)?.[1]);
-    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql' && version <= 18 && !targetShared
+    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql' && version <= 18
       && version > (declaredTarget.database.version ?? 16)) return reviewDatabaseVersion(version);
     return { status: 'blocked', message: 'This setup change is no longer needed. Preview the current migration.' };
   }
@@ -712,8 +729,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     const targetMajor = spec.environments[params.to]!.database!.version ?? 16;
     if (sourceMajor.major > targetMajor) {
       if (sourceMajor.major > 18) return { status: 'blocked', message: `The source runs PostgreSQL ${sourceMajor.major}, which Cloud SQL does not offer yet.` };
-      // The shared server's version is not one environment's to change.
-      if (targetShared) return { status: 'blocked', message: `The source runs PostgreSQL ${sourceMajor.major}; the app's shared database server runs PostgreSQL ${targetMajor}, and a copy can only go to the same or a newer version. Give ${params.to} a database server of its own (remove "placement" from its database) to migrate it. Nothing was copied.` };
+      // On the shared server the whole server is upgraded: the next plan shows that step, naming every environment on it.
       return reviewDatabaseVersion(sourceMajor.major);
     }
   }
@@ -1315,4 +1331,16 @@ async function summarizeDatabase(url: string): Promise<{ tables: number; rows: s
   } finally {
     await client.end().catch(() => undefined);
   }
+}
+
+/** What a newer PostgreSQL version on one environment means for the app's others: said before the setup is saved. */
+export function databaseVersionConsequence(spec: ProjectSpec, target: string, version: number, shared: boolean): string {
+  const own = spec.environments[target]!;
+  const sharing = Object.entries(spec.environments).filter(([name, environment]) => name !== target && environment.hosting.provider === 'cloudrun' && environment.database?.provider === 'cloudsql'
+    && environment.database.placement === 'app' && !environment.database.hostEnvironment
+    && (environment.hosting.gcpProjectId ?? '') === (own.hosting.gcpProjectId ?? '') && (environment.hosting.region ?? 'us-central1') === (own.hosting.region ?? 'us-central1')).map(([name]) => name);
+  if (shared) {
+    return ` Its database is on the app's shared database server, so the whole server is upgraded in place${sharing.length ? ` and ${sharing.join(', ')} ${sharing.length === 1 ? 'moves' : 'move'} to PostgreSQL ${version} with it` : ''}, unless it already runs that version. The next plan shows that step for confirmation; nothing is upgraded by saving this.`;
+  }
+  return sharing.length ? ` Warning: ${target} has a database server of its own, so it can run a different PostgreSQL version from ${sharing.join(', ')} on the app's shared server, and they would no longer test the same database. Put ${target} on the shared server instead ("placement": "app") to keep one version.` : '';
 }
