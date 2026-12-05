@@ -190,8 +190,8 @@ describe('engine hv_plan command boundaries', () => {
   });
 
   it.each([
-    ['cloudrun', undefined], ['cloudrun', 'full'], ['cloudrun', 'credentials'],
-    ['aws', 'full'], ['aws', 'infrastructure'], ['aws', 'credentials'],
+    ['cloudrun', undefined], ['cloudrun', 'full'], ['cloudrun', 'infrastructure'],
+    ['aws', 'full'], ['aws', 'infrastructure'],
     ['railway', undefined], ['railway', 'backups'],
   ] as const)('rejects teardown-only inputs for %s scope=%s', async (provider, scope) => {
     const f = fixture(provider);
@@ -205,8 +205,8 @@ describe('engine hv_plan command boundaries', () => {
 
   it.each([
     { services: [] }, { envVars: {} }, { envFile: '' }, { includeEnvFile: false },
-    { secretRefs: {} }, { credential: 'database-login' }, { intent: 'rotate' },
-  ])('rejects deploy/credential inputs on AWS teardown: %j', async input => {
+    { secretRefs: {} }, { intent: 'remove' },
+  ])('rejects deploy/extra inputs on AWS teardown: %j', async input => {
     const f = fixture('aws');
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'teardown', ...input });
     expect(result.ok).toBe(false);
