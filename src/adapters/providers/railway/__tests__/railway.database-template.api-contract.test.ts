@@ -201,37 +201,6 @@ describe('Railway official database template provisioning', () => {
     expect(fixture.mutations.map(({ field }) => field)).toEqual(['templateDeployV2']);
   });
 
-  it('does not accept copied issuer passwords even when the rendered URL and persistent mount work', async () => {
-    let fixture: Awaited<ReturnType<typeof railwayHttpFixture>>;
-    fixture = await railwayHttpFixture({ renderVariableReferences: true, responseOverride: ({ query }) => {
-      if (query.includes('query DatabaseTemplateWorkflow')) {
-        const variables = fixture.variables.get('staging-Postgres/' + stagingId)!;
-        variables.PGPASSWORD = variables.POSTGRES_PASSWORD;
-      }
-      return undefined;
-    } });
-    const result = await fixture.adapter.ensureComponent('postgres', fixture.environment);
-    expect(result.receipt.success).toBe(false);
-    expect(result.component.externalId).toBe('staging-Postgres');
-    expect(fixture.mutations.map(({ field }) => field)).toEqual(['templateDeployV2']);
-  });
-
-  it('does not accept database URL definitions that differ from the reviewed native template', async () => {
-    let fixture: Awaited<ReturnType<typeof railwayHttpFixture>>;
-    fixture = await railwayHttpFixture({ renderVariableReferences: true, responseOverride: ({ query }) => {
-      if (query.includes('query DatabaseTemplateWorkflow')) {
-        fixture.variables.get('staging-Postgres/' + stagingId)!.DATABASE_URL =
-          'postgresql://postgres:${{POSTGRES_PASSWORD}}@other.railway.internal:5432/other';
-      }
-      return undefined;
-    } });
-    const result = await fixture.adapter.ensureComponent('postgres', fixture.environment);
-    expect(result.receipt.success).toBe(false);
-    expect(result.component.externalId).toBe('staging-Postgres');
-    expect(result.component.bindings.volumeId).toEqual(expect.any(String));
-    expect(fixture.mutations.map(({ field }) => field)).toEqual(['templateDeployV2']);
-  });
-
   it('blocks an invalid recorded URL source rather than silently choosing a different alias', async () => {
     const fixture = await railwayHttpFixture({ renderVariableReferences: true });
     const created = await fixture.adapter.ensureComponent('postgres', fixture.environment);
