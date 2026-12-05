@@ -19,7 +19,7 @@ export function addAwsMonitoring(input: AwsEngineInput, files: EngineConfigurati
   const jobs = input.jobs ?? [];
   const buckets = input.storage ?? [];
   const hasWorkloads = Boolean(services.length || jobs.length);
-  if (!(input.nativeMonitoring || input.observation) || !(hasWorkloads || buckets.length || input.database)) return;
+  if (!input.nativeMonitoring || !(hasWorkloads || buckets.length || input.database)) return;
 
   const widgets: unknown[] = [];
   const addWidget = (properties: Record<string, unknown>, type = 'metric') => {

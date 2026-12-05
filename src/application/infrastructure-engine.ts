@@ -1190,7 +1190,7 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   if (dependants.length) return { blocked: [`Release the databases of ${dependants.join(', ')} before tearing down their host ${name}.`] };
   const receipt = owner?.platformBindings;
   if (monitorsEnvironment(declared) || gcpObserverNeedsRevocation(params.project.id, name, receipt)) return {
-    blocked: [`Remove runtimeObservation from ${name} and apply its saved Google monitoring removal with hv_plan and hv_apply before tearing down the environment.`],
+    blocked: [`Turn off alarms on ${name} and apply its saved Google monitoring removal with hv_plan and hv_apply before tearing down the environment.`],
   };
   if (declared.googleHttpsLoadBalancer || (receipt?.engine as EngineBinding | undefined)?.httpsFrontend) return { blocked: ['Remove the Google HTTPS frontend from the spec and apply its reviewed DNS and frontend retirement before tearing down this environment.'] };
   if (environmentDomains(declared).length) {
@@ -2147,7 +2147,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   const reviewed = document.engine;
   if (reviewed.teardown && (monitorsEnvironment(params.spec.environments[environmentName]) || gcpObserverNeedsRevocation(params.project.id, environmentName, context.environment.platformBindings))) {
-    return { kind: 'blocked', reason: 'Revoke runtime observer access with hv_plan and hv_apply before applying this environment teardown.' };
+    return { kind: 'blocked', reason: 'Remove Google monitoring alarms and any legacy observer access with hv_plan and hv_apply before applying this environment teardown.' };
   }
   const reviewedDatabase = gcpDatabaseLocation(reviewed.gcpProjectId, reviewed);
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || reviewed.gcpProjectId !== context.gcpProjectId || reviewed.region !== context.region) {

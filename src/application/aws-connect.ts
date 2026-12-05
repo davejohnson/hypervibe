@@ -103,16 +103,15 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   const boundRegion = regions.length === 1 ? AwsEngineCredentialsSchema.shape.region.safeParse(regions[0]).data : undefined;
   const region = access?.region ?? boundRegion ?? chooseAwsRegion(params.spec);
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
-  const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
   const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && environmentDomains(env).length > 0);
-  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
+  const reused = await reuseAccountAccess(params.project, repo, false, spendWarnings, customDomains);
   if (reused) return reused;
   const planFor = async (session: AwsSignInSession): Promise<ConnectionPlan> => {
     const saved = savedAccountKeys(scope, session, params.project.id);
     const plan = await planAwsSetup(session, { project: params.project.name, region, savedKeys: saved.keys,
       ...(saved.unreadable && { recoverUnreadableConnection: true }),
-      ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }), ...(runtimeObservation && { runtimeObservation }),
+      ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }),
       ...(repo && { repository: repo }) });
     if (!saved.unreadable) return plan;
     plan.changes.push({ id: 'recover-local-connection', state: 'update',

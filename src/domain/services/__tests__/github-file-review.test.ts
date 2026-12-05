@@ -4,7 +4,6 @@ import { stringify } from 'yaml';
 import * as files from '../github-file-review.js';
 import { compileEnvironmentTaskWorkflow } from '../environment-task-workflow.service.js';
 import { PINNED_ACTIONS } from '../pinned-actions.js';
-import { renderRuntimeObservationWorkflow } from '../runtime-observation-workflow.js';
 
 const path = '.github/workflows/review.yml';
 const workflow = (steps: unknown[], settings: Record<string, unknown> = {}) =>
@@ -61,14 +60,13 @@ describe('managed GitHub file comparisons', () => {
     }
   });
 
-  it('recognizes the install command in generated environment task, release and observer workflow YAML', () => {
+  it('recognizes the install command in generated environment task and release workflow YAML', () => {
     const staging = compileEnvironmentTaskWorkflow('staging-tester-setup', {
       kind: 'environment-task', enabled: true, environment: 'staging', service: 'web',
       command: ['node', 'tester.js'], inputs: {}, receiptCountKeys: [],
     });
     const release = readFileSync(new URL('../../../application/__tests__/fixtures/production-workflows-v0.1.52/engine.yml', import.meta.url), 'utf8');
-    const observer = renderRuntimeObservationWorkflow({ repository: 'example/app', branch: 'main', environmentName: 'staging' });
-    for (const [generated, purpose] of [[staging, 'environment tasks'], [release, 'releases'], [observer, 'runtime observation']]) {
+    for (const [generated, purpose] of [[staging, 'environment tasks'], [release, 'releases']]) {
       const withVersion = (version: string) => generated.replace(/@hypervibe\/hypervibe@\d+\.\d+\.\d+/, '@hypervibe/hypervibe@' + version);
       const diff = files.reviewGitHubFile(path, withVersion('0.1.35'), withVersion('0.1.52'));
       expect(files.githubFileReviewComments(diff)).toEqual([`Update the Hypervibe helper for ${purpose} from 0.1.35 to 0.1.52.`]);

@@ -1,7 +1,9 @@
 import { AzureTokens, AZURE_SCOPES, type AzureTokenProvider } from './azure-ops.client.js';
 import { isDeepStrictEqual } from 'node:util';
 import { azureProjectStateNames } from './tofu/azure-state-names.js';
-import { OBSERVER_ARM_READER, OBSERVER_LOG_READER } from './tofu/azure-observer.config.js';
+// Legacy role GUIDs retained so existing Azure setups remain compatible during upgrades.
+const OBSERVER_ARM_READER = 'acdd72a7-3385-48ef-bd42-f606fba81ae7';
+const OBSERVER_LOG_READER = '3b03c2da-16b3-4a49-8834-0f8130efdd3b';
 import { responseFields } from '../../../lib/provider-response-fields.js';
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { azureCiRoleDefinitions } from './azure-ci-roles.js';

@@ -8,7 +8,8 @@ import { awsEngineBackend } from '../../../providers/aws/tofu/aws-engine.backend
 import { buildAzureBuildConfiguration, buildAzureEnvironmentConfiguration, buildAzureSharedConfiguration } from '../../../providers/azure/tofu/azure-engine.config.js';
 import { fullEnvironmentInput, fullSharedInput } from '../../../providers/azure/tofu/__tests__/azure-fixtures.js';
 import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.backend.js';
-import { buildGcpObserverConfiguration, googleObserverBinding, observerKey } from '../../../providers/gcp/tofu/gcp-observer.config.js';
+import { observerKey } from '../../../providers/gcp/tofu/gcp-observer.config.js';
+import { buildGcpObservationDashboard } from '../../../providers/gcp/tofu/gcp-observer-dashboard.config.js';
 import { buildGcpPreparationConfiguration, gcpSetupBackend } from '../../../providers/gcp/tofu/gcp-setup.backend.js';
 import { buildCloudRunConfiguration, gcpEngineBackend } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { BUDGET_APIS, environmentBudgetRole } from '../../../../domain/services/cloud-prepare.js';
@@ -18,7 +19,6 @@ import { ensureEngineBinary } from '../install.js';
 const cipher = { encrypt: (text: string) => Buffer.from(text).toString('base64'), decrypt: (text: string) => Buffer.from(text, 'base64').toString() };
 const spendWarning = { monthlyAmount: 25, ownerEmail: 'owner@example.org' };
 const ci = { repository: 'owner/app', branch: 'main', environmentName: 'test' };
-const observation = { ...ci, repositoryId: '12', ownerId: '34' };
 describe('CI identity graphs with pinned provider binaries', () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-ci-identity-config-'));
   let engine: OpenTofuEngine;
@@ -37,14 +37,14 @@ describe('CI identity graphs with pinned provider binaries', () => {
   }, 300_000);
   afterAll(() => fs.rmSync(dataDir, { recursive: true, force: true }));
   it('validates Azure workload-scoped CI identity, federation and role assignments', async () => {
-    expect(await engine.validate(azureEngineBackend, buildAzureEnvironmentConfiguration({ ...fullEnvironmentInput, spendWarning, ci, observation: { ...observation,
+    expect(await engine.validate(azureEngineBackend, buildAzureEnvironmentConfiguration({ ...fullEnvironmentInput, spendWarning, ci, monitoring: { project: 'owner/app',
       workspaceResourceId: '/subscriptions/' + fullEnvironmentInput.subscriptionId + '/resourceGroups/' + fullEnvironmentInput.resourceGroup + '/providers/Microsoft.OperationalInsights/workspaces/shared-logs' } }))).toEqual({ ok: true });
     expect(await engine.validate(azureEngineBackend, buildAzureSharedConfiguration({ ...fullSharedInput, database: { version: 17, monitorStorage: true } }))).toEqual({ ok: true });
     expect(await engine.validate(azureEngineBackend, buildAzureBuildConfiguration({ ...fullEnvironmentInput, ci, packageTokenKey: 'NPM_TOKEN' }))).toEqual({ ok: true });
     expect(await engine.validate(azureEngineBackend, buildAzureBuildConfiguration({ ...fullEnvironmentInput, ci }))).toEqual({ ok: true });
   }, 300_000);
   it('validates AWS OIDC role and release policy alongside web, worker and cron resources', async () => {
-    const input = { accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-demo', environmentId: 'env1', parameterPath: '/hypervibe/env1/', spendWarning, ci, observation,
+    const input = { accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-demo', environmentId: 'env1', parameterPath: '/hypervibe/env1/', spendWarning, ci, nativeMonitoring: true,
       storage: [{ name: 'invoices', bucket: 'hv-app-demo-invoices-111122223333' }],
       database: { name: 'staging', clusterArn: 'arn:aws:rds:us-west-2:111122223333:cluster:hv-app-shared-postgres' },
       services: [{ logicalName: 'web', resourceName: 'hv-app-demo-web', initialImageUri: '111122223333.dkr.ecr.us-west-2.amazonaws.com/app:commit', public: true }],
@@ -61,15 +61,16 @@ describe('CI identity graphs with pinned provider binaries', () => {
       runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
     expect(await engine.validate(gcpSetupBackend, setup)).toEqual({ ok: true });
   }, 300_000);
-  it('validates the Cloud Run dashboard, service and job alarms, read identity and exact-job access together', async () => {
+  it('validates the Cloud Run dashboard and service, database, cache, storage and queue alarms together', async () => {
     const key = observerKey('demo-project', ci.environmentName);
     const services = Object.fromEntries((['web', 'worker', 'cron'] as const).map(workloadKind => [workloadKind, {
       region: 'us-central1', workloadKind,
       serviceId: 'projects/demo-project/locations/us-central1/' + ({ web: 'services', worker: 'workerPools', cron: 'jobs' })[workloadKind] + '/demo-' + workloadKind,
     }]));
-    const binding = googleObserverBinding({ key, project: 'demo-project', number: '123456789', environmentId: 'ENV1', intent: ci, services });
-    expect(await engine.validate(gcpSetupBackend, buildGcpObserverConfiguration(binding, key, observation.repositoryId,
+    const base = buildGcpPreparationConfiguration({ gcpProjectId: 'demo-project', deployServiceAccountEmail: '', enableApis: ['monitoring.googleapis.com'], grantRoles: [], runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
+    const dashboard = buildGcpObservationDashboard({ repository: 'owner/app', environmentName: ci.environmentName, services, gcp: { projectId: 'demo-project' } }, key,
       [...(['database', 'cache', 'storage', 'queue'] as const).map(kind => ({ kind, name: kind, native: 'demo-' + kind, region: 'us-central1' })),
-        { kind: 'database', name: 'tenant', native: 'demo-shared-pg', region: 'us-central1', tenantDatabase: 'demo_app' }]))).toEqual({ ok: true });
+        { kind: 'database', name: 'tenant', native: 'demo-shared-pg', region: 'us-central1', tenantDatabase: 'demo_app' }]);
+    expect(await engine.validate(gcpSetupBackend, { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } })).toEqual({ ok: true });
   }, 300_000);
 });

@@ -3,7 +3,6 @@ import type { DatabaseRecoverySource } from '../../database-restore-copy.js';
 import { addAwsRecoveryCopy } from './aws-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAwsMonitoring } from './aws-monitoring.config.js';
-import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
 import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
 import { awsImageBuildspec } from '../aws-buildspec.js';
 import { awsDatabaseQuerySecretName } from '../aws-database-query-secret.js';
@@ -11,7 +10,6 @@ import type { EngineConfiguration, EngineResourceMapping } from '../../../../dom
 import { addAwsCustomDomain, type AwsDomainInput } from './aws-custom-domain.config.js';
 import { addTasks } from './aws-engine.tasks.js';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
-import { addAwsObserverConfiguration } from './aws-observer.config.js';
 import { addAwsCiConfiguration } from './aws-engine-ci.config.js';
 import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-engine.identity.js';
 
@@ -29,9 +27,7 @@ export interface AwsEngineInput {
   retireSpendWarning?: boolean;
   payerBudget?: boolean;
   ci?: EngineCiIntent;
-  observation?: ObserverFederation;
   nativeMonitoring?: boolean;
-  previousObserverServices?: string[];
   webCommands?: boolean;
   accountId: string;
   region: string;
@@ -358,8 +354,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     resources['aws_secretsmanager_secret.database_query'] = { actionId: 'database-query:credential', kind: 'secret', name: 'database query access', billable: true, requiresConfirm: true };
   }
   addAwsCiConfiguration(input, files, resources);
-  if (input.observation || input.previousObserverServices) addAwsObserverConfiguration(input, files, resources);
-  if (input.nativeMonitoring || input.observation || input.previousObserverServices) addAwsMonitoring(input, files, resources);
+  if (input.nativeMonitoring) addAwsMonitoring(input, files, resources);
 
   files['outputs.tf.json'] = { output: {
     runtime_role_arn: { value: '${aws_iam_role.runtime.arn}' },

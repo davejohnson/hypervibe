@@ -51,14 +51,13 @@ it('scopes native resources to the desired set and leaves an empty or never-enro
 
 it('builds native-only monitoring from the environment spec without a GitHub repository', () => {
   const spec = projectSpecSchema.parse({ version: 1, project: 'app', environments: { staging: {
-    hosting: { provider: 'aws', region: base.region }, runtimeObservation: { branch: 'main' }, services: {},
+    hosting: { provider: 'aws', region: base.region }, alarms: true, services: {},
     storage: { invoices: { type: 'bucket', provider: 's3', region: base.region, injectInto: [] } },
   } } });
   const ctx = { connection: { region: base.region, accountId: base.accountId }, prefix: base.prefix, parameterPath: base.parameterPath,
     environment: { id: 'env1', platformBindings: {} }, shared: {}, database: {} } as Parameters<typeof buildAwsEngineInput>[2];
   const input = buildAwsEngineInput(spec, 'staging', ctx, { secretKeys: [] });
   expect(input.nativeMonitoring).toBe(true);
-  expect(input.observation).toBeUndefined();
   expect(monitor(input).r?.aws_s3_bucket_metric).toHaveProperty('runtime_invoices');
   expect(awsEngineProblems(spec, 'staging', { kind: 'opentofu', sharedDatabase: true, databaseLoginAt: '2026-11-26T00:00:00Z' }))
     .toContainEqual(expect.stringContaining('shared Aurora'));
@@ -128,7 +127,6 @@ it('creates alarms for services with the alarms setting alone: no observer and n
     environment: { id: 'env1', platformBindings: {} }, shared: {}, database: {} } as Parameters<typeof buildAwsEngineInput>[2];
   const input = buildAwsEngineInput(spec, 'staging', ctx, { secretKeys: [], image: 'registry/app:test' });
   expect(input.nativeMonitoring).toBe(true);
-  expect(input.observation).toBeUndefined();
   const { r, config } = monitor(input);
   expect(Object.keys(r?.aws_cloudwatch_metric_alarm ?? {}).sort()).toEqual(['runtime_errors', 'runtime_failed_jobs']);
   expect(config.files['observer.tf.json']).toBeUndefined();

@@ -443,9 +443,9 @@ describe('hv_spec', () => {
       }});
       expect(result.ok, JSON.stringify(result)).toBe(true);
       const saved = (await t.call('hv_spec', {project:name})).data.spec;
-      expect(saved.projectCare).toEqual({runtimeObservation:true, backups:true});
-      expect(branch).toHaveBeenCalledWith(repository, null);
-      expect(saved.environments.production.runtimeObservation.branch).toBe('trunk');
+      expect(saved.projectCare).toEqual({alarms:true, backups:true});
+      expect(branch).not.toHaveBeenCalled();
+      expect(saved.environments.production.alarms).toBe(true);
       expect(saved.environments.production.database.automatedBackups).toBe(true);
       // The supported Aurora testing profile reaches cloud connection setup with its native backup intent intact.
       const plan = await t.call('hv_plan', {project: name, env: 'testing'});
@@ -458,11 +458,11 @@ describe('hv_spec', () => {
       const status = await t.call('hv_status', {project: name, env: 'production'});
       expect(status.data.nativeBackups).toEqual(review.data.nativeBackups);
       const disabled = await t.call('hv_spec', {project:name, spec:{environments:{production:{
-        backups:{mode:'disabled', reason:'Managed separately.'}, runtimeObservation:null
+        backups:{mode:'disabled', reason:'Managed separately.'}, alarms:false
       }}}});
       expect(disabled.ok).toBe(true);
       const next = (await t.call('hv_spec', {project:name})).data.spec;
-      expect(next.environments.production.runtimeObservation).toBeUndefined();
+      expect(next.environments.production.alarms).toBe(false);
       expect(next.environments.production.backups.mode).toBe('disabled');
     } finally { vi.restoreAllMocks(); await t.close(); }
   });

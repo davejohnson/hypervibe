@@ -88,7 +88,6 @@ export async function connectAzure(params: {
     planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}),
       ...(repository && Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' && env.hosting.managementState === 'project') ? { projectState: true } : {}),
       ...(monitored.length ? { monitoringResourceProviders: true } : {}),
-      ...(monitored.some(env => env.runtimeObservation && Object.keys(env.services).length) ? { runtimeObservation: true } : {}),
       ...(Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' &&
         Object.values(env.storage ?? {}).some(storage => storage.automatedBackups)) ? { bucketBackupReader: true } : {}) });
 

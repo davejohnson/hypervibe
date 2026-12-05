@@ -48,7 +48,7 @@ describe('hv_launch on AWS and Azure', () => {
     const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue({ unknown: 'Should not need workload OIDC.' });
     const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ blocked: ['Reached native infrastructure planning.'] });
     try {
-      const result = await launch('aws', 'dev', { services: {}, runtimeObservation: { branch: 'main' } });
+      const result = await launch('aws', 'dev', { services: {}, alarms: true });
       expect(result).toMatchObject({ status: 'blocked', message: 'Reached native infrastructure planning.' });
       expect(access).not.toHaveBeenCalled();
     } finally { access.mockRestore(); planner.mockRestore(); }
