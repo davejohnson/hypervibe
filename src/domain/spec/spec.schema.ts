@@ -1,4 +1,5 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
+import { turnstileSpecSchema } from './turnstile.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { z } from 'zod';
@@ -1676,6 +1677,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** This environment serves the real app. Hypervibe sets the role during setup. */
   production: z.boolean().optional(),
   recaptcha: recaptchaSpecSchema.optional(),
+  turnstile: turnstileSpecSchema.optional(),
   hosting: z.object({
     /** Hosting provider name; validated against the adapter registry at spec_set time. */
     provider: z.string().min(1),
@@ -2404,6 +2406,24 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         && other.recaptcha.existingKey?.split('/').at(-1) === env.recaptcha!.existingKey!.split('/').at(-1))) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', 'existingKey'],
           message: 'A reCAPTCHA key may belong to only one app environment.' });
+      }
+    }
+    if (env.turnstile) {
+      const taken = env.recaptcha ? [env.recaptcha.siteKeySlot, env.recaptcha.legacySecretSlot] : [];
+      for (const role of ['siteKeySlot', 'secretKeySlot'] as const) {
+        const slot = spec.secrets[env.turnstile[role]];
+        const otherNames = [...recaptchaReservedNames(env),
+          ...Object.keys(spec.secrets).filter(key => key !== env.turnstile![role] && spec.secrets[key]!.environments.includes(environmentName))];
+        if (!recaptchaSlotAvailable(env, env.turnstile[role], otherNames) || taken.includes(env.turnstile[role]) || !slot || slot.ownership !== 'delegated'
+          || !slot.environments.includes(environmentName) || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'turnstile', role],
+            message: 'Select a delegated runtime secret for this environment with no tracked credential or GitHub destination.' });
+        }
+      }
+      if (env.turnstile.existingWidget && Object.entries(spec.environments).some(([name, other]) =>
+        name !== environmentName && other.turnstile?.existingWidget === env.turnstile!.existingWidget)) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'turnstile', 'existingWidget'],
+          message: 'A Turnstile widget may belong to only one app environment.' });
       }
     }
     if (env.database?.connections !== undefined && env.database.placement === 'app' && !env.database.hostEnvironment) {

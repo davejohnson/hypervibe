@@ -715,6 +715,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if (reused) return { blocked: [reused] };
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
+    turnstile: spec.environments[environmentName]?.turnstile,
     environmentName, generated, outside: imported, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => parameterExists(access, `${context.parameterPath}${key}`),
     action: (key, stored) => {

@@ -151,3 +151,43 @@ Required CI exercises the pinned provider against a local Google API fixture
 and the shared command workflow with synthetic credentials. It proves the
 review and state transitions against those contracts. It does not establish
 live access, successful assessment traffic, user charges or application rollout.
+
+## Cloudflare Turnstile widgets
+
+The schema of `cloudflare_turnstile_widget` was read from the pinned Cloudflare
+provider (5.19.1) with `tofu providers schema`. `account_id`, `name`, `domains`
+and `mode` are set by configuration. `sitekey` and the sensitive `secret` are
+computed, and the import address is `ACCOUNT_ID/SITEKEY`. On an update the
+provider plans every unset optional setting as unknown, so the configuration
+sends `bot_fight_mode`, `clearance_level` and `region` back from the live
+widget, and the two enterprise-only settings only when they are already on.
+
+Cloudflare's [widget API](https://developers.cloudflare.com/api/resources/turnstile/subresources/widgets/)
+returns the secret from a single-widget read and omits it from the list.
+Reviews use the list. Only the separately approved private read fetches one
+widget.
+
+The pinned provider sends a create again after a server error. This was
+observed against the local fixture: one approved create produced two requests.
+Cloudflare does not deduplicate them, so a lost first answer can leave a second
+widget with the same name. Hypervibe keeps the one the provider recorded, and
+its receipt names how many others to delete. When no answer carries a site key
+it never creates again and asks for the widget by site key. Only a 401 or 403
+on the create request itself counts as nothing created.
+
+The list is read page by page until a page is shorter than the size Cloudflare
+reports, and a total that disagrees with the rows read is refused. A widget
+Hypervibe cannot manage, one with an IP hostname for example, still counts for
+collision checks but cannot be selected.
+
+Required CI exercises the pinned provider against a local Cloudflare API
+fixture and the shared command workflow with synthetic credentials. It proves
+create, a refused create, a repeated create, a create with no usable answer,
+adoption, an update that keeps other settings and private delivery to Google
+Cloud, AWS and Azure runtime slots against those contracts. Railway
+environments are refused before any Cloudflare request.
+Not yet observed against Cloudflare itself: token permission errors, whether
+Cloudflare reorders hostnames or resets settings omitted from an update, and
+whether it accepts an explicit `clearance_level` on every plan. A widget
+existing does not protect a form; the app must render it and verify each
+response on its server.

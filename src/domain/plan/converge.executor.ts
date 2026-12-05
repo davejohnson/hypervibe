@@ -1,5 +1,6 @@
 import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
 import { recaptchaAction } from './recaptcha.contract.js';
+import { turnstileAction } from './turnstile.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
@@ -263,6 +264,8 @@ export const planRunDocumentSchema = z.object({
     'spend',
     'recaptcha',
     'recaptcha-install',
+    'turnstile',
+    'turnstile-install',
     'backup-policy',
     'backup-provisioning',
     'backup-readiness',
@@ -351,6 +354,22 @@ export const planRunDocumentSchema = z.object({
       ctx.addIssue({ code: 'custom', message: 'A reCAPTCHA plan requires one exact environment operation and its private review.' });
     }
     return;
+  }
+  if (document.scope === 'turnstile' || document.scope === 'turnstile-install') {
+    const action = turnstileAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'turnstileEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.turnstileEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || action.data.resource.name !== document.environmentName || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)
+      || (document.scope === 'turnstile-install') !== ['prepare', 'install'].includes(action.data.metadata.decision)) {
+      ctx.addIssue({ code: 'custom', message: 'A Turnstile plan requires one exact environment operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('turnstile:') || action.metadata?.operation === 'cloudflareTurnstile') || document.turnstileEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped Turnstile plan can manage a Cloudflare widget.' });
   }
   if (document.actions.some(action => action.id.startsWith('recaptcha:') || action.metadata?.operation === 'googleRecaptcha') || document.recaptchaEncrypted !== undefined) {
     ctx.addIssue({ code: 'custom', message: 'Only a scoped reCAPTCHA plan can manage a Google website key.' });

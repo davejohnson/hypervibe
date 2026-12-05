@@ -1430,7 +1430,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     secretVersions[key] = observed.value.latestVersion;
   }
   if (missingKeys.length && !outsideContainersMissing) {
-    return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha)], missingOutsideKeys: missingKeys };
+    return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile)], missingOutsideKeys: missingKeys };
   }
   const credentials = await observeStorageS3Access(token, context, environmentName, environmentSpec!);
   if (credentials.state !== 'ready') return { blocked: [credentials.message] };
@@ -1911,7 +1911,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const warnings = [
     ...secretScope.warnings,
     gcpInfrastructureNotes.release,
-    ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha)] : []),
+    ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile)] : []),
     ...(!anyService ? ['This environment declares no services; any previously created services will be deleted.'] : []),
     ...(databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt) ? [boundDatabase && (databaseSpec?.size === undefined || databaseSpec.deletionProtection === undefined)
         ? 'The existing Cloud SQL instance keeps its current size and deletion protection wherever those settings are omitted.' : databaseShape.summary] : []),

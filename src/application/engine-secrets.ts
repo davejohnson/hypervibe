@@ -1,6 +1,7 @@
 import { retainedAliasConflict, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 import { recaptchaInputGuidance } from '../domain/spec/recaptcha.js';
+import { turnstileInputGuidance } from '../domain/spec/turnstile.js';
 import fs from 'fs';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import path from 'path';
@@ -194,7 +195,8 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   if (!keys.length) return { status: 'collected', keys: [] };
 
   const environmentSpec = params.spec.environments[params.environmentName]!;
-  const googleKeys = recaptchaInputGuidance(environmentSpec.recaptcha, keys, params.environmentName);
+  const googleKeys = recaptchaInputGuidance(environmentSpec.recaptcha, keys, params.environmentName)
+    ?? turnstileInputGuidance(environmentSpec.turnstile, keys, params.environmentName);
   if (googleKeys) return { status: 'needs_secrets', keys, message: googleKeys };
   const forwardedFrom = Object.values(params.spec.environments)
     .find((other) => (other as { domainTarget?: { environment?: string } }).domainTarget?.environment === params.environmentName)?.domain;

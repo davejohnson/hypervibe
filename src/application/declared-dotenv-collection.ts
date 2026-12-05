@@ -20,6 +20,10 @@ export function declaredDotenvCollection(spec: ProjectSpec, environment: string,
     protectedNames.add(env.recaptcha.siteKeySlot);
     protectedNames.add(env.recaptcha.legacySecretSlot);
   }
+  if (env.turnstile) {
+    protectedNames.add(env.turnstile.siteKeySlot);
+    protectedNames.add(env.turnstile.secretKeySlot);
+  }
   const nativeId = store.nativeSecretId;
   const destination = nativeId?.(key);
   const otherKeys = [...Object.entries(spec.secrets).filter(([name, s]) => name !== key && s.environments.includes(environment)).map(([name]) => name),

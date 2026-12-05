@@ -771,6 +771,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   if (reused) return { blocked: [reused] };
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
+    turnstile: spec.environments[environmentName]?.turnstile,
     environmentName, generated: keys.generated, outside: keys.outside, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => store.observe(key),
     action: (key, stored) => ({

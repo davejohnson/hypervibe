@@ -860,6 +860,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const result = await applyRecaptcha(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
+  if (planScope === 'turnstile' || planScope === 'turnstile-install') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-turnstile',
+      reason: 'Use hv_apply to apply the exact Cloudflare Turnstile review.' }] };
+    const { applyTurnstile } = await import('./turnstile.js');
+    const result = await applyTurnstile(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);

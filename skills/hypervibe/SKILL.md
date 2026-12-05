@@ -144,6 +144,11 @@ Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
 with `hv_plan scope="recaptcha-install"`. The approved private read returns the
 destination plan for separate approval. See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
 
+For a declared Cloudflare Turnstile widget, use `hv_plan scope="turnstile"`,
+then `hv_plan scope="turnstile-install"` the same way. Never report bot
+protection as working from setup alone: the app must show the widget and verify
+each response on its server. See [Cloudflare Turnstile for a website](references/onboarding-and-connections.md#cloudflare-turnstile-for-a-website).
+
 When the user needs a secret Hypervibe generated (for example to give another
 app access), use `hv_secrets action="reveal" env=<env> key=<KEY>`. It opens a
 local page where they copy it; the value is never returned to you, so do not
