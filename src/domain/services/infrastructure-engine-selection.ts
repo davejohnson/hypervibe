@@ -45,7 +45,7 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
     problems.push('migrations.mode="tool" is not yet supported by the OpenTofu engine'
       + (environment.hosting.provider === 'cloudrun' ? '; use "releaseCommand".' : '.'));
   }
-  for (const field of ['seedCommand', 'resilience', 'credentialAliases', 'freshInitialization'] as const) {
+  for (const field of ['seedCommand', 'resilience', 'credentialAliases'] as const) {
     if (environment.database?.[field] !== undefined) {
       problems.push(field === 'seedCommand'
         ? 'database.seedCommand is not yet supported by the OpenTofu engine: remove it from the spec and have the app seed an empty database when it starts (for example in its migrations).'

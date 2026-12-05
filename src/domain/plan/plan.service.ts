@@ -2,16 +2,12 @@ import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repos
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
-import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { planServiceInstances } from '../services/service-instance.service.js';
 import { pendingRepositoryVariableEnvironment, planRepositoryVariables } from '../services/repository-variables.service.js';
-import { hasDatabaseBootstrapObservationOrCleanup, hasPendingDatabaseBootstrap } from './database-bootstrap.contract.js';
-import { planDatabaseBootstrap } from '../services/database-bootstrap.service.js';
 import { credentialSourceInputKeys } from '../services/accepted-credential-inputs.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
 import { planCredentialLifecycle, pendingCredentialUpdate } from '../services/credential-lifecycle.service.js';
 import { planDatabaseCredentialAliases } from '../services/database-credential-aliases.service.js';
-import { planDatabaseFreshInitialization } from '../services/database-fresh-initialization.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
 import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
 import { planApiPolicy } from '../services/api-policy.js';
@@ -177,7 +173,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   backupReadiness?: BackupReadiness;
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
@@ -1797,15 +1793,11 @@ export class PlanService {
       if (!('observedHosting' in stage)) return stage;
       observedHosting = stage.observedHosting;
     }
-    const retainedEnvironment = scope === 'full' ? this.envRepo.findByProjectAndName(project.id, environmentName) : undefined;
-    const handoff = domainHandoffBlocker(specResult.spec, environmentName, retainedEnvironment ?? this.envRepo.findByProjectAndName(project.id, environmentName));
+    const handoff = domainHandoffBlocker(specResult.spec, environmentName, this.envRepo.findByProjectAndName(project.id, environmentName));
     if (handoff) return { error: handoff };
-    const retainedExecutionRecovery = Boolean(retainedEnvironment && this.componentRepo.findByEnvironmentId(retainedEnvironment.id)
-      .some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
-    // Existing credential values and already acknowledged task observation are
-    // separate from infrastructure ownership. Their isolated planners validate
-    // exact targets and cannot admit a service create/update as a side effect.
-    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'credentials' && !retainedExecutionRecovery) {
+    // Existing credential values are separate from infrastructure ownership.
+    // Their isolated planners validate exact targets and cannot admit a service create/update as a side effect.
+    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'credentials') {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {
@@ -1826,35 +1818,14 @@ export class PlanService {
           ?? { error: 'The pending repository-variable write could not be reconciled.' };
       }
     } catch { return { error: 'Retained repository-variable ownership is malformed or ambiguous; no new plan is authorized.' }; }
-    const lifecycleEnvironments = this.envRepo.findByProjectId(project.id)
-      .filter(environment => scope === 'credentials' || environment.name === environmentName);
-    const observationOrCleanup = scope === 'full' && lifecycleEnvironments.some(environment =>
-      this.componentRepo.findByEnvironmentId(environment.id).some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
     // Existing credential operations have their own exact-target capability checks;
     // they do not require permission to create the desired infrastructure.
-    const providerValidation = observationOrCleanup || scope === 'credentials' || scope === 'repository'
+    const providerValidation = scope === 'credentials' || scope === 'repository'
       ? undefined : firstProviderSpecValidationFailure(specResult.spec, environmentName);
     if (providerValidation) return { error: providerValidation.message };
-    const pendingBootstrap = lifecycleEnvironments.some(environment =>
-      this.componentRepo.findByEnvironmentId(environment.id).some(component => hasPendingDatabaseBootstrap(component.bindings)));
-    if (scope !== 'full' && pendingBootstrap) {
-      return { error: 'Recover the pending private database bootstrap through its isolated plan before other lifecycle changes.' };
-    }
-    if (scope !== 'full' && lifecycleEnvironments.some(environment =>
-      this.componentRepo.findByEnvironmentId(environment.id).some(component => hasPendingDatabaseInitialization(component.bindings)))) {
-      return { error: 'Recover pending database initialization through its full-plan isolated stage before reviewing other changes.' };
-    }
     if (scope === 'credentials') return planCredentialLifecycle(projectWithSpecGitRemoteUrl(project, specResult.spec), specResult.spec, specResult.revision, environmentName, options!);
     if (options?.credential || options?.intent) return { error: 'Credential review inputs require scope=credentials.' };
     if (Object.keys(options?.secretRefs ?? {}).some(key => specResult.spec.secrets[key]?.credential)) return { error: 'Tracked credentials require a reviewed credential adoption or rotation plan.' };
-    // Retained executions must remain observable/cleanable when current source
-    // configuration drifts. New initialization or alias repairs cannot preempt
-    // the isolated recovery that apply requires before those mutations.
-    if (scope === 'full' && pendingBootstrap) {
-      return await planDatabaseBootstrap({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName, options })
-        ?? { error: 'The retained private database bootstrap could not be reconciled.' };
-    }
     const pendingCredential = pendingCredentialUpdate(project.id);
     if (pendingCredential && scope !== 'database-credential-aliases' && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
     if (scope === 'repository') {
@@ -1868,11 +1839,6 @@ export class PlanService {
       if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
       return this.planRepositoryInfrastructure(project, canonical, specResult, options);
     }
-    if (scope === 'full' && !pendingCredential) {
-      const initialization = await planDatabaseFreshInitialization({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName, options });
-      if (initialization) return initialization;
-    }
     if (scope === 'database-credential-aliases' || scope === 'full') {
       const aliases = await planDatabaseCredentialAliases({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
         spec: specResult.spec, revision: specResult.revision, environmentName,
@@ -1880,11 +1846,6 @@ export class PlanService {
       if (aliases && (!pendingCredential || !('actions' in aliases) || aliases.actions.length === 0)) return aliases;
     }
     if (pendingCredential) return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
-    if (scope === 'full') {
-      const bootstrap = await planDatabaseBootstrap({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName, options });
-      if (bootstrap) return bootstrap;
-    }
     if (scope === 'secrets') return this.planSecrets(projectWithSpecGitRemoteUrl(project, specResult.spec), environmentName, specResult, options!);
     if (scope === 'retained-cleanup') {
       const incompatibleInputs = [

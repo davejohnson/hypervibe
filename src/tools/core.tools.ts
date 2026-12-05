@@ -120,7 +120,6 @@ import { isNativeAutoDeployAction, observedNativeAutoDeployByService, planProvid
 import { planMaintenance } from '../domain/services/maintenance-plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { eligibleCredentialRequirements } from '../application/credential-plan-handoff.js';
-import { hasDatabaseBootstrapObservationOrCleanup } from '../domain/plan/database-bootstrap.contract.js';
 
 // Re-exported for existing test imports; implementation lives in apply-plan.ts.
 export { bootstrapActionResultFromSummary } from '../application/apply-plan.js';
@@ -926,19 +925,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: pending.length ? 'Review the saved plan, apply it, then run this domain-adoption plan again.' : 'The existing hosting attachment and its traffic DNS are verified.',
           next: pending.length ? ['hv_apply'] : [] });
       }
-      const retainedExecution = Boolean(retainedEnvironment && ctx.repos.components.findByEnvironmentId(retainedEnvironment.id)
-        .some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
-      const retainedExecutionRecovery = retainedExecution && (scope === undefined || scope === 'full');
-      if (cloudRunEnvironment && retainedExecution && scope === 'infrastructure') {
-        return commandError('VALIDATION', 'An acknowledged database task needs observation or cleanup before new infrastructure. Run hv_plan without scope to recover its exact execution.', { next: ['hv_plan'] });
-      }
       if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown' && scope !== 'credentials') {
         return commandError('VALIDATION', `scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
       }
       // AWS and Azure plan through the engine by default too; their other scopes keep their own planners.
       const otherEngineDefault = !cloudRunEnvironment && isEngineManaged(routingSpec?.spec.environments[routingEnvironment])
-        && (scope === undefined || scope === 'full') && !retainedExecutionRecovery;
-      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery)) {
+        && (scope === undefined || scope === 'full');
+      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly && scope !== 'credentials')) {
         const supplied = [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some((value) => value !== undefined);
         if (supplied) return commandError('VALIDATION', scope === 'teardown'
           ? 'OpenTofu teardown planning takes only project, env, scope and deleteFinalSnapshot.'
@@ -1028,8 +1021,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const currentSpecResult = specStore.get(project);
       const currentSpec = currentSpecResult?.spec;
       const plannedEnvironment = routingEnvironment;
-      if (currentSpec && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery) validateInstalledProviders(currentSpec, plannedEnvironment);
-      const envRoot = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups' && scope !== 'pause-autodeploy'
+      if (currentSpec && !repositoryOnly && scope !== 'credentials') validateInstalledProviders(currentSpec, plannedEnvironment);
+      const envRoot = currentSpec && !repositoryOnly && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups' && scope !== 'pause-autodeploy'
         ? projectEnvRoot({ source: currentSpecResult?.source, projectName: project.name, projectGitRemoteUrl: project.gitRemoteUrl })
         : undefined;
       if (envRoot) preflightRepoEnvFiles(envRoot, scope === 'retained-cleanup' ? ['.env'] : ['.env', `.env.${plannedEnvironment}`]);

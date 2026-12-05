@@ -234,9 +234,7 @@ Database creation uses the official PostgreSQL template and verifies exact
 service, environment, image, volume and credential-reference evidence. Unknown
 creation outcomes retain recovery identity and block another create. Missing or
 ambiguous persistence must never trigger replacement, restart or an empty-volume
-repair. Explicit fresh initialization remains confined to the eligibility and
-confirmation boundaries in [database provisioning recovery](../database-provision-recovery.md)
-and [initialization/bootstrap](../database-initialization-bootstrap.md).
+repair. See [database provisioning recovery](../database-provision-recovery.md).
 
 Railway can detach a datastore volume when its service is deleted. A reviewed
 PostgreSQL or Redis teardown can resume using the bound volume ID after verifying
