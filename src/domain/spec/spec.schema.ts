@@ -1,5 +1,4 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
-import { repositoryEnvironment } from './repository-environment.js';
 import { billingExportSchema } from './billing-export.js';
 import { credentialTrackingSchema } from './credential.schema.js';
 import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
@@ -224,26 +223,6 @@ const databaseBackupPolicySchema = z.object({
   }
 });
 
-const databaseRestoreDrillSchema = z.object({
-  /** Managed GitHub Actions schedule for the isolated restore verification. */
-  schedule: githubScheduleSpecSchema,
-  /** Existing repository secret containing a minimal-role GCP service-account JSON key. */
-  credentialsSecret: z.string().regex(
-    /^[A-Z_][A-Z0-9_]*$/,
-    'restore-drill credentialsSecret must be a valid uppercase GitHub Actions secret name'
-  ).default('HYPERVIBE_CLOUDSQL_DRILL_CREDENTIALS'),
-  /** One read-only SQL statement executed against the restored temporary instance. */
-  verificationQuery: z.string().min(1).max(4096)
-    .refine((value) => !value.includes('${{'), 'verificationQuery cannot contain GitHub expression interpolation')
-    .refine((value) => /^(select|with)\b/i.test(value.trim()), 'verificationQuery must begin with SELECT or WITH')
-    .refine((value) => !value.trim().replace(/;\s*$/, '').includes(';'), 'verificationQuery must contain one SQL statement')
-    .default('SELECT 1'),
-  /** Restore far enough behind now that the PITR log has reached durable storage. */
-  restoreLagMinutes: z.number().int().min(5).max(1440).default(5),
-  /** Failed labeled drill instances remain inspectable until a later run collects them. */
-  retainFailedInstanceDays: z.number().int().min(1).max(14).default(3),
-}).strict();
-
 const databaseResilienceSchema = z.object({
   /** Named one-use provider snapshot; removing intent never deletes its backup. */
   checkpoint: z.object({
@@ -261,13 +240,13 @@ const databaseResilienceSchema = z.object({
       tier: z.string().min(1).optional(),
     }).strict()
   ).optional(),
-  /** Scheduled restore into an isolated temporary instance, followed by SQL verification. */
-  restoreDrill: databaseRestoreDrillSchema.optional(),
+  /** Removed: scheduled GitHub Actions restore drills. Use database.automatedBackups and database.restoreCopy. */
+  restoreDrill: z.unknown().optional(),
 }).strict().superRefine((resilience, ctx) => {
-  if (resilience.restoreDrill && !resilience.backups) {
+  if (resilience.restoreDrill !== undefined) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'restoreDrill requires a declared backups policy with point-in-time recovery',
+      message: 'Scheduled database restoreDrill workflows were removed. Use database.automatedBackups: true and database.restoreCopy for native cloud backups and restores, and delete any .github/workflows/hypervibe-restore-drill-*.yml files.',
       path: ['restoreDrill'],
     });
   }
@@ -1740,11 +1719,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),
-      destination: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/).optional(),
-      /** Published Hypervibe helper artifact; a mutable tag cannot authorize recovery work. */
-      runnerImage: z.string().regex(/^[^@\s]+@sha256:[a-f0-9]{64}$/).optional(),
-      fileReferenceQueries: z.array(z.object({ storageName: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),
-        query: z.string().trim().min(1).max(16000) }).strict()).max(32).optional(),
+      destination: z.unknown().optional(),
+      runnerImage: z.unknown().optional(),
+      fileReferenceQueries: z.unknown().optional(),
     }).strict(),
     z.object({
       mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500),
@@ -1905,15 +1882,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
   }
   if (environment.backups?.mode === 'daily') {
-    const destination = environment.backups.destination;
-    if (destination && environment.storage?.[destination]?.purpose !== 'backup') ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['backups', 'destination'], message: 'The backup destination must name separate storage declared with purpose="backup".' });
-    const seen = new Set<string>();
-    for (const [index, reference] of (environment.backups.fileReferenceQueries ?? []).entries()) {
-      if (seen.has(reference.storageName) || !environment.database || !environment.storage?.[reference.storageName]
-        || environment.storage[reference.storageName].purpose === 'backup') ctx.addIssue({ code: z.ZodIssueCode.custom,
-        path: ['backups', 'fileReferenceQueries', index], message: 'Each file reference query requires a database and a unique application storage source.' });
-      seen.add(reference.storageName);
+    for (const field of ['destination', 'runnerImage', 'fileReferenceQueries'] as const) {
+      if (environment.backups[field] !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['backups', field],
+          message: `The legacy GitHub Actions backup runner (backups.${field}) was removed. Use native database.automatedBackups: true and storage.<name>.automatedBackups: true, and delete any .github/workflows/hypervibe-backup-*.yml and .hypervibe/backups-*.json files.` });
+      }
     }
   }
   if (environment.autofix !== undefined) {
@@ -2768,33 +2741,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       message: `github.canonicalEnvironment targets unknown environment "${spec.github.canonicalEnvironment}"`,
       path: ['github', 'canonicalEnvironment'],
     });
-  }
-  const restoreDrillEnvironments = Object.entries(spec.environments)
-    .filter(([, environment]) => Boolean(environment.database?.resilience?.restoreDrill))
-    .map(([environmentName]) => environmentName);
-  if (restoreDrillEnvironments.length > 0 && (!spec.github || spec.github.enabled === false)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'database restoreDrill requires enabled top-level github desired state for its managed scheduled workflow',
-      path: ['github'],
-    });
-  }
-  if (restoreDrillEnvironments.length > 1) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'the first restore-drill slice supports one canonical environment per repository',
-      path: ['environments'],
-    });
-  }
-  if (restoreDrillEnvironments.length === 1) {
-    const canonicalEnvironment = repositoryEnvironment(spec);
-    if (restoreDrillEnvironments[0] !== canonicalEnvironment) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `database restoreDrill must target the GitHub canonical environment "${canonicalEnvironment}" in the first slice`,
-        path: ['environments', restoreDrillEnvironments[0], 'database', 'resilience', 'restoreDrill'],
-      });
-    }
   }
   const deliveryEventOwners = Object.entries(spec.environments)
     .filter(([, environment]) => Boolean(environment.email.deliveryEvents))

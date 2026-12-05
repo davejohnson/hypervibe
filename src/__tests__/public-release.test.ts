@@ -158,27 +158,7 @@ describe('public release configuration', () => {
     );
   });
 
-  it('requires a verified backup helper in both release modes and retains its digest receipt', () => {
-    const jobs = releaseJobs();
-    const helper = jobs['publish-backup-helper'];
-    expect(helper).toBeDefined();
-    expect(helper.needs).toContain('validate-package');
-    expect(helper.if).toBeUndefined();
-    expect(helper.permissions).toEqual({ contents: 'read', packages: 'write' });
-    expect(helper.steps).toContainEqual(expect.objectContaining({
-      id: 'backup', run: 'node scripts/release-backup-runner.mjs',
-    }));
-    const artifact = helper.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
-    expect(artifact.with).toMatchObject({ name: 'Hypervibe-backup-runner', path: 'build/backup-runner-release.json', 'if-no-files-found': 'error' });
-    expect(helper.outputs.image).toBe('${{ steps.backup.outputs.image }}');
-    expect(jobs['publish-package'].needs).toContain('publish-backup-helper');
-    const download = jobs.release.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/download-artifact@'));
-    expect(download.with.pattern).toBe('Hypervibe-*');
-    expect(jobs.release.steps.find((step: { name: string }) => step.name === 'Verify release assets').run)
-      .toContain('release-assets/backup-runner-release.json');
-  });
-
-  it.each([false, true])('blocks npm publication on missing or failed helper evidence; npm-only=%s', npmOnly => {
+  it.each([false, true])('requires validation and matching macOS build mode before npm publication; npm-only=%s', npmOnly => {
     const job = releaseJobs()['publish-package'];
     // Execute this workflow's boolean GitHub expression against both release
     // modes. The expression uses only needs, always(), &&, || and equality.
@@ -188,12 +168,8 @@ describe('public release configuration', () => {
       'release-mode': { result: 'success', outputs: { npm_only: String(npmOnly) } },
       'validate-package': { result: 'success' },
       'build-macos': { result: npmOnly ? 'skipped' : 'success' },
-      'publish-backup-helper': { result: 'success' },
     };
     expect(admission(needs, () => true)).toBe(true);
-    for (const result of ['failure', 'cancelled', 'skipped', undefined]) {
-      expect(admission({ ...needs, 'publish-backup-helper': { result } }, () => true), String(result)).toBe(false);
-    }
     expect(admission({ ...needs, 'validate-package': { result: 'failure' } }, () => true)).toBe(false);
     if (!npmOnly) expect(admission({ ...needs, 'build-macos': { result: 'skipped' } }, () => true)).toBe(false);
   });

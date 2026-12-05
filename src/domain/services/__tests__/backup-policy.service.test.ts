@@ -30,11 +30,26 @@ function factory() {
 }
 
 describe('default backup discovery and observation', () => {
-  it('reports the retained-set defaults and missing helper instead of leaving setup gaps implicit', async () => {
-    const f = factory();
-    expect(await observeBackupPolicy({ spec, environment, components: [component], adapterFactory: f.adapters }))
-      .toMatchObject({ managedProgram: { state: 'blocked', retainSets: 7, maxDataAgeHours: 24, restoreEveryDays: 7,
-        destination: 'hypervibe-backups', issues: ['The managed private backup runner requires a published immutable Hypervibe helper image.'] } });
+  it('rejects removed GitHub Actions backup runner and restoreDrill spec fields with upgrade guidance', () => {
+    const runner = environmentSpecSchema.safeParse({
+      hosting: { provider: 'railway' }, services: {},
+      backups: { mode: 'daily', runnerImage: 'ghcr.io/acme/backup@sha256:' + 'a'.repeat(64) },
+    });
+    expect(runner.success).toBe(false);
+    if (!runner.success) {
+      expect(runner.error.issues.map(i => i.message).join(' ')).toContain('database.automatedBackups: true');
+      expect(runner.error.issues.map(i => i.message).join(' ')).toContain('hypervibe-backup-*.yml');
+    }
+
+    const drill = environmentSpecSchema.safeParse({
+      hosting: { provider: 'cloudrun' }, services: {},
+      database: { provider: 'cloudsql', resilience: { backups: { retainedBackups: 8, pitrRetentionDays: 7 }, restoreDrill: { schedule: { cron: '0 4 * * 1' } } } },
+    });
+    expect(drill.success).toBe(false);
+    if (!drill.success) {
+      expect(drill.error.issues.map(i => i.message).join(' ')).toContain('database.restoreCopy');
+      expect(drill.error.issues.map(i => i.message).join(' ')).toContain('hypervibe-restore-drill-*.yml');
+    }
   });
 
   it('reports omitted backup intent as disabled without mutating the spec', () => {

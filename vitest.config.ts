@@ -20,7 +20,6 @@ const heavyGroups = {
   ],
   'heavy-2': [
     'src/adapters/engine/opentofu/__tests__/recaptcha-key.test.ts',
-    'src/__tests__/backup-runner-image.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-handoff.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.validation.test.ts',
     'src/adapters/dns/tofu/__tests__/dns-provider-validation.test.ts',

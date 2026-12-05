@@ -23,8 +23,6 @@ import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/pla
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { isScopedSecretAction, scopedSecretObservation } from '../domain/plan/scoped-secrets.js';
 import { deploymentPrerequisitePhase, isManagedCiCredentialAction } from '../domain/plan/plan-stage.js';
-import { compileManagedBackupFiles } from '../domain/services/managed-backup-workflows.service.js';
-import { withBackupStorageDefaults } from '../domain/services/backup-strategy.service.js';
 import { environmentResourceName } from '../domain/services/resource-names.js';
 import {
   ConvergeExecutor,
@@ -929,7 +927,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const backupProvisioningOnly = planScope === 'backup-provisioning';
   const ciCredentialsOnly = planScope === 'managed-ci-credentials';
   const managedCiBindingsOnly = planScope === 'managed-ci-bindings' || planScope === 'hosting-bindings';
-  const workflowPublicationOnly = planScope === 'managed-ci-publication' || planScope === 'backup-program-publication';
+  const workflowPublicationOnly = planScope === 'managed-ci-publication';
   const projectForPreflight = spec.gitRemoteUrl
     ? { ...project, gitRemoteUrl: spec.gitRemoteUrl }
     : project;
@@ -1045,9 +1043,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
         spec, environmentName: envName, action }) });
     return { kind: 'executed', envName, result, actionScopedWarnings: ['Repository-variable readback does not prove a workflow ran.'] };
   }
-  const rawEnvironmentSpec = spec.environments[envName];
-  const envSpec = rawEnvironmentSpec && planScope === 'backup-provisioning'
-    ? withBackupStorageDefaults(rawEnvironmentSpec) : rawEnvironmentSpec;
+  const envSpec = spec.environments[envName];
   if (planScope === 'repository' || !envSpec) {
     if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id
       || !environment || loaded.run.environmentId !== environment.id
@@ -1279,7 +1275,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     .map((action) => action.resource.provider);
   const workflowPublicationActions = loaded.document.actions.filter((action) =>
     action.type !== 'noop'
-    && (action.metadata?.workflowPublicationRequired === true || action.metadata?.backupWorkflowPublicationRequired === true)
+    && action.metadata?.workflowPublicationRequired === true
   );
   const workflowPublicationProviders = workflowPublicationActions.map((action) => {
     const codeProvider = stringField(asRecord(action.metadata), 'codeProvider');
@@ -1765,20 +1761,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       return applyGitHubCollaboration({ project: applyProject, spec, environmentName: envName, action });
     }
     if (capability === 'github.infrastructure.sync') {
-      if (planScope === 'backup-program-publication') {
-        const reviewedFiles = action.metadata?.desiredFiles;
-        const publishing = Array.isArray(reviewedFiles) && reviewedFiles.length > 0;
-        if (action.metadata?.backupEnvironment !== envName || envSpec.backups?.mode !== (publishing ? 'daily' : 'disabled')) {
-          return { success: false, status: 'blocked', message: 'The selected backup publication no longer matches the explicit environment backup intent. Re-run hv_plan scope="backups".' };
-        }
-        if (publishing) {
-          const current = await compileManagedBackupFiles({ project: applyProject, spec, environmentName: envName });
-          if (current.issues.length || current.files.length !== reviewedFiles.length || current.files.some(file =>
-            !reviewedFiles.some(reviewed => reviewed?.path === file.path && reviewed.content === file.content && reviewed.hash === file.hash))) {
-            return { success: false, status: 'blocked', message: 'The saved backup program differs from the current configuration or generator. Re-run hv_plan scope="backups" and review the new files.' };
-          }
-        }
-      }
       const expectedRepository = resolveGitHubInfrastructureRepository(applyProject, spec);
       if (action.resource.name !== expectedRepository) {
         return blockedActionIdentity(

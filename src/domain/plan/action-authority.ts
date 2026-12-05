@@ -246,15 +246,6 @@ function hasServiceDeleteTarget(action: PlanAction): boolean {
     || (scope === 'environment' && Boolean(providerScope.environmentId));
 }
 
-function githubInfrastructureIncludesRestoreDrill(action: PlanAction): boolean {
-  const files = action.metadata?.desiredFiles;
-  return Array.isArray(files) && files.some((file) => {
-    if (!file || typeof file !== 'object' || Array.isArray(file)) return false;
-    const path = (file as Record<string, unknown>).path;
-    return typeof path === 'string' && path.includes('restore-drill');
-  });
-}
-
 function metadataBoolean(action: PlanAction, key: string): boolean | undefined {
   const value = action.metadata?.[key];
   return typeof value === 'boolean' ? value : undefined;
@@ -590,15 +581,9 @@ export function resolvePlanActionAuthority(
   }
   if (
     isGitHubInfrastructureAction(action)
-    && (action.metadata?.backupWorkflowPublicationRequired !== true || action.requiresConfirm === true
-      && (action.billable === true || Array.isArray(action.metadata?.desiredFiles) && action.metadata.desiredFiles.length === 0))
     && exactResource(action, 'repo', 'github')
     && action.type === 'update'
     && action.resource.name === metadataString(action, 'repository')
-    && (
-      !githubInfrastructureIncludesRestoreDrill(action)
-      || action.billable === true
-    )
   ) {
     return authority(action, 'github.infrastructure.sync');
   }

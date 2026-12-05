@@ -31,7 +31,6 @@ import { observeBackupPolicy, resolveBackupPolicies } from '../services/backup-p
 import { planBackupPolicy } from '../services/backup-policy-plan.service.js';
 import { observeBackupHealth } from '../services/backup-health.service.js';
 import { assessBackupReadiness, backupEvidenceSummary, type BackupReadiness } from '../services/backup-readiness.js';
-import { resolveBackupStrategy, withBackupStorageDefaults } from '../services/backup-strategy.service.js';
 import { databaseTeardownVolumeProvider, providerRegistry } from '../registry/provider.registry.js';
 import { firstProviderSpecValidationFailure } from '../services/provider-spec-validation.js';
 import { SpecStore, type SpecResult } from '../spec/spec.store.js';
@@ -65,7 +64,6 @@ import {
   isManagedCiBindingAction,
   isManagedCiBindingRoot,
   isBackupProvisioningAction,
-  isBackupProgramPublicationAction,
   orderActions,
   type PlanRunDocument,
 } from './converge.executor.js';
@@ -116,7 +114,6 @@ import {
   planGitHubCollaboration,
 } from '../services/repo-collaboration.service.js';
 import {
-  GITHUB_INFRASTRUCTURE_OPERATION,
   githubCanonicalEnvironment,
   githubInfrastructureConnectionBlock,
   shouldPlanGitHubDelegatedSecrets,
@@ -180,7 +177,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
+  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   backupReadiness?: BackupReadiness;
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
@@ -1904,7 +1901,6 @@ export class PlanService {
       }
     }
     const projectForPlan = projectWithSpecGitRemoteUrl(project, specResult.spec);
-    let scopedBackupProgram: Awaited<ReturnType<typeof planGitHubInfrastructure>> | undefined;
     if (scope === 'backups') {
       const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
       const components = environment ? this.componentRepo.findByEnvironmentId(environment.id) : [];
@@ -1913,43 +1909,25 @@ export class PlanService {
         || components.some(component => component.bindings.unresolvedMutation !== undefined)) {
         return { error: 'Resolve retained or uncertain data-resource identities through the full lifecycle before changing backup programs.' };
       }
-      scopedBackupProgram = await planGitHubInfrastructure({ project: projectForPlan, spec: specResult.spec,
-        environmentName, backupEnvironment: environmentName });
-      const publications = scopedBackupProgram.actions.filter(isBackupProgramPublicationAction);
-      const disabled = specResult.spec.environments[environmentName].backups?.mode === 'disabled';
-      // Exact, independently observed backup programs have their own repository
-      // authority. App API policy, source detachment and release-workflow drift
-      // cannot authorize or obstruct this repository-only operation.
-      if (publications.length === 1 || disabled || scopedBackupProgram.blocked.length > 0) {
-        const blocked: EnvironmentPlan['blocked'] = [...scopedBackupProgram.blocked, ...this.providerPreflight(publications.map(action => action.resource.provider))];
-        for (const action of scopedBackupProgram.actions) {
-          if (action.metadata?.blockedReason) blocked.push({ category: 'prerequisite', provider: action.resource.provider,
-            reason: action.reason });
-        }
-        const selectedScope = publications.length ? 'backup-program-publication' as const : 'backup-readiness' as const;
-        const readiness = { ready: blocked.length === 0, policyReady: disabled, recoveryPointReady: disabled,
-          restoreReady: disabled, resources: [], gaps: blocked.map(block => block.reason) };
-        const actions = publications.map(action => ({ ...action, dependsOn: undefined }));
-        const document: PlanRunDocument = { kind: 'hv_plan', scope: selectedScope, environmentName,
-          specRevision: specResult.revision, observedFingerprint: null, actions, unmanaged: [],
-          warnings: scopedBackupProgram.warnings, ...(selectedScope === 'backup-readiness' ? { backupReadiness: readiness } : {}) };
+      if (specResult.spec.environments[environmentName]?.backups?.mode === 'disabled') {
+        const readiness = { ready: true, policyReady: true, recoveryPointReady: true, restoreReady: true, resources: [], gaps: [] };
+        const document: PlanRunDocument = { kind: 'hv_plan', scope: 'backup-readiness', environmentName,
+          specRevision: specResult.revision, observedFingerprint: null, actions: [], unmanaged: [],
+          warnings: [], backupReadiness: readiness };
         const record = environment ?? this.envRepo.create({ projectId: project.id, name: environmentName });
         const run = this.runRepo.create({ projectId: project.id, environmentId: record.id, type: 'plan',
           plan: document as unknown as Record<string, unknown> });
         this.runRepo.updateStatus(run.id, 'succeeded');
-        return { planRunId: run.id, scope: selectedScope, environmentName, specRevision: specResult.revision,
-          specSource: specResult.source ?? { kind: 'local' }, observed: null, verified: blocked.length === 0,
-          actions, unmanaged: [], warnings: scopedBackupProgram.warnings, inputRequired: [], blocked,
-          ...(selectedScope === 'backup-readiness' ? { backupReadiness: readiness } : {}) };
+        return { planRunId: run.id, scope: 'backup-readiness', environmentName, specRevision: specResult.revision,
+          specSource: specResult.source ?? { kind: 'local' }, observed: null, verified: true,
+          actions: [], unmanaged: [], warnings: [], inputRequired: [], blocked: [], backupReadiness: readiness };
       }
     }
     if (scope === 'full') {
       const variables = await this.planRepositoryVariableStage(projectForPlan, environmentName, specResult, options);
       if (variables) return variables;
     }
-    const declaredEnvironmentSpec = specResult.spec.environments[environmentName];
-    const environmentSpec = scope === 'backups' && declaredEnvironmentSpec
-      ? withBackupStorageDefaults(declaredEnvironmentSpec) : declaredEnvironmentSpec;
+    const environmentSpec = specResult.spec.environments[environmentName];
     if (!environmentSpec) {
       if (scope === 'retained-cleanup') {
         return {
@@ -2914,37 +2892,16 @@ export class PlanService {
     if (repoCollaboration.action) {
       actions.push(repoCollaboration.action);
     }
-    const githubInfrastructure = scopedBackupProgram ?? await planGitHubInfrastructure({
+    const githubInfrastructure = await planGitHubInfrastructure({
       project: projectForPlan,
       spec: specResult.spec,
       environmentName,
-      ...(scope === 'backups' ? { backupEnvironment: environmentName } : {}),
       suppliedSecretValues: delegatedSecretValues,
     });
     const secretInputRequired = [
       ...delegatedSecrets.inputRequired,
       ...githubInfrastructure.inputRequired,
     ];
-    if (environmentSpec.database?.resilience?.restoreDrill) {
-      const restorePrerequisites = actions
-        .filter((action) =>
-          action.type !== 'noop'
-          && action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.backupPolicyConfigure
-        )
-        .map((action) => action.id);
-      for (const action of githubInfrastructure.actions) {
-        if (
-          action.type !== 'noop'
-          && action.metadata?.operation === GITHUB_INFRASTRUCTURE_OPERATION
-          && restorePrerequisites.length > 0
-        ) {
-          action.dependsOn = Array.from(new Set([
-            ...(action.dependsOn ?? []),
-            ...restorePrerequisites,
-          ]));
-        }
-      }
-    }
     const githubConfirmationActions = githubInfrastructure.actions.filter((action) => action.requiresConfirm);
     actions.push(...githubInfrastructure.actions.filter((action) => !action.requiresConfirm));
     blocked.push(...githubInfrastructure.blocked);
@@ -3207,10 +3164,8 @@ export class PlanService {
         return { error: 'A service-filtered plan cannot bypass backup readiness. Run hv_plan without services to review protection for every persistent resource.' };
       }
       const unbound = backupObservation.policy.resources.filter(resource => resource.bindingState === 'unbound');
-      const backupDestination = resolveBackupStrategy(environmentSpec).destination;
       const provisioningRoots = actions.filter(action => action.type !== 'noop' && isBackupProvisioningAction(action)
         && (['project', 'environment'].includes(action.resource.kind) && unbound.length > 0
-          || action.resource.kind === 'storage' && action.resource.name === backupDestination
           || unbound.some(resource => resource.kind === action.resource.kind && resource.name === action.resource.name
             && resource.provider === action.resource.provider)));
       // Native namespace identity is needed to observe and review resource

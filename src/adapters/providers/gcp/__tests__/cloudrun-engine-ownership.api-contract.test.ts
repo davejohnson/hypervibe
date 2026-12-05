@@ -1,12 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CloudRunAdapter } from '../cloudrun.adapter.js';
 import '../cloudsql.adapter.js';
-import { providerRegistry } from '../../../../domain/registry/provider.registry.js';
-import { compileDatabaseRestoreDrillFiles } from '../../../../domain/services/database-restore-drill.service.js';
 import type { Environment } from '../../../../domain/entities/environment.entity.js';
 import type { Service } from '../../../../domain/entities/service.entity.js';
 import type { MaintenanceWorkloadSnapshot } from '../../../../domain/ports/maintenance.port.js';
-import type { ProjectSpec } from '../../../../domain/spec/spec.schema.js';
 
 const createdAt = new Date();
 const environment: Environment = { id: 'env', projectId: 'project', name: 'production', createdAt, updatedAt: createdAt,
@@ -67,16 +64,5 @@ describe('GCP operational helpers respect engine ownership', () => {
       expect(result).toMatchObject({ success: false, data: { applied: 0, mutationAttempted: false } });
       expect(result.error).toMatch(/plan/i);
     }
-  });
-
-  it('does not compile clone/delete workflows through Cloud SQL registry metadata', () => {
-    const result = compileDatabaseRestoreDrillFiles({ project: { id: 'project', name: 'demo' } as any,
-      spec: { version: 1, project: 'demo', environments: { production: { database: { provider: 'cloudsql', engine: 'postgres', resilience: { restoreDrill: { schedule: { cron: '0 4 * * 1' }, verificationQuery: 'SELECT 1' } } } } } } as unknown as ProjectSpec,
-      environmentRepo: { findByProjectAndName: () => environment } as any,
-      componentRepo: { findByEnvironmentAndType: () => ({ environmentId: 'env', type: 'postgres', externalId: 'db', bindings: { provider: 'cloudsql', instanceId: 'db', connectionName: 'gcp-project:us-central1:db', database: 'app' } }) } as any,
-    });
-    expect(result.files).toEqual([]);
-    expect(result.issues).toEqual([expect.objectContaining({ code: 'database_restore_drill_unsupported' })]);
-    expect(providerRegistry.getMetadata('cloudsql')?.orchestration?.databaseRestoreDrill).toBeUndefined();
   });
 });
