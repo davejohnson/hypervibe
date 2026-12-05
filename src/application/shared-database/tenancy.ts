@@ -1,4 +1,4 @@
-import { grantHostWorker, verifyHostRoles } from './host-worker.js';
+import { grantHostWorker } from './host-worker.js';
 import crypto from 'node:crypto';
 import {
   TENANT_WRITER_LOCK, TenantBusyError, TenantRefusedError, dropTenant, ensureTenant, listTenants, observeTenant, retireTenantLogin, setTenantLoginPassword, tenantNames,
@@ -19,7 +19,7 @@ import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, se
  * file decides when each of its calls is allowed and what gets recorded.
  */
 export const SHARED_DATABASE_OPERATION = 'gcpSharedDatabase';
-export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'rotate' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'switch' | 'confirm-moved';
+export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'rotate' | 'retire' | 'release' | 'unprotect-server' | 'remove-server';
 export type SharedDatabaseRecord = NonNullable<GcpDatabaseBinding['database']>;
 
 /** Everything a step needs, saved on its reviewed action. None of it is secret. */
@@ -40,16 +40,6 @@ export interface StepMetadata {
   restoreProtection?: true;
   /** retire: the secret version every service had moved to when this was reviewed. */
   secretVersion?: string;
-  /** The reviewed switch keeps the source paused if a submitted copy fails. */
-  pauseOnCopyFailure?: true;
-  reviewedNotNullLabels?: string[];
-  /**
-   * A move's steps: the environment's own server, both servers' PostgreSQL version, and the secret version holding the
-   * connection the workloads are switched to (`secretVersion` above is the one they run now).
-   */
-  own?: { instanceName: string; secretVersion: string; majorVersion: number };
-  /** server, allocate: set when the environment still has a server of its own and this database is being made for a move onto the shared one. */
-  ownInstance?: string;
 }
 
 export interface ReviewedServerPlan { planId: string; state: EngineStateIdentity; segment: EngineActionSegment }
@@ -132,7 +122,7 @@ export function credentialState(seen: Seen<SeenConnectionSecret>, target: { secr
 }
 
 /** `unsettled`: workloads that could not be found, or whose newest revision is not the one serving. Only a step that deletes data asks. */
-export type RunningSecretVersions = (expected?: import('../../adapters/providers/gcp/gcp-host-move-workloads.js').HostMoveConnection) => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
+export type RunningSecretVersions = () => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
 
 export interface StepContext {
   cloud: SharedDatabaseCloud;
@@ -298,8 +288,7 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
         }
         if (recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
       });
-      if (scope.host && scope.moveSource && scope.workerLogin) await verifyHostRoles(tenants.admin, identity, scope.workerLogin);
-      else if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
+      if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
       const current = await credential();
       if (current.ready) {
         context.record(recordOf(context, identity, { activeLogin: current.login! }));

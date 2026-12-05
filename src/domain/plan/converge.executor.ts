@@ -1,4 +1,3 @@
-import { recordRetiredSourceAction, recordRetiredSourceOperation } from '../services/gcp-database-location.js';
 import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
@@ -496,7 +495,7 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A domain handoff requires its own plan.' });
   }
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
-  const engineOperations = [recordRetiredSourceOperation, 'gcpDatabaseHostRestoreRehearsal', 'gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
+  const engineOperations = ['gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpHttpsForget', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
     'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
@@ -521,27 +520,6 @@ export const planRunDocumentSchema = z.object({
     const host = (engine as { databaseHost?: { identity?: { id?: string } } } | undefined)?.databaseHost;
     const hostLock = host === undefined ? !document.lockEnvironmentIds?.length : typeof host?.identity?.id === 'string'
       && isDeepStrictEqual(document.lockEnvironmentIds, [host.identity.id]);
-    const restore = document.actions.find(a => a.metadata?.operation === 'gcpDatabaseHostRestoreRehearsal' || a.id === 'database-host:rehearse-restore');
-    if (restore || (engine as { hostRestoreRehearsal?: unknown })?.hostRestoreRehearsal) {
-      if (!restore || !(engine as { hostRestoreRehearsal?: unknown }).hostRestoreRehearsal || document.actions.length !== 1
-        || !restore.verified || !restore.billable || !restore.requiresConfirm || restore.type !== 'create' || restore.id !== 'database-host:rehearse-restore'
-        || restore.metadata?.operation !== 'gcpDatabaseHostRestoreRehearsal' || restore.metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId
-        || restore.resource.kind !== 'database' || restore.resource.provider !== 'gcp' || restore.resource.name !== 'restore-rehearsal'
-        || engineSegmentOf(restore) || host || document.lockEnvironmentIds?.length || restore.dependsOn?.length) {
-        ctx.addIssue({ code: 'custom', message: 'A disposable database restore requires its exact, separately confirmed staging job.' });
-      }
-    }
-    const recovered = (engine as { retiredHostSource?: { sourcePlan?: string; host?: { id?: string } } })?.retiredHostSource;
-    const recording = document.actions.find(a => a.id === recordRetiredSourceAction || a.metadata?.operation === recordRetiredSourceOperation);
-    if (recovered || recording) {
-      if (!recovered || !z.uuid().safeParse(recovered.sourcePlan).success || !z.uuid().safeParse(recovered.host?.id).success
-        || !isDeepStrictEqual(host?.identity, recovered.host) || !isDeepStrictEqual(document.lockEnvironmentIds, [recovered.host?.id]) || !recording || document.actions.length !== 1
-        || recording.id !== recordRetiredSourceAction || recording.metadata?.operation !== recordRetiredSourceOperation
-        || recording.type !== 'update' || !recording.verified || recording.resource.provider !== 'gcp' || recording.resource.kind !== 'environment'
-        || recording.resource.name !== document.environmentName || engineSegmentOf(recording)) {
-        ctx.addIssue({ code: 'custom', message: 'Recording a completed source removal requires its isolated host-locked recovery plan.' });
-      }
-    }
     const hostStage = document.actions.find(action => ['gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
     if (hostStage && (!host || document.actions.length !== 1 || !hostStage.verified || hostStage.resource.provider !== 'gcp'
       || hostStage.resource.kind !== 'environment' || engineSegmentOf(hostStage)
