@@ -148,6 +148,21 @@ describe('leftover inventory', () => {
   });
 });
 
+it('refuses a saved AWS plan for a different approved account or region', async () => {
+  const { assertFixturePlanPlacement } = await import('./engine-fixture.js');
+  const scope = { cloud: 'aws' as const, nativeProjectId: '123456789012', region: 'us-west-2' };
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: '987654321098', region: scope.region } }, scope)).toThrow('approved fixture');
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: 'us-east-1' } }, scope)).toThrow('approved fixture');
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: scope.region } }, scope)).not.toThrow();
+});
+
+it('requires runtime cache evidence for the fixture that provisions Redis', () => {
+  const body = { service: 'hypervibe-provider-conformance', revision: 'create', database: true, worker: true, storage: true, scheduled: true, onDemand: true };
+  expect(engineFixtureResponseProblem(200, body, 'create', undefined, true)).toContain('cache miss');
+  expect(engineFixtureResponseProblem(200, { ...body, cache: true }, 'create', undefined, true)).toBeUndefined();
+  expect(engineFixtureResponseProblem(200, body, 'create')).toBeUndefined();
+});
+
 describe('web start command checks', () => {
   it('leaves the image in charge when no start command is given, and reports how the web service was started', async () => {
     const { engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureEntrypointDockerfile } = await import('./engine-fixture.js');

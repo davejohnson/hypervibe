@@ -30,14 +30,17 @@ export async function readReleaseProof(origin: string, expected: string, before?
   return proof.data;
 }
 
-export function assertFailedWebRelease(value: unknown, environment: string): void {
+export function assertFailedWebRelease(value: unknown, environment: string, provider?: string): void {
   const failure = z.object({ ok: z.literal(false), error: z.object({ code: z.literal('PROVIDER_ERROR'), details: z.object({
     environment: z.literal(environment), results: z.tuple([z.object({ service: z.literal('web'), status: z.literal('failed'),
-      imageUri: z.string().min(1), message: z.string(), health: z.object({ status: z.number() }).optional() })]),
+      imageUri: z.string().min(1), message: z.string(), health: z.object({ status: z.number() }).optional(),
+      observedServing: z.object({ image: z.string().min(1) }).optional() })]),
   }) }) }).safeParse(value);
   if (failure.success) {
     const web = failure.data.error.details.results[0];
     if (web.health?.status === 503 || /did not become healthy|revision [\w-]+ unhealthy/i.test(web.message)) return;
+    if (provider === 'azure' && web.message.startsWith('The candidate did not complete rollout.') && web.health?.status === 200
+      && web.observedServing && web.observedServing.image !== web.imageUri) return;
   }
   throw new Error('The release did not provide a terminal health-related failure for the selected web image.');
 }

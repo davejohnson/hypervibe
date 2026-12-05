@@ -1,6 +1,7 @@
 import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
+import { createClient } from 'redis';
 
 // One file, four roles. `node server.mjs` serves HTTP; `worker` writes a heartbeat for as long as it runs;
 // `scheduled` writes one heartbeat and exits; `ondemand` finishes queued jobs. All use the DATABASE_URL
@@ -80,6 +81,21 @@ async function storageRoundTrip() {
   return false;
 }
 
+async function cacheRoundTrip() {
+  const value = randomUUID();
+  const key = `hypervibe:fixture:${value}`;
+  const client = createClient({ url: process.env.REDIS_URL, socket: { connectTimeout: 3000, reconnectStrategy: false } });
+  client.on('error', () => {}); // Never print the connection URL or credentials.
+  try {
+    await client.connect();
+    if (await client.get(key) !== null) return false;
+    await client.set(key, value, { EX: 60 });
+    return await client.get(key) === value;
+  } finally {
+    if (client.isOpen) client.destroy();
+  }
+}
+
 if (role === 'worker') {
   const tick = () => beat('worker').catch(() => undefined);
   tick();
@@ -133,6 +149,10 @@ if (role === 'worker') {
       body.onDemand = await onDemandWork();
     } catch { /* reported as false */ }
     try { body.storage = await storageRoundTrip(); } catch { /* reported as false */ }
+    if (process.env.REDIS_URL) {
+      body.cache = false;
+      try { body.cache = await cacheRoundTrip(); } catch { /* reported as false */ }
+    }
     response.end(JSON.stringify(body));
   }).listen(port, '0.0.0.0');
 }

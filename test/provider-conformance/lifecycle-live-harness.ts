@@ -14,14 +14,16 @@ export interface FixtureJournal {
   project: string;
   environment: string;
   phase: 'prepared' | 'creating' | 'running' | 'updating' | 'cleaning' | 'cleaned' | 'cleanup-required';
+  failedPhase?: 'creating' | 'running' | 'updating';
   resources: NativeFixtureResource[];
   /** Exact pre-existing resources proved retained, never reported as natively absent. */
   retainedResources?: NativeFixtureResource[];
+  releaseCommits?: Partial<Record<'create' | 'update', string>>;
   /**
    * databaseClosed: the database refused a connection from outside while the app was using it.
    * sibling: a second environment joined the project's shared pieces, worked and left while the first kept working.
    */
-  checks: { created: boolean; noop: boolean; updated: boolean; absent: boolean; retained?: boolean; databaseClosed?: boolean; sibling?: boolean; webCommand?: boolean };
+  checks: { created: boolean; noop: boolean; updated: boolean; absent: boolean; retained?: boolean; databaseClosed?: boolean; sibling?: boolean; webCommand?: boolean; logs?: boolean; cache?: boolean; failedRelease?: boolean; rollback?: boolean };
 }
 
 export interface LifecycleFixtureDriver {
@@ -64,7 +66,9 @@ export function saveFixtureJournal(file: string, journal: FixtureJournal): void 
   const safe: FixtureJournal = { version: 1, profile: journal.profile, project: journal.project, environment: journal.environment,
     phase: journal.phase, checks: journal.checks,
     resources: journal.resources.map(({ provider, type, id, address }) => ({ provider, type, id, address })),
-    ...(journal.retainedResources ? { retainedResources: journal.retainedResources.map(({ provider, type, id, address }) => ({ provider, type, id, address })) } : {}) };
+    ...(journal.retainedResources ? { retainedResources: journal.retainedResources.map(({ provider, type, id, address }) => ({ provider, type, id, address })) } : {}),
+    ...(journal.releaseCommits ? { releaseCommits: journal.releaseCommits } : {}),
+    ...(journal.failedPhase ? { failedPhase: journal.failedPhase } : {}) };
   const temporary = `${file}.tmp`;
   writeFileSync(temporary, `${JSON.stringify(safe, null, 2)}\n`, { mode: 0o600 });
   renameSync(temporary, file);
@@ -131,6 +135,7 @@ export async function runDisposableFixture(params: {
     }
   } catch (error) {
     primaryFailure = error;
+    if (journal.phase === 'creating' || journal.phase === 'running' || journal.phase === 'updating') journal.failedPhase = journal.phase;
   }
   // A failed empty-environment preflight must never clean up someone else's resources.
   if (journal.phase === 'prepared' && !params.cleanupOnly) throw primaryFailure;

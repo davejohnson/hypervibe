@@ -48,6 +48,39 @@ the release marker and the persisted database record. Set
 unique line and require Hypervibe to retrieve it from the cloud log stream.
 An empty log response does not pass the log check.
 
+## Run the same lifecycle across the three clouds
+
+Prepare the test connections and exact marker for each cloud as described below.
+Put them in one local JSON file, keyed by `gcp`, `aws`, and `azure`. Each entry
+contains `project`, `workspace`, `dataDir`, and `marker`, with absolute paths and a
+separate new workspace per cloud. Use `region` to override the default where
+needed. The file references the existing Hypervibe connection store. It carries
+no credentials.
+
+```sh
+HYPERVIBE_LIVE_PROFILE=cloud-journey \
+HYPERVIBE_LIVE_TARGETS=/absolute/targets.json \
+HYPERVIBE_LIVE_RESULT=/absolute/preview-result.json \
+npm run test:providers:fixtures
+```
+
+The default previews all three plans and saves the action list and cost breakdown
+in each workspace’s `fixture-preview.json`. Apply requires the operator’s exact
+approval of the test accounts, billable fixture lifecycle and destructive cleanup.
+Record each `fixture-preview.json` plan ID as `approvedPlanId` in its target.
+Run with `HYPERVIBE_LIVE_MODE=run`, `HYPERVIBE_LIVE_AUTHORIZE_LIFECYCLE=1`, and a
+new result path. The first plan is refreshed and must match the preview for the
+same native target. The report records the Hypervibe commit, the app release
+commits and each cloud’s checks. The other clouds still run if one fails. The existing `HYPERVIBE_LIVE_CLEANUP_ONLY=1` mode uses the same
+workspaces to recover and verify teardown, with a separate result file.
+
+This runs the local release and deliberate readiness failure drills, checks an
+emitted log and a Redis cache round trip on Google Cloud, and restores the earlier
+verified image. Both healthy releases and the rollback must return the original database record. The fixture requires a
+fresh inventory after teardown. GitHub workflow publishing and releases,
+Cloudflare DNS, SendGrid delivery, and isolated backup restores have separate
+prerequisites and are not covered by this command.
+
 ## Checks to run before retiring the fixtures
 
 | Capability | Live evidence to collect |
@@ -251,7 +284,7 @@ no environments of its own.
 Inputs are `HYPERVIBE_LIVE_PROJECT`, `HYPERVIBE_LIVE_DATA_DIR`,
 `HYPERVIBE_LIVE_FIXTURE_DIR` (a new absolute directory) and the marker. In the
 marker, `nativeProjectId` is the 12-digit AWS account or the Azure subscription ID,
-`region` is the connection's region or location, and `repository` is the project's
+`region` is the region the fixture is approved to use, and `repository` is the project's
 GitHub repository, or the project name when it has no remote. Omit
 `runtimeServiceAccountEmail`. The runner uses the saved connection whose account
 matches the marker.
@@ -309,15 +342,12 @@ a newly created record, an unknown rollout or a build rejection fails the drill.
 An empty final verification timestamp means the previous release was not verified.
 Teardown still uses the profile's normal cleanup and native inventory comparison.
 
-This measures the provider's behavior after a failed release. A successful
-`hv_rollback` to a different historical image is a distinct test. The local
-commit profiles cannot perform that operation. The AWS and Azure branch release
-workflow currently has no immutable rollback dispatch. For the managed workflow
-drill retain successful artifact/run IDs, the applied bindings and an explicit
-validation that the earlier app can use the current database schema. Do not
-reverse migrations as part of the drill. GitHub workflow dispatch, application
-data continuity, schema incompatibility and the subsequent noop plan still
-require separate live proof on each cloud. See [the rollback issue](https://github.com/davejohnson/hypervibe/issues/789).
+The combined journey also sets `HYPERVIBE_LIVE_ROLLBACK=1`. The fixture then
+selects the exact earlier healthy commit through `hv_rollback`, verifies the
+original release marker, startup settings and database record, and requires a
+noop plan. The two fixture images share a schema. The separate managed workflow
+drill still needs successful workflow run evidence and a current schema
+compatibility check for the earlier app. See [the rollback issue](https://github.com/davejohnson/hypervibe/issues/789).
 
 ## Railway prerequisites
 

@@ -10,9 +10,11 @@ import { awsEngineAuthentication } from '../../src/adapters/providers/aws/tofu/a
 import { AzureEngineCredentialsSchema } from '../../src/adapters/providers/azure/azure-engine.adapter.js';
 import { AzureTokens } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { CloudRunAdapter, CloudRunCredentialsSchema } from '../../src/adapters/providers/gcp/cloudrun.adapter.js';
+import { ConnectionRepository } from '../../src/adapters/db/repositories/connection.repository.js';
+import { SqliteAdapter } from '../../src/adapters/db/sqlite.adapter.js';
 import { getSecretStore, SecretStore } from '../../src/adapters/secrets/secret-store.js';
-import { assertFixtureLifecycleConsent, readFixtureTarget } from './fixture-authorization.js';
-import { ENGINE_FIXTURE_ENTRYPOINT, engineFixtureEntrypointDockerfile, engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAwsContainerTrouble, readAwsDatabaseExposure, readAwsInventory, sampleAwsWebRelease,
+import { assertFixtureContinuation, assertFixtureLifecycleConsent, fixturePreview, readFixtureTarget, type FixturePreview } from './fixture-authorization.js';
+import { assertFixturePlanPlacement, ENGINE_FIXTURE_ENTRYPOINT, engineFixtureEntrypointDockerfile, engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAwsContainerTrouble, readAwsDatabaseExposure, readAwsInventory, sampleAwsWebRelease,
   readAzureDatabaseExposure, readAzureInventory, readGcpDatabaseExposure, readGcpInventory, sinceBaseline, type DatabaseExposure, type EngineFixtureCloud } from './engine-fixture.js';
 import { readFixtureJournal, resourceKey, runDisposableFixture, saveFixtureJournal, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
 import { assertFailedWebRelease, failingReadinessInstruction, readReleaseProof, readinessConfigurationChange } from './failed-release-proof.js';
@@ -72,6 +74,23 @@ async function webAnswer(url: string, problemOf: (status: number, body: unknown)
   if (problem) throw new Error(problem);
 }
 
+async function assertFixtureLog(cli: ReturnType<typeof fixtureCli>, input: Json, origin: string) {
+  const marker = randomUUID();
+  const response = await fetch(new URL('/health', origin), { redirect: 'error', signal: AbortSignal.timeout(15_000),
+    headers: { 'x-hypervibe-fixture-log': marker } });
+  if (!response.ok || (await response.json()).fixtureLog !== marker) throw new Error('Deploy the current fixture before verifying log delivery.');
+  let logError: unknown;
+  for (let attempt = 0; attempt < 12; attempt++) {
+    if (attempt) await sleep(15_000);
+    try {
+      const { data: logs } = await cli(['logs'], { ...input, source: 'service', limit: 100 });
+      if (logs?.logs?.some((row: Json) => row.message?.trim() === `Hypervibe fixture log ${marker}`)) return;
+      logError = undefined;
+    } catch (error) { logError = error; }
+  }
+  throw logError ?? new Error('The fixture’s log message did not appear in Hypervibe.');
+}
+
 const verify = verifyExisting ? describe : describe.skip;
 verify('already deployed cloud fixtures', () => {
   it('checks all selected test environments and reports each outcome', async () => {
@@ -112,20 +131,7 @@ verify('already deployed cloud fixtures', () => {
       await webAnswer(data.baseUrl, (status, body) => engineFixtureResponseProblem(status, body, revision), 12);
       if (release) await readReleaseProof(data.baseUrl, release);
       if (!verifyLogs) return;
-      const marker = randomUUID();
-      const response = await fetch(new URL('/health', data.baseUrl), { redirect: 'error', signal: AbortSignal.timeout(15_000),
-        headers: { 'x-hypervibe-fixture-log': marker } });
-      if (!response.ok || (await response.json()).fixtureLog !== marker) throw new Error('Deploy the current fixture before verifying log delivery.');
-      let logError: unknown;
-      for (let attempt = 0; attempt < 12; attempt++) {
-        if (attempt) await sleep(15_000);
-        try {
-          const { data: logs } = await cli(['logs'], { ...input, source: 'service', limit: 100 });
-          if (logs?.logs?.some((row: Json) => row.message?.trim() === `Hypervibe fixture log ${marker}`)) return;
-          logError = undefined;
-        } catch (error) { logError = error; }
-      }
-      throw logError ?? new Error('The fixture’s log message did not appear in Hypervibe.');
+      await assertFixtureLog(cli, input, data.baseUrl);
     }));
     const evidence = results.map((result, index) => {
       const { env, provider } = environments[index]!;
@@ -157,8 +163,10 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
     const mode = process.env.HYPERVIBE_LIVE_MODE ?? 'preview';
     if (!['preview', 'run'].includes(mode)) throw new Error('HYPERVIBE_LIVE_MODE must be preview or run.');
     const cleanupOnly = process.env.HYPERVIBE_LIVE_CLEANUP_ONLY === '1';
+    const combined = process.env.HYPERVIBE_LIVE_PROFILE === 'cloud-journey';
     const failedReleaseDrill = process.env.HYPERVIBE_LIVE_FAILED_RELEASE === '1';
-    const baselineRelease = 'baseline-' + projectName;
+    const rollbackDrill = process.env.HYPERVIBE_LIVE_ROLLBACK === '1';
+    const releaseMarker = (revision: 'create' | 'update') => `fixture-${revision}`;
     if (!path.isAbsolute(workspace) || !path.isAbsolute(dataDir) || workspace === dataDir) throw new Error('Use separate absolute fixture and state directories.');
     if (!existsSync(cliPath)) throw new Error('Build the installed CLI with npm run build before selecting live tests.');
     const databaseFile = path.join(dataDir, 'hypervibe.db');
@@ -184,21 +192,25 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       // The saved deploy access, matched to the marker's exact account or subscription before any call.
       process.env.HYPERVIBE_DATA_DIR = dataDir; SecretStore.resetInstance();
       const marker = JSON.parse(readFileSync(markerFile, 'utf8')) as Json;
-      const connections = (db.prepare('SELECT credentials_encrypted FROM connections WHERE provider = ? AND status = ?').all(cloud === 'gcp' ? 'cloudrun' : cloud, 'verified') as Array<{ credentials_encrypted: string }>)
-        .map((row) => { try { return getSecretStore().decryptObject(row.credentials_encrypted) as Json; } catch { return undefined; } });
-      const aws = cloud === 'aws' ? connections.map((value) => AwsEngineCredentialsSchema.safeParse(value)).find((parsed) => parsed.success && parsed.data.accountId === marker.nativeProjectId)?.data : undefined;
-      const azure = cloud === 'azure' ? connections.map((value) => AzureEngineCredentialsSchema.safeParse(value)).find((parsed) => parsed.success && parsed.data.subscriptionId === marker.nativeProjectId)?.data : undefined;
-      const gcp = cloud === 'gcp' ? connections.map((value) => CloudRunCredentialsSchema.safeParse(value)).find((parsed) => parsed.success && parsed.data.projectId === marker.nativeProjectId)?.data : undefined;
-      const connection = aws ?? azure ?? gcp;
-      if (!connection) throw new Error(`No verified Hypervibe ${cloud} connection matches the marker's account. Connect the dedicated test account through Hypervibe first.`);
+      SqliteAdapter.resetInstance();
+      const saved = cloud === 'gcp' ? undefined : new ConnectionRepository().findBestVerifiedMatch(cloud, repository);
+      const credentials = saved ? getSecretStore().decryptObject(saved.credentialsEncrypted) : undefined;
+      const aws = cloud === 'aws' ? AwsEngineCredentialsSchema.safeParse(credentials).data : undefined;
+      const azure = cloud === 'azure' ? AzureEngineCredentialsSchema.safeParse(credentials).data : undefined;
+      const gcp = cloud === 'gcp' ? (db.prepare('SELECT credentials_encrypted FROM connections WHERE provider = ? AND status = ?').all('cloudrun', 'verified') as Array<{ credentials_encrypted: string }>)
+        .map(({ credentials_encrypted }) => CloudRunCredentialsSchema.safeParse(getSecretStore().decryptObject(credentials_encrypted)))
+        .find(value => value.success && value.data.projectId === marker.nativeProjectId)?.data : undefined;
+      if (!aws && !azure && !gcp) throw new Error(`No verified Hypervibe ${cloud} connection is available for the fixture repository.`);
+      const effectiveRegion = process.env.HYPERVIBE_LIVE_REGION?.trim() || aws?.region || azure?.location || marker.region;
+      const approvedScope = { cloud, nativeProjectId: aws?.accountId ?? azure?.subscriptionId ?? gcp!.projectId, region: effectiveRegion,
+        ...(azure && { resourceGroup: azure.resourceGroup }) };
       readFixtureTarget(markerFile, { profile: profile.id, project: projectName, internalProjectId: project.id, repository,
-        // A Google connection has no region of its own; the marker names the one the fixture uses.
-        nativeProjectId: aws?.accountId ?? azure?.subscriptionId ?? gcp!.projectId, region: aws?.region ?? azure?.location ?? marker.region });
+        nativeProjectId: approvedScope.nativeProjectId, region: effectiveRegion });
 
       let google: { projectId: string; region: string; token: () => Promise<string> } | undefined;
       if (gcp) {
-        const adapter = new CloudRunAdapter(); await adapter.connect(gcp); adapter.configureTarget({ region: marker.region });
-        google = { projectId: gcp.projectId, region: marker.region, token: () => adapter.engineAccessToken() };
+        const adapter = new CloudRunAdapter(); await adapter.connect(gcp); adapter.configureTarget({ region: effectiveRegion });
+        google = { projectId: gcp.projectId, region: effectiveRegion, token: () => adapter.engineAccessToken() };
       }
 
       const tokens = azure ? new AzureTokens(azure) : undefined;
@@ -206,7 +218,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         if (azure) return readAzureInventory(tokens!, azure.subscriptionId, azure.resourceGroup);
         if (google) return readGcpInventory(google);
         const auth = await awsEngineAuthentication(aws!); // One-hour role credentials; taken fresh for each read.
-        return readAwsInventory({ region: aws!.region, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } });
+        return readAwsInventory({ region: effectiveRegion, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } });
       };
       const exposure = async (created: NativeFixtureResource[]): Promise<DatabaseExposure> => {
         if (azure) {
@@ -249,12 +261,9 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           writeFileSync(path.join(workspace, 'entry.sh'), ENGINE_FIXTURE_ENTRYPOINT);
           writeFileSync(path.join(workspace, 'Dockerfile'), engineFixtureEntrypointDockerfile(readFileSync(path.join(workspace, 'Dockerfile'), 'utf8')));
         }
-        if (failedReleaseDrill) {
-          if (!/^[a-z0-9-]+$/.test(projectName)) throw new Error('The failed-release fixture requires a simple project name.');
-          const dockerfile = path.join(workspace, 'Dockerfile');
-          writeFileSync(dockerfile, readFileSync(dockerfile, 'utf8') + `\nENV CONFORMANCE_RELEASE_ID=${baselineRelease}\n`);
-        }
-        writeFileSync(path.join(workspace, '.gitignore'), '.hypervibe/\nnode_modules/\nfixture-evidence.json\nfixture-baseline.json\nfixture-failed-release.json\n.env*\n');
+        const dockerfile = path.join(workspace, 'Dockerfile');
+        writeFileSync(dockerfile, readFileSync(dockerfile, 'utf8') + `\nENV CONFORMANCE_RELEASE_ID=${releaseMarker('create')}\n`);
+        writeFileSync(path.join(workspace, '.gitignore'), '.hypervibe/\nnode_modules/\nfixture-evidence.json\nfixture-baseline.json\nfixture-preview.json\nfixture-failed-release.json\n.env*\n');
         // Hypervibe builds from the repository that holds the project's spec file. Without it a plan has no
         // source, builds no image and creates no workloads (live 2026-11-18: the release was then refused).
         const stored = db.prepare('SELECT document FROM project_specs WHERE project_id = ? ORDER BY revision DESC LIMIT 1').get(project.id) as { document: string } | undefined;
@@ -278,14 +287,15 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       // A second, smaller environment that joins the first one's shared pieces for part of the run.
       // A different start, not a longer name: Azure and AWS cut long names short, so `<name>b` would land on the same cloud names (see the issue on shared name prefixes).
       const siblingName = environmentName.replace(/^fx-/, 'fs-');
-      const region = process.env.HYPERVIBE_LIVE_REGION?.trim() || undefined;
+      const region = effectiveRegion;
       const inSpec = (name = environmentName) => Boolean(savedSpec().environments[name]);
-      const setSpecEnvironment = async (name: string, environment: Record<string, unknown> | undefined) => {
+      const setSpecEnvironment = async (name: string, environment: Json | undefined) => {
         const original = savedSpec();
         const { [name]: _removed, ...others } = original.environments;
+        const desired = environment && gcp ? { ...environment, hosting: { ...environment.hosting, gcpProjectId: gcp.projectId } } : environment;
         await cli(['spec'], { project: projectName, replace: true, spec: { ...original,
           runtime: original.runtime ?? { kind: 'node', version: '22', installCommand: 'npm install --omit=dev' },
-          environments: environment ? { ...others, [name]: environment } : others } });
+          environments: desired ? { ...others, [name]: desired } : others } });
       };
       // On AWS the web service starts as its image says, gains a start command, changes it and drops it again.
       const imageStart = cloud === 'aws' ? { entrypoint: true, startedWith: null } : undefined;
@@ -294,6 +304,8 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       const plan = async (input: Json = {}, name = environmentName) => {
         const envelope = await cli(['plan'], { project: projectName, env: name, ...input });
         if (!Array.isArray(envelope.data?.actions) || (envelope.data.blocked ?? []).length) throw new Error('The fixture plan is blocked or incomplete.');
+        const stored = db.prepare('SELECT plan FROM runs WHERE id = ? AND project_id = ?').get(envelope.data.planId, project.id) as { plan: string } | undefined;
+        assertFixturePlanPlacement(stored && JSON.parse(stored.plan).engine, approvedScope);
         return envelope;
       };
       const changesOf = (envelope: Json): Json[] => envelope.data.actions.filter((action: Json) => action.type !== 'noop');
@@ -307,17 +319,34 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         return failed.length === 0;
       };
 
+      const previewFile = path.join(workspace, 'fixture-preview.json');
+      const previewTarget = { profile: profile.id, project: projectName, environment: environmentName };
       process.once('SIGINT', stop); process.once('SIGTERM', stop);
       if (!cleanupOnly && mode === 'preview') {
         if (journal.phase !== 'prepared') throw new Error('Existing fixture resources require cleanup-only before another preview.');
         await setEnvironment('create');
         try {
-          const changes = changesOf(await plan());
+          const envelope = await plan();
+          const changes = changesOf(envelope);
+          const cost = envelope.data.costReview;
+          writeFileSync(previewFile, `${JSON.stringify({
+            ...fixturePreview(envelope, previewTarget), approvedScope,
+            ...(cost && { cost: { referenceRegion: cost.referenceRegion, region: cost.region, modeledFixedCostsUsd: cost.modeledFixedCostsUsd,
+              modeledSharedCostsUsd: cost.modeledSharedCostsUsd, items: cost.items, assumptions: cost.assumptions } }),
+          }, null, 2)}\n`, { mode: 0o600 });
           process.stdout.write(`\nFirst plan for ${environmentName} on ${cloud}: ${changes.length} change(s).\n${changes.map((action) => `- ${action.type} ${action.resource?.kind} ${action.resource?.name}`).join('\n')}\nNothing was applied.\n`);
         } finally { await setEnvironment(undefined); }
         return;
       }
-      if (!cleanupOnly) assertFixtureLifecycleConsent(process.env.HYPERVIBE_LIVE_AUTHORIZE_LIFECYCLE);
+      let approvedPreview: (FixturePreview & { approvedScope: typeof approvedScope }) | undefined;
+      if (!cleanupOnly) {
+        assertFixtureLifecycleConsent(process.env.HYPERVIBE_LIVE_AUTHORIZE_LIFECYCLE);
+        if (combined) {
+          approvedPreview = JSON.parse(readFileSync(previewFile, 'utf8'));
+          assertFixtureContinuation(approvedPreview!, previewTarget, process.env.HYPERVIBE_LIVE_APPROVED_PLAN);
+          if (JSON.stringify(approvedPreview!.approvedScope) !== JSON.stringify(approvedScope)) throw new Error('The selected native target changed since preview.');
+        }
+      }
 
       const tearDown = async (name: string) => {
         // A teardown that reports leftovers is planned again, as its own message asks.
@@ -334,6 +363,8 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         if (typeof url !== 'string' || new URL(url).protocol !== 'https:') throw new Error(`Hypervibe recorded no HTTPS address for the web service of ${name}.`);
         return new URL(url).origin;
       };
+      const git = (args: string[]) => processOutput('git', args, workspace, dataDir);
+      let originalRelease: Awaited<ReturnType<typeof readReleaseProof>> | undefined;
       const assertWebAnswer = (name: string, problemOf: (status: number, body: unknown) => string | undefined) => webAnswer(webOrigin(name), problemOf);
       const assertUnchanged = async (name: string) => {
         if (changesOf(await plan({}, name)).length) throw new Error(`${name} has changes to make although its desired state did not change.`);
@@ -354,10 +385,10 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
         await assertWebAnswer(siblingName, engineFixtureSiblingResponseProblem);
         // One database server or cluster still: `exposure` refuses any other count.
         if ((await exposure(await inventory())).problems.length) throw new Error('The database is exposed after a second environment joined.');
-        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
+        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create', undefined, cloud === 'gcp'));
         await assertUnchanged(environmentName);
         await tearDown(siblingName);
-        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create'));
+        await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, 'create', undefined, cloud === 'gcp'));
         await assertUnchanged(environmentName);
         journal.checks.sibling = true; save(journal);
       };
@@ -390,6 +421,10 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           const settle = async () => {
           for (let attempt = 0; attempt < 8; attempt++) {
             const envelope = await plan();
+            if (approvedPreview && revision === 'create' && attempt === 0 &&
+              JSON.stringify(fixturePreview(envelope, previewTarget).actions) !== JSON.stringify(approvedPreview.actions)) {
+              throw new Error('The first infrastructure actions changed. Preview the fixture again before applying.');
+            }
             if (!changesOf(envelope).length) {
               try { await cli(['deploy'], { project: projectName, env: environmentName, confirm: true }); } catch (error) {
                 // Teardown follows a failed release, so record how AWS describes the web service first.
@@ -422,11 +457,27 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
             }
             journal.checks.webCommand = true; save(journal);
           }
+          if (revision === 'update') {
+            const dockerfile = path.join(workspace, 'Dockerfile');
+            const before = await git(['show', 'HEAD:Dockerfile']);
+            const original = `\nENV CONFORMANCE_RELEASE_ID=${releaseMarker('create')}\n`;
+            if (before !== readFileSync(dockerfile, 'utf8') || !before.endsWith(original)) {
+              throw new Error('The fixture Dockerfile changed outside the lifecycle. Keep the disposable fixture checkout for cleanup.');
+            }
+            writeFileSync(dockerfile, before.slice(0, -original.length) + `\nENV CONFORMANCE_RELEASE_ID=${releaseMarker('update')}\n`);
+            await git(['commit', '--only', 'Dockerfile', '-m', 'Change the disposable app release marker']);
+          }
           await setEnvironment(revision);
           await settle();
         },
         verifyRunning: async (revision) => {
-          await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, revision, imageStart));
+          await assertWebAnswer(environmentName, (status, body) => engineFixtureResponseProblem(status, body, revision, imageStart, cloud === 'gcp'));
+          const origin = webOrigin(environmentName);
+          const proof = await readReleaseProof(origin, releaseMarker(revision), originalRelease);
+          if (revision === 'create') originalRelease = proof;
+          if (cloud === 'gcp') journal.checks.cache = true;
+          journal.releaseCommits = { ...journal.releaseCommits, [revision]: (await git(['rev-parse', 'HEAD'])).trim() };
+          save(journal);
           // After the start command is dropped the image's own startup is back, and nothing is left to change.
           if (revision === 'update' && cloud === 'aws') await assertUnchanged(environmentName);
           // The app reached its database above. From this computer the same database must be closed.
@@ -434,10 +485,12 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
           if (database.problems.length) throw new Error(`The database is exposed: ${database.problems.join('; ')}.`);
           if (await probeDatabaseFromHere(database.host) !== 'closed') throw new Error('The database accepted a connection attempt from this computer.');
           journal.checks.databaseClosed = true; save(journal);
+          if (revision === 'update') {
+            await assertFixtureLog(cli, { project: projectName, env: environmentName, service: 'web' }, origin);
+            journal.checks.logs = true; save(journal);
+          }
           if (revision === 'update' && failedReleaseDrill) {
-            const origin = webOrigin(environmentName);
-            const before = await readReleaseProof(origin, baselineRelease);
-            const git = (args: string[]) => processOutput('git', args, workspace, dataDir);
+            const before = await readReleaseProof(origin, releaseMarker('update'), originalRelease);
             const baselineObservedAt = new Date().toISOString();
             const baselineCommit = (await git(['rev-parse', 'HEAD'])).trim();
             const dockerfile = path.join(workspace, 'Dockerfile');
@@ -455,18 +508,33 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
             saveEvidence();
             const reply = await processOutput(process.execPath, [cliPath, 'deploy', '--input', '-', '--json'], workspace, dataDir,
               { project: projectName, env: environmentName, services: ['web'], confirm: true });
-            assertFailedWebRelease(JSON.parse(reply), environmentName);
+            assertFailedWebRelease(JSON.parse(reply), environmentName, cloud);
             evidence.failureObservedAt = new Date().toISOString();
             saveEvidence();
-            await readReleaseProof(origin, baselineRelease, before);
+            await readReleaseProof(origin, releaseMarker('update'), before);
             evidence.baselineVerifiedAt = new Date().toISOString();
             saveEvidence();
+            journal.checks.failedRelease = true; save(journal);
+          }
+          if (revision === 'update' && rollbackDrill) {
+            const toSha = journal.releaseCommits?.create;
+            if (!toSha || !originalRelease) throw new Error('The original fixture release was not verified.');
+            const input = { project: projectName, env: environmentName, toSha };
+            const preview = await cli(['rollback'], { ...input, action: 'preview' });
+            if (preview.data?.rollbackToSha !== toSha || preview.data.status !== 'evidence-compatible') {
+              throw new Error('Hypervibe could not identify the original immutable fixture release.');
+            }
+            const restored = await cli(['rollback'], { ...input, confirm: true });
+            if (restored.data?.rollbackToSha !== toSha) throw new Error('Hypervibe did not restore the expected fixture commit.');
+            await readReleaseProof(origin, releaseMarker('create'), originalRelease);
+            await assertUnchanged(environmentName);
+            journal.checks.rollback = true; save(journal);
           }
         },
       } });
     } finally {
       process.removeListener('SIGINT', stop); process.removeListener('SIGTERM', stop);
-      db.close(); SecretStore.resetInstance();
+      db.close(); SqliteAdapter.resetInstance(); SecretStore.resetInstance();
       if (previousDataDir === undefined) delete process.env.HYPERVIBE_DATA_DIR; else process.env.HYPERVIBE_DATA_DIR = previousDataDir;
     }
   }, 4 * 60 * 60_000);
