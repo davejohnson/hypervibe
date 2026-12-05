@@ -118,19 +118,6 @@ it.each([false, true])('reads an independently approved task artifact and checks
   expect(JSON.stringify(result)).not.toContain('private-');
 });
 
-it('requires every recorded native database consumer to have a declared operation check', async () => {
-  const f = setup();
-  const descriptor = { ...f.descriptor, kind: 'database-password', database: { environment: 'production', component: 'exact-component', username: 'app', database: 'app' } };
-  const spec = new SpecStore().replace(f.project, { ...f.spec, secrets: { DATABASE_PASSWORD: { ownership: 'delegated', principal: 'user:owner', environments: [], credential: descriptor } },
-    environments: { production: { ...f.spec.environments.production, services: { web: {}, worker: { workloadKind: 'worker' } } } } }).spec;
-  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'exact-service', url: 'https://application.example' }, worker: { serviceId: 'worker-service' } },
-    credentialUpdates: { [descriptor.role]: { state: 'accepted', planId: f.operationId, acceptedAt: new Date(Date.now() - 10000).toISOString(), descriptor,
-      nativeDatabase: { target: { environmentId: f.environment.id }, consumers: [{ service: 'web', externalId: 'exact-service', keys: ['DATABASE_URL'] }, { service: 'worker', externalId: 'worker-service', keys: ['DATABASE_URL'] }] } } } });
-  const { verifyCredentialOperations } = await import('../credential-operation-verification.js');
-  expect(await verifyCredentialOperations(f.ctx, f.project, spec, descriptor.role)).toMatchObject({ state: 'unknown' });
-  expect(f.fetch).not.toHaveBeenCalled();
-});
-
 it('reads a completed cron operation receipt through a separately declared bound web receipt service', async () => {
   const f = setup('cloudrun');
   const descriptor = { ...f.descriptor,

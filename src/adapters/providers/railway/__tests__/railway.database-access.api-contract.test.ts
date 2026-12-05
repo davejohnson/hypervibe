@@ -2,7 +2,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execute, parse, validate } from 'graphql';
-import pg from 'pg';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -19,8 +18,6 @@ import { createMcpCommandRegistrar } from '../../../../interfaces/mcp/adapter.js
 import { registerHvDbTools } from '../../../../tools/hv-db.tools.js';
 import { acquireDatabaseComponentAccess, databaseAccessLeaseCoordinator } from '../../../../domain/services/database-access.service.js';
 import { schema } from './railway-http.fixture.js';
-import { RailwayAdapter } from '../railway.adapter.js';
-import { createRailwayDatabaseAdapter } from '../railway-database.factory.js';
 
 let directory: string;
 beforeEach(() => {
@@ -96,15 +93,6 @@ async function client() {
   return { client, close: async () => { await client.close(); await server.close(); } };
 }
 
-async function credentialAdapter(f: ReturnType<typeof fixture>) {
-  const hosting = new RailwayAdapter();
-  await hosting.connect({ apiToken: 'synthetic-token' });
-  vi.spyOn(hosting.railwayCredentialAliases, 'inspect').mockResolvedValue({ changeNames: [] } as any);
-  const adapter = createRailwayDatabaseAdapter({ hostingAdapter: hosting, envRepo: { findById: () => f.environment } });
-  vi.spyOn(adapter, 'observeDatabase').mockResolvedValue({ provider: 'railway', externalId: f.component.externalId!, engine: 'postgres', status: 'running' });
-  return adapter;
-}
-
 describe('Railway operations never create public database access', () => {
   it('blocks a private-only MCP query and repeated attempts without creating access', async () => {
     const f = fixture(), t = await client();
@@ -160,51 +148,6 @@ describe('Railway operations never create public database access', () => {
     expect(await result.lease.release()).toEqual({ status: 'no_op' });
     expect(f.requests.filter(request => request.query.includes('mutation'))).toEqual([]);
     expect(f.requests.every(request => request.variables.serviceId === candidate.externalId)).toBe(true);
-  });
-
-  it('uses an existing ACTIVE endpoint for credential probes and rotation while retaining private target identity', async () => {
-    const f = fixture(true);
-    const source = 'postgresql://postgres:synthetic%40password@postgres.railway.internal:5432/app?sslmode=verify-full&application_name=rotation%20proof';
-    f.variables.get('service-native')!.DATABASE_URL = source;
-    f.variables.get('service-native')!.DATABASE_PUBLIC_URL = 'postgresql://wrong-user:wrong-password@synthetic.proxy.rlwy.net:23456/wrong-db';
-    const adapter = await credentialAdapter(f);
-    const connections: Array<{ host: string; port: number; user: string; password: string; database: string; application_name?: string }> = [];
-    vi.spyOn(pg.Client.prototype, 'connect').mockImplementation(async function (this: pg.Client) {
-      const parameters = (this as any).connectionParameters;
-      connections.push(parameters);
-      if (parameters.host !== 'synthetic.proxy.rlwy.net') throw Object.assign(new Error('Synthetic private DNS unavailable'), { code: 'ENOTFOUND' });
-    });
-    vi.spyOn(pg.Client.prototype, 'end').mockResolvedValue(undefined);
-    vi.spyOn(pg.Client.prototype, 'query').mockResolvedValue({ rows: [{ username: 'postgres', database: 'app' }] } as never);
-    const lifecycle = adapter.credentialLifecycle!;
-    const target = await lifecycle.inspect(f.environment, f.component, { environment: 'production', component: f.component.id, username: 'postgres', database: 'app' });
-    expect(target.connection.host).toBe('postgres.railway.internal');
-    // This route fixture stubs connect without a password challenge. Correct
-    // endpoint selection does not establish authentication compatibility.
-    expect(await lifecycle.probe(f.environment, f.component, target, 'replacement')).toMatchObject({ state: 'unknown' });
-    expect(pg.Client.prototype.query).not.toHaveBeenCalled();
-    expect(await lifecycle.rotate(f.environment, f.component, target, 'replacement')).toEqual({ state: 'acknowledged' });
-    expect(connections).toHaveLength(2);
-    expect(connections[0]).toMatchObject({ host: 'synthetic.proxy.rlwy.net', port: 23456, user: 'postgres', password: 'replacement', database: 'app', application_name: 'rotation proof' });
-    expect(connections[1]).toMatchObject({ host: 'synthetic.proxy.rlwy.net', port: 23456, user: 'postgres', password: 'synthetic@password', database: 'app', application_name: 'rotation proof' });
-    expect(f.requests.filter(request => request.query.includes('mutation'))).toEqual([]);
-    expect(await adapter.getConnectionUrl(f.component)).toBe(f.component.bindings.connectionUrl);
-  });
-
-  it.each([false, true])('keeps private-only or denied endpoint reads unverified (denied=%s)', async denyProxyRead => {
-    const f = fixture(false, { denyProxyRead });
-    const adapter = await credentialAdapter(f);
-    const connect = vi.spyOn(pg.Client.prototype, 'connect').mockRejectedValue(Object.assign(new Error('Synthetic private DNS unavailable'), { code: 'ENOTFOUND' }));
-    vi.spyOn(pg.Client.prototype, 'end').mockResolvedValue(undefined);
-    const query = vi.spyOn(pg.Client.prototype, 'query');
-    const lifecycle = adapter.credentialLifecycle!;
-    const target = await lifecycle.inspect(f.environment, f.component, { environment: 'production', component: f.component.id, username: 'postgres', database: 'app' });
-    const result = await lifecycle.probe(f.environment, f.component, target, 'replacement');
-    expect(result).toMatchObject({ state: 'unknown' });
-    expect(connect).toHaveBeenCalledTimes(denyProxyRead ? 0 : 1);
-    expect(query).not.toHaveBeenCalled();
-    expect(JSON.stringify(result)).not.toContain('secret-provider-detail');
-    expect(f.requests.filter(request => request.query.includes('mutation'))).toEqual([]);
   });
 
   it.each(['DELETING', 'UPDATING', 'UNSPECIFIED'])('keeps %s endpoint evidence unknown without creating access', async state => {

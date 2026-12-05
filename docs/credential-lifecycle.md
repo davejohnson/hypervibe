@@ -190,12 +190,9 @@ documented transport/shape; no live credentials were used:
 - [Stripe current-account contract](https://github.com/stripe/stripe-node/blob/master/src/resources/Accounts.ts) and [balance](https://docs.stripe.com/api/balance/balance_retrieve): exact authenticated account and response livemode, not key-prefix inference. A sandbox is a separate intended account; [sandbox isolation](https://docs.stripe.com/sandboxes) does not imply matching test prefixes identify it.
 - [GitHub authenticated user](https://docs.github.com/en/rest/users/users#get-the-authenticated-user) and [OAuth scope headers](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps): authentication and reported package scope, not successful package download or management authority. API-management and package-read roles stay separate.
 
-Database-password roles use the native two-action lifecycle: change actual
-authentication, then install the reviewed issuer/reference and consumer values.
-It supports the eight registered PostgreSQL providers, including provider-owned
-generation and interrupted-reset recovery. URL consumers retain their endpoint,
-user, database and query options; raw references remain references. See
-[database password rotation](database-password-rotation.md).
+Database password rotation on GCP, AWS, and Azure uses OpenTofu via
+`database.passwordGeneration` in `hv_spec`; the legacy non-engine SQL password
+rotation flow was removed.
 
 Stripe webhook roles retain their exact account, mode and endpoint. Stripe's
 public API does not roll an existing endpoint's signing secret, so the guided

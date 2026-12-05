@@ -8,7 +8,6 @@ import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../se
 import { productionSourceSchema } from '../../lib/production-source.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
-import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
 import { databaseCredentialAliasesActionSchema, databaseCredentialAliasesMetadataSchema,
   DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
@@ -536,7 +535,7 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'Infrastructure-engine actions require their isolated stage.' });
   }
   if (document.scope === 'credentials') {
-    if (!document.actions.length || (!isDatabasePasswordPlan(document.actions) && document.actions.some(a => !isCredentialAction(a)))
+    if (!document.actions.length || document.actions.some(a => !isCredentialAction(a))
       || new Set(document.actions.map(a => a.id)).size !== document.actions.length
       || !document.overrides?.delegatedSecretVarsEncrypted
       || Object.keys(document.overrides).some(k => k !== 'delegatedSecretVarsEncrypted')
@@ -544,7 +543,7 @@ export const planRunDocumentSchema = z.object({
       || document.sourceCommitSha || document.integrationFingerprints || document.inputRequired?.length) {
       ctx.addIssue({ code: 'custom', message: 'Credential plans contain only reviewed credential actions, exact environment locks and one encrypted replacement.' });
     }
-  } else if (document.actions.some(a => a.metadata?.operation === CREDENTIAL_OPERATION || DATABASE_PASSWORD_OPERATIONS.includes(a.metadata?.operation as typeof DATABASE_PASSWORD_OPERATIONS[number]))) {
+  } else if (document.actions.some(a => a.metadata?.operation === CREDENTIAL_OPERATION)) {
     ctx.addIssue({ code: 'custom', message: 'Credential updates require their isolated scope.' });
   }
   if (document.scope === 'database-credential-aliases') {
