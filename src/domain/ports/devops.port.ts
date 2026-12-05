@@ -22,20 +22,6 @@ export interface CodeRepositoryIdentity {
   cloneUrls: string[];
 }
 
-/** Ordinary non-secret repository configuration, separate from deploy secrets. */
-export interface RepositoryVariableInventory {
-  repository: CodeRepositoryIdentity;
-  observedAt: string;
-  variables: Array<{ name: string; valueHash: string; createdAt: string; updatedAt: string }>;
-}
-
-export interface RepositoryConfigurationPort {
-  normalizeName(name: string): string;
-  observe(scope: string): Promise<Observation<RepositoryVariableInventory>>;
-  create(identity: CodeRepositoryIdentity, name: string, value: string): Promise<void>;
-  update(identity: CodeRepositoryIdentity, name: string, value: string): Promise<void>;
-}
-
 export interface CodeRepositoryFile {
   path: string;
   ref: string;

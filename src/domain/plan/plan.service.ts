@@ -2,7 +2,6 @@ import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repos
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
-import { pendingRepositoryVariableEnvironment, planRepositoryVariables } from '../services/repository-variables.service.js';
 import { credentialSourceInputKeys } from '../services/accepted-credential-inputs.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
 import { planCredentialLifecycle, pendingCredentialUpdate } from '../services/credential-lifecycle.service.js';
@@ -1086,29 +1085,6 @@ export class PlanService {
     return [];
   }
 
-  private async planRepositoryVariableStage(project: Project, environmentName: string, specResult: SpecResult,
-    options?: PlanOptions): Promise<EnvironmentPlan | { error: string } | null> {
-    const variables = await planRepositoryVariables({ project, spec: specResult.spec, environmentName });
-    if (variables.error) return { error: variables.error };
-    if (!variables.stageRequired) return null;
-    if (options?.serviceFilter?.length || Object.keys(options?.envVarOverrides ?? {}).length
-      || options?.envFile || Object.keys(options?.secretRefs ?? {}).length) {
-      return { error: 'Repository variables are an isolated plan stage; remove deployment inputs.' };
-    }
-    const actions = variables.actions;
-    const warnings = ['Repository variables are non-secret configuration. Readback proves configuration, not workflow execution. Omitted variables are preserved.'];
-    const document: PlanRunDocument = { kind: 'hv_plan', scope: 'full', environmentName,
-      specRevision: specResult.revision, observedFingerprint: null, actions, unmanaged: [], warnings };
-    const environment = this.envRepo.findByProjectAndName(project.id, environmentName)
-      ?? this.envRepo.create({ projectId: project.id, name: environmentName });
-    const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
-      plan: document as unknown as Record<string, unknown> });
-    this.runRepo.updateStatus(run.id, 'succeeded');
-    return { planRunId: run.id, scope: 'full', specRevision: specResult.revision,
-      specSource: specResult.source ?? { kind: 'local' }, environmentName, verified: true, observed: null,
-      actions, unmanaged: [], warnings, inputRequired: [], blocked: [] };
-  }
-
   private async planRepositoryInfrastructure(
     project: Project,
     environmentName: string,
@@ -1771,14 +1747,6 @@ export class PlanService {
     if (scope === 'backups') {
       return { error: 'scope="backups" applies to native cloud automated backups (database.automatedBackups / storage.<name>.automatedBackups) on GCP, AWS, and Azure.' };
     }
-    try {
-      const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
-      if (pendingVariables) {
-        if (scope !== 'full' || environmentName !== pendingVariables) return { error: 'Reconcile the pending repository-variable write in its canonical full plan before other work.' };
-        return await this.planRepositoryVariableStage(projectWithSpecGitRemoteUrl(project, specResult.spec), environmentName, specResult, options)
-          ?? { error: 'The pending repository-variable write could not be reconciled.' };
-      }
-    } catch { return { error: 'Retained repository-variable ownership is malformed or ambiguous; no new plan is authorized.' }; }
     // Existing credential operations have their own exact-target capability checks;
     // they do not require permission to create the desired infrastructure.
     const providerValidation = scope === 'credentials' || scope === 'repository'
@@ -1817,10 +1785,6 @@ export class PlanService {
       }
     }
     const projectForPlan = projectWithSpecGitRemoteUrl(project, specResult.spec);
-    if (scope === 'full') {
-      const variables = await this.planRepositoryVariableStage(projectForPlan, environmentName, specResult, options);
-      if (variables) return variables;
-    }
     const environmentSpec = specResult.spec.environments[environmentName];
     if (!environmentSpec) {
       if (scope === 'retained-cleanup') {

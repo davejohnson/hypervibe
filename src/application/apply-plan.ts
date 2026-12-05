@@ -5,7 +5,6 @@ import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { applyCredentialLifecycle, pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
-import { applyRepositoryVariable, isRepositoryVariableAction, pendingRepositoryVariableEnvironment, repositoryVariablesEnvironment } from '../domain/services/repository-variables.service.js';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
 import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
@@ -840,7 +839,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
-    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
+    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github'));
   if (repositoryChanges) {
     const canonical = repositoryEnvironment(spec);
     const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), planScope === 'credentials' ? canonical : envName);
@@ -974,16 +973,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: reviewedNamespace.resource.provider,
       reason: 'The shared project binding changed after the environment was reviewed. Run hv_plan again.' }] };
   }
-  try {
-    const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
-    if (pendingVariables && (planScope !== 'full' || envName !== pendingVariables
-      || !loaded.document.actions.some(action => action.type !== 'noop')
-      || !loaded.document.actions.every(isRepositoryVariableAction))) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Reconcile the pending repository-variable write in its canonical full plan before other mutations.' }] };
-    }
-  } catch { return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-    reason: 'Retained repository-variable ownership is malformed or ambiguous; no new mutation is authorized.' }] }; }
   if (invalidSpec && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
   // These exceptions depend on the validated persisted scope. User-supplied
   // scope labels cannot authorize infrastructure through the credential executor.
@@ -1002,20 +991,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const pendingCredential = pendingCredentialUpdate(project.id);
   if (pendingCredential) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: `Recover credential plan ${pendingCredential} before other lifecycle mutations.` }] };
 
-  const repositoryVariablesOnly = planScope === 'full'
-    && loaded.document.actions.every(isRepositoryVariableAction)
-    && (loaded.document.actions.length > 0 || spec.devops?.ci?.repositoryVariables !== undefined)
-    && envName === repositoryVariablesEnvironment(spec);
-  if (repositoryVariablesOnly) {
-    if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Repository variables require the exact isolated plan and cannot bootstrap a deployment.' }] };
-    }
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision,
-      confirmActions: params.confirmActions, handler: action => applyRepositoryVariable({ project: projectForPreflight,
-        spec, environmentName: envName, action }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: ['Repository-variable readback does not prove a workflow ran.'] };
-  }
   const envSpec = spec.environments[envName];
   if (planScope === 'repository' || !envSpec) {
     if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id

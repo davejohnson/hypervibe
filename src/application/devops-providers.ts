@@ -1,6 +1,5 @@
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { prepareGitHubCredentialRollout, observeGitHubCredentialRollout } from '../adapters/providers/github/github-credential-activation.js';
-import { GitHubRepositoryVariablesAdapter } from '../adapters/providers/github/github-repository-variables.adapter.js';
 import {
   GitHubAdapter,
   type GitHubCredentials,
@@ -33,7 +32,6 @@ devOpsProviderRegistry.registerCiProvider({
   id: 'github-actions',
   connectionProvider: 'github',
   compatibleCodeProviders: ['github'],
-  repositoryConfiguration: (credentials, onCredentialRejected) => new GitHubRepositoryVariablesAdapter(credentials as GitHubCredentials, onCredentialRejected),
   create(credentials, onCredentialRejected) {
     const adapter = new GitHubAdapter();
     adapter.connect(credentials as GitHubCredentials, onCredentialRejected);

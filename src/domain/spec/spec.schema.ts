@@ -857,15 +857,20 @@ export const devopsSpecSchema = z.object({
   }).strict(),
   ci: z.object({
     provider: providerIdSchema,
-    /** Ordinary non-secret flags only. Omission preserves provider values and ownership. */
-    repositoryVariables: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,255}$/), z.object({
-      value: z.string().min(1).refine(value => Buffer.byteLength(value, 'utf8') <= 48 * 1024, 'Variable exceeds 48 KiB'),
-      adoptExisting: z.boolean().default(false),
-    }).strict()).refine(values => Object.keys(values).length <= 500, 'Too many repository variables').optional(),
+    /** Removed: non-secret GitHub Actions repository variables journal. */
+    repositoryVariables: z.unknown().optional(),
     runner: z.object({
       mode: z.literal('provider-hosted'),
     }).strict().default({ mode: 'provider-hosted' }),
-  }).strict().optional(),
+  }).strict().superRefine((ci, ctx) => {
+    if (ci.repositoryVariables !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['repositoryVariables'],
+        message: 'devops.ci.repositoryVariables has been removed. Store non-secret flags directly in your workflow YAML (env:) or repo config in git, or set them directly with gh variable set.',
+      });
+    }
+  }).optional(),
   /** Environment that owns project-level DevOps lifecycle actions. */
   canonicalEnvironment: z.string().min(1).optional(),
 }).strict();
