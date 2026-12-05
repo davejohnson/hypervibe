@@ -2,7 +2,6 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { stringify } from 'yaml';
 import * as files from '../github-file-review.js';
-import { compileEnvironmentTaskWorkflow } from '../environment-task-workflow.service.js';
 import { PINNED_ACTIONS } from '../pinned-actions.js';
 
 const path = '.github/workflows/review.yml';
@@ -61,10 +60,7 @@ describe('managed GitHub file comparisons', () => {
   });
 
   it('recognizes the install command in generated environment task and release workflow YAML', () => {
-    const staging = compileEnvironmentTaskWorkflow('staging-tester-setup', {
-      kind: 'environment-task', enabled: true, environment: 'staging', service: 'web',
-      command: ['node', 'tester.js'], inputs: {}, receiptCountKeys: [],
-    });
+    const staging = workflow([{ run: install('0.1.52') }]);
     const release = readFileSync(new URL('../../../application/__tests__/fixtures/production-workflows-v0.1.52/engine.yml', import.meta.url), 'utf8');
     for (const [generated, purpose] of [[staging, 'environment tasks'], [release, 'releases']]) {
       const withVersion = (version: string) => generated.replace(/@hypervibe\/hypervibe@\d+\.\d+\.\d+/, '@hypervibe/hypervibe@' + version);

@@ -57,15 +57,12 @@ describe('GitHub Actions secret publication prerequisites', () => {
     const spec = projectSpecSchema.parse({
       version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       github: {
-        repository: 'owner/example', canonicalEnvironment: 'production',
+        repository: 'owner/example', canonicalEnvironment: 'production', backlogReview: true,
         collaboration: { issues: { enabled: false, templates: false }, pullRequests: { requirePr: false } },
         actions: {
           ...(key === 'OPENAI_API_KEY' ? {
             audit: { kind: 'code-audit', instructions: 'Review only', schedule: { cron: '17 5 * * *', timezone: 'UTC' } },
           } : {}),
-          'tester-setup': {
-            kind: 'environment-task', environment: 'staging', service: 'web', command: ['node', 'scripts/setup.js'],
-          },
         },
       },
       secrets: options.retire ? {} : {
