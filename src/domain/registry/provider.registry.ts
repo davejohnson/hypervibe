@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import type { ProviderCiDeployMetadata } from '../ports/ci-deploy.port.js';
-import type { ProviderDatabaseRestoreDrillMetadata } from '../ports/database-restore-drill.port.js';
 import type { Project } from '../entities/project.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Component } from '../entities/component.entity.js';
@@ -306,8 +305,6 @@ export interface ProviderMetadata {
         maxPitrRetentionDays: number;
       };
       readReplicas?: boolean;
-      /** Scheduled isolated restore verification can be compiled for this provider. */
-      restoreDrills?: boolean;
     };
   };
 }
@@ -351,7 +348,6 @@ export interface ProviderOrchestrationMetadata {
     build?: boolean;
   };
   ci?: ProviderCiDeployMetadata;
-  databaseRestoreDrill?: ProviderDatabaseRestoreDrillMetadata;
   nativeBranchDeploy?: {
     needsGitHubAppAccess?: boolean;
     githubAppInstallUrl?: string;

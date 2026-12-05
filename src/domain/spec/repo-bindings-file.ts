@@ -19,7 +19,7 @@ import { parseServiceVolumeBindings } from '../services/service-volume.service.j
 import type { ServiceVolumeComponentBinding } from '../ports/service-volume.port.js';
 import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
 import { backupPolicyAttempts, mergeBackupPolicyAttempts } from '../services/backup-policy-attempts.js';
-import { projectRecoveryDatabases, recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
+import { recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
 import { taskDefinitionIdentity } from './aws-task-definition.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
@@ -667,13 +667,8 @@ export function bindingSourceAdvances(
   } catch { return false; }
 }
 
-export function publicPlatformBindings(environment: Environment, backups: EnvironmentSpec['backups'], loadComponents?: () => Component[]): Record<string, unknown> {
-  const projected = presentStorageInstanceScopes(withoutReleaseFacts(sanitizePlatformBindings(environment.platformBindings)));
-  if (Object.keys(projected).length && backups?.mode === 'daily' && backups.runnerImage) {
-    if (!loadComponents) throw new Error('Managed backup bindings require a fresh component inventory.');
-    projected.recoveryDatabases = projectRecoveryDatabases(loadComponents(), environment.id);
-  }
-  return projected;
+export function publicPlatformBindings(environment: Environment, _backups?: EnvironmentSpec['backups'], _loadComponents?: () => Component[]): Record<string, unknown> {
+  return presentStorageInstanceScopes(withoutReleaseFacts(sanitizePlatformBindings(environment.platformBindings)));
 }
 
 export function writeRepoBindingsForEnvironment(project: Project, environment: Environment, startDir = primaryWorkspaceDirectory(),

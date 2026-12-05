@@ -7,7 +7,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../../../application/devops-providers.js';
 import { initializeDatabase, SqliteAdapter } from '../../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../../adapters/db/repositories/connection.repository.js';
-import { ComponentRepository } from '../../../adapters/db/repositories/component.repository.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { RunRepository } from '../../../adapters/db/repositories/run.repository.js';
@@ -39,10 +38,6 @@ import {
   planGitHubInfrastructure,
   proposeGitHubInfrastructureFiles,
 } from '../github-infrastructure.service.js';
-
-import * as managedBackups from '../managed-backup-workflows.service.js';
-import { compileBackupWorkflow } from '../backup-workflow.service.js';
-import { managedBackupTargetHash } from '../managed-backup-target.service.js';
 
 const REPOSITORY = 'owner/example';
 const project = {
@@ -269,22 +264,6 @@ describe('GitHub infrastructure plan/apply', () => {
     expect(create).not.toHaveBeenCalled();
   });
 
-  it('marks actual backup workflow file drift as confirmed billable publication work', async () => {
-    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
-    vi.spyOn(managedBackups, 'compileManagedBackupFiles').mockResolvedValue({ files: [{
-      path: '.github/workflows/hypervibe-backup-production.yml', content: 'name: managed backup\n', hash: 'a'.repeat(64),
-    }], issues: [], requiredSecrets: [] });
-    const desired = spec();
-    desired.environments.production.backups = { mode: 'daily' };
-    const result = await planGitHubInfrastructure({ project, spec: desired, environmentName: 'production', backupEnvironment: 'production' });
-    const action = result.actions.find(action => action.metadata?.operation === 'githubInfrastructurePullRequest');
-    expect(action).toMatchObject({ type: 'update', billable: true, requiresConfirm: true,
-      metadata: { backupWorkflowPublicationRequired: true } });
-    expect(action?.metadata?.desiredFiles).toEqual(expect.arrayContaining([
-      expect.objectContaining({ path: '.github/workflows/hypervibe-backup-production.yml' }),
-    ]));
-  });
-
   it('blocks unsafe reconciliation until an external autofix source declares its artifact pattern', async () => {
     const legacySpec = projectSpecSchema.parse({
       version: 1,
@@ -322,77 +301,6 @@ describe('GitHub infrastructure plan/apply', () => {
       (file) => file.path.endsWith('hypervibe-fix.yml')
     )?.content;
     expect(workflow).toContain('hypervibe-no-evidence-artifact-match');
-  });
-
-  it('blocks Cloud SQL restore-drill publication until engine support exists', async () => {
-    const drillProject = new ProjectRepository().create({
-      name: 'restore-drill-example',
-      defaultPlatform: 'cloudrun',
-      gitRemoteUrl: `https://github.com/${REPOSITORY}.git`,
-    });
-    const environment = new EnvironmentRepository().create({
-      projectId: drillProject.id,
-      name: 'production',
-    });
-    new ComponentRepository().create({
-      environmentId: environment.id,
-      type: 'postgres',
-      externalId: 'production-postgres',
-      bindings: {
-        provider: 'cloudsql',
-        instanceId: 'production-postgres',
-        connectionName: 'gcp-project:us-central1:production-postgres',
-        database: 'app',
-      },
-    });
-    const drillSpec = projectSpecSchema.parse({
-      version: 1,
-      project: 'restore-drill-example',
-      github: {},
-      environments: {
-        production: {
-          hosting: { provider: 'cloudrun' },
-          services: { web: {} },
-          database: {
-            provider: 'cloudsql',
-            resilience: {
-              backups: { retainedBackups: 8, pitrRetentionDays: 7 },
-              restoreDrill: { schedule: { cron: '0 4 * * 1' } },
-            },
-          },
-        },
-      },
-    });
-    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
-    const secrets = vi.spyOn(GitHubAdapter.prototype, 'listRepositorySecrets').mockResolvedValue([]);
-
-    const result = await planGitHubInfrastructure({
-      project: drillProject,
-      spec: drillSpec,
-      environmentName: 'production',
-    });
-
-    expect(result.actions[0]).toMatchObject({
-      id: GITHUB_INFRASTRUCTURE_ACTION_ID,
-      type: 'update',
-      metadata: { blockedReason: 'database_restore_drill_unsupported' },
-    });
-    const desiredFiles = result.actions[0].metadata?.desiredFiles as Array<{ path: string }>;
-    expect(desiredFiles.some((file) => file.path.includes('restore-drill'))).toBe(false);
-    expect(result.warnings).toContainEqual(expect.stringContaining('does not compile managed database restore drills'));
-
-    secrets.mockResolvedValue(['HYPERVIBE_CLOUDSQL_DRILL_CREDENTIALS']);
-    const ready = await planGitHubInfrastructure({
-      project: drillProject,
-      spec: drillSpec,
-      environmentName: 'production',
-    });
-    expect(ready.actions[0]).toMatchObject({
-      id: GITHUB_INFRASTRUCTURE_ACTION_ID,
-      type: 'update',
-      metadata: { blockedReason: 'database_restore_drill_unsupported' },
-    });
-    expect(secrets).not.toHaveBeenCalled();
   });
 
   it('plans and applies a declared Actions secret through the repository-only lifecycle', async () => {
@@ -1038,52 +946,6 @@ describe('GitHub infrastructure plan/apply', () => {
     });
     expect(updateRef).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
-  });
-
-  it('identifies a superseded open backup proposal and can publish after its owner preserves work and removes it', async () => {
-    const fixture = new URL('./fixtures/backup-program-v0.1.52/', import.meta.url);
-    const contractPath = '.github/hypervibe/backups-production.json';
-    const workflowPath = '.github/workflows/hypervibe-backup-production.yml';
-    const proposed = new Map([contractPath, workflowPath].map(file => [
-      file, fs.readFileSync(new URL(path.basename(file), fixture), 'utf8'),
-    ]));
-    const target = { ...JSON.parse(proposed.get(contractPath)!), runnerImage: 'ghcr.io/example/backup@sha256:' + 'b'.repeat(64) };
-    const files = compileBackupWorkflow({ project: target.project, environment: target.environment, contractHash: managedBackupTargetHash(target),
-      runnerImage: target.runnerImage, providerCredentialNames: ['RAILWAY_API_TOKEN'], contract: target });
-    vi.spyOn(managedBackups, 'compileManagedBackupFiles').mockResolvedValue({ files, issues: [], requiredSecrets: [] });
-    const desired = spec();
-    desired.environments.production.backups = { mode: 'daily', runnerImage: target.runnerImage };
-    const plan = () => planGitHubInfrastructure({ project: { ...project, name: target.project }, spec: desired,
-      environmentName: 'production', backupEnvironment: 'production' });
-    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true });
-    vi.spyOn(GitHubAdapter.prototype, 'getRepository').mockResolvedValue({ default_branch: 'main' });
-    const baseSha = 'a'.repeat(40);
-    let branchSha: string | null = 'c'.repeat(40);
-    const pull = infrastructurePull({ state: 'open', merged_at: null, head: { ref: GITHUB_INFRASTRUCTURE_BRANCH, sha: branchSha } });
-    let open = true;
-    vi.spyOn(GitHubAdapter.prototype, 'listPullRequests').mockImplementation(async () => open ? [pull] : []);
-    vi.spyOn(GitHubAdapter.prototype, 'compareCommits').mockResolvedValue({ status: 'ahead', ahead_by: 1, behind_by: 0 });
-    vi.spyOn(GitHubAdapter.prototype, 'getRef').mockImplementation(async (_owner, _repo, ref) => {
-      const sha = ref === 'heads/main' ? baseSha : branchSha;
-      return sha ? { ref: 'refs/' + ref, object: { sha } } : null;
-    });
-    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, file, ref) =>
-      ref === GITHUB_INFRASTRUCTURE_BRANCH ? proposed.get(file) ?? null : null);
-    vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue(null);
-    const createBranch = vi.spyOn(GitHubAdapter.prototype, 'createRef').mockImplementation(async (_owner, _repo, _ref, sha) => { branchSha = sha; });
-    const write = vi.spyOn(GitHubAdapter.prototype, 'createOrUpdateFile').mockResolvedValue({ created: true, updated: false });
-    const createPull = vi.spyOn(GitHubAdapter.prototype, 'createPullRequest').mockResolvedValue({ number: 57, html_url: 'https://github.com/owner/example/pull/57' });
-
-    const result = await applyGitHubInfrastructure({ action: (await plan()).actions[0] });
-    expect(result).toMatchObject({ success: false, status: 'blocked', data: { pullRequestUrl: pull.html_url } });
-    expect(result.message).toContain(pull.html_url);
-    expect(result.message).toMatch(/close.*delete.*branch.*hv_plan scope="backups"/i);
-    expect(createBranch).not.toHaveBeenCalled(); expect(write).not.toHaveBeenCalled(); expect(createPull).not.toHaveBeenCalled();
-
-    open = false; branchSha = null; proposed.clear();
-    const retry = await applyGitHubInfrastructure({ action: (await plan()).actions[0] });
-    expect(retry).toMatchObject({ status: 'pending', data: { pullRequestNumber: 57 } });
-    expect(write.mock.calls.map(call => call[2]).sort()).toEqual([contractPath, workflowPath, GITHUB_INFRASTRUCTURE_MANIFEST].sort());
   });
 
   it('continues the single canonical open infrastructure pull request', async () => {

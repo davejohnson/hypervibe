@@ -6,8 +6,6 @@ import { reviewGitHubFile } from './github-file-review.js';
 import { PINNED_ACTIONS } from './pinned-actions.js';
 import { createHash } from 'crypto';
 import { readFileSync } from 'node:fs';
-import { parse as parseYaml } from 'yaml';
-import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import type { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
@@ -30,11 +28,6 @@ import { compileEnvironmentTaskWorkflow } from './environment-task-workflow.serv
 import {
   githubActionsCanonicalEnvironment,
 } from '../spec/devops-selection.js';
-import { compileDatabaseRestoreDrillFiles } from './database-restore-drill.service.js';
-import { compileManagedBackupFiles } from './managed-backup-workflows.service.js';
-import { isManagedBackupFilePath, managedBackupFilePaths, parseBackupRetirementFiles, type BackupRetirementFile } from './backup-workflow.service.js';
-import { managedBackupTargetSchema } from './managed-backup-target.service.js';
-import { isMonitoredBackupRelease, needsPrivateBackupRunnerUpgrade } from './previous-backup-workflow.js';
 import { missingManagedCiReleaseBindings, resolveReviewedBranchDeployTargets } from './managed-ci-targets.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 import { getGitHubAdapter } from './github-ops.service.js';
@@ -1183,7 +1176,7 @@ export function unresolvedGitHubCheckRuntimeIssues(
 export function compileManagedGitHubFiles(
   github: GitHubSpec,
   projectRuntime?: ProjectRuntimeSpec,
-  databaseRestoreDrillFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
+  extraManagedFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
   repository = github.repository
 ): ManagedGitHubFile[] {
   const runtimeIssues = unresolvedGitHubCheckRuntimeIssues(github, projectRuntime);
@@ -1263,7 +1256,7 @@ export function compileManagedGitHubFiles(
     files.push(managedFile('.github/hyperteam/backlog-review.mjs',
       readFileSync(new URL('../../../templates/hyperteam/backlog-review.mjs', import.meta.url), 'utf8'), review));
   }
-  for (const file of databaseRestoreDrillFiles) {
+  for (const file of extraManagedFiles) {
     files.push(managedFile(file.path, file.content, file.review));
   }
 
@@ -1376,10 +1369,6 @@ function infrastructureAction(params: {
   blockedReason?: string;
   billable?: boolean;
   requiresConfirm?: boolean;
-  backupWorkflowPublicationRequired?: boolean;
-  backupEnvironment?: string;
-  retiredManagedFiles?: BackupRetirementFile[];
-  preservedManagedPaths?: string[];
 }): PlanAction {
   return {
     id: GITHUB_INFRASTRUCTURE_ACTION_ID,
@@ -1401,10 +1390,6 @@ function infrastructureAction(params: {
       pullRequestTitle: GITHUB_INFRASTRUCTURE_PR_TITLE,
       desiredFiles: desiredFileMetadata(params.files),
       ...(params.reviewedFileHashes ? { reviewedFileHashes: params.reviewedFileHashes } : {}),
-      ...(params.backupWorkflowPublicationRequired ? { backupWorkflowPublicationRequired: true } : {}),
-      ...(params.backupEnvironment ? { backupEnvironment: params.backupEnvironment } : {}),
-      ...(params.retiredManagedFiles ? { retiredManagedFiles: params.retiredManagedFiles } : {}),
-      ...(params.preservedManagedPaths !== undefined ? { preservedManagedPaths: params.preservedManagedPaths } : {}),
       ...(params.blockedReason ? { blockedReason: params.blockedReason } : {}),
     },
   };
@@ -1688,105 +1673,6 @@ async function environmentTaskPublicationPrerequisites(params: {
   return result;
 }
 
-/** Recover historical generated ownership without requiring current backup readiness. */
-function isOwnedBackupProgram(project: string, environment: string, contents: Map<string, string | null>): boolean {
-  const [contractPath, workflowPath] = managedBackupFilePaths(environment);
-  const contractContent = contents.get(contractPath), workflowContent = contents.get(workflowPath);
-  if (!contractContent || !workflowContent?.startsWith('# Managed by Hypervibe. Change desired state with hv_spec.\n')) return false;
-  try {
-    const contract = managedBackupTargetSchema.parse(JSON.parse(contractContent));
-    const workflow = parseYaml(workflowContent);
-    const job = workflow?.jobs?.backup;
-    if (contract.project !== project || contract.environment !== environment || job?.environment !== environment
-      || !Array.isArray(job.steps)) return false;
-    return job.steps.some((step: { env?: Record<string, unknown> }) =>
-      step?.env?.HYPERVIBE_BACKUP_CONTRACT_HASH === canonicalJsonSha256(contract)
-      && step.env.HYPERVIBE_BACKUP_RUNNER_IMAGE === contract.runnerImage);
-  } catch { return false; }
-}
-
-async function planBackupRepositoryPublication(params: {
-  project: Project; spec: ProjectSpec; environmentName: string; backupEnvironment?: string;
-  repository: string; owner: string; repo: string;
-}) {
-  const environment = params.backupEnvironment!;
-  const empty = { warnings: [] as string[], blocked: [] as GitHubInfrastructureConnectionBlock[], inputRequired: [] as DelegatedSecretInputRequirement[] };
-  if (environment !== params.environmentName || !params.spec.environments[environment]?.backups) {
-    return { ...empty, actions: [], warnings: ['Backup publication requires the selected environment and an explicit backup declaration.'] };
-  }
-  const policy = params.spec.environments[environment].backups;
-  const upgradeReason = 'This pinned helper requires the older backup workflow. Use hv_spec to set backups.runnerImage to the digest from a release with daily-only workflows, then run hv_plan scope="backups" to review the upgrade.';
-  if (policy?.mode === 'daily' && policy.runnerImage && isMonitoredBackupRelease(policy.runnerImage)) {
-    return { ...empty, actions: [], blocked: [{ provider: 'github', reason: upgradeReason, policy: 'hard' as const }] };
-  }
-  const compiled = await compileManagedBackupFiles({ project: params.project, spec: params.spec, environmentName: environment });
-  const warnings = [...compiled.issues];
-  const paths = new Set(managedBackupFilePaths(environment));
-  const adapterResult = getGitHubAdapter(params.repository);
-  let verified = !('error' in adapterResult);
-  let blockedReason = compiled.issues.length ? 'managed_backup_prerequisites_incomplete' : undefined;
-  let retiredManagedFiles: BackupRetirementFile[] | undefined;
-  const reviewedFileHashes: Record<string, string | null> = {};
-  const drift: string[] = [];
-  if ('error' in adapterResult) {
-    blockedReason = 'github_observation_unavailable';
-    warnings.push(adapterResult.error);
-  } else try {
-    for (const required of compiled.requiredSecrets) {
-      const names = await adapterResult.adapter.listEnvironmentSecrets(params.owner, params.repo, environment);
-      const missing = required.names.filter(name => !names.includes(name));
-      if (missing.length) {
-        blockedReason = 'managed_backup_credentials_missing';
-        warnings.push(`Backup publication requires these existing provider credentials in GitHub environment ${environment}: ${missing.join(', ')}.`);
-      }
-    }
-    const manifest = await adapterResult.adapter.getFileContent(params.owner, params.repo, GITHUB_INFRASTRUCTURE_MANIFEST);
-    const previousPaths = parseManifest(manifest, true);
-    const desiredPaths = [...new Set([...previousPaths.filter(path => !paths.has(path)), ...compiled.files.map(file => file.path)])].sort();
-    if (params.spec.environments[environment].backups?.mode === 'disabled') {
-      const contents = new Map<string, string | null>();
-      for (const path of paths) contents.set(path, await adapterResult.adapter.getFileContent(params.owner, params.repo, path));
-      retiredManagedFiles = [...contents].map(([path, content]) => ({ path, hash: content === null ? null : sha256(content) }));
-      const present = retiredManagedFiles.filter(file => file.hash !== null);
-      if (present.some(file => !previousPaths.includes(file.path)) && !isOwnedBackupProgram(params.project.name, environment, contents)) {
-        verified = false;
-        blockedReason = 'github_backup_retirement_ownership_unknown';
-        warnings.push('Backup files still exist, but their managed ownership could not be established. Retirement is blocked; no schedule removal has been verified.');
-      }
-      drift.push(...present.map(file => file.path));
-    }
-    const [contractPath, workflowPath] = managedBackupFilePaths(environment);
-    const published = new Map<string, string | null>();
-    for (const file of compiled.files) {
-      const current = await adapterResult.adapter.getFileContent(params.owner, params.repo, file.path);
-      published.set(file.path, current);
-      reviewedFileHashes[file.path] = current === null ? null : sha256(current);
-      if (current !== file.content) drift.push(file.path);
-    }
-    const currentWorkflow = published.get(workflowPath);
-    if (policy?.mode === 'daily' && policy.runnerImage && currentWorkflow
-      && needsPrivateBackupRunnerUpgrade(policy.runnerImage, currentWorkflow, published.get(contractPath), params.project.name, environment)) {
-      return { ...empty, actions: [], warnings, blocked: [{ provider: 'github', reason: upgradeReason, policy: 'hard' as const }] };
-    }
-    if (JSON.stringify([...previousPaths].sort()) !== JSON.stringify(desiredPaths)) drift.push(GITHUB_INFRASTRUCTURE_MANIFEST);
-  } catch {
-    verified = false;
-    blockedReason = 'github_backup_publication_observation_unknown';
-    warnings.push('Backup publication observations are incomplete; no repository change is authorized.');
-  }
-  if (!drift.length && !blockedReason) return { ...empty, actions: [], warnings };
-  const action = infrastructureAction({ repository: params.repository, files: compiled.files,
-    type: 'update', verified, drift,
-    ...(compiled.files.length ? { reviewedFileHashes } : {}),
-    backupEnvironment: environment, backupWorkflowPublicationRequired: drift.length > 0,
-    ...(retiredManagedFiles ? { retiredManagedFiles } : {}),
-    billable: !blockedReason && drift.length > 0 && compiled.files.length > 0,
-    requiresConfirm: !blockedReason && drift.length > 0,
-    ...(blockedReason ? { blockedReason } : {}),
-  });
-  return { ...empty, actions: [action], warnings };
-}
-
 export async function planGitHubInfrastructure(params: {
   project: Project;
   spec: ProjectSpec;
@@ -1794,8 +1680,6 @@ export async function planGitHubInfrastructure(params: {
   suppliedSecretValues?: Record<string, string>;
   /** Isolated repository file and settings reviews leave delegated secret operations to their own plan. */
   includeDelegatedSecrets?: boolean;
-  /** Explicit backup lifecycle only; ordinary repository changes preserve backup programs. */
-  backupEnvironment?: string;
 }): Promise<{
   actions: PlanAction[];
   warnings: string[];
@@ -1804,13 +1688,11 @@ export async function planGitHubInfrastructure(params: {
 }> {
   const plansInfrastructure = shouldPlanGitHubInfrastructure(params.spec, params.environmentName);
   const plansDelegatedSecrets = params.includeDelegatedSecrets !== false && shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
-  if (!plansInfrastructure && !plansDelegatedSecrets && !params.backupEnvironment) {
+  if (!plansInfrastructure && !plansDelegatedSecrets) {
     return { actions: [], warnings: [], blocked: [], inputRequired: [] };
   }
-  if (!params.backupEnvironment) {
-    const issue = repositoryOwnershipIssue(params.spec, new EnvironmentRepository().findByProjectId(params.project.id), params.environmentName);
-    if (issue) return { actions: [], warnings: [issue], blocked: [], inputRequired: [] };
-  }
+  const issue = repositoryOwnershipIssue(params.spec, new EnvironmentRepository().findByProjectId(params.project.id), params.environmentName);
+  if (issue) return { actions: [], warnings: [issue], blocked: [], inputRequired: [] };
   const repository = resolveGitHubInfrastructureRepository(params.project, params.spec);
   if (!repository) {
     return {
@@ -1822,8 +1704,6 @@ export async function planGitHubInfrastructure(params: {
   }
   const parts = repoParts(repository);
   if (!parts) return { actions: [], warnings: [`Could not parse GitHub repository ${repository}.`], blocked: [], inputRequired: [] };
-
-  if (params.backupEnvironment) return planBackupRepositoryPublication({ ...params, repository, ...parts });
 
   const environment = new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName);
   if (!plansInfrastructure && !githubDelegatedSecretActionIds(params.spec, params.environmentName, environment).length) {
@@ -1866,8 +1746,7 @@ export async function planGitHubInfrastructure(params: {
       inputRequired: [],
     };
   }
-  const restoreDrills = compileDatabaseRestoreDrillFiles({ project: params.project, spec: params.spec });
-  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, restoreDrills.files, repository);
+  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, [], repository);
   if ('error' in adapterResult) {
     return {
       actions: [infrastructureAction({
@@ -1881,7 +1760,6 @@ export async function planGitHubInfrastructure(params: {
       warnings: [
         ...delegatedSecrets.warnings,
         ...artifactContractIssues,
-        ...restoreDrills.issues.map((issue) => issue.message),
         `Cannot observe GitHub infrastructure for ${repository}: ${adapterResult.error}`,
       ],
       blocked: [],
@@ -1895,18 +1773,13 @@ export async function planGitHubInfrastructure(params: {
   });
   const warnings: string[] = [
     ...artifactContractIssues,
-    ...restoreDrills.issues.map((issue) => issue.message),
     ...taskPrerequisites.warnings,
   ];
   let verified = taskPrerequisites.verified;
-  // Preserve independent backup programs by path. Their contents are neither
-  // desired repository writes nor prerequisites for unrelated reconciliation.
-  const deferredBackupPaths = new Set(Object.keys(params.spec.environments).flatMap(managedBackupFilePaths));
-  const preservedManifestPaths: string[] = [];
   const ownedPaths = new Set<string>();
   let manifestRead: string | null | undefined;
   const reviewedFileHashes: Record<string, string | null> = {};
-  let backupPreservationBlockedReason: string | undefined;
+  let manifestBlockedReason: string | undefined;
   {
     try {
       const content = await adapterResult.adapter.getFileContent(parts.owner, parts.repo, GITHUB_INFRASTRUCTURE_MANIFEST);
@@ -1914,9 +1787,6 @@ export async function planGitHubInfrastructure(params: {
       if (content !== null) {
         for (const filePath of new Set(parseManifest(content, true))) {
           ownedPaths.add(filePath);
-          if (!isManagedBackupFilePath(filePath)) continue;
-          deferredBackupPaths.add(filePath);
-          preservedManifestPaths.push(filePath);
         }
       }
       if (githubSpec.dependencies.majorVersionUpdates !== undefined
@@ -1933,15 +1803,15 @@ export async function planGitHubInfrastructure(params: {
       }
     } catch {
       verified = false;
-      backupPreservationBlockedReason = 'github_backup_preservation_observation_unknown';
+      manifestBlockedReason = 'github_manifest_observation_unknown';
       warnings.push('The managed repository manifest could not be observed safely; repository changes are deferred to preserve existing ownership.');
     }
     files = files.map(file => file.path === GITHUB_INFRASTRUCTURE_MANIFEST
-      ? managedManifestFile(file.content, [...files.map(item => item.path), ...preservedManifestPaths]) : file);
+      ? managedManifestFile(file.content, files.map(item => item.path)) : file);
   }
   const fileDiff: NonNullable<PlanAction['diff']> = [];
   const desiredPaths = new Set(files.map(file => file.path));
-  const retired = [...ownedPaths].filter(path => !desiredPaths.has(path) && !deferredBackupPaths.has(path));
+  const retired = [...ownedPaths].filter(path => !desiredPaths.has(path));
   let unownedFile = false;
   for (const file of [...files, ...retired.map(path => ({path, content: null}))]) {
     try {
@@ -1962,29 +1832,9 @@ export async function planGitHubInfrastructure(params: {
     }
   }
   const drift = fileDiff.map(change => change.field.slice('file:'.length));
-  let restoreDrillBlockedReason: string | undefined = restoreDrills.issues[0]?.code;
-  if (restoreDrills.requiredSecrets.length > 0) {
-    try {
-      const repositorySecrets = await adapterResult.adapter.listRepositorySecrets(parts.owner, parts.repo);
-      const missingSecrets = restoreDrills.requiredSecrets.filter((secret) => !repositorySecrets.includes(secret));
-      if (missingSecrets.length > 0) {
-        restoreDrillBlockedReason = 'github_restore_drill_secret_missing';
-        for (const secret of missingSecrets) {
-          warnings.push(
-            `Database restore drill requires GitHub Actions secret ${secret}. Declare spec.secrets.${secret}.githubActions.repository=true, then plan with secretRefs["${secret}"]="env:${secret}".`
-          );
-        }
-      }
-    } catch (error) {
-      verified = false;
-      restoreDrillBlockedReason = 'github_restore_drill_secret_observation_unknown';
-      warnings.push(`Cannot observe restore-drill GitHub Actions secret names: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
   const infrastructureBlockedReason = artifactContractIssues.length > 0
     ? 'github_autofix_artifact_contract_incomplete'
-    : restoreDrillBlockedReason ?? backupPreservationBlockedReason ?? taskPrerequisites.blockedReason ?? (unownedFile ? 'github_repository_file_ownership_unknown' : undefined);
-  const restoreDrillPaths = new Set(restoreDrills.files.map((file) => file.path));
+    : manifestBlockedReason ?? taskPrerequisites.blockedReason ?? (unownedFile ? 'github_repository_file_ownership_unknown' : undefined);
   const taskWorkflowDrift = drift.some((path) => taskPrerequisites.paths.has(path));
   const backlogWorkflowDrift = Boolean(githubSpec.backlogReview) && drift.some(path =>
     path === '.github/workflows/hyperteam-backlog.yml' || path === '.github/hyperteam/backlog-review.mjs');
@@ -1995,9 +1845,8 @@ export async function planGitHubInfrastructure(params: {
     type: drift.length > 0 || Boolean(infrastructureBlockedReason) ? 'update' : 'noop',
     verified,
     drift, fileDiff, reviewedFileHashes,
-    billable: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift || taskWorkflowDrift || drift.some((path) => restoreDrillPaths.has(path))),
+    billable: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift || taskWorkflowDrift),
     requiresConfirm: !infrastructureBlockedReason && (backlogWorkflowDrift || taskWorkflowDrift || patchWorkflowDrift),
-    preservedManagedPaths: [...deferredBackupPaths].sort(),
     ...(infrastructureBlockedReason ? { blockedReason: infrastructureBlockedReason } : {}),
   });
   const actions: PlanAction[] = [publicationAction];
@@ -2685,16 +2534,10 @@ export async function proposeGitHubInfrastructureFiles(params: {
   reviewedFileHashes?: Record<string, string | null>;
   /** Exact previously bound workflow paths this reviewed proposal may retire. */
   retiredManagedPaths?: string[];
-  /** Exact backup paths whose independent lifecycle must survive this proposal. */
-  preservedManagedPaths?: string[];
-  /** Selected backup lifecycle only; paths are derived from its environment. */
-  managedPathScope?: string[];
-  /** Reviewed contents/absence for both files of an explicitly retired program. */
-  retiredManagedFiles?: BackupRetirementFile[];
 }): Promise<GitHubInfrastructureProposalResult> {
   const { repository, desiredFiles } = params;
   const proposalBranch = params.proposalBranch ?? GITHUB_INFRASTRUCTURE_BRANCH;
-  if (desiredFiles.length === 0 && !params.managedPathScope?.length) {
+  if (desiredFiles.length === 0) {
     return { success: false, message: 'GitHub infrastructure plan action is invalid', error: 'Repository or desired files are missing.' };
   }
   const parts = repoParts(repository);
@@ -2763,23 +2606,6 @@ export async function proposeGitHubInfrastructureFiles(params: {
       body: buildGitHubInfrastructurePullRequestBody});
   }
 
-  const retirementChanged = async (ref: string): Promise<boolean> => {
-    try {
-      for (const file of params.retiredManagedFiles ?? []) {
-        const current = await adapter.getFile(parts.owner, parts.repo, file.path, ref);
-        // Absence is also valid after a completed or interrupted prior attempt.
-        if (current !== null && (file.hash === null || sha256(current.content) !== file.hash)) return true;
-      }
-      return false;
-    } catch { return true; }
-  };
-  const retirementBlocked: GitHubInfrastructureProposalResult = {
-    success: false, status: 'blocked',
-    message: 'The backup files changed or could not be observed after review. Re-run hv_plan scope="backups" before removing them.',
-  };
-  // Do this before even creating/updating the proposal branch.
-  if (params.retiredManagedFiles && await retirementChanged(baseBranch)) return retirementBlocked;
-
   const branch = await reconcileGitHubInfrastructureBranch({
     adapter,
     repository,
@@ -2792,16 +2618,8 @@ export async function proposeGitHubInfrastructureFiles(params: {
   if (!branch.success) return branch.result;
   const existingPull = branch.existingPull;
   if (!await matchesReviewedFiles(proposalBranch, true)) {
-    if (existingPull && params.managedPathScope?.length) {
-      return {
-        success: false, status: 'blocked',
-        message: `The open infrastructure pull request ${existingPull.html_url} contains different backup files. Review its changes and preserve any work you want to keep. If this proposal is superseded, close it and delete its ${proposalBranch} branch. Then run hv_plan scope="backups" and apply the new plan.`,
-        data: { repository, pullRequestNumber: existingPull.number, pullRequestUrl: existingPull.html_url },
-      };
-    }
     return staleFiles;
   }
-  if (params.retiredManagedFiles && await retirementChanged(proposalBranch)) return retirementBlocked;
 
   const oldManifest = params.reconcileManifest
     ? await adapter.getFile(
@@ -2812,29 +2630,15 @@ export async function proposeGitHubInfrastructureFiles(params: {
     )
     : null;
   const previousPaths = Array.from(new Set([
-    ...(params.reconcileManifest ? parseManifest(oldManifest?.content ?? null, params.preservedManagedPaths !== undefined || Boolean(params.managedPathScope?.length)) : []),
+    ...(params.reconcileManifest ? parseManifest(oldManifest?.content ?? null, false) : []),
     ...(params.retiredManagedPaths ?? []),
-    ...(params.retiredManagedFiles ?? []).map(file => file.path),
   ])).sort();
-  const preservedPaths = new Set(params.preservedManagedPaths);
-  if (params.preservedManagedPaths !== undefined) {
-    for (const path of previousPaths) if (isManagedBackupFilePath(path)) preservedPaths.add(path);
-  }
-  const managedScope = params.managedPathScope ? new Set(params.managedPathScope) : undefined;
-  const desiredPaths = new Set(managedScope ? [
-    ...previousPaths.filter(path => !managedScope.has(path)),
-    ...desiredFiles.map(file => file.path),
-  ] : [
-    ...desiredFiles.filter(file => !preservedPaths.has(file.path)).map(file => file.path),
-    ...previousPaths.filter(path => preservedPaths.has(path)),
-  ]);
+  const desiredPaths = new Set(desiredFiles.map(file => file.path));
   const changed: string[] = [];
   const removed: string[] = [];
   const fileChanges: GitHubInfrastructureFileChange[] = [];
-  let manifestFile = desiredFiles.find((file) => file.path === GITHUB_INFRASTRUCTURE_MANIFEST);
-  if (managedScope) manifestFile = managedManifestFile(oldManifest?.content ?? null, desiredPaths);
-  else if (manifestFile && preservedPaths.size) manifestFile = managedManifestFile(manifestFile.content, desiredPaths);
-  const contentFiles = desiredFiles.filter((file) => file.path !== GITHUB_INFRASTRUCTURE_MANIFEST && !preservedPaths.has(file.path));
+  const manifestFile = desiredFiles.find((file) => file.path === GITHUB_INFRASTRUCTURE_MANIFEST);
+  const contentFiles = desiredFiles.filter((file) => file.path !== GITHUB_INFRASTRUCTURE_MANIFEST);
   for (const file of contentFiles) {
     const current = await adapter.getFile(parts.owner, parts.repo, file.path, proposalBranch);
     if (current?.content === file.content) continue;
@@ -2856,8 +2660,6 @@ export async function proposeGitHubInfrastructureFiles(params: {
   for (const path of previousPaths.filter((path) => !desiredPaths.has(path))) {
     const current = await adapter.getFile(parts.owner, parts.repo, path, proposalBranch);
     if (!current) continue;
-    const reviewed = params.retiredManagedFiles?.find(file => file.path === path);
-    if (params.retiredManagedFiles && (!reviewed || reviewed.hash !== sha256(current.content))) return retirementBlocked;
     await adapter.deleteFile(
       parts.owner,
       parts.repo,
@@ -2868,17 +2670,6 @@ export async function proposeGitHubInfrastructureFiles(params: {
     );
     removed.push(path);
     fileChanges.push({ operation: 'removed', path });
-  }
-  if (params.retiredManagedFiles) {
-    try {
-      for (const file of params.retiredManagedFiles) {
-        if (await adapter.getFile(parts.owner, parts.repo, file.path, proposalBranch) !== null) {
-          return { success: false, status: 'blocked', message: 'Backup schedule removal is not yet verified on the proposal branch. Re-plan before continuing.' };
-        }
-      }
-    } catch {
-      return { success: false, status: 'blocked', message: 'Backup schedule removal could not be verified on the proposal branch. Re-plan before continuing.' };
-    }
   }
   if (manifestFile) {
     const current = await adapter.getFile(parts.owner, parts.repo, manifestFile.path, proposalBranch);
@@ -2947,24 +2738,12 @@ export async function applyGitHubInfrastructure(params: {
         && typeof record.hash === 'string';
     })
     : [];
-  const backupEnvironment = typeof params.action.metadata?.backupEnvironment === 'string'
-    ? params.action.metadata.backupEnvironment : undefined;
-  const backupPaths = backupEnvironment && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(backupEnvironment)
-    ? managedBackupFilePaths(backupEnvironment) : undefined;
-  if (!repository || (!backupPaths && desiredFiles.length === 0)
-    || (backupEnvironment !== undefined && (!backupPaths || desiredFiles.some(file => !backupPaths.includes(file.path))))) {
+  if (!repository || desiredFiles.length === 0) {
     return {
       success: false,
       message: 'GitHub infrastructure plan action is invalid',
       error: 'Repository or desired files are missing.',
     };
-  }
-  const retirement = backupEnvironment !== undefined && desiredFiles.length === 0;
-  const retiredManagedFiles = retirement ? parseBackupRetirementFiles(params.action.metadata?.retiredManagedFiles, backupEnvironment) : undefined;
-  if ((retirement && (!retiredManagedFiles || !params.action.verified || params.action.requiresConfirm !== true
-    || params.action.metadata?.blockedReason || params.action.metadata?.backupWorkflowPublicationRequired !== true))
-    || (!retirement && params.action.metadata?.retiredManagedFiles !== undefined)) {
-    return { success: false, status: 'blocked', message: 'Backup retirement requires reviewed file observations. Re-run hv_plan scope="backups".' };
   }
   const targetBranch = typeof params.action.metadata?.targetBranch === 'string'
     ? params.action.metadata.targetBranch
@@ -2978,11 +2757,6 @@ export async function applyGitHubInfrastructure(params: {
     ...(targetBranch ? { targetBranch } : {}),
     reviewedFileHashes: params.action.metadata?.reviewedFileHashes as Record<string, string | null> | undefined,
     reconcileManifest: true,
-    ...(backupPaths ? { managedPathScope: backupPaths } : {}),
-    ...(retiredManagedFiles ? { retiredManagedFiles } : {}),
-    ...(Array.isArray(params.action.metadata?.preservedManagedPaths)
-      ? { preservedManagedPaths: params.action.metadata.preservedManagedPaths.filter((path): path is string => typeof path === 'string') }
-      : {}),
   });
 }
 

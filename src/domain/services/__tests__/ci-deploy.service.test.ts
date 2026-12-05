@@ -1023,7 +1023,7 @@ describe('ci-deploy.service', () => {
       const protectedSpec = environmentSpecSchema.parse({
         ...CI_ENVIRONMENT_SPEC,
         database: { provider: 'railway', engine: 'postgres' },
-        backups: { mode: 'daily', runnerImage: historicalBackupGates.backupPolicy.runnerImage },
+        backups: { mode: 'daily' },
       });
       new SpecStore().replace(project, {
         version: 1, project: project.name, environments: { production: protectedSpec },
