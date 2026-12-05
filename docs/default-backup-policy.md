@@ -30,90 +30,12 @@ exclusion (`backups.mode: "disabled"`) skips enrollment of new resources.
 - The OpenTofu engines currently have no scheduled, isolated application restore test. An executable
   backup plan or fresh data point leaves application recovery untested.
 
-## Separate managed recovery program
+## Legacy Railway daily backup policy (removed)
 
-The following `backups.mode: "daily"` policy describes the separate managed recovery workflow.
-Google Cloud, AWS and Azure use the native settings above. Their OpenTofu engines cannot deploy
-the managed recovery workflow. Older projects using a supported workflow may declare daily intent:
-
-```json
-{
-  "backups": { "mode": "daily" }
-}
-```
-
-Omitting `backups` means backup management was not requested. Its effective
-`mode: "disabled", source: "default"` describes Hypervibe intent, not observed
-provider protection; existing snapshots remain untouched. It does not authorize
-backup mutations or infer an archive bucket. To configure the managed daily program,
-request the separate `hv_plan scope="backups"` workflow and review its exact
-actions. Coverage reads do not insert fields into older specs or change their
-existing deployment-contract hashes.
-
-A disposable environment may opt out with a reason:
-
-```json
-{
-  "backups": {
-    "mode": "disabled",
-    "reason": "Disposable preview data can be recreated from fixtures."
-  }
-}
-```
-
-This excludes the environment from Hypervibe's daily coverage intent. It
-does not disable a provider's existing backups, delete recovery points, remove
-PITR, or shorten retention. The exclusion remains visible in coverage output.
-To retire an existing managed backup workflow after declaring this exclusion,
-run `hv_plan scope="backups"` for that environment and review its exact removal.
-An ordinary deployment plan preserves the existing program.
-
-## Separate backup setup from deployment
-
-Backup setup follows `hv_spec` → `hv_plan scope="backups"` → `hv_apply` →
-`hv_status`. Coverage includes declared resources and retained database,
-mount and object-bucket bindings. Previous or unresolved targets remain visible
-as unknown coverage until their exact sources are reconciled. A provider
-capability must establish the exact source identity and observe its current policy before a policy change
-can be planned. Unknown observation is a gap, never proof that protection is
-absent or that it is already sufficient.
-
-A requested backup resource first receives a durable binding in an isolated
-provisioning plan. Subsequent backup-scoped plans configure protection and
-publish the reviewed backup program. The tool reports incomplete backup stages
-as pending. An unsupported source, unknown read, missing point or expired
-restore proof prevents a claim of healthy recovery coverage; it does not block
-ordinary deployment. Skipping optional backup setup never marks it complete.
-
-Accepted deployment workflows can still need credential or binding
-synchronization. That downstream work must not prevent an independent backup
-archive from receiving its reviewed storage binding. Archive provisioning keeps
-its real namespace dependencies and does not synchronize CI credentials, wire
-application services or authorize a rollout in the same stage.
-
-Once the deployment workflow is accepted and its resource prerequisites exist,
-`managed-ci-credentials` prepares its environment credentials and records the
-accepted workflow binding. This may create the named GitHub environment if it
-does not exist. It does not deploy the application, update the applied deployment
-contract or count as backup evidence. Missing access and unknown credential
-observations remain blocking.
-
-A recovery-readiness blocker applies only to explicit backup work. Tool output
-preserves the protection gaps without requiring another environment to repair
-them before deploying. It does not request a new provider credential unless a
-separate connection failure was observed. Ordinary repository publication
-preserves every accepted backup program and never publishes a new one, even
-when it is ready. Backup program changes require explicit backup-scoped review
-for the selected environment. This does not authorize unrelated repository
-policy updates or another environment's program. Explicit program removal does
-not delete provider snapshots, backup storage or retained recovery sets.
-
-Supported adapters add daily protection while preserving existing weekly or
-monthly schedules, longer retention and PITR. Native retention is reported as
-observed; the default does not promise the same retention window on every
-provider. Existing stronger protection must not be replaced by a smaller
-Hypervibe default. Policy operations do not restore data, change the source
-image, redeploy workloads, or create a one-time checkpoint.
+The legacy non-engine Railway `backup-policy` / `backup-readiness` / `backup-health`
+workflow and its local `backupPolicyAttempts` journal were removed. Use native
+`database.automatedBackups: true` and `storage.<name>.automatedBackups: true` on
+GCP, AWS, and Azure instead.
 
 ### Use the cloud's automated database backups
 

@@ -3,14 +3,13 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
-import type { BackupPolicyContext } from '../domain/services/backup-policy.service.js';
 import { bindingIdentityFingerprint, providerIdentityScopeMatches } from '../domain/services/binding-identity.js';
 import { currentDatabaseScopeComponent, databaseBindingOwnershipConflict, DATABASE_PRIMARY_BINDING_CONFLICT, databaseScopeBindingMetadataSchema,
   databaseScopeBindingsFingerprint, isDatabaseScopeBindingAction, observeDatabaseBindingSource,
   observeDatabaseRuntimeReference, primaryDatabaseRecordState, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION,
   databaseProvisionRecoveryMetadataSchema, isDatabaseProvisionRecoveryAction,
   currentDatabaseProvisionRecoveryComponent, observeDatabaseProvisionRecovery,
-  provisionRecoveryComponentFingerprint } from '../domain/services/database-scope-binding.service.js';
+  provisionRecoveryComponentFingerprint, type DatabaseScopeContext as BackupPolicyContext } from '../domain/services/database-scope-binding.service.js';
 import { recoverySourceIdentityMatches } from '../domain/services/recovery-source.js';
 import type { CommandContext } from './context.js';
 import { SpecStore } from '../domain/spec/spec.store.js';

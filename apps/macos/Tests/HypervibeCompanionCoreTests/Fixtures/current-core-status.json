@@ -200,30 +200,6 @@
       "observedAt": "2026-11-17T12:00:00.000Z",
       "services": [],
       "inSync": false,
-      "backupCoverage": {
-        "policy": {
-          "mode": "disabled",
-          "source": "default",
-          "reason": "No backup policy is requested; existing provider schedules are unchanged.",
-          "resources": []
-        },
-        "resources": [],
-        "complete": true,
-        "backupObserved": "not-applicable",
-        "restoreTested": "not-applicable"
-      },
-      "backupHealth": {
-        "observedAt": "2026-11-17T12:00:00.000Z",
-        "resources": []
-      },
-      "backupReadiness": {
-        "ready": true,
-        "policyReady": true,
-        "recoveryPointReady": true,
-        "restoreReady": true,
-        "resources": [],
-        "gaps": []
-      },
       "restartRequired": false,
       "runtimeConfiguration": {
         "status": "current"

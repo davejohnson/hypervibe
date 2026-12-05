@@ -1,12 +1,23 @@
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
 import type { Component } from '../entities/component.entity.js';
+import type { Environment } from '../entities/environment.entity.js';
+import type { Project } from '../entities/project.entity.js';
 import type { PlanAction } from '../plan/plan.types.js';
+import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import { providerRegistry } from '../registry/provider.registry.js';
+import type { AdapterFactory } from './adapter.factory.js';
 import { bindingIdentityFingerprint, providerIdentityScopeMatches } from './binding-identity.js';
-import { resolveBackupTarget, type BackupPolicyContext } from './backup-policy.service.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from './recovery-source.js';
 import { databaseProvisionRecoveryDiagnosticSchema, type DatabaseProvisionRecoveryObservation } from '../ports/database-provision-recovery.port.js';
+
+export interface DatabaseScopeContext {
+  spec: EnvironmentSpec;
+  environment?: Environment | null;
+  components: Component[];
+  project?: Project;
+  adapterFactory: Pick<AdapterFactory, 'getDatabaseOperations' | 'getProviderAdapter' | 'getStorageOperations'>;
+}
 
 export const DATABASE_SCOPE_BIND_OPERATION = 'databaseScopeBind';
 export const DATABASE_PRIMARY_BINDING_CONFLICT = 'The committed primary database identity names a different database. Review databaseTopology.primary in .hypervibe/bindings.json.';
@@ -50,7 +61,7 @@ export function provisionRecoveryComponentFingerprint(component: Component): str
 }
 
 /** Incomplete creation remains distinct from ordinary metadata repair. */
-export function currentDatabaseProvisionRecoveryComponent(context: BackupPolicyContext): Component | undefined {
+export function currentDatabaseProvisionRecoveryComponent(context: DatabaseScopeContext): Component | undefined {
   if (!context.spec.database || !context.environment) return undefined;
   const candidates = context.components.filter(component => component.environmentId === context.environment!.id
     && component.type === context.spec.database!.engine);
@@ -61,7 +72,7 @@ export function currentDatabaseProvisionRecoveryComponent(context: BackupPolicyC
   return component;
 }
 
-export async function observeDatabaseProvisionRecovery(context: BackupPolicyContext, component: Component): Promise<DatabaseProvisionRecoveryObservation | undefined> {
+export async function observeDatabaseProvisionRecovery(context: DatabaseScopeContext, component: Component): Promise<DatabaseProvisionRecoveryObservation | undefined> {
   if (!context.environment) return undefined;
   try {
     const result = await context.adapterFactory.getDatabaseOperations(String(component.bindings.provider), context.project);
@@ -86,7 +97,7 @@ export async function observeDatabaseProvisionRecovery(context: BackupPolicyCont
   } catch { return undefined; }
 }
 
-async function planDatabaseProvisionRecovery(context: BackupPolicyContext, component: Component): Promise<{ actions: PlanAction[]; warnings: string[] }> {
+async function planDatabaseProvisionRecovery(context: DatabaseScopeContext, component: Component): Promise<{ actions: PlanAction[]; warnings: string[] }> {
   const observed = await observeDatabaseProvisionRecovery(context, component);
   if (!observed || (observed.state !== 'ready' && observed.state !== 'candidate')) return { actions: [], warnings: [
     observed ? `Database provision recovery remains ${observed.state} at ${observed.phase} (${observed.code}); no provider mutation is authorized.`
@@ -132,11 +143,11 @@ export function databaseScopeBindingsFingerprint(bindings: Record<string, unknow
     .filter(([key]) => key !== 'providerScope' && (!runtimeReference || key !== 'directUrlVariable'))));
 }
 
-export async function observeDatabaseRuntimeReference(context: BackupPolicyContext, component: Component) {
+export async function observeDatabaseRuntimeReference(context: DatabaseScopeContext, component: Component) {
   const unknown = { state: 'unknown' as const };
   if (!context.environment) return unknown;
   const registration = providerRegistry.get(String(component.bindings.provider));
-  if (!registration?.metadata.lifecycle?.dailyBackups?.database
+  if (!registration?.metadata.lifecycle?.databaseEngines?.includes(component.type)
     || !registration.inspection?.selectors.database?.scopeKeys?.length) return { state: 'unsupported' as const };
   try {
     const result = await context.adapterFactory.getDatabaseOperations(String(component.bindings.provider), context.project);
@@ -162,12 +173,11 @@ export function isDatabaseScopeBindingAction(action: PlanAction): boolean {
     && action.id === databaseScopeBindingActionId(action.resource.provider, componentId)
     && source.provider === action.resource.provider
     && registration?.metadata.lifecycle?.databaseEngines?.includes(action.resource.name) === true
-    && registration.metadata.lifecycle.dailyBackups?.database === true
     && keys.length > 0 && keys.every(key => Boolean(source.providerScope[key]));
 }
 
 /** Select an existing current identity, never a retained or unfinished create. */
-export function currentDatabaseScopeComponent(context: BackupPolicyContext): Component | undefined {
+export function currentDatabaseScopeComponent(context: DatabaseScopeContext): Component | undefined {
   const desired = context.spec.database;
   // Identity reconciliation is independent of whether backup management is enabled.
   if (!desired || !context.environment) return undefined;
@@ -185,16 +195,16 @@ export function currentDatabaseScopeComponent(context: BackupPolicyContext): Com
  * Do not use the aggregate managed-program observation: it can be derived from
  * the very local bindings this action is repairing.
  */
-export async function observeDatabaseBindingSource(context: BackupPolicyContext, component: Component) {
+export async function observeDatabaseBindingSource(context: DatabaseScopeContext, component: Component) {
   const registration = providerRegistry.get(String(component.bindings.provider));
   const keys = registration?.inspection?.selectors.database?.scopeKeys ?? [];
-  if (!registration?.metadata.lifecycle?.dailyBackups?.database || !keys.length) return undefined;
+  if (!context.environment || !registration?.metadata.lifecycle?.databaseEngines?.includes(component.type) || !keys.length) return undefined;
   try {
-    const target = await resolveBackupTarget(context, { kind: 'database', name: component.type,
-      provider: String(component.bindings.provider), componentId: component.id, retained: false, bindingState: 'bound' });
-    if (target.state !== 'ready') return undefined;
-    const observation = await target.observe();
-    const parsed = recoverySourceIdentitySchema.safeParse(observation.state === 'known' ? observation.source : undefined);
+    const result = await context.adapterFactory.getDatabaseOperations(String(component.bindings.provider), context.project);
+    if (!result.success || !result.adapter || result.adapter.name !== component.bindings.provider
+      || !result.adapter.observeRecoverySource) return undefined;
+    const raw = await result.adapter.observeRecoverySource(context.environment, component);
+    const parsed = recoverySourceIdentitySchema.safeParse(raw);
     if (!parsed.success || parsed.data.provider !== component.bindings.provider
       || parsed.data.primaryExternalId !== component.externalId
       || !keys.every(key => Boolean(parsed.data.providerScope[key]))
@@ -250,7 +260,7 @@ export function databaseBindingOwnershipConflict(component: Component, scope: Re
   }
 }
 
-export async function planDatabaseScopeBinding(context: BackupPolicyContext & { databaseBindings: DatabaseBindingLookup }): Promise<{ actions: PlanAction[]; warnings: string[] }> {
+export async function planDatabaseScopeBinding(context: DatabaseScopeContext & { databaseBindings: DatabaseBindingLookup }): Promise<{ actions: PlanAction[]; warnings: string[] }> {
   const incomplete = currentDatabaseProvisionRecoveryComponent(context);
   if (incomplete) return planDatabaseProvisionRecovery(context, incomplete);
   const component = currentDatabaseScopeComponent(context);

@@ -217,8 +217,7 @@ it.each([['mcp', 'azure'], ['cli', 'azure'], ['mcp', 'railway'], ['cli', 'railwa
   expect(status).toMatchObject({ ok: true, data: { retainedDatabases: [{ externalId: retainedServer, provider: 'azure-postgres', observation: 'unknown' }] } });
   expect(requests.some(r => r.url.includes(retainedServer))).toBe(true);
   const report = await call('plan');
-  expect(report).toMatchObject({ ok: true, data: { scope: 'backups', backupCoverage: { resources: [{ state: 'unsupported' }] } } });
-  expect(report.data).not.toHaveProperty('planId');
+  expect(report).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
   expect(requests.filter(r => !r.url.includes('login.microsoftonline.com')).every(r => r.method === 'GET')).toBe(true);
   expect(changes()).toEqual(before);
 });

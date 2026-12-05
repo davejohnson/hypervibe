@@ -197,7 +197,6 @@ export interface StorageEnsureResult {
 
 export interface IStorageAdapter {
   readonly name: string;
-  readonly dailyBackups?: import('./daily-backup.port.js').IDailyBackupPolicy<import('./daily-backup.port.js').StorageBackupTarget>;
   readonly capabilities: StorageCapabilities;
   /** Stable environment-variable names written when a service is wired. */
   runtimeEnvKeys(name: string): string[];

@@ -18,7 +18,6 @@ import { checkoutPreview, primaryWorkspaceDirectory } from '../../lib/workspace-
 import { parseServiceVolumeBindings } from '../services/service-volume.service.js';
 import type { ServiceVolumeComponentBinding } from '../ports/service-volume.port.js';
 import { databaseCheckpointBindings } from '../services/database-checkpoint.js';
-import { backupPolicyAttempts, mergeBackupPolicyAttempts } from '../services/backup-policy-attempts.js';
 import { recoveryDatabaseBindings } from '../services/recovery-database-bindings.js';
 import type { Component } from '../entities/component.entity.js';
 import { taskDefinitionIdentity } from './aws-task-definition.js';
@@ -211,9 +210,6 @@ export function mergeRepoPlatformBindings(
   }
   if (Object.keys(localInstances).length || Object.keys(incomingInstances).length)
     merged.serviceInstanceCreates = { ...incomingInstances, ...localInstances };
-  if (existing.backupPolicyAttempts !== undefined || repoBindings.backupPolicyAttempts !== undefined) {
-    merged.backupPolicyAttempts = mergeBackupPolicyAttempts(existing.backupPolicyAttempts, repoBindings.backupPolicyAttempts);
-  }
   if (existing.databaseCheckpoints !== undefined || repoBindings.databaseCheckpoints !== undefined) {
     merged.databaseCheckpoints = databaseCheckpointBindings(
       { resilience: { checkpoints: existing.databaseCheckpoints } },
@@ -222,7 +218,7 @@ export function mergeRepoPlatformBindings(
   }
   for (const [key, repoValue] of Object.entries(repoBindings)) {
     if (key === 'serviceInstanceCreates') continue;
-    if (key === 'databaseCheckpoints' || key === 'backupPolicyAttempts') continue;
+    if (key === 'databaseCheckpoints') continue;
     if (key === 'serviceVolumes' && existing[key] !== undefined) {
       const retained = { ...incomingVolumes, ...localVolumes };
       for (const [name, next] of Object.entries(incomingVolumes)) {
@@ -428,10 +424,6 @@ function sanitizePlatformBindings(raw: Record<string, unknown>): Record<string, 
   if (raw.serviceInstanceCreates !== undefined) sanitized.serviceInstanceCreates = Object.fromEntries(
     Object.entries(serviceInstanceIntentsSchema.parse(raw.serviceInstanceCreates)).filter(([, intent]) => intent.completed !== true));
   if (raw.recoveryDatabases !== undefined) sanitized.recoveryDatabases = recoveryDatabaseBindings(raw.recoveryDatabases);
-  if (raw.backupPolicyAttempts !== undefined) {
-    // Strict value-free identities remain recoverable even for secret-shaped names.
-    sanitized.backupPolicyAttempts = backupPolicyAttempts(raw.backupPolicyAttempts);
-  }
   if (raw.databaseCheckpoints !== undefined) {
     // Strict non-secret checkpoint identities must survive even when their
     // reviewed logical intent id contains a word such as "token".

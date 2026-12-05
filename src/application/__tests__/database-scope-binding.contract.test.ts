@@ -351,7 +351,7 @@ describe('reviewed legacy database scope binding', () => {
     let changeEnvironment = false;
     let f: Awaited<ReturnType<typeof fixture>>;
     f = await fixture({ responseOverride: ({ query }) => {
-      if (changeEnvironment && query.includes('DailyBackupScheduleList')) {
+      if (changeEnvironment && query.includes('DatabaseCheckpointTarget')) {
         ctx.repos.environments.updatePlatformBindings(f.environment.id, { environmentId: 'replacement-environment' });
         ctx.repos.components.updateBindings(f.component.id, { connectionUrl: 'postgres://rotated:private@database.internal/app' });
       }
@@ -489,7 +489,7 @@ describe('reviewed legacy database scope binding', () => {
     ctx.repos.components.updateBindings(f.component.id, { provider });
     const readsBefore = f.http.requests.length;
     vi.mocked(AdapterFactory.prototype.getDatabaseOperations).mockClear();
-    expect(providerRegistry.getMetadata(provider)?.lifecycle?.dailyBackups?.database === true)
+    expect(providerRegistry.getMetadata(provider)?.lifecycle?.databaseEngines?.includes('postgres') === true)
       .toBe(provider === 'railway');
     const result = await planDatabaseScopeBinding(f.context());
     expect(result.actions).toHaveLength(provider === 'railway' ? 1 : 0);

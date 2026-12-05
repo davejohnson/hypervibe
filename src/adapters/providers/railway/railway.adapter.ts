@@ -99,7 +99,6 @@ import {
 } from '../../../domain/ports/database-checkpoint.port.js';
 import { checkpointIdentityMatches } from '../../../domain/services/database-checkpoint.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from '../../../domain/services/recovery-source.js';
-import { railwayDailyBackupPolicy } from './railway-daily-backup.js';
 import { isRailwayPostgresImage, railwayDatabaseReferences, railwayPostgresTemplate, railwayTemplateServices } from './railway-postgres-template.js';
 import { RailwayDatabaseProvisionRecovery } from './railway-database-provision-recovery.js';
 
@@ -339,29 +338,14 @@ export class RailwayAdapter implements
 
   readonly serviceInstances = railwayServiceInstances(() => this.client);
 
-  readonly railwayDailyBackups = railwayDailyBackupPolicy(() => this.client, async ({ target, externalId }) => {
+  readonly observeDatabaseRecoverySource = async ({ target, externalId }: { target: RailwayVolumeTarget; externalId?: string }) => {
     const volume = await this.resolveBackupVolume(target, externalId);
     return recoverySourceIdentitySchema.parse({ provider: 'railway', primaryExternalId: target.serviceId,
       providerScope: { projectId: target.projectId, environmentId: target.environmentId },
       resourceIdentity: { volumeId: volume.volumeId, volumeInstanceId: volume.instanceId } });
-  });
+  };
 
   readonly serviceVolumes: IServiceVolumes = {
-    dailyBackups: {
-      observe: async (input) => {
-        if (!recoveryIdentityStringSchema.safeParse(input.externalId).success) {
-          return { state: 'unknown', reason: 'Railway mount backups require an exact bound volume identity.' };
-        }
-        return this.railwayDailyBackups.observe(input);
-      },
-      configureDaily: async (input, reviewed) => {
-        if (!recoveryIdentityStringSchema.safeParse(input.externalId).success) {
-          return { success: false, message: 'Railway mount backups require an exact bound volume identity.',
-            data: { mutationAttempted: false, applied: 0, skipped: 0 } };
-        }
-        return this.railwayDailyBackups.configureDaily(input, reviewed);
-      },
-    },
     observe: (target, externalId) => this.observeWebServiceVolume(target, externalId),
     create: async (target) => {
       const preflight = await this.observeWebServiceVolume(target);
@@ -8486,7 +8470,6 @@ providerRegistry.register({
       databaseEngines: ['postgres'],
       databaseTeardownVolume: true,
       databaseConnectivity: nativeDatabaseConnectivity.railway,
-      dailyBackups: { database: true, volume: true },
       databaseResilience: { checkpoints: true },
       cacheEngines: ['redis'],
       cacheConnectivity: { compatibleHostingProviders: ['railway'] },

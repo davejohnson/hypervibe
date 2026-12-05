@@ -37,13 +37,11 @@ function setup(blocked: EnvironmentPlan['blocked'], scope: EnvironmentPlan['scop
   store.replace(project, { version: 1, project: project.name,
     environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} }, email: { enabled: false } } } });
   const spec = store.get(project)!;
-  const backupReadiness = { ready: false, policyReady: true, recoveryPointReady: true, restoreReady: false,
-    resources: [], gaps: [gap] };
   const run = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
     plan: { kind: 'hv_plan', scope, environmentName: 'staging', specRevision: spec.revision,
-      observedFingerprint: null, actions: [], backupReadiness } });
+      observedFingerprint: null, actions: [] } });
   const planned: EnvironmentPlan = { planRunId: run.id, scope, environmentName: 'staging', specRevision: spec.revision,
-    verified: true, observed: null, actions: [], unmanaged: [], warnings: [], inputRequired: [], blocked, backupReadiness };
+    verified: true, observed: null, actions: [], unmanaged: [], warnings: [], inputRequired: [], blocked };
   vi.spyOn(PlanService.prototype, 'plan').mockResolvedValue(planned);
   vi.spyOn(PlanService.prototype, 'preflight').mockReturnValue(blocked);
   vi.spyOn(PlanService.prototype, 'projectPreflight').mockReturnValue([]);
@@ -83,33 +81,6 @@ for (const command of ['hv_plan', 'hv_apply', 'hv_deploy']) {
     });
   });
 }
-
-it.each(['hv_apply', 'hv_deploy'])('%s reports saved backup-readiness gaps without credential setup', async command => {
-  const { registry, project, run } = setup([prerequisite], 'backup-readiness');
-  const result = await registry.execute(command, { project: project.name,
-    ...(command === 'hv_apply' ? { planId: run.id } : { env: 'staging' }) });
-  expect(result.ok).toBe(false);
-  expect(result.error?.code).toBe('VALIDATION');
-  expect(result.hint).toContain(gap);
-  expect(result.error?.details).not.toHaveProperty('connectionSetup');
-  expect(result.next).toEqual(['hv_plan']);
-});
-
-
-it.each([undefined, {}, { gaps: 'not an array' }, { gaps: [null, 42, gap] }])(
-  'retains a hard blocker for legacy or malformed readiness diagnostics %j', async backupReadiness => {
-    const { registry, project, run, ctx } = setup([prerequisite], 'backup-readiness');
-    ctx.repos.runs.updatePlan(run.id, { ...run.plan, backupReadiness });
-    const result = await registry.execute('hv_apply', { project: project.name, planId: run.id });
-    expect(result.error?.code).toBe('VALIDATION');
-    expect(result.hint).toContain('Backup readiness is blocked');
-    expect(result.error?.details).not.toHaveProperty('connectionSetup');
-    expect(result.next).toEqual(['hv_plan']);
-    expect(result.agentInstruction?.action).toBe('stop_and_report');
-    expect(result.hint).not.toContain('42');
-  }
-);
-
 
 it('keeps a prerequisite hard even if a producer incorrectly gives it action-scoped policy', async () => {
   const block = { ...prerequisite, policy: 'action-scoped-if-independent-actions' as const };

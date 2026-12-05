@@ -54,7 +54,6 @@ import * as environmentMaintenanceService from '../../services/environment-maint
 import { applyStorageAction, STORAGE_OPERATIONS } from '../../services/storage-plan.service.js';
 import { CACHE_OPERATIONS } from '../../services/cache-plan.service.js';
 import '../../../application/devops-providers.js';
-import { dailyBackupEvidence } from '../../../test/backup-fixtures.js';
 import type { RecoverySourceIdentity } from '../../ports/recovery-source.port.js';
 import type { ObservedDatabase } from '../../ports/observe.port.js';
 
@@ -292,7 +291,7 @@ function mockObservingAdapter(observed: ObservedState, extra: Record<string, unk
 async function mockProtectedRailwayDatabase(source: RecoverySourceIdentity) {
   const hosting = await adapterFactory.getProviderAdapter('railway', project);
   const adapter = { ...createRailwayDatabaseAdapter({ hostingAdapter: hosting.adapter!, envRepo: new EnvironmentRepository() }),
-    dailyBackups: dailyBackupEvidence(source) };
+    observeRecoverySource: async () => source };
   vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter });
 }
 
@@ -1333,7 +1332,7 @@ describe('PlanService.plan', () => {
         getConnectionUrl: async () => null,
         destroy: async () => ({ success: true, message: 'unused' }),
         observeDatabase,
-        dailyBackups: dailyBackupEvidence({ provider: 'railway', primaryExternalId: 'database-1',
+        observeRecoverySource: async () => ({ provider: 'railway', primaryExternalId: 'database-1',
           providerScope: { projectId: 'tea-owner-1' }, resourceIdentity: { volumeId: 'database-volume' } }),
       } as never,
     });
@@ -1437,7 +1436,7 @@ describe('PlanService.plan', () => {
           observeDatabasePersistence: native.adapter.observeDatabasePersistence.bind(native.adapter),
         } as never,
         envRepo: new EnvironmentRepository(),
-      }), dailyBackups: dailyBackupEvidence({ provider: 'railway', primaryExternalId: databaseId,
+      }), observeRecoverySource: async () => ({ provider: 'railway', primaryExternalId: databaseId,
         providerScope: { projectId: nativeProjectId, environmentId: nativeEnvironmentId }, resourceIdentity: { volumeId: 'database-volume' } }) },
     });
 
