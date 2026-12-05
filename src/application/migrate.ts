@@ -135,7 +135,9 @@ export function pointsAtSourceData(value: string): boolean {
 /** A target environment equivalent to the source on OpenTofu-managed Google Cloud. */
 export function proposeTargetEnvironment(source: EnvironmentSpec, options: { region?: string; domain?: string; gcpProjectId?: string; existingDatabase?: boolean;
   /** The app already has a shared database server where the target is going: its database joins it, so the app keeps one server and one PostgreSQL version. */
-  joinSharedServer?: boolean }): EnvironmentSpec {
+  joinSharedServer?: boolean;
+  /** The target's saved record, or a sibling in the same Google project, keeps its infrastructure records in the project's shared store. */
+  projectState?: boolean }): EnvironmentSpec {
   // Declared settings follow the same rule as settings read from the running source: nothing the
   // provider manages, and nothing that points back at the source's own data, is carried over.
   const envVars = Object.fromEntries(Object.entries(source.envVars).filter(([key, value]) => !MANAGED_KEY.test(key) && !pointsAtSourceData(value)));
@@ -147,7 +149,7 @@ export function proposeTargetEnvironment(source: EnvironmentSpec, options: { reg
   }
   const target: Record<string, unknown> = {
     ...(source.production !== undefined && { production: source.production }),
-    hosting: { provider: 'cloudrun', region: options.region ?? 'us-central1', ...(options.gcpProjectId ? { gcpProjectId: options.gcpProjectId } : {}) },
+    hosting: { provider: 'cloudrun', region: options.region ?? 'us-central1', ...(options.projectState ? { managementState: 'project' } : {}), ...(options.gcpProjectId ? { gcpProjectId: options.gcpProjectId } : {}) },
     services: Object.fromEntries(Object.entries(source.services).map(([name, service]) => [name, {
       workloadKind: service.workloadKind,
       ...(service.databaseEnvAliases ? { databaseEnvAliases: { ...service.databaseEnvAliases } } : {}),
@@ -482,7 +484,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       // An environment set up through the repository's connection names its Google project only in its saved record.
       && (environment.hosting.gcpProjectId ?? boundGcpProject(name) ?? '') === (gcpProjectId ?? '') && (environment.hosting.region ?? 'us-central1') === region).map(([name]) => name);
     const proposed = proposeTargetEnvironment(sourceSpec, { region, domain: params.domain, gcpProjectId,
-      existingDatabase: Boolean((bindings?.engine as EngineBinding | undefined)?.database), joinSharedServer: sharing.length > 0 });
+      existingDatabase: Boolean((bindings?.engine as EngineBinding | undefined)?.database), joinSharedServer: sharing.length > 0,
+      // Teammates find an environment's records in the project's store; a new environment beside one that uses it, or re-created under a name that did, uses it too.
+      projectState: Boolean((bindings as { projectState?: unknown } | undefined)?.projectState) || Object.entries(specResult.spec.environments).some(([name, environment]) => name !== params.to
+        && environment.hosting.provider === 'cloudrun' && environment.hosting.managementState === 'project' && (environment.hosting.gcpProjectId ?? boundGcpProject(name) ?? '') === (gcpProjectId ?? '')) });
     return { patch: proposed, message: `Save ${params.to} as a Google Cloud environment in ${proposed.hosting.region}`
       + (gcpProjectId ? ` in project ${gcpProjectId}` : ' using the repository connection')
       + (params.domain ? ` with hostname ${params.domain}` : '')
