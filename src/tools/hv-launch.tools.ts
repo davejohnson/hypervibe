@@ -1,5 +1,6 @@
 import { commandEnvironment } from '../application/command-environment.js';
 import { z } from 'zod';
+import { LocalReviewCatalog } from '../adapters/storage/local-review-catalog.js';
 import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
@@ -15,7 +16,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
     {
       project: projectField,
       env: envField,
-      stopAfter: z.literal('infrastructure').optional().describe('Stop after applying infrastructure and runtime observer access, before building or releasing application code.'),
+      stopAfter: z.enum(['infrastructure', 'ci-workflow']).optional().describe('infrastructure stops before releasing. ci-workflow prepares the release workflow for an existing cloud environment, without changing its running application.'),
       browserAccess: z.enum(GCP_REVIEWED_ACCESS).optional().describe('Use the browser approval for this exact accessId and gcpSetupPlanId from needs_access.'),
       gcpSetupPlanId: z.string().min(1).optional().describe('Exact saved Google Cloud setup plan ID. Use browserAccess to continue a browser-approved setup for its specific accessId.'),
       billingAccountName: z.string().regex(/^billingAccounts\/[A-Z0-9-]+$/).optional()
@@ -32,7 +33,15 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         .describe('Exact confirmActions from a needs_confirmation result, passed only after the user approved them.'),
     },
     wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, setupPreviewId, planId, confirmActions, approveAccess }) => {
+      if (approveAccess?.includes('ci-release')) return commandError('VALIDATION', 'Open the saved CI release access review and continue using its browser approval.');
+      if (browserAccess === 'ci-release' && stopAfter && stopAfter !== 'ci-workflow') {
+        return commandError('VALIDATION', 'This browser approval is for preparing the release workflow. Continue with stopAfter=ci-workflow.');
+      }
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
+      if (browserAccess && browserAccess !== 'ci-release' && gcpSetupPlanId
+        && new LocalReviewCatalog().get(gcpSetupPlanId)?.report?.ciReleaseAccess?.length) {
+        return commandError('VALIDATION', 'This saved review is for CI release access. Continue with browserAccess=ci-release.');
+      }
       if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
         return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
       }
@@ -40,8 +49,10 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
       const specResult = new SpecStore().get(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
       const environmentName = commandEnvironment(specResult.spec, env);
+      // Consuming the saved CI approval never restarts the launch's deployment phase.
+      const phase = browserAccess === 'ci-release' ? 'ci-workflow' : stopAfter;
       const result = await launchEnvironment(ctx, {
-        ...(stopAfter && { stopAfter }),
+        ...(phase && { stopAfter: phase }),
         project, spec: specResult.spec, specRevision: specResult.revision, environmentName,
         ...(localRepositoryFor(project, specResult.source) ? { sourceDirectory: localRepositoryFor(project, specResult.source)! } : {}),
         ...(setupPreviewId && { setupPreviewId }),
@@ -66,6 +77,15 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             next: ['hv_launch'],
           });
         case 'ready': {
+          if (result.phase === 'ci-workflow') {
+            return commandSuccess(result, {
+              hint: 'The release workflow is prepared. No application release ran.',
+              ...(result.ciWorkflow?.filesToCommit?.length ? { warnings: [
+                ...(result.ciWorkflow.deployNotice ? [result.ciWorkflow.deployNotice] : []),
+                `Review and publish ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch}.`,
+              ] } : {}),
+            });
+          }
           const waiting = result.customDomains?.filter(item => item.status === 'pending').map(item => item.name) ?? [];
           return commandSuccess(result, waiting.length
             ? { hint: `The infrastructure phase is complete. HTTPS is still pending for ${waiting.join(', ')}.`, next: ['hv_launch', 'hv_plan'] }
@@ -100,14 +120,17 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             next: ['hv_launch'],
           });
         case 'needs_access': {
+          const ciReview = result.accessId === 'ci-release'
+            ? 'Ask the user to approve the saved Google CI access review in their browser. Then call hv_launch with stopAfter=ci-workflow, browserAccess=ci-release and the exact gcpSetupPlanId from the review.'
+            : undefined;
           const awsReview = 'Use data.access to explain what the AWS role can read, change or delete, including sensitive data it can access. Show the account, region, each proposed change and the setup cost before asking for approval.';
           return commandSuccess({ ...result, ...(typeof result.grants.htmlPath === 'string' ? { htmlPath: result.grants.htmlPath } : {}) }, {
-            hint: result.confirmationHint ?? (result.accessId === 'aws-setup'
+            hint: result.confirmationHint ?? ciReview ?? (result.accessId === 'aws-setup'
               ? `${awsReview} After the user approves, call hv_launch again with "aws-setup" in approveAccess, awsAccountId ${JSON.stringify(result.grants.accountId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : result.accessId === 'azure-setup'
               ? `Show the subscription, region and each change in one short list. After the user approves, call hv_launch again with "azure-setup" in approveAccess, azureSubscriptionId ${JSON.stringify(result.grants.subscriptionId)} and setupPreviewId ${JSON.stringify(result.grants.setupPreviewId)}.`
               : `Explain the access in plain language. After the user approves, call hv_launch again with approveAccess including "${result.accessId}" (keep any earlier approvals).`),
-            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? (result.accessId === 'aws-setup' ? awsReview : 'Ask the user to approve this access. Do not approve it for them.') },
+            agentInstruction: { action: 'ask_user', message: result.confirmationHint ?? ciReview ?? (result.accessId === 'aws-setup' ? awsReview : 'Ask the user to approve this access. Do not approve it for them.') },
             next: ['hv_launch'],
           });
         }

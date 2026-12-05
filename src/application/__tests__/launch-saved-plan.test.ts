@@ -97,6 +97,50 @@ describe('launch exact saved-plan approval', () => {
     const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
     return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
   }
+  it('previews and applies only the reviewed Google release workflow access for an existing app', async () => {
+    const f = ciFixture({ staging: currentProject });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { provider: 'cloudrun', projectId: currentProject,
+      environmentId: 'us-central1', engine: { kind: 'opentofu' }, services: { web: { serviceId: 'running-web' } } });
+    const launch = (inputs: Record<string, unknown>) => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', ...inputs });
+    const planId = 'setup-fixture-ci-review';
+    f.grant.mockResolvedValueOnce({ actions: [], planId } as never);
+    const preview = await launch({stopAfter: 'ci-workflow'});
+    expect(preview.data).toMatchObject({status: 'needs_access', accessId: 'ci-release', grants: {planId}});
+    expect(preview.hint).toContain('browserAccess=ci-release');
+    expect(preview.agentInstruction?.message).toContain('stopAfter=ci-workflow');
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: false,
+      releases: [{ environmentName: 'staging', branch: 'main', autoDeploy: false }] }));
+    expect(f.plan).not.toHaveBeenCalled();
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+    expect((await launch({stopAfter: 'ci-workflow', approveAccess: ['ci-release']})).error?.message).toMatch(/browser approval/i);
+    expect((await launch({approveAccess: ['ci-release']})).error?.message).toMatch(/browser approval/i);
+    expect((await launch({stopAfter: 'infrastructure', browserAccess: 'ci-release', gcpSetupPlanId: planId})).error?.message).toMatch(/stopAfter=ci-workflow/i);
+    const stored = vi.spyOn(LocalReviewCatalog.prototype, 'get').mockReturnValueOnce({report: {ciReleaseAccess: ['reviewed']} } as never);
+    expect((await launch({browserAccess: 'storage', gcpSetupPlanId: planId})).error?.message).toMatch(/browserAccess=ci-release/i);
+    stored.mockRestore();
+    expect(f.grant).toHaveBeenCalledTimes(1);
+
+    f.grant.mockResolvedValueOnce({ provider: ciWorkloadIdentityProvider('987654321'), releaseIdentity: ciReleaseIdentity(currentProject) } as never);
+    // A browser continuation remains setup-only even when the caller leaves out stopAfter.
+    const result = await launch({browserAccess: 'ci-release', gcpSetupPlanId: planId});
+    expect(result.data, JSON.stringify(result)).toMatchObject({status: 'ready', phase: 'ci-workflow', ciWorkflow: {branch: 'main'}});
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({confirm: true, requireBrowserApproval: true, gcpSetupPlanId: planId}));
+    expect(f.plan).not.toHaveBeenCalled();
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+  });
+  it.each([false, true])('does not grant release access without correctly bound Cloud Run workloads (wrong kind: %s)', async wrongKind => {
+    const f = ciFixture({ staging: currentProject });
+    if (wrongKind) {
+      const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+      f.ctx.repos.environments.updatePlatformBindings(env.id, { provider: 'cloudrun', projectId: currentProject,
+        environmentId: 'us-central1', engine: { kind: 'opentofu' }, services: { web: { jobName: 'wrong-kind' } } });
+    }
+    const result = await f.commands.execute('hv_launch', {project: f.project.name, env: 'staging', stopAfter: 'ci-workflow'});
+    expect(result.error?.message).toMatch(/complete Cloud Run workload bindings/i);
+    expect(f.grant).not.toHaveBeenCalled();
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+  });
   it.each([true, false])('uses an exact repository connection for undeclared Google project IDs (verified default: %s)', async verified => {
     const f = ciFixture({ staging: currentProject, partner: currentProject, standard: null, storefront: otherProject });
     if (verified) {
