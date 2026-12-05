@@ -1,4 +1,3 @@
-import { applyDatabasePasswordRotation, planDatabasePasswordRotation, pendingDatabasePasswordRotation } from './database-password-rotation.service.js';
 import { validateCredential, credentialManagement, type CredentialValidation } from '../registry/credential-validation.registry.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -40,8 +39,6 @@ type Progress = { planId: string; state: 'pending' | 'accepted'; attempted: stri
 const obj = (v: unknown): Record<string, unknown> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : {};
 function progress(env: Environment, role: string): Progress | undefined { return obj(env.platformBindings.credentialUpdates)[role] as Progress | undefined; }
 export function pendingCredentialUpdate(projectId: string): string | undefined {
-  const databaseRotation = pendingDatabasePasswordRotation(projectId);
-  if (databaseRotation) return databaseRotation;
   for (const env of new EnvironmentRepository().findByProjectId(projectId)) {
     for (const value of Object.values(obj(env.platformBindings.credentialUpdates))) {
       const update = obj(value);
@@ -89,7 +86,6 @@ function slotsForRole(spec: ProjectSpec, role: string) {
 async function observe(ctx: CommandContext, project: Project, spec: ProjectSpec, target: CredentialTarget): Promise<{ environment: Environment; observed: ObservedState | null; hashes: Record<string, string | null>; presence?: Record<string, boolean>; scopeId?: number; present?: boolean }> {
   const environment = ctx.repos.environments.findById(target.environmentId);
   if (!environment || environment.projectId !== project.id || environment.name !== target.environment) throw new Error('The exact reviewed environment binding is missing.');
-  if (target.kind === 'database') return { environment, observed: null, hashes: {}, present: true };
   if (target.kind === 'registry') {
     const adapter = await adapterFactory.getProviderAdapter(target.provider, project, undefined, { environment, hosting: spec.environments[target.environment]?.hosting });
     const port = adapter.success ? registryCredentialLifecycle(adapter.adapter) : undefined;
@@ -137,7 +133,7 @@ export async function planCredentialLifecycle(project: Project, spec: ProjectSpe
       const pending = progress(env, descriptor.role);
       if (pending?.state === 'pending') throw new Error(`Credential update is incomplete. Resume hv_apply planId="${pending.planId}"; the frozen replacement must be recovered before another plan.`);
     }
-    if (['database-password'].includes(descriptor.kind)) return planDatabasePasswordRotation({ project, spec, revision, environmentName, descriptor, intent: options.intent });
+    if (descriptor.kind === 'database-password') throw new Error('Legacy database-password credential rotation was removed. On GCP, AWS, and Azure, increment database.passwordGeneration in hv_spec to rotate the database password through OpenTofu.');
     if (descriptor.kind === 'stripe-webhook' && !descriptor.stripeWebhook) throw new Error('Declare the native Stripe endpoint binding before rotating its signing secret.');
     if (descriptor.kind === 'stripe' && !descriptor.identity?.accountId) throw new Error('Stripe credentials require the intended account or sandbox account ID.');
     if (descriptor.kind === 'github-api-management' && (slots.some(([, slot]) => slot.environments.length > 0) || descriptor.containerPull?.length)) throw new Error('API-management credentials cannot supply runtime or container-pull consumers. Declare a separate package-read role.');
@@ -220,7 +216,7 @@ export async function planCredentialLifecycle(project: Project, spec: ProjectSpe
       before[id] = evidence.hashes;
       if (evidence.presence) presenceBefore[id] = evidence.presence;
       const matches = target.kind === 'hosting' && target.services.every(service => evidence.hashes[service] === hashEnvValue(credentialConsumerValue(value, consumerTemplates[id]?.[service])));
-      if (options.intent === 'adopt' && target.kind !== 'database' && !matches) throw new Error('Adoption requires every existing destination to match the source; a differing local value is a candidate replacement. Review intent="rotate" separately.');
+      if (options.intent === 'adopt' && !matches) throw new Error('Adoption requires every existing destination to match the source; a differing local value is a candidate replacement. Review intent="rotate" separately.');
       const accepted = progress(evidence.environment, descriptor.role);
       const binding = parseDelegatedSecretBindings(evidence.environment).find(b => b.name === target.key);
       const slot = spec.secrets[target.key];
@@ -243,8 +239,7 @@ export async function planCredentialLifecycle(project: Project, spec: ProjectSpe
       const expectedBindingHash = hashEnvValue(target.kind === 'hosting' ? credentialConsumerValue(value, consumerTemplates[id]?.[target.services[0]]) : value);
       const noop = (matches && binding?.valueHash === expectedBindingHash || (target.kind !== 'hosting' || target.valueEvidence === 'acknowledgement') && recordedMatch) && accepted?.state === 'accepted' && isDeepStrictEqual(accepted.descriptor, descriptor);
       actions.push({ id, type: noop ? 'noop' : 'update', resource: { kind: 'secret', name: target.key, provider: target.provider }, verified: true, requiresConfirm: true,
-        ...(target.kind === 'database' ? { dataBearing: options.intent === 'rotate' } : {}),
-        reason: `${options.intent === 'adopt' ? 'Adopt existing' : 'Synchronize replacement for'} ${descriptor.label}: ${target.key} in ${target.kind === 'database' ? `${target.environment}: native database authentication for ${target.identity.username}; old password is replaced for new connections` : target.kind === 'hosting' ? `${target.environment} (${target.services.join(', ')}); ${target.activation === 'provider-rollout' ? 'provider configuration rollout starts during this action' : 'activation waits for managed rollout'}` : target.kind === 'registry' ? `${target.environment}/${target.service} container pull (${target.identity.image}); ${target.identity.activation === 'provider-rollout' ? 'provider configuration rollout starts during this action' : 'activation waits for managed rollout'}` : `${target.repository}/${target.scope ?? 'repository'}`}.`,
+        reason: `${options.intent === 'adopt' ? 'Adopt existing' : 'Synchronize replacement for'} ${descriptor.label}: ${target.key} in ${target.kind === 'hosting' ? `${target.environment} (${target.services.join(', ')}); ${target.activation === 'provider-rollout' ? 'provider configuration rollout starts during this action' : 'activation waits for managed rollout'}` : target.kind === 'registry' ? `${target.environment}/${target.service} container pull (${target.identity.image}); ${target.identity.activation === 'provider-rollout' ? 'provider configuration rollout starts during this action' : 'activation waits for managed rollout'}` : `${target.repository}/${target.scope ?? 'repository'}`}.`,
         metadata: { operation: CREDENTIAL_OPERATION, role: descriptor.role, intent: options.intent, target } });
     }
     const management = credentialManagement(descriptor);
@@ -279,7 +274,9 @@ export async function applyCredentialLifecycle(ctx: CommandContext, params: { pr
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) throw new Error(loaded.error);
   if (loaded.run.projectId !== params.project.id) throw new Error('Credential plan belongs to another project.');
-  if (loaded.document.actions.some(action => action.metadata?.operation === 'databasePasswordRotate')) return applyDatabasePasswordRotation(params);
+  if (loaded.document.actions.some(action => action.metadata?.operation === 'databasePasswordRotate')) {
+    throw new Error('Legacy database-password credential rotation was removed. On GCP, AWS, and Azure, increment database.passwordGeneration in hv_spec to rotate the database password through OpenTofu.');
+  }
   const frozen = getSecretStore().decryptObject<Frozen>(loaded.document.overrides!.delegatedSecretVarsEncrypted!);
   if (!isDeepStrictEqual(frozen.reviewedActions, loaded.document.actions) || !isDeepStrictEqual(frozen.lockEnvironmentIds, loaded.document.lockEnvironmentIds)) throw new Error('Credential plan authority differs from its frozen review. No writes are authorized.');
   if (frozen.descriptor.kind === 'database-password') throw new Error('Legacy native database-password plans lack the complete issuer/reference/consumer recovery authority. Their frozen input and progress are preserved; do not replay password updates.');
@@ -314,9 +311,6 @@ export async function applyCredentialLifecycle(ctx: CommandContext, params: { pr
         state!.completed = [...new Set([...state!.completed, action.id])];
         save(ctx, evidence.environment, role, state!);
       };
-      if (target.kind === 'database') {
-        return { success: false, status: 'blocked', message: 'Native database credentials require the reviewed authentication and complete consumer configuration actions.' };
-      }
       if (target.kind === 'registry') {
         if (state.completed.includes(action.id)) return { success: true, message: 'Retained completed container-pull synchronization and its recorded evidence; no write repeated.' };
         const adapter = await adapterFactory.getProviderAdapter(target.provider, params.project, undefined, { environment: evidence.environment });

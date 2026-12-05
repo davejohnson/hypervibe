@@ -20,10 +20,6 @@ import { createCommandContext } from '../../../../application/context.js';
 import { registerHvDbTools } from '../../../../tools/hv-db.tools.js';
 import { adapterFactory } from '../../../../domain/services/adapter.factory.js';
 import { acquireExistingDatabaseAccess, databaseAccessLeaseCoordinator } from '../../../../domain/services/database-access.service.js';
-import { createPostgresCredentialLifecycle } from '../database-credential.js';
-import type { IDatabaseAdapter } from '../../../../domain/ports/database.port.js';
-import type { Environment } from '../../../../domain/entities/environment.entity.js';
-import type { Component } from '../../../../domain/entities/component.entity.js';
 
 const execute = promisify(execFile);
 
@@ -261,36 +257,4 @@ describe('native credential lifecycle (real PostgreSQL)', () => {
       transport.mockRestore(); SqliteAdapter.resetInstance();
     }
   }, 60_000);
-
-  it('changes real PostgreSQL authentication while keeping old sessions distinct from fresh credential proof', async () => {
-    await admin.query("CREATE ROLE native_rotate_user LOGIN PASSWORD 'previous-native-password'");
-    await admin.query('CREATE DATABASE native_rotation OWNER native_rotate_user');
-    const socket = join(directory, 'socket');
-    const url = `postgresql://native_rotate_user:previous-native-password@${encodeURIComponent(socket)}:5432/native_rotation?application_name=native%20rotation`;
-    const environment = { id: 'local-environment', projectId: 'local-project', name: 'production', platformBindings: {}, createdAt: new Date(), updatedAt: new Date() } as Environment;
-    const component: Component = { id: 'local-database', environmentId: environment.id, externalId: 'disposable-native-database', type: 'postgres',
-      bindings: { provider: 'local-postgres-contract', providerScope: { instance: directory }, username: 'native_rotate_user', database: 'native_rotation', password: 'previous-native-password', connectionString: url },
-      createdAt: new Date(), updatedAt: new Date() };
-    const adapter = { name: 'local-postgres-contract', capabilities: { supportedDatabases: ['postgres'] },
-      observeDatabase: async () => ({ provider: 'local-postgres-contract', externalId: component.externalId, engine: 'postgres', status: 'running' }),
-      getConnectionUrl: async () => String(component.bindings.connectionString),
-    } as unknown as IDatabaseAdapter;
-    const lifecycle = createPostgresCredentialLifecycle(() => adapter);
-    const target = await lifecycle.inspect(environment, component, { environment: environment.name, component: component.id, username: 'native_rotate_user', database: 'native_rotation' });
-    const replacement = 'new-native_password.1~'; // SQL rotation sends a SCRAM verifier, so the password must be one it can encode (#484)
-    // Updating configuration alone does not alter pg_authid authentication.
-    component.bindings.password = replacement;
-    expect(await lifecycle.probe(environment, component, target, replacement)).toMatchObject({ state: 'rejected' });
-    expect(await lifecycle.probe(environment, component, target, 'previous-native-password')).toMatchObject({ state: 'authenticated' });
-    const existingSession = new pg.Client({ connectionString: url });
-    await existingSession.connect();
-    try {
-      const rotated = await lifecycle.rotate(environment, component, target, replacement);
-      expect(rotated).toEqual({ state: 'acknowledged' });
-      expect(await lifecycle.probe(environment, component, target, replacement)).toMatchObject({ state: 'authenticated' });
-      expect(await lifecycle.probe(environment, component, target, 'previous-native-password')).toMatchObject({ state: 'rejected' });
-      expect((await existingSession.query('SELECT session_user AS username, current_database() AS database')).rows).toEqual([{ username: 'native_rotate_user', database: 'native_rotation' }]);
-      expect(JSON.stringify(rotated)).not.toContain(replacement);
-    } finally { await existingSession.end(); }
-  });
 });

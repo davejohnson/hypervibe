@@ -33,7 +33,6 @@ import { railwayInspectionProgramHash } from './railway-version-program.js';
 import { createRailwayVersionInspection } from './railway-version-inspection.js';
 import { createRailwayRuntimeEvidence, railwaySshCredentialsForProject, railwaySshProjectAllowed, readRailwayServerVersion, trustedRailwaySshCredentials } from './railway-runtime-evidence.js';
 import type { MigrationInspectionAccess } from '../../../domain/plan/migration-version.contract.js';
-import { createRailwayDatabaseRotationConfiguration } from './railway-database-rotation.js';
 import { railwayReplicaConfiguration } from './railway-replica-configuration.js';
 import {
   createHostingServiceCreateRecovery,
@@ -303,7 +302,6 @@ export class RailwayAdapter implements
       : Boolean(await railwaySshCredentialsForProject(this.credentials, projectId)),
   };
   readonly railwayRuntimeEvidence = createRailwayRuntimeEvidence(() => this.client, () => this.credentials);
-  readonly railwayDatabaseRotationConfiguration = createRailwayDatabaseRotationConfiguration(() => this.client, this.railwayRuntimeEvidence);
 
   readonly capabilities: ProviderCapabilities = {
     supportedBuilders: ['nixpacks', 'dockerfile'],
@@ -5493,28 +5491,6 @@ export class RailwayAdapter implements
     } catch (error) {
       throw new Error(this.describeError(error));
     }
-  }
-
-  async synchronizeDatabasePasswordIssuer(target: { projectId: string; environmentId: string; serviceId: string }, password: string): Promise<void> {
-    if (!this.client || !password) throw new Error('Database password issuer synchronization is unavailable.');
-    const instance = await this.inspectServiceInstance(target.serviceId, target.environmentId);
-    if (instance.state !== 'present') throw new Error('The exact database service instance is absent or unknown.');
-    const before = await this.getServiceVariables(target.projectId, target.serviceId, target.environmentId);
-    if (!before.POSTGRES_PASSWORD) throw new Error('The bound password issuer is unavailable.');
-    if (before.POSTGRES_PASSWORD === password) return;
-    try {
-      const result = await this.client.request<{ variableCollectionUpsert?: boolean }>(gql`
-        mutation RotateDatabasePasswordIssuer($projectId: String!, $environmentId: String!, $serviceId: String!, $variables: EnvironmentVariables!) {
-          variableCollectionUpsert(input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId,
-            variables: $variables, replace: false, skipDeploys: true })
-        }
-      `, { ...target, variables: { POSTGRES_PASSWORD: password } });
-      if (result.variableCollectionUpsert !== true) throw new Error('Password issuer write was not acknowledged.');
-    } catch {
-      // The write may have committed. Exact readback is the only recovery proof.
-    }
-    const after = await this.getServiceVariables(target.projectId, target.serviceId, target.environmentId);
-    if (after.POSTGRES_PASSWORD !== password) throw new Error('Database password issuer synchronization remains unconfirmed.');
   }
 
   // Retained solely to clean up owned proxy leases created by older versions.

@@ -1,5 +1,4 @@
 import { googleAuthError, googleTokenError } from './google-key-rejection.js';
-import { createPostgresCredentialLifecycle } from '../database/database-credential.js';
 import { environmentResourceName } from '../../../domain/services/resource-names.js';
 import { z } from 'zod';
 import { randomUUID } from 'crypto';
@@ -68,16 +67,6 @@ interface CloudSqlInstance {
         retainedBackups?: number;
       };
     };
-  };
-}
-
-interface CloudSqlOperation {
-  name?: string;
-  targetProject?: string;
-  targetId?: string;
-  status?: string;
-  error?: {
-    errors?: Array<{ code?: string; message?: string }>;
   };
 }
 
@@ -199,22 +188,6 @@ function projectCloudSqlDatabaseRuntime(
 
 export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase {
   readonly name = 'cloudsql';
-
-  readonly credentialLifecycle = createPostgresCredentialLifecycle(() => this, {
-    rotate: async (_component, target, replacement) => {
-      if (!this.credentials || !replacement) return { state: 'blocked' };
-      const projectId = this.credentials.projectId;
-      const token = await this.getAccessToken();
-      const url = new URL(`https://sqladmin.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/instances/${encodeURIComponent(target.externalId)}/users`);
-      url.searchParams.set('name', target.username);
-      const response = await fetch(url, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: target.username, password: replacement }) });
-      if (!response.ok) return { state: 'unknown' };
-      const operation = await response.json() as { name?: string; targetProject?: string; targetId?: string; status?: string; error?: unknown };
-      if (!operation.name || !/^[A-Za-z0-9_-]+$/.test(operation.name) || operation.targetProject !== projectId || operation.targetId !== target.externalId || operation.error) return { state: 'unknown' };
-      if (operation.status !== 'DONE') await this.waitForOperation(token, operation.name, 'database password update', { targetProject: projectId, targetId: target.externalId });
-      return { state: 'acknowledged', operationId: operation.name };
-    },
-  });
 
   readonly capabilities: DatabaseCapabilities = {
     supportedDatabases: ['postgres'],
@@ -951,46 +924,6 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
       PENDING_DELETE: 'stopped',
     };
     return statusMap[state ?? ''] ?? 'unknown';
-  }
-
-  private async waitForOperation(token: string, operationName: string, description: string, expected?: { targetProject: string; targetId: string }): Promise<void> {
-    if (!this.credentials) {
-      throw new Error('Not connected. Call connect() first.');
-    }
-
-    const { projectId } = this.credentials;
-    const operationUrl = operationName.includes('/operations/')
-      ? `https://sqladmin.googleapis.com/v1/${operationName}`
-      : `https://sqladmin.googleapis.com/v1/projects/${projectId}/operations/${encodeURIComponent(operationName)}`;
-    for (let attempt = 0; attempt < 120; attempt++) {
-      const response = await fetch(
-        operationUrl,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
-
-      if (!response.ok) {
-        const text = await response.text();
-        throw new Error(`Cloud SQL ${description} operation lookup failed: ${response.status} ${text}`);
-      }
-
-      const operation = await response.json() as CloudSqlOperation;
-      if (expected && (operation.name !== operationName || operation.targetProject !== expected.targetProject || operation.targetId !== expected.targetId)) {
-        throw new Error('Cloud SQL operation completion did not match the reviewed database.');
-      }
-      const status = (operation.status ?? '').toUpperCase();
-      if (status === 'DONE') {
-        if (operation.error?.errors?.length) {
-          throw new Error(`Cloud SQL ${description} operation failed: ${operation.error.errors.map((entry) => entry.message ?? entry.code ?? 'unknown').join('; ')}`);
-        }
-        return;
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 5000));
-    }
-
-    throw new Error(`Cloud SQL ${description} operation did not finish before timeout`);
   }
 
   private sanitizeName(name: string): string {

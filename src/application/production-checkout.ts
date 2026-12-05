@@ -57,7 +57,7 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
       const actions = slot.ownership === 'delegated' ? slot.githubActions : undefined;
       return [
         ...slot.environments, ...(actions?.environments ?? []), actions && githubActionsCanonicalEnvironment(spec),
-        slot.credential?.database?.environment, ...(slot.credential?.containerPull ?? []).map(target => target.environment),
+        ...(slot.credential?.containerPull ?? []).map(target => target.environment),
         ...(slot.credential?.runtimeConsumers ?? []).map(target => target.environment), slot.credential?.stripeWebhook?.environment,
       ];
     })];

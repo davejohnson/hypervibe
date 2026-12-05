@@ -352,44 +352,18 @@ it('generates one session-signing replacement without copied input and keeps the
   expect(JSON.stringify(again)).not.toContain(values.API_KEY);
 });
 
-it.each(['database-password', 'stripe-webhook'])('does not pretend an environment edit rotates %s', async kind => {
+it('does not pretend an environment edit rotates stripe-webhook', async () => {
   const f = await fixture();
-  Object.assign(f.spec, new SpecStore().replace(f.project, { ...f.spec.spec, secrets: Object.fromEntries(Object.entries(f.spec.spec.secrets).map(([key, slot]) => [key, { ...slot, credential: { ...slot.credential, kind } }])) }));
+  Object.assign(f.spec, new SpecStore().replace(f.project, { ...f.spec.spec, secrets: Object.fromEntries(Object.entries(f.spec.spec.secrets).map(([key, slot]) => [key, { ...slot, credential: { ...slot.credential, kind: 'stripe-webhook' } }])) }));
   expect(await f.plan('rotate')).toMatchObject({ error: expect.stringContaining('native') });
   expect(f.wire.mutations).toEqual([]);
 });
 
-it.each(['supplied', 'provider-generated'] as const)('rejects a SQL-only %s lifecycle before database or consumer mutation', async inputMode => {
+it('rejects removed database-password credential rotation with clear upgrade guidance', async () => {
   const f = await fixture();
-  f.wire.variables.get(`staging-web/${stagingId}`)!.API_KEY = 'postgresql://app:native-old@db.example:5432/application?sslmode=require&application_name=web';
-  const component = f.ctx.repos.components.create({ environmentId: f.environment.id, type: 'postgres', externalId: 'database-native-id',
-    bindings: { password: 'native-old', connectionString: 'postgresql://app:native-old@db.example:5432/application?sslmode=require', keep: 'untouched' } });
-  let nativePassword = 'native-old';
-  let rotations = 0;
-  const target = { provider: 'railway', componentId: component.id, environmentId: f.environment.id, externalId: component.externalId!, username: 'app', database: 'application', providerScope: { projectId }, inputMode,
-    connection: { host: 'db.example', port: 5432, username: 'app', database: 'application' } };
-  // This is an orchestration fault fixture. Provider transport/SQL contracts are
-  // independently exercised by database-credential API-contract tests.
-  vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter: { name: 'railway', credentialLifecycle: {
-    inspect: async () => target, readCurrent: async () => inputMode === 'provider-generated' ? nativePassword : null,
-    probe: async (_env: unknown, _component: unknown, _target: unknown, password: string) => ({ state: password === nativePassword ? 'authenticated' : 'rejected', tested: 'Fresh database authentication' }),
-    rotate: async (_env: unknown, _component: unknown, _target: unknown, password?: string) => {
-      rotations++; nativePassword = inputMode === 'supplied' ? password! : 'provider-generated-replacement';
-      return inputMode === 'supplied' ? { state: 'acknowledged' } : { state: 'unknown' };
-    },
-  } } as any });
-  Object.assign(f.spec, new SpecStore().replace(f.project, { ...f.spec.spec,
-    environments: { staging: { ...f.spec.spec.environments.staging, database: { engine: 'postgres', provider: 'railway' } } },
-    secrets: Object.fromEntries(Object.entries(f.spec.spec.secrets).map(([key, slot]) => [key, { ...slot, credential: { ...slot.credential, source: inputMode === 'supplied' ? slot.credential!.source : undefined,
-      kind: 'database-password', database: { environment: 'staging', component: component.id, username: 'app', database: 'application' },
-      runtimeConsumers: [{ environment: 'staging', service: 'web', variable: 'API_KEY', format: 'database-url' }, { environment: 'staging', service: 'web', variable: 'ALIAS_KEY' }] } }])) }));
-  writeFileSync(f.file, 'INPUT=supplied-replacement\n');
-  const plan = await f.plan('rotate');
-  expect(plan).toMatchObject({ error: expect.stringMatching(/native|required|unsupported/i) });
-  expect(rotations).toBe(0);
-  expect(f.wire.variables.get(`staging-web/${stagingId}`)!.API_KEY).toContain('native-old');
-  expect(f.ctx.repos.components.findById(component.id)?.bindings.password).toBe('native-old');
-
+  expect(() => new SpecStore().replace(f.project, { ...f.spec.spec,
+    secrets: Object.fromEntries(Object.entries(f.spec.spec.secrets).map(([key, slot]) => [key, { ...slot,
+      credential: { ...slot.credential, kind: 'database-password' } }])) })).toThrow(/database\.passwordGeneration/);
 });
 
 it('synchronizes only explicitly declared runtime services', async () => {

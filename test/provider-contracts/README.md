@@ -86,13 +86,6 @@ acknowledgements, exact stale checks, explicit zero-write adoption, durable
 uncertain-outcome reconciliation, inspection and value-free command responses.
 These offline checks establish neither live permissions nor workflow execution.
 
-The [database password rotation contract](../../docs/database-password-rotation.md)
-describes the registered PostgreSQL credential operations. Normal `npm test` checks port
-coverage, native REST and AWS Query serialization, PostgreSQL wire authentication,
-generated-password recovery and Railway's pinned issuer/alias behavior. Password
-updates, fresh authentication, runtime activation and application health remain
-separate evidence. These offline checks do not claim a live credential rotation.
-
 The [database provisioning review](../../docs/database-provisioning-evidence.md)
 and `database-provisioning-provider-matrix.json` cover every registered database
 provider, including hosting-backed databases. The normal acceptance test checks

@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { parseSecretRef } from '../ports/secretmanager.port.js';
-import { databaseCredentialSelectionSchema } from '../ports/database-credential.port.js';
 
 // Descriptors only. Values stay in the existing encrypted plan storage.
 export const credentialSourceSchema = z.string().max(2048).refine(value =>
@@ -30,7 +29,8 @@ export const credentialTrackingSchema = z.object({
   label: z.string().min(1).max(160),
   purpose: z.string().min(1).max(500),
   source: credentialSourceSchema.optional(),
-  database: databaseCredentialSelectionSchema.optional(),
+  /** Removed: legacy database-password credential rotation selector. */
+  database: z.unknown().optional(),
   rotationGeneration: z.number().int().positive().optional(),
   runtimeConsumers: z.array(z.object({ environment: z.string().min(1), service: z.string().min(1), variable: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), format: z.enum(['value', 'database-url']).optional() }).strict()).min(1).optional(),
   verification: z.array(credentialVerificationSchema).min(1).max(32).optional().describe('Read an existing application operation receipt, or verify a separately approved declared environment task. Neither runs a business operation during inventory.'),
@@ -48,5 +48,13 @@ export const credentialTrackingSchema = z.object({
   identity: z.object({ accountId: z.string().min(1), mode: z.enum(['test', 'live']).optional(), sandboxId: z.string().min(1).optional(), endpointId: z.string().min(1).optional() }).strict().optional(),
   userReportedCreatedAt: z.string().datetime({ offset: true }).optional(),
   userReportedRotatedAt: z.string().datetime({ offset: true }).optional(),
-}).strict();
+}).strict().superRefine((credential, ctx) => {
+  if (credential.kind === 'database-password' || credential.database !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [credential.database !== undefined ? 'database' : 'kind'],
+      message: 'Legacy database-password credential rotation was removed. On GCP, AWS, and Azure, increment database.passwordGeneration in hv_spec to rotate the database password through OpenTofu.',
+    });
+  }
+});
 export type CredentialTracking = z.infer<typeof credentialTrackingSchema>;

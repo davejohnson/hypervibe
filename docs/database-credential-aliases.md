@@ -1,7 +1,6 @@
 # Database credential aliases
 
-This reference covers repair of references to an existing database credential,
-separate from [SQL password rotation](database-password-rotation.md). Railway
+This reference covers repair of references to an existing database credential. Railway
 implements this isolated capability; offline checks do not establish live support.
 Equal resolved values do not prove that aliases follow their issuer: copied
 passwords can match today without following a later change. Examine both raw

@@ -30,7 +30,7 @@ import { credentialRuntimeServices } from '../domain/services/credential-runtime
 import { secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { importedCredentialProvenance } from './cloud-secret-import.js';
 import { credentialOperationEvidence, type CredentialOperationResult } from './credential-operation-verification.js';
-import { adapterFactory, usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
+import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 
 type Presence = 'present' | 'absent' | 'unknown';
 type Comparison = 'match' | 'different' | 'unknown';
@@ -247,7 +247,7 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
       ...(slot.githubActions?.repository ? ['repository'] : []),
       ...(slot.githubActions?.environments ?? []).map(name => `environment:${name}`),
     ] : [];
-    if (!slot.environments.includes(env) && !targets.length && slot.credential?.database?.environment !== env) continue;
+    if (!slot.environments.includes(env) && !targets.length) continue;
     const binding = accepted.find(item => item.name === key && (slot.ownership === 'hypervibe'
       ? item.source === 'hypervibe-generated' && item.generator === slot.generator && item.generation === slot.generation
       : item.source === 'delegated-plan-input' && item.principal === slot.principal));
@@ -318,46 +318,6 @@ export async function credentialInventory(ctx: CommandContext, project: Project,
         const value = process.env[sourceKey];
         if (value) exactValues.push(value);
         entry.localCandidates.push({ path: 'process environment', key: sourceKey, present: Boolean(value), comparisonToAccepted: compare(value ? hashEnvValue(value) : undefined, acceptedInputHash), selectedForDeploy: false });
-      }
-      if (descriptor.kind === 'database-password' && descriptor.database?.environment === env && environment) {
-        const component = ctx.repos.components.findById(descriptor.database.component);
-        const nativeHistory = record(history.nativeDatabase);
-        const target = record(nativeHistory.target);
-        const nativeProvider = string(target.provider) ?? string(component?.bindings.provider) ?? desired?.database?.provider ?? 'unknown';
-        let presence: Presence = 'unknown';
-        if (component?.externalId && component.environmentId === environment.id && nativeProvider === desired?.database?.provider) {
-          try {
-            const connection = await adapterFactory.getDatabaseOperations(nativeProvider, project, { environment });
-            if (connection.success && connection.adapter && typeof connection.adapter.observeDatabase === 'function') {
-              const native = await connection.adapter.observeDatabase(environment, component);
-              if (native === null) presence = 'absent';
-              else if (native?.externalId === component.externalId && native.provider === nativeProvider && native.engine === 'postgres') presence = 'present';
-            }
-          } catch { /* Read-only scope/authentication failures remain unknown. */ }
-        }
-        const marker = record(component?.bindings.credentialRotation);
-        if (marker.planId && marker.phase !== 'installed') entry.lifecycle = { state: 'pending', planId: String(marker.planId), revocation: 'pending' };
-        if (record(history.sourceDescriptor).kind === 'provider-generated') {
-          entry.ownership = 'provider-reference'; entry.source = { ...record(history.sourceDescriptor),
-            lastReadAt: audit.find(event => event.action === 'credential.source.read' && event.details.source === `provider-generated:${nativeProvider}`)?.timestamp.toISOString() ?? null };
-        }
-        entry.consumers.push({ kind: 'database', provider: nativeProvider, name: `${descriptor.database.username}@${descriptor.database.database}`, environment: env,
-          ...(component?.externalId ? { nativeIdentity: { componentId: component.id, externalId: component.externalId, username: descriptor.database.username, database: descriptor.database.database,
-            providerScope: record(component.bindings.providerScope) } } : {}),
-          configuration: { presence, comparison: 'unknown', basis: 'recorded-native-authentication; current-password-not-inspected', ...(string(history.acceptedAt) ? { recordedSyncAt: String(history.acceptedAt) } : {}) },
-          activation: { ...unknownActivation('Database authentication is recorded separately from application deployment and existing sessions.'), state: 'not-applicable' } });
-        const consumers = Array.isArray(nativeHistory.consumers) ? nativeHistory.consumers.map(record)
-          : Object.entries(desired?.services ?? {}).map(([service, spec]) => ({ service, externalId: bindings.services?.[service]?.serviceId ?? bindings.services?.[service]?.jobName,
-            keys: ['DATABASE_URL', ...Object.keys(spec.databaseEnvAliases ?? {})] }));
-        for (const consumer of consumers) {
-          const service = string(consumer.service); const keys = Array.isArray(consumer.keys) ? consumer.keys.filter((key): key is string => typeof key === 'string') : [];
-          if (!service) continue;
-          for (const key of keys) entry.consumers.push(...hosting(key, undefined, [service], record(record(history.hostingHashes)[key])).map(consumerState => {
-            if (consumerState.serviceId !== consumer.externalId) return { ...consumerState, configuration: { ...consumerState.configuration, comparison: 'unknown' as const, basis: 'consumer-identity-changed-after-acceptance' }, activation: unknownActivation('The accepted database consumer identity changed.') };
-            if (record(consumer).valueEvidence === 'acknowledgement') return { ...consumerState, configuration: { ...consumerState.configuration, comparison: 'unknown' as const, basis: 'write-only-destination; synchronization-acknowledged' } };
-            return consumerState;
-          }));
-        }
       }
       entry.nextAction = entry.lifecycle?.state === 'pending' ? `Resume hv_apply planId="${String(entry.lifecycle.planId)}"; inspect uncertain writes before replacing the frozen input.` : `Review hv_plan scope="credentials" credential="${descriptor.role}" intent="${history.state === 'accepted' ? 'rotate' : 'adopt'}". Adoption preserves values; rotation replaces them.`;
       const prior = declaredRoles.get(descriptor.role);
