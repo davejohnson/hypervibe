@@ -103,7 +103,8 @@ async function answer(input: string | URL | Request, init?: RequestInit): Promis
     return json({ secrets: [...google.secrets].filter(([, held]) => held.labels['hv-environment'] === wanted).map(([id]) => ({ name: `projects/${GCP}/secrets/${id}` })) });
   }
   if (url.hostname === 'sqladmin.googleapis.com' && method === 'GET') {
-    if (url.pathname.endsWith('/instances')) return json({ items: google.servers, ...(google.listWarning ? { warnings: [{ code: 'REGION_UNREACHABLE', region: 'europe-west1' }] } : {}) });
+    // Google always reports the version a server runs.
+    if (url.pathname.endsWith('/instances')) return json({ items: google.servers.map((server) => ({ databaseVersion: 'POSTGRES_16', ...server })), ...(google.listWarning ? { warnings: [{ code: 'REGION_UNREACHABLE', region: 'europe-west1' }] } : {}) });
     if (url.pathname.endsWith('/users')) return json({ items: [] });
     return json({}, 404);
   }
@@ -186,7 +187,7 @@ const stopServer = () => {
 };
 
 const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, environments: Object.fromEntries(
-  Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', ...database } } : {}) }])) });
+  Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', version: 16, ...database } } : {}) }])) });
 let revision = 0;
 async function plan(spec: ReturnType<typeof specFor>, environmentName: string, teardown = false) {
   const params = { project, spec, specRevision: ++revision, environmentName };

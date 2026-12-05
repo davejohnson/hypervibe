@@ -948,8 +948,13 @@ Accepted limits of that job:
 ### The shared server's PostgreSQL version (implemented, upgrade run live once 2026-12-04)
 
 The server has one PostgreSQL version for every environment on it: the one
-Google reports. A new server starts on 16 unless the first environment's
-`database.version` names a newer one (up to 18).
+Google reports. Hypervibe has no default version: a new server is created at
+the first environment's `database.version`, and a plan without one stops and
+tells the agent to find Google's current stable version, save it and say which
+it chose (the general rule is in `src/domain/spec/software-versions.ts`). A
+later environment in the same app records the version the app already runs.
+Which versions exist is read from Google when a server is created or upgraded;
+that list includes previews, so it limits the choice and never makes it.
 
 - `database.version` on an environment with `"placement": "app"` means "at
   least this version". When it is newer than the server, that environment's

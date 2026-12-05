@@ -1,7 +1,7 @@
 import type { GcpDatabaseHost } from '../gcp-database-location.js';
 import crypto from 'node:crypto';
 import { changedPaths } from '../../adapters/engine/opentofu/plan-mapping.js';
-import { sharedCloudSqlMajor as SHARED_SERVER_MAJOR_VERSION } from '../../domain/spec/database-defaults.js';
+import { unrecordedCloudSqlMajor } from '../../domain/spec/database-defaults.js';
 import type { EngineConfiguration, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
 import { GCP_SHARED_DATABASE_LABEL as SHARED_SERVER_LABEL } from '../../domain/services/gcp-database-location.js';
 import { gcpSmallestDatabaseSize } from '../gcp-database-shape.js';
@@ -23,7 +23,7 @@ export interface SharedServerScope {
   workerLogin?: string;
 }
 
-export { SHARED_SERVER_LABEL, SHARED_SERVER_MAJOR_VERSION };
+export { SHARED_SERVER_LABEL };
 /** PostgreSQL 16 lets only the role that created a role manage it, so this never changes. */
 export const ADMINISTRATOR_LOGIN = 'hv_admin';
 /** Every administrator session uses this database: the tenant module's lock is per database. */
@@ -92,7 +92,7 @@ export function findSharedServer(servers: SeenServer[], scope: SharedServerScope
  * does not track: OpenTofu reads the import from its own file.
  */
 export function sharedServerConfiguration(params: { scope: SharedServerScope; instanceName: string; adopt?: boolean;
-  /** The version Google reports for an existing server, or the one an upgrade moves it to. A new server gets the default. */
+  /** The version chosen for a new server, the one Google reports for an existing server, or the one an upgrade moves it to. */
   majorVersion?: number;
   /** False only while an empty server is being removed. */
   protect?: boolean }): EngineConfiguration {
@@ -105,7 +105,7 @@ export function sharedServerConfiguration(params: { scope: SharedServerScope; in
         resource: {
           google_sql_database_instance: { shared: {
             name: instanceName, project: scope.gcpProjectId, region: scope.region,
-            database_version: `POSTGRES_${params.majorVersion ?? SHARED_SERVER_MAJOR_VERSION}`,
+            database_version: `POSTGRES_${params.majorVersion ?? unrecordedCloudSqlMajor}`,
             deletion_protection: params.protect !== false,
             // Backup policy and edition are preserved once set, as for an environment's own instance.
             lifecycle: [{ ignore_changes: ['settings[0].backup_configuration', 'settings[0].edition'] }],
@@ -148,8 +148,6 @@ export function sharedServerProtection(): string {
 const UPGRADE_PATHS = new Set<string>(['database_version', 'settings.0.version', 'maintenance_version', 'available_maintenance_versions', 'upgradable_database_versions']);
 
 export type ServerOperation = 'create' | 'update' | 'protect' | 'delete' | 'upgrade';
-/** The newest PostgreSQL version Cloud SQL offers that Hypervibe has run. */
-export const NEWEST_SERVER_MAJOR_VERSION = 18;
 
 /**
  * Checks the engine's own plan: it changes the shared server and nothing else, does exactly `operation` to it, and the

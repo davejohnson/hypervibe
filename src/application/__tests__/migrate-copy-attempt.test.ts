@@ -552,6 +552,22 @@ describe('copy evidence preservation', () => {
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
 
+  it('never proposes a version for a target whose server exists without a recorded one, even when the source is older', async () => {
+    const f = fixture('database');
+    const store = new SpecStore();
+    // Set up before versions were recorded: the server exists and runs what such servers run.
+    store.merge(f.project, { environments: { target: { database: { placement: 'dedicated', size: 'small', deletionProtection: false, version: null } } } } as never);
+    expect(store.get(f.project)!.spec.environments.target!.database).not.toHaveProperty('version');
+    expect((f.ctx.repos.environments.findById(f.target.id)!.platformBindings.engine as engine.EngineBinding).database).toBeTruthy();
+    vi.mocked(access.acquireManagedDatabaseAccess).mockResolvedValue({ ok: true, lease: {
+      query: async () => ({ success: true, rows: [{ version: '150004', tables: '1', rows: '1' }] }),
+      release: async () => ({ status: 'no_op' }),
+    } } as never);
+    const before = store.get(f.project)!;
+    expect((await f.migrate({ refreshData: true })).status).not.toBe('needs_setup_approval');
+    expect(store.get(f.project)).toEqual(before);
+  });
+
   it('reviews a release for an older copy with no recorded release commit', async () => {
     const f = fixture('database');
     const stored = f.ctx.repos.environments.findById(f.target.id)!;

@@ -227,7 +227,7 @@ describe('hv_spec', () => {
       const cloud = { hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { web: {} }, database: {} };
       const result = await t.call('hv_spec', { project, spec: {
         gitRemoteUrl: 'https://github.com/examples/shared-site.git', primaryEnvironment: 'site',
-        environments: { rehearsal: cloud, site: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
+        environments: { rehearsal: cloud, site: { ...cloud, database: { version: 17 }, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
           separate: { ...cloud, database: { placement: 'dedicated' } },
           overseas: { ...cloud, hosting: { ...cloud.hosting, region: 'europe-west1' } },
           nextMajor: { ...cloud, database: { version: 18 } } },
@@ -235,7 +235,7 @@ describe('hv_spec', () => {
       expect(result.ok, JSON.stringify(result)).toBe(true);
       const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
       const saved = await read();
-      expect(saved.rehearsal.database).toMatchObject({ placement: 'app', hostEnvironment: 'site', version: 16 });
+      expect(saved.rehearsal.database).toMatchObject({ placement: 'app', hostEnvironment: 'site', version: 17 });
       expect(saved.rehearsal.hosting.gcpProjectId).toMatch(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/);
       expect(saved.rehearsal.hosting.gcpProjectId).not.toEqual(saved.site.hosting.gcpProjectId);
       expect(saved.site.database).toMatchObject({ placement: 'dedicated', appAccess: 'database-only' });
@@ -277,9 +277,11 @@ describe('hv_spec', () => {
       });
       expect(saved.aws.database).toMatchObject({ provider: 'rds', engine: 'postgres', version: 17, placement: 'app' });
       expect(saved.azure.database).toMatchObject({ provider: 'azure-postgres', engine: 'postgres', version: 17, placement: 'app' });
-      expect(saved.shared.database).toMatchObject({ version: 16, placement: 'app' });
+      // Hypervibe has no default version: a first Google database records none, and planning asks for the choice.
+      expect(saved.shared.database).toMatchObject({ placement: 'app' });
+      for (const target of ['shared', 'production', 'sandbox', 'custom']) expect(saved[target].database).not.toHaveProperty('version');
       for (const target of ['existing', 'production', 'sandbox']) {
-        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true, version: 16, placement: 'dedicated', appAccess: 'database-only' });
+        expect(saved[target].database).toMatchObject({ provider: 'cloudsql', size: 'micro', deletionProtection: true, placement: 'dedicated', appAccess: 'database-only' });
       }
       expect(saved.custom.database).toMatchObject({ size: 'large', deletionProtection: false });
       for (const target of ['staging', 'retained', 'shared', 'aws', 'azure']) {
@@ -287,6 +289,18 @@ describe('hv_spec', () => {
         expect(saved[target].database).not.toHaveProperty('deletionProtection');
         expect(saved[target].database).not.toHaveProperty('appAccess');
       }
+      // While some existing database records no version, nothing is assumed for a new one.
+      const unsure = await t.call('hv_spec', { project: name, spec: { environments: { production: { database: { version: 18 } }, early: { ...gcp, database: {} } } } });
+      expect(unsure.ok, JSON.stringify(unsure)).toBe(true);
+      expect((await t.call('hv_spec', { project: name })).data.spec.environments.early.database).not.toHaveProperty('version');
+      // Once every existing database records the same version, a new environment follows it; when they disagree, none is assumed.
+      const all = Object.fromEntries(['staging', 'existing', 'retained', 'production', 'sandbox', 'custom', 'shared', 'early'].map((each) => [each, { database: { version: 18 } }]));
+      const followed = await t.call('hv_spec', { project: name, spec: { environments: { ...all, later: { ...gcp, database: {} } } } });
+      expect(followed.ok, JSON.stringify(followed)).toBe(true);
+      expect((await t.call('hv_spec', { project: name })).data.spec.environments.later.database).toMatchObject({ version: 18, placement: 'dedicated' });
+      const split = await t.call('hv_spec', { project: name, spec: { environments: { custom: { database: { version: 17 } }, undecided: { ...gcp, database: {} } } } });
+      expect(split.ok, JSON.stringify(split)).toBe(true);
+      expect((await t.call('hv_spec', { project: name })).data.spec.environments.undecided.database).not.toHaveProperty('version');
       const moved = await t.call('hv_spec', { project: name, spec: { environments: {
         sandbox: { database: { placement: 'app', size: null, deletionProtection: null, appAccess: null } },
       } } });

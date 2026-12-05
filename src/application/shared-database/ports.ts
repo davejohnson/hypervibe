@@ -45,6 +45,8 @@ export interface SqlTarget { connectionName: string; user: string; password: str
 export interface SharedDatabaseCloud {
   /** Every database server in the Google project. Never a partial list: anything short of the whole answer is `unknown`. */
   listServers(gcpProjectId: string): Promise<{ state: 'listed'; servers: SeenServer[] } | { state: 'unknown'; reason: string }>;
+  /** The PostgreSQL major versions Google accepts for Cloud SQL now, previews included. Undefined when Google did not say. */
+  listedVersions(): Promise<number[] | undefined>;
   /** Creates a built-in login on the server, or gives an existing one a new password. Undefined when done; `pending` when the server is busy with another change. */
   setServerLogin(gcpProjectId: string, instanceName: string, login: string, password: string): Promise<ActionResult | undefined>;
   /** The environment's own connection secret (DATABASE_URL). */

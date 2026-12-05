@@ -1,3 +1,4 @@
+import { chooseCloudSqlVersion } from '../domain/spec/database-defaults.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
 import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
@@ -1363,6 +1364,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ?? `hv-${environmentName}-db-${crypto.randomBytes(3).toString('hex')}`.toLowerCase().replace(/[^a-z0-9-]/g, '-') } })!;
   const instanceName = database.instanceName;
   const databaseShape = databaseSpec ? gcpDatabaseShape(databaseSpec) : undefined;
+  // A server about to be created needs its version chosen; one that exists keeps what it runs.
+  if (databaseSpec && !placed && !boundDatabase && !databaseSpec.version && !options.teardown && !lastAttemptedDatabaseInstance(context.environment.id)) return { blocked: [chooseCloudSqlVersion(environmentName)] };
   const dedicatedAutomatedBackups = databaseSpec?.automatedBackups && !placed;
   if (!databaseSpec && boundDatabase) {
     // Removing the instance this environment owns: checked in the environment's own project.
@@ -1806,6 +1809,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (dependencies.length && action.type !== 'noop') action.dependsOn = dependencies;
   }
   const databaseAction = serviceActions.find((action) => action.id === 'database:postgres');
+  // Whatever the saved records say, a server that would really be created is never given an assumed version.
+  if (databaseSpec && !placed && !databaseSpec.version && databaseAction?.type === 'create' && databaseAction.metadata?.engineAdopt !== true) return { blocked: [chooseCloudSqlVersion(environmentName)] };
   if (reviewedSetupLogin === 'create' && databaseAction) {
     databaseAction.reason += ' Create a private setup login on this dedicated instance so the app logins can run without server administration privileges.';
   }

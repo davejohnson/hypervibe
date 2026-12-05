@@ -4,7 +4,7 @@ import { repositorySourceArchive } from './repository-source.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { declaresSharedCloudSql } from '../domain/services/infrastructure-engine-selection.js';
-import { newCloudSqlSettings } from '../domain/spec/database-defaults.js';
+import { chooseCloudSqlVersion, newCloudSqlSettings, sharedServerOldestMajor, unrecordedCloudSqlMajor } from '../domain/spec/database-defaults.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -494,16 +494,27 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       + (sharing.length && proposed.database?.placement === 'app' ? `, with its database on the app's shared database server alongside ${sharing.join(', ')}` : '')
       + `, using the workloads and settings derived from ${params.from}. This updates the saved setup and prepares its local dotenv files.` };
   });
+  // What the target's server runs: its recorded version; for a server that exists without one, what such servers run;
+  // for a database joining the app's existing shared server, that server's recorded version. Undefined only for a server not created yet.
+  const knownTargetMajor = (target: EnvironmentSpec): number | undefined => {
+    if (target.database?.version !== undefined) return target.database.version;
+    if (targetBinding?.database) return unrecordedCloudSqlMajor;
+    if (target.database?.placement !== 'app') return undefined;
+    const siblings = Object.entries(specResult.spec.environments).filter(([name, environment]) => name !== params.to && environment.hosting.provider === 'cloudrun'
+      && environment.database?.provider === 'cloudsql' && environment.database.placement === 'app' && !environment.database.hostEnvironment
+      && (ctx.repos.environments.findByProjectAndName(params.project.id, name)?.platformBindings.engine as EngineBinding | undefined)?.database);
+    return siblings.length ? Math.max(...siblings.map(([, environment]) => environment.database!.version ?? unrecordedCloudSqlMajor)) : undefined;
+  };
   const reviewDatabaseVersion = (version: number) => reviewSetup(`postgres-${version}`, () => ({
     patch: { database: { version } },
-    message: `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (currently configured for ${declaredTarget.database?.version ?? 16}).${databaseVersionConsequence(specResult.spec, params.to, version, targetShared)}`,
+    message: `Save PostgreSQL ${version} in the setup for ${params.to} so it can receive the source database (${declaredTarget.database?.version ? `currently configured for ${declaredTarget.database.version}` : 'it has no version yet'}).${databaseVersionConsequence(specResult.spec, params.to, version, targetShared)}`,
   }));
   if (params.confirmSetup) {
     // Saving a reviewed local declaration never prepares cloud infrastructure or starts a source inspection.
     // The migration will inspect the source again before using this database version.
     const version = Number(/^postgres-(\d+):/.exec(params.confirmSetup)?.[1]);
-    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql' && version <= 18
-      && version > (declaredTarget.database.version ?? 16)) return reviewDatabaseVersion(version);
+    if (sourceSpec.database && declaredTarget.database?.provider === 'cloudsql'
+      && version > (knownTargetMajor(declaredTarget) ?? 0)) return reviewDatabaseVersion(version);
     return { status: 'blocked', message: 'This setup change is no longer needed. Preview the current migration.' };
   }
   const pendingTransfer = lease.pending();
@@ -726,9 +737,13 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     if ('blocked' in sourceMajor) return { status: 'blocked', message: sourceMajor.blocked };
 
     copySourceMajor = sourceMajor.major;
-    const targetMajor = spec.environments[params.to]!.database!.version ?? 16;
+    const targetMajor = knownTargetMajor(spec.environments[params.to]!);
+    if (targetMajor === undefined) {
+      // A brand-new server with no version takes the source's, so the app keeps the version it runs; one too old to create is the agent's to choose.
+      if (sourceMajor.major < (targetShared ? sharedServerOldestMajor : 13)) return { status: 'blocked', message: chooseCloudSqlVersion(params.to) };
+      return reviewDatabaseVersion(sourceMajor.major);
+    }
     if (sourceMajor.major > targetMajor) {
-      if (sourceMajor.major > 18) return { status: 'blocked', message: `The source runs PostgreSQL ${sourceMajor.major}, which Cloud SQL does not offer yet.` };
       // On the shared server the whole server is upgraded: the next plan shows that step, naming every environment on it.
       return reviewDatabaseVersion(sourceMajor.major);
     }
@@ -890,12 +905,13 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     let database: Extract<MigrateResult, { status: 'migrated' }>['database'];
     if (privateRailwaySource) {
       const copied = await copyPrivateRailwayDatabase(ctx, { project: params.project, sourceEnvironment, to: params.to, context, transfer,
-        sourceMajor: copySourceMajor, targetMajor: spec.environments[params.to]!.database?.version ?? 16, database: gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine),
+        sourceMajor: copySourceMajor, targetMajor: knownTargetMajor(spec.environments[params.to]!) ?? unrecordedCloudSqlMajor, database: gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine),
         ...(sharedTarget && { sharedTarget }) });
       if ('blocked' in copied) return { status: 'blocked', message: copied.blocked, ...(copied.details ? { details: copied.details } : {}) };
       database = copied;
     } else if (sourceAccess && summary) {
-      const major = Math.max(16, Math.floor(Number(summary.version) / 10000));
+      // Tools match the server they write to: newer ones can send it settings it does not know.
+      const major = Math.max(spec.environments[params.to]!.database?.version ?? unrecordedCloudSqlMajor, Math.floor(Number(summary.version) / 10000));
       const target = await transferDatabaseTarget(transfer, params.to, gcpDatabaseLocation(context.gcpProjectId, environment().platformBindings.engine as EngineBinding));
       if (!target) return { status: 'blocked', message: 'The target database is not ready yet. Run hv_migrate again.' };
       if (superseded()) return supersededResult;

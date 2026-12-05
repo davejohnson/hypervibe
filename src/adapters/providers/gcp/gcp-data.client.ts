@@ -12,6 +12,17 @@ export async function sqlAdmin(token: string, gcpProjectId: string, path: string
   });
 }
 
+/** The PostgreSQL major versions Cloud SQL accepts now, previews included. Undefined when Google did not say. */
+export async function cloudSqlListedPostgresVersions(token: string): Promise<number[] | undefined> {
+  try {
+    const response = await fetchWithRetry('https://sqladmin.googleapis.com/v1/flags', { headers: { Authorization: `Bearer ${token}` } });
+    if (!response.ok) return undefined;
+    const body = await response.json() as { items?: Array<{ appliesTo?: string[] }> };
+    const majors = new Set((body.items ?? []).flatMap((flag) => flag.appliesTo ?? []).flatMap((version) => /^POSTGRES_([1-9][0-9])$/.exec(version)?.[1] ?? []).map(Number));
+    return majors.size ? [...majors] : undefined;
+  } catch { return undefined; }
+}
+
 export async function waitForSqlOperation(token: string, gcpProjectId: string, operation: { name?: string; status?: string; error?: unknown }): Promise<'done' | 'failed' | 'unknown'> {
   if (operation.status === 'DONE') return operation.error ? 'failed' : 'done';
   if (!operation.name) return 'unknown';

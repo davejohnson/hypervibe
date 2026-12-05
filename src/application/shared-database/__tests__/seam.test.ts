@@ -171,7 +171,7 @@ describe('what the spec alone shows is refused where specs are checked', () => {
 
   it.each([
     ['size', { size: 'medium' }, {}, /database\.size cannot be set/],
-    ['a version older than the shared server ever runs', { version: 15 }, {}, /database\.version cannot be set to 15/],
+    ['a version the shared server cannot run', { version: 14 }, {}, /database\.version cannot be set to 14.*needs PostgreSQL 15 or later/],
     ['deletion protection turned on', { deletionProtection: true }, {}, /deletionProtection cannot be turned on.*always asks for confirmation/],
     ['an on-demand worker', {}, { services: { web: {}, jobs: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } } }, /on-demand worker that counts pending work/],
     ['a declared data migration into it', {}, { dataMigration: { id: 'copy-1', fromEnvironment: 'staging', include: { database: true } } }, /dataMigration is not available yet for production/],

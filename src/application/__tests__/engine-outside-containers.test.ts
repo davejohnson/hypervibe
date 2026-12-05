@@ -131,7 +131,7 @@ it('uses the owned native Google secret version when comparing a private runtime
 it('takes a native backup request through the infrastructure planner and checks the previous owner before any relabel', async () => {
   const f = fixture();
   const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
-    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql', automatedBackups: true } },
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql', version: 16, automatedBackups: true } },
   } });
   f.enginePlan.mockImplementation(async ({ configuration, verifyPlannedChanges }) => {
     const address = 'google_sql_database_instance.db';
@@ -381,4 +381,14 @@ it.each(['example.com', 'other.org'])('keeps an existing primary DNS owner when 
     [old]: { owner: 'gcp-domain', zone: { zoneName: 'example.com' } }, [next]: { owner: expect.stringMatching(/^gcp-domain-[a-f0-9]+$/), zone: { zoneName } },
   } } });
   expect(f.configurations.at(-1)!.resources['google_cloud_run_domain_mapping.domain_a_example_com']?.name).toBe(old);
+});
+
+it('asks for the PostgreSQL version of a new server of its own instead of assuming one', async () => {
+  const f = fixture();
+  const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql' } },
+  } });
+  const result = await planInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'staging' });
+  expect(result).toEqual({ blocked: [expect.stringMatching(/The new database server for staging needs a PostgreSQL version, and Hypervibe has no default version\. Agent: do not ask the user to pick\. Find Google's current stable version on .*save it as environments\.staging\.database\.version/)] });
+  expect(f.enginePlan).not.toHaveBeenCalled();
 });
