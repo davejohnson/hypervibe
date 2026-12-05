@@ -196,9 +196,14 @@ plan; every action needs its own confirmation:
 1. Hypervibe empties each storage bucket. Buckets are created without
    `force_destroy`, so deleting files is never a side effect of another change.
 2. OpenTofu destroys everything it created (`tofu plan -destroy`).
-3. Hypervibe removes what it created outside OpenTofu: the environment's
-   Parameter Store settings, task revisions registered by releases (deregistered,
-   then deleted) and the CodeBuild log group.
+3. Hypervibe checks the scheduled jobs, worker timers and worker workflows in the approved
+   deletion with AWS. If a resource still exists or cannot be read, the environment stays in
+   the spec. A new teardown rechecks the same resources. With project-owned state, the existing
+   S3 state bucket records the approved resource IDs before deletion so a teammate can finish
+   from a fresh checkout. The current records are cleared after verification. S3 request and
+   retained-version storage charges apply. If the deletion started on an older version of Hypervibe,
+   retry from the computer that holds its saved plan. Hypervibe also removes its
+   Parameter Store settings, task revisions registered by releases and the CodeBuild log group.
 4. The environment's bindings are cleared and it is removed from the spec, so the
    next plan does not recreate it. Hypervibe also deletes its release workflow (`.github/workflows/hypervibe-release-<environment>.yml`) from the local repository, when Hypervibe wrote it; commit and push that deletion, or the next push tries to release an environment that is gone.
 

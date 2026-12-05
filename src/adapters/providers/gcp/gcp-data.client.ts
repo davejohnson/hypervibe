@@ -1,3 +1,4 @@
+import { destroyedResourceIds } from '../../engine/opentofu/teardown-resources.js';
 import crypto from 'crypto';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 
@@ -64,17 +65,14 @@ function teardownEndpoint(id: string, project: string, region: string) {
   return { type, url: `https://${api}.googleapis.com/v1/${parent}/${collection}/${encodeURIComponent(name)}` };
 }
 
+export const gcpTeardownTypes = Object.values(teardownCollections).map(entry => entry.type);
+
 /** Keep only provider IDs of these managed resources from the approved destroy, before OpenTofu drops them from state. */
 export function teardownResourceIds(shown: unknown, project: string, region: string): string[] {
-  const rows = (shown as { resource_changes?: Array<{ type: string; mode: string; change: { actions: string[]; before?: { id?: string } } }> }).resource_changes ?? [];
-  const ids: string[] = [];
-  for (const row of rows) {
-    if (row.mode !== 'managed' || !row.change.actions.includes('delete') || !Object.values(teardownCollections).some(entry => entry.type === row.type)) continue;
-    const id = row.change.before?.id;
-    if (!id || teardownEndpoint(id, project, region)?.type !== row.type) throw new Error('Cannot identify the resource in the reviewed Google project and region.');
-    ids.push(id);
-  }
-  return ids;
+  return destroyedResourceIds(shown, gcpTeardownTypes, (type, { id }) => {
+    if (typeof id !== 'string' || teardownEndpoint(id, project, region)?.type !== type) throw new Error('Cannot identify the resource in the reviewed Google project and region.');
+    return id;
+  });
 }
 
 export function readTeardownResource(token: string, project: string, region: string, id: string): Promise<Response> {

@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import { verifyAwsDatabaseQuerySecret } from './aws-database-query-secret.js';
 import { CloudWatchLogsClient, DeleteLogGroupCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { DeleteTaskDefinitionsCommand, DeregisterTaskDefinitionCommand, ECSClient, ListTaskDefinitionsCommand } from '@aws-sdk/client-ecs';
+import { GetScheduleCommand, ResourceNotFoundException, SchedulerClient } from '@aws-sdk/client-scheduler';
+import { DescribeStateMachineCommand, SFNClient, StateMachineDoesNotExist } from '@aws-sdk/client-sfn';
+import { destroyedResourceIds } from '../../engine/opentofu/teardown-resources.js';
 import { IAMClient, ListRolesCommand } from '@aws-sdk/client-iam';
 import { DeleteDBClusterSnapshotCommand, DescribeDBClusterSnapshotsCommand, DescribeDBClustersCommand, DescribeDBEngineVersionsCommand, DescribeEngineDefaultClusterParametersCommand, RDSClient } from '@aws-sdk/client-rds';
 import { ExecuteStatementCommand, RDSDataClient } from '@aws-sdk/client-rds-data';
@@ -90,8 +93,42 @@ export async function emptyBucket(access: AwsAccess, bucket: string): Promise<Ac
   }
 }
 
-export async function removeLeftovers(access: AwsAccess, metadata: { parameterPath: string; families: string[]; logGroups: string[]; prefix: string }): Promise<ActionResult> {
+export const awsTeardownTypes = ['aws_scheduler_schedule', 'aws_sfn_state_machine'] as const;
+type AwsTeardownScope = { accountId: string; region: string; prefix: string };
+
+function teardownTarget(arn: string, { accountId, region, prefix }: AwsTeardownScope) {
+  const name = arn.split(/[:/]/).at(-1)!;
+  if (!name.startsWith(prefix + '-') || !/^[A-Za-z0-9_.-]+$/.test(name)) return;
+  if (arn === `arn:aws:scheduler:${region}:${accountId}:schedule/default/${name}`) return { type: 'aws_scheduler_schedule', name };
+  if (arn === `arn:aws:states:${region}:${accountId}:stateMachine:${name}`) return { type: 'aws_sfn_state_machine', name };
+}
+
+export function awsTeardownResourceIds(shown: unknown, scope: AwsTeardownScope) {
+  return destroyedResourceIds(shown, awsTeardownTypes, (type, { arn }) => {
+    if (typeof arn !== 'string' || teardownTarget(arn, scope)?.type !== type) throw new Error('The resource does not match the reviewed AWS environment.');
+    return arn;
+  });
+}
+
+export async function removeLeftovers(access: AwsAccess, metadata: { parameterPath: string; families: string[]; logGroups: string[]; prefix: string; accountId: string; teardownResourceIds: string[] }): Promise<ActionResult> {
   const { region, credentials } = access;
+  const scope = { ...metadata, region };
+  const schedules = new SchedulerClient(access), workflows = new SFNClient(access);
+  for (const arn of metadata.teardownResourceIds) {
+    const target = teardownTarget(arn, scope);
+    if (!target) return { success: false, status: 'blocked', message: 'The recorded schedule or worker workflow does not match this AWS environment.' };
+    try {
+      if (target.type === 'aws_scheduler_schedule') {
+        await schedules.send(new GetScheduleCommand({ GroupName: 'default', Name: target.name }));
+      } else {
+        await workflows.send(new DescribeStateMachineCommand({ stateMachineArn: arn, includedData: 'METADATA_ONLY' }));
+      }
+      return { success: false, message: `AWS still lists ${arn}. Run the teardown again to recheck it.` };
+    } catch (error) {
+      const absent = target.type === 'aws_scheduler_schedule' ? error instanceof ResourceNotFoundException : error instanceof StateMachineDoesNotExist;
+      if (!absent) return { success: false, status: 'blocked', message: `AWS could not confirm removal of ${arn}. Retry the teardown when AWS access is available.` };
+    }
+  }
   const ssm = new SSMClient({ region, credentials });
   const names: string[] = [];
   let token: string | undefined;

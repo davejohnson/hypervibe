@@ -1,3 +1,5 @@
+import { awsTeardownRecords } from '../adapters/providers/aws/aws-teardown-records.js';
+import { boundTeardownIds, rememberTeardownIds, reviewedTeardownIds } from './engine-teardown.js';
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
@@ -33,7 +35,7 @@ import { execFileSync } from 'child_process';
 import { AwsEngineCredentialsSchema, type AwsEngineCredentials } from '../adapters/providers/aws/aws-engine.adapter.js';
 import {
   deleteFinalSnapshot, describeDatabaseCluster, dropAuroraEnvironmentDatabase, emptyBucket, ensureDatabaseLogin, ensureGeneratedParameter, newestAuroraVersion, parameterExists,
-  putParameter, readParameter, removeLeftovers, s3Endpoint, tlsRequiredByDefault, type AwsAccess, type AwsEnvironmentDatabase,
+  putParameter, readParameter, removeLeftovers, awsTeardownTypes, awsTeardownResourceIds, s3Endpoint, tlsRequiredByDefault, type AwsAccess, type AwsEnvironmentDatabase,
   clusterSnapshotState,
 } from '../adapters/providers/aws/aws-engine.client.js';
 import { awsAccessCurrent } from '../adapters/providers/aws/aws-setup.client.js';
@@ -612,7 +614,12 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
   const planId = crypto.randomUUID();
-  const planned = await engine.plan({ backend: awsEngineBackend, configuration: built.configuration, auth: context.auth, state: context.state, planId, destroy: true });
+  let teardownResourceIds: string[] = [];
+  const planned = await engine.plan({ backend: awsEngineBackend, configuration: built.configuration, auth: context.auth, state: context.state, planId, destroy: true,
+    verifyPlannedChanges: shown => {
+      teardownResourceIds = awsTeardownResourceIds(shown, { ...context.connection, prefix: context.prefix });
+      return true;
+    } });
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
   if (planned.blockers.length) return { blocked: planned.blockers };
   for (const review of built.domainReviews) describeAwsAliasChange(planned.actions, review);
@@ -670,12 +677,13 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   const engineActions = [...environmentActions, ...buildActions, ...dropActions, ...sharedActions];
   // Private web services are ordinary ECS services with their own task family; AWS owns a public web service's.
   const families = [...(built.input.workers ?? []), ...(built.input.jobs ?? []), ...(built.input.services ?? []).filter((service) => !service.public)].map((task) => task.resourceName);
+  const recordBucket = context.auth.projectState?.(context.state)?.backend.s3?.bucket;
   const cleanup: PlanAction = {
     id: 'cleanup:leftovers', type: 'destroy', verified: true, requiresConfirm: true,
     resource: { kind: 'secret', name: 'environment leftovers', provider: 'aws' },
-    reason: `Hypervibe will delete this environment's settings in Parameter Store (${context.parameterPath}), the task revisions its releases registered and its build logs. It then removes the environment from the spec. Its release workflow file, if Hypervibe wrote one, is deleted from this repository.`,
+    reason: `Hypervibe will delete this environment's settings in Parameter Store (${context.parameterPath}), the task revisions its releases registered and its build logs. It checks that the scheduled jobs and worker workflows in this plan are gone before removing the environment from the spec. Its release workflow file, if Hypervibe wrote one, is deleted from this repository.${recordBucket ? ' The project state bucket keeps a small record of each removal so a teammate can finish it. Normal S3 request and version storage charges apply.' : ''}`,
     ...(engineActions.length ? { dependsOn: engineActions.map((action) => action.id) } : {}),
-    metadata: { operation: AWS_TEARDOWN_CLEANUP_OPERATION, accountId, parameterPath: context.parameterPath, families, logGroups: [`/hypervibe/${context.prefix}/builds`],
+    metadata: { operation: AWS_TEARDOWN_CLEANUP_OPERATION, accountId, ...(recordBucket ? { recordBucket } : {}), parameterPath: context.parameterPath, families, logGroups: [`/hypervibe/${context.prefix}/builds`],
       ...(sharedActions.some(action => action.id === clusterAction) && !params.deleteFinalSnapshot ? { finalSnapshot: `${context.shared.prefix}-postgres-final` } : {}) },
   };
   const destroysDatabase = sharedActions.some((action) => action.id === clusterAction);
@@ -691,7 +699,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     ...(dropActions.length ? [`${environmentName}'s database is dropped with no snapshot; the shared cluster's backups can restore the whole cluster to a point in the last day.`] : []),
     `Hypervibe's access to this account stays, for other environments of ${project.name}.`,
   ];
-  return record(actions, warnings, { planId, domainReviews: built.domainReviews, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}) });
+  return record(actions, warnings, { planId, teardownResourceIds, domainReviews: built.domainReviews, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}) });
 }
 
 export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
@@ -914,10 +922,10 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const document = loaded.document as PlanRunDocument & { engine?: { databaseAliasImports?: string[]; domainReviews?: AwsDomainReview[]; domainReview?: AwsDomainReview; observerRepository?: ObserverRepository; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
+  const document = loaded.document as PlanRunDocument & { engine?: { teardown?: boolean; teardownResourceIds?: string[]; databaseAliasImports?: string[]; domainReviews?: AwsDomainReview[]; domainReview?: AwsDomainReview; observerRepository?: ObserverRepository; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
-  const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
+  const teardown = Boolean(reviewed?.teardown);
   const snapshotOnly = teardown && !params.spec.environments[environmentName];
   if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
   const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec);
@@ -942,9 +950,20 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
     }
   }
   context.observerRepository = reviewed.observerRepository;
-  clearEngineCiBinding(ctx, context.environment);
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
+  const store = teardown && !snapshotOnly ? context.auth.projectState?.(context.state) : undefined;
+  const reviewedBucket = document.actions.find(action => action.metadata?.operation === AWS_TEARDOWN_CLEANUP_OPERATION)?.metadata?.recordBucket;
+  if (reviewedBucket !== store?.backend.s3?.bucket) {
+    return { kind: 'blocked', reason: 'Run hv_plan scope="teardown" again to include the shared record of the schedules and worker workflows being removed.' };
+  }
+  const records = awsTeardownRecords(awsAccess(context), context.connection.accountId, store);
+  const teardownIds = snapshotOnly ? new Set<string>() : await reviewedTeardownIds(ctx, document, engine, context, {
+    backend: awsEngineBackend, provider: 'aws', account: context.connection.accountId, region: context.connection.region, types: awsTeardownTypes,
+    identify: shown => awsTeardownResourceIds(shown, { ...context.connection, prefix: context.prefix }),
+  });
+  if ('blocked' in teardownIds) return { kind: 'blocked', reason: teardownIds.blocked };
+  clearEngineCiBinding(ctx, context.environment);
   // Recorded before anything is created, so a failed first apply cannot turn a new environment into an old-named one.
   if (!snapshotOnly && !context.legacyNames && awsBinding(context.environment).naming !== 2) {
     ctx.repos.environments.updatePlatformBindings(context.environment.id, { aws: { ...awsBinding(context.environment), naming: 2 } });
@@ -1023,8 +1042,12 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
         }
         if (metadata.operation === AWS_BUCKET_EMPTY_OPERATION) return await emptyBucket(access, (action.metadata as { bucket: string }).bucket);
         if (metadata.operation === AWS_TEARDOWN_CLEANUP_OPERATION) {
-          const removed = await removeLeftovers(access, { prefix: context.prefix, ...(action.metadata as { parameterPath: string; families: string[]; logGroups: string[] }) });
+          const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
+          const shared = await records?.read() ?? [];
+          const removed = await removeLeftovers(access, { ...(action.metadata as { parameterPath: string; families: string[]; logGroups: string[] }),
+            prefix: context.prefix, accountId: context.connection.accountId, teardownResourceIds: [...new Set([...boundTeardownIds(current), ...teardownIds, ...shared.map(item => item.arn)])] });
           if (removed.success) {
+            await records?.clear(shared);
             // Nothing of this environment remains on AWS; forget its bindings so a later plan starts fresh.
             const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
             const { aws: _aws, engine: _engine, ...rest } = current.platformBindings as Record<string, unknown>;
@@ -1132,6 +1155,10 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
       }
       if (target.planId === reviewed.planId) {
         beginRuntimeObserverApply(ctx, context.environment, 'aws', observerServices);
+        if (teardown) {
+          if (records) await records.remember(reviewed.planId, teardownIds);
+          else rememberTeardownIds(ctx, context.environment.id, teardownIds);
+        }
         observerApplyStarted = true;
       }
       const outcome = await engine.apply({ backend: awsEngineBackend, auth: context.auth, state: target.state, planId: target.planId,

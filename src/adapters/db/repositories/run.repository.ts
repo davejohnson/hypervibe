@@ -312,14 +312,16 @@ export class RunRepository {
   }
 
   /** Older clients did not retain teardown IDs. Their attempted plans still contain the exact provider IDs. */
-  unfinishedGoogleTeardowns(projectId: string, environmentId: string, googleProject: string, region: string): Run[] {
+  unfinishedTeardowns(projectId: string, environmentId: string, provider: 'aws' | 'gcp', account: string, region: string): Run[] {
+    const accountPath = provider === 'aws' ? '$.engine.aws.accountId' : '$.engine.gcpProjectId';
+    const regionPath = provider === 'aws' ? '$.engine.aws.region' : '$.engine.region';
     const rows = getDb().prepare(`
       WITH attempts AS (
         SELECT a.rowid AS attempt, p.id, a.receipts FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
         WHERE a.type = 'apply' AND a.project_id = ? AND a.environment_id = ?
           AND p.type = 'plan' AND p.environment_id = a.environment_id AND p.project_id = a.project_id
-          AND json_extract(p.plan, '$.engine.teardown') = 1 AND json_extract(p.plan, '$.engine.gcpProjectId') = ?
-          AND json_extract(p.plan, '$.engine.region') = ?
+          AND json_extract(p.plan, '$.engine.teardown') = 1 AND json_extract(p.plan, ?) = ?
+          AND json_extract(p.plan, ?) = ?
           AND NOT (a.status = 'blocked' AND json_array_length(a.receipts) = 1 AND json_extract(a.receipts, '$[0].status') IS 'blocked'
             AND COALESCE(a.error, '') GLOB 'Requires explicit confirmation: pass confirmActions:*')
       )
@@ -327,7 +329,7 @@ export class RunRepository {
       WHERE json_type(p.plan, '$.engine.teardownResourceIds') IS NULL AND t.attempt >
         (SELECT COALESCE(MAX(done.attempt), 0) FROM attempts done, json_each(done.receipts) r
          WHERE json_extract(r.value, '$.step') = 'cleanup:leftovers' AND json_extract(r.value, '$.status') = 'success')
-    `).all(projectId, environmentId, googleProject, region) as Record<string, unknown>[];
+    `).all(projectId, environmentId, accountPath, account, regionPath, region) as Record<string, unknown>[];
     return rows.map(row => this.mapRow(row));
   }
 
