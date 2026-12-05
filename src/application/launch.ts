@@ -88,7 +88,7 @@ export type LaunchResult =
   | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
   | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string }
-  | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; provider?: string; message: string }
+  | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; hostnames?: Array<{ hostname: string; dns: DnsSpec }>; provider?: string; message: string }
   | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[]; costReview?: EnvironmentCostReview }
     & ReturnType<typeof accessChangesForApproval>
   | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
@@ -184,14 +184,25 @@ async function runLaunch(ctx: CommandContext, params: {
 
   const routes = environmentDomains(environmentSpec);
   const registrationDomain = environmentSpec.domainRegistration?.register && routes[0]?.domain;
-  const missingDns = routes.find(route => !route.dns && route.domain !== registrationDomain);
-  if (missingDns) {
-    const hostname = missingDns.domain;
+  const missingDns = routes.filter(route => !route.dns && route.domain !== registrationDomain);
+  if (missingDns.length) {
     const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
-    const found = await discoverDnsZone(ctx, hostname, repository ?? undefined);
-    return { status: 'needs_dns', hostname, ...('dns' in found
-      ? { dns: found.dns, message: `The connected DNS zone matches the public delegation for ${hostname}. Save this zone for that hostname and continue launch.` }
-      : found) };
+    const discovered: Array<{ hostname: string; dns: DnsSpec }> = [];
+    for (const { domain: hostname } of missingDns) {
+      const found = await discoverDnsZone(ctx, hostname, repository ?? undefined);
+      if (!('dns' in found)) return { status: 'needs_dns', hostname, ...found };
+      discovered.push({ hostname, dns: found.dns });
+    }
+    const first = discovered[0]!;
+    return {
+      status: 'needs_dns',
+      hostname: first.hostname,
+      dns: first.dns,
+      ...(discovered.length > 1 && { hostnames: discovered }),
+      message: discovered.length > 1
+        ? `The connected DNS zones match the public delegation for ${discovered.map(item => item.hostname).join(', ')}. Save these zones in one hv_spec update and continue launch.`
+        : `The connected DNS zone matches the public delegation for ${first.hostname}. Save this zone for that hostname and continue launch.`,
+    };
   }
   const domainProblem = cloudDomainProblem(environmentSpec);
   if (domainProblem) return { status: 'blocked', message: domainProblem };
@@ -271,7 +282,8 @@ async function runLaunch(ctx: CommandContext, params: {
     if ('blocked' in planned) {
       const hostname = planned.suggestedDnsHostname ?? environmentSpec.domain;
       if (planned.suggestedDns && hostname) return { status: 'needs_dns', hostname,
-        dns: planned.suggestedDns, message: planned.blocked.join(' ') };
+        dns: planned.suggestedDns, ...(planned.suggestedDnsEntries && { hostnames: planned.suggestedDnsEntries }),
+        message: planned.blocked.join(' ') };
       return { status: 'blocked', message: planned.blocked.join('\n') };
     }
     const pending = planned.actions.filter(action => action.type !== 'noop');

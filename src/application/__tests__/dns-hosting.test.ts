@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -8,7 +9,13 @@ import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec
 import type { ObservedState } from '../../domain/ports/observe.port.js';
 import type { IProviderLifecycleAdapter } from '../../domain/ports/provider.port.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
-import { planHostedDns, applyDnsPlan } from '../dns-hosting.js';
+import { planHostedDns, applyDnsPlan, persistDnsPlanBatch } from '../dns-hosting.js';
+import * as dnsModule from '../dns-engine.js';
+import { configurationDigest } from '../../adapters/engine/opentofu/workspace.js';
+import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
+import { matchingRunEngineFiles } from '../../adapters/storage/local-review-engine.js';
+import * as cloudDomain from '../cloud-domain.js';
+import * as cloudEngines from '../cloud-engines.js';
 import { diffEnvironment } from '../../domain/plan/diff.engine.js';
 import { parseHostingBindings } from '../../domain/ports/hosting.port.js';
 import { executePlanApply } from '../apply-plan.js';
@@ -490,5 +497,95 @@ describe('hosting DNS saved-plan boundary', () => {
     expect(await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: 1 })).toBeNull();
     expect(absence).not.toHaveBeenCalled();
     expect(dns.prepare).not.toHaveBeenCalled();
+  });
+
+  it('applies batched multi-hostname DNS plans with independent per-hostname source verification and stops cleanly on failure', async () => {
+    const f = fixture();
+    const zone = { provider: 'cloudflare' as const, zoneId: 'a'.repeat(32), zoneName: 'example.com', scope: { accountId: 'b'.repeat(32) } };
+    const dnsSpec = { provider: 'cloudflare' as const, zone: { id: zone.zoneId, name: zone.zoneName, accountId: zone.scope.accountId } };
+    f.spec.environments.production = environmentSpecSchema.parse({
+      hosting: { provider: 'aws', region: 'us-east-1' },
+      services: { web: { workloadKind: 'web' } },
+      domain: 'example.com',
+      dns: dnsSpec,
+      domains: [{ domain: 'www.example.com', dns: dnsSpec }, { domain: 'env.example.com', dns: dnsSpec }],
+    });
+    const hostnames = ['example.com', 'www.example.com', 'env.example.com'] as const;
+    const entries = hostnames.map((hostname, index) => {
+      const owner = dnsModule.cloudDomainDnsOwner('aws', hostname);
+      const planId = `batch-plan-${index + 1}`;
+      const address = `cloudflare_dns_record.host_${index + 1}`;
+      const config = { files: { 'dns.tf.json': { resource: { cloudflare_dns_record: { [`host_${index + 1}`]: { name: hostname } } } } }, resources: {} };
+      const planBytes = Buffer.from(`tfplan-${hostname}`);
+      const state = dnsModule.dnsEngineState(f.environment, 'cloudflare', owner);
+      const planDir = path.join(directory, 'engine', state.provider, state.projectId, state.environmentId, state.partition, 'plans');
+      mkdirSync(planDir, { recursive: true });
+      writeFileSync(path.join(planDir, `${planId}.config.json`), JSON.stringify(config));
+      writeFileSync(path.join(planDir, `${planId}.tfplan`), planBytes);
+      const segment = {
+        id: `opentofu:${planId}`, engine: 'opentofu' as const,
+        planDigest: createHash('sha256').update(planBytes).digest('hex'),
+        configurationDigest: configurationDigest(config),
+        engineVersion: OPENTOFU_VERSION, providerVersions: { cloudflare: '5.18.0' },
+      };
+      return {
+        address,
+        prepared: {
+          ready: false,
+          actions: [{ id: `dns:${address}`, type: 'update' as const, verified: true, requiresConfirm: true,
+            resource: { kind: 'domain' as const, name: `${hostname}. CNAME`, provider: 'dns-cloudflare' },
+            reason: `Point ${hostname} to AWS`, metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: [address] } } }],
+          descriptor: { version: 1 as const, planId, segment, state, zone, owner, domain: hostname,
+            connectionId: 'cf-conn', zoneFingerprint: 'zone-fp', payloadEncrypted: `cipher-${index + 1}` },
+        },
+        source: { kind: 'cloud-domain', provider: 'aws', domain: hostname, operation: 'attach', fingerprint: `fp-${hostname}` },
+      };
+    });
+    const saved = persistDnsPlanBatch(f.ctx, { project: f.project, environment: f.environment, environmentName: 'production', specRevision: 1,
+      entries: entries.map(({ prepared, source }) => ({ prepared, source })) });
+    if ('blocked' in saved) throw Error(saved.blocked.join(' '));
+    expect(saved.actions).toHaveLength(3);
+    expect(saved.confirmActions).toHaveLength(3);
+
+    const storedRun = f.ctx.repos.runs.findById(saved.planRunId)!;
+    expect(matchingRunEngineFiles(directory, f.project.id, storedRun.plan as Record<string, unknown>)).toBe(true);
+    const secondState = entries[1]!.prepared.descriptor.state;
+    const secondPlanPath = path.join(directory, 'engine', secondState.provider, secondState.projectId, secondState.environmentId, secondState.partition, 'plans', `${entries[1]!.prepared.descriptor.planId}.tfplan`);
+    writeFileSync(secondPlanPath, Buffer.from('tampered'));
+    expect(matchingRunEngineFiles(directory, f.project.id, storedRun.plan as Record<string, unknown>)).toBe(false);
+
+    const verified: string[] = [];
+    vi.spyOn(cloudEngines, 'cloudEngineFor').mockReturnValue({ observeDomain: vi.fn() } as unknown as ReturnType<typeof cloudEngines.cloudEngineFor>);
+    vi.spyOn(cloudDomain, 'verifyCloudDomainDns').mockImplementation(async (_ctx, _params, descriptor) => {
+      verified.push(descriptor.domain);
+      return undefined;
+    });
+    const executedDomains: string[] = [];
+    dns.execute.mockImplementation(async ({ descriptor, members }) => {
+      executedDomains.push(descriptor.domain);
+      const address = (members[0]!.metadata!.engineSegment as { addresses: string[] }).addresses[0]!;
+      return { outcomes: { [address]: 'succeeded' }, diagnostics: [] };
+    });
+    const applied = await applyDnsPlan(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: saved.planRunId, confirmActions: saved.confirmActions });
+    expect(applied).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(verified).toEqual(['example.com', 'www.example.com', 'env.example.com']);
+    expect(executedDomains).toEqual(['example.com', 'www.example.com', 'env.example.com']);
+
+    const secondSaved = persistDnsPlanBatch(f.ctx, { project: f.project, environment: f.environment, environmentName: 'production', specRevision: 1,
+      entries: entries.map(({ prepared, source }) => ({ prepared, source })) });
+    if ('blocked' in secondSaved) throw Error(secondSaved.blocked.join(' '));
+    verified.length = 0;
+    executedDomains.length = 0;
+    vi.spyOn(cloudDomain, 'verifyCloudDomainDns').mockImplementation(async (_ctx, _params, descriptor) => {
+      verified.push(descriptor.domain);
+      return descriptor.domain === 'www.example.com' ? 'www.example.com changed after review' : undefined;
+    });
+    const partial = await applyDnsPlan(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: secondSaved.planRunId, confirmActions: secondSaved.confirmActions });
+    expect(partial).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(verified).toEqual(['example.com', 'www.example.com']);
+    expect(executedDomains).toEqual(['example.com']);
+    if (partial.kind === 'executed') {
+      expect(partial.result.receipts.map(r => r.status)).toEqual(['succeeded', 'failed', 'aborted']);
+    }
   });
 });

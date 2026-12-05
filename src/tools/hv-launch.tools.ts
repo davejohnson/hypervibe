@@ -74,7 +74,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         case 'needs_dns':
           return commandSuccess(result, result.dns ? {
             hint: result.message, next: ['hv_spec', 'hv_launch'],
-            agentInstruction: { action: 'continue', message: 'Use hv_spec to save the returned DNS selection for this hostname. Use environment.dns for the primary hostname or update its matching domains entry, preserving the other routes. Resume hv_launch and show any traffic change for approval.' },
+            agentInstruction: { action: 'continue', message: result.hostnames?.length
+              ? 'Use one hv_spec update to save every returned hostname DNS selection in data.hostnames (environment.dns for the primary hostname and each matching domains entry), preserving all other routes. Resume hv_launch and show any traffic changes for approval.'
+              : 'Use hv_spec to save the returned DNS selection for this hostname. Use environment.dns for the primary hostname or update its matching domains entry, preserving the other routes. Resume hv_launch and show any traffic change for approval.' },
           } : { hint: result.message, next: ['hv_connections', 'hv_launch'],
             agentInstruction: { action: 'ask_user', message: result.message } });
         case 'needs_connection':

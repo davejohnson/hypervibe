@@ -960,9 +960,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if ('blocked' in planned) {
           if ('suggestedDns' in planned && planned.suggestedDns) return commandSuccess({
             status: 'needs_dns', environment: environmentName, hostname: 'suggestedDnsHostname' in planned ? planned.suggestedDnsHostname : specResult.spec.environments[environmentName]?.domain, suggestedDns: planned.suggestedDns,
+            ...('suggestedDnsEntries' in planned && planned.suggestedDnsEntries ? { hostnames: planned.suggestedDnsEntries } : {}),
           }, {
             hint: planned.blocked.join(' '), next: ['hv_spec', 'hv_plan'],
-            agentInstruction: { action: 'continue', message: 'Use hv_spec to save suggestedDns for the returned hostname, preserving all other routes. Run hv_plan again and show the exact traffic change for separate approval.' },
+            agentInstruction: { action: 'continue', message: 'suggestedDnsEntries' in planned && planned.suggestedDnsEntries
+              ? 'Use one hv_spec update to save every returned hostname DNS selection in data.hostnames, preserving all other routes. Run hv_plan again and show the exact traffic changes for separate approval.'
+              : 'Use hv_spec to save suggestedDns for the returned hostname, preserving all other routes. Run hv_plan again and show the exact traffic change for separate approval.' },
           });
           return commandError('VALIDATION', 'The infrastructure plan is blocked.', {
             details: { blocked: planned.blocked },

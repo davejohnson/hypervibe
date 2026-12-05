@@ -28,7 +28,13 @@ export interface EngineReleaseParams {
   /** Immutable application commit verified at the production command boundary. */
   reviewedCommit?: string;
 }
-export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[]; suggestedDns?: DnsSpec; suggestedDnsHostname?: string };
+export type EnginePlanOutcome = InfrastructurePlanResult | {
+  blocked: string[];
+  missingOutsideKeys?: string[];
+  suggestedDns?: DnsSpec;
+  suggestedDnsHostname?: string;
+  suggestedDnsEntries?: Array<{ hostname: string; dns: DnsSpec }>;
+};
 export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string };
 export type EngineReleaseOutcome =
   | { results: EngineReleaseResult[]; applyRunId: string; source?: { kind: string; revision: string; commitSha?: string; uncommittedChangesExcluded?: boolean } }

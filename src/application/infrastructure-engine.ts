@@ -121,7 +121,7 @@ import {
 } from './infrastructure-engine-domain.js';
 import { getDnsBindingIdentity, getDnsBindingSelection, gcpDomainDnsOwner, ownedGcpDnsDomains, onlyGoogleProofRemains, hasOwnedDnsRecords, prepareDnsEnginePlan } from './dns-engine.js';
 import { planRegistrarStage, applyRegistrarStage } from './registrar-stage.js';
-import { persistDnsPlanRun } from './dns-hosting.js';
+import { persistDnsPlanBatch, persistDnsPlanRun, type PreparedDnsEntry } from './dns-hosting.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
 import { verifyGcpDomainEngineOwnership } from './gcp-domain-ownership.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
@@ -1491,6 +1491,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     addressNames.add(address);
   }
   const proofOwners = new Map<string, string>();
+  const pendingDesiredDns: PreparedDnsEntry[] = [];
   for (const { domain, dns, service } of desiredDomains) {
     if (!dns || !service) return { blocked: [`Select the DNS provider, exact zone and public web service for ${domain}.`] };
     nativeDomains.push({ domain, service });
@@ -1535,19 +1536,32 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
         ...(actions.retainedAlias && actions.mapping && { adoptOnly: { mode: 'plan', providerDomainId: actions.mapping.uid,
           retainedAliasId: actions.retainedAlias.id } }) });
       if (prepared.blocked) return { blocked: prepared.blocked };
-      if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
-        specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
-          gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
-          sourceFingerprint: actions.sourceFingerprint,
-          ...(actions.retainedAlias && { retainedAlias: actions.retainedAlias }),
-          ...(replacing && 'review' in replacing && replacing.review?.hostname === domain && { forwarded: replacing.review.recordId }), remove: false } }), customDomains, primary);
+      if (!prepared.ready) {
+        pendingDesiredDns.push({
+          prepared,
+          source: { kind: 'gcp-domain', environmentName, domain,
+            gcpProjectId: context.gcpProjectId, region: context.region, serviceName,
+            sourceFingerprint: actions.sourceFingerprint,
+            ...(actions.retainedAlias && { retainedAlias: actions.retainedAlias }),
+            ...(replacing && 'review' in replacing && replacing.review?.hostname === domain && { forwarded: replacing.review.recordId }), remove: false },
+        });
+        continue;
+      }
       if (actions.serving) readiness.status = 'serving';
     }
+  }
+  if (pendingDesiredDns.length) {
+    const saved = pendingDesiredDns.length === 1
+      ? persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName, specRevision: params.specRevision,
+        prepared: pendingDesiredDns[0]!.prepared, source: pendingDesiredDns[0]!.source })
+      : persistDnsPlanBatch(ctx, { project, environment: context.environment, environmentName, specRevision: params.specRevision, entries: pendingDesiredDns });
+    return withDomainReadiness(saved, customDomains, primary);
   }
   const unfinished = unfinishedDomainRemovals(context.environment.id);
   const retiredDomains = [...new Set([...(engineBinding.domains ?? []), ...ownedGcpDnsDomains(context.environment), ...unfinished])]
     .filter(domain => !domainPlans.has(domain)).sort();
   const cancelledDomainProofs: Record<string, { zoneFingerprint: string; connectionId: string }> = {};
+  const pendingRetiredDns: PreparedDnsEntry[] = [];
   for (const domain of retiredDomains) {
     const owner = ownerFor(domain);
     const proofName = dnsZoneScopeForDomain(domain);
@@ -1579,10 +1593,21 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const prepared = await prepareDnsEnginePlan({ ctx, project, environment: context.environment, environmentSpec: environmentSpec!,
       owner, domain, records: [], remove: true, ...(keepProof ? { retainExistingTypes: ['TXT'] as const } : {}) });
     if (prepared.blocked) return { blocked: prepared.blocked };
-    if (!prepared.ready) return withDomainReadiness(persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName,
-      specRevision: params.specRevision, prepared, source: { kind: 'gcp-domain', environmentName, domain,
-        gcpProjectId: context.gcpProjectId, region: context.region,
-        sourceFingerprint: mapping.state === 'present' ? mapping.sourceFingerprint : 'absent', remove: true } }), customDomains, primary);
+    if (!prepared.ready) {
+      pendingRetiredDns.push({
+        prepared,
+        source: { kind: 'gcp-domain', environmentName, domain,
+          gcpProjectId: context.gcpProjectId, region: context.region,
+          sourceFingerprint: mapping.state === 'present' ? mapping.sourceFingerprint : 'absent', remove: true },
+      });
+    }
+  }
+  if (pendingRetiredDns.length) {
+    const saved = pendingRetiredDns.length === 1
+      ? persistDnsPlanRun(ctx, { project, environment: context.environment, environmentName, specRevision: params.specRevision,
+        prepared: pendingRetiredDns[0]!.prepared, source: pendingRetiredDns[0]!.source })
+      : persistDnsPlanBatch(ctx, { project, environment: context.environment, environmentName, specRevision: params.specRevision, entries: pendingRetiredDns });
+    return withDomainReadiness(saved, customDomains, primary);
   }
 
   const engine = await openTofuEngine();

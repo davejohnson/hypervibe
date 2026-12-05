@@ -30,6 +30,7 @@ import * as setup from '../../domain/services/gcp-project-setup.service.js';
 import * as ciAccess from '../infrastructure-engine-ci.js';
 import * as repository from '../local-repository.js';
 import * as github from '../../domain/services/github-ops.service.js';
+import * as dnsDiscovery from '../../adapters/dns-observation/discover-zone.js';
 import * as dnsHosting from '../dns-hosting.js';
 import * as engineSecrets from '../engine-secrets.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
@@ -602,6 +603,38 @@ describe('launch exact saved-plan approval', () => {
     expect(sourceApply).toHaveBeenCalledWith({ project: f.project.id, planId: saved.id, confirmActions: [action.id] });
     expect(sourceApply.mock.invocationCallOrder[0]).toBeLessThan(sourcePlan.mock.invocationCallOrder[0]!);
     expect(f.apply).not.toHaveBeenCalled();
+  });
+
+  it('batches DNS zone discovery across multiple hostnames in one needs_dns response', async () => {
+    const f = fixture();
+    const spec = projectSpecSchema.parse({
+      version: 1, project: f.project.name, environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
+          services: { web: {} },
+          domain: 'example.com',
+          domains: [{ domain: 'www.example.com' }, { domain: 'env.example.com' }],
+        },
+      },
+    });
+    new ProjectSpecRepository().insert(f.project.id, 2, spec);
+    const zone = { provider: 'cloudflare' as const, zone: { id: 'a'.repeat(32), name: 'example.com', accountId: 'b'.repeat(32) } };
+    const discover = vi.spyOn(dnsDiscovery, 'discoverDnsZone').mockResolvedValue({ dns: zone });
+    const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
+    expect(result, JSON.stringify(result)).toMatchObject({
+      ok: true,
+      data: {
+        status: 'needs_dns',
+        hostname: 'example.com',
+        dns: zone,
+        hostnames: [
+          { hostname: 'example.com', dns: zone },
+          { hostname: 'www.example.com', dns: zone },
+          { hostname: 'env.example.com', dns: zone },
+        ],
+      },
+    });
+    expect(discover).toHaveBeenCalledTimes(3);
   });
 
 });

@@ -170,4 +170,57 @@ describe('DNS zone authority is serialized across application projects', () => {
     expect(result.success).toBe(false); expect(result.applyRunId).toBeUndefined();
     expect(handler).not.toHaveBeenCalled(); expect(segmentHandler).not.toHaveBeenCalled();
   });
+
+  it('locks every DNS zone covered by a batched dns-engine plan and rejects malformed batches', async () => {
+    const projectId = new ProjectRepository().create({ name: 'batched-app' }).id;
+    const environmentId = new EnvironmentRepository().create({ projectId, name: 'prod' }).id;
+    const makeEntry = (label: string, zone: DnsZoneIdentity, owner: string, domain: string) => {
+      const segment = { id: `opentofu:batch-${label}`, engine: 'opentofu' as const, planDigest: `digest-${label}`, configurationDigest: `cfg-${label}`, engineVersion: '1.13.9', providerVersions: {} };
+      const address = zone.provider === 'cloudflare' ? `cloudflare_dns_record.${label}` : `aws_route53_record.${label}`;
+      return {
+        action: { id: `dns:${address}`, type: 'update' as const, resource: { kind: 'domain' as const, name: `${domain}. CNAME`, provider: `dns-${zone.provider}` },
+          verified: true, requiresConfirm: true, reason: `Update ${domain}`, metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: [address] } } },
+        entry: { descriptor: { version: 1 as const, planId: `batch-${label}`, segment,
+          state: { provider: `dns-${zone.provider}` as const, projectId, environmentId: `${environmentId}--${owner}`, partition: 'environment' as const },
+          zone, owner, domain, connectionId: `conn-${label}`, zoneFingerprint: `fp-${label}`, payloadEncrypted: `cipher-${label}` } },
+        address,
+      };
+    };
+    const first = makeEntry('one', cfZone, 'aws-domain-1', 'example.com');
+    const second = makeEntry('two', awsZone, 'aws-domain-2', 'www.example.org');
+    const batchRunId = new RunRepository().create({ projectId, environmentId, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'dns-engine', environmentName: 'prod', specRevision: 1, observedFingerprint: null,
+      actions: [first.action, second.action], dns: { entries: [first.entry, second.entry] },
+    } }).id;
+    expect(new ConvergeExecutor().loadPlan(batchRunId)).not.toHaveProperty('error');
+    const competingSecondZone = plan('other-aws-writer', awsZone);
+    let release!: () => void; const gate = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
+    const running = new ConvergeExecutor().execute({ planRunId: batchRunId, currentSpecRevision: 1,
+      confirmActions: [first.action.id, second.action.id], handler: vi.fn(),
+      segmentHandler: async (segment) => {
+        if (segment.id === first.entry.descriptor.segment.id) { entered(); await gate; return { outcomes: { [first.address]: 'succeeded' }, diagnostics: [] }; }
+        return { outcomes: { [second.address]: 'succeeded' }, diagnostics: [] };
+      } });
+    await started;
+    const blockedHandler = vi.fn();
+    try {
+      const blocked = await new ConvergeExecutor().execute({ planRunId: competingSecondZone.planRunId, currentSpecRevision: 1,
+        confirmActions: [competingSecondZone.actionId], handler: vi.fn(), segmentHandler: blockedHandler });
+      expect(blocked).toMatchObject({ success: false, conflict: { kind: 'resource_in_progress' }, receipts: [] });
+      expect(blockedHandler).not.toHaveBeenCalled();
+    } finally { release(); expect((await running).success).toBe(true); }
+
+    const duplicateDomain = new RunRepository().create({ projectId, environmentId, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'dns-engine', environmentName: 'prod', specRevision: 1, observedFingerprint: null,
+      actions: [first.action, second.action], dns: { entries: [first.entry, { ...second.entry, descriptor: { ...second.entry.descriptor, domain: 'example.com' } }] },
+    } }).id;
+    expect(new ConvergeExecutor().loadPlan(duplicateDomain)).toHaveProperty('error');
+
+    const unreferencedEntry = new RunRepository().create({ projectId, environmentId, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'dns-engine', environmentName: 'prod', specRevision: 1, observedFingerprint: null,
+      actions: [first.action], dns: { entries: [first.entry, second.entry] },
+    } }).id;
+    expect(new ConvergeExecutor().loadPlan(unreferencedEntry)).toHaveProperty('error');
+  });
 });
