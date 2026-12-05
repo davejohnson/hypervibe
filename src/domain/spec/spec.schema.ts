@@ -1054,6 +1054,8 @@ const matchSigningSecretNames = [
 ];
 
 export const iosReleaseSpecSchema = z.object({
+  /** A different environment can host the released backend while this environment retains its mobile identity and signing credentials. */
+  serverEnvironment: z.string().regex(/^[A-Za-z0-9_-]+$/).optional(),
   /** Server services whose successful deployment evidence gates this mobile release. */
   services: z.array(z.string().min(1)).min(1),
   trigger: z.enum(['manual', 'after-server-deploy']).default('after-server-deploy'),
@@ -2024,7 +2026,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.ios?.release) {
     for (const [index, serviceName] of environment.ios.release.services.entries()) {
-      if (!environment.services[serviceName]) {
+      if (!environment.ios.release.serverEnvironment && !environment.services[serviceName]) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `iOS release gate targets unknown service "${serviceName}"`,
@@ -2501,6 +2503,19 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       if (!spec.runtime) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'API compatibility checks require an explicit project runtime', path: ['runtime'] });
     }
     const release = environment.ios?.release;
+    if (release?.serverEnvironment) {
+      const server = spec.environments[release.serverEnvironment];
+      if (environment.hosting.provider !== 'railway' || release.serverEnvironment === environmentName || server?.hosting.provider !== 'cloudrun'
+        || server.deploy?.strategy !== 'branch' || server.deploy.trigger === 'native'
+        || release.services.some(service => !Object.hasOwn(server.services, service))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'ios', 'release', 'serverEnvironment'],
+          message: 'Choose a different Google Cloud environment with a managed branch workflow and the listed server services.' });
+      }
+    }
+    if (release?.serverEnvironment && release.promoteFrom) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'ios', 'release', 'promoteFrom'],
+        message: 'Cloud Run release evidence can gate a TestFlight build. Promoting an existing mobile build needs the established App Store release evidence.' });
+    }
     if (!release?.promoteFrom) continue;
     const source = spec.environments[release.promoteFrom]?.ios;
     const issue = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: ['environments', environmentName, 'ios', 'release', 'promoteFrom'] });

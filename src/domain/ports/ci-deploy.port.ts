@@ -30,8 +30,16 @@ export interface BranchDeployReleaseTarget {
   resources: BranchDeployReleaseResource[];
 }
 
+export interface CloudRunIosReleaseSource {
+  environment: string;
+  branch: string;
+  workflowFingerprints: string[];
+  resources: Array<{ service: string; serviceId: string; resourceUid: string; imageRepository: string }>;
+}
+
 export interface BranchDeployTarget {
   environmentName: string;
+  cloudRunIosRelease?: CloudRunIosReleaseSource;
   api?: ApiReleaseSpec;
   kind: BranchDeployEnvironmentKind;
   branch: string;

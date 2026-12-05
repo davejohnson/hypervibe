@@ -343,6 +343,9 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
   if (!target?.ios?.release || target.ios.bundleId !== input.appIdentifier) invalid('The target environment does not declare this iOS release.');
   const sourceEnvironment = target.ios.release.promoteFrom ?? input.environment;
   const source = desired.environments[sourceEnvironment];
+  if (target.ios.release.serverEnvironment || source?.ios?.release?.serverEnvironment) {
+    return commandError('UNSUPPORTED', 'Cloud Run server evidence supports TestFlight. App Store review submission requires the existing managed server evidence contract.');
+  }
   const platform = input.platform ?? target.ios.platform;
   if (!source?.ios?.release || source.ios.bundleId !== input.appIdentifier || source.ios.platform !== platform || target.ios.platform !== platform) {
     invalid('Source and target must declare the same app bundle and platform.');
