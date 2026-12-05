@@ -2476,20 +2476,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         message: 'Scheduled runtime observation (runtimeObservation) was removed. Use alarms: true for native cloud alarms and dashboards read on demand by hv_status, and delete any .github/workflows/hypervibe-observe-*.yml workflow files.' });
     }
   }
-  for (const [key, slot] of Object.entries(spec.secrets)) for (const [index, check] of (slot.credential?.verification ?? []).entries()) {
-    if (!spec.environments[check.environment]?.services[check.service]) ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['secrets', key, 'credential', 'verification', index], message: 'Credential operation checks must target a declared environment and service.' });
-    if (check.kind === 'http-receipt' && check.receiptService && !spec.environments[check.environment]?.services[check.receiptService]) ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['secrets', key, 'credential', 'verification', index, 'receiptService'], message: 'The receipt service must be declared in the checked consumer environment.' });
-    if (check.kind === 'environment-task') {
-      const task = spec.github?.actions[check.task];
-      if (task?.kind !== 'environment-task' || !task.enabled || task.environment !== check.environment || task.service !== check.service
-        || task.inputs[check.operationIdInput]?.type !== 'string' || !task.receiptPrefix || Object.keys(check.requiredCounts).some(name => !task.receiptCountKeys.includes(name))) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['secrets', key, 'credential', 'verification', index],
-          message: 'Credential verification must reference an enabled declared task with matching service, reviewed operation-ID input and numeric receipt counts.' });
-      }
-    }
-  }
   for (const [id, automation] of Object.entries(spec.github?.actions ?? {})) {
     if (automation.kind !== 'environment-task') continue;
     const target = Object.hasOwn(spec.environments, automation.environment)

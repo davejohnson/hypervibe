@@ -73,9 +73,8 @@ function accepted(f: ReturnType<typeof fixture>, options: { failed?: boolean; pe
 }
 const delegated = { ownership: 'delegated', principal: 'application-owner', environments: ['production'] };
 const operationId = '22222222-2222-4222-8222-222222222222';
-function acceptedRole(options: { pendingWrite?: boolean; pendingRollout?: boolean; coverage?: 'instances' | 'traffic'; verification?: boolean; secondConsumer?: boolean } = {}) {
-  const descriptor = { role: 'document-extraction', kind: 'anthropic', label: 'Document extraction', purpose: 'Extract an invoice', source: 'env:ANTHROPIC_INPUT',
-    ...(options.verification ? { verification: [{ kind: 'http-receipt', environment: 'production', service: 'web', path: '/operation-receipt', requiredCounts: { invoiceExtracted: 1 } }] } : {}) };
+function acceptedRole(options: { pendingWrite?: boolean; pendingRollout?: boolean; coverage?: 'instances' | 'traffic'; secondConsumer?: boolean } = {}) {
+  const descriptor = { role: 'document-extraction', kind: 'anthropic', label: 'Document extraction', purpose: 'Extract an invoice', source: 'env:ANTHROPIC_INPUT' };
   const f = fixture({ ANTHROPIC_API_KEY: { ...delegated, credential: descriptor } }, options.secondConsumer ? {
     environments: { production: { hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } } } },
   } : {});
@@ -277,19 +276,15 @@ describe('read-only credential inventory', () => {
     expect(role.nextAction).not.toMatch(/intent="rotate"|explicit replacement/);
   });
 
-  it.each([false, true])('guides a deployed accepted role to meaningful application verification; declared=%s', async verification => {
-    const f = acceptedRole({ verification });
-    const role = (await f.read()).data.roles.find((entry: any) => entry.id === 'role:document-extraction');
-    expect(role.consumers[0].activation).toMatchObject({ state: 'replacement-deployed', allInstances: 'confirmed' });
-    expect(role.applicationOperation.state).toBe('unknown');
-    expect(role.nextAction).toContain('hv_health');
-    expect(role.nextAction).toContain('credential="document-extraction"');
-    if (!verification) expect(role.nextAction).toMatch(/hv_spec.*meaningful|meaningful.*hv_spec/);
-    expect(role.nextAction).not.toContain('intent="rotate"');
+  it('rejects removed credential.verification with clear upgrade guidance', () => {
+    expect(() => fixture({ ANTHROPIC_API_KEY: { ...delegated, credential: {
+      role: 'document-extraction', kind: 'anthropic', label: 'Document extraction', purpose: 'Extract an invoice', source: 'env:ANTHROPIC_INPUT',
+      verification: [{ kind: 'http-receipt', environment: 'production', service: 'web', path: '/operation-receipt', requiredCounts: { invoiceExtracted: 1 } }],
+    } } })).toThrow(/Credential operation-receipt verification.*removed/);
   });
 
   it('keeps revocation pending when only current traffic is covered', async () => {
-    const f = acceptedRole({ verification: true, coverage: 'traffic' });
+    const f = acceptedRole({ coverage: 'traffic' });
     const role = (await f.read()).data.roles.find((entry: any) => entry.id === 'role:document-extraction');
     expect(role.consumers[0].activation.allInstances).toBe('unknown');
     expect(role.consumers[0].activation.state).toBe('pending');
@@ -300,7 +295,7 @@ describe('read-only credential inventory', () => {
   });
 
   it('inspects an unconfirmed second consumer before treating one deployed consumer as completion', async () => {
-    const f = acceptedRole({ verification: true, secondConsumer: true });
+    const f = acceptedRole({ secondConsumer: true });
     const role = (await f.read()).data.roles.find((entry: any) => entry.id === 'role:document-extraction');
     expect(role.consumers.map((consumer: any) => consumer.activation.state)).toEqual(['replacement-deployed', 'unknown']);
     expect(role.nextAction).toContain('hv_status');

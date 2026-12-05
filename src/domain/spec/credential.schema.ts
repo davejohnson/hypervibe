@@ -7,23 +7,6 @@ export const credentialSourceSchema = z.string().max(2048).refine(value =>
     || !/[\s?]/.test(value) && parseSecretRef(value) !== null,
   'Use a local or secret-manager reference, never a value or URL containing credentials.');
 
-const verificationFields = {
-  environment: z.string().min(1), service: z.string().min(1),
-  requiredCounts: z.record(z.string().regex(/^[a-z][A-Za-z0-9_]{0,63}$/), z.number().int().positive())
-    .refine(value => Object.keys(value).length > 0 && Object.keys(value).length <= 16, 'Declare one to sixteen business-operation counts.'),
-  maxAgeSeconds: z.number().int().min(1).max(86400).default(900),
-};
-export const credentialVerificationSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('http-receipt'), ...verificationFields,
-    receiptService: z.string().min(1).optional().describe('Optional bound web service exposing receipts for this worker or cron consumer.'),
-    path: z.string().max(1024).regex(/^\/[A-Za-z0-9/_.-]+$/).refine(value => !value.split('/').includes('..'), 'Use an app-local receipt path without query parameters.'),
-  }).strict(),
-  z.object({ kind: z.literal('environment-task'), ...verificationFields, task: z.string().regex(/^[a-z0-9-]+$/),
-    operationIdInput: z.string().regex(/^[a-z][a-z0-9_]*$/),
-  }).strict(),
-]);
-export type CredentialVerification = z.infer<typeof credentialVerificationSchema>;
-
 export const credentialTrackingSchema = z.object({
   role: z.string().regex(/^[a-z][a-z0-9-]{0,79}$/),
   label: z.string().min(1).max(160),
@@ -33,7 +16,8 @@ export const credentialTrackingSchema = z.object({
   database: z.unknown().optional(),
   rotationGeneration: z.number().int().positive().optional(),
   runtimeConsumers: z.array(z.object({ environment: z.string().min(1), service: z.string().min(1), variable: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), format: z.enum(['value', 'database-url']).optional() }).strict()).min(1).optional(),
-  verification: z.array(credentialVerificationSchema).min(1).max(32).optional().describe('Read an existing application operation receipt, or verify a separately approved declared environment task. Neither runs a business operation during inventory.'),
+  /** Removed: credential operation-receipt verification. */
+  verification: z.unknown().optional(),
   kind: z.enum(['opaque', 'session-signing', 'github-package-read', 'github-api-management', 'anthropic', 'sendgrid', 'stripe', 'stripe-webhook', 'database-password']),
   stripeWebhook: z.object({
     environment: z.string().min(1),
@@ -54,6 +38,13 @@ export const credentialTrackingSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: [credential.database !== undefined ? 'database' : 'kind'],
       message: 'Legacy database-password credential rotation was removed. On GCP, AWS, and Azure, increment database.passwordGeneration in hv_spec to rotate the database password through OpenTofu.',
+    });
+  }
+  if (credential.verification !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['verification'],
+      message: 'Credential operation-receipt verification (credential.verification / hv_health credential=...) was removed. Remove verification from secrets.*.credential in hv_spec and verify your app normally with hv_health and hv_logs.',
     });
   }
 });

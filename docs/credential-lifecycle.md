@@ -24,9 +24,6 @@ It is not a second credential store or an imperative sync command.
 5. Select the managed definition with `hv_ci_status`, dispatch with
    `hv_ci_trigger`, and inspect `hv_status`, `hv_health`, and inventory. Partial
    credential synchronization blocks lifecycle mutations and CI dispatch.
-   Verify a declared business operation with `hv_health credential="application-api"`;
-   see [application operation verification](credential-operation-verification.md)
-   for HTTP receipts and existing approved environment tasks.
 
 For example, a partial `hv_spec` patch can contain:
 
