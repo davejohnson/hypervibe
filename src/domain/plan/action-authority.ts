@@ -1,10 +1,9 @@
 import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
 import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
-import { databaseCredentialAliasesActionSchema, DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
 import { INBOUND_SIGNING_KEY_OPERATION } from '../services/email-inbound-signing.service.js';
-import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
+import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
 import { EMAIL_SIGNING_OPERATIONS } from '../services/email-signing.service.js';
@@ -70,10 +69,7 @@ import {
 export type PlanMutationCapability =
   | 'database.source-version'
   | 'credential.lifecycle.update'
-  | 'database.credential-aliases.repair'
   | 'database.scope.bind'
-  | 'database.provision.recover'
-  | 'database.provision.candidate.bind'
   | 'api.policy.accept'
   | 'hosting.volume.mutate'
   | 'hosting.environment.ensure'
@@ -417,19 +413,8 @@ export function resolvePlanActionAuthority(
     return null;
   }
 
-  if (action.metadata?.operation === DATABASE_CREDENTIAL_ALIASES_OPERATION) {
-    return databaseCredentialAliasesActionSchema.safeParse(action).success
-      ? authority(action, 'database.credential-aliases.repair') : null;
-  }
-
   if (action.metadata?.operation === DATABASE_SCOPE_BIND_OPERATION) {
     return isDatabaseScopeBindingAction(action) ? authority(action, 'database.scope.bind') : null;
-  }
-  if (action.metadata?.operation === DATABASE_PROVISION_RECOVERY_OPERATION) {
-    return isDatabaseProvisionRecoveryAction(action) ? authority(action, 'database.provision.recover') : null;
-  }
-  if (action.metadata?.operation === DATABASE_PROVISION_CANDIDATE_OPERATION) {
-    return isDatabaseProvisionRecoveryAction(action) ? authority(action, 'database.provision.candidate.bind') : null;
   }
 
   if (

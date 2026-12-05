@@ -231,10 +231,10 @@ confirmed-absent target instance through its reviewed action; do not duplicate
 it or adopt a data instance by name.
 
 Database creation uses the official PostgreSQL template and verifies exact
-service, environment, image, volume and credential-reference evidence. Unknown
+service, environment, image and volume evidence. Unknown
 creation outcomes retain recovery identity and block another create. Missing or
 ambiguous persistence must never trigger replacement, restart or an empty-volume
-repair. See [database provisioning recovery](../database-provision-recovery.md).
+repair.
 
 Railway can detach a datastore volume when its service is deleted. A reviewed
 PostgreSQL or Redis teardown can resume using the bound volume ID after verifying

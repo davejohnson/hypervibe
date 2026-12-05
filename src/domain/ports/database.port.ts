@@ -206,8 +206,6 @@ export interface DatabaseBindings {
  */
 export interface IDatabaseAdapter {
   readonly name: string;
-  readonly credentialAliases?: import('./database-credential-aliases.port.js').IDatabaseCredentialAliases;
-  readonly provisionRecovery?: import('./database-provision-recovery.port.js').IDatabaseProvisionRecovery;
 
   /** Optional read-only provider recovery source identity; absence means unsupported. */
   observeRecoverySource?(

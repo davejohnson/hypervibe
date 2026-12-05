@@ -95,13 +95,6 @@ describe('Railway database import runtime reference contract', () => {
         expect(buildDatabaseEnvVarsFromComponent(component).envVars).toEqual({
           DATABASE_URL: '${{Postgres.DATABASE_URL}}', DIRECT_URL: '${{Postgres.' + direct + '}}',
         });
-        // The imported identity must immediately satisfy the existing exact
-        // scope credential observer; no partial-scope repair or adoption is implied.
-        const aliases = await wire.adapter.railwayCredentialAliases.inspect({ component, environment: env });
-        expect(aliases.target).toEqual({ provider: 'railway', resourceId: 'database-service',
-          providerScope: { projectId, environmentId } });
-        expect(aliases.checkedNames).toContain('PGPASSWORD');
-        expect(aliases.checkedNames).toContain(direct);
         expect(JSON.stringify(component.bindings)).not.toContain(secret);
       }
       expect(JSON.stringify(response)).not.toContain(secret);

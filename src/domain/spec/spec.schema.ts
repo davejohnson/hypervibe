@@ -290,8 +290,8 @@ export const databaseSpecSchema = z.object({
    */
   seedCommand: z.string().min(1).optional(),
   resilience: databaseResilienceSchema.optional(),
-  /** Keep provider-managed connection aliases tied to its existing issuer password. */
-  credentialAliases: z.object({ mode: z.literal('issuer-references') }).strict().optional(),
+  /** Removed: accepted transiently so spec validation emits an upgrade message. */
+  credentialAliases: z.unknown().optional(),
   /** Removed: accepted transiently so spec validation emits an upgrade message. */
   freshInitialization: z.unknown().optional(),
   /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
@@ -1877,6 +1877,10 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (environment.database?.freshInitialization !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization'],
       message: 'database.freshInitialization has been removed. To initialize or replace a database, provision a fresh database or use database.releaseCommand / hv_migrate.' });
+  }
+  if (environment.database?.credentialAliases !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
+      message: 'database.credentialAliases has been removed along with legacy non-engine database-password rotation. Remove database.credentialAliases from hv_spec; on GCP, AWS, and Azure, increment database.passwordGeneration to rotate passwords via OpenTofu.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });

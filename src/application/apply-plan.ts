@@ -6,7 +6,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { applyCredentialLifecycle, pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
 import { applyRepositoryVariable, isRepositoryVariableAction, pendingRepositoryVariableEnvironment, repositoryVariablesEnvironment } from '../domain/services/repository-variables.service.js';
-import { applyDatabaseCredentialAliases, verifyDatabaseCredentialAliases } from '../domain/services/database-credential-aliases.service.js';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
 import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
@@ -995,12 +994,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };
   }
-  const pendingDatabaseAliases = environment ? ctx.repos.components.findByEnvironmentId(environment.id)
-    .some(component => component.bindings.credentialAliasRepair !== undefined) : false;
-  if (pendingDatabaseAliases && planScope !== 'database-credential-aliases') {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'A database reference repair needs readback verification. Recover its isolated plan before other mutations.' }] };
-  }
   if (planScope === 'credentials') {
     if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'Credential plans require the exact existing environment and cannot bootstrap.' }] };
     const result = await applyCredentialLifecycle(ctx, { project: projectForPreflight, spec, specRevision: params.specRevision, planId, confirmActions: params.confirmActions });
@@ -1065,22 +1058,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       handler: action => applyMigrationSourceVersion(ctx, { project, spec, source: environment, targetName: reviewed.data.metadata.targetEnvironment }, planId, action) });
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
-  if (planScope === 'database-credential-aliases') {
-    if (loaded.document.databaseCredentialAliasesReady !== true || !environment || loaded.run.projectId !== project.id
-      || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Credential alias repair requires its ready plan and exact existing environment; it cannot deploy.' }] };
-    }
-    if (!loaded.document.actions.length && !await verifyDatabaseCredentialAliases({ project: projectForPreflight,
-      spec: envSpec, environmentName: envName, metadata: loaded.document.databaseCredentialAliasesVerification })) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Database reference configuration changed or could not be verified. Re-plan; no repair was attempted.' }] };
-    }
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
-      handler: action => applyDatabaseCredentialAliases({ project: projectForPreflight, spec: envSpec, environmentName: envName,
-        action, confirmed: new Set(params.confirmActions), encrypted: loaded.document.overrides?.databaseCredentialAliasesEncrypted }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: ['Database reference configuration is separate from SQL authentication, application use and runtime rollout.'] };
-  }
   if (secretsOnly && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
     || envSpec.deploy?.strategy !== 'branch' || envSpec.deploy.trigger !== 'ci' || params.alwaysRunBootstrap)) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
@@ -1112,7 +1089,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
     const result = await executor.execute({ planRunId: planId, confirmActions: params.confirmActions,
       currentSpecRevision: params.specRevision, handler: async action => {
-        if (!['database.scope.bind', 'database.provision.recover', 'database.provision.candidate.bind'].includes(resolvePlanActionAuthority(action)?.capability ?? '')) {
+        if (resolvePlanActionAuthority(action)?.capability !== 'database.scope.bind') {
           return { success: false, status: 'blocked', message: 'This stage can only record the reviewed existing database scope.' };
         }
         return applyDatabaseScopeBinding({ ctx, project, environmentName: envName, environmentSpec: envSpec,
