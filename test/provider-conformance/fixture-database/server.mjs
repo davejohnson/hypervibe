@@ -98,8 +98,11 @@ if (role === 'worker') {
   http.createServer(async (request, response) => {
     response.setHeader('content-type', 'application/json');
     if (request.url === '/health') {
+      const fixtureLog = request.headers['x-hypervibe-fixture-log'];
+      const marked = typeof fixtureLog === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(fixtureLog);
+      if (marked) console.log(`Hypervibe fixture log ${fixtureLog}`);
       response.statusCode = failedCandidate ? 503 : 200;
-      response.end(JSON.stringify({ ok: !failedCandidate }));
+      response.end(JSON.stringify({ ok: !failedCandidate, ...(marked && { fixtureLog }) }));
       return;
     }
     if (releaseId && request.url.split('?')[0] === '/release-proof') {
