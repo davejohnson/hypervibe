@@ -13,6 +13,9 @@ export const liveFixtureProfiles = [
   ...(['aws', 'azure'] as const).map(provider => ({ id: `${provider}-engine` as const, provider, path: 'engine-environment' as const,
     runner: 'test/provider-conformance/engine-environment.live.test.ts', capabilities: [`engine:${provider}`], release: 'local-commit' as const,
     nativeResources: provider === 'aws' ? ['vpc', 'vpc-endpoint', 'nat-gateway', 'db-cluster', 'db-instance', 'db-cluster-snapshot', 'ecs-cluster', 'ecr-repository', 's3-bucket'] : ['every resource in the project resource group'] })),
+  ...(['gcp', 'aws', 'azure'] as const).map(provider => ({ id: `${provider}-collaboration` as const, provider, path: 'collaboration' as const,
+    runner: 'test/provider-conformance/collaboration-engine.live.test.ts', capabilities: [`collaboration:${provider}`], release: 'local-commit' as const,
+    nativeResources: provider === 'gcp' ? ['run-service', 'sql-instance', 'bucket'] : provider === 'aws' ? ['ecs-cluster', 'db-cluster', 's3-bucket'] : ['every resource in the project resource group'] })),
   { id: 'railway', provider: 'railway', path: 'managed-workflow', runner: 'test/provider-conformance/provider-managed-workflow.live.test.ts',
     capabilities: ['hosting:railway', 'database:railway', 'cache:railway', 'storage:railway', 'queue:railway'], release: 'managed-ci', nativeResources: ['services', 'volumes', 'buckets'] },
 ] as const;

@@ -109,6 +109,7 @@ provider status or assert that a live run has passed.
 | `gcp-engine` | One public Cloud Run web service and its public-invoker IAM member | Committed local fixture archive through the installed Hypervibe release path; exact JSON body and `create`/`update` revision; encrypted engine-state identity projection and exact Cloud Run GET after teardown |
 | `gcp-environment` | One testing environment in a dedicated Google project: public web service, always-on worker, on-demand worker, scheduled job, a bucket and a Cloud SQL database; a second environment with its own database for part of the run | Same fixture and checks as `aws-engine` and `azure-engine`, including `hv_plan scope="teardown"`, with one difference. The database keeps a public address (#799), so the check is that no network is allowed to connect and that a connection from the test computer is refused. The fixture app leaves its test file in the bucket, so teardown has to empty the bucket before removing it. **One passing run on 2026-11-20 in us-central1 at 3fdaf2d8 (44 minutes), after a run that lost its network connection while the second environment's database was being deleted; a cleanup-only run then removed both environments with the teardown plan. An earlier run included a cache on 2026-11-20 at 18420790 (49 minutes). Cleanup of that fixture can still check its cache. A queue is not in the fixture, so queue teardown has not been run live.** |
 | `aws-engine`, `azure-engine` | One testing environment: public web service, always-on worker, on-demand worker, scheduled job, file storage and PostgreSQL database, plus whatever the project shares between testing environments (network, app environment, database cluster or server, registry) | Committed local fixture through `hv_plan` → `hv_apply` → `hv_deploy`; exact JSON body with the `create`/`update` revision, a database write from the web service, recent ones from the worker, the scheduled job and the on-demand worker, and a file written to storage and read back; the database must refuse a connection from the test computer; `hv_plan scope="teardown"`; between create and update a second environment with its own web service and database is added, must answer from its own database on the same shared server or cluster, and is removed again while the first keeps answering with no pending changes; on AWS the image has its own entrypoint and the web service starts as the image says, gains a start command, changes it and drops it, reporting each time how it was started, with no changes left to plan at the end; then everything in the dedicated account is compared with what was there before the run. **Azure: two passing runs on 2026-11-18 in West US 2, at d4cf72a0 without and at 2cdcb6a9 with storage, the scheduled job and the on-demand worker; one passing run with the second environment on 2026-11-19 at 3cec56fd, after an attempt whose two environment names were cut to the same cloud name (fixed in #773, not yet run live). AWS: one passing run with the second environment and the wider leftover inventory on 2026-11-19 in us-east-1 at 070adb62, after an attempt that mistook a restarted container's new network interface for a new resource; one passing run with the web start-command steps the same day at 048f9852 (126 minutes); before that, one passing run on 2026-11-19 in us-east-1, with the changes in b129c5a6, after seven attempts that found a zero build limit and two ordering faults.** |
+| `gcp-collaboration`, `aws-collaboration`, `azure-collaboration` | One testing environment (`hosting.managementState: "project"`): public web service and PostgreSQL database, plus the project's shared state store if created on the first run | Two separate Hypervibe data directories and checkouts sharing one Git remote: owner creates and deploys `alice-create` (writing a PostgreSQL marker UUID), commits `.hypervibe/` and pushes; teammate clones fresh, adopts via `hv_spec`, confirms noop, edits code + spec and deploys `bob-update` while preserving owner's PostgreSQL UUID, and pushes; owner's pre-teammate saved plan must be rejected as stale; owner pulls, syncs and confirms noop; teammate runs `hv_plan scope="teardown"` and independent inventory confirms every environment resource is absent while recording any retained project state store. **Implemented with offline harness and two-installation OpenTofu coverage only; not yet run live on any cloud.** |
 | `railway` | Web service, PostgreSQL, Redis, object bucket, associated volumes, PostgreSQL-backed queue wiring | Prepared repository and managed GitHub workflow, exact commit and release artifact; exact JSON revision and SQL probe; complete native project service/volume/bucket inventory before teardown and after deletion |
 
 The `gcp-engine` profile is deliberately **web-only** (`gcp-environment` is the wide one). It does not prove Cloud SQL,
@@ -321,6 +322,62 @@ in the fixture directory. Keep both and run again with
 `HYPERVIBE_LIVE_CLEANUP_ONLY=1`; it plans the teardown again and repeats the
 comparison. A `cleaned` journal with `created`, `noop`, `updated`, `absent` and
 `databaseClosed` all true is one passing run.
+
+## Two-person collaboration tests
+
+Ordinary CI runs two offline collaboration suites with no cloud credentials:
+
+- [`test/collaboration/collaboration-workflow.test.ts`](../test/collaboration/collaboration-workflow.test.ts)
+  exercises two independent Hypervibe installations (`alice` and `bob`, with
+  separate SQLite databases, encryption keys and checkouts) sharing a local bare
+  Git remote exposed under a canonical GitHub remote URL. It verifies app
+  creation, `managementState: "project"`, clone hydration, teammate spec and
+  binding updates, stale production checkout/plan rejection, Git reverts, and
+  divergent-binding conflict detection.
+- [`test/collaboration/collaboration-opentofu.test.ts`](../test/collaboration/collaboration-opentofu.test.ts)
+  (in `heavy-2`) combines that two-installation Git workflow with the real
+  pinned OpenTofu binary and a shared encrypted state file to verify create,
+  teammate clone noop, teammate addition, stale-plan rejection, and service
+  removal across installations.
+
+For live cloud proof against real remote state and two distinct cloud
+identities, select `gcp-collaboration`, `aws-collaboration` or
+`azure-collaboration`:
+
+- Prepare two separate, non-overlapping Hypervibe data directories once:
+  - `HYPERVIBE_LIVE_DATA_DIR_OWNER`: signed in with the owner/admin cloud
+    connection and containing the dedicated GitHub-linked project spec.
+  - `HYPERVIBE_LIVE_DATA_DIR_TEAMMATE`: signed in with a second cloud identity
+    holding only teammate access (GCP personal sign-in with Service Account
+    Token Creator on the deploy account; AWS personal IAM/Identity Center
+    session with `sts:AssumeRole` on the project state role; or Azure personal
+    connection with Reader on both resource groups and Entra app credential
+    ownership).
+- Provide `HYPERVIBE_LIVE_PROJECT`, a new absolute `HYPERVIBE_LIVE_FIXTURE_DIR`,
+  and `HYPERVIBE_LIVE_FIXTURE_MARKER` (with `profile` set to the selected
+  collaboration profile). By default the two checkouts sync through a local bare
+  remote inside `HYPERVIBE_LIVE_FIXTURE_DIR` under the project's GitHub remote
+  identity; set `HYPERVIBE_LIVE_GIT_REMOTE_TRANSPORT=real` to push and pull
+  against the real GitHub remote instead.
+
+```sh
+HYPERVIBE_LIVE_PROFILE=gcp-collaboration \
+HYPERVIBE_LIVE_MODE=preview \
+HYPERVIBE_LIVE_PROJECT=disposable-collab \
+HYPERVIBE_LIVE_DATA_DIR_OWNER=/absolute/owner-data \
+HYPERVIBE_LIVE_DATA_DIR_TEAMMATE=/absolute/teammate-data \
+HYPERVIBE_LIVE_FIXTURE_DIR=/absolute/collab-run \
+HYPERVIBE_LIVE_FIXTURE_MARKER=/absolute/marker.json \
+npm run test:providers:fixtures
+```
+
+Review the preview plan, then run the full authorized lifecycle with
+`HYPERVIBE_LIVE_MODE=run` and `HYPERVIBE_LIVE_AUTHORIZE_LIFECYCLE=1`. Resume an
+interrupted run with `HYPERVIBE_LIVE_CLEANUP_ONLY=1`. Teardown must leave zero
+environment resources behind; any newly created `hv-state-*` project state
+bucket is recorded explicitly in `fixture-evidence.json` under
+`retainedProjectState`. None of the three live collaboration profiles has been
+run against a live cloud account yet.
 
 ## Deliberately unhealthy web release
 
