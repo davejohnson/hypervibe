@@ -265,33 +265,17 @@ that provenance. Preserve app-scoped concurrency and the current
 [API/mobile contract](../api-mobile-releases.md); optional mobile capabilities do
 not become prerequisites for a server deployment.
 
-## Scheduled Cloud Run observations
+## Cloud Monitoring alarms
 
-An environment with Cloud Run workloads and `runtimeObservation.branch` uses
-a dedicated Google service account and Workload Identity Federation pool. The trust condition
-binds the numeric GitHub repository ID, repository name, exact collector
-workflow file, verified default branch, GitHub-hosted runner, event, and
-first run attempt. The collector assumes the account without a stored key.
-Google grants `logging.logEntries.list` at project scope, so this identity
-can read non-private log entries across that Google project. The collector
-queries logs for the applied Cloud Run workloads only. Each bound scheduled
-job grants `run.executions.list` on that job.
+Cloud Run, AWS ECS and Azure Container Apps environments with `alarms: true`
+provision native cloud dashboards and alert policies read on demand by
+`hv_status` with no scheduled GitHub Actions polling workflow.
 
-Use `hv_plan` and `hv_apply` to review and apply Google monitoring changes.
-When infrastructure changes first, run another plan after it settles. The
-monitoring plan uses the applied identities and shows the Google project
-administrator changes. `hv_launch` with `stopAfter: "infrastructure"` also
-walks through these stages. Review the selected grants, dashboard and alert
-policies, then approve the saved plan. Commit the exported workload observer
-binding and generated workflow to the default branch when prompted.
-
-Cloud Monitoring tracks dedicated Cloud SQL instance CPU, Redis memory
-utilization, Pub/Sub subscription backlog age and Cloud Storage server errors.
-On a shared Cloud SQL server, Hypervibe monitors deadlocks for the bound
-tenant database. Server-wide CPU is shared across tenants.
-A resource-only environment gets native monitoring without a GitHub identity.
-After the last workload is removed, the same review revokes collector access
-and retains applicable resource charts. Removing monitoring revokes the
-grants and removes the dashboard and alerts. Hypervibe disables and retains
-previously created accounts, pools and providers so the environment can resume
-monitoring during Google's soft-deleted-name retention period.
+On Google Cloud, use `hv_plan` and `hv_apply` (or `hv_launch` with
+`stopAfter: "infrastructure"`) to review and apply Google monitoring changes
+after infrastructure settles. Cloud Monitoring tracks services, jobs, dedicated
+Cloud SQL instance CPU, shared Cloud SQL tenant deadlocks, Redis memory
+utilization, Pub/Sub subscription backlog age and Cloud Storage server errors,
+and grants the deployment identity read-only `roles/monitoring.viewer` so
+`hv_status` can read alarm state. Turning off `alarms` removes the dashboard,
+alert policies, monitoring viewer grant, and any legacy observer resources.

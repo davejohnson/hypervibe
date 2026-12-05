@@ -638,7 +638,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);
         }
         if (newProject && !existingRepositorySpec) {
-          candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
+          candidateSpec.projectCare ??= { alarms: true, backups: true };
           if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
         }
         careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec ?? existingRepositorySpec?.spec ?? null,

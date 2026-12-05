@@ -6,17 +6,14 @@ import type { CloudDomainObservation } from './cloud-domain.js';
 export { observeAzureEngineDomain } from './azure-domain.js';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
-import { observeObserverRepository } from './observer-repository.js';
 import { workloadNameProblems } from '../domain/services/resource-names.js';
-import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
-import { monitorsEnvironment, runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { azureDatabaseCost } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
-import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
@@ -288,7 +285,6 @@ export function resolveAzureConnection(project: Project): { connection: AzureEng
 }
 
 export interface AzureEngineContext {
-  observerRepository?: ObserverRepository;
   project: Project;
   environmentName: string;
   connection: AzureEngineCredentials;
@@ -397,7 +393,7 @@ export function azureSharedLocation(spec: ProjectSpec, environments: string[], c
 
 function azureEnvironmentPlanBlockers(blockers: string[]): string[] {
   if (!blockers.some(line => /azurerm_storage_(container|account)\./.test(line))) return blockers;
-  return [...blockers, 'Removing or renaming Azure Blob storage can permanently delete files. Keep its existing name in the spec. To remove only its alerts, turn off alarms and runtimeObservation and keep the storage declaration. Full environment teardown separately previews and confirms data removal.'];
+  return [...blockers, 'Removing or renaming Azure Blob storage can permanently delete files. Keep its existing name in the spec. To remove only its alerts, turn off alarms and keep the storage declaration. Full environment teardown separately previews and confirms data removal.'];
 }
 
 /** The shared server and registry for this environment's group, sized for the environments that remain in the spec. */
@@ -442,7 +438,7 @@ function azureDatabaseTarget(environment: EnvironmentSpec, context: Pick<AzureEn
  * One environment's configuration input. Workloads are created from `image` (the last build, or the commit this apply builds);
  * `images` names a different one for single services. Azure ignores it for a workload that already exists.
  */
-export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<AzureEngineContext, 'observerRepository' | 'connection' | 'prefix' | 'shared' | 'vault'> & Partial<Pick<AzureEngineContext, 'legacyNames'>> & { environment: Pick<Environment, 'id'> & Partial<Pick<Environment, 'platformBindings'>> },
+export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<AzureEngineContext, 'connection' | 'prefix' | 'shared' | 'vault'> & Partial<Pick<AzureEngineContext, 'legacyNames'>> & { environment: Pick<Environment, 'id'> & Partial<Pick<Environment, 'platformBindings'>> },
   extra: { secretKeys: string[]; image?: string; images?: Record<string, string>; logsEnvironmentPending?: boolean }): AzureEngineInput {
   const environmentSpec = spec.environments[environmentName]!;
   const storageAccount = azureStorageAccountName({ subscriptionId: context.connection.subscriptionId, environmentId: context.environment.id, prefix: context.prefix });
@@ -462,8 +458,6 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   };
   const command = (startCommand?: string) => startCommand ? { command: ['sh', '-c', startCommand] } : {};
   const secretServices = azureSecretServices(spec, environmentName);
-  const observation = runtimeObservationIntent(spec, environmentName);
-  const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'azure');
   const database = environmentSpec.database;
   const target = azureDatabaseTarget(environmentSpec, context);
   const point = database?.restoreCopy;
@@ -483,9 +477,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     kind: 'environment', tenantId: context.connection.tenantId, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup,
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
-    ...(monitorsEnvironment(environmentSpec) ? { monitoring: { project: observation?.repository ?? spec.project, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}), ...(extra.logsEnvironmentPending ? { logsEnvironmentPending: true } : {}) } } : {}),
-    ...(observation && Object.keys(environmentSpec.services).length && context.observerRepository ? { observation: { ...observation, ...context.observerRepository, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs` } } : {}),
-    ...(previousObserverServices ? { previousObserverServices } : {}),
+    ...(monitorsEnvironment(environmentSpec) ? { monitoring: { project: spec.project, workspaceResourceId: `/subscriptions/${context.connection.subscriptionId}/resourceGroups/${context.connection.resourceGroup}/providers/Microsoft.OperationalInsights/workspaces/${context.shared.prefix}-logs`, ...(environmentSpec.database ? { postgresServerId: target.serverId } : {}), ...(extra.logsEnvironmentPending ? { logsEnvironmentPending: true } : {}) } } : {}),
     location: azureLocationFor(spec, environmentName, context.connection), prefix: context.prefix, environmentId: context.environment.id, environmentName,
     shared: { registryId: context.shared.registryId, registryLoginServer: context.shared.registryLoginServer, appsEnvironmentId: context.shared.appsEnvironmentId },
     ...(azureBinding(context.environment as Environment).buildRegistry ? { buildRegistry: azureBinding(context.environment as Environment).buildRegistry! } : {}),
@@ -760,19 +752,13 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const imageUnknown = await ensureAzureImageRecord((id, bindings) => ctx.repos.environments.updatePlatformBindings(id, bindings), context, environmentSpec.services);
   if (imageUnknown) return { blocked: [imageUnknown] };
 
-  const observerIntent = runtimeObservationIntent(spec, environmentName);
-  const needsCollector = Boolean(observerIntent && Object.keys(environmentSpec.services).length);
-  if (observerIntent && needsCollector) {
-    try { context.observerRepository = await observeObserverRepository(observerIntent); }
-    catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
-  }
   if (monitorsEnvironment(environmentSpec)) {
     const reason = await azureSetupBlock(azureMonitoringSetupReady(context.connection, fetch, context.tokens),
       'Azure monitoring namespaces need reviewed setup. Run hv_launch to register Microsoft.Portal and Microsoft.Insights.');
     if (reason) return { blocked: [reason] };
   }
-  if (engineCiIntent(spec, environmentName) || needsCollector) {
-    const reason = await azureSetupBlock(azureCiSetupReady(context.connection, fetch, needsCollector, context.tokens),
+  if (engineCiIntent(spec, environmentName)) {
+    const reason = await azureSetupBlock(azureCiSetupReady(context.connection, fetch, false, context.tokens),
       'Azure CI access needs reviewed setup. Run hv_launch (or hv_connections provider="azure" action="connect") to update access.');
     if (reason) return { blocked: [reason] };
   }
@@ -928,7 +914,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(logsEnvironmentPending ? ['The alarm for errors in the logs is created by the next plan: it reads the shared app environment, which this apply creates. Run hv_plan and hv_apply once more after this apply.'] : []),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
-  const recorded = recordPlan(project, context, params, actions, warnings, { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), initialImage: binding.image ?? null, observerRepository: context.observerRepository, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
+  const recorded = recordPlan(project, context, params, actions, warnings, { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), initialImage: binding.image ?? null, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
   return actions.every(action => action.type === 'noop') && Object.keys(domainObservations).length ? { ...recorded, domainObservations } : recorded;
 }
 
@@ -1155,7 +1141,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  type Reviewed = { databaseAliasImports?: string[]; azureDomain?: AzureDomainReview; initialImage?: string | null; observerRepository?: ObserverRepository; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
+  type Reviewed = { databaseAliasImports?: string[]; azureDomain?: AzureDomainReview; initialImage?: string | null; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
   const document = loaded.document as PlanRunDocument & { engine?: Reviewed };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
@@ -1187,14 +1173,10 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   }
   const imageBlocker = await azureWorkloadImageBlocker(ctx, context, params.spec, document.actions);
   if (imageBlocker) return { kind: 'blocked', reason: imageBlocker };
-  context.observerRepository = reviewed.observerRepository;
   clearEngineCiBinding(ctx, context.environment);
   const engine = await engineFor();
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
-  const monitored = params.spec.environments[environmentName]?.runtimeObservation;
   const services = Object.keys(params.spec.environments[environmentName]!.services);
-  const observerServices = monitored && services.length ? services : undefined;
-  let observerApplyStarted = false;
   const result = await executor.execute({
     planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
     handler: async (action) => {
@@ -1215,10 +1197,6 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
       }
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];
       const target = reviewed.shared && segment.id === `opentofu:${reviewed.shared.planId}` ? reviewed.shared : reviewed.build && segment.id === `opentofu:${reviewed.build.planId}` ? reviewed.build : { planId: reviewed.planId, state: context.state };
-      if (target.planId === reviewed.planId) {
-        beginRuntimeObserverApply(ctx, context.environment, 'azure', observerServices);
-        observerApplyStarted = true;
-      }
       // Pin placement before a reviewed server mutation so a crash before login cannot redirect its retry.
       const environmentSpec = params.spec.environments[environmentName]!;
       const binding = azureBinding(context.environment);
@@ -1245,8 +1223,6 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
     },
   });
-  // A rejected or stale apply has not changed the cloud. Keep its prior observer evidence intact.
-  if (result.applyRunId && observerServices && !observerApplyStarted) beginRuntimeObserverApply(ctx, context.environment, 'azure', observerServices);
   // This also repairs pre-diagnostics bindings on an ordinary no-op apply.
   // A teardown owns binding removal separately; never resurrect its identities.
   if (result.applyRunId && !(document.engine as { teardown?: boolean }).teardown) {
@@ -1263,16 +1239,6 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
       },
       project: (state) => projectAzureWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, location: azureLocationFor(params.spec, environmentName, context.connection) }, apps) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
-  }
-  if (result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown && observerServices) {
-    try {
-      await recordRuntimeObserver(ctx, engine, { provider: 'azure', context, spec: params.spec, environmentName, region: azureLocationFor(params.spec, environmentName, context.connection) });
-    } catch {
-      return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: 'The observer identity or its workloads could not be verified and exported. Run hv_plan and hv_apply again once the workloads exist.' } };
-    }
-  }
-  if (result.success && result.applyRunId && (!observerServices || (document.engine as { teardown?: boolean }).teardown)) {
-    clearRuntimeObserver(ctx, context.environment);
   }
   await recordEngineCiBindings(ctx, engine, { provider: 'azure', context, spec: params.spec, environmentName,
     location: azureLocationFor(params.spec, environmentName, context.connection),

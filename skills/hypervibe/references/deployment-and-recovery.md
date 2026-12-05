@@ -401,22 +401,16 @@ gone. The generated configuration and synthetic provider stages are exercised in
 CI. Live provisioning and production traffic require verification in the target
 account.
 
-## Observe an existing environment on a schedule
+## Monitor an environment with native cloud alarms
 
-When the user requests ongoing cloud runtime observation, set
-`runtimeObservation: { "branch": "<default branch>" }` on the selected
+When the user wants cloud monitoring alerts, set `alarms: true` on the selected
 Cloud Run, AWS ECS or Azure Container Apps environment through `hv_spec`.
-Use `hv_launch stopAfter="infrastructure"` to review access, plan and apply
-the observer and native monitoring resources. Plan again after a Google Cloud infrastructure change to review monitoring for its applied targets. An enrolled environment can keep its native storage, database, cache or queue monitoring after the final workload is retired. Show the plan’s coverage gaps and the cloud resource each alert measures. For environments with workloads, GitHub runs a separate
-observer every five minutes by default. Set `intervalMinutes` to 10, 15 or 30 for a lower polling frequency. Explain the runner usage, retained artifacts
-and potential cloud monitoring charges when reviewing costs.
-Commit the resulting spec, applied bindings and generated
-`.github/workflows/hypervibe-observe-<environment>.yml` to the default
-branch. Verify a subsequent scheduled report’s log and job coverage.
-Provider read failures or delayed runs can leave a monitoring gap.
-To retire it, remove the option, apply the reviewed removal and commit the
-binding and workflow changes. Use a released runner that includes the
-observer command before enrolling an application.
+Use `hv_launch stopAfter="infrastructure"` (or `hv_plan` / `hv_apply`) to
+review and apply native dashboards and alert policies. Plan again after a
+Google Cloud infrastructure change to review monitoring for its applied targets.
+`hv_status` reads alarm state on demand with no scheduled GitHub Actions cron.
+Show the plan’s coverage gaps and any cloud monitoring charges when reviewing
+costs. To retire alarms, set `alarms: false` and apply the reviewed removal.
 
 ## Diagnose, inspect, and adopt
 

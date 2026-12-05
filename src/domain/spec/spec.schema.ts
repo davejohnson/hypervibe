@@ -1725,16 +1725,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     monthlyAmount: z.number().int().positive().max(1_000_000_000),
     ownerEmail: z.email().max(254).refine(value => !/[{}]/.test(value)),
   }).strict().optional(),
-  /** A scheduled, read-only observer for this environment on the repository's default branch. */
-  runtimeObservation: z.object({
-    hostedReview: z.boolean().optional(),
-    intervalMinutes: z.union([z.literal(5), z.literal(10), z.literal(15), z.literal(30)]).optional(),
-    branch: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9._/-]*$/).refine(branch => !branch.includes('..') && !branch.endsWith('/')),
-  }).strict().optional(),
+  /** Removed: scheduled GitHub Actions runtime observation. Use `alarms: true` for native cloud alarms. */
+  runtimeObservation: z.unknown().optional(),
   /**
    * Cloud alarms and a dashboard for this environment's services, database and storage. They notify nobody: their
-   * state is read on demand by hv_status. No GitHub repository is needed, unlike runtimeObservation, which adds a
-   * scheduled job that reads the environment and includes these alarms.
+   * state is read on demand by hv_status. No GitHub repository or cron workflow is needed.
    */
   alarms: z.boolean().optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
@@ -2385,9 +2380,11 @@ export const projectSpecFieldsSchema = z.object({
   googleRoutingBudgetUsd: z.number().nonnegative().finite().optional(),
   databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
   projectCare: z.object({
-    runtimeObservation: z.boolean(),
+    alarms: z.boolean().optional(),
+    /** @deprecated Accepted for compatibility with older specs; no scheduled GitHub observer is created. */
+    runtimeObservation: z.boolean().optional(),
     backups: z.boolean(),
-    /** Retry branch discovery on the next spec write for these new environments. */
+    /** @deprecated Ignored; cleared on spec write. */
     pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
   }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
@@ -2474,10 +2471,9 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'server'],
         message: 'Per-environment server settings belong to a dedicated database on the selected provider. Configure shared servers in databaseServers.' });
     }
-    if (env.runtimeObservation && (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(environmentName)
-      || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider))) {
+    if (env.runtimeObservation !== undefined) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'runtimeObservation'],
-        message: 'Runtime monitoring requires Cloud Run, AWS or Azure and a lowercase environment name using letters, digits and hyphens.' });
+        message: 'Scheduled runtime observation (runtimeObservation) was removed. Use alarms: true for native cloud alarms and dashboards read on demand by hv_status, and delete any .github/workflows/hypervibe-observe-*.yml workflow files.' });
     }
   }
   for (const [key, slot] of Object.entries(spec.secrets)) for (const [index, check] of (slot.credential?.verification ?? []).entries()) {

@@ -545,10 +545,9 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   const existing = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
   if (!('blocked' in existing)) {
     const env = params.spec.environments[params.environmentName];
-    const observation = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
     const customDomains = !!env && environmentDomains(env).length > 0;
-    if (!observation && !env?.spendWarning && !customDomains) return undefined;
-    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, observation, Boolean(env?.spendWarning), customDomains);
+    if (!env?.spendWarning && !customDomains) return undefined;
+    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, false, Boolean(env?.spendWarning), customDomains);
     if (readiness === 'current') return undefined;
     if (typeof readiness === 'object') return { status: 'blocked', message: readiness.unknown };
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };
@@ -577,9 +576,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
     const env = params.spec.environments[params.environmentName];
     if (env?.deploy?.strategy !== 'branch' && !monitorsEnvironment(env)) return undefined;
     try {
-      const needsCollector = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
       const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection, fetch, access.tokens);
-      if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector, access.tokens))) return undefined;
+      if (setupReady && (env?.deploy?.strategy !== 'branch' || await azureCiSetupReady(access.connection, fetch, false, access.tokens))) return undefined;
     }
     catch (error) { return { status: 'blocked', message: RejectedCloudCredential.reason(error, 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.') }; }
   }
