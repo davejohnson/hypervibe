@@ -48,7 +48,6 @@ export interface PlanReport {
   hostingProvider?: 'cloudrun' | 'aws' | 'azure' | 'railway';
   siteHostname?: string;
   scope: string;
-  externalInboxMx?: 'publish' | 'recover';
   setupPurpose?: 'google-project-rename' | 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
   bucketCopy?: { storageName: string; sourceBucket: string; targetBucket: string; copyAccount: string };
   bootstrapConnection?: { scope: string; deploymentAccount: string };
@@ -249,7 +248,6 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
     ...(input.billingAccount ? { billingAccount: display(input.billingAccount) } : {}),
     ...(input.createdAt ? { createdAt: input.createdAt } : {}),
     ...(input.approval ? { approval: input.approval } : {}),
-    ...((input.externalInboxMx === 'publish' || input.externalInboxMx === 'recover') && { externalInboxMx: input.externalInboxMx }),
     ...((input.setupPurpose === 'google-project-rename' || input.setupPurpose === 'railway-transfer' || input.setupPurpose === 'railway-transfer-isolation' || input.setupPurpose === 'railway-bucket-copy')
       ? { setupPurpose: input.setupPurpose } : {}),
     ...(bucketCopy && { bucketCopy }),

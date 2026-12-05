@@ -247,7 +247,7 @@ govern ongoing backups. Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
-For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. If the Google environment declares a replacement disposable inbox, use `hv_plan scope="test-inbound-email"` there. Switch the actual test consumers and verify that a message sent through each changed workflow reaches the Google app. Other senders may still use the old mailbox. Keep its receiver available until its route has moved or been deliberately retired through a separately supported operation. Hypervibe's test inbox plan creates a new route and MX only. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
+For Railway-to-Google cutover with SendGrid Inbound Parse, show the exact receiving mailbox and its current handoff. A direct Railway callback keeps the source needed even after the web hostname forwards. Review the existing route with its security settings intact. Once a callback moves with the public hostname, include its downtime in the maintenance window and verify delivery again after cutover.
 
 At `needs_cutover_approval`, show the steps and maintenance window. After the
 user approves, pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies
@@ -371,10 +371,6 @@ retained versions and applicable encryption key usage. Personal credentials
 and the Hypervibe database stay local.
 
 ## Domains and DNS
-
-For a dedicated disposable inbox on a nonproduction Google web service, declare `inboundTestEmail` and run `hv_plan scope="test-inbound-email"` on its target environment. Review the new SendGrid callback and its Cloudflare MX separately. If creation was unconfirmed and both SendGrid reads now match, share the DNS-only browser review for the externally managed route. After browser approval, use `hv_apply useBrowserApproval=true` with its exact plan ID. Use `hv_status` for routing and an authenticated synthetic inbox test for delivery. To replace an existing receiver, use a fresh permanent hostname, obtain the new application’s synthetic delivery receipt, then remove the old test declaration. On the still-running old service, use `hv_plan scope="test-inbound-retirement"` with `replacementDelivery` to review the exact Cloudflare MX and permanent SendGrid route deletion in separate steps. Explain any unknown route security-policy association before requesting approval.
-
-When Google has confirmed teardown of the old nonproduction app and the owner wants to stop receiving its disposable test mail, use `hv_plan scope="test-inbound-retirement" intent="remove"` with that environment's old name. Apply the exact MX removal, then review removal of the SendGrid route. Use `replacementDelivery` for a handoff that must keep test mail working.
 
 Select `environment.dns` independently of hosting: Cloudflare, Google Cloud DNS,
 Amazon Route 53 or Azure DNS. Use an existing zone with its exact provider ID,

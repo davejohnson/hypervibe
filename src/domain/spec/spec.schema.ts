@@ -1768,11 +1768,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Route this hostname through its owned Cloudflare Worker to a verified service in a separate environment. */
   domainTarget: z.object({ environment: z.string().min(1), service: z.string().min(1) }).strict().optional(),
   /** Continue serving a previously forwarded hostname on its existing Cloudflare Worker. */
-  /** A dedicated new test-mail hostname using an existing environment's DNS and SendGrid authorization. */
-  inboundTestEmail: z.object({
-    hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1),
-    path: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/, 'Enter an absolute callback path without query parameters.'),
-  }).strict().optional(),
+  /** Removed disposable staging test-inbox desired state; kept only to explain removal. */
+  inboundTestEmail: z.unknown().optional(),
   edgeDomain: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1) }).strict().optional(),
   /** One-time custom-domain replacement revision. A new value plans a confirmation-gated provider delete/recreate. */
   domainRecreateRevision: z.string().min(1).max(100).optional(),
@@ -2537,20 +2534,9 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           message: 'Choose one public Cloud Run service and its DNS-only hostname in the selected zone. The hostname can have only one Google frontend.' });
       }
     }
-    if (environment.inboundTestEmail) {
-      const { hostname, service, fromEnvironment } = environment.inboundTestEmail;
-      const owner = spec.environments[fromEnvironment];
-      const web = environment.services[service];
-      const conflicts = Object.entries(spec.environments).some(([name, candidate]) =>
-        candidate.domain?.toLowerCase() === hostname || candidate.email.inbound?.hostname.toLowerCase() === hostname
-        || candidate.edgeDomain?.hostname === hostname || candidate.domains?.some(extra => extra.domain === hostname)
-        || name !== environmentName && candidate.inboundTestEmail?.hostname === hostname);
-      if (environment.production !== false || environment.hosting.provider !== 'cloudrun' || !web || web.workloadKind !== 'web'
-        || web.public === false || environmentName === fromEnvironment || conflicts
-        || owner?.domain && (owner.dns?.provider !== 'cloudflare' || !owner.email.enabled || !hostname.endsWith(`.${owner.domain.toLowerCase().replace(/\.$/, '')}`))) {
-        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
-          message: 'Choose an unused subdomain of a separate email-enabled Cloudflare domain owner and a public nonproduction Cloud Run web service.' });
-      }
+    if (environment.inboundTestEmail !== undefined) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
+        message: 'inboundTestEmail (disposable staging test inbox) is no longer managed by Hypervibe. Remove inboundTestEmail from the spec.' });
     }
     if (environment.edgeDomain) {
       const { hostname, service, fromEnvironment } = environment.edgeDomain;

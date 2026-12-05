@@ -1,8 +1,5 @@
-import { replacementDelivery as replacementDeliverySchema } from '../domain/plan/test-inbound-retirement.js';
-import { planTestInboundRetirement } from '../application/test-inbound-retirement.js';
 import { renameEnvironment } from '../application/environment-rename.js';
 import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
-import { planTestInbound, testInboundStatus } from '../application/test-inbound-email.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
@@ -763,10 +760,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       env: envField,
-      replacementDelivery: replacementDeliverySchema.optional().describe('For test-inbound-retirement only: record a successful synthetic mail delivery retrieved from the replacement application. Supply its environment, hostname, exact native callback, UTC receivedAt and nonsecret test run reference in evidence.'),
       credential: z.string().optional().describe('Declared credential role to review across all aliases and environments.'),
       intent: z.enum(['adopt', 'rotate', 'remove']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database.'),
-      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'test-inbound-email', 'test-inbound-retirement']).optional().describe('Default full. test-inbound-retirement uses replacementDelivery for a handoff or intent="remove" to discard a disposable receiver after its Google environment is torn down. test-inbound-email reviews the creation and MX for a dedicated nonproduction Google test mailbox. recaptcha reviews a Google website SCORE key and its allowed domains. recaptcha-install reviews a private read of that key pair for a separate installation approval. pause-autodeploy reviews turning off GitHub push deployments for the selected native branch environment. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
+      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Default full. recaptcha reviews a Google website SCORE key and its allowed domains. recaptcha-install reviews a private read of that key pair for a separate installation approval. pause-autodeploy reviews turning off GitHub push deployments for the selected native branch environment. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Planning leaves both files unchanged. Loaded values are encrypted in the stored plan and never returned.'),
@@ -778,9 +774,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only, and only when Hypervibe says this computer\'s record of a moved address differs from the copy in the project\'s shared cloud storage. use-shared replaces this computer\'s copy with the shared one; keep-local makes this computer\'s copy the shared one. Ask the user which; never choose for them.'),
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys whose value is already set on the hosting provider by its owner. The plan accepts that value as it stands: it records its fingerprint and writes nothing. Use when the owner set the value directly instead of supplying it here. Needs one readable value that every service agrees on.'),
     },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, replacementDelivery, allowPendingCertificate, retireForwarder }, sharedNotes) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
-      if (replacementDelivery !== undefined && scope !== 'test-inbound-retirement') return commandError('VALIDATION', 'replacementDelivery only applies to retirement of a test inbox.');
       if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
       if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return commandError('VALIDATION', 'allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
@@ -789,7 +784,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
         return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }
-      if (scope !== 'test-inbound-retirement' && (scope === 'shared-database') !== (intent === 'remove')) {
+      if ((scope === 'shared-database') !== (intent === 'remove')) {
         return commandError('VALIDATION', 'To remove the app\'s shared database server use scope="shared-database" together with intent="remove".', { next: ['hv_plan'] });
       }
       if (scope === 'shared-database') {
@@ -903,31 +898,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: 'Read the policy and recovery evidence for each resource. This review has no executable backup changes.',
         });
       }
-      if (scope === 'test-inbound-retirement') {
-        if (!env || !routingSpec || (intent === 'remove' ? !!replacementDelivery : !replacementDelivery || intent !== undefined) || [services, envVars, envFile, includeEnvFile, secretRefs, credential, acceptLiveSecrets, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'Select the old environment and supply a successful replacement delivery, or use intent="remove" after its Google teardown.');
-        }
-        const plan = await planTestInboundRetirement(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, replacementDelivery ?? 'discard');
-        if ('blocked' in plan) return commandError('VALIDATION', 'Test receiver retirement requires attention.', { details: { blocked: plan.blocked } });
-        return commandSuccess({ ...('planRunId' in plan && plan.planRunId && { planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId) }), state: plan.state, environment: plan.environmentName, scope,
-          confirmActions: plan.confirmActions, actions: plan.actions.map(({ metadata: _metadata, ...action }) => action) },
-          { hint: plan.state === 'retirement_recorded' ? 'The previous apply recorded verified retirement.' : 'Review the old and replacement receivers and the exact effect of this step before approval.', next: plan.confirmActions.length ? ['hv_apply'] : [] });
-      }
-      if (scope === 'test-inbound-email') {
-        if (!routingSpec || [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent, acceptLiveSecrets, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'Test inbox planning takes only project, target env and scope.');
-        }
-        const plan = await planTestInbound(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment });
-        if ('blocked' in plan) return commandError('VALIDATION', 'The test inbox cannot proceed.', { details: { blocked: plan.blocked } });
-        return commandSuccess({ ...('planRunId' in plan && plan.planRunId && { planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId) }),
-          scope, state: plan.state, environment: plan.environmentName, confirmActions: plan.confirmActions,
-          ...('routeProvenance' in plan && { routeProvenance: plan.routeProvenance }),
-          actions: plan.actions.map(({ metadata: _metadata, ...action }) => action) }, {
-          hint: plan.state === 'configured' ? 'Routing is configured. Send and retrieve a synthetic message through the receiving application to check delivery.'
-            : plan.state === 'dns_propagation' ? 'The native MX is present. Check this plan again after public DNS propagates.'
-            : 'routeProvenance' in plan && plan.routeProvenance === 'externally_observed' ? 'Open the saved MX review. After browser approval, use hv_apply with useBrowserApproval=true, then run the test inbox plan again.'
-            : 'Review this exact step, apply it, then run the test inbox plan again.', next: plan.confirmActions.length ? ['hv_apply'] : [] });
-      }
       if (scope === 'domain-handoff') {
         if ([services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
           return commandError('VALIDATION', 'A hostname handoff takes only project, target env and scope.');
@@ -1002,7 +972,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
-        if (desired?.inboundTestEmail) planned.warnings.push('Use hv_plan scope="test-inbound-email" on this environment to review or check its disposable inbox separately.');
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
         const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
         return commandSuccess({
@@ -1326,12 +1295,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const edge = await publicEdgeStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
         const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec);
-        const inbox = await testInboundStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
-        const observations = { ...(inbox && { inboundTestEmail: inbox }), ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
+        const observations = { ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
         if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), partial: true, workers: 'not read', ...observations },
           { warnings: ['The target environment has no local hosting binding yet.'] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && (edge || nativeBackups || inbox)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
           environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained,
         }, { warnings: [engine.blocked] });
@@ -1851,10 +1819,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const { result, envName } = outcome;
       const appliedPlan = asRecord(ctx.repos.runs.findById(planId)?.plan);
       const appliedScope = appliedPlan?.scope;
-      const inboxSource = asRecord(asRecord(appliedPlan?.dns)?.source);
       const credentialPlan = appliedScope === 'credentials';
-      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"'
-        : appliedScope === 'test-inbound-email' || inboxSource?.kind === 'test-inbound-email' ? 'hv_plan scope="test-inbound-email"' : 'hv_plan';
+      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"' : 'hv_plan';
       const secretOnly = appliedScope === 'secrets' || credentialPlan;
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
       const pending = result.receipts.filter((r) => r.status === 'pending');
@@ -1893,9 +1859,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(result.error ? { error: result.error } : {}),
         },
         {
-          hint: inboxSource?.kind === 'test-inbound-email' && inboxSource.routeProvenance === 'externally_observed'
-            ? `Run ${reviewAgain} on ${envName} to check the SendGrid route and mail DNS.`
-            : credentialPlan && !result.success
+          hint: credentialPlan && !result.success
             ? `Inspect these credential receipts and resume the same hv_apply planId="${planId}". Retain the frozen replacement; uncertain writes require the explicit retry confirmation identified in the receipt.`
             : skipped.length > 0
             ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`

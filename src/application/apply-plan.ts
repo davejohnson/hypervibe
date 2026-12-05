@@ -1,4 +1,3 @@
-import { applyTestInbound } from './test-inbound-email.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
@@ -874,17 +873,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (!cloud?.applySpend || !action.success || cloud.id !== action.data.resource.provider || loaded.run.projectId !== project.id || loaded.run.environmentId !== action.data.metadata.environmentId
       || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
     return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
-  }
-  if (planScope === 'test-inbound-retirement') {
-    if (invalidSpec) return invalidSpec;
-    const { applyTestInboundRetirement } = await import('./test-inbound-retirement.js');
-    const result = await applyTestInboundRetirement(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
-  if (planScope === 'test-inbound-email') {
-    if (invalidSpec) return invalidSpec;
-    const result = await applyTestInbound(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
   // A moved address is decided from the copy teammates share. Bring this computer's copy up to date before any step reads it.
   const movedDnsSource = planScope === 'dns-engine' && loaded.document.dns?.source?.kind === 'domain-handoff'

@@ -75,14 +75,13 @@ const inbound = { hostname: mailbox, service: 'web', path: '/receive' };
 const railway = 'https://source-web.up.railway.app';
 const nativeGoogle = 'https://target-web-uc.a.run.app';
 
-function inboundFixture(settings: { declared?: boolean; replacement?: boolean; forwarded?: boolean; data?: boolean; separateService?: boolean } = {}) {
+function inboundFixture(settings: { declared?: boolean; forwarded?: boolean; data?: boolean; separateService?: boolean } = {}) {
   const receiver = { ...inbound, service: settings.separateService ? 'parser' : 'web' };
   const workloads = settings.separateService ? { services: { ...web, parser: { workloadKind: 'web', public: true } } } : {};
   const f = fixture({ ...workloads, ...(settings.data && { database: { provider: 'railway' } }),
     domainProxy: true, dns: { provider: 'cloudflare', zone: { id: 'z', name: domain, accountId: 'account' } }, email: { enabled: true,
     ...(settings.declared !== false && { inbound: receiver }) }, ...(settings.forwarded && desiredRoute) },
-  { ...workloads, ...(settings.separateService && { domainService: 'web', domain: 'target.example.com' }), ...(settings.data && { database: { provider: 'cloudsql' } }), ...(settings.replacement && { production: false, inboundTestEmail: {
-    fromEnvironment: 'production', hostname: testMailbox, service: 'web', path: '/test-receive' } }) });
+  { ...workloads, ...(settings.separateService && { domainService: 'web', domain: 'target.example.com' }), ...(settings.data && { database: { provider: 'cloudsql' } }) });
   const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
   f.ctx.repos.environments.updatePlatformBindings(source.id, { services: { web: { serviceId: 'src', url: railway } },
     email: { inbound: { ...receiver, url: railway + inbound.path } } });
@@ -107,13 +106,11 @@ function inboundFixture(settings: { declared?: boolean; replacement?: boolean; f
 
 it.each([{ declared: true, confirmCutover: false }, { declared: true, confirmCutover: true }, { declared: false, confirmCutover: true }])(
   'protects mail to the original hostname before pause (declared $declared, confirm $confirmCutover)', async ({ declared, confirmCutover }) => {
-    const f = inboundFixture({ declared, replacement: true });
+    const f = inboundFixture({ declared });
     const before = f.spec();
     const result = await f.migrate({ cutover: true, confirmCutover });
     expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
     expect(result).toMatchObject({ message: expect.stringMatching(/Railway/) });
-    expect(result).toMatchObject({ message: expect.stringContaining('scope="test-inbound-email"') });
-    expect(result).toMatchObject({ message: expect.stringContaining(testMailbox) });
     expect(f.spec()).toEqual(before);
     expect(f.apply).not.toHaveBeenCalled();
     expect(f.requests).toEqual(['GET https://api.sendgrid.com/v3/user/webhooks/parse/settings/' + mailbox]);
@@ -139,7 +136,7 @@ it.each([{ status: 403 }, { status: 404 }, { hostname: testMailbox }, { url: nat
     Object.assign(f.sender, change);
     const result = await f.migrate({ cutover: true });
     expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-    expect(JSON.stringify(result)).not.toMatch(/private-test|synthetic-key|scope="test-inbound-email"/);
+    expect(JSON.stringify(result)).not.toMatch(/private-test|synthetic-key/);
   });
 
 it('preserves an already forwarding web route and reports the unresolved mail handoff on resume', async () => {

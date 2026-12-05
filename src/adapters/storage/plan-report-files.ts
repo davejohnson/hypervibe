@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Run } from '../../domain/entities/run.entity.js';
-import { testInboundDnsSource } from '../../domain/plan/test-inbound-email.js';
 import { makePlanReport, reportSiteHostname, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
 import { getDb } from '../db/sqlite.adapter.js';
 import { ProjectRepository } from '../db/repositories/project.repository.js';
@@ -84,8 +83,6 @@ export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'pla
   const document = run.plan as Record<string, unknown>;
   if (run.type !== 'plan' || document.kind !== 'hv_plan') throw new Error('This run does not contain a saved infrastructure plan.');
   const engine = document.engine as Record<string, unknown> | undefined;
-  const dns = document.dns as { source?: unknown } | undefined;
-  const inbox = document.scope === 'dns-engine' ? testInboundDnsSource.safeParse(dns?.source) : undefined;
   const aws = engine?.aws as { accountId?: unknown } | undefined;
   // Older engine plans omitted the confirmation list. AWS teardown requested every action ID.
   const savedConfirm = document.reviewConfirmActions;
@@ -102,8 +99,6 @@ export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'pla
     environment: typeof document.environmentName === 'string' ? document.environmentName : undefined,
     ...(db && run.projectId && reviewedEnvironment(db, run.projectId, document.specRevision, document.environmentName)),
     ...savedTarget(engine),
-    ...(inbox?.success && inbox.data.routeProvenance === 'externally_observed'
-      && { externalInboxMx: inbox.data.recoverId ? 'recover' : 'publish' }),
     scope: typeof document.scope === 'string' ? document.scope : 'full',
     actions: actions ?? document.actions, confirmActions, blocked: blockers, warnings: document.warnings,
   });
