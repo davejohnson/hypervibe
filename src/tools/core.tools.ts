@@ -895,10 +895,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             hint: 'Review database backup settings with an infrastructure plan. Periodic isolated restore tests are unavailable on this cloud.',
           });
         }
+        if (selected.backups?.mode === 'disabled') {
+          return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', backups: selected.backups }, {
+            hint: 'Backups are explicitly disabled for this environment.',
+          });
+        }
         if (!selected.backups) return commandError('VALIDATION',
           'Set database.automatedBackups or storage.<name>.automatedBackups to true on a cloud source to request native backup protection.');
         return commandError('VALIDATION',
-          'Legacy Railway daily backup-policy reviews were removed. Use native database.automatedBackups / storage.<name>.automatedBackups on GCP, AWS, or Azure.');
+          'Legacy daily backup-policy reviews were removed. Use native database.automatedBackups / storage.<name>.automatedBackups on GCP, AWS, or Azure.');
       }
       if (scope === 'domain-handoff') {
         if ([services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
