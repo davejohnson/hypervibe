@@ -132,6 +132,12 @@ export interface GcpCloudRunEngineInput {
    * instead of being reported as an unmanaged change.
    */
   retiredServices?: string[];
+  /**
+   * Logical service names that currently (or previously) ran as queue-triggered
+   * on-demand workers, so rolling back to a worker pool or tearing them down
+   * keeps their Cloud Tasks and fallback addresses mapped as reviewable.
+   */
+  retainedQueueWorkers?: string[];
   /** Containers only. Secret values and versions never enter engine configuration or state. */
   secrets?: Array<{ secretId: string; labels: Record<string, string> }>;
   retiredSecrets?: string[];
@@ -624,6 +630,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   const poolIam: Record<string, unknown> = {};
   const taskQueues: Record<string, unknown> = {};
   const taskQueueIam: Record<string, unknown> = {};
+  const retainedQueueWorkers = new Set(input.retainedQueueWorkers ?? []);
   const scopedIdentityKeys = input.serviceIdentityAddresses
     ? [...new Set([...input.services.map((entry) => engineKey(entry.logicalName)), ...(input.retiredServices ?? []).map(engineKey)])]
     : [...new Set(input.services.filter((entry) => entry.runtimeServiceAccountEmail !== input.runtimeServiceAccountEmail).map((entry) => engineKey(entry.logicalName)))];
@@ -716,7 +723,10 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       }
       workerPools[key] = workerPoolResource(input, service, connection);
       resources[`google_cloud_run_v2_worker_pool.${key}`] = mapping;
-      for (const address of [...wakerAddresses(key), ...queueWorkerAddresses(key, scopedIdentityKeys)]) resources[address] = mapping;
+      for (const address of wakerAddresses(key)) resources[address] = mapping;
+      if (retainedQueueWorkers.has(service.logicalName)) {
+        for (const address of queueWorkerAddresses(key, scopedIdentityKeys)) resources[address] = mapping;
+      }
       if (service.pendingWorkQuery) {
         if (!connection) throw new Error(`Worker ${service.logicalName} counts pending work in the database, so it needs one.`);
         // The waker acts as the pool's identity and reads the database as the shared identity's login.
@@ -906,7 +916,10 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     resources[`google_cloud_run_v2_service.${key}`] = mapping;
     resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = mapping;
     resources[`google_cloud_run_v2_worker_pool.${key}`] = mapping;
-    for (const address of [...jobAddresses(key), ...wakerAddresses(key), ...queueWorkerAddresses(key, scopedIdentityKeys)]) resources[address] = mapping;
+    for (const address of [...jobAddresses(key), ...wakerAddresses(key)]) resources[address] = mapping;
+    if (retainedQueueWorkers.has(retired)) {
+      for (const address of queueWorkerAddresses(key, scopedIdentityKeys)) resources[address] = mapping;
+    }
   }
   // A worker that used to be a service moves to a worker pool; the old service is retired.
   for (const service of input.services) {

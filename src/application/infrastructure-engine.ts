@@ -1620,7 +1620,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { blocked: [engine.blocked] };
-  const boundServices = Object.keys((context.environment.platformBindings as { services?: Record<string, unknown> }).services ?? {});
+  const boundServiceEntries = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; workerPoolName?: string }> }).services ?? {};
+  const boundServices = Object.keys(boundServiceEntries);
+  const retainedQueueWorkers = boundServices.filter((name) => Boolean(boundServiceEntries[name]?.serviceId)
+    && (environmentSpec!.services[name]?.workloadKind === 'worker' || !environmentSpec!.services[name]));
   const input = buildEngineInput(spec, environmentName, {
     ...context, resourceNameFor: (service) => serviceResourceName(context, environmentName, service),
     databaseWired: databaseCredentialReady,
@@ -1645,6 +1648,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname } : {}),
     ...input,
     retiredServices: boundServices.filter((name) => !environmentSpec!.services[name]),
+    ...(retainedQueueWorkers.length ? { retainedQueueWorkers } : {}),
     ...(placed?.connection ? { databaseConnection: placed.connection } : {}),
     ...(databaseSpec && databaseShape && !placed ? { database: { instanceName, databaseName: database.databaseName, wireServices: databaseCredentialReady,
       ...(setupLogin ? { setupLogin: true } : {}),
