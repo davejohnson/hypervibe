@@ -26,6 +26,8 @@ import { awsEngineAuthentication } from '../../src/adapters/providers/aws/tofu/a
 import { AzureEngineCredentialsSchema } from '../../src/adapters/providers/azure/azure-engine.adapter.js';
 import { AzureTokens } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { CloudRunAdapter, CloudRunCredentialsSchema } from '../../src/adapters/providers/gcp/cloudrun.adapter.js';
+import { ConnectionRepository } from '../../src/adapters/db/repositories/connection.repository.js';
+import { SqliteAdapter } from '../../src/adapters/db/sqlite.adapter.js';
 import { getSecretStore, SecretStore } from '../../src/adapters/secrets/secret-store.js';
 import { assertFixtureLifecycleConsent, readFixtureTarget } from './fixture-authorization.js';
 import { readAwsInventory, readAzureInventory, readGcpInventory, sinceBaseline } from './engine-fixture.js';
@@ -164,32 +166,36 @@ live('live two-person cloud collaboration conformance fixture', () => {
 
         process.env.HYPERVIBE_DATA_DIR = inputs.ownerDataDir;
         SecretStore.resetInstance();
+        SqliteAdapter.resetInstance();
         const marker = JSON.parse(readFileSync(inputs.markerFile, 'utf8')) as Json;
-        const connections = (ownerDb
-          .prepare('SELECT credentials_encrypted FROM connections WHERE provider = ? AND status = ?')
-          .all(inputs.cloud === 'gcp' ? 'cloudrun' : inputs.cloud, 'verified') as Array<{ credentials_encrypted: string }>)
-          .map((row) => {
-            try { return getSecretStore().decryptObject(row.credentials_encrypted) as Json; } catch { return undefined; }
-          });
-        const aws = inputs.cloud === 'aws' ? connections.map((v) => AwsEngineCredentialsSchema.safeParse(v)).find((p) => p.success && p.data.accountId === marker.nativeProjectId)?.data : undefined;
-        const azure = inputs.cloud === 'azure' ? connections.map((v) => AzureEngineCredentialsSchema.safeParse(v)).find((p) => p.success && p.data.subscriptionId === marker.nativeProjectId)?.data : undefined;
-        const gcp = inputs.cloud === 'gcp' ? connections.map((v) => CloudRunCredentialsSchema.safeParse(v)).find((p) => p.success && p.data.projectId === marker.nativeProjectId)?.data : undefined;
+        const saved = inputs.cloud === 'gcp' ? undefined : new ConnectionRepository().findBestVerifiedMatch(inputs.cloud, repository);
+        const credentials = saved ? getSecretStore().decryptObject(saved.credentialsEncrypted) : undefined;
+        const aws = inputs.cloud === 'aws' ? AwsEngineCredentialsSchema.safeParse(credentials).data : undefined;
+        const azure = inputs.cloud === 'azure' ? AzureEngineCredentialsSchema.safeParse(credentials).data : undefined;
+        const gcp = inputs.cloud === 'gcp'
+          ? (ownerDb
+              .prepare('SELECT credentials_encrypted FROM connections WHERE provider = ? AND status = ?')
+              .all('cloudrun', 'verified') as Array<{ credentials_encrypted: string }>)
+              .map(({ credentials_encrypted }) => CloudRunCredentialsSchema.safeParse(getSecretStore().decryptObject(credentials_encrypted)))
+              .find((parsed) => parsed.success && parsed.data.projectId === marker.nativeProjectId)?.data
+          : undefined;
         if (!(aws ?? azure ?? gcp)) throw new Error(`No verified owner ${inputs.cloud} connection matches the marker's account.`);
+        const effectiveRegion = inputs.region || aws?.region || azure?.location || marker.region;
         readFixtureTarget(inputs.markerFile, {
           profile: profile.id,
           project: inputs.projectName,
           internalProjectId: project.id,
           repository,
           nativeProjectId: aws?.accountId ?? azure?.subscriptionId ?? gcp!.projectId,
-          region: aws?.region ?? azure?.location ?? marker.region,
+          region: effectiveRegion,
         });
 
         let google: { projectId: string; region: string; token: () => Promise<string> } | undefined;
         if (gcp) {
           const adapter = new CloudRunAdapter();
           await adapter.connect(gcp);
-          adapter.configureTarget({ region: marker.region });
-          google = { projectId: gcp.projectId, region: marker.region, token: () => adapter.engineAccessToken() };
+          adapter.configureTarget({ region: effectiveRegion });
+          google = { projectId: gcp.projectId, region: effectiveRegion, token: () => adapter.engineAccessToken() };
         }
         const azureTokens = azure ? new AzureTokens(azure) : undefined;
         const inventoryNow = async (): Promise<NativeFixtureResource[]> => {
@@ -197,7 +203,7 @@ live('live two-person cloud collaboration conformance fixture', () => {
           if (google) return readGcpInventory(google);
           const auth = await awsEngineAuthentication(aws!);
           return readAwsInventory({
-            region: aws!.region,
+            region: effectiveRegion,
             credentials: {
               accessKeyId: auth.env.AWS_ACCESS_KEY_ID!,
               secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!,
@@ -300,13 +306,16 @@ live('live two-person cloud collaboration conformance fixture', () => {
         const setSpecEnv = async (cli: ReturnType<typeof makeCli>, specFile: string, environment: Record<string, unknown> | undefined) => {
           const original = readSpecAt(specFile);
           const { [environmentName]: _removed, ...others } = original.environments;
+          const desired = environment && gcp
+            ? { ...environment, hosting: { ...(environment.hosting as Record<string, unknown>), gcpProjectId: gcp.projectId } }
+            : environment;
           await cli.ok(['spec'], {
             project: inputs.projectName,
             replace: true,
             spec: {
               ...original,
               runtime: original.runtime ?? { kind: 'node', version: '22', installCommand: 'npm install --omit=dev' },
-              environments: environment ? { ...others, [environmentName]: environment } : others,
+              environments: desired ? { ...others, [environmentName]: desired } : others,
             },
           });
         };
@@ -400,9 +409,9 @@ live('live two-person cloud collaboration conformance fixture', () => {
               await git(ownerDir, inputs.ownerDataDir, 'Alice', ['push', 'origin', 'HEAD']);
             },
             ownerPrepareStalePlan: async () => {
-              // Alice edits an env var locally and saves a plan before Bob modifies the live environment.
+              // Alice edits an existing declared env var locally and saves a plan before Bob modifies the live environment.
               const spec = readSpecAt(ownerSpecFile);
-              spec.environments[environmentName].envVars.COLLAB_STALE_CHECK = 'alice-stale';
+              spec.environments[environmentName].envVars.CONFORMANCE_APP_REVISION = 'alice-stale';
               await setSpecEnv(ownerCli, ownerSpecFile, spec.environments[environmentName]);
               ownerStalePlan = await planWith(ownerCli);
               if (!changesOf(ownerStalePlan).length) throw new Error('Expected a non-empty stale candidate plan for owner.');
@@ -496,6 +505,7 @@ live('live two-person cloud collaboration conformance fixture', () => {
         process.removeListener('SIGINT', stop);
         process.removeListener('SIGTERM', stop);
         ownerDb.close();
+        SqliteAdapter.resetInstance();
         SecretStore.resetInstance();
         if (previousDataDir === undefined) delete process.env.HYPERVIBE_DATA_DIR;
         else process.env.HYPERVIBE_DATA_DIR = previousDataDir;

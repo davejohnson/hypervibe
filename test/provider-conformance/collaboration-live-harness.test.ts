@@ -74,7 +74,7 @@ describe('collaboration fixture desired state and checks', () => {
     expect(spec.environments['cx-0a1b2c3d']).toMatchObject({
       production: false,
       hosting: { managementState: 'project' },
-      envVars: { CONFORMANCE_APP_REVISION: 'alice-create', COLLAB_AUTHOR: 'alice' },
+      envVars: { CONFORMANCE_APP_REVISION: 'alice-create' },
     });
     if (cloud === 'gcp') {
       expect(spec.environments['cx-0a1b2c3d']!.database).toMatchObject({ deletionProtection: false });
@@ -83,7 +83,7 @@ describe('collaboration fixture desired state and checks', () => {
     expect(selectLiveFixtureProfile(`${cloud}-collaboration`)).toMatchObject({ provider: cloud, path: 'collaboration' });
 
     const bobEnv = collaborationFixtureEnvironment(cloud, 'bob-update', region);
-    expect(bobEnv.envVars).toEqual({ CONFORMANCE_APP_REVISION: 'bob-update', COLLAB_AUTHOR: 'bob' });
+    expect(bobEnv.envVars).toEqual({ CONFORMANCE_APP_REVISION: 'bob-update' });
   });
 
   it('requires HTTP 200, fixture identity, exact revision, and database readiness', () => {
