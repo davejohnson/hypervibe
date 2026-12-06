@@ -1,4 +1,9 @@
 import type { CommandEnvelope } from '../application/results.js';
+import {
+  formatBytes,
+  formatDurationShort,
+  type EnvironmentMetricsReport,
+} from '../domain/services/runtime-metrics.js';
 import type { LiveEnvironmentOverlay, LiveServiceRuntime } from './terminal-diagram.js';
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
@@ -40,17 +45,21 @@ function formatSpend(spendValue: unknown): string | undefined {
 }
 
 /**
- * Projects read-only hv_status and hv_health envelopes into a LiveEnvironmentOverlay.
- * Only allowlisted status/health/alarm/spend fields are extracted; unknown or blocked
- * reads surface honestly as warnings and never turn into healthy states.
+ * Projects read-only hv_status, hv_health, and EnvironmentMetricsReport readings
+ * into a LiveEnvironmentOverlay. Only allowlisted status/health/metric/alarm/spend
+ * fields are extracted; unknown or blocked reads surface honestly as notes/warnings.
  */
 export function liveOverlayFromCommands(
   envName: string,
   statusEnvelope?: CommandEnvelope,
   healthEnvelope?: CommandEnvelope,
+  metricsReport?: EnvironmentMetricsReport,
 ): LiveEnvironmentOverlay {
   const services: Record<string, LiveServiceRuntime> = {};
+  const storage: NonNullable<LiveEnvironmentOverlay['storage']> = {};
+  const queues: NonNullable<LiveEnvironmentOverlay['queues']> = {};
   const warnings: string[] = [];
+  let note: string | undefined;
 
   const upsertService = (name: string, patch: Partial<LiveServiceRuntime>) => {
     const existing = services[name] ?? {};
@@ -186,6 +195,59 @@ export function liveOverlayFromCommands(
     };
   }
 
+  // Merge cloud runtime metrics (CPU, memory, RPS, error rate, DB load, bucket sizes, cache, queues)
+  let cache: LiveEnvironmentOverlay['cache'];
+  if (metricsReport) {
+    for (const [serviceName, reading] of Object.entries(metricsReport.services ?? {})) {
+      upsertService(serviceName, {
+        cpuPct: reading.cpuPct,
+        memoryPct: reading.memoryPct,
+        rps: reading.rps,
+        errorRatePct: reading.errorRatePct,
+        lastRun: reading.lastExecution,
+        ...(services[serviceName]?.running === undefined && reading.instances !== undefined
+          ? { running: reading.instances }
+          : {}),
+      });
+    }
+    if (metricsReport.database) {
+      database = {
+        ...database,
+        cpuPct: metricsReport.database.cpuPct,
+        memoryPct: metricsReport.database.memoryPct,
+        storagePct: metricsReport.database.storagePct,
+        capacityPct: metricsReport.database.capacityPct,
+        connections: metricsReport.database.connections,
+      };
+    }
+    for (const [bucketName, reading] of Object.entries(metricsReport.storage ?? {})) {
+      storage[bucketName] = {
+        ...storage[bucketName],
+        ...(reading.sizeBytes !== undefined ? { sizeLabel: formatBytes(reading.sizeBytes) } : {}),
+        ...(reading.objectCount !== undefined ? { objectCount: reading.objectCount } : {}),
+      };
+    }
+    if (metricsReport.cache?.memoryPct !== undefined) {
+      cache = { memoryPct: metricsReport.cache.memoryPct };
+    }
+    for (const [queueName, reading] of Object.entries(metricsReport.queues ?? {})) {
+      if (reading.oldestUnackedSeconds !== undefined) {
+        queues[queueName] = {
+          oldestUnackedSeconds: reading.oldestUnackedSeconds,
+          lagLabel: formatDurationShort(reading.oldestUnackedSeconds),
+        };
+      }
+    }
+    if (metricsReport.state === 'reported') {
+      note = `Metrics window: last ${metricsReport.windowMinutes}m`;
+    } else if (metricsReport.reason) {
+      note = `Metrics: ${metricsReport.reason}`;
+    }
+    for (const w of metricsReport.warnings ?? []) {
+      if (w && !warnings.includes(w)) warnings.push(w);
+    }
+  }
+
   // Extract alarms
   let alarms: LiveEnvironmentOverlay['alarms'];
   const alarmRecord = asRecord(statusData?.alarms);
@@ -214,7 +276,11 @@ export function liveOverlayFromCommands(
     ...(spend ? { spend } : {}),
     ...(Object.keys(services).length ? { services } : {}),
     ...(database ? { database } : {}),
+    ...(Object.keys(storage).length ? { storage } : {}),
+    ...(cache ? { cache } : {}),
+    ...(Object.keys(queues).length ? { queues } : {}),
     ...(alarms?.length ? { alarms } : {}),
+    ...(note ? { note } : {}),
     ...(warnings.length ? { warnings } : {}),
   };
 }

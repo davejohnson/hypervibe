@@ -1,10 +1,12 @@
 import { initializeDatabase } from '../../adapters/db/sqlite.adapter.js';
 import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
 import { createCommandRegistry, type CommandRegistry } from '../../application/commands.js';
-import { createCommandContext } from '../../application/context.js';
+import { createCommandContext, type CommandContext } from '../../application/context.js';
+import { readEnvironmentMetrics } from '../../application/environment-metrics.js';
+import type { EnvironmentMetricsReport } from '../../domain/services/runtime-metrics.js';
 import { environmentKey, environmentName } from '../../domain/spec/environment-names.js';
 import { readRepoSpecFile } from '../../domain/spec/repo-spec-file.js';
-import type { EnvironmentSpec } from '../../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../../domain/spec/spec.schema.js';
 import {
   buildEnvironmentDiagramModel,
   buildPlanDiagramModel,
@@ -20,6 +22,7 @@ const usage = 'Usage: hypervibe diagram [--env <environment> | --plan <saved-pla
 export interface RunDiagramOptions {
   registry?: CommandRegistry;
   initialize?: boolean;
+  readMetrics?: (projectName: string, spec: ProjectSpec, envKey: string) => Promise<EnvironmentMetricsReport>;
 }
 
 interface ParsedDiagramArgs {
@@ -100,13 +103,16 @@ function resolveColor(explicit: boolean | undefined, io: CliIo): boolean {
 async function fetchLiveOverlay(
   registry: CommandRegistry,
   projectName: string,
+  spec: ProjectSpec,
   envKey: string,
+  metricsReader?: (projectName: string, spec: ProjectSpec, envKey: string) => Promise<EnvironmentMetricsReport>,
 ): Promise<LiveEnvironmentOverlay> {
-  const [statusEnvelope, healthEnvelope] = await Promise.all([
+  const [statusEnvelope, healthEnvelope, metricsReport] = await Promise.all([
     registry.execute('hv_status', { project: projectName, env: envKey }),
     registry.execute('hv_health', { project: projectName, env: envKey }),
+    metricsReader ? metricsReader(projectName, spec, envKey).catch(() => undefined) : Promise.resolve(undefined),
   ]);
-  return liveOverlayFromCommands(envKey, statusEnvelope, healthEnvelope);
+  return liveOverlayFromCommands(envKey, statusEnvelope, healthEnvelope, metricsReport);
 }
 
 export async function runDiagram(
@@ -178,18 +184,29 @@ export async function runDiagram(
     }
 
     let registry: CommandRegistry | undefined;
+    let ctx: CommandContext | undefined;
+    let metricsReader = options.readMetrics;
     if (parsed.live) {
       if (!options.registry && options.initialize !== false) {
         initializeDatabase();
       }
-      registry = options.registry ?? createCommandRegistry(createCommandContext());
+      if (!options.registry) {
+        ctx = createCommandContext();
+        registry = createCommandRegistry(ctx);
+      } else {
+        registry = options.registry;
+      }
+      if (!metricsReader && ctx) {
+        const activeCtx = ctx;
+        metricsReader = (projectName, projectSpec, envKey) => readEnvironmentMetrics(activeCtx, projectName, projectSpec, envKey);
+      }
     }
 
     const buildDoc = async (envKey: string, envSpec: EnvironmentSpec): Promise<TuiDocument> => {
       let live: LiveEnvironmentOverlay | undefined;
       if (registry) {
         try {
-          live = await fetchLiveOverlay(registry, spec.project, envKey);
+          live = await fetchLiveOverlay(registry, spec.project, spec, envKey, metricsReader);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           live = { warnings: [`Live status read failed: ${message}`] };

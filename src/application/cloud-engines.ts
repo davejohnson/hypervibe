@@ -101,6 +101,8 @@ export interface CloudEngine {
   readSpend?(context: SpendContext): Promise<BillingReport>;
   /** Current state of the environment's cloud alarms, read on demand. */
   readAlarms?(context: SpendContext): Promise<import('../domain/services/alarm-report.js').AlarmReport>;
+  /** Recent CPU, memory, traffic, database and storage metrics, read on demand. */
+  readMetrics?(context: SpendContext): Promise<import('../domain/services/runtime-metrics.js').EnvironmentMetricsReport>;
   projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   observeDomain?(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<import('./cloud-domain.js').CloudDomainObservation>;
@@ -150,6 +152,7 @@ const gcp: CloudEngine = {
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).gcpAlarms(context),
+  readMetrics: async context => (await import('./environment-metrics.js')).gcpMetrics(context),
   planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
@@ -197,6 +200,7 @@ const aws: CloudEngine = {
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
   readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).awsAlarms(context),
+  readMetrics: async context => (await import('./environment-metrics.js')).awsMetrics(context),
   planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
@@ -224,6 +228,7 @@ const azure: CloudEngine = {
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).azureAlarms(context),
+  readMetrics: async context => (await import('./environment-metrics.js')).azureMetrics(context),
   openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAzureBucketArchive(...params),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),

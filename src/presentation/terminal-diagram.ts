@@ -84,11 +84,24 @@ export interface LiveEnvironmentOverlay {
     health?: 'healthy' | 'degraded' | 'failed' | 'unknown';
     backupSummary?: string;
     storageSummary?: string;
+    cpuPct?: number;
+    memoryPct?: number;
+    storagePct?: number;
+    capacityPct?: number;
+    connections?: number;
     reason?: string;
   };
   storage?: Record<string, {
     sizeLabel?: string;
+    objectCount?: number;
     backupSummary?: string;
+  }>;
+  cache?: {
+    memoryPct?: number;
+  };
+  queues?: Record<string, {
+    lagLabel?: string;
+    oldestUnackedSeconds?: number;
   }>;
   alarms?: Array<{ name: string; state: 'ok' | 'firing' | 'no-data'; since?: string }>;
   warnings?: string[];
@@ -480,6 +493,8 @@ export function buildEnvironmentDiagramModel(
       body.push({ text: parts.join(' · '), tone: svcLive.httpStatus && svcLive.httpStatus >= 400 ? 'err' : 'ok' });
     } else if (primaryDomain) {
       body.push({ text: primaryDomain, tone: 'info' });
+    } else if (kind === 'cron' && svcLive?.lastRun) {
+      body.push({ text: label(svcLive.lastRun), tone: svcLive.lastRun.includes('failed') ? 'err' : 'ok' });
     } else if (kind === 'cron' && svcLive?.nextRun) {
       body.push({ text: `◷ ${label(svcLive.nextRun)}`, tone: 'muted' });
     } else if (kind === 'cron' && service.cronSchedule && svcLive) {
@@ -592,6 +607,11 @@ export function buildEnvironmentDiagramModel(
     dbBody.push({ text: serverNote, tone: 'muted' });
     if (dbLive?.backupSummary) dbBody.push({ text: label(dbLive.backupSummary), tone: 'ok' });
     else if (db.automatedBackups) dbBody.push({ text: 'backups enabled', tone: 'ok' });
+    if (dbLive?.cpuPct !== undefined) dbBody.push({ text: `CPU ${miniBar(dbLive.cpuPct)}`, tone: pctTone(dbLive.cpuPct) });
+    if (dbLive?.memoryPct !== undefined) dbBody.push({ text: `MEM ${miniBar(dbLive.memoryPct)}`, tone: pctTone(dbLive.memoryPct) });
+    if (dbLive?.capacityPct !== undefined) dbBody.push({ text: `ACU ${miniBar(dbLive.capacityPct)}`, tone: pctTone(dbLive.capacityPct) });
+    else if (dbLive?.storagePct !== undefined) dbBody.push({ text: `DSK ${miniBar(dbLive.storagePct)}`, tone: pctTone(dbLive.storagePct) });
+    if (dbLive?.connections !== undefined) dbBody.push({ text: `${dbLive.connections} conn`, tone: 'info' });
     if (dbLive?.storageSummary) dbBody.push({ text: label(dbLive.storageSummary), tone: 'muted' });
     if (replicas.length) dbBody.push({ text: `${replicas.length} replica${replicas.length === 1 ? '' : 's'}`, tone: 'info' });
 
@@ -616,6 +636,11 @@ export function buildEnvironmentDiagramModel(
         ...(db.resilience?.availability ? [`Availability: ${label(db.resilience.availability)}`] : []),
         ...(replicas.length ? [`Read replicas: ${replicas.map(label).join(', ')}`] : []),
         ...(dbLive?.status ? [`Live status: ${label(dbLive.status)}`] : []),
+        ...(dbLive?.cpuPct !== undefined ? [`CPU: ${dbLive.cpuPct}%`] : []),
+        ...(dbLive?.memoryPct !== undefined ? [`Memory: ${dbLive.memoryPct}%`] : []),
+        ...(dbLive?.capacityPct !== undefined ? [`Aurora ACU: ${dbLive.capacityPct}%`] : []),
+        ...(dbLive?.storagePct !== undefined ? [`Disk used: ${dbLive.storagePct}%`] : []),
+        ...(dbLive?.connections !== undefined ? [`Active connections: ${dbLive.connections}`] : []),
         ...(dbLive?.backupSummary ? [`Backups: ${label(dbLive.backupSummary)}`] : []),
         ...(dbLive?.reason ? [`Note: ${label(dbLive.reason)}`] : []),
         ...(callers.length ? [`Connected services: ${callers.join(', ')}`] : []),
@@ -654,6 +679,7 @@ export function buildEnvironmentDiagramModel(
         `Storage bucket: ${safeName}`,
         `Provider: ${providerName(bucket.provider)}${bucket.region ? ` (${label(bucket.region)})` : ''}`,
         ...(bucketLive?.sizeLabel ? [`Usage: ${label(bucketLive.sizeLabel)}`] : []),
+        ...(bucketLive?.objectCount !== undefined ? [`Objects: ${bucketLive.objectCount.toLocaleString()}`] : []),
         ...(bucketLive?.backupSummary ? [`Backups: ${label(bucketLive.backupSummary)}`] : []),
         linked.length ? `Injected into: ${linked.join(', ')}` : 'Injected into: none (unlinked)',
       ],
@@ -662,18 +688,24 @@ export function buildEnvironmentDiagramModel(
 
   if (env.cache) {
     const callers = serviceEntries.map(([name]) => label(name));
+    const cacheMem = live?.cache?.memoryPct;
+    const cacheBody: DiagramCardLine[] = [{ text: dataPaused ? 'off (maintenance)' : 'Redis cache', tone: dataPaused ? 'warn' : 'muted' }];
+    if (!dataPaused && cacheMem !== undefined) {
+      cacheBody.push({ text: `MEM ${miniBar(cacheMem)}`, tone: pctTone(cacheMem) });
+    }
     nodes.push({
       id: 'data:cache',
       laneId: 'storage',
       title: 'redis',
       badge: 'CACHE',
       icon: dataPaused ? '○' : '◆',
-      tone: dataPaused ? 'warn' : 'info',
+      tone: dataPaused ? 'warn' : cacheMem !== undefined ? pctTone(cacheMem) : 'info',
       dashed: dataPaused,
-      body: [{ text: dataPaused ? 'off (maintenance)' : 'Redis cache', tone: dataPaused ? 'warn' : 'muted' }],
+      body: cacheBody,
       footer: callers.length ? { text: `← ${callers.join(', ')}`, tone: 'muted' } : undefined,
       details: [
         'Cache: Redis',
+        ...(cacheMem !== undefined ? [`Memory usage: ${cacheMem}%`] : []),
         ...(dataPaused ? ['Maintenance: paused (data maintenance)'] : []),
         ...(callers.length ? [`Used by: ${callers.join(', ')}`] : []),
       ],
@@ -683,17 +715,29 @@ export function buildEnvironmentDiagramModel(
   for (const [queueName] of queueEntries) {
     const safeName = label(queueName);
     const callers = serviceEntries.map(([name]) => label(name));
+    const queueLive = live?.queues?.[queueName];
+    const lagSec = queueLive?.oldestUnackedSeconds;
+    const lagTone: NodeTone = lagSec !== undefined && lagSec >= 600
+      ? 'err'
+      : lagSec !== undefined && lagSec >= 120
+        ? 'warn'
+        : 'info';
+    const queueBody: DiagramCardLine[] = [{ text: 'Message queue', tone: 'muted' }];
+    if (queueLive?.lagLabel) {
+      queueBody.push({ text: `lag ${label(queueLive.lagLabel)}`, tone: lagTone });
+    }
     nodes.push({
       id: `queue:${queueName}`,
       laneId: 'storage',
       title: safeName,
       badge: 'QUEUE',
       icon: '◆',
-      tone: 'info',
-      body: [{ text: 'Message queue', tone: 'muted' }],
+      tone: queueLive ? lagTone : 'info',
+      body: queueBody,
       footer: callers.length ? { text: `← ${callers.join(', ')}`, tone: 'muted' } : undefined,
       details: [
         `Queue: ${safeName}`,
+        ...(queueLive?.lagLabel ? [`Oldest unacked message: ${label(queueLive.lagLabel)}`] : []),
         ...(callers.length ? [`Used by: ${callers.join(', ')}`] : []),
       ],
     });
