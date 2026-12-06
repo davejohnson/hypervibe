@@ -250,7 +250,7 @@ describe('GCP queue-triggered on-demand workers', () => {
       id: 'service:worker', kind: 'service', name: 'worker', provider: 'gcp',
       type: 'replace', verified: true, reason: translated.actions[0]!.reason,
       addresses: (translated.actions[0]!.metadata as any).engineSegment.addresses,
-      diff: [], requiresConfirm: true, billable: true, dataBearing: false,
+      fields: [], dependsOn: [], requiresConfirm: true, billable: true, dataBearing: false,
     });
     expect(described?.effects).toEqual(expect.arrayContaining([
       'Remove the pool of background workers.',
@@ -356,7 +356,7 @@ describe('GCP queue-triggered on-demand workers', () => {
       } },
     });
     const review = gcpCostReview(spec.environments.staging!);
-    expect(review.modeledFixedCostsUsd).toBe(0);
+    expect(review).toMatchObject({ modeledFixedCostsUsd: 0 });
     const workerLine = review.items.find((item) => item.item.startsWith('Worker worker'));
     expect(workerLine).toMatchObject({
       fixedMonthlyUsd: 0,

@@ -222,7 +222,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       return set === 'done' ? undefined : set;
     },
   });
-  return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud, legacySqlWakerRetained };
+  return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud, ...(legacySqlWakerRetained ? { legacySqlWakerRetained: true as const } : {}) };
 }
 
 export type ResolvedHost = Exclude<Awaited<ReturnType<typeof resolveDatabaseHost>>, undefined | { blocked: string }>;
