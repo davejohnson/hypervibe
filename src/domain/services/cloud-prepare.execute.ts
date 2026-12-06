@@ -30,6 +30,7 @@ import {
   withCloudPreparationRecord,
   QUEUE_PREPARE_ADDON,
   WORKER_WAKE_PREPARE_ADDON,
+  WORKER_QUEUE_PREPARE_ADDON,
   CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES,
   CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES,
   type WorkerPrepareAccess,
@@ -251,7 +252,11 @@ export async function runCloudPrepare(params: {
     : undefined;
   const queueAddon = queueAccess === 'lifecycle' ? QUEUE_PREPARE_ADDON : undefined;
   const removalOnly = queueAccess === 'remove';
-  const workerAddon = workerAccess === 'lifecycle' ? WORKER_WAKE_PREPARE_ADDON : undefined;
+  const workerAddon = workerAccess === 'lifecycle'
+    ? WORKER_WAKE_PREPARE_ADDON
+    : workerAccess === 'queue'
+      ? WORKER_QUEUE_PREPARE_ADDON
+      : undefined;
   const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !workerAccess && !budgetAccess && !frontendAccess;
   // Every add-on is explicit and independently reviewable. A GCS or
   // Memorystore preparation must never broaden queue permissions, and vice
@@ -380,7 +385,7 @@ export async function runCloudPrepare(params: {
       ?? (adminAuth === 'default' || (!confirm && !adminCredentialsJson)
         ? await (params.defaultAdminAccessTokenProvider ?? getDefaultAdminAccessToken)()
         : await getAccessTokenFromServiceAccount(parseAdminCredentials(adminCredentialsJson)));
-    if (!confirm && workerAccess) {
+    if (!confirm && workerAccess && workerAccess !== 'queue') {
       const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
       const isolation = resolved.runtimeServiceAccountEmail
         ? getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.runtimeServiceAccountEmail) : undefined;
@@ -398,7 +403,7 @@ export async function runCloudPrepare(params: {
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
     const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
-      : queueAccess ? 'prepare-queues' : workerAccess ? 'prepare-workers' : frontendAccess ? 'prepare-https-frontend' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
+      : queueAccess ? 'prepare-queues' : workerAccess === 'queue' ? 'prepare-worker-queue' : workerAccess ? 'prepare-workers' : frontendAccess ? 'prepare-https-frontend' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
     const adoption = basePreparation ? await reviewGcpPreparationAdoption({ project: projectRepo.findById(project.id) ?? project,
       environmentProjectId: params.environmentProjectId, target: plan, token, contributionId, configuration }) : undefined;
     if (adoption) configuration = adoption.configuration;

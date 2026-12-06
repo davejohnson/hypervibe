@@ -3,6 +3,7 @@ import { awsDatabaseServerSettings, azureDatabaseServerSettings, dedicatedAurora
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { azureProjectEnvironments, environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { gcpDatabaseShape } from './gcp-database-shape.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 
 export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: number; sharedMonthlyUsd?: number }
 
@@ -149,6 +150,16 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
       continue;
     }
     if (service.workloadKind === 'worker') {
+      if (isQueueOnDemandWorker(service)) {
+        const cpu = Number(service.cpu ?? '1');
+        const memory = service.memory ?? '512Mi';
+        lines.push({
+          item: `Worker ${name} (on demand via Cloud Tasks, ${cpu} vCPU, ${memory}; 5-minute fallback = ~8,760 checks/month)`,
+          fixedMonthlyUsd: 0,
+          estimate: '$0 fixed compute floor at zero instances (Cloud Tasks free up to 1M operations/month; Cloud Scheduler includes 3 free jobs then ~$0.10/month). Brief fallback checks still run every 5 minutes and missed wakes wait until the next check; active compute is billed per second while draining.',
+        });
+        continue;
+      }
       const { cpu, memory, exactMonthly, monthly } = gcpWorkerPoolMonthlyUsd(service);
       if (service.onDemand) {
         // Workflows: ~43,200 checks a month at ~4 steps, $0.01 per 1,000 steps after 5,000 free.

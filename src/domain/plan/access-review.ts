@@ -42,7 +42,7 @@ const classed = (kind: AccessClass, names: string) => Object.fromEntries(names.t
 export const accessClasses: Record<string, AccessClass> = {
   ...classed('fields', Object.keys(accessFields).join(' ')),
   ...classed('grant', `google_project_iam_member google_service_account_iam_member google_cloud_run_v2_job_iam_member
-    google_cloud_run_v2_worker_pool_iam_member google_kms_crypto_key_iam_member google_pubsub_topic_iam_member
+    google_cloud_run_v2_worker_pool_iam_member google_cloud_tasks_queue_iam_member google_kms_crypto_key_iam_member google_pubsub_topic_iam_member
     google_pubsub_subscription_iam_member google_sql_user aws_iam_role aws_iam_role_policy aws_iam_role_policy_attachment
     aws_iam_role_policy_attachments_exclusive aws_iam_role_policies_exclusive aws_s3_bucket_cors_configuration
     aws_s3_bucket_ownership_controls`),
@@ -76,7 +76,7 @@ export const accessClasses: Record<string, AccessClass> = {
     azurerm_private_dns_zone_virtual_network_link azurerm_private_endpoint azurerm_resource_group azurerm_storage_blob
     azurerm_subnet azurerm_user_assigned_identity azurerm_virtual_network cloudflare_dns_record cloudflare_turnstile_widget cloudflare_zone
     google_billing_budget google_cloud_run_domain_mapping google_cloud_run_v2_job google_cloud_run_v2_worker_pool
-    google_cloud_scheduler_job google_dns_managed_zone google_dns_record_set google_kms_crypto_key google_kms_key_ring
+    google_cloud_scheduler_job google_cloud_tasks_queue google_dns_managed_zone google_dns_record_set google_kms_crypto_key google_kms_key_ring
     google_monitoring_alert_policy google_monitoring_dashboard google_monitoring_notification_channel google_project
     google_project_service google_project_service_identity google_pubsub_subscription google_pubsub_topic
     google_secret_manager_secret google_service_account google_sql_database google_tags_location_tag_binding google_tags_tag_key

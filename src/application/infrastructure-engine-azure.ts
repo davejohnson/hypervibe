@@ -19,6 +19,7 @@ import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
 import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -241,6 +242,9 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   const domainProblem = cloudDomainProblem(environment);
   if (domainProblem) problems.push(domainProblem);
   for (const [name, service] of Object.entries(environment.services)) {
+    if (isQueueOnDemandWorker(service)) {
+      problems.push(`Service ${name}: mode "on-demand" without onDemand.pendingWorkQuery is not yet available on the Azure engine. Use onDemand.pendingWorkQuery or mode "continuous" until queue-triggered on-demand workers are available on Azure.`);
+    }
     if (service.databaseEnvAliases) {
       const reserved = ['PORT', 'AZURE_CLIENT_ID', 'IDENTITY_ENDPOINT', 'IDENTITY_HEADER', WAKER_SECRET_KEY,
         ...(service.workloadKind === 'cron' ? ['CONTAINER_APP_JOB_NAME', 'CONTAINER_APP_JOB_EXECUTION_NAME'] :

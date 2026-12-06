@@ -4,6 +4,7 @@ import { addGoogleRecoveryCopy, type GoogleRecoverySource } from './gcp-recovery
 import { budgetMapping, type SpendWarning } from '../../../../domain/services/spend-warning.js';
 import { createHash } from 'node:crypto';
 import { CLOUD_RUN_RESERVED_ENV, type GcpStorageEnv, type GcpS3StorageEnv } from '../../../../domain/services/gcp-runtime-env.js';
+import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
 import type {
   EngineAuthentication,
   EngineConfiguration,
@@ -94,6 +95,11 @@ export interface GcpCloudRunServiceInput {
    * zero. A scheduled workflow scales the worker pool between 0 and 1.
    */
   pendingWorkQuery?: string;
+  /**
+   * worker: private internal-only Cloud Run Service woken on demand by a Cloud
+   * Tasks queue (and a 5-minute Cloud Scheduler fallback). Scales to zero when idle.
+   */
+  queueOnDemand?: boolean;
   minInstances?: number;
   maxInstances?: number;
   /** A positive existing revision minimum needs an explicit zero to clear it. */
@@ -243,8 +249,35 @@ export function domainEngineKey(domain: string, additional = false): string {
 
 const DOMAIN_PATTERN = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
 
+export const WORKER_DRAIN_PATH = '/_hypervibe/drain';
+export const WORKER_DRAIN_TIMEOUT = '600s';
+export const WORKER_FALLBACK_SCHEDULE = '*/5 * * * *';
+
+export function workerWakeQueueName(resourceName: string): string {
+  return `${resourceName}-wake`.slice(0, 100);
+}
+
+export function workerFallbackScheduleName(resourceName: string): string {
+  return `${resourceName}-fallback`.slice(0, 500);
+}
+
+export function workerWakeBufferUrl(projectId: string, region: string, resourceName: string): string {
+  return `https://cloudtasks.googleapis.com/v2beta3/projects/${projectId}/locations/${region}/queues/${workerWakeQueueName(resourceName)}/tasks:buffer`;
+}
+
 function wakerAddresses(key: string): string[] {
   return [`google_workflows_workflow.${key}_waker`, `google_cloud_scheduler_job.${key}_waker`, `google_cloud_run_v2_worker_pool_iam_member.${key}_waker`];
+}
+
+function queueWorkerAddresses(key: string, serviceKeys: string[]): string[] {
+  return [
+    `google_cloud_run_v2_service.${key}`,
+    `google_cloud_run_v2_service_iam_member.${key}_invoker`,
+    `google_cloud_tasks_queue.${key}_wake`,
+    `google_cloud_tasks_queue_iam_member.${key}_enqueuer_runtime`,
+    ...serviceKeys.map((serviceKey) => `google_cloud_tasks_queue_iam_member.${key}_enqueuer_service_${serviceKey}`),
+    `google_cloud_scheduler_job.${key}_fallback`,
+  ];
 }
 
 /**
@@ -357,11 +390,24 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
       return { name, value_source: [{ secret_key_ref: [{ secret: (input.secrets ?? []).some((entry) => entry.secretId === ref.secretId) ? `\${google_secret_manager_secret.${secretEngineKey(ref.secretId)}.secret_id}` : ref.secretId, version: ref.version }] }] };
     }),
   ];
-  const isWorker = service.workload === 'worker';
-  const minInstances = service.minInstances ?? (isWorker || service.alwaysOn ? 1 : 0);
+  const isQueueWorker = service.workload === 'worker' && service.queueOnDemand === true;
+  const isWorker = service.workload === 'worker' && !isQueueWorker;
+  const minInstances = isQueueWorker ? 0 : service.minInstances ?? (isWorker || service.alwaysOn ? 1 : 0);
+  const maxInstances = isQueueWorker ? service.maxInstances ?? 1 : service.maxInstances;
   // The provider retains an existing minimum when the optional/computed block is omitted.
   // Cloud Run omits the block after clearing it, so emit zero only while it is needed.
-  const configureScaling = minInstances !== 0 || service.maxInstances !== undefined || (service.observedMinInstances ?? 0) > 0;
+  const configureScaling = minInstances !== 0 || maxInstances !== undefined || (service.observedMinInstances ?? 0) > 0;
+  const queueWorkers = input.services.filter((entry) => entry.workload === 'worker' && entry.queueOnDemand === true);
+  if (queueWorkers.length) {
+    const wakeEntries: Array<[string, string]> = [
+      ...(queueWorkers.length === 1 ? [[WORKER_WAKE_URL_KEY, workerWakeBufferUrl(input.projectId, input.region, queueWorkers[0]!.resourceName)] as [string, string]] : []),
+      ...queueWorkers.map((entry): [string, string] => [workerWakeUrlEnvName(entry.logicalName), workerWakeBufferUrl(input.projectId, input.region, entry.resourceName)]),
+    ];
+    for (const [name, value] of wakeEntries) {
+      if (env.some((entry) => entry.name === name)) throw new Error(`Environment variable ${name} conflicts with on-demand worker wake URL.`);
+      env.push({ name, value });
+    }
+  }
   const buckets = (input.storage ?? []).filter((bucket) => bucket.injectInto.includes(service.logicalName));
   if (buckets.length > 1) throw new Error(`Service ${service.logicalName} can receive only one bucket's variables.`);
   for (const bucket of buckets) {
@@ -405,16 +451,17 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     name: service.resourceName,
     project: input.projectId,
     location: input.region,
-    ingress: isWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
+    ingress: isWorker || isQueueWorker ? 'INGRESS_TRAFFIC_INTERNAL_ONLY' : 'INGRESS_TRAFFIC_ALL',
     // Hypervibe's approval gate governs deletion; provider-side protection would block approved teardown.
     deletion_protection: false,
     labels: { 'managed-by': 'hypervibe', 'hv-service': gcpWorkloadLabel(service.logicalName),
       ...((input.spendWarning || input.labelForBillingExport) && input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
     template: [{
       service_account: service.runtimeServiceAccountEmail,
+      ...(isQueueWorker ? { timeout: WORKER_DRAIN_TIMEOUT, max_instance_request_concurrency: 1 } : {}),
       ...(configureScaling ? { scaling: [{
         min_instance_count: minInstances,
-        ...(service.maxInstances !== undefined ? { max_instance_count: service.maxInstances } : {}),
+        ...(maxInstances !== undefined ? { max_instance_count: maxInstances } : {}),
       }] } : {}),
       containers: [container],
       ...(wired ? { volumes: [{ name: 'cloudsql', cloud_sql_instance: [{ instances: [connection!.connectionName] }] }] } : {}),
@@ -575,6 +622,9 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   const workerPools: Record<string, unknown> = {};
   const workflows: Record<string, unknown> = {};
   const poolIam: Record<string, unknown> = {};
+  const taskQueues: Record<string, unknown> = {};
+  const taskQueueIam: Record<string, unknown> = {};
+  const allServiceKeys = [...new Set([...input.services.map((entry) => engineKey(entry.logicalName)), ...(input.retiredServices ?? []).map(engineKey)])];
   for (const service of input.services) {
     const key = engineKey(service.logicalName);
     if (seen.has(key)) throw new Error(`Duplicate engine address for service ${service.logicalName}.`);
@@ -593,9 +643,78 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       continue;
     }
     if (service.workload === 'worker') {
+      if (service.queueOnDemand) {
+        if (!input.runtimeServiceAccountEmail) throw new Error(`Queue-triggered worker ${service.logicalName} requires the environment runtime identity.`);
+        services[key] = serviceResource(input, service, connection);
+        iam[`${key}_invoker`] = {
+          project: input.projectId,
+          location: input.region,
+          name: `\${google_cloud_run_v2_service.${key}.name}`,
+          role: 'roles/run.invoker',
+          member: `serviceAccount:${service.runtimeServiceAccountEmail}`,
+        };
+        taskQueues[`${key}_wake`] = {
+          name: workerWakeQueueName(service.resourceName),
+          project: input.projectId,
+          location: input.region,
+          rate_limits: [{ max_concurrent_dispatches: 1, max_dispatches_per_second: 1 }],
+          retry_config: [{ max_attempts: 3, min_backoff: '10s', max_backoff: '60s' }],
+          http_target: [{
+            http_method: 'POST',
+            uri_override: [{
+              scheme: 'HTTPS',
+              host: `\${trimsuffix(trimprefix(google_cloud_run_v2_service.${key}.uri, "https://"), "/")}`,
+              path_override: [{ path: WORKER_DRAIN_PATH }],
+              uri_override_enforce_mode: 'ALWAYS',
+            }],
+            oidc_token: [{
+              service_account_email: service.runtimeServiceAccountEmail,
+              audience: `\${google_cloud_run_v2_service.${key}.uri}`,
+            }],
+          }],
+        };
+        taskQueueIam[`${key}_enqueuer_runtime`] = {
+          project: input.projectId,
+          location: input.region,
+          name: `\${google_cloud_tasks_queue.${key}_wake.name}`,
+          role: 'roles/cloudtasks.enqueuer',
+          member: `serviceAccount:${input.runtimeServiceAccountEmail}`,
+        };
+        for (const caller of input.services) {
+          if (caller.runtimeServiceAccountEmail === input.runtimeServiceAccountEmail) continue;
+          const callerKey = engineKey(caller.logicalName);
+          taskQueueIam[`${key}_enqueuer_service_${callerKey}`] = {
+            project: input.projectId,
+            location: input.region,
+            name: `\${google_cloud_tasks_queue.${key}_wake.name}`,
+            role: 'roles/cloudtasks.enqueuer',
+            member: `serviceAccount:${caller.runtimeServiceAccountEmail}`,
+          };
+        }
+        schedules[`${key}_fallback`] = {
+          name: workerFallbackScheduleName(service.resourceName),
+          project: input.projectId,
+          region: input.region,
+          schedule: WORKER_FALLBACK_SCHEDULE,
+          time_zone: 'Etc/UTC',
+          attempt_deadline: '60s',
+          http_target: [{
+            http_method: 'POST',
+            uri: `https://cloudtasks.googleapis.com/v2beta3/projects/${input.projectId}/locations/${input.region}/queues/\${google_cloud_tasks_queue.${key}_wake.name}/tasks:buffer`,
+            oauth_token: [{ service_account_email: input.runtimeServiceAccountEmail, scope: 'https://www.googleapis.com/auth/cloud-platform' }],
+          }],
+          // Paused on creation so the holding image is never called before the first release switches it on.
+          paused: true,
+          lifecycle: [{ ignore_changes: ['paused'] }],
+        };
+        for (const address of [...queueWorkerAddresses(key, allServiceKeys), `google_cloud_run_v2_worker_pool.${key}`, ...wakerAddresses(key)]) {
+          resources[address] = mapping;
+        }
+        continue;
+      }
       workerPools[key] = workerPoolResource(input, service, connection);
       resources[`google_cloud_run_v2_worker_pool.${key}`] = mapping;
-      for (const address of wakerAddresses(key)) resources[address] = mapping;
+      for (const address of [...wakerAddresses(key), ...queueWorkerAddresses(key, allServiceKeys)]) resources[address] = mapping;
       if (service.pendingWorkQuery) {
         if (!connection) throw new Error(`Worker ${service.logicalName} counts pending work in the database, so it needs one.`);
         // The waker acts as the pool's identity and reads the database as the shared identity's login.
@@ -785,7 +904,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     resources[`google_cloud_run_v2_service.${key}`] = mapping;
     resources[`google_cloud_run_v2_service_iam_member.${key}_public`] = mapping;
     resources[`google_cloud_run_v2_worker_pool.${key}`] = mapping;
-    for (const address of [...jobAddresses(key), ...wakerAddresses(key)]) resources[address] = mapping;
+    for (const address of [...jobAddresses(key), ...wakerAddresses(key), ...queueWorkerAddresses(key, allServiceKeys)]) resources[address] = mapping;
   }
   // A worker that used to be a service moves to a worker pool; the old service is retired.
   for (const service of input.services) {
@@ -815,7 +934,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   }
   if (input.gcpRuntimeSecretGrants === 'per-secret') {
     const consumers = input.services.map(service => ({
-      service, workload: service.workload === 'web' ? services : service.workload === 'worker' ? workerPools : jobs, key: engineKey(service.logicalName),
+      service, workload: service.workload === 'web' || (service.workload === 'worker' && service.queueOnDemand) ? services : service.workload === 'worker' ? workerPools : jobs, key: engineKey(service.logicalName),
     }));
     if (input.releaseJob) consumers.push({ service: input.releaseJob, workload: jobs, key: RELEASE_JOB_KEY });
     for (const { service, workload, key } of consumers) {
@@ -887,6 +1006,14 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
           ...(Object.keys(domainMappings).length ? { google_cloud_run_domain_mapping: domainMappings } : {}),
         },
       } : {},
+      ...(Object.keys(taskQueues).length ? {
+        'cloudtasks.tf.json': {
+          resource: {
+            google_cloud_tasks_queue: taskQueues,
+            ...(Object.keys(taskQueueIam).length ? { google_cloud_tasks_queue_iam_member: taskQueueIam } : {}),
+          },
+        },
+      } : {}),
       'cloudsql.tf.json': Object.keys(database.resource).length ? { resource: database.resource } : {},
       'memorystore.tf.json': Object.keys(redis).length ? { resource: { google_redis_instance: redis } } : {},
       'pubsub.tf.json': Object.keys(topics).length ? { resource: { google_pubsub_topic: topics, google_pubsub_subscription: subscriptions } } : {},

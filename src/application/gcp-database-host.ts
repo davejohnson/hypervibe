@@ -6,6 +6,7 @@ import { gcpDedicatedDatabaseOwner } from './gcp-database-location.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { ENGINE_DATABASE_URL_KEY, engineSecretId } from '../domain/services/engine-secret-id.js';
 import { readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { iamDatabaseUser } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
@@ -84,6 +85,23 @@ export async function freshHostConsumer(context: EngineContext, cloud: SharedDat
   const native = await cloud.listServers(context.gcpProjectId);
   return own.ok && (!own.present || own.value) && native.state === 'listed'
     && !native.servers.some(server => server.labels['hv-environment'] === context.environment.id.toLowerCase());
+}
+
+/**
+ * Resolves the hosted-database SQL-waker state for a tenant environment.
+ * Preserves recorded SQL-waker host grants while a tenant transitions from
+ * pendingWorkQuery to a queue-triggered on-demand worker, keeping the tenant DB,
+ * credentials, and rollback path intact without blocking the worker cutover.
+ */
+export function resolveHostSqlWakerState(input: {
+  savedOnDemand?: boolean;
+  removing: boolean;
+  services: ProjectSpec['environments'][string]['services'];
+}): { onDemand: boolean; legacySqlWakerRetained: boolean } {
+  const sqlOnDemand = Object.values(input.services).some(service => service.workloadKind === 'worker' && Boolean(service.onDemand));
+  const legacySqlWakerRetained = Boolean(!input.removing && input.savedOnDemand && !sqlOnDemand && Object.values(input.services).some(isQueueOnDemandWorker));
+  const onDemand = input.removing && input.savedOnDemand !== undefined ? input.savedOnDemand : legacySqlWakerRetained ? true : sqlOnDemand;
+  return { onDemand, legacySqlWakerRetained };
 }
 
 export async function resolveDatabaseHost(ctx: CommandContext, project: Project, spec: ProjectSpec, child: EngineContext, removing: boolean, verifiedScope?: GcpSecretScopeGate) {
@@ -168,12 +186,12 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   });
   if ('blocked' in scope && !removing) return { blocked: String(scope.blocked) };
   const accounts = 'identities' in scope ? scope.identities : {};
-  const onDemand = Object.values(env.services).some(service => service.workloadKind === 'worker' && service.onDemand);
+  const { onDemand, legacySqlWakerRetained } = resolveHostSqlWakerState({ savedOnDemand: saved?.onDemand, removing, services: env.services });
   // The release job borrows one of these services' identities.
   const clientAccounts = [...new Set(Object.keys(env.services).map(key => accounts[key] ?? child.runtimeServiceAccountEmail))].sort();
   const receipt: HostReceipt = {
     identity, consumerProjectId: child.gcpProjectId, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail,
-    clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand: removing && saved ? saved.onDemand : onDemand,
+    clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand,
   };
   if (saved && !isDeepStrictEqual(receipt, saved)) return { blocked: 'The hosted database has a different set of runtime identities or on-demand workers. Keep its recorded identities until the tenant is released.' };
   const accessTarget = {
@@ -204,7 +222,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       return set === 'done' ? undefined : set;
     },
   });
-  return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud };
+  return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud, legacySqlWakerRetained };
 }
 
 export type ResolvedHost = Exclude<Awaited<ReturnType<typeof resolveDatabaseHost>>, undefined | { blocked: string }>;

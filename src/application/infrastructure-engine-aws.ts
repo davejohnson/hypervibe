@@ -18,6 +18,7 @@ import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -351,6 +352,9 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     return targets;
   }));
   for (const [name, service] of Object.entries(environment.services)) {
+    if (isQueueOnDemandWorker(service)) {
+      problems.push(`Service ${name}: mode "on-demand" without onDemand.pendingWorkQuery is not yet available on the AWS engine. Use onDemand.pendingWorkQuery or mode "continuous" until queue-triggered on-demand workers are available on AWS.`);
+    }
     if (service.databaseEnvAliases) {
       const reserved = ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'ECS_CONTAINER_METADATA_URI_V4', 'ECS_CONTAINER_METADATA_URI', 'ECS_AGENT_URI',
         'AWS_EXECUTION_ENV', 'AWS_REGION', 'AWS_DEFAULT_REGION'];

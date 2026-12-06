@@ -53,7 +53,7 @@ import { cloudEngineFor, cloudEngineForPlan, type EnginePlanOutcome, type Engine
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
-  cloudRunGet, latestWakerExecution, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
+  cloudRunGet, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
@@ -68,7 +68,8 @@ import { registerEngineWebServiceResolver } from '../domain/services/domain-targ
 import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
-import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel, workerWakeQueueName } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan, reviewDedicatedSetupInstance, reviewDedicatedSetupLogin } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
@@ -78,7 +79,7 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
@@ -148,6 +149,7 @@ export const ENGINE_CACHE_ACCESS_BLOCKER = 'Redis needs one more Google Cloud pe
 export const ENGINE_DATABASE_CREDENTIAL_OPERATION = 'gcpDatabaseCredentialEnsure';
 export const ENGINE_WORKER_WAKE_GRANT_OPERATION = 'gcpWorkerWakeGrant';
 export const ENGINE_WORKER_ACCESS_BLOCKER = 'On-demand workers need one more Google Cloud permission for Hypervibe. Approve it with hv_launch approveAccess=["workers"], or run hv_connections provider="cloudrun" action="prepare" workerAccess="lifecycle" (preview, then confirm).';
+export const ENGINE_WORKER_QUEUE_ACCESS_BLOCKER = 'Queue-triggered on-demand workers need Cloud Tasks permission for Hypervibe. Approve it with hv_launch approveAccess=["worker-queue"], or run hv_connections provider="cloudrun" action="prepare" workerAccess="queue" (preview, then confirm).';
 /** Hypervibe-owned runtime secret holding the complete database connection URL. */
 import { ENGINE_DATABASE_URL_KEY, engineSecretId } from '../domain/services/engine-secret-id.js';
 export { ENGINE_DATABASE_URL_KEY, engineSecretId };
@@ -497,6 +499,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         ...(workload === 'web' && service.alwaysOn ? { alwaysOn: true } : {}),
         ...(service.workerPaused ? { minInstances: 0 } : {}),
         ...(workload === 'worker' && service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
+        ...(workload === 'worker' && isQueueOnDemandWorker(service) ? { queueOnDemand: true } : {}),
         ...(workload === 'job' ? { schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand } : {}),
       };
     });
@@ -1237,14 +1240,18 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const checkStorage = !!Object.keys(environmentSpec!.storage ?? {}).length && !isCloudPreparedForStorage(preparation, environmentProjectId);
   const queueBlocker = Object.keys(environmentSpec!.queues ?? {}).length ? queuePreparationBlocker(preparation, 'cloudrun', environmentProjectId) : undefined;
   const checkQueues = Boolean(queueBlocker);
-  const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues)
+  const checkWorkerQueue = Object.values(environmentSpec!.services).some(isQueueOnDemandWorker) && !isCloudPreparedForQueueWorker(preparation, environmentProjectId);
+  const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues || checkWorkerQueue)
     ? await readGoogleProjectManagementAccess({ project: context.gcpProjectId, deployment: JSON.parse(context.adapter.engineConnection().credentials).client_email,
-      runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues }) : undefined;
+      runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues, workerQueue: checkWorkerQueue }) : undefined;
   if (checkStorage && !sharedAccess?.storage) {
     return { blocked: [ENGINE_STORAGE_ACCESS_BLOCKER] };
   }
   if (environmentSpec!.cache && !isCloudPreparedForCache(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_CACHE_ACCESS_BLOCKER] };
+  }
+  if (checkWorkerQueue && !sharedAccess?.workerQueue) {
+    return { blocked: [ENGINE_WORKER_QUEUE_ACCESS_BLOCKER] };
   }
   if (Object.values(environmentSpec!.services).some((service) => service.onDemand) && !isCloudPreparedForWorkerWake(preparation, environmentProjectId)) {
     return { blocked: [ENGINE_WORKER_ACCESS_BLOCKER] };
@@ -1944,6 +1951,13 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (host && engineBinding.database && options.teardown) actions = actions.filter(action => action.id !== 'cleanup:leftovers');
   describeFixedWorkerCountChanges(serviceActions, environmentSpec!, 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count');
   describeStorageAutoTieringChanges(serviceActions, environmentSpec!, 'gcp');
+  const boundServiceRecords = (context.environment.platformBindings as { services?: Record<string, { workerPoolName?: string }> }).services ?? {};
+  const workerCutoverWarnings = Object.entries(environmentSpec!.services)
+    .filter(([name, service]) => isQueueOnDemandWorker(service) && Boolean(boundServiceRecords[name]?.workerPoolName))
+    .map(([name]) => `Worker ${name} is moving from a Cloud Run worker pool to a private scale-to-zero Cloud Run service. Deploy an image with POST /_hypervibe/drain and retry-safe job claiming before or right after applying; the 5-minute fallback schedule starts paused until the first release.`);
+  const hostTransitionWarnings = host?.legacySqlWakerRetained
+    ? ['The hosted database still keeps its legacy SQL-waker login and access grant so you can roll back to onDemand.pendingWorkQuery while verifying the new worker; teardown removes them when the environment is retired.']
+    : [];
   const warnings = [
     ...secretScope.warnings,
     gcpInfrastructureNotes.release,
@@ -1957,6 +1971,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ? [gcpInfrastructureNotes.database]
       : []),
     ...(placed?.warnings ?? []),
+    ...workerCutoverWarnings,
+    ...hostTransitionWarnings,
     ...continuousWorkerWarnings(environmentSpec!),
   ];
   if (!options.teardown && (monitorsEnvironment(environmentSpec) || gcpObserverNeedsRevocation(project.id, environmentName, context.environment.platformBindings))) {
@@ -2211,7 +2227,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     for (const previous of legacy) {
       const planId = previous.engine?.planId;
       const segment = previous.actions.map(engineSegmentOf).find(item => item?.addresses.some(address =>
-        /^(google_cloud_scheduler_job|google_workflows_workflow|google_pubsub_subscription)\./.test(address)));
+        /^(google_cloud_scheduler_job|google_workflows_workflow|google_pubsub_subscription|google_cloud_tasks_queue)\./.test(address)));
       if (!planId || !segment) continue;
       const retained = await engine.inspectReviewedPlan({ backend: gcpEngineBackend, state: context.state, auth: context.auth, planId, segment,
         project: shown => teardownResourceIds(shown, context.gcpProjectId, context.region) });
@@ -3207,7 +3223,8 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
   options: { start?: { startCommand: string | undefined }; cutover?: boolean; reviewed?: Record<string, any> }): Promise<EngineReleaseResult> {
   // Scheduled jobs keep their command. Rollback also preserves the serving service or worker command.
   const released = await releaseImage(await context.adapter.engineAccessToken(), context, resource, imageUri, kind,
-    kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed);
+    kind === 'jobs' ? undefined : options.start, options.cutover, options.reviewed,
+    kind === 'services' && isQueueOnDemandWorker(serviceSpec) ? { resumeFallbackSchedule: true } : undefined);
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
     const path = serviceSpec.healthCheckPath ?? '/';
@@ -3268,6 +3285,7 @@ export interface EngineWorkerStatus {
   mode: 'on-demand' | 'always-on' | 'pause-requested';
   instances?: number;
   waker?: { lastRunAt?: string; state?: string; pendingWork?: number; readError?: WakerReadFailure };
+  queue?: { wakeQueue: string; fallbackSchedule: 'ENABLED' | 'PAUSED' | 'ABSENT' | 'UNKNOWN' };
 }
 
 /**
@@ -3281,7 +3299,7 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return { blocked: context.blocked };
   const token = await context.adapter.engineAccessToken();
-  const bound = (context.environment.platformBindings as { services?: Record<string, { workerPoolName?: string }> }).services ?? {};
+  const bound = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; workerPoolName?: string }> }).services ?? {};
   const workers: EngineWorkerStatus[] = [];
   const warnings: string[] = await gcpSecretScopeNotes(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
@@ -3289,6 +3307,21 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
     if (service.workloadKind !== 'worker') continue;
+    if (isQueueOnDemandWorker(service)) {
+      const resource = bound[name]?.serviceId;
+      const status: EngineWorkerStatus = { service: name, mode: 'on-demand' };
+      if (resource) {
+        const fallbackSchedule = await readFallbackScheduleState(token, context, resource);
+        status.queue = { wakeQueue: workerWakeQueueName(resource), fallbackSchedule };
+        if (fallbackSchedule === 'PAUSED') {
+          warnings.push(`Worker ${name}'s 5-minute fallback schedule is paused. Run hv_deploy to release the worker image and switch it on.`);
+        } else if (fallbackSchedule === 'ABSENT' || fallbackSchedule === 'UNKNOWN') {
+          warnings.push(`Worker ${name}'s 5-minute fallback schedule is ${fallbackSchedule.toLowerCase()}; missed wakes may wait.`);
+        }
+      }
+      workers.push(status);
+      continue;
+    }
     const resource = bound[name]?.workerPoolName;
     const status: EngineWorkerStatus = { service: name, mode: service.workerPaused ? 'pause-requested' : service.onDemand ? 'on-demand' : 'always-on' };
     if (resource) {

@@ -60,19 +60,20 @@ export function readPubsubTopic(token: string, gcpProjectId: string, topicId: st
 }
 
 const teardownCollections = {
-  jobs: { type: 'google_cloud_scheduler_job', api: 'cloudscheduler' },
-  workflows: { type: 'google_workflows_workflow', api: 'workflows' },
-  subscriptions: { type: 'google_pubsub_subscription', api: 'pubsub' },
+  jobs: { type: 'google_cloud_scheduler_job', api: 'cloudscheduler', version: 'v1' },
+  workflows: { type: 'google_workflows_workflow', api: 'workflows', version: 'v1' },
+  subscriptions: { type: 'google_pubsub_subscription', api: 'pubsub', version: 'v1' },
+  queues: { type: 'google_cloud_tasks_queue', api: 'cloudtasks', version: 'v2' },
 } as const;
 
 function teardownEndpoint(id: string, project: string, region: string) {
   const [collection, name] = id.split('/').slice(-2);
   if (!name || !/^[A-Za-z0-9][A-Za-z0-9._~%+-]*$/.test(name)) return;
-  if (collection !== 'jobs' && collection !== 'workflows' && collection !== 'subscriptions') return;
+  if (collection !== 'jobs' && collection !== 'workflows' && collection !== 'subscriptions' && collection !== 'queues') return;
   const parent = collection === 'subscriptions' ? `projects/${project}` : `projects/${project}/locations/${region}`;
   if (id !== `${parent}/${collection}/${name}`) return;
-  const { type, api } = teardownCollections[collection];
-  return { type, url: `https://${api}.googleapis.com/v1/${parent}/${collection}/${encodeURIComponent(name)}` };
+  const { type, api, version } = teardownCollections[collection];
+  return { type, url: `https://${api}.googleapis.com/${version}/${parent}/${collection}/${encodeURIComponent(name)}` };
 }
 
 /** Keep only provider IDs of these managed resources from the approved destroy, before OpenTofu drops them from state. */

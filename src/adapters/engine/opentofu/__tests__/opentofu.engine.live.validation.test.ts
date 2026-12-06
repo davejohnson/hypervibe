@@ -388,6 +388,30 @@ describe('OpenTofu engine (real binary, no cloud writes): generated configuratio
     expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
   }, 300_000);
 
+  it('validates a queue-triggered on-demand worker: internal Cloud Run service, Cloud Tasks wake queue, and paused fallback schedule', async () => {
+    const configuration = buildCloudRunConfiguration({
+      projectId: 'demo-project', region: 'us-central1', runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com',
+      services: [
+        {
+          logicalName: 'web', resourceName: 'web-staging', workload: 'web',
+          initialImage: `us-docker.pkg.dev/demo-project/app/web@sha256:${'a'.repeat(64)}`,
+          runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', public: true,
+        },
+        {
+          logicalName: 'worker', resourceName: 'worker-staging', workload: 'worker', queueOnDemand: true,
+          initialImage: `us-docker.pkg.dev/demo-project/app/worker@sha256:${'b'.repeat(64)}`,
+          runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com', public: false,
+        },
+      ],
+    });
+    const files = configuration.files as any;
+    expect(files['workerpools.tf.json']).toEqual({});
+    expect(files['cloudrun.tf.json'].resource.google_cloud_run_v2_service.worker.ingress).toBe('INGRESS_TRAFFIC_INTERNAL_ONLY');
+    expect(files['cloudtasks.tf.json'].resource.google_cloud_tasks_queue.worker_wake.http_target[0].http_method).toBe('POST');
+    expect(files['jobs.tf.json'].resource.google_cloud_scheduler_job.worker_fallback.paused).toBe(true);
+    expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
+  }, 300_000);
+
   it('validates Pub/Sub queues (runtime access comes from the queue setup add-on)', async () => {
     const configuration = buildCloudRunConfiguration({
       projectId: 'demo-project', region: 'us-central1', runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com',

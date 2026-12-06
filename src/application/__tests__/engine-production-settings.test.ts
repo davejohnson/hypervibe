@@ -126,13 +126,11 @@ describe('production settings on Google Cloud', () => {
     if (!result.success) expect(result.error.issues.map(issue => issue.path.at(-1))).toContain('mode');
   });
 
-  it.each(['cloudrun', 'aws', 'azure'] as const)('blocks queue-triggered mode "on-demand" without pendingWorkQuery on %s until implemented', (provider) => {
+  it.each(['aws', 'azure'] as const)('blocks queue-triggered mode "on-demand" without pendingWorkQuery on %s until implemented', (provider) => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
       hosting: { provider }, services: { worker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'npm run worker' } },
     } } });
-    const problems = provider === 'cloudrun' ? engineEnvironmentProblems(spec, 'staging')
-      : provider === 'aws' ? awsEngineProblems(spec, 'staging')
-      : azureEngineProblems(spec, 'staging');
+    const problems = provider === 'aws' ? awsEngineProblems(spec, 'staging') : azureEngineProblems(spec, 'staging');
     expect(problems).toContainEqual(expect.stringContaining('mode "on-demand" without onDemand.pendingWorkQuery is not yet available'));
   });
 
