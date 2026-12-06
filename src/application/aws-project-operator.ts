@@ -10,7 +10,7 @@ export const awsProjectStateBucket = (repository: string, projectName: string, a
  * checks IAM authority again on every assumption, including an approved apply. */
 export async function awsProjectOperatorAuthentication(account: string, region: string, bucket: string, project: string, repository: string,
   signal?: AbortSignal): Promise<EngineAuthentication | { blocked: string }> {
-  const login = await signInToAws({ region, waitMs: 1000, context: { project, repository, purpose: 'manage the infrastructure recorded in this project’s AWS account' } });
+  const login = await signInToAws({ region, context: { project, repository, purpose: 'manage the infrastructure recorded in this project’s AWS account' } });
   if (login.status !== 'signed_in') return { blocked: login.status === 'waiting' ? 'Finish your AWS sign-in at ' + login.url : login.message };
   const denied = (blocked: string) => { discardAwsSignInSession(login.session); return { blocked }; };
   if (login.session.accountId !== account) return denied('Your AWS sign-in belongs to a different account than the recorded project.');
