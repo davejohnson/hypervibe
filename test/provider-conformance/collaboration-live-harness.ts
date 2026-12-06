@@ -168,7 +168,6 @@ export function collaborationFixtureEnvironment(
     email: { enabled: false },
     envVars: {
       CONFORMANCE_APP_REVISION: revision,
-      COLLAB_AUTHOR: revision.startsWith('bob') ? 'bob' : 'alice',
     },
     deploy: { strategy: 'manual' },
   };
