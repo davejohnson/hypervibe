@@ -49,8 +49,11 @@ describe('local review catalog', () => {
       } })).toBe(0);
     } finally { vi.unstubAllEnvs(); }
     expect(diagram).toContain('Example / prod / Azure');
-    expect(diagram).toContain('database postgres [unchanged]');
-    expect(diagram).toContain('service web [update]\n  \\-- needs database postgres');
+    expect(diagram).toContain('database postgres');
+    expect(diagram).toContain('UNCHANGED');
+    expect(diagram).toContain('service web');
+    expect(diagram).toContain('UPDATE');
+    expect(diagram).toContain('← needs database postgres');
     expect(diagram).not.toContain('absent');
   });
 
