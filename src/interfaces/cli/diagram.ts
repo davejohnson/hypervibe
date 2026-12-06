@@ -195,9 +195,10 @@ export async function runDiagram(
           live = { warnings: [`Live status read failed: ${message}`] };
         }
       }
+      const baseLabel = environmentName(spec.environmentNames, envKey);
       return {
         id: envKey,
-        label: environmentName(spec.environmentNames, envKey),
+        label: envSpec.maintenance?.enabled ? `${baseLabel} (off)` : baseLabel,
         model: buildEnvironmentDiagramModel(spec, envKey, envSpec, live),
       };
     };

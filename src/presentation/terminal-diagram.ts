@@ -192,8 +192,15 @@ function pctTone(pct: number): NodeTone {
 function formatServiceStatus(
   kind: 'web' | 'worker' | 'cron',
   live?: LiveServiceRuntime,
-  specFlags?: { alwaysOn?: boolean; onDemand?: boolean; workerPaused?: boolean; cronSchedule?: string },
-): { icon: string; tone: NodeTone; summary: string } {
+  specFlags?: { alwaysOn?: boolean; onDemand?: boolean; workerPaused?: boolean; cronSchedule?: string; maintenancePaused?: boolean },
+): { icon: string; tone: NodeTone; summary: string; paused?: boolean } {
+  if (specFlags?.maintenancePaused) {
+    if (live && (live.activity === 'running' || (live.running !== undefined && live.running > 0))) {
+      const instances = live.running !== undefined && live.desired !== undefined ? ` ${live.running}/${live.desired}` : '';
+      return { icon: '▲', tone: 'warn', summary: `running (maint on!)${instances}`, paused: false };
+    }
+    return { icon: '○', tone: 'muted', summary: 'off (maintenance)', paused: true };
+  }
   if (live) {
     const failed = live.health === 'failed' || live.activity === 'failed';
     const healthy = live.health === 'healthy' || live.activity === 'running';
@@ -211,7 +218,7 @@ function formatServiceStatus(
       return { icon: '◐', tone: 'warn', summary: label(live.status ?? 'Starting') + instances };
     }
     if (idle) {
-      return { icon: '○', tone: 'muted', summary: label(live.status ?? 'Idle') + instances };
+      return { icon: '○', tone: 'muted', summary: label(live.status ?? 'Idle') + instances, paused: true };
     }
     if (healthy) {
       return {
@@ -225,10 +232,20 @@ function formatServiceStatus(
     }
     return { icon: '◌', tone: 'muted', summary: label(live.status ?? 'Status unknown') + instances };
   }
-  if (specFlags?.workerPaused) return { icon: '○', tone: 'muted', summary: 'paused' };
+  if (specFlags?.workerPaused) return { icon: '○', tone: 'muted', summary: 'paused', paused: true };
   if (kind === 'cron') return { icon: '◷', tone: 'info', summary: specFlags?.cronSchedule ? label(specFlags.cronSchedule) : 'scheduled' };
   if (kind === 'worker') return { icon: '●', tone: 'default', summary: specFlags?.onDemand ? 'on-demand' : 'always-on' };
   return { icon: '●', tone: 'info', summary: specFlags?.alwaysOn ? 'always-on' : 'web service' };
+}
+
+function dnsProviderBadge(provider: string): string {
+  switch (provider) {
+    case 'cloudflare': return 'CF DNS';
+    case 'aws': return 'R53 DNS';
+    case 'gcp': return 'GCP DNS';
+    case 'azure': return 'AZ DNS';
+    default: return 'DNS';
+  }
 }
 
 export function buildEnvironmentDiagramModel(
@@ -242,7 +259,23 @@ export function buildEnvironmentDiagramModel(
   const provider = label(cloud(env.hosting.provider));
   const region = env.hosting.region ? label(env.hosting.region) : undefined;
   const title = `${label(spec.project)} / ${envLabel} / ${provider}${region ? ` (${region})` : ''}`;
-  const subtitle = live ? 'Live architecture' : 'Configured infrastructure';
+
+  const maint = env.maintenance?.enabled === true ? env.maintenance : undefined;
+  const maintMode = maint ? (maint.mode ?? 'data') : undefined;
+  const primaryDomain = env.domain?.trim().toLowerCase().replace(/\.$/, '');
+  const forwardingTarget = primaryDomain && env.domainTarget
+    ? `${display(env.domainTarget.environment)} / ${label(env.domainTarget.service)}`
+    : undefined;
+  const maintPageActive = Boolean(maint && maint.page !== 'off' && !forwardingTarget);
+
+  const baseSubtitle = live ? 'Live architecture' : 'Configured infrastructure';
+  const subtitle = maint
+    ? forwardingTarget
+      ? `${live ? 'Live · ' : ''}OFF (maintenance) · traffic forwarded to ${forwardingTarget}`
+      : maintMode === 'application'
+        ? `${live ? 'Live · ' : ''}OFF (app maintenance · data stores remain available)`
+        : `${live ? 'Live · ' : ''}OFF (full maintenance · app and data paused)`
+    : baseSubtitle;
 
   const lanes: DiagramLane[] = [
     { id: 'ingress', label: 'INGRESS' },
@@ -270,41 +303,113 @@ export function buildEnvironmentDiagramModel(
 
   for (const [idx, route] of routes.entries()) {
     const domain = label(route.domain);
-    const crossEnvTarget = route.domain === env.domain && env.domainTarget
-      ? `${display(env.domainTarget.environment)} / ${label(env.domainTarget.service)}`
-      : undefined;
+    const isPrimary = Boolean(primaryDomain && route.domain === primaryDomain);
+    const isEdge = Boolean(edge && route.domain === edge.hostname);
+    const isLb = Boolean(lb && route.domain === lb.hostname);
+    const routeDns = route.dns ?? (isPrimary ? env.dns : undefined);
+    const crossEnvTarget = isPrimary ? forwardingTarget : undefined;
     const targetService = crossEnvTarget ? undefined : route.service ? label(route.service) : undefined;
+    const legacyRailwayCf = isPrimary && env.hosting.provider === 'railway' && !routeDns;
+    const cfProxyOn = routeDns?.policy?.proxy === 'on'
+      || (routeDns?.policy?.proxy !== 'off' && isPrimary && (env.domainProxy === true || (legacyRailwayCf && env.domainProxy !== false)));
+    const isCloudflare = routeDns?.provider === 'cloudflare'
+      || (isPrimary && env.domainProxy !== undefined)
+      || legacyRailwayCf
+      || isEdge
+      || Boolean(crossEnvTarget)
+      || (isPrimary && env.domainRegistration?.provider === 'cloudflare');
     const nodeId = `ingress:${idx}:${domain}`;
+
+    let badge = 'HTTPS';
+    let icon = '▸';
+    let tone: NodeTone = targetService || crossEnvTarget ? 'info' : 'warn';
+    let dashed = false;
     const body: DiagramCardLine[] = [];
+
     if (crossEnvTarget) {
+      badge = 'CF WORKER';
+      icon = '↪';
+      tone = 'info';
+      body.push({ text: 'Cloudflare Worker', tone: 'info' });
       body.push({ text: `→ ${crossEnvTarget}`, tone: 'info' });
-    } else if (targetService) {
-      body.push({ text: `→ ${targetService}`, tone: 'info' });
-      const list = domainsByService.get(route.service!) ?? [];
-      list.push(domain);
-      domainsByService.set(route.service!, list);
-      if (serviceNameSet.has(route.service!)) {
-        edges.push({ from: nodeId, to: `service:${route.service!}`, label: 'https' });
+    } else if (isEdge) {
+      badge = 'CF EDGE';
+      icon = '▸';
+      tone = 'info';
+      body.push({ text: `Cloudflare (${display(edge!.fromEnvironment)})`, tone: 'info' });
+      body.push({ text: targetService ? `→ ${targetService}` : 'service unspecified', tone: targetService ? 'info' : 'warn' });
+      if (targetService && !maint) {
+        const list = domainsByService.get(route.service!) ?? [];
+        list.push(domain);
+        domainsByService.set(route.service!, list);
+        if (serviceNameSet.has(route.service!)) {
+          edges.push({ from: nodeId, to: `service:${route.service!}`, label: 'https' });
+        }
+      }
+    } else if (maintPageActive) {
+      badge = isCloudflare ? 'CF MAINT' : 'MAINT';
+      icon = '○';
+      tone = 'warn';
+      dashed = true;
+      body.push({ text: isCloudflare ? 'Cloudflare maint page' : 'Maintenance page', tone: 'warn' });
+      body.push({ text: 'traffic paused', tone: 'muted' });
+    } else if (isLb) {
+      badge = 'GCP LB';
+      body.push({ text: isCloudflare ? 'Google LB · Cloudflare' : 'Google HTTPS LB', tone: 'info' });
+      body.push({ text: targetService ? `→ ${targetService}` : 'service unspecified', tone: targetService ? 'info' : 'warn' });
+      if (targetService && !maint) {
+        const list = domainsByService.get(route.service!) ?? [];
+        list.push(domain);
+        domainsByService.set(route.service!, list);
+        if (serviceNameSet.has(route.service!)) {
+          edges.push({ from: nodeId, to: `service:${route.service!}`, label: 'https' });
+        }
       }
     } else {
-      body.push({ text: 'service unspecified', tone: 'warn' });
+      if (isCloudflare) {
+        badge = cfProxyOn ? 'CF PROXY' : 'CF DNS';
+        body.push({ text: cfProxyOn ? 'Cloudflare · proxied' : 'Cloudflare DNS', tone: 'info' });
+      } else if (routeDns) {
+        badge = dnsProviderBadge(routeDns.provider);
+        body.push({ text: `${providerName(routeDns.provider)} DNS`, tone: 'muted' });
+      }
+      if (targetService) {
+        body.push({ text: `→ ${targetService}`, tone: 'info' });
+        const list = domainsByService.get(route.service!) ?? [];
+        list.push(domain);
+        domainsByService.set(route.service!, list);
+        if (serviceNameSet.has(route.service!) && !maint) {
+          edges.push({ from: nodeId, to: `service:${route.service!}`, label: 'https' });
+        }
+      } else {
+        body.push({ text: 'service unspecified', tone: 'warn' });
+      }
     }
+
     const details = [
       `Hostname: ${domain}`,
+      ...(isCloudflare ? [`Edge / DNS: Cloudflare${cfProxyOn ? ' (proxied)' : isEdge ? ' (Worker edge)' : crossEnvTarget ? ' (Worker forwarding)' : ' (DNS only)'}`]
+        : routeDns ? [`DNS provider: ${providerName(routeDns.provider)}`] : []),
+      ...(routeDns?.zone?.name ? [`DNS zone: ${label(routeDns.zone.name)}`] : []),
+      ...(isPrimary && env.domainRegistration ? [`Registrar: ${providerName(env.domainRegistration.provider)}`] : []),
       crossEnvTarget
-        ? `Target: ${crossEnvTarget} (cross-environment)`
-        : targetService
-          ? `Target service: ${targetService}`
-          : 'Target service: unspecified',
-      ...(route.dns?.provider ? [`DNS provider: ${providerName(route.dns.provider)}`] : []),
+        ? `Forwarding target: ${crossEnvTarget} (cross-environment)`
+        : isEdge
+          ? `Forwarded from: ${display(edge!.fromEnvironment)} → ${targetService ?? 'unspecified'}`
+          : maintPageActive
+            ? 'Routing: maintenance page active (local app traffic paused)'
+            : targetService
+              ? `Target service: ${targetService}`
+              : 'Target service: unspecified',
     ];
     nodes.push({
       id: nodeId,
       laneId: 'ingress',
       title: domain,
-      badge: 'HTTPS',
-      icon: '▸',
-      tone: targetService || crossEnvTarget ? 'info' : 'warn',
+      badge,
+      icon,
+      tone,
+      dashed,
       body,
       details,
     });
@@ -330,6 +435,7 @@ export function buildEnvironmentDiagramModel(
       onDemand: Boolean(service.onDemand),
       workerPaused: service.workerPaused,
       cronSchedule: service.cronSchedule,
+      maintenancePaused: Boolean(maint),
     });
 
     if (svcLive) {
@@ -423,14 +529,18 @@ export function buildEnvironmentDiagramModel(
       badge,
       icon: status.icon,
       tone: status.tone,
-      dashed: Boolean(service.workerPaused || svcLive?.activity === 'idle'),
+      dashed: Boolean(status.paused || service.workerPaused || svcLive?.activity === 'idle'),
       body,
       footer: volumeFooter,
-      details,
+      details: [
+        ...(maint ? [`Maintenance: off (${maintMode} maintenance enabled)`] : []),
+        ...details,
+      ],
     });
   }
 
   // Data & Storage tier
+  const dataPaused = Boolean(maint && maintMode === 'data');
   if (db) {
     const serverNote = db.hostEnvironment
       ? `shared w/ ${display(db.hostEnvironment)}`
@@ -439,16 +549,20 @@ export function buildEnvironmentDiagramModel(
         : 'dedicated server';
     const replicas = Object.keys(db.resilience?.replicas ?? {});
     const dbLive = live?.database;
-    const dbTone: NodeTone = dbLive?.health === 'failed'
-      ? 'err'
-      : dbLive?.health === 'degraded'
-        ? 'warn'
-        : dbLive?.health === 'healthy'
-          ? 'ok'
-          : 'info';
-    const dbIcon = dbTone === 'err' ? '✗' : dbTone === 'warn' ? '▲' : '●';
+    const dbTone: NodeTone = dataPaused
+      ? 'muted'
+      : dbLive?.health === 'failed'
+        ? 'err'
+        : dbLive?.health === 'degraded'
+          ? 'warn'
+          : dbLive?.health === 'healthy'
+            ? 'ok'
+            : 'info';
+    const dbIcon = dataPaused ? '○' : dbTone === 'err' ? '✗' : dbTone === 'warn' ? '▲' : '●';
     const dbBody: DiagramCardLine[] = [];
-    if (dbLive?.status) dbBody.push({ text: label(dbLive.status), tone: dbTone });
+    if (dataPaused) dbBody.push({ text: 'off (maintenance)', tone: 'muted' });
+    else if (dbLive?.status) dbBody.push({ text: label(dbLive.status), tone: dbTone });
+    else if (maint && maintMode === 'application') dbBody.push({ text: 'available (app off)', tone: 'info' });
     dbBody.push({ text: serverNote, tone: 'muted' });
     if (dbLive?.backupSummary) dbBody.push({ text: label(dbLive.backupSummary), tone: 'ok' });
     else if (db.automatedBackups) dbBody.push({ text: 'backups enabled', tone: 'ok' });
@@ -463,13 +577,16 @@ export function buildEnvironmentDiagramModel(
       badge: 'DB',
       icon: dbIcon,
       tone: dbTone,
+      dashed: dataPaused,
       body: dbBody,
       footer: callers.length
         ? { text: `← ${callers.join(', ')}`, tone: 'muted' }
         : { text: 'no linked services', tone: 'muted' },
       details: [
         `Database: ${envLabel} PostgreSQL database (${serverNote})`,
+        ...(dataPaused ? ['Maintenance: paused (data maintenance)'] : maint ? ['Maintenance: remains available while app is paused'] : []),
         ...(db.automatedBackups ? ['Automated backups: enabled'] : []),
+        ...(env.backups?.mode === 'disabled' ? [`Backups: disabled (${label(env.backups.reason)})`] : []),
         ...(db.resilience?.availability ? [`Availability: ${label(db.resilience.availability)}`] : []),
         ...(replicas.length ? [`Read replicas: ${replicas.map(label).join(', ')}`] : []),
         ...(dbLive?.status ? [`Live status: ${label(dbLive.status)}`] : []),
@@ -524,12 +641,14 @@ export function buildEnvironmentDiagramModel(
       laneId: 'storage',
       title: 'redis',
       badge: 'CACHE',
-      icon: '◆',
-      tone: 'info',
-      body: [{ text: 'Redis cache', tone: 'muted' }],
+      icon: dataPaused ? '○' : '◆',
+      tone: dataPaused ? 'muted' : 'info',
+      dashed: dataPaused,
+      body: [{ text: dataPaused ? 'off (maintenance)' : 'Redis cache', tone: 'muted' }],
       footer: callers.length ? { text: `← ${callers.join(', ')}`, tone: 'muted' } : undefined,
       details: [
         'Cache: Redis',
+        ...(dataPaused ? ['Maintenance: paused (data maintenance)'] : []),
         ...(callers.length ? [`Used by: ${callers.join(', ')}`] : []),
       ],
     });
@@ -554,7 +673,45 @@ export function buildEnvironmentDiagramModel(
     });
   }
 
-  // External services lane (email, payments)
+  // External services lane (Cloudflare Turnstile, reCAPTCHA, email, payments, webhooks)
+  if (env.turnstile) {
+    const count = env.turnstile.allowedDomains.length;
+    nodes.push({
+      id: 'ext:turnstile',
+      laneId: 'external',
+      title: 'turnstile',
+      badge: 'CF BOT',
+      icon: '◆',
+      tone: 'info',
+      body: [
+        { text: 'Cloudflare Turnstile', tone: 'info' },
+        { text: `${label(env.turnstile.mode)} · ${count} domain${count === 1 ? '' : 's'}`, tone: 'muted' },
+      ],
+      details: [
+        `Bot protection: Cloudflare Turnstile (${label(env.turnstile.mode)})`,
+        `Allowed domains: ${env.turnstile.allowedDomains.map(label).join(', ')}`,
+      ],
+    });
+  }
+  if (env.recaptcha) {
+    const count = env.recaptcha.allowedDomains.length;
+    nodes.push({
+      id: 'ext:recaptcha',
+      laneId: 'external',
+      title: 'recaptcha',
+      badge: 'BOT',
+      icon: '◆',
+      tone: 'info',
+      body: [
+        { text: 'Google reCAPTCHA', tone: 'info' },
+        { text: `${count} domain${count === 1 ? '' : 's'}`, tone: 'muted' },
+      ],
+      details: [
+        'Bot protection: Google reCAPTCHA',
+        `Allowed domains: ${env.recaptcha.allowedDomains.map(label).join(', ')}`,
+      ],
+    });
+  }
   if (env.email?.enabled) {
     const sender = env.email.sender?.address ? label(env.email.sender.address) : undefined;
     const inbound = env.email.inbound?.hostname ? label(env.email.inbound.hostname) : undefined;
@@ -586,9 +743,35 @@ export function buildEnvironmentDiagramModel(
       details: [`Payments: Stripe (${mode})`],
     });
   }
+  for (const [hookName, hook] of Object.entries(env.webhooks ?? {})) {
+    const safeName = label(hookName);
+    const vendor = providerName(hook.vendor);
+    nodes.push({
+      id: `ext:webhook:${hookName}`,
+      laneId: 'external',
+      title: safeName,
+      badge: 'HOOK',
+      icon: '◆',
+      tone: 'info',
+      body: [
+        { text: `${vendor} → ${label(hook.service)}`, tone: 'info' },
+        { text: label(hook.path), tone: 'muted' },
+      ],
+      details: [
+        `Webhook: ${safeName} (${vendor})`,
+        `Target: ${label(hook.service)} ${label(hook.path)}`,
+      ],
+    });
+  }
 
   // Summary pills
   const summary: DiagramSummaryPill[] = [];
+  if (maint) {
+    summary.push({
+      text: forwardingTarget ? `○ OFF · → ${display(env.domainTarget!.environment)}` : '○ OFF (maintenance)',
+      tone: 'warn',
+    });
+  }
   if (live) {
     if (onlineCount) summary.push({ text: `● ${onlineCount} online`, tone: 'ok' });
     if (failedCount) summary.push({ text: `✗ ${failedCount} failed`, tone: 'err' });
@@ -606,8 +789,10 @@ export function buildEnvironmentDiagramModel(
   } else {
     const serviceCount = serviceEntries.length;
     const storeCount = (db ? 1 : 0) + storageEntries.length + (env.cache ? 1 : 0) + queueEntries.length;
-    if (serviceCount) summary.push({ text: `${serviceCount} service${serviceCount === 1 ? '' : 's'}`, tone: 'info' });
+    if (serviceCount) summary.push({ text: `${serviceCount} service${serviceCount === 1 ? '' : 's'}`, tone: maint ? 'muted' : 'info' });
     if (storeCount) summary.push({ text: `${storeCount} store${storeCount === 1 ? '' : 's'}`, tone: 'muted' });
+    if (env.backups?.mode === 'disabled') summary.push({ text: 'backups off', tone: 'muted' });
+    if (env.deploy?.autoDeploy === false) summary.push({ text: 'auto-deploy off', tone: 'muted' });
     if (env.alarms) summary.push({ text: 'alarms on', tone: 'ok' });
   }
 
@@ -1086,8 +1271,14 @@ export function renderDiagram(model: DiagramModel, options: DiagramRenderOptions
         const isLastRow = rIdx === current.rows.length - 1;
         const bodyHeight = Math.max(1, ...rowNodes.map(n => n.body.length));
         const singleWideIngress = current.lane.id === 'ingress' && rowNodes.length === 1;
+        const ingressNeeded = singleWideIngress
+          ? Math.max(
+            [...rowNodes[0]!.title].length + [...rowNodes[0]!.badge].length + 8,
+            ...rowNodes[0]!.body.map(line => [...line.text].length + 4),
+          )
+          : cardWidth;
         const effectiveCardWidth = singleWideIngress
-          ? Math.min(areaWidth, Math.max(cardWidth, [...rowNodes[0]!.title].length + [...rowNodes[0]!.badge].length + 8))
+          ? Math.min(areaWidth, Math.max(cardWidth, ingressNeeded))
           : cardWidth;
         const footerHeight = Math.max(0, ...rowNodes.map(n => (n.footer ? wrapText(n.footer.text, effectiveCardWidth - 4, 2).length : 0)));
 

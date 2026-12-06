@@ -164,6 +164,85 @@ describe('terminal-diagram', () => {
     }
   });
 
+  it('shows Cloudflare Worker forwarding and paused maintenance state on retired Railway environments', () => {
+    const migrationSpec = {
+      version: 1,
+      project: 'invoice-express',
+      environments: {
+        'railway-prod': {
+          hosting: { provider: 'railway' },
+          domain: 'invoice-express.com',
+          domainProxy: true,
+          domainTarget: { environment: 'gcp-prod', service: 'web' },
+          maintenance: { enabled: true, mode: 'application', page: 'off' },
+          deploy: { strategy: 'branch', autoDeploy: false },
+          backups: { mode: 'disabled', reason: 'Migrated to GCP' },
+          services: {
+            web: { workloadKind: 'web' },
+            worker: { workloadKind: 'worker' },
+          },
+          database: { placement: 'dedicated' },
+          envVars: {},
+          email: { enabled: false },
+        },
+        'gcp-prod': {
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
+          edgeDomain: { hostname: 'invoice-express.com', service: 'web', fromEnvironment: 'railway-prod' },
+          turnstile: {
+            cloudflareAccountId: 'a'.repeat(32),
+            allowedDomains: ['invoice-express.com'],
+            mode: 'managed',
+            siteKeySlot: 'TURNSTILE_SITE_KEY',
+            secretKeySlot: 'TURNSTILE_SECRET_KEY',
+          },
+          services: {
+            web: { workloadKind: 'web', cpu: '1', memory: '512Mi' },
+          },
+          database: { placement: 'dedicated', automatedBackups: true },
+          envVars: {},
+          email: { enabled: false },
+        },
+        'railway-staging': {
+          hosting: { provider: 'railway' },
+          domain: 'staging.invoice-express.com',
+          domainProxy: true,
+          maintenance: { enabled: true, mode: 'data', page: 'active' },
+          services: { web: { workloadKind: 'web' } },
+          database: { placement: 'dedicated' },
+          envVars: {},
+          email: { enabled: false },
+        },
+      },
+    } as unknown as ProjectSpec;
+
+    const railwayProd = environmentDiagram(migrationSpec, 'railway-prod', migrationSpec.environments['railway-prod']!, { width: 92 });
+    expect(railwayProd).toContain('○ OFF · → gcp-prod');
+    expect(railwayProd).toContain('OFF (maintenance) · traffic forwarded to gcp-prod / web');
+    expect(railwayProd).toContain('CF WORKER');
+    expect(railwayProd).toContain('Cloudflare Worker');
+    expect(railwayProd).toContain('→ gcp-prod / web');
+    expect(railwayProd).toContain('off (maintenance)');
+    expect(railwayProd).toContain('available (app off)');
+    expect(railwayProd).toContain('backups off');
+    expect(railwayProd).toContain('auto-deploy off');
+    expect(railwayProd).toContain('╭┄'); // paused services render dashed
+
+    const gcpProd = environmentDiagram(migrationSpec, 'gcp-prod', migrationSpec.environments['gcp-prod']!, { width: 92 });
+    expect(gcpProd).toContain('CF EDGE');
+    expect(gcpProd).toContain('Cloudflare (railway-prod)');
+    expect(gcpProd).toContain('→ web');
+    expect(gcpProd).toContain('EXTERNAL');
+    expect(gcpProd).toContain('turnstile');
+    expect(gcpProd).toContain('CF BOT');
+    expect(gcpProd).toContain('Cloudflare Turnstile');
+
+    const railwayStaging = environmentDiagram(migrationSpec, 'railway-staging', migrationSpec.environments['railway-staging']!, { width: 92 });
+    expect(railwayStaging).toContain('○ OFF (maintenance)');
+    expect(railwayStaging).toContain('CF MAINT');
+    expect(railwayStaging).toContain('Cloudflare maint page');
+    expect(railwayStaging).toContain('off (maintenance)');
+  });
+
   it('produces identical geometry with ANSI color enabled vs disabled', () => {
     const plain = environmentDiagram(sampleSpec, 'production', sampleSpec.environments.production!, {
       width: 88,
