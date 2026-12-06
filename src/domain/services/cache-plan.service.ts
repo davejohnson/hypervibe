@@ -1,4 +1,5 @@
 import type { LocalSnapshot, PlanAction } from '../plan/plan.types.js';
+import { providerRegistry } from '../registry/provider.registry.js';
 import type { ObservedState } from '../ports/observe.port.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import {
@@ -431,6 +432,15 @@ export function planCache(params: {
           detail: `${cache.provider} cache ${cache.externalId} is unbound; generic cache adoption is not implemented`,
         });
       }
+      return { actions, warnings, unmanaged, serviceDependency: ensureId };
+    }
+
+    // Some providers keep their existing caches but never get a new one from Hypervibe.
+    if (currentProvider !== wanted && providerRegistry.getMetadata(wanted)?.lifecycle?.cacheCreation === 'existing-only') {
+      const reason = `Hypervibe does not create new Redis caches on ${wanted}. A cache that already exists there keeps working. Remove cache from this environment, or host it where Hypervibe manages Redis.`;
+      actions.push(cacheAction({ id: ensureId, type: 'update', provider: wanted, operation: CACHE_OPERATIONS.ensure, verified: true, reason,
+        metadata: { ...desiredMetadata, blockedReason: 'cache_creation_unsupported' } }));
+      warnings.push(reason);
       return { actions, warnings, unmanaged, serviceDependency: ensureId };
     }
 

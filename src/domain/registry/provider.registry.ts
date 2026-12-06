@@ -268,6 +268,8 @@ export interface ProviderMetadata {
     };
     /** Engines this provider can reconcile through its cache adapter. */
     cacheEngines?: string[];
+    /** Set when Hypervibe keeps and removes this provider's existing caches but never creates a new one. */
+    cacheCreation?: 'existing-only';
     /**
      * Hosting providers whose workloads can reach this cache through the
      * implemented networking contract. Omit only when connectivity is
