@@ -19,7 +19,7 @@ describe('cloud runtime metrics readers', () => {
   });
 
   it('reads GCP Cloud Run, Cloud SQL, GCS, Redis, and Pub/Sub metrics from Cloud Monitoring', async () => {
-    const fetchImpl = vi.fn(async (input: RequestInfo | URL) => {
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
       const url = decodeURIComponent(String(input));
       const ok = (timeSeries: unknown[]) => new Response(JSON.stringify({ timeSeries }), { status: 200 });
       if (url.includes('container/cpu/utilizations') && url.includes('svc-web')) {
@@ -59,7 +59,7 @@ describe('cloud runtime metrics readers', () => {
         { logicalName: 'web', kind: 'web', nativeName: 'svc-web', region: 'us-central1' },
         { logicalName: 'cron', kind: 'cron', nativeName: 'job-cron', region: 'us-central1' },
       ],
-      database: { instanceName: 'pg-main', region: 'us-central1' },
+      database: { gcpProjectId: 'demo-proj', instanceName: 'pg-main', region: 'us-central1' },
       storage: [{ logicalName: 'documents', bucketName: 'demo-proj-prod-documents' }],
       cache: { instanceName: 'redis-main', region: 'us-central1' },
       queues: [{ logicalName: 'jobs', subscriptionId: 'jobs-sub' }],

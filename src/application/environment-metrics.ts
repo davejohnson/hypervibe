@@ -56,7 +56,7 @@ export async function gcpMetrics({ ctx, project, environment, spec, signal }: Sp
     gcpProjectId: context.gcpProjectId,
     region,
     services,
-    ...(dbLoc?.instanceName ? { database: { instanceName: dbLoc.instanceName, region: dbLoc.region ?? region } } : {}),
+    ...(dbLoc?.instanceName ? { database: { gcpProjectId: dbLoc.gcpProjectId, instanceName: dbLoc.instanceName, region: dbLoc.region ?? region } } : {}),
     storage,
     ...(cache ? { cache } : {}),
     queues,

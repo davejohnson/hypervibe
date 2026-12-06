@@ -13,7 +13,7 @@ export interface GcpMetricsTarget {
   gcpProjectId: string;
   region: string;
   services: Array<{ logicalName: string; kind: 'web' | 'worker' | 'cron'; nativeName: string; region: string }>;
-  database?: { instanceName: string; region: string };
+  database?: { gcpProjectId: string; instanceName: string; region: string };
   storage: Array<{ logicalName: string; bucketName: string }>;
   cache?: { instanceName: string; region: string };
   queues: Array<{ logicalName: string; subscriptionId: string }>;
@@ -252,12 +252,14 @@ export async function readGcpMetrics(
     }
   }
 
-  if (target.database) {
-    const dbId = `${target.gcpProjectId}:${target.database.instanceName}`;
+  const dbTarget = target.database;
+  if (dbTarget) {
+    const dbProject = dbTarget.gcpProjectId;
+    const dbId = `${dbProject}:${dbTarget.instanceName}`;
     const dbScope = `resource.type = "cloudsql_database" AND resource.labels.database_id = ${JSON.stringify(dbId)}`;
     const readDbMetric = (metric: string, assign: (val: number) => void) =>
       safeQuery(`database ${metric}`, async () => {
-        const series = await querySeries(token, target.gcpProjectId, {
+        const series = await querySeries(token, dbProject, {
           filter: `metric.type = "cloudsql.googleapis.com/${metric}" AND ${dbScope}`,
           startTime,
           endTime,
