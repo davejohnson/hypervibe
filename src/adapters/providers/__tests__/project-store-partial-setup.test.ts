@@ -1,4 +1,5 @@
-import { GetBucketPolicyCommand, S3Client } from '@aws-sdk/client-s3';
+import { GetRoleCommand, IAMClient, NoSuchEntityException } from '@aws-sdk/client-iam';
+import { GetBucketPolicyCommand, GetBucketTaggingCommand, NoSuchBucket, S3Client } from '@aws-sdk/client-s3';
 import { DescribeKeyCommand, KMSClient, ListKeysCommand } from '@aws-sdk/client-kms';
 import { afterEach, expect, it, vi } from 'vitest';
 import { inspectAzureStateNames } from '../azure/tofu/azure-project-state.js';
@@ -70,4 +71,29 @@ it('checks the missing S3 subresource and all regional KMS keys before repeating
   description = 'Hypervibe infrastructure state for ' + bucket; expect(await probe()).toBe('unknown');
   s3.mockRejectedValueOnce({ name: 'AccessDenied', $metadata: { httpStatusCode: 403 } });
   expect(await probe()).toBe('unknown');
+});
+
+it('treats AWS SDK v3 IAM NoSuchEntityException and S3 NoSuchBucket as absent during first project store setup', async () => {
+  vi.spyOn(S3Client.prototype, 'send').mockImplementation(async command => {
+    expect(command).toBeInstanceOf(GetBucketTaggingCommand);
+    throw new NoSuchBucket({ $metadata: { httpStatusCode: 404 }, message: 'The specified bucket does not exist' });
+  });
+  vi.spyOn(IAMClient.prototype, 'send').mockImplementation(async command => {
+    expect(command).toBeInstanceOf(GetRoleCommand);
+    throw new NoSuchEntityException({ $metadata: { httpStatusCode: 404 }, message: 'The role cannot be found.' });
+  });
+  vi.spyOn(KMSClient.prototype, 'send').mockImplementation(async command => {
+    if (command instanceof ListKeysCommand) return { Truncated: false, Keys: [] };
+    throw new Error('unexpected KMS call');
+  });
+  const creates = [
+    'aws_iam_role.management',
+    'aws_iam_role_policy_attachment.management',
+    'aws_s3_bucket.state',
+    'aws_s3_bucket_versioning.state',
+    'aws_s3_bucket_public_access_block.state',
+    'aws_s3_bucket_policy.state',
+    'aws_kms_key.state',
+  ];
+  expect(await inspectAwsMissingStoreResources(account, region, bucket, 'hv-manage-' + 'a'.repeat(24), credentials, creates)).toBe('absent');
 });
