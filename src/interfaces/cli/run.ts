@@ -26,7 +26,7 @@ export async function runCli(
   const io = options.io ?? createProcessCliIo();
   if (argv[0] === 'diagram') {
     const { runDiagram } = await import('./diagram.js');
-    return runDiagram(argv.slice(1), io);
+    return runDiagram(argv.slice(1), io, { registry: options.registry, initialize: options.initialize });
   }
   if (argv[0] === 'reviews') {
     const { runReviews } = await import('./reviews.js');

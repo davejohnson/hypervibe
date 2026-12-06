@@ -274,7 +274,7 @@ export function rootHelp(registry: CommandRegistry): string {
     '',
     'Commands:',
     '  install <client>             Install skill + MCP for codex, claude, or opencode with npx.',
-    '  diagram                      Draw an environment or a saved plan in the terminal.',
+    '  diagram                      Draw an environment, live status, or saved plan in the terminal (--live, --tui).',
     '  reviews                      Open saved plans, approvals and test results in your browser.',
   ];
   for (const command of registry.list().sort((a, b) => a.cliPath.join(' ').localeCompare(b.cliPath.join(' ')))) {

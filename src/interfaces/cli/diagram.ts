@@ -1,47 +1,238 @@
+import { initializeDatabase } from '../../adapters/db/sqlite.adapter.js';
 import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
-import { environmentKey } from '../../domain/spec/environment-names.js';
+import { createCommandRegistry, type CommandRegistry } from '../../application/commands.js';
+import { createCommandContext } from '../../application/context.js';
+import { environmentKey, environmentName } from '../../domain/spec/environment-names.js';
 import { readRepoSpecFile } from '../../domain/spec/repo-spec-file.js';
-import { environmentDiagram, planDiagram } from '../../presentation/terminal-diagram.js';
+import type { EnvironmentSpec } from '../../domain/spec/spec.schema.js';
+import {
+  buildEnvironmentDiagramModel,
+  buildPlanDiagramModel,
+  renderDiagram,
+  type LiveEnvironmentOverlay,
+} from '../../presentation/terminal-diagram.js';
+import { liveOverlayFromCommands } from '../../presentation/terminal-diagram-live.js';
+import { runDiagramTui, type TuiDocument } from '../../presentation/terminal-diagram-tui.js';
 import type { CliIo } from './io.js';
 
-const usage = 'Usage: hypervibe diagram [--env <environment> | --plan <saved-plan-id>]\n';
+const usage = 'Usage: hypervibe diagram [--env <environment> | --plan <saved-plan-id>] [--live] [--tui] [--changes-only] [--color | --no-color] [--width <cols>]\n';
 
-export function runDiagram(args: string[], io: CliIo): number {
-  if (args.length === 1 && ['--help', '-h'].includes(args[0]!)) {
-    io.writeOut(usage + 'Show the infrastructure declared in this checkout or the changes in a saved plan.\n');
-    return 0;
+export interface RunDiagramOptions {
+  registry?: CommandRegistry;
+  initialize?: boolean;
+}
+
+interface ParsedDiagramArgs {
+  help: boolean;
+  env?: string;
+  plan?: string;
+  live: boolean;
+  tui: boolean;
+  changesOnly: boolean;
+  color?: boolean;
+  width?: number;
+}
+
+function parseDiagramArgs(args: string[]): ParsedDiagramArgs | { error: string } {
+  const parsed: ParsedDiagramArgs = {
+    help: false,
+    live: false,
+    tui: false,
+    changesOnly: false,
+  };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === '--help' || arg === '-h') {
+      parsed.help = true;
+      return parsed;
+    }
+    if (arg === '--live') {
+      parsed.live = true;
+      continue;
+    }
+    if (arg === '--tui' || arg === '-i' || arg === '--interactive') {
+      parsed.tui = true;
+      continue;
+    }
+    if (arg === '--changes-only') {
+      parsed.changesOnly = true;
+      continue;
+    }
+    if (arg === '--color') {
+      parsed.color = true;
+      continue;
+    }
+    if (arg === '--no-color') {
+      parsed.color = false;
+      continue;
+    }
+    if (arg === '--env' || arg === '--plan' || arg === '--width') {
+      const next = args[++i];
+      if (!next || next.startsWith('--')) return { error: usage };
+      if (arg === '--env') {
+        if (parsed.env !== undefined) return { error: usage };
+        parsed.env = next;
+      } else if (arg === '--plan') {
+        if (parsed.plan !== undefined) return { error: usage };
+        parsed.plan = next;
+      } else {
+        const width = Number(next);
+        if (!Number.isInteger(width) || width < 40 || width > 240) {
+          return { error: 'Width must be an integer between 40 and 240.\n' + usage };
+        }
+        parsed.width = width;
+      }
+      continue;
+    }
+    return { error: usage };
   }
-  const [option, value] = args;
-  if (args.length && (args.length !== 2 || !['--env', '--plan'].includes(option!) || !value || value.startsWith('--'))) {
-    io.writeErr(usage);
+  if (parsed.env && parsed.plan) return { error: usage };
+  if (parsed.live && parsed.plan) return { error: 'Cannot combine --live with --plan.\n' + usage };
+  return parsed;
+}
+
+function resolveColor(explicit: boolean | undefined, io: CliIo): boolean {
+  if (explicit !== undefined) return explicit;
+  if (process.env.NO_COLOR !== undefined && process.env.NO_COLOR !== '') return false;
+  return Boolean(io.stdoutIsTTY);
+}
+
+async function fetchLiveOverlay(
+  registry: CommandRegistry,
+  projectName: string,
+  envKey: string,
+): Promise<LiveEnvironmentOverlay> {
+  const [statusEnvelope, healthEnvelope] = await Promise.all([
+    registry.execute('hv_status', { project: projectName, env: envKey }),
+    registry.execute('hv_health', { project: projectName, env: envKey }),
+  ]);
+  return liveOverlayFromCommands(envKey, statusEnvelope, healthEnvelope);
+}
+
+export async function runDiagram(
+  args: string[],
+  io: CliIo,
+  options: RunDiagramOptions = {},
+): Promise<number> {
+  const parsed = parseDiagramArgs(args);
+  if ('error' in parsed) {
+    io.writeErr(parsed.error);
     return 2;
   }
+  if (parsed.help) {
+    io.writeOut(
+      usage
+      + 'Draw an app architecture or a saved plan in the terminal.\n'
+      + '  --env <name>     Focus one environment from .hypervibe/spec.json\n'
+      + '  --plan <id>      Draw a saved plan diff and dependencies\n'
+      + '  --live           Overlay live status, health, alarms, backups and spend\n'
+      + '  --tui, -i        Open the interactive terminal architecture explorer\n'
+      + '  --changes-only   Hide unchanged resources in a saved plan\n'
+      + '  --color/--no-color  Force ANSI styling on or off\n'
+      + '  --width <cols>   Set diagram width (40-240)\n',
+    );
+    return 0;
+  }
+
+  const color = resolveColor(parsed.color, io);
+  const width = parsed.width ?? io.columns ?? 88;
+
   try {
-    if (option === '--plan') {
-      const report = new LocalReviewCatalog().get(value!)?.report;
+    if (parsed.plan) {
+      const report = new LocalReviewCatalog().get(parsed.plan)?.report;
       if (!report) {
         io.writeErr('No resource map is available for that saved plan.\n');
         return 1;
       }
-      io.writeOut(planDiagram(report) + '\n');
+      const model = buildPlanDiagramModel(report);
+      if (parsed.tui) {
+        if (!io.stdinIsTTY || !io.stdoutIsTTY) {
+          io.writeErr('Interactive --tui mode requires a TTY terminal.\n');
+          return 1;
+        }
+        return await runDiagramTui({
+          documents: [{ id: parsed.plan, label: report.environment ?? report.scope, model }],
+          color,
+          hideUnchanged: parsed.changesOnly,
+          writeOut: io.writeOut,
+        });
+      }
+      io.writeOut(renderDiagram(model, { color, width, hideUnchanged: parsed.changesOnly }) + '\n');
       return 0;
     }
+
     const spec = readRepoSpecFile()?.spec;
     if (!spec) {
       io.writeErr('Run this command in a checkout with .hypervibe/spec.json.\n');
       return 1;
     }
-    const key = value && environmentKey(spec.environmentNames, value);
+    const key = parsed.env && environmentKey(spec.environmentNames, parsed.env);
     const environments = Object.entries(spec.environments).filter(([name]) => !key || name === key);
     if (!environments.length) {
-      io.writeErr(key ? 'That environment is not in the project settings. Run hypervibe diagram to see the environments.\n'
-        : 'This project has no declared environments.\n');
+      io.writeErr(
+        key
+          ? 'That environment is not in the project settings. Run hypervibe diagram to see the environments.\n'
+          : 'This project has no declared environments.\n',
+      );
       return 1;
     }
-    io.writeOut(environments.map(([name, env]) => environmentDiagram(spec, name, env)).join('\n\n') + '\n');
+
+    let registry: CommandRegistry | undefined;
+    if (parsed.live) {
+      if (!options.registry && options.initialize !== false) {
+        initializeDatabase();
+      }
+      registry = options.registry ?? createCommandRegistry(createCommandContext());
+    }
+
+    const buildDoc = async (envKey: string, envSpec: EnvironmentSpec): Promise<TuiDocument> => {
+      let live: LiveEnvironmentOverlay | undefined;
+      if (registry) {
+        try {
+          live = await fetchLiveOverlay(registry, spec.project, envKey);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          live = { warnings: [`Live status read failed: ${message}`] };
+        }
+      }
+      const baseLabel = environmentName(spec.environmentNames, envKey);
+      return {
+        id: envKey,
+        label: envSpec.maintenance?.enabled ? `${baseLabel} (off)` : baseLabel,
+        model: buildEnvironmentDiagramModel(spec, envKey, envSpec, live),
+      };
+    };
+
+    const docs = await Promise.all(environments.map(([name, envSpec]) => buildDoc(name, envSpec)));
+
+    if (parsed.tui) {
+      if (!io.stdinIsTTY || !io.stdoutIsTTY) {
+        io.writeErr('Interactive --tui mode requires a TTY terminal.\n');
+        return 1;
+      }
+      const envByKey = new Map<string, EnvironmentSpec>(environments);
+      return await runDiagramTui({
+        documents: docs,
+        color,
+        onRefresh: registry
+          ? async (currentDoc) => {
+            const envSpec = envByKey.get(currentDoc.id);
+            if (!envSpec) return undefined;
+            return buildDoc(currentDoc.id, envSpec);
+          }
+          : undefined,
+        writeOut: io.writeOut,
+      });
+    }
+
+    io.writeOut(docs.map(doc => renderDiagram(doc.model, { color, width })).join('\n\n') + '\n');
     return 0;
   } catch {
-    io.writeErr(option === '--plan' ? 'The saved plan could not be read.\n' : 'Check that .hypervibe/spec.json is readable and contains valid project settings.\n');
+    io.writeErr(
+      parsed.plan
+        ? 'The saved plan could not be read.\n'
+        : 'Check that .hypervibe/spec.json is readable and contains valid project settings.\n',
+    );
     return 1;
   }
 }

@@ -7,6 +7,9 @@ export interface CliIo {
   readStdin(): Promise<string>;
   confirm(message: string): Promise<boolean>;
   stdinIsTTY: boolean;
+  stdoutIsTTY?: boolean;
+  columns?: number;
+  rows?: number;
 }
 
 async function readAllStdin(): Promise<string> {
@@ -36,5 +39,8 @@ export function createProcessCliIo(): CliIo {
       }
     },
     stdinIsTTY: Boolean(stdin.isTTY),
+    stdoutIsTTY: Boolean(stdout.isTTY),
+    columns: stdout.columns,
+    rows: stdout.rows,
   };
 }
