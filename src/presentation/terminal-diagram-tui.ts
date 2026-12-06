@@ -217,7 +217,13 @@ export function renderTuiFrame(state: TuiState, options: TuiFrameOptions): strin
   if (state.documents.length > 1) {
     const tabs = state.documents.map((entry, idx) => {
       const label = ` ${entry.label} `;
-      return idx === state.docIndex ? wrap('1;30;46', label) : wrap('2', `[${entry.label}]`);
+      const tone = entry.model.bannerTone;
+      if (idx === state.docIndex) {
+        const activeCode = tone === 'err' ? '1;37;41' : tone === 'warn' ? '1;30;43' : '1;30;46';
+        return wrap(activeCode, label);
+      }
+      const idleCode = tone === 'err' ? '31' : tone === 'warn' ? '33' : '2';
+      return wrap(idleCode, `[${entry.label}]`);
     }).join(' ');
     lines.push(' ' + tabs);
   }

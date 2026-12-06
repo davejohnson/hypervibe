@@ -241,6 +241,27 @@ describe('terminal-diagram', () => {
     expect(railwayStaging).toContain('CF MAINT');
     expect(railwayStaging).toContain('Cloudflare maint page');
     expect(railwayStaging).toContain('off (maintenance)');
+
+    // Color importance levels: paused envs stand out in bold/inverted yellow while preserving exact geometry
+    const railwayColored = environmentDiagram(migrationSpec, 'railway-prod', migrationSpec.environments['railway-prod']!, { width: 92, color: true });
+    expect(railwayColored).toContain('\x1b[1;30;43m○ OFF · → gcp-prod\x1b[0m');
+    expect(railwayColored).toContain('\x1b[33m━');
+    expect(stripAnsi(railwayColored)).toBe(railwayProd);
+
+    // Critical live failure / destructive plan escalate to high-contrast red
+    const failedLive = environmentDiagram(sampleSpec, 'production', sampleSpec.environments.production!, {
+      width: 90,
+      color: true,
+      live: {
+        services: { web: { status: 'Crashed', health: 'failed', activity: 'failed', running: 0, desired: 1 } },
+      },
+    });
+    expect(failedLive).toContain('\x1b[1;37;41m✗ 1 failed\x1b[0m');
+    expect(failedLive).toContain('\x1b[31m━');
+
+    const destructivePlan = planDiagram(samplePlan, { width: 92, color: true });
+    expect(destructivePlan).toContain('\x1b[1;37;41m-1 destroy\x1b[0m');
+    expect(destructivePlan).toContain('\x1b[31m━');
   });
 
   it('produces identical geometry with ANSI color enabled vs disabled', () => {

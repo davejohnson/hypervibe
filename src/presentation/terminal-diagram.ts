@@ -39,12 +39,15 @@ export interface DiagramEdge {
 export interface DiagramSummaryPill {
   text: string;
   tone?: NodeTone;
+  emphasis?: 'badge' | 'strong' | 'normal' | 'muted';
 }
 
 export interface DiagramModel {
   kind: 'environment' | 'plan';
   title: string;
   subtitle: string;
+  subtitleTone?: NodeTone;
+  bannerTone?: NodeTone;
   summary: DiagramSummaryPill[];
   lanes: DiagramLane[];
   nodes: DiagramNode[];
@@ -134,10 +137,12 @@ interface Palette {
   bold: (s: string) => string;
   dim: (s: string) => string;
   tone: (t: NodeTone | undefined, s: string) => string;
+  strong: (t: NodeTone | undefined, s: string) => string;
+  badge: (t: NodeTone | undefined, s: string) => string;
   border: (state: 'normal' | 'selected' | 'connected' | 'dim' | 'dashed', tone: NodeTone, s: string) => string;
   wire: (hot: boolean, s: string) => string;
   lane: (s: string) => string;
-  rule: (s: string) => string;
+  rule: (tone: NodeTone | undefined, s: string) => string;
 }
 
 function createPalette(enabled: boolean): Palette {
@@ -153,6 +158,16 @@ function createPalette(enabled: boolean): Palette {
       default: return '';
     }
   };
+  const badgeCode = (t: NodeTone | undefined): string => {
+    switch (t) {
+      case 'err': return '1;37;41';
+      case 'warn': return '1;30;43';
+      case 'ok': return '1;30;42';
+      case 'replace': return '1;37;45';
+      case 'info': return '1;30;46';
+      default: return '1';
+    }
+  };
   return {
     enabled,
     bold: (s) => wrap('1', s),
@@ -161,11 +176,16 @@ function createPalette(enabled: boolean): Palette {
       const code = toneCode(t);
       return code ? wrap(code, s) : s;
     },
+    strong: (t, s) => {
+      const code = toneCode(t);
+      return code ? wrap(`1;${code}`, s) : wrap('1', s);
+    },
+    badge: (t, s) => wrap(badgeCode(t), s),
     border: (state, tone, s) => {
       if (state === 'selected') return wrap('1;36', s);
       if (state === 'connected') return wrap('36', s);
       if (state === 'dim') return wrap('2;90', s);
-      if (state === 'dashed') return wrap('90', s);
+      if (state === 'dashed') return tone === 'warn' ? wrap('2;33', s) : wrap('90', s);
       if (tone === 'err') return wrap('31', s);
       if (tone === 'warn') return wrap('33', s);
       if (tone === 'replace') return wrap('35', s);
@@ -173,7 +193,13 @@ function createPalette(enabled: boolean): Palette {
     },
     wire: (hot, s) => wrap(hot ? '36' : '90', s),
     lane: (s) => wrap('1;90', s),
-    rule: (s) => wrap('90', s),
+    rule: (t, s) => {
+      if (t === 'err') return wrap('31', s);
+      if (t === 'warn') return wrap('33', s);
+      if (t === 'ok') return wrap('32', s);
+      if (t === 'muted') return wrap('2;90', s);
+      return wrap('90', s);
+    },
   };
 }
 
@@ -197,9 +223,9 @@ function formatServiceStatus(
   if (specFlags?.maintenancePaused) {
     if (live && (live.activity === 'running' || (live.running !== undefined && live.running > 0))) {
       const instances = live.running !== undefined && live.desired !== undefined ? ` ${live.running}/${live.desired}` : '';
-      return { icon: '▲', tone: 'warn', summary: `running (maint on!)${instances}`, paused: false };
+      return { icon: '▲', tone: 'err', summary: `running (maint on!)${instances}`, paused: false };
     }
-    return { icon: '○', tone: 'muted', summary: 'off (maintenance)', paused: true };
+    return { icon: '○', tone: 'warn', summary: 'off (maintenance)', paused: true };
   }
   if (live) {
     const failed = live.health === 'failed' || live.activity === 'failed';
@@ -550,7 +576,7 @@ export function buildEnvironmentDiagramModel(
     const replicas = Object.keys(db.resilience?.replicas ?? {});
     const dbLive = live?.database;
     const dbTone: NodeTone = dataPaused
-      ? 'muted'
+      ? 'warn'
       : dbLive?.health === 'failed'
         ? 'err'
         : dbLive?.health === 'degraded'
@@ -560,7 +586,7 @@ export function buildEnvironmentDiagramModel(
             : 'info';
     const dbIcon = dataPaused ? '○' : dbTone === 'err' ? '✗' : dbTone === 'warn' ? '▲' : '●';
     const dbBody: DiagramCardLine[] = [];
-    if (dataPaused) dbBody.push({ text: 'off (maintenance)', tone: 'muted' });
+    if (dataPaused) dbBody.push({ text: 'off (maintenance)', tone: 'warn' });
     else if (dbLive?.status) dbBody.push({ text: label(dbLive.status), tone: dbTone });
     else if (maint && maintMode === 'application') dbBody.push({ text: 'available (app off)', tone: 'info' });
     dbBody.push({ text: serverNote, tone: 'muted' });
@@ -642,9 +668,9 @@ export function buildEnvironmentDiagramModel(
       title: 'redis',
       badge: 'CACHE',
       icon: dataPaused ? '○' : '◆',
-      tone: dataPaused ? 'muted' : 'info',
+      tone: dataPaused ? 'warn' : 'info',
       dashed: dataPaused,
-      body: [{ text: dataPaused ? 'off (maintenance)' : 'Redis cache', tone: 'muted' }],
+      body: [{ text: dataPaused ? 'off (maintenance)' : 'Redis cache', tone: dataPaused ? 'warn' : 'muted' }],
       footer: callers.length ? { text: `← ${callers.join(', ')}`, tone: 'muted' } : undefined,
       details: [
         'Cache: Redis',
@@ -764,37 +790,54 @@ export function buildEnvironmentDiagramModel(
     });
   }
 
-  // Summary pills
+  // Summary pills ordered by importance (critical/off badges first, metadata last)
   const summary: DiagramSummaryPill[] = [];
+  let hasFiringAlarms = false;
   if (maint) {
     summary.push({
       text: forwardingTarget ? `○ OFF · → ${display(env.domainTarget!.environment)}` : '○ OFF (maintenance)',
       tone: 'warn',
+      emphasis: 'badge',
     });
   }
   if (live) {
-    if (onlineCount) summary.push({ text: `● ${onlineCount} online`, tone: 'ok' });
-    if (failedCount) summary.push({ text: `✗ ${failedCount} failed`, tone: 'err' });
-    if (idleCount) summary.push({ text: `○ ${idleCount} idle`, tone: 'muted' });
+    if (failedCount) summary.push({ text: `✗ ${failedCount} failed`, tone: 'err', emphasis: 'badge' });
     if (live.alarms?.length) {
       const firing = live.alarms.filter(a => a.state === 'firing');
       if (firing.length) {
-        summary.push({ text: `▲ ${firing.length} alarm${firing.length === 1 ? '' : 's'} firing`, tone: 'err' });
+        hasFiringAlarms = true;
+        summary.push({ text: `▲ ${firing.length} alarm${firing.length === 1 ? '' : 's'} firing`, tone: 'err', emphasis: 'badge' });
         notices.push({ tone: 'err', text: `Alarms firing: ${firing.map(a => label(a.name)).join(', ')}` });
-      } else {
-        summary.push({ text: `✓ ${live.alarms.length} alarms ok`, tone: 'ok' });
       }
     }
-    if (live.spend) summary.push({ text: label(live.spend), tone: 'info' });
+    if (onlineCount) summary.push({ text: `● ${onlineCount} online`, tone: 'ok', emphasis: 'strong' });
+    if (idleCount) summary.push({ text: `○ ${idleCount} idle`, tone: 'muted', emphasis: 'muted' });
+    if (live.alarms?.length && !hasFiringAlarms) {
+      summary.push({ text: `✓ ${live.alarms.length} alarms ok`, tone: 'ok', emphasis: 'normal' });
+    }
+    if (live.spend) summary.push({ text: label(live.spend), tone: 'info', emphasis: 'normal' });
   } else {
     const serviceCount = serviceEntries.length;
     const storeCount = (db ? 1 : 0) + storageEntries.length + (env.cache ? 1 : 0) + queueEntries.length;
-    if (serviceCount) summary.push({ text: `${serviceCount} service${serviceCount === 1 ? '' : 's'}`, tone: maint ? 'muted' : 'info' });
-    if (storeCount) summary.push({ text: `${storeCount} store${storeCount === 1 ? '' : 's'}`, tone: 'muted' });
-    if (env.backups?.mode === 'disabled') summary.push({ text: 'backups off', tone: 'muted' });
-    if (env.deploy?.autoDeploy === false) summary.push({ text: 'auto-deploy off', tone: 'muted' });
-    if (env.alarms) summary.push({ text: 'alarms on', tone: 'ok' });
+    if (serviceCount) summary.push({ text: `${serviceCount} service${serviceCount === 1 ? '' : 's'}`, tone: maint ? 'muted' : 'info', emphasis: maint ? 'muted' : 'normal' });
+    if (storeCount) summary.push({ text: `${storeCount} store${storeCount === 1 ? '' : 's'}`, tone: 'muted', emphasis: 'muted' });
+    if (env.backups?.mode === 'disabled') summary.push({ text: 'backups off', tone: 'muted', emphasis: 'muted' });
+    if (env.deploy?.autoDeploy === false) summary.push({ text: 'auto-deploy off', tone: 'muted', emphasis: 'muted' });
+    if (env.alarms) summary.push({ text: 'alarms on', tone: 'ok', emphasis: 'normal' });
   }
+
+  const bannerTone: NodeTone = (failedCount > 0 || hasFiringAlarms)
+    ? 'err'
+    : maint
+      ? 'warn'
+      : live && onlineCount > 0
+        ? 'ok'
+        : 'default';
+  const subtitleTone: NodeTone = (failedCount > 0 || hasFiringAlarms)
+    ? 'err'
+    : maint
+      ? 'warn'
+      : 'muted';
 
   if (live?.note) notices.push({ tone: 'info', text: label(live.note) });
   for (const warning of live?.warnings ?? []) {
@@ -805,6 +848,8 @@ export function buildEnvironmentDiagramModel(
     kind: 'environment',
     title,
     subtitle,
+    subtitleTone,
+    bannerTone,
     summary,
     lanes: lanes.filter(lane => nodes.some(node => node.laneId === lane.id)),
     nodes,
@@ -949,11 +994,19 @@ export function buildPlanDiagramModel(report: PlanReport): DiagramModel {
   }
 
   const summary: DiagramSummaryPill[] = [];
-  if (counts.create) summary.push({ text: `+${counts.create} create`, tone: 'ok' });
-  if (counts.update) summary.push({ text: `~${counts.update} update`, tone: 'warn' });
-  if (counts.replace) summary.push({ text: `↻${counts.replace} replace`, tone: 'replace' });
-  if (counts.destroy) summary.push({ text: `-${counts.destroy} destroy`, tone: 'err' });
-  if (counts.noop) summary.push({ text: `·${counts.noop} unchanged`, tone: 'muted' });
+  if (counts.destroy) summary.push({ text: `-${counts.destroy} destroy`, tone: 'err', emphasis: 'badge' });
+  if (counts.replace) summary.push({ text: `↻${counts.replace} replace`, tone: 'replace', emphasis: 'strong' });
+  if (counts.create) summary.push({ text: `+${counts.create} create`, tone: 'ok', emphasis: 'strong' });
+  if (counts.update) summary.push({ text: `~${counts.update} update`, tone: 'warn', emphasis: 'strong' });
+  if (counts.noop) summary.push({ text: `·${counts.noop} unchanged`, tone: 'muted', emphasis: 'muted' });
+
+  const bannerTone: NodeTone = (report.blocked.length > 0 || counts.destroy > 0)
+    ? 'err'
+    : (counts.replace > 0 || counts.update > 0)
+      ? 'warn'
+      : counts.create > 0
+        ? 'ok'
+        : 'muted';
 
   const notices: DiagramModel['notices'] = [
     ...report.blocked.map(text => ({ tone: 'err' as const, text: `Blocked: ${label(text)}` })),
@@ -965,6 +1018,8 @@ export function buildPlanDiagramModel(report: PlanReport): DiagramModel {
     kind: 'plan',
     title,
     subtitle,
+    subtitleTone: report.blocked.length > 0 ? 'err' : 'muted',
+    bannerTone,
     summary,
     lanes: orderedLanes.filter(lane => nodes.some(node => node.laneId === lane.id)),
     nodes,
@@ -1178,19 +1233,37 @@ export function renderDiagram(model: DiagramModel, options: DiagramRenderOptions
 
   const lines: string[] = [];
 
-  // Header line: title on left, summary pills on right
+  // Header line: title on left, importance-styled summary pills on right
+  const stylePill = (pill: DiagramSummaryPill): string => {
+    if (pill.emphasis === 'badge') return palette.badge(pill.tone, pill.text);
+    if (pill.emphasis === 'strong') return palette.strong(pill.tone, pill.text);
+    if (pill.emphasis === 'muted') return palette.dim(pill.text);
+    return palette.tone(pill.tone, pill.text);
+  };
   const summaryRaw = model.summary.map(p => p.text).join('  ');
-  const summaryStyled = model.summary.map(p => palette.tone(p.tone, p.text)).join('  ');
+  const summaryStyled = model.summary.map(stylePill).join('  ');
   const headerArea = width - 1;
+  const styledTitle = model.bannerTone === 'err'
+    ? palette.strong('err', model.title)
+    : model.bannerTone === 'warn'
+      ? palette.strong('warn', model.title)
+      : palette.bold(model.title);
   if (summaryRaw && visibleLength(model.title) + 2 + visibleLength(summaryRaw) <= headerArea) {
     const gap = headerArea - visibleLength(model.title) - visibleLength(summaryRaw);
-    lines.push(' ' + palette.bold(model.title) + ' '.repeat(gap) + summaryStyled);
+    lines.push(' ' + styledTitle + ' '.repeat(gap) + summaryStyled);
   } else {
-    lines.push(' ' + palette.bold(truncate(model.title, headerArea)));
+    lines.push(' ' + (model.bannerTone === 'err'
+      ? palette.strong('err', truncate(model.title, headerArea))
+      : model.bannerTone === 'warn'
+        ? palette.strong('warn', truncate(model.title, headerArea))
+        : palette.bold(truncate(model.title, headerArea))));
     if (summaryRaw) lines.push(' ' + summaryStyled);
   }
-  lines.push(' ' + palette.dim(truncate(model.subtitle, headerArea)));
-  lines.push(' ' + palette.rule('━'.repeat(Math.max(10, headerArea))));
+  const subtitleText = truncate(model.subtitle, headerArea);
+  lines.push(' ' + (model.subtitleTone && model.subtitleTone !== 'muted'
+    ? palette.tone(model.subtitleTone, subtitleText)
+    : palette.dim(subtitleText)));
+  lines.push(' ' + palette.rule(model.bannerTone, '━'.repeat(Math.max(10, headerArea))));
 
   if (!visibleNodes.length) {
     lines.push('');
