@@ -347,6 +347,23 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
+  it('warns in status and plans when the app\'s environments record different versions, even when nothing else can be read', async () => {
+    const t = await makeClient();
+    const name = 'recorded-versions';
+    try {
+      const project = new ProjectRepository().create({ name, defaultPlatform: 'cloudrun' });
+      const environment = (version: number) => ({ hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql', version }, cache: { provider: 'memorystore', version: '7.2' } });
+      new SpecStore().replace(project, { version: 1, project: name, environments: { production: environment(18), staging: environment(16) } });
+      for (const tool of ['hv_status', 'hv_plan']) {
+        const result = await t.call(tool, { project: name, env: 'staging' });
+        expect(result.warnings, tool).toContainEqual(expect.stringContaining('record different PostgreSQL versions (production 18, staging 16)'));
+      }
+      new SpecStore().merge(project, { environments: { staging: { database: { version: 18 } } } });
+      const agreed = await t.call('hv_status', { project: name, env: 'staging' });
+      expect(JSON.stringify(agreed.warnings ?? [])).not.toContain('record different');
+    } finally { await t.close(); }
+  });
+
   it('records the Redis version the app already runs on a new cache, assumes none otherwise, and refuses one a provider cannot use', async () => {
     const t = await makeClient();
     const name = 'cache-version';
@@ -3590,8 +3607,11 @@ describe('hv_plan / hv_status / hv_apply', () => {
       databases: [], partial: false, warnings: [],
     });
 
+    // Status also lists the versions the app records, across all its environments.
+    new SpecStore().merge(project, { environments: { cloud: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql', version: 18 }, cache: { provider: 'memorystore' } } } });
     const status = await t.call('hv_status', { project: 'core-spec-app', env: 'staging' });
     expect(status.ok).toBe(true);
+    expect(status.data.recordedVersions).toEqual({ PostgreSQL: { cloud: 18 }, Redis: { cloud: null } });
     expect(status.data.verified).toBe(true);
     expect(status.data.inSync).toBe(false);
     const drift = status.data.drift.find((a: { id: string }) => a.id === 'service:web');

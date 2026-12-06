@@ -308,6 +308,10 @@ rule, for every provider and every kind of software:
 - Question old or mismatched versions whenever you see them, in a setup, a
   plan or a status. If an app runs something behind the provider's current
   stable version, or its environments disagree, say so and propose the fix.
+  `hv_status` and `hv_plan` list what every environment records as
+  `recordedVersions` (`null` means none is recorded) and warn when
+  environments disagree. Hypervibe does not know the provider's current
+  version, so checking whether the app is behind is yours to do.
 
 On AWS and Azure, new production and staging databases share one app-owned
 server, at the version you chose for the first one. Each environment gets its own database,

@@ -1,4 +1,5 @@
 import { renameEnvironment } from '../application/environment-rename.js';
+import { recordedVersions, versionDisagreements } from '../domain/spec/software-versions.js';
 import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
@@ -173,12 +174,19 @@ function nativeDeployConfirmationHint(changes: Array<{ environment: string; prov
   return `Provider-native branch deploys are provider-specific and are not Hypervibe's portable default. Do not switch from trigger="ci" to trigger="native" to avoid GitHub package-read/image credentials.${providerDetail} If the user explicitly wants provider-native deploys, rerun hv_spec with confirmNativeDeploy=true.`;
 }
 
-/** Adds what happened to the shared record of a moved address to whatever the command reports. */
-function withSharedRecordNotes<Args>(run: (args: Args, notes: string[]) => Promise<CommandEnvelope> | CommandEnvelope) {
+/**
+ * Adds to whatever the command reports: what happened to the shared record of a moved address, and the software
+ * versions the app records, so an agent can question an old or mismatched one wherever it reads status or a plan.
+ */
+function withSharedRecordNotes<Args>(run: (args: Args, notes: string[], versions: (spec: ProjectSpec) => void) => Promise<CommandEnvelope> | CommandEnvelope) {
   return async (args: Args): Promise<CommandEnvelope> => {
     const notes: string[] = [];
-    const result = await run(args, notes);
-    return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
+    let recorded: ReturnType<typeof recordedVersions> | undefined;
+    const result = await run(args, notes, (spec) => { recorded = recordedVersions(spec.environments); });
+    if (recorded) notes.push(...versionDisagreements(recorded));
+    const data = result.ok && recorded && Object.keys(recorded).length && result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+      ? { data: { ...result.data, recordedVersions: recorded } } : {};
+    return notes.length || 'data' in data ? { ...result, ...data, ...(notes.length ? { warnings: [...(result.warnings ?? []), ...notes] } : {}) } : result;
   };
 }
 
@@ -765,7 +773,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only, and only when Hypervibe says this computer\'s record of a moved address differs from the copy in the project\'s shared cloud storage. use-shared replaces this computer\'s copy with the shared one; keep-local makes this computer\'s copy the shared one. Ask the user which; never choose for them.'),
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys whose value is already set on the hosting provider by its owner. The plan accepts that value as it stands: it records its fingerprint and writes nothing. Use when the owner set the value directly instead of supplying it here. Needs one readable value that every service agrees on.'),
     },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
       if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return commandError('VALIDATION', 'allowPendingCertificate applies to scope="domain-handoff" only.');
@@ -803,6 +811,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const routingSpec = scope === 'backups' ? specStore.getForInspection(project) : specStore.get(project);
+      if (routingSpec) versions(routingSpec.spec);
       const repositoryOnly = scope === 'repository';
       if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
         return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
@@ -1234,12 +1243,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     'hv_status',
     'Show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
     { project: projectField, env: envField, scope: z.literal('domain-adoption').optional().describe('Check the existing source hostname’s saved DNS adoption receipt and reverify a completed import.') },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
         return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'Define one with hv_spec.' });
       }
+      versions(specResult.spec);
       const envName = commandEnvironment(specResult.spec, env);
       // Status only reads. It says how this computer's record of a moved address compares with the shared copy and leaves both as they are.
       sharedNotes.push(...await describeMovedDomainRecord(ctx, { project, spec: specResult.spec, environmentName: envName }));
