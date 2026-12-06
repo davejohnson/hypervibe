@@ -637,7 +637,7 @@ async function applyStateOperator(fetchImpl: Fetch, tokens: Tokens, plan: AzureS
   }
   if (!before.objectId) ensure(await rest(fetchImpl, tokens.graph, 'PATCH', appUrl(reviewed.appName), {
     displayName: reviewed.appName, signInAudience: 'AzureADMyOrg', tags: stateAppTags(reviewed.group),
-  }, { Prefer: 'create-if-missing', 'If-None-Match': '*' }), 'Creating the operator application', [201]);
+  }, { Prefer: 'create-if-missing' }), 'Creating the operator application', [201]);
   let identity = await readStateOperator(fetchImpl, tokens, target);
   if (!identity.clientId || !identity.objectId || before.objectId && (identity.objectId !== before.objectId || identity.clientId !== before.clientId)) throw new Error('Azure did not confirm the reviewed operator application.');
   if (!identity.principalId) {

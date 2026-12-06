@@ -112,7 +112,12 @@ export async function connectAzure(params: {
         items: display.changes.map((change) => escapeHtml(change.change)),
         approveLabel: `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})`,
         apply: async () => {
-          finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan));
+          try {
+            finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan));
+          } catch (error) {
+            const message = redactExactValues(error instanceof Error ? error.message : 'Azure setup failed.', [session.accessToken, session.refreshToken].filter(Boolean));
+            finished = { status: 'failed', message };
+          }
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -120,6 +125,9 @@ export async function connectAzure(params: {
   });
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
+  if (signedIn.applied && !signedIn.applied.ok) {
+    return { status: 'failed', message: redactExactValues(signedIn.applied.message, [signedIn.session.accessToken, signedIn.session.refreshToken].filter(Boolean)) };
+  }
   const subscription = early ?? await choose(signedIn.session);
   if ('status' in subscription) return subscription;
   const plan = await planFor(signedIn.session, subscription);

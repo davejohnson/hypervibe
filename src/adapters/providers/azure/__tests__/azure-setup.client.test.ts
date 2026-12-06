@@ -13,19 +13,20 @@ const TENANT = '99999999-8888-7777-6666-555555555555';
 const session = (): AzureSignInSession => ({ accessToken: 'arm-home', refreshToken: 'rt', tenantId: TENANT, userObjectId: 'u', username: 'owner@example.com', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
 const json = (status: number, body: unknown = {}) => new Response(status === 204 ? null : JSON.stringify(body), { status });
 
-type Route = [method: string, pattern: RegExp, respond: (body: unknown, url: string) => Response];
+type Route = [method: string, pattern: RegExp, respond: (body: unknown, url: string, headers: Headers) => Response];
 /** A fake Entra + Resource Manager + Graph: routes answer by method and URL; every call is recorded. */
 function fakeAzure(routes: Route[]) {
-  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  const calls: Array<{ method: string; url: string; body?: unknown; headers: Headers }> = [];
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
     const body = typeof init?.body === 'string' && init.body.startsWith('{') ? JSON.parse(init.body) : init?.body;
-    calls.push({ method, url, body });
+    const headers = new Headers(init?.headers);
+    calls.push({ method, url, body, headers });
     if (url.startsWith('https://login.microsoftonline.com/')) return json(200, { access_token: url.includes(TENANT) && String(init?.body).includes('graph') ? 'graph' : 'arm' });
     const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
     if (!route) throw new Error(`unexpected ${method} ${url}`);
-    return route[2](body, url);
+    return route[2](body, url, headers);
   };
   return { calls, fetchImpl: fetchImpl as typeof fetch };
 }
@@ -283,7 +284,13 @@ describe('Azure project state operator connection', () => {
         groupBody = { ...body as object, id: stateScope, name: group }; return json(201, groupBody);
       }],
       ['GET', /applications\(uniqueName='hypervibe-state-/, () => application ? json(200, application) : graphMissing()],
-      ['PATCH', /applications\(uniqueName='hypervibe-state-/, body => {
+      ['PATCH', /applications\(uniqueName='hypervibe-state-/, (body, _url, headers) => {
+        if (headers.has('if-none-match')) {
+          return json(400, { error: { code: 'Headers_HeaderNotSupported', message: 'Header If-None-Match is not currently supported.' } });
+        }
+        if (headers.get('prefer') !== 'create-if-missing') {
+          return json(404, { error: { code: 'Request_ResourceNotFound', message: 'Resource does not exist.' } });
+        }
         application = { ...body as object, id: objectId, appId: clientId, uniqueName: app, requiredResourceAccess: [] };
         return json(201, application);
       }],
