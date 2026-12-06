@@ -94,7 +94,7 @@ export type LaunchResult =
   | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
   /** Returned only when a caller asked to stop after a phase (for example migration). */
-  | { status: 'ready'; phase: 'prepare' | 'infrastructure'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[] }
+  | { status: 'ready'; phase: 'prepare' | 'infrastructure' | 'ci-workflow'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[]; ciWorkflow?: LaunchWorkflow }
   | { status: 'pending'; message: string; receipts: ActionReceipt[]; planId?: string; htmlPath?: string; confirmActions?: string[] }
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: LaunchWorkflow };
@@ -160,13 +160,34 @@ async function runLaunch(ctx: CommandContext, params: {
   /** A migration preview presents every infrastructure change before applying. */
   reviewBeforeApply?: boolean;
   releaseCommit?: string;
-  /** Stop after connecting and granting access, or after infrastructure, instead of releasing code. */
-  stopAfter?: 'prepare' | 'infrastructure';
+  /** Prepare the requested phase without a new release. The CI workflow phase uses existing infrastructure. */
+  stopAfter?: 'prepare' | 'infrastructure' | 'ci-workflow';
   revision?: string;
   sourceDirectory?: string;
 }): Promise<LaunchResult> {
   const environmentSpec = params.spec.environments[params.environmentName];
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
+  if (params.stopAfter === 'ci-workflow') {
+    if (params.browserAccess === 'ci-release' && environmentSpec.hosting.provider !== 'cloudrun') {
+      return { status: 'blocked', message: 'This CI browser approval is only for the reviewed Google Cloud environment.' };
+    }
+    if (!cloudEngineFor(params.spec, params.environmentName) || environmentSpec.deploy?.strategy !== 'branch'
+      || environmentSpec.deploy.trigger === 'native') {
+      return { status: 'blocked', message: 'Preparing a release workflow requires an existing cloud environment with managed branch releases.' };
+    }
+    if (params.planId || params.confirmActions?.length || params.reviewBeforeApply || params.cutoverReleaseId
+      || params.approveAccess?.length || (params.browserAccess && params.browserAccess !== 'ci-release')
+      || Boolean(params.gcpSetupPlanId) !== (params.browserAccess === 'ci-release')) {
+      return { status: 'blocked', message: 'Review the release workflow separately. Continue Google access setup using the exact CI review’s browser approval.' };
+    }
+    if (!ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName)) {
+      return { status: 'blocked', message: 'Apply infrastructure for this environment before preparing its release workflow.' };
+    }
+    const ciWorkflow = await prepareCiWorkflow(ctx, params);
+    if ('status' in ciWorkflow) return ciWorkflow;
+    return { status: 'ready', phase: 'ci-workflow', infrastructureRounds: 0, ciWorkflow };
+  }
+
   const sharedRecord = await syncMovedDomainRecord(ctx, params);
   if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
   const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
@@ -368,15 +389,9 @@ async function runLaunch(ctx: CommandContext, params: {
   // 4. Keyless CI releases on push, when the spec asks for branch deploys.
   let ciWorkflow: LaunchWorkflow | undefined;
   if (environmentSpec.deploy?.strategy === 'branch') {
-    const ci = await ensureCiRelease(ctx, params);
+    const ci = await prepareCiWorkflow(ctx, params);
     if ('status' in ci) return ci;
-    // Record the file as written, so rollback still recognizes it after the template changes.
-    const launched = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-    const record = launched && releaseWorkflowRecord(launched.platformBindings, fs.readFileSync(ci.path, 'utf8'));
-    if (record) ctx.repos.environments.updatePlatformBindings(launched.id, record);
-    const filesToCommit = ci.changed ? [ci.path] : [];
-    if (record) filesToCommit.push('.hypervibe/bindings.json');
-    ciWorkflow = { ...ci, ...(filesToCommit.length && { filesToCommit }) };
+    ciWorkflow = ci;
   }
   const domains = readiness.map(({ name, status }) => ({ name, status: status === 'serving' ? 'serving' as const : 'certificate_pending' as const }));
   const primary = environmentSpec.domain ? domains[0] : undefined;
@@ -646,6 +661,17 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
   });
 }
 
+async function prepareCiWorkflow(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<LaunchWorkflow | LaunchResult> {
+  const ci = await ensureCiRelease(ctx, params);
+  if ('status' in ci) return ci;
+  const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const record = environment && releaseWorkflowRecord(environment.platformBindings, fs.readFileSync(ci.path, 'utf8'));
+  if (record) ctx.repos.environments.updatePlatformBindings(environment.id, record);
+  const filesToCommit = ci.changed ? [ci.path] : [];
+  if (record) filesToCommit.push('.hypervibe/bindings.json');
+  return { ...ci, ...(filesToCommit.length && { filesToCommit }) };
+}
+
 async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<LaunchWorkflow | LaunchResult> {
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
   if (!repository) return { status: 'blocked', message: 'CI releases need this project on GitHub (set gitRemoteUrl with hv_spec).' };
@@ -664,7 +690,20 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   const context = await resolveEngineContext(ctx, params.project, params.spec, params.environmentName);
   if ('blocked' in context) return { status: 'blocked', message: context.blocked };
   const environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-  const binding = (environment.platformBindings as { engine?: EngineBinding; services?: Record<string, { serviceId?: string }> });
+  const binding = (environment.platformBindings as { engine?: EngineBinding; services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> });
+  if (params.stopAfter === 'ci-workflow') {
+    const spec = params.spec.environments[params.environmentName]!;
+    const targets = ciReleaseTargets(spec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName: params.environmentName });
+    const matchesKinds = targets.every(target => {
+      const kind = spec.services[target.name]?.workloadKind;
+      return target.kind === (kind === 'cron' ? 'jobs' : kind === 'worker' ? 'workerPools' : 'services');
+    });
+    if (binding.engine?.kind !== 'opentofu' || targets.length !== Object.keys(spec.services).length || !targets.length || !matchesKinds) {
+      return { status: 'blocked', message: 'Apply the environment’s complete Cloud Run workload bindings before preparing its release workflow.' };
+    }
+    const command = ciReleaseCommand(spec, binding.engine.releaseJob, targets);
+    if (command && 'blocked' in command) return { status: 'blocked', message: command.blocked };
+  }
   let ci = binding.engine?.ci;
   const github = getGitHubAdapter(repository);
   if ('error' in github) return { status: 'blocked', message: github.error };
@@ -679,8 +718,8 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     const access = { projectId: params.project.id, gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
       runtimeServiceAccountEmail: context.runtimeServiceAccountEmail };
     const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
-    if (!ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
-      const browser = browserAccessPlan(params, 'ci-release');
+    const browser = browserAccessPlan(params, 'ci-release');
+    if (browser || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
       const recordedIdentities = releases.flatMap(scope => {
         const member = ctx.repos.environments.findByProjectAndName(params.project.id, scope.environmentName);

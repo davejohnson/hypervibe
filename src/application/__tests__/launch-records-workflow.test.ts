@@ -28,10 +28,11 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 
-it.each(['missing', 'installed', 'removing push'])('explains what to publish after launch (workflow: %s)', async previous => {
+it.each(['missing', 'installed', 'removing push', 'CI workflow only'])('explains what to publish after launch (workflow: %s)', async previous => {
+  const ciOnly = previous === 'CI workflow only';
   const removingPush = previous === 'removing push';
   const installed = previous === 'installed';
-  const policy = removingPush ? { autoDeploy: false } : {};
+  const policy = removingPush || ciOnly ? { autoDeploy: false } : {};
   const spec = projectSpecSchema.parse({ version: 1, project: 'app', gitRemoteUrl: `https://github.com/${repository}`,
     environments: { preview: { production: false, hosting: { provider: 'aws', region }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main', ...policy },
       services: { web: { workloadKind: 'web', public: true, healthCheckPath: '/health' } } } } });
@@ -45,8 +46,8 @@ it.each(['missing', 'installed', 'removing push'])('explains what to publish aft
   const environment = environments.create({ projectId: project.id, name: 'preview', platformBindings: { engineCi } });
   const ctx = { repos: { projects: { findById: () => project }, environments }, resolveProjectOrThrow: () => project } as never;
   resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: account } });
-  vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);
-  vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', message: 'verified', url: 'https://app.example.org' }] } as never);
+  const plan = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);
+  const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', message: 'verified', url: 'https://app.example.org' }] } as never);
 
   const root = path.join(directory, 'checkout');
   mkdirSync(path.join(root, '.hypervibe'), { recursive: true });
@@ -61,9 +62,13 @@ it.each(['missing', 'installed', 'removing push'])('explains what to publish aft
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '');
   const commands = new CommandRegistry();
   registerHvLaunchTools(commands, ctx);
-  const launch = () => runWithWorkspaceDirectories([root], () => commands.execute('hv_launch', { project: 'app', env: 'preview' }));
+  const launch = () => runWithWorkspaceDirectories([root], () => commands.execute('hv_launch', { project: 'app', env: 'preview', ...(ciOnly && {stopAfter: 'ci-workflow'}) }));
   const result = await launch();
-  expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'live', ciWorkflow: { changed: !installed } });
+  expect(result.data, JSON.stringify(result)).toMatchObject(ciOnly
+    ? { status: 'ready', phase: 'ci-workflow', ciWorkflow: { changed: true } }
+    : { status: 'live', ciWorkflow: { changed: !installed } });
+  expect(plan).toHaveBeenCalledTimes(ciOnly ? 0 : 1);
+  expect(release).toHaveBeenCalledTimes(ciOnly ? 0 : 1);
   const warning = result.warnings?.join(' ') ?? '';
   expect(warning.includes('pushing code will no longer deploy to “preview”')).toBe(removingPush);
   expect(warning).toContain('.hypervibe/bindings.json');
@@ -83,8 +88,17 @@ it.each(['missing', 'installed', 'removing push'])('explains what to publish aft
     .toEqual(recorded().releaseWorkflows);
   git('add', '.'); git('commit', '-qm', 'Publish workflow files');
   const second = await launch();
-  expect(second.data).toMatchObject({ status: 'live', ciWorkflow: { changed: false } });
+  expect(second.data).toMatchObject({ status: ciOnly ? 'ready' : 'live', ciWorkflow: { changed: false } });
+  expect(release).toHaveBeenCalledTimes(ciOnly ? 0 : 2);
   expect(second.warnings ?? []).toEqual([]);
   expect(git('status', '--porcelain')).toBe('');
   expect(recorded().releaseWorkflows).toHaveLength(1);
+  if (ciOnly) {
+    const mismatched = await runWithWorkspaceDirectories([root], () => commands.execute('hv_launch', {
+      project: 'app', env: 'preview', browserAccess: 'ci-release', gcpSetupPlanId: 'setup-wrong-provider',
+    }));
+    expect(mismatched.error?.message).toContain('only for the reviewed Google Cloud environment');
+    expect(release).not.toHaveBeenCalled();
+    expect(plan).not.toHaveBeenCalled();
+  }
 });
