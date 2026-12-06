@@ -55,6 +55,9 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.volume) problems.push(`Service ${name}: filesystem volumes are not yet managed by the OpenTofu engine.`);
     if (service.releaseCommand) problems.push(`Service ${name}: release commands are not yet supported by the OpenTofu engine.`);
+    if (service.workloadKind === 'worker' && service.mode === 'on-demand' && !service.onDemand) {
+      problems.push(`Service ${name}: mode "on-demand" without onDemand.pendingWorkQuery is not yet available on the OpenTofu engine. Use onDemand.pendingWorkQuery or mode "continuous" until queue-triggered on-demand workers are available.`);
+    }
   }
   if (environment.hosting.provider !== 'cloudrun') problems.push(...googleOnlyProblems(environment));
   return problems;

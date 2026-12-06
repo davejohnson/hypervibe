@@ -1,4 +1,5 @@
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
+import { continuousWorkerWarnings } from './environment-costs.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
@@ -891,6 +892,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const warnings = [
     `AWS region ${context.connection.region}.`,
     ...placement.warnings,
+    ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     ...(environmentSpec.database ? [`${environmentName} gets its own database and logins on ${context.shared.placement === 'app' ? "the app's shared" : 'its dedicated'} Aurora cluster (${context.shared.clusterIdentifier}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),

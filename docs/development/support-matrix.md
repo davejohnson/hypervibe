@@ -50,7 +50,8 @@ its first live setup (2026-12-03, #1090) has not yet been finished.
 | Manage existing infrastructure from a teammate’s clone | Project state in Cloud Storage, personal Google sign-in; without an organization the app’s own identities are not kept out of the state bucket | Project state in S3, personal AWS sign-in | Project state in Blob Storage, individually issued Azure credentials |
 | Record of an address moved from another host, from a teammate’s clone | Shared in the project state bucket; fake-store tests only, not yet run against live Cloud Storage or Cloudflare | kept on one computer | kept on one computer |
 | Web services | yes | yes: always-on containers with an HTTPS address; built 2026-11-17, not yet run live | yes |
-| Background workers, on-demand workers | yes | yes | yes |
+| Background workers, on-demand workers (`onDemand.pendingWorkQuery`) | yes | yes | yes |
+| Worker mode (`mode: "continuous"` / queue-triggered `mode: "on-demand"`) | `continuous`: yes; queue-triggered `on-demand` (without `pendingWorkQuery`): blocked until built and verified | `continuous`: yes; queue-triggered `on-demand` (without `pendingWorkQuery`): blocked until built and verified | `continuous`: yes; queue-triggered `on-demand` (without `pendingWorkQuery`): blocked until built and verified |
 | Pause one fixed-size worker (`workerPaused`) | yes, Cloud Run worker pool manual count | yes, ECS service desired count. Offline plan and CI release coverage | blocked ([#791](https://github.com/davejohnson/hypervibe/issues/791)) |
 | Scheduled jobs | yes | yes | yes, UTC schedules only |
 | PostgreSQL, testing environments | yes | yes | yes, one shared server per project |

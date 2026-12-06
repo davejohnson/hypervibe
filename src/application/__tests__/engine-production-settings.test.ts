@@ -4,8 +4,10 @@ import { engineEnvironmentProblems } from '../../domain/services/infrastructure-
 import { buildCloudRunConfiguration, planWithCloudRunRevisionMinimums } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { buildEngineInput, gcpStorageSettings } from '../infrastructure-engine.js';
 import { describeStorageAutoTieringChanges } from '../engine-shared.js';
-import { buildAwsEngineInput } from '../infrastructure-engine-aws.js';
+import { buildAwsEngineInput, awsEngineProblems } from '../infrastructure-engine-aws.js';
+import { azureEngineProblems, buildAzureEngineInput } from '../infrastructure-engine-azure.js';
 import { buildAwsConfiguration } from '../../adapters/providers/aws/tofu/aws-engine.config.js';
+import { buildAzureEnvironmentConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
 import { parseEnginePlan, translateEnginePlan } from '../../adapters/engine/opentofu/plan-mapping.js';
 import { ciReleaseTargets, estimateAwsMonthlyCost, estimateMonthlyCost } from '../launch.js';
 import { startCommandFields } from '../../adapters/providers/gcp/gcp-cloud-run.client.js';
@@ -97,7 +99,9 @@ describe('production settings on Google Cloud', () => {
   it.each([
     ['cloudrun', { workloadKind: 'web' }],
     ['cloudrun', { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT 1' } }],
-    ['aws', { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT 1' } }], ['aws', { workloadKind: 'web' }],
+    ['cloudrun', { workloadKind: 'worker', mode: 'on-demand' }],
+    ['aws', { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT 1' } }],
+    ['aws', { workloadKind: 'worker', mode: 'on-demand' }], ['aws', { workloadKind: 'web' }],
     ['aws', { workloadKind: 'cron', cronSchedule: '0 1 * * *' }],
     ['railway', { workloadKind: 'worker' }], ['azure', { workloadKind: 'worker' }],
   ])('rejects workerPaused when %s cannot hold that workload at zero', (provider, service) => {
@@ -106,6 +110,67 @@ describe('production settings on Google Cloud', () => {
     } } });
     expect(result.success).toBe(false);
     if (!result.success) expect(result.error.issues.map(issue => issue.path.at(-1))).toContain('workerPaused');
+  });
+
+  it.each([
+    ['cloudrun', { workloadKind: 'web', mode: 'continuous' }],
+    ['cloudrun', { workloadKind: 'cron', cronSchedule: '0 1 * * *', startCommand: 'true', mode: 'on-demand' }],
+    ['cloudrun', { workloadKind: 'worker', mode: 'continuous', onDemand: { pendingWorkQuery: 'SELECT 1' } }],
+    ['railway', { workloadKind: 'worker', mode: 'continuous' }],
+    ['railway', { workloadKind: 'worker', mode: 'on-demand' }],
+  ])('rejects invalid worker mode combinations (%s)', (provider, service) => {
+    const result = projectSpecSchema.safeParse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider }, services: { worker: service },
+    } } });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error.issues.map(issue => issue.path.at(-1))).toContain('mode');
+  });
+
+  it.each(['cloudrun', 'aws', 'azure'] as const)('blocks queue-triggered mode "on-demand" without pendingWorkQuery on %s until implemented', (provider) => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider }, services: { worker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'npm run worker' } },
+    } } });
+    const problems = provider === 'cloudrun' ? engineEnvironmentProblems(spec, 'staging')
+      : provider === 'aws' ? awsEngineProblems(spec, 'staging')
+      : azureEngineProblems(spec, 'staging');
+    expect(problems).toContainEqual(expect.stringContaining('mode "on-demand" without onDemand.pendingWorkQuery is not yet available'));
+  });
+
+  it('produces identical infrastructure config for omitted mode and mode "continuous" across GCP, AWS and Azure', () => {
+    const gcpBase = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'cloudrun' }, services: { worker: { workloadKind: 'worker', startCommand: 'npm run worker' } },
+    } } });
+    const gcpExplicit = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'cloudrun' }, services: { worker: { workloadKind: 'worker', mode: 'continuous', startCommand: 'npm run worker' } },
+    } } });
+    expect(buildCloudRunConfiguration({ ...engineInput(gcpExplicit), runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com' }))
+      .toEqual(buildCloudRunConfiguration({ ...engineInput(gcpBase), runtimeServiceAccountEmail: 'runtime@demo-project.iam.gserviceaccount.com' }));
+
+    const awsCtx = { prefix: 'hv-studio', parameterPath: '/hypervibe/s1/', environment: { id: 's1', platformBindings: {} },
+      connection: { accountId: '111122223333', region: 'us-west-2' } } as never;
+    const awsBase = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'aws' }, services: { worker: { workloadKind: 'worker' } },
+    } } });
+    const awsExplicit = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'aws' }, services: { worker: { workloadKind: 'worker', mode: 'continuous' } },
+    } } });
+    expect(buildAwsConfiguration(buildAwsEngineInput(awsExplicit, 'staging', awsCtx, { secretKeys: [], image: 'registry/app:test' })))
+      .toEqual(buildAwsConfiguration(buildAwsEngineInput(awsBase, 'staging', awsCtx, { secretKeys: [], image: 'registry/app:test' })));
+
+    const azureSpec = (mode?: 'continuous') => projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
+      hosting: { provider: 'azure' }, services: { worker: { workloadKind: 'worker', ...(mode ? { mode } : {}) } },
+    } } });
+    const uuid = '11111111-1111-1111-1111-111111111111';
+    const azureCtx = {
+      connection: { tenantId: uuid, subscriptionId: uuid, resourceGroup: 'hv-studio', location: 'eastus2' },
+      prefix: 'hv-studio-staging',
+      shared: { appsEnvironmentName: 'hv-studio-env', registryName: 'hvstudioreg', registryServer: 'hvstudioreg.azurecr.io', logWorkspaceName: 'hv-studio-logs', subnetId: '/sub/net' },
+      vault: { id: '/kv', name: 'hv-studio-kv', uri: 'https://hv-studio-kv.vault.azure.net/' },
+      environment: { id: 's1', platformBindings: {} },
+    } as never;
+    expect(azureEngineProblems(azureSpec('continuous'), 'staging')).toEqual(azureEngineProblems(azureSpec(), 'staging'));
+    expect(buildAzureEnvironmentConfiguration(buildAzureEngineInput(azureSpec('continuous'), 'staging', azureCtx, { secretKeys: [], image: 'hvstudioreg.azurecr.io/app:v1' })))
+      .toEqual(buildAzureEnvironmentConfiguration(buildAzureEngineInput(azureSpec(), 'staging', azureCtx, { secretKeys: [], image: 'hvstudioreg.azurecr.io/app:v1' })));
   });
 
   it('keeps an always-on web service running with its CPU available, and leaves others to scale to zero', () => {

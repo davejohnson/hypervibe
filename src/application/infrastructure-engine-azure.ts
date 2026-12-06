@@ -12,7 +12,7 @@ import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/az
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
-import { azureDatabaseCost } from './environment-costs.js';
+import { azureDatabaseCost, continuousWorkerWarnings } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
@@ -915,6 +915,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const actions = [...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
   const warnings = [
     ...placement.warnings,
+    ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     `Azure environments in ${azureLocationFor(spec, environmentName, context.connection)} share the project's private network (about $26/month).`,
     ...(sharedInput.database ? [`Databases with app placement share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),

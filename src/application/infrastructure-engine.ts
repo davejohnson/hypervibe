@@ -1,4 +1,5 @@
 import { chooseCloudSqlVersion } from '../domain/spec/database-defaults.js';
+import { continuousWorkerWarnings } from './environment-costs.js';
 import { chooseMemorystoreVersion } from '../domain/spec/cache-defaults.js';
 import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { withProductionCheckout } from './production-checkout.js';
@@ -1956,6 +1957,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ? [gcpInfrastructureNotes.database]
       : []),
     ...(placed?.warnings ?? []),
+    ...continuousWorkerWarnings(environmentSpec!),
   ];
   if (!options.teardown && (monitorsEnvironment(environmentSpec) || gcpObserverNeedsRevocation(project.id, environmentName, context.environment.platformBindings))) {
     warnings.push(...runtimeMonitoringCoverage(spec, environmentName, actions));
