@@ -35,3 +35,27 @@ export function versionTheAppRuns<T extends number | string>(recorded: Array<T |
   const [only] = [...distinct];
   return distinct.size === 1 ? only : undefined;
 }
+
+type Recorded = Record<string, Record<string, number | string | null>>;
+
+/**
+ * What each environment records for the software Hypervibe sets up, by software then environment, for status and plans.
+ * null means the environment uses it and records no version. Software no environment uses is left out.
+ */
+export function recordedVersions(environments: Record<string, { database?: { engine?: string; version?: number }; cache?: { version?: string } }>): Recorded {
+  const recorded: Recorded = {};
+  for (const [name, environment] of Object.entries(environments)) {
+    if (environment.database) (recorded[environment.database.engine === 'postgres' || !environment.database.engine ? 'PostgreSQL' : environment.database.engine] ??= {})[name] = environment.database.version ?? null;
+    if (environment.cache) (recorded.Redis ??= {})[name] = environment.cache.version ?? null;
+  }
+  return recorded;
+}
+
+/** One sentence for each kind of software whose environments record different versions. An unrecorded version is not a difference. */
+export function versionDisagreements(recorded: Recorded): string[] {
+  return Object.entries(recorded).flatMap(([software, environments]) => {
+    const known = Object.entries(environments).filter(([, version]) => version !== null);
+    if (new Set(known.map(([, version]) => String(version))).size < 2) return [];
+    return [`This app's environments record different ${software} versions (${known.map(([name, version]) => `${name} ${version}`).join(', ')}). An app should run one version: say so and propose bringing them together.`];
+  });
+}
