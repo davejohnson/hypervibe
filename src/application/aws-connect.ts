@@ -137,7 +137,12 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
         items: display.changes.map((change) => escapeHtml(change.change)),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
-          finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan, repo));
+          try {
+            finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan, repo));
+          } catch (error) {
+            const message = redactExactValues(error instanceof Error ? error.message : 'AWS setup failed.', [session.secretAccessKey, session.sessionToken].filter(Boolean));
+            finished = { status: 'failed', message };
+          }
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -145,6 +150,9 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   });
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
+  if (signedIn.applied && !signedIn.applied.ok) {
+    return { status: 'failed', message: redactExactValues(signedIn.applied.message, [signedIn.session.secretAccessKey, signedIn.session.sessionToken].filter(Boolean)) };
+  }
   const plan = await planFor(signedIn.session);
   const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
   const approval = reviewChatSetup(params.project, 'aws', plan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
