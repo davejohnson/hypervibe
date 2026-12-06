@@ -1,4 +1,4 @@
-import { GetRoleCommand, IAMClient, ListAttachedRolePoliciesCommand } from '@aws-sdk/client-iam';
+import { GetRoleCommand, IAMClient, ListAttachedRolePoliciesCommand, NoSuchEntityException } from '@aws-sdk/client-iam';
 import { DescribeKeyCommand, KMSClient, ListKeysCommand } from '@aws-sdk/client-kms';
 import { GetBucketPolicyCommand, GetBucketVersioningCommand, GetPublicAccessBlockCommand, S3Client } from '@aws-sdk/client-s3';
 import { inspectAwsStateName } from './aws-project-state.js';
@@ -52,7 +52,12 @@ export async function inspectAwsMissingStoreResources(account: string, region: s
     const missingRole = names.delete('aws_iam_role.management');
     if (missingRole) {
       try { await iam.send(new GetRoleCommand({ RoleName: roleName })); return 'unknown'; }
-      catch (error) { if (!notFound(error, 'NoSuchEntity')) return 'unknown'; }
+      catch (error) {
+        const missing = (error instanceof NoSuchEntityException && error.$metadata?.httpStatusCode === 404)
+          || notFound(error, 'NoSuchEntityException')
+          || notFound(error, 'NoSuchEntity');
+        if (!missing) return 'unknown';
+      }
     }
     if (names.delete('aws_iam_role_policy_attachment.management') && !missingRole &&
       !await attachmentAbsent(iam, roleName, `arn:aws:iam::${account}:policy/hypervibe/hypervibe-deploy`)) return 'unknown';
