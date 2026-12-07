@@ -203,19 +203,24 @@ the saved result. For a dated AWS report, use the same spend plan to review
 up to four paid Cost Explorer requests. Show the account, tag and USD 0.04
 maximum before approval. An unknown amount must be shown as unknown.
 
-Keep running costs low by default. A background worker that polls a database
-queue should be on demand: set `onDemand.pendingWorkQuery` to one read-only
-`SELECT count(*)` of queued plus in-progress work, read from the app's own
-job code (for example claimed status, run-after time and remaining attempts).
-The worker then runs only while that count is above zero and starts within
-about a minute of new work. Keep a worker always on only when it must react
-instantly or does not use the app database.
+Keep running costs low by default. For bursty background queues on Google Cloud,
+AWS and Azure, recommend `mode: "on-demand"` on `workloadKind: "worker"` (it
+sleeps at `$0` fixed compute when idle, wakes within seconds via the injected
+`WORKER_WAKE_URL` doorbell, and runs a 5-minute fallback check against
+`POST /_hypervibe/drain`). Use `mode: "continuous"` only when the worker must
+listen continuously and show its monthly baseline cost first, especially in
+non-production environments. Existing specs using `onDemand.pendingWorkQuery`
+(one read-only `SELECT count(*)` polled once a minute) remain supported. See the
+`hypervibe-architecture` skill and its cloud reference sheets (`gcp.md`,
+`aws.md`, `azure.md`) for the portable drain contract, timeouts and pricing
+cliffs.
 
 To check Google Cloud worker permissions, use `hv_connections` with
 `provider="cloudrun"`, `action="prepare"`, the project and environment, and
-`workerAccess="check"`. It reports the current Workflows API state and direct,
-unconditional role grants. A `workerAccess="lifecycle"` preview includes these
-observations alongside its proposed changes.
+`workerAccess="check"`. Queue-triggered `mode: "on-demand"` workers use the
+least-privilege `workerAccess="queue"` add-on (Cloud Tasks API and queue admin);
+legacy SQL-count workers (`onDemand.pendingWorkQuery`) use
+`workerAccess="lifecycle"`.
 
 To move a Railway app's data to Google Cloud, use `hv_migrate`; it needs no
 separate preparation. Do not run the `hv_connections` `migrationAccess` modes

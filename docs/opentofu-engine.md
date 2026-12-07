@@ -442,8 +442,7 @@ setup and of workloads is local to the machine that ran setup and apply.
 
 Refused instead of weakened:
 
-- a limited secret that names an on-demand worker (its waker must act as the
-  worker's identity);
+- a limited secret that names a SQL-polling on-demand worker (`onDemand.pendingWorkQuery`; its waker must act as the worker's identity). Queue-triggered `mode: "on-demand"` workers run as private Cloud Run services and support limited secrets;
 - `gcpRuntimeSecretGrants` together with a limited secret, and any per-secret
   grant to the shared identity that is still recorded;
 - a project that carries the migration copy restriction on the same grant.
