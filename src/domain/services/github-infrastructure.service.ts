@@ -335,6 +335,30 @@ export function githubWorkflowName(id: string): string {
   return `Hypervibe / ${id}`;
 }
 
+function cacheSteps(
+  caches: Extract<GitHubAutomationSpec, { kind: 'check' }>['caches'],
+  condition?: string
+): string[] {
+  if (!caches.length) return [];
+  const conditionLine = condition ? [`        if: ${condition}`] : [];
+  const lines: string[] = [];
+  for (const cache of caches) {
+    const slug = cache.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'cache';
+    const hashArgs = cache.hashFiles.map((file) => `'${file.replace(/'/g, "''")}'`).join(', ');
+    lines.push(
+      `      - name: ${yamlString(`Cache ${cache.name}`)}`,
+      ...conditionLine,
+      '        uses: actions/cache@v4',
+      '        with:',
+      `          path: ${yamlString(cache.path)}`,
+      `          key: \${{ runner.os }}-hv-${slug}-\${{ hashFiles(${hashArgs}) }}`,
+      '          restore-keys: |',
+      `            \${{ runner.os }}-hv-${slug}-`,
+    );
+  }
+  return lines;
+}
+
 function buildCheckWorkflow(
   id: string,
   automation: Extract<GitHubAutomationSpec, { kind: 'check' }>,
@@ -364,6 +388,7 @@ function buildCheckWorkflow(
     '        with:',
     '          persist-credentials: false',
     ...runtimeSteps(automation, projectRuntime, expensiveCondition),
+    ...cacheSteps(automation.caches ?? [], expensiveCondition),
     '      - name: Prepare failure evidence',
     ...(expensiveCondition ? [`        if: ${expensiveCondition}`] : []),
     '        run: mkdir -p hypervibe-failure-evidence',

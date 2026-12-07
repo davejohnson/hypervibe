@@ -3,8 +3,6 @@ name: "Hypervibe / acceptance-3"
 
 on:
   pull_request:
-  push:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:

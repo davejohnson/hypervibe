@@ -543,6 +543,15 @@ const githubAuditShardsSchema = z.array(z.object({
     }
   });
 
+const githubCheckCacheSpecSchema = z.object({
+  name: z.string().trim().min(1).max(80).refine(
+    (value) => !/[\r\n\0]/.test(value),
+    'check cache name must be a single line'
+  ),
+  path: githubFailureArtifactPathSchema,
+  hashFiles: z.array(githubFailureArtifactPathSchema).min(1).max(8),
+}).strict();
+
 export const githubCheckAutomationSpecSchema = z.object({
   kind: z.literal('check'),
   enabled: z.boolean().default(true),
@@ -566,6 +575,7 @@ export const githubCheckAutomationSpecSchema = z.object({
    */
   changeScope: z.enum(['application', 'all']).default('application'),
   commands: z.array(z.string().min(1)).min(1),
+  caches: z.array(githubCheckCacheSpecSchema).max(8).default([]),
   failureArtifacts: z.array(githubFailureArtifactPathSchema).default([]),
 }).strict();
 

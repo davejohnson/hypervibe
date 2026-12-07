@@ -3,8 +3,6 @@ name: "Hypervibe / macos-contract"
 
 on:
   pull_request:
-  push:
-    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -28,6 +26,13 @@ jobs:
       - name: Install dependencies
         run: |
           npm install --global npm@11.19.0 && npm ci
+      - name: "Cache SwiftPM build"
+        uses: actions/cache@v4
+        with:
+          path: "apps/macos/.build"
+          key: ${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-hv-swiftpm-build-
       - name: Prepare failure evidence
         run: mkdir -p hypervibe-failure-evidence
       - name: "test 1"
