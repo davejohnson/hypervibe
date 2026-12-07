@@ -2,10 +2,11 @@ import http from 'node:http';
 import { randomUUID } from 'node:crypto';
 import pg from 'pg';
 
-// One file, four roles. `node server.mjs` serves HTTP; `worker` writes a heartbeat for as long as it runs;
-// `scheduled` writes one heartbeat and exits; `ondemand` finishes queued jobs. All use the DATABASE_URL
+// One file, five roles. `node server.mjs` serves HTTP; `worker` writes a heartbeat for as long as it runs;
+// `scheduled` writes one heartbeat and exits; `ondemand` finishes SQL-polled queued jobs; `queueworker`
+// exposes POST /_hypervibe/drain for queue-triggered on-demand workers. All use the DATABASE_URL
 // Hypervibe injects, so a passing check proves each workload ran and reached the database.
-const role = ['worker', 'scheduled', 'ondemand'].includes(process.argv[2]) ? process.argv[2] : 'web';
+const role = ['worker', 'scheduled', 'ondemand', 'queueworker'].includes(process.argv[2]) ? process.argv[2] : 'web';
 
 function pool() {
   // Google Cloud hands the app a socket inside the container (`?host=/cloudsql/...`), which has no TLS of its own.
@@ -31,6 +32,7 @@ async function recent(who, minutes) {
 }
 
 const jobsTable = "CREATE TABLE IF NOT EXISTS conformance_jobs (id bigserial PRIMARY KEY, status text NOT NULL, run_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz)";
+const queueJobsTable = "CREATE TABLE IF NOT EXISTS conformance_queue_jobs (id bigserial PRIMARY KEY, status text NOT NULL, created_at timestamptz NOT NULL DEFAULT now(), done_at timestamptz)";
 
 /** Queues one job unless one is waiting or was finished in the last two minutes; true when one finished in the last five. */
 async function onDemandWork() {
@@ -38,6 +40,44 @@ async function onDemandWork() {
   const done = await database.query("SELECT (max(done_at) > now() - interval '2 minutes') AS just, (max(done_at) > now() - interval '5 minutes') AS lately FROM conformance_jobs WHERE status = 'done'");
   const queued = await database.query("SELECT 1 FROM conformance_jobs WHERE status = 'queued' LIMIT 1");
   if (!queued.rowCount && done.rows[0].just !== true) await database.query("INSERT INTO conformance_jobs (status) VALUES ('queued')");
+  return done.rows[0].lately === true;
+}
+
+/** Best-effort wake doorbell for queue-triggered on-demand workers across GCP, AWS, and Azure. */
+async function wakeQueueWorker(target = process.env.WORKER_WAKE_URL_QUEUEWORKER || process.env.WORKER_WAKE_URL) {
+  if (!target) return;
+  try {
+    if (target.startsWith('arn:aws:states:')) {
+      const { SFNClient, StartExecutionCommand } = await import('@aws-sdk/client-sfn');
+      const sfn = new SFNClient({});
+      try {
+        await sfn.send(new StartExecutionCommand({ stateMachineArn: target, input: '{}' }));
+      } finally {
+        sfn.destroy();
+      }
+      return;
+    }
+    const headers = { 'content-type': 'application/json' };
+    if (target.startsWith('https://cloudtasks.googleapis.com/')) {
+      const token = (await (await fetch('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+        { headers: { 'Metadata-Flavor': 'Google' }, signal: AbortSignal.timeout(3_000) })).json()).access_token;
+      headers.authorization = `Bearer ${token}`;
+    }
+    await fetch(target, { method: 'POST', headers, body: '{}', signal: AbortSignal.timeout(5_000) });
+  } catch { /* Best-effort doorbell: the 5-minute fallback schedule covers missed wakes. */ }
+}
+
+/** Queues one job for the queue-triggered on-demand worker and rings WORKER_WAKE_URL; true when one finished in the last five minutes. */
+async function queueOnDemandWork() {
+  await database.query(queueJobsTable);
+  const done = await database.query("SELECT (max(done_at) > now() - interval '2 minutes') AS just, (max(done_at) > now() - interval '5 minutes') AS lately FROM conformance_queue_jobs WHERE status = 'done'");
+  const queued = await database.query("SELECT 1 FROM conformance_queue_jobs WHERE status = 'queued' LIMIT 1");
+  if (!queued.rowCount && done.rows[0].just !== true) {
+    await database.query("INSERT INTO conformance_queue_jobs (status) VALUES ('queued')");
+    await wakeQueueWorker();
+  } else if (queued.rowCount && done.rows[0].lately !== true) {
+    await wakeQueueWorker();
+  }
   return done.rows[0].lately === true;
 }
 
@@ -93,6 +133,31 @@ if (role === 'worker') {
     .then(() => database.query("UPDATE conformance_jobs SET status = 'done', done_at = now() WHERE status = 'queued'")).catch(() => undefined);
   work();
   setInterval(work, 5_000);
+} else if (role === 'queueworker') {
+  const port = Number(process.env.PORT || 8080);
+  const server = http.createServer(async (request, response) => {
+    response.setHeader('content-type', 'application/json');
+    if (request.method === 'GET' && request.url === '/health') {
+      response.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (request.method === 'POST' && request.url?.split('?')[0] === '/_hypervibe/drain') {
+      try {
+        await database.query(queueJobsTable);
+        const updated = await database.query("UPDATE conformance_queue_jobs SET status = 'done', done_at = now() WHERE status = 'queued' RETURNING id");
+        response.end(JSON.stringify({ drained: updated.rowCount ?? 0, hasMore: false }));
+      } catch {
+        response.statusCode = 500;
+        response.end(JSON.stringify({ ok: false }));
+      }
+      return;
+    }
+    response.statusCode = 404;
+    response.end(JSON.stringify({ ok: false }));
+  });
+  process.once('SIGTERM', () => server.close(() => process.exit(0)));
+  process.once('SIGINT', () => server.close(() => process.exit(0)));
+  server.listen(port, '0.0.0.0');
 } else {
   const port = Number(process.env.PORT || 8080);
   http.createServer(async (request, response) => {
@@ -119,7 +184,7 @@ if (role === 'worker') {
     const body = { service: 'hypervibe-provider-conformance', revision: process.env.CONFORMANCE_APP_REVISION || 'unknown',
       // How this process was started: through the image's own entrypoint or not, and with which first argument.
       entrypoint: process.env.CONFORMANCE_ENTRYPOINT === '1', startedWith: process.argv[2] ?? null,
-      database: false, worker: false, scheduled: false, onDemand: false, storage: false };
+      database: false, worker: false, scheduled: false, onDemand: false, queueWorker: false, storage: false };
     // Errors can carry connection details; the booleans are the whole answer.
     try {
       await beat('web');
@@ -131,6 +196,7 @@ if (role === 'worker') {
       body.worker = await recent('worker', 2);
       body.scheduled = await recent('scheduled', 5);
       body.onDemand = await onDemandWork();
+      body.queueWorker = await queueOnDemandWork();
     } catch { /* reported as false */ }
     try { body.storage = await storageRoundTrip(); } catch { /* reported as false */ }
     response.end(JSON.stringify(body));

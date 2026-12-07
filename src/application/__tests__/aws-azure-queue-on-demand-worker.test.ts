@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import {
@@ -331,5 +332,21 @@ describe('AWS queue-triggered on-demand workers (mode: "on-demand")', () => {
     });
     expect(described?.effects).toContain('Create the Step Functions wake doorbell for the worker.');
     expect(described?.effects).toContain('Create the 5-minute fallback schedule for waking the worker.');
+  });
+
+  it('passes POSIX sh syntax checks and safely defaults PORT without OpenTofu ${} interpolation', () => {
+    const [shell, flag, script] = awsQueueWorkerCommand('node worker.js');
+    expect(shell).toBe('sh');
+    expect(flag).toBe('-c');
+    expect(script).not.toMatch(/\$\{/);
+    const syntax = spawnSync('sh', ['-n', '-c', script], { encoding: 'utf8' });
+    expect(syntax.status).toBe(0);
+    // Verify the preamble safely defaults PORT when unset and keeps set -u active afterward.
+    const preamble = `${script!.split('\n').slice(0, 4).join('\n')}\nprintf '%s' "$PORT"`;
+    const env = { ...process.env };
+    delete env.PORT;
+    const run = spawnSync('sh', ['-c', preamble], { env, encoding: 'utf8' });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('8080');
   });
 });
