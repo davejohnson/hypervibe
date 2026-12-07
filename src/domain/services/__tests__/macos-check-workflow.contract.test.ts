@@ -12,7 +12,7 @@ describe('committed macOS contract check', () => {
     expect(spec.github!.collaboration.pullRequests.statusChecks).toContain('Hypervibe / macos-contract');
     expect(check).toMatchObject({
       kind: 'check', enabled: true, runner: 'macos-latest', changeScope: 'all',
-      triggers: { pullRequest: true, push: ['main'] },
+      triggers: { pullRequest: true, push: [] },
       commands: [
         'npm test -- src/tools/__tests__/macos-status.contract.test.ts',
         'npm run build',

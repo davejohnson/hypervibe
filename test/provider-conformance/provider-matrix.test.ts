@@ -29,7 +29,7 @@ describe('provider conformance matrix', () => {
     )));
     const actions = repositorySpec.github?.actions ?? {};
     expect(actions.acceptance).toMatchObject({
-      kind: 'check', changeScope: 'all', triggers: { pullRequest: true, push: ['main'] },
+      kind: 'check', changeScope: 'all', triggers: { pullRequest: true, push: [] },
       commands: ['npm run typecheck', 'npm run test:fast -- --shard=1/3'],
     });
     expect(repositorySpec.github?.collaboration.pullRequests).toMatchObject({
