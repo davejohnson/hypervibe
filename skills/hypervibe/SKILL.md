@@ -216,9 +216,10 @@ sleeps at `$0` fixed compute when idle, wakes within seconds via the injected
 `POST /_hypervibe/drain`). Use `mode: "continuous"` only when the worker must
 listen continuously and show its monthly baseline cost first, especially in
 non-production environments. Existing specs using `onDemand.pendingWorkQuery`
-(one read-only `SELECT count(*)` polled once a minute) remain supported. See the `hypervibe-architecture` skill (`references/workers.md` and its cloud
-reference sheets `gcp.md`, `aws.md`, `azure.md`) for the portable drain contract,
-timeouts and pricing cliffs.
+(one read-only `SELECT count(*)` polled once a minute) remain supported. See
+the `hypervibe-architecture` skill (`references/workers.md` and its cloud
+reference sheets `gcp.md`, `aws.md`, `azure.md`) for the portable drain
+contract, timeouts and pricing cliffs.
 
 To check Google Cloud worker permissions, use `hv_connections` with
 `provider="cloudrun"`, `action="prepare"`, the project and environment, and

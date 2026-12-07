@@ -24,7 +24,7 @@ web services and queue-triggered workers scale to zero.
   [Cloud SQL PostgreSQL versions](https://cloud.google.com/sql/docs/postgres/db-versions)
   and save it in `database.version`. Additional environments follow the app's
   existing recorded version.
-- **Shared app server (`database.placement: "app"` — economical default):**
+- **Shared app server (`database.placement: "app"` — opt-in economical shared server):**
   One micro Cloud SQL server shared across the app's environments, with an
   isolated database and login per environment.
   - **Connection cap:** Defaults to 5 connections per environment, configurable
@@ -41,12 +41,13 @@ web services and queue-triggered workers scale to zero.
   - **Teardown reminder:** Deleting the last environment leaves the shared
     server running and billed until removed explicitly with
     `hv_plan scope="shared-database" intent="remove"` (two confirmed rounds).
-- **Dedicated server (`database.placement: "dedicated"`):**
+- **Dedicated server (`database.placement: "dedicated"` — `hv_spec` default for new Cloud SQL):**
   Standalone Cloud SQL micro instance (~$9–12/mo), `deletionProtection: true`,
   `appAccess: "database-only"` (no server admin rights for app logins), 14 daily
-  backups + 7-day PITR by default. Choose this at creation time when production
-  needs strict isolation, compliance, >20 connections, independent major
-  upgrades, or direct query/restore-copy features.
+  backups + 7-day PITR by default. Keep or choose this at creation time when
+  production (or a live client handoff) needs strict isolation, deletion
+  protection, compliance, >20 connections, independent major upgrades, or
+  direct query/restore-copy/`dataMigration` features.
 - **No in-place placement switch:** Changing between `placement: "app"`,
   `dedicated`, and `database.hostEnvironment` is not supported in place on an
   existing Cloud SQL DB—choose carefully at creation or plan a fresh environment.
