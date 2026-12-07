@@ -51,11 +51,17 @@ workflow, or skill rule:
    a new teammate or a Consulting CTO hands the repo to a client six months
    later. Standards must live in committed repo state, spec, and CI—not in one
    person's laptop or chat history.
-4. **Measure the complexity tax.** Every new flag, `hv_plan` scope, or paragraph
+4. **Check joy, momentum, and decision load.** Does this keep shipping fun and
+   put only as much decision-making on the builder as fits their persona and
+   the actual infrastructure stakes? A Solo Vibe Coder on a Stage-1 app should
+   feel flow and excitement, not bureaucratic drag; a Consulting CTO or Team on
+   a Stage-2/3 change should get clear, real control over consequential
+   trade-offs without wading through routine trivia.
+5. **Measure the complexity tax.** Every new flag, `hv_plan` scope, or paragraph
    in `skills/hypervibe/` or `skills/hypervibe-architecture/` taxes every user
    and every agent turn. Can a safe default, automatic inference, or removal of
    an option solve it instead?
-5. **Verify isolation boundaries.** Defaulting to an app's own shared database
+6. **Verify isolation boundaries.** Defaulting to an app's own shared database
    server (`placement: "app"`, isolated per-env databases and credentials) is
    fine for economical starts; **never** build or normalize fragile cross-project
    or cross-client production sharing.
@@ -97,6 +103,10 @@ an independent review is warranted, keep the review bounded:
 ## Instant red flags
 
 Stop and redesign if a proposal hits any of these:
+- **Joyless bureaucracy / wrong decision load:** Killing a vibe coder's
+  momentum with dry enterprise forms or unnecessary choices on simple infra—or
+  hiding real architectural trade-offs and technical details when a Team or
+  Consulting CTO genuinely needs to steer a high-stakes change.
 - **Questionnaire creep:** Asking a Solo Vibe Coder or Non-Technical Client to
   pick DB tiers, connection caps, engine modes, or IAM roles during routine setup.
 - **Hidden fixed-cost cliff:** Enabling an always-on compute or dedicated server

@@ -18,6 +18,13 @@ OpenTofu, or cloud console menus.
 on a personal card, a Next.js / Node / Python web app + Postgres + maybe file
 uploads and a background job or two.
 
+**Decision load & vibe:** Minimal decision load—wants to stay in creative flow
+and feel the rush of "whoa, my thing is live on the internet!" Wants the agent
+to make smart defaults quietly, explain in a couple upbeat plain-English lines,
+and only pull them in if something costs real money, changes their code, or is
+irreversible (while still letting curious tinkers peek under the hood or explore
+their live diagram when they want to).
+
 **How expectations shift with site lifecycle:**
 - **Stage 1 (Prototype / Early MVP):** "Put this online in one breath for as
   close to $0 as possible." Wants scale-to-zero web, on-demand workers, single
@@ -63,6 +70,13 @@ across parts of the stack.
 **Typical setup:** Shared GitHub org, 2–8 contributors, multiple laptops,
 staging + production environments, deploy-on-push CI, web + API or worker +
 cron + Postgres + object storage + third-party keys (Stripe, SendGrid, etc.).
+
+**Decision load & vibe:** Focused, collaborative decision load—wants shipping
+with teammates to feel fast, confident, and genuinely enjoyable rather than a
+DevOps chore. Doesn't want to hand-configure IAM or naming, **does** want
+clear control over team-impacting choices (staging/prod parity, CI branches,
+secret scoping, and graduation to dedicated DBs or `alwaysOn`) with live
+diagrams and crisp status summaries everyone can read.
 
 **How expectations shift with site lifecycle:**
 - **Stage 1 (Pre-launch / Internal Beta):** Still wants economical starter
@@ -118,6 +132,13 @@ handing day-to-day stewardship over to the client with durable guardrails.
 client-owned cloud account and billing account, often collaborating with a
 non-technical founder/owner who pays the bills and occasionally vibes small
 changes.
+
+**Decision load & vibe:** High-leverage steering, zero busywork—loves feeling
+like a superpower CTO who turns ugly migrations and client launches into smooth,
+satisfying wins. Wants Hypervibe to automate all routine plumbing while putting
+real architectural levers and exact permissions/cost details right at their
+fingertips for consequential calls (client account ownership, cutover windows,
+backup restores, dedicated DBs, secret boundaries).
 
 **How expectations shift with site lifecycle:**
 - **Stage 1 (Client Discovery / Early Build):** Happy to start lean on compute
@@ -177,6 +198,11 @@ vibe small copy or feature updates inside guardrails.
 **Typical setup:** Rarely opens a terminal or cloud console. Interacts through
 browser review links, local secret-entry pages, spend warning emails, and
 plain-language chat summaries.
+
+**Decision load & vibe:** Ultra-light, anxiety-free decision load—wants one
+friendly, crystal-clear choice at a time and the quiet delight of watching
+their app go live and stay healthy without feeling intimidated by cloud jargon
+or afraid of breaking something.
 
 **How expectations shift with site lifecycle:**
 - **Stage 1 (Kickoff):** Wants one obvious browser sign-in/billing action and a

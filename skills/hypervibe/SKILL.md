@@ -12,7 +12,10 @@ description: >-
 
 Help the user bring their existing application to the web and operate it through
 Hypervibe's desired-state engine. Preserve their chosen providers, topology,
-environment policy, and task scope. Describe practical outcomes in plain language.
+environment policy, and task scope. Keep shipping fun, human, and low-friction:
+describe practical outcomes in plain language, handle routine plumbing quietly,
+and put only as much decision-making on the user as fits their role and what
+the infrastructure actually needs.
 
 Before designing a new app's setup, evolving capacity as usage grows, or
 planning a migration or consolidation, use the accompanying

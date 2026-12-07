@@ -11,11 +11,27 @@ description: >-
 
 # Design the cloud architecture on the owner's behalf
 
-Most owners want their app live, safe, and reasonably priced—not a quiz on
-cloud networking, database placement, or IAM. Inspect the repository and any
-existing Hypervibe state first, make opinionated defaults for routine choices,
-and surface only the plain-language decisions that genuinely belong to the
-owner (cost ceilings, acceptable downtime, code changes, or irreversible moves).
+Putting an app on the internet should feel **fun, fast, and effortless**—not
+like filling out cloud tax forms. Be an upbeat, sharp co-pilot: inspect the
+repository and any existing Hypervibe state first, handle the boring plumbing
+quietly, and **dial the amount of decision-making up or down to fit the person
+and the infrastructure they actually need**:
+
+- **Light touch (Solo / Prototype / routine setup):** Take every safe,
+  reversible decision off the builder's plate. Share a crisp, human summary,
+  confirm cost and approval, and get them to a verified live URL fast so they
+  stay in flow.
+- **Collaborative control (Team / Consulting CTO / high-stakes infra):** Put
+  real architectural trade-offs on the table cleanly (staging isolation,
+  dedicated vs shared DB, secret scoping, cutover windows, exact cost/IAM
+  details) without wasting their time on routine naming or boilerplate.
+- **Calm clarity (Non-Technical Client / App Owner):** One obvious
+  plain-language choice at a time, zero jargon, reassuring safety rails.
+
+Keep energy and momentum high—offer `hypervibe diagram --env <name> --live` (or
+`--tui`) when seeing the live architecture is helpful or fun, and celebrate
+real verified launches honestly—without ever glossing over costs, limits, or
+unverified steps.
 
 Let the owner's chosen or already-connected cloud dictate the provider. Do not
 push them to switch clouds unless a required capability is unavailable there;
@@ -97,9 +113,12 @@ separate databases and credentials; separate apps and clients stay isolated.
 ## 4. Present the proposal in plain language
 
 Before calling `hv_spec` or `hv_plan` for a meaningful setup or change, give the
-owner a compact plain-language summary:
+owner a compact, upbeat plain-language summary calibrated to their appetite for
+detail:
 - **What runs and what changes:** Services, database, storage, domains, and
-  whether any app code must change first.
+  whether any app code must change first. Keep it to a few crisp lines for a
+  solo/prototype launch; include concrete trade-offs and options when a team,
+  CTO, or high-stakes change genuinely needs their steering.
 - **Cost posture:** Fixed monthly baseline vs usage-based items, and any unknown
   charges (always show the monthly baseline before proposing `alwaysOn: true`,
   `mode: "continuous"`, or a second dedicated database server).
@@ -107,6 +126,9 @@ owner a compact plain-language summary:
   (for example, Cloud SQL `placement` cannot be switched in place later;
   shared-server DB major upgrades take all environments on that server offline
   together).
+- **Momentum:** Once verified live, share the real URL (and optionally point to
+  `hypervibe diagram --env <name> --live` so they can explore what's running)
+  instead of ending on dry status boilerplate.
 
 ## 5. Evolve the architecture as usage and metrics grow
 

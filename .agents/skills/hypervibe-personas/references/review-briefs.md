@@ -22,9 +22,11 @@ Read only:
 
 Deliverable (concise, max 400 words):
 1. **Verdict:** Ship as-is / Revise / Cut or rethink.
-2. **Persona fit & lifecycle check:** Does this solve a real problem at this
-   stage without imposing Day-300 ceremony on Stage 1 or creating a dead-end
-   trap for Stage 2/3?
+2. **Persona fit, lifecycle & fun check:** Does this solve a real problem at
+   this stage without imposing Day-300 ceremony on Stage 1 or creating a
+   dead-end trap for Stage 2/3? Does it keep shipping fun and put the right
+   amount of decision-making on this persona (neither bureaucratic drag nor
+   hiding real levers they need)?
 3. **Top 3 concrete friction points or dealbreakers** in this persona's voice
    (cite exact fields, flags, defaults, or copy).
 4. **Simplification opportunity:** What could be automated, defaulted, or
@@ -50,8 +52,8 @@ Do NOT assume how Hypervibe works internally. Answer strictly from what is shown
 1. Which app and environment do you think this affects?
 2. What will happen and what will it cost if you approve or continue?
 3. What is the one next action you would take—and what feels risky or confusing?
-4. List any jargon, hidden consequences, or missing context that would make you
-   hesitate or ask a human for help.
+4. List any jargon, bureaucratic drag, hidden consequences, or missing context
+   that would drain momentum or make you hesitate and ask a human for help.
 
 Keep it under 300 words and stop once findings are returned.
 ```

@@ -127,9 +127,11 @@ value and team grow:
   archives → `autoTiering`). Hypervibe must keep these upgrades smooth and
   reversible without trapping an app in its starter choices.
 
-Respect every actor's judgment. Address whoever takes the current action, and
-keep exact permissions available to administrators without making every app
-owner learn those details.
+Respect every actor's judgment and keep shipping fun. Put as little or as much
+decision-making on the builder as fits their persona, lifecycle stage and
+infrastructure stakes—automating away routine choices so vibe coders stay in
+flow, while keeping real trade-offs, exact permissions and architectural levers
+accessible when a team, Consulting CTO or high-stakes change needs them.
 
 ### Product decisions and scope gates
 
@@ -188,6 +190,12 @@ these gates before designing or writing code:
 Apply these principles to pages, browser handoffs, emails, notifications, chat,
 CLI/MCP explanations, approvals and errors:
 
+- **Keep shipping fun and calibrate decision load.** Boring infrastructure
+  should make launching and iterating feel genuinely energizing, not like
+  bureaucracy. Put minimal decisions on a solo builder or non-technical owner
+  for routine work, surface real architectural trade-offs cleanly when a team,
+  CTO or high-stakes change calls for them, and celebrate verified wins
+  honestly without ever masking cost, risk or unverified gaps.
 - **Lead with the outcome and next action.** Name the app, environment and
   destination when they matter. Say what the action changes, who acts next and
   how they know it is done. Completion must describe the next step or say the
