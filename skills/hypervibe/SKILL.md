@@ -12,10 +12,16 @@ description: >-
 
 Help the user bring their existing application to the web and operate it through
 Hypervibe's desired-state engine. Preserve their chosen providers, topology,
-environment policy, and task scope. Describe practical outcomes in plain language.
+environment policy, and task scope. Keep shipping fun, human, and low-friction:
+describe practical outcomes in plain language, handle routine plumbing quietly,
+and put only as much decision-making on the user as fits their role and what
+the infrastructure actually needs.
 
-For topology choices, migrations and consolidation, use the accompanying
-`hypervibe-architecture` skill before choosing the environment or data to move.
+Before designing a new app's setup, evolving capacity as usage grows, or
+planning a migration or consolidation, use the accompanying
+`hypervibe-architecture` skill (and its target cloud reference sheet) to choose
+environments, database placement, workload modes, storage, security boundaries,
+and code-readiness changes.
 
 The command names here are Hypervibe's canonical names. Use the corresponding
 connected tools as the client exposes them; client-added prefixes may differ.
@@ -210,10 +216,10 @@ sleeps at `$0` fixed compute when idle, wakes within seconds via the injected
 `POST /_hypervibe/drain`). Use `mode: "continuous"` only when the worker must
 listen continuously and show its monthly baseline cost first, especially in
 non-production environments. Existing specs using `onDemand.pendingWorkQuery`
-(one read-only `SELECT count(*)` polled once a minute) remain supported. See the
-`hypervibe-architecture` skill and its cloud reference sheets (`gcp.md`,
-`aws.md`, `azure.md`) for the portable drain contract, timeouts and pricing
-cliffs.
+(one read-only `SELECT count(*)` polled once a minute) remain supported. See
+the `hypervibe-architecture` skill (`references/workers.md` and its cloud
+reference sheets `gcp.md`, `aws.md`, `azure.md`) for the portable drain
+contract, timeouts and pricing cliffs.
 
 To check Google Cloud worker permissions, use `hv_connections` with
 `provider="cloudrun"`, `action="prepare"`, the project and environment, and

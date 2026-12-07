@@ -1,30 +1,86 @@
-# AWS workload reference
+# AWS architecture reference
 
-Use this sheet when choosing background worker shapes, estimating baseline costs, or checking limits on AWS (`hosting.provider: "aws"`).
+Use this sheet when designing or evolving an app on AWS
+(`hosting.provider: "aws"`).
 
-## Worker shapes
+## Cost baseline and compute shapes (`us-east-1` reference)
 
-| Spec configuration | AWS resources | Wake latency | Idle fixed cost (`us-east-1` reference) |
+AWS has a higher fixed baseline for public web services (ECS Express keeps at
+least one running task plus a shared load balancer), while shared Aurora
+Serverless v2 and `mode: "on-demand"` workers both scale to `$0` idle compute.
+
+| Component | Spec configuration | AWS resources | Idle fixed cost / notes |
 | --- | --- | --- | --- |
-| `mode: "on-demand"` (recommended default) | On-demand ECS Fargate task definition (no always-running ECS service) wrapped with Hypervibe's self-drain runner + Step Functions Express wake doorbell (`WORKER_WAKE_URL` = state machine ARN) + 5-minute EventBridge Scheduler fallback + EventBridge `jobs_finished` trigger when cron jobs exist | ~10–30 seconds (Fargate task cold start) on doorbell wake; up to 5 minutes on fallback | `$0` fixed compute while idle. Active Fargate compute is ~1–2¢/hour while draining. Step Functions Express and ~8,760 monthly EventBridge Scheduler checks stay within pennies/free tier. |
-| `onDemand.pendingWorkQuery` (existing SQL-count path) | ECS Fargate service scaled 0↔1 + Step Functions Express + Aurora Data API + EventBridge Scheduler (`nextWorkAtQuery` required when database is present) | Up to ~1 minute | `$0` fixed compute while idle; ~1–2¢/hour while working. |
-| `mode: "continuous"` (or omitted `mode` without `onDemand`) | Always-on ECS Fargate service (`desired_count: 1`) | Instant | ~$13/month per environment (0.25 vCPU, 0.5 GB + public IPv4 address). |
-| `workloadKind: "cron"` | ECS Fargate task definition + EventBridge Scheduler | Scheduled | `$0` while idle; billed while each scheduled task runs. |
+| **Web** | `workloadKind: "web"` | ECS Express Mode service + shared ALB | Always keeps ≥ 1 task running (~$15/mo per web service + ~$25/mo shared load balancer). Avoid splitting web into multiple services unless justified. |
+| **Worker (recommended)** | `workloadKind: "worker"`, `mode: "on-demand"` | Self-draining Fargate task definition (no always-on ECS service) + Step Functions Express wake doorbell (`WORKER_WAKE_URL` = state machine ARN) + 5-min EventBridge Scheduler fallback + `jobs_finished` trigger when crons exist | `$0` fixed compute while idle; ~1–2¢/hr active. ~10–30s Fargate cold start on doorbell wake, up to 5 min fallback. |
+| **Worker (legacy SQL poll)** | `onDemand.pendingWorkQuery` | ECS Fargate service scaled 0↔1 + Step Functions Express + Aurora Data API + EventBridge Scheduler (`nextWorkAtQuery` required with DB) | `$0` fixed compute while idle; ~1–2¢/hr active; up to ~1 min wake. |
+| **Worker (continuous)** | `mode: "continuous"` (or omitted `mode` without `onDemand`) | Always-on ECS Fargate service (`desired_count: 1`) | ~$13/mo per env (0.25 vCPU, 0.5 GB + public IPv4). Instant wake; surface baseline first. |
+| **Scheduled job** | `workloadKind: "cron"` | ECS Fargate task definition + EventBridge Scheduler | `$0` while idle; billed while each scheduled run executes. |
 
-## Aurora Serverless auto-pause protection
+## Databases (Aurora Serverless v2 PostgreSQL)
 
-- Shared AWS Aurora Serverless v2 clusters default to `minCapacity: 0` (auto-pause after 10 minutes idle, `$0` compute while paused).
-- When `minCapacity === 0` and public web services exist, the 5-minute fallback schedule checks CloudWatch `AWS/ApplicationELB` `RequestCountPerTarget` over the last 5 minutes before launching a Fargate task—so idle Aurora databases stay auto-paused instead of waking every 5 minutes.
-- Direct app wakes (`states:StartExecution` on `WORKER_WAKE_URL`) and finished scheduled cron jobs (`jobs_finished` rule) bypass the traffic check and start a worker task immediately.
+- **Versions:** Hypervibe sets no default PostgreSQL version. For a new server,
+  find the newest generally available major on the
+  [Aurora PostgreSQL release calendar](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraPostgreSQLReleaseNotes/aurorapostgresql-release-calendar.html)
+  and save it in `database.version`.
+- **Shared app cluster (`database.placement: "app"` — default):**
+  Environments share one app-owned Aurora Serverless v2 cluster with separate
+  databases, logins, and workload credentials per environment.
+  - Defaults to **0–2 ACU** with **auto-pause after 600 seconds idle** (`$0`
+    compute while paused; storage still billed), no per-environment connection
+    cap, deletion protection off, and final snapshot required on removal.
+  - Adjust shared capacity once in `databaseServers.aws`.
+- **Aurora auto-pause protection for workers:** When `minCapacity === 0` and
+  public web services exist, the 5-minute `mode: "on-demand"` fallback checks
+  CloudWatch `AWS/ApplicationELB` `RequestCountPerTarget` before launching a
+  Fargate task—preventing idle Aurora clusters from waking every 5 minutes.
+  Direct doorbell wakes (`states:StartExecution`) and finished crons bypass the
+  check and wake the worker immediately.
+- **Dedicated cluster (`database.placement: "dedicated"`):**
+  Defaults to **0.5–2 ACU** (does *not* auto-pause). Choose when production
+  needs strict isolation, zero wake latency on DB queries, compliance, or
+  independent upgrades.
+- **Backups & restore:** Aurora automatically backs up the cluster (1-day
+  default retention on creation; existing retention preserved). Point-in-time
+  restore copies to a separate private writer cluster.
 
-## Requirements, limits, and setup
+## Storage, domains, security, and setup requirements
 
-- **`startCommand` required:** AWS `mode: "on-demand"` workers must declare `startCommand`. Hypervibe wraps it in a POSIX runner that starts the app's HTTP server on `$PORT`, calls `POST http://127.0.0.1:$PORT/_hypervibe/drain` in a loop while `hasMore` is true (up to 10 minutes / 50 slices), stops the server, and exits cleanly so Fargate billing stops immediately.
-- **Container runtime:** The image must include `node` or `python3` (standard in Hypervibe Node and Python builds) for the local drain loop.
-- **Zero extra setup permissions:** Existing Hypervibe AWS setup (`hypervibe-app-boundary`) already permits Step Functions, EventBridge Scheduler, ECS `RunTask`, and CloudWatch metrics. Workload roles receive `states:StartExecution` scoped strictly to the worker's wake state machine ARN.
-- **Web services on AWS:** ECS Express Mode web services always keep at least 1 task running (~$15/month each plus shared load balancer ~$25/month).
+- **Object storage (`s3`):** S3 versioning with 30-day noncurrent expiry and
+  signed browser uploads by default. Set `autoTiering: true` for S3
+  Intelligent-Tiering (automatic instant-access tiers only; delayed archive
+  tiers are never enabled; reviewed separately). Enable `automatedBackups: true`
+  for daily copies to a separate S3 bucket.
+- **Domains & HTTPS:** CloudFront + ACM in front of the public web service
+  (estimate includes requests and data transfer). **Zone apex requires Route
+  53 or Cloudflare DNS.**
+- **On-demand worker requirements:**
+  - AWS `mode: "on-demand"` workers **must declare `startCommand`**. Hypervibe
+    wraps it in a POSIX self-drain runner that starts the HTTP server on
+    `$PORT`, loops `POST http://127.0.0.1:$PORT/_hypervibe/drain` while
+    `hasMore` is true (up to 10 minutes / 50 slices), stops the server, and
+    exits cleanly so Fargate billing stops immediately.
+  - The container image must include `node` or `python3` (standard in Hypervibe
+    Node/Python builds).
+  - Existing Hypervibe AWS setup (`hypervibe-app-boundary`) already permits
+    Step Functions, EventBridge Scheduler, ECS `RunTask`, and CloudWatch
+    metrics—zero extra setup permissions needed.
+- **Secrets & project state:**
+  - Per-service secret scoping (`secrets.<KEY>.services`) creates per-service
+    IAM roles directly in the environment plan (no extra setup round).
+  - `managementState: "project"` stores OpenTofu state in S3 for teammates.
+  - `spendWarning` requires the payer account to activate the `hv-environment`
+    cost allocation tag (cannot be activated automatically); dated Cost
+    Explorer reports cost up to USD 0.04 per approved run.
 
-## Verification status
+## Unsupported capabilities and verification status
 
-- **Offline & OpenTofu validation:** Verified against the pinned `hashicorp/aws` provider, including least-privilege IAM (shared and per-service scoped roles), Aurora-safe fallback JSONata, CloudWatch task monitoring, CI/manual release task revision registration, and cost estimates.
-- **Live cloud run:** Pending disposable AWS verification before claiming live-proven status.
+- **Currently blocked/unavailable on AWS:** Redis (`cache`), managed queues,
+  `releaseCommand` migrations, Cloudflare domain purchase, manual releases
+  without a local checkout, and guided Railway data migration (`hv_migrate` can
+  only import runtime settings into an existing AWS environment).
+- **Live verification status:** OpenTofu generation, IAM scoping, Aurora-safe
+  fallback JSONata, CI workflows, storage, domains, and cost estimates are
+  verified offline against the pinned `hashicorp/aws` provider. Live AWS cloud
+  qualification is still pending—do not claim live-proven status until verified
+  in a real account.

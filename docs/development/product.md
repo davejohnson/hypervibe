@@ -46,8 +46,10 @@ who might otherwise manage a Railway account by hand (and contend with its
 outages, security incidents and ad-hoc setup) but have no interest in learning
 raw GCP, AWS, Azure or OpenTofu.
 
-We design and prioritize every feature around **two primary personas** and
-**one secondary actor** on the other side of client handoffs:
+We design and prioritize every feature around **three primary personas** and
+**one secondary actor** on the other side of client handoffs. Use the
+[maintainer persona skill](../../.agents/skills/hypervibe-personas/SKILL.md) to
+run scope checks, UX cold-reads, and persona reviews during design and PR review.
 
 ### 1. Solo Vibe Coder
 - **Who:** An individual building fun projects, tools or early MVPs with a
@@ -61,7 +63,21 @@ We design and prioritize every feature around **two primary personas** and
   database placement or connection-cap tuning, leftover billed resources after
   teardown, or copying tokens across cloud dashboards.
 
-### 2. Consulting CTO Vibe Coder
+### 2. Small Product Team / Startup Builder
+- **Who:** A small team (roughly 2–10 engineers or product builders) shipping
+  and operating a shared app together via GitHub PRs and coding agents, without
+  a dedicated DevOps or platform team.
+- **Priorities:** Multi-computer and teammate continuity via committed repo
+  state (`managementState: "project"`), repeatable standards that survive
+  teammates joining or leaving, reliable staging-to-production promotion and
+  deploy-on-push CI, shared visibility (`hv_status`, logs, diagrams, spend),
+  per-service secret scoping, fast rollback, and predictable graduation as
+  traffic grows.
+- **Dealbreakers:** Single-laptop state or tribal setup steps, undocumented
+  manual dashboard drift, staging environments that hide production surprises,
+  or needing to hire an infra engineer just to onboard a new teammate.
+
+### 3. Consulting CTO Vibe Coder
 - **Who:** A technical builder or fractional CTO helping friends, startups or
   companies build real apps with real users and revenue, setting up the
   infrastructure and guardrails so non-technical owners can keep vibing with
@@ -72,11 +88,12 @@ We design and prioritize every feature around **two primary personas** and
   rollback, spend visibility, exact approval boundaries), multi-computer and
   teammate continuity via committed repo state, and boring migrations off
   Railway with minimal downtime and zero data loss. Less price-sensitive than a
-  solo builder; reliability and blast-radius isolation beat saving a few dollars
-  per month.
-- **Dealbreakers:** Sharing production infrastructure with staging to save a
-  few dollars, single-laptop state, fragile bespoke migration choreography, or
-  offline-only claims that fail on a real client account.
+  solo builder once a client app is live; reliability, auditability and
+  blast-radius isolation beat saving a few dollars per month.
+- **Dealbreakers:** Sharing production infrastructure across separate projects
+  or clients to save a few dollars, single-laptop state, fragile bespoke
+  migration choreography, or offline-only claims that fail on a real client
+  account.
 
 ### Secondary actor: Non-Technical Client / App Owner
 - **Who:** The person on the receiving end of a Consulting CTO's setup who holds
@@ -87,34 +104,66 @@ We design and prioritize every feature around **two primary personas** and
   one obvious action, zero IAM or OpenTofu jargon, and hard safety rails that
   prevent accidentally breaking production or leaking secrets.
 
-Respect every actor's judgment. Address whoever takes the current action, and
-keep exact permissions available to administrators without making every app
-owner learn those details.
+### Site lifecycle and evolving expectations
+
+Persona needs are not static—they change as an app ages and its usage, data
+value and team grow:
+
+- **Prototype / Pre-launch:** Even a Small Team or Consulting CTO wants a lean,
+  cheap starting footprint before an app proves itself. Do not force Day-300
+  ceremony or expensive dedicated servers on Day-1 prototypes—only preserve
+  clean ownership boundaries (client-owned billing, committed repo state) so
+  the app can grow without a rebuild.
+- **Live / Real Users:** Once real people, revenue or sensitive data depend on
+  the app, risk profiles diverge. A Solo Vibe Coder can still wrangle a lean
+  setup personally (prioritizing backups, rollback and spend warnings while
+  staying cheap). A Small Team needs built-in standards, staging, CI discipline
+  and shared observability as contributors change. A Consulting CTO prioritizes
+  blast-radius isolation, tested recovery and safe client handoff rails.
+- **Growing / High-Stakes:** Observed metrics and operational pressure—not
+  speculation—drive graduation (for example, cold-start latency → `alwaysOn`,
+  connection pressure or independent upgrade/compliance needs → dedicated
+  database server, sustained queue load → continuous workers, large cold
+  archives → `autoTiering`). Hypervibe must keep these upgrades smooth and
+  reversible without trapping an app in its starter choices.
+
+Respect every actor's judgment and keep shipping fun. Put as little or as much
+decision-making on the builder as fits their persona, lifecycle stage and
+infrastructure stakes—automating away routine choices so vibe coders stay in
+flow, while keeping real trade-offs, exact permissions and architectural levers
+accessible when a team, Consulting CTO or high-stakes change needs them.
 
 ### Product decisions and scope gates
 
 Every product manager and engineering agent must check proposed work against
 these gates before designing or writing code:
 
-1. **Persona fit:** Every new feature, `hv_plan` scope, spec field or workflow
-   must directly serve the **Solo Vibe Coder**, the **Consulting CTO Vibe
-   Coder**, or the **Client handoff boundary**. Common app building blocks that
-   help real apps ship safely (such as managed bot protection like reCAPTCHA or
-   Turnstile) belong when they stay simple and reusable; bespoke single-app
-   workflows (such as disposable staging signup-test mail receivers) do not.
+1. **Persona and lifecycle fit:** Every new feature, `hv_plan` scope, spec
+   field or workflow must directly serve the **Solo Vibe Coder**, the **Small
+   Product Team / Startup Builder**, the **Consulting CTO Vibe Coder**, or the
+   **Client handoff boundary**—and work cleanly across lifecycle stages without
+   forcing enterprise ceremony on prototypes or trapping growing apps. Common
+   app building blocks that help real apps ship safely (such as managed bot
+   protection like reCAPTCHA or Turnstile) belong when they stay simple and
+   reusable; bespoke single-app workflows (such as disposable staging
+   signup-test mail receivers) do not.
 2. **Boringness and complexity budget:** Every new `hv_plan` scope, user-facing
-   flag or paragraph added to [the customer skill](../../skills/hypervibe/SKILL.md)
+   flag or paragraph added to [the operating skill](../../skills/hypervibe/SKILL.md)
+   or [the architecture skill](../../skills/hypervibe-architecture/SKILL.md)
    is a complexity tax on both users and agents. Prefer automating, simplifying
    or removing steps over adding special-case modes.
 3. **Live proof before expansion:** Prioritize proving the core
    [common cloud user journey](user-journey.md) against live cloud accounts over
    adding niche offline-verified features. Offline unit coverage is not user
    value.
-4. **Keep solo and consulting defaults clean:** Optimize solo paths for low cost
-   and zero routine choices, and consulting paths for isolation, auditability
-   and reversibility. Do not blur the two into fragile hybrids (such as sharing
-   a production database server with staging across projects to save a few
-   dollars).
+4. **Keep defaults clean and graduation smooth:** Optimize starter paths for
+   low cost and zero routine choices (including an app's own shared database
+   server `placement: "app"` with isolated per-environment databases and
+   credentials), and support clean opt-in graduation to dedicated servers,
+   staging isolation, auditability and team standards as usage and risk grow.
+   Never blur separate projects or clients into fragile cross-project hybrids
+   (such as sharing a production database server across separate projects or
+   clients to save a few dollars).
 5. **Cloud parity over single-cloud snowflakes:** Before building a complex
    single-cloud workaround, check whether the problem is solved natively on
    other clouds or through a cleaner shared default.
@@ -141,6 +190,12 @@ these gates before designing or writing code:
 Apply these principles to pages, browser handoffs, emails, notifications, chat,
 CLI/MCP explanations, approvals and errors:
 
+- **Keep shipping fun and calibrate decision load.** Boring infrastructure
+  should make launching and iterating feel genuinely energizing, not like
+  bureaucracy. Put minimal decisions on a solo builder or non-technical owner
+  for routine work, surface real architectural trade-offs cleanly when a team,
+  CTO or high-stakes change calls for them, and celebrate verified wins
+  honestly without ever masking cost, risk or unverified gaps.
 - **Lead with the outcome and next action.** Name the app, environment and
   destination when they matter. Say what the action changes, who acts next and
   how they know it is done. Completion must describe the next step or say the

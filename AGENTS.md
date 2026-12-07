@@ -41,12 +41,13 @@ evidence until the code, requirements or conditions change.
 | Task | Read |
 | --- | --- |
 | Cloud scope, installation or support claims | [Common journey and acceptance evidence](docs/development/user-journey.md), [support matrix](docs/development/support-matrix.md) |
-| New features, scope decisions or customer-facing changes | [Personas and scope gates](docs/development/product.md#who-we-build-and-write-for), [design guide](.agents/shared/product-design/SKILL.md) for substantive design |
+| New features, scope decisions or customer-facing changes | [Personas and scope gates](docs/development/product.md#who-we-build-and-write-for), [persona review skill](.agents/skills/hypervibe-personas/SKILL.md), [design guide](.agents/shared/product-design/SKILL.md) for substantive design |
 | Provider APIs or resource changes | [Provider evidence](docs/development/provider-evidence.md), [lifecycle](docs/development/lifecycle.md) |
 | Access, deployment or recovery | [Connections](docs/development/connections.md), [CI](docs/development/ci.md) or [recovery](docs/development/recovery.md) |
 | Interfaces, macOS, PRs or releases | [Development workflow](docs/development/workflow.md) |
 
-Keep the [installed customer skill](skills/hypervibe/SKILL.md) accurate. When
+Keep the [installed operating skill](skills/hypervibe/SKILL.md) and
+[architecture skill](skills/hypervibe-architecture/SKILL.md) accurate. When
 policy changes, update the current contract and explain the decision in the PR.
 Preserve unique rules before deleting superseded docs. [Documentation map](docs/README.md)
 
