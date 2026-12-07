@@ -203,6 +203,15 @@ function repoSpecMatchesProject(spec: ProjectSpec, project: Project): boolean {
   return spec.project === project.name;
 }
 
+export type HistoricalSpecResult =
+  | { status: 'parsed'; spec: ProjectSpec }
+  | { status: 'legacy'; document: Record<string, unknown> }
+  | { status: 'missing' };
+
+function isRetiredSchemaRejection(issues: readonly { message: string }[]): boolean {
+  return issues.length > 0 && issues.every(issue => /\b(?:was|has been) removed\b/i.test(issue.message));
+}
+
 function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'writer'>, projectId: string): ProjectSpec {
   const { document, revision, writer } = row;
   const parsed = projectSpecSchema.safeParse(document);
@@ -212,9 +221,31 @@ function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'wr
     const detail = `persisted JSON has an invalid shape (${path}: ${issue?.message ?? 'unknown'})`;
     const reader = currentSpecWriter();
     if (writer && writer.schema !== reader.schema) {
+      const order = compareReleaseVersions(writer.version, reader.version);
+      const olderWriter = (order !== null && order < 0)
+        || ((order === null || order <= 0) && isRetiredSchemaRejection(parsed.error.issues));
+      if (olderWriter) {
+        throw new HvError(
+          'VALIDATION',
+          `Cannot read stored desired state for project ${projectId} at revision ${revision}: `
+          + `it was written by an older Hypervibe build (${writer.version}, spec schema ${writer.schema}) `
+          + `and this runtime (${reader.version}, spec schema ${reader.schema}) rejects it: ${detail}. `
+          + 'Update .hypervibe/spec.json or replace the desired state with hv_spec replace=true. '
+          + 'Hypervibe refuses to treat unreadable desired state as empty; do not edit or delete the stored revision.',
+          {
+            details: {
+              reason: 'spec-schema-retired',
+              projectId,
+              revision,
+              writer,
+              reader,
+            },
+            next: ['hv_spec'],
+          },
+        );
+      }
       // A different build wrote this revision. Fail closed, but say how to
       // recover: the state is most likely valid for that build, not corrupt.
-      const order = compareReleaseVersions(writer.version, reader.version);
       const relation = order !== null && order > 0 ? 'a newer Hypervibe' : 'a different Hypervibe build';
       const upgrade = order !== null && order > 0
         ? `Upgrade Hypervibe to ${writer.version} or later`
@@ -356,6 +387,29 @@ export class SpecStore {
     const row = this.repo.findByRevision(projectId, revision);
     if (!row) return null;
     return parseStoredSpec(row, projectId);
+  }
+
+  /**
+   * Read an immutable historical spec revision for comparison or rollback.
+   * Corrupt JSON and revisions written by a strictly newer release still fail
+   * closed; earlier revisions that no longer pass current strict validation
+   * return their stored JSON object so callers can inspect stable fields
+   * without deadlocking the current, validated spec.
+   */
+  getHistoricalRevision(projectId: string, revision: number): HistoricalSpecResult {
+    const row = this.repo.findByRevision(projectId, revision);
+    if (!row) return { status: 'missing' };
+    const parsed = projectSpecSchema.safeParse(row.document);
+    if (parsed.success) return { status: 'parsed', spec: parsed.data };
+    const reader = currentSpecWriter();
+    const order = row.writer ? compareReleaseVersions(row.writer.version, reader.version) : null;
+    if (row.writer && row.writer.schema !== reader.schema && order !== null && order > 0) {
+      parseStoredSpec(row, projectId);
+    }
+    if (row.document && typeof row.document === 'object' && !Array.isArray(row.document)) {
+      return { status: 'legacy', document: row.document as Record<string, unknown> };
+    }
+    return { status: 'missing' };
   }
 
   latestRevision(projectId: string): number {
