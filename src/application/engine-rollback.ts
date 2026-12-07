@@ -3,7 +3,7 @@ import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
-import { SpecStore } from '../domain/spec/spec.store.js';
+import { SpecStore, type HistoricalSpecResult } from '../domain/spec/spec.store.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
@@ -34,7 +34,43 @@ export interface PreparedRollback {
 export const immutableImage = /^[a-z0-9.-]+\/[a-z0-9./_-]+@sha256:[0-9a-f]{64}$/;
 const dataNote = 'This restores application images using the current data and settings. Check that this commit can use the current schema. Hypervibe skips release commands; migrations built into application startup can still run.';
 
-function historicalResource(provider: string, action: PlanAction, kind: RollbackWorkload['kind'], image: string, historical?: EnvironmentSpec) {
+interface HistoricalEnvironmentView {
+  hosting: { region?: string };
+  services: Record<string, { startCommand?: string; workloadKind: RollbackWorkload['kind']; public?: boolean }>;
+}
+
+function historicalEnvironment(prior: HistoricalSpecResult, environmentName: string): HistoricalEnvironmentView | undefined {
+  if (prior.status === 'parsed') return prior.spec.environments[environmentName];
+  if (prior.status !== 'legacy') return undefined;
+  const environments = prior.document.environments;
+  if (!environments || typeof environments !== 'object' || Array.isArray(environments)) return undefined;
+  const env = (environments as Record<string, unknown>)[environmentName];
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return undefined;
+  const envObj = env as Record<string, unknown>;
+  const hosting = envObj.hosting;
+  if (!hosting || typeof hosting !== 'object' || Array.isArray(hosting)) return undefined;
+  const region = (hosting as Record<string, unknown>).region;
+  if (region !== undefined && typeof region !== 'string') return undefined;
+  const servicesRaw = envObj.services;
+  if (!servicesRaw || typeof servicesRaw !== 'object' || Array.isArray(servicesRaw)) return undefined;
+  const services: HistoricalEnvironmentView['services'] = {};
+  for (const [serviceName, value] of Object.entries(servicesRaw as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const svc = value as Record<string, unknown>;
+    const kind = svc.workloadKind ?? 'web';
+    if (kind !== 'web' && kind !== 'worker' && kind !== 'cron') return undefined;
+    if (svc.startCommand !== undefined && typeof svc.startCommand !== 'string') return undefined;
+    if (svc.public !== undefined && typeof svc.public !== 'boolean') return undefined;
+    services[serviceName] = {
+      workloadKind: kind,
+      ...(svc.startCommand !== undefined ? { startCommand: svc.startCommand } : {}),
+      ...(svc.public !== undefined ? { public: svc.public } : {}),
+    };
+  }
+  return { hosting: { ...(region !== undefined ? { region } : {}) }, services };
+}
+
+function historicalResource(provider: string, action: PlanAction, kind: RollbackWorkload['kind'], image: string, historical?: HistoricalEnvironmentView) {
   if (typeof action.metadata?.rollbackResource === 'string') return action.metadata.rollbackResource;
   const resource = action.metadata?.resource;
   if (typeof resource !== 'string') return;
@@ -67,7 +103,7 @@ function localCandidate(ctx: CommandContext, project: Project, environment: Envi
     if (engine.sourceCommit !== undefined ? engine.sourceCommit !== commit :
         provider !== 'gcp' || !actions.every(a => a.reason.endsWith(` (${commit}) and release it to ${a.resource.name}; only the running image changes.`))) continue;
     if (actions.length !== names.length || !names.every(name => actions.some(a => a.id === 'release:' + name))) continue;
-    const historical = new SpecStore().getRevision(project.id, document.specRevision)?.environments[environment.name];
+    const historical = historicalEnvironment(new SpecStore().getHistoricalRevision(project.id, document.specRevision), environment.name);
     const workloads: RollbackWorkload[] = [];
     for (const action of actions) {
       const name = action.resource.name;
