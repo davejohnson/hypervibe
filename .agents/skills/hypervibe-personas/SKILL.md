@@ -68,7 +68,7 @@ workflow, or skill rule:
 
 ## Workflow 2: UX, Copy & Skill Cold-Read
 
-Pair this with the [product design guide](../../shared/product-design/SKILL.md)
+Pair this with the `product-design` skill
 whenever changing browser approvals, local secret/connection forms, `hv_plan`
 summaries, error messages, or customer skill instructions:
 
