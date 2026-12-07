@@ -1,10 +1,36 @@
 import { directDatabaseAliasEntries } from '../../../../domain/services/database-env.js';
 import type { EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
+import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
 import type { AwsRuntimeIdentity } from './aws-engine.identity.js';
-import { AWS_WEB_PORT, AWS_WORKER_LOGIN_TAG, awsKey, awsWebInfrastructureRoleArn, awsWorkerLoginAddress, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
+import { AWS_WEB_PORT, AWS_WORKER_LOGIN_TAG, awsKey, awsWebInfrastructureRoleArn, awsWorkerLoginAddress, awsWorkerWakeArn, schedulerCron, type AwsEngineInput, type AwsTaskInput, type AwsWebServiceInput } from './aws-engine.config.js';
 
-/** Escapes `${` so OpenTofu leaves Step Functions/JSONPath text alone, keeping `${aws_...}` references. */
-const literal = (text: string) => text.replace(/\$\{(?!aws_)/g, () => '$${');
+/** Escapes `${` so OpenTofu leaves Step Functions/JSONPath text alone, keeping `${aws_...}` and `${jsonencode(...)}` references. */
+const literal = (text: string) => text.replace(/\$\{(?!aws_|jsonencode\()/g, () => '$${');
+
+const AWS_WORKER_DRAIN_PATH = '/_hypervibe/drain';
+
+const AWS_QUEUE_WORKER_SCRIPT = [
+  'set -eu',
+  '[ -n "$PORT" ] || PORT=8080',
+  'export PORT',
+  'sh -c "$1" &',
+  'PID=$!',
+  'cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }',
+  'trap cleanup EXIT INT TERM',
+  'if command -v node >/dev/null 2>&1; then',
+  `  HV_PID="$PID" node -e 'const u="http://127.0.0.1:"+process.env.PORT+"${AWS_WORKER_DRAIN_PATH}",pid=+process.env.HV_PID,end=Date.now()+600000,boot=Date.now()+30000;(async()=>{let started=false;for(let n=0;n<50;){try{process.kill(pid,0)}catch{process.exit(1)}try{const r=await fetch(u,{method:"POST",signal:AbortSignal.timeout(Math.max(1000,end-Date.now()))});if(!r.ok)process.exit(1);started=true;n++;const b=await r.json().catch(()=>({}));if(!b||!b.hasMore||Date.now()>=end)return}catch(e){if(!started&&Date.now()<boot&&e&&e.cause&&(e.cause.code==="ECONNREFUSED"||e.cause.code==="ECONNRESET")){await new Promise(r=>setTimeout(r,250));continue}process.exit(1)}}})()'`,
+  'elif command -v python3 >/dev/null 2>&1; then',
+  `  HV_PID="$PID" python3 -c 'import json,os,time,urllib.request,urllib.error;u="http://127.0.0.1:"+os.environ["PORT"]+"${AWS_WORKER_DRAIN_PATH}";pid=int(os.environ["HV_PID"]);end=time.monotonic()+600;boot=time.monotonic()+30;started=False;n=0\nwhile n<50:\n os.kill(pid,0)\n try:\n  req=urllib.request.Request(u,method="POST")\n  with urllib.request.urlopen(req,timeout=max(1,end-time.monotonic())) as r:\n   if r.status>=300: raise SystemExit(1)\n   started=True;n+=1;raw=r.read().decode() or "{}"\n   body=json.loads(raw) if raw.strip().startswith("{") else {}\n   if not body.get("hasMore") or time.monotonic()>=end: break\n except (urllib.error.URLError,ConnectionError,OSError):\n  if not started and time.monotonic()<boot: time.sleep(0.25); continue\n  raise SystemExit(1)'`,
+  'else',
+  '  echo "Hypervibe on-demand worker task requires node or python3 in the container." >&2',
+  '  exit 1',
+  'fi',
+].join('\n');
+
+/** Wraps an on-demand worker startCommand so an AWS Fargate task starts the server, drains /_hypervibe/drain, and exits cleanly. */
+export function awsQueueWorkerCommand(startCommand: string): string[] {
+  return ['sh', '-c', AWS_QUEUE_WORKER_SCRIPT, '--', startCommand];
+}
 
 /** The port a web service listens on: its PORT setting, or 8080. */
 export function webPort(service: Pick<AwsWebServiceInput, 'env'>): number {
@@ -29,12 +55,25 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
   const workers = input.workers ?? [];
   const jobs = input.jobs ?? [];
   const web = input.services ?? [];
+  const queueWorkers = workers.filter((worker) => worker.queueOnDemand);
+  const wakeEnv: Record<string, string> = {};
+  for (const worker of queueWorkers) {
+    wakeEnv[workerWakeUrlEnvName(worker.logicalName)] = awsWorkerWakeArn(input.accountId, input.region, worker.resourceName);
+  }
+  if (queueWorkers.length === 1) {
+    wakeEnv[WORKER_WAKE_URL_KEY] = awsWorkerWakeArn(input.accountId, input.region, queueWorkers[0]!.resourceName);
+  }
+  const wakeEnvKeys = Object.keys(wakeEnv);
   if (!workers.length && !jobs.length && !web.length) return;
   const shared: EngineResourceMapping = { actionId: 'tasks:cluster', kind: 'service', name: 'tasks' };
   for (const address of ['aws_ecs_cluster.main', 'aws_ecs_cluster_capacity_providers.main', 'aws_security_group.tasks', 'aws_cloudwatch_log_group.tasks']) resources[address] = shared;
   const parameterArn = (key: string) => `arn:aws:ssm:${input.region}:${input.accountId}:parameter${input.parameterPath}${key}`;
-  const environment = (env: Record<string, string> | undefined) => Object.entries({ ...env, HYPERVIBE_PARAMETER_PATH: input.parameterPath })
-    .filter(([key]) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)).map(([name, value]) => ({ name, value }));
+  const environment = (env: Record<string, string> | undefined) => {
+    const conflicts = Object.keys(env ?? {}).filter((name) => wakeEnvKeys.includes(name));
+    if (conflicts.length) throw new Error(`${conflicts.join(', ')} ${conflicts.length === 1 ? 'is' : 'are'} set by Hypervibe; remove ${conflicts.length === 1 ? 'it' : 'them'} from envVars.`);
+    return Object.entries({ ...env, ...wakeEnv, HYPERVIBE_PARAMETER_PATH: input.parameterPath })
+      .filter(([key]) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)).map(([name, value]) => ({ name, value }));
+  };
   const secretRefs = (task: AwsTaskInput) => {
     const keys = identity.secretKeys(task);
     const target = keys.includes('DATABASE_URL') ? parameterArn('DATABASE_URL') : undefined;
@@ -113,6 +152,33 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
     const key = awsKey(worker.logicalName);
     const mapping: EngineResourceMapping = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true,
       costAttributes: ['cpu', 'memory', 'desired_count'] };
+    if (worker.queueOnDemand) {
+      const startCommand = worker.startCommand;
+      if (!startCommand) throw new Error(`Worker ${worker.logicalName} needs startCommand for AWS on-demand mode.`);
+      definitions[key] = taskDefinition({ ...worker, command: awsQueueWorkerCommand(startCommand) });
+      const wakeName = `${worker.resourceName}-wake`;
+      const rawDefinition = JSON.stringify(queueWakeDefinition({
+        cluster: '${aws_ecs_cluster.main.arn}',
+        taskDefinition: `\${aws_ecs_task_definition.${key}.arn_without_revision}`,
+        securityGroup: '${aws_security_group.tasks.id}',
+        webServices: input.auroraAutoPauses ? web.filter((service) => service.public).map((service) => service.resourceName) : [],
+      })).replace('"__HV_SUBNETS__"', '${jsonencode(data.aws_subnets.default.ids)}');
+      machines[`${key}_wake`] = {
+        name: wakeName, type: 'EXPRESS', role_arn: controlRoleArn,
+        definition: literal(rawDefinition),
+      };
+      schedules[`${key}_fallback`] = {
+        name: `${worker.resourceName}-fallback`, schedule_expression: 'rate(5 minutes)', flexible_time_window: [{ mode: 'OFF' }],
+        target: [{ arn: `\${aws_sfn_state_machine.${key}_wake.arn}`, role_arn: controlRoleArn, input: JSON.stringify({ source: 'fallback' }) }],
+      };
+      for (const address of [
+        `aws_ecs_task_definition.${key}`,
+        `aws_ecs_service.${key}`,
+        `aws_sfn_state_machine.${key}_wake`,
+        `aws_scheduler_schedule.${key}_fallback`,
+      ]) resources[address] = mapping;
+      continue;
+    }
     definitions[key] = taskDefinition(worker);
     services[key] = {
       name: worker.resourceName, cluster: '${aws_ecs_cluster.main.id}', task_definition: `\${aws_ecs_task_definition.${key}.arn}`, launch_type: 'FARGATE',
@@ -153,6 +219,18 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
     secrets[`${key}_waker`] = { name: `hypervibe/${input.prefix}/${worker.resourceName}-waker`, recovery_window_in_days: 0, tags: { [AWS_WORKER_LOGIN_TAG]: 'true' } };
     for (const address of [`aws_sfn_state_machine.${key}_waker`, `aws_scheduler_schedule.${key}_waker`, `aws_secretsmanager_secret.${key}_waker`]) resources[address] = mapping;
   }
+  for (const retained of input.retainedQueueWorkers ?? []) {
+    const key = awsKey(retained);
+    const mapping: EngineResourceMapping = { actionId: `service:${retained}`, kind: 'service', name: retained, billable: true };
+    for (const address of [
+      `aws_ecs_task_definition.${key}`,
+      `aws_sfn_state_machine.${key}_wake`,
+      `aws_scheduler_schedule.${key}_fallback`,
+      `aws_cloudwatch_event_target.${key}_wake`,
+    ]) {
+      if (!(address in resources)) resources[address] = mapping;
+    }
+  }
 
   for (const job of jobs) {
     const key = awsKey(job.logicalName);
@@ -172,7 +250,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
   const wakers = workers.filter((worker) => worker.pendingWorkQuery && worker.nextWorkAtQuery);
   const rules: Record<string, unknown> = {};
   const targets: Record<string, unknown> = {};
-  if (jobs.length && wakers.length) {
+  if (jobs.length && (wakers.length || queueWorkers.length)) {
     rules.jobs_finished = { name: `${input.prefix}-jobs-finished`, description: 'Hypervibe: a scheduled job finished; check for queued work',
       event_pattern: JSON.stringify({ source: ['aws.ecs'], 'detail-type': ['ECS Task State Change'],
         detail: { lastStatus: ['STOPPED'], clusterArn: [`arn:aws:ecs:${input.region}:${input.accountId}:cluster/${input.prefix}`], group: jobs.map((job) => `family:${job.resourceName}`) } }) };
@@ -182,6 +260,12 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
       targets[`${key}_waker`] = { rule: '${aws_cloudwatch_event_rule.jobs_finished.name}', target_id: `${key}-waker`.slice(0, 64),
         arn: `\${aws_sfn_state_machine.${key}_waker.arn}`, role_arn: controlRoleArn, input: JSON.stringify({ force: true }) };
       resources[`aws_cloudwatch_event_target.${key}_waker`] = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true };
+    }
+    for (const worker of queueWorkers) {
+      const key = awsKey(worker.logicalName);
+      targets[`${key}_wake`] = { rule: '${aws_cloudwatch_event_rule.jobs_finished.name}', target_id: `${key}-wake`.slice(0, 64),
+        arn: `\${aws_sfn_state_machine.${key}_wake.arn}`, role_arn: controlRoleArn, input: JSON.stringify({ force: true }) };
+      resources[`aws_cloudwatch_event_target.${key}_wake`] = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true };
     }
   }
 
@@ -273,4 +357,87 @@ export function wakerDefinition(params: WakerParams): Record<string, unknown> {
     }
   }
   return { QueryLanguage: 'JSONata', StartAt: 'Route', States: states };
+}
+
+interface QueueWakeParams {
+  cluster: string;
+  taskDefinition: string;
+  securityGroup: string;
+  /** Public web services to check before a 5-minute fallback runs when Aurora auto-pauses. */
+  webServices?: string[];
+}
+
+/**
+ * Queue-triggered on-demand worker wake state machine (Step Functions Express, JSONata).
+ * Direct wakes from the app or finished scheduled jobs start one Fargate task immediately.
+ * On the 5-minute fallback schedule, when Aurora auto-pauses and public web services exist,
+ * it checks load balancer request metrics first so idle databases stay paused.
+ */
+export function queueWakeDefinition(params: QueueWakeParams): Record<string, unknown> {
+  const webServices = params.webServices ?? [];
+  const runOnFailure = [{ ErrorEquals: ['States.ALL'], Next: 'RunTask' }];
+  const runTask = {
+    Type: 'Task',
+    Resource: 'arn:aws:states:::aws-sdk:ecs:runTask',
+    Arguments: {
+      Cluster: params.cluster,
+      TaskDefinition: params.taskDefinition,
+      LaunchType: 'FARGATE',
+      Count: 1,
+      NetworkConfiguration: {
+        AwsvpcConfiguration: {
+          Subnets: '__HV_SUBNETS__',
+          SecurityGroups: [params.securityGroup],
+          AssignPublicIp: 'ENABLED',
+        },
+      },
+    },
+    End: true,
+  };
+  if (!webServices.length) {
+    return { QueryLanguage: 'JSONata', StartAt: 'RunTask', States: { RunTask: runTask } };
+  }
+  return {
+    QueryLanguage: 'JSONata',
+    StartAt: 'Route',
+    States: {
+      Route: {
+        Type: 'Choice',
+        Choices: [{ Condition: '{% $states.input.source = "fallback" %}', Next: 'WebGroups' }],
+        Default: 'RunTask',
+      },
+      WebGroups: {
+        Type: 'Task',
+        Resource: 'arn:aws:states:::aws-sdk:ecs:describeServices',
+        Next: 'HasGroups',
+        Catch: runOnFailure,
+        Arguments: { Cluster: params.cluster, Services: webServices },
+        Output: '{% {"groups": [$states.result.Services.LoadBalancers.TargetGroupArn]} %}',
+      },
+      HasGroups: {
+        Type: 'Choice',
+        Choices: [{ Condition: '{% $count($states.input.groups) > 0 %}', Next: 'Requests' }],
+        Default: 'RunTask',
+      },
+      Requests: {
+        Type: 'Task',
+        Resource: 'arn:aws:states:::aws-sdk:cloudwatch:getMetricData',
+        Next: 'Busy',
+        Catch: runOnFailure,
+        Arguments: {
+          StartTime: '{% $fromMillis($toMillis($now()) - 300000) %}',
+          EndTime: '{% $now() %}',
+          MetricDataQueries: '{% [$map($states.input.groups, function($arn, $index) { {"Id": "web" & $index, "MetricStat": {"Period": 60, "Stat": "Sum", "Metric": {"Namespace": "AWS/ApplicationELB", "MetricName": "RequestCountPerTarget", "Dimensions": [{"Name": "TargetGroup", "Value": "targetgroup/" & $substringAfter($arn, ":targetgroup/")}]}}} })] %}',
+        },
+        Output: '{% {"requests": $sum($states.result.MetricDataResults.Values) > 0} %}',
+      },
+      Busy: {
+        Type: 'Choice',
+        Choices: [{ Condition: '{% $states.input.requests = true %}', Next: 'RunTask' }],
+        Default: 'Skip',
+      },
+      Skip: { Type: 'Succeed' },
+      RunTask: runTask,
+    },
+  };
 }

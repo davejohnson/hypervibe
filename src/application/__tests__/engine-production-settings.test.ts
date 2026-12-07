@@ -126,12 +126,12 @@ describe('production settings on Google Cloud', () => {
     if (!result.success) expect(result.error.issues.map(issue => issue.path.at(-1))).toContain('mode');
   });
 
-  it.each(['aws', 'azure'] as const)('blocks queue-triggered mode "on-demand" without pendingWorkQuery on %s until implemented', (provider) => {
+  it.each(['aws', 'azure'] as const)('admits queue-triggered mode "on-demand" without pendingWorkQuery on %s', (provider) => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'studio', environments: { staging: {
       hosting: { provider }, services: { worker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'npm run worker' } },
     } } });
     const problems = provider === 'aws' ? awsEngineProblems(spec, 'staging') : azureEngineProblems(spec, 'staging');
-    expect(problems).toContainEqual(expect.stringContaining('mode "on-demand" without onDemand.pendingWorkQuery is not yet available'));
+    expect(problems).toEqual([]);
   });
 
   it('produces identical infrastructure config for omitted mode and mode "continuous" across GCP, AWS and Azure', () => {

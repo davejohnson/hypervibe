@@ -65,6 +65,11 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind !== 'worker') continue;
     if (service.workerPaused) lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute after all its tasks stop' });
+    else if (isQueueOnDemandWorker(service)) lines.push({
+      item: `Worker ${name} (on demand via Step Functions wake + Fargate task; 5-minute fallback = ~8,760 checks/month)`,
+      fixedMonthlyUsd: 0,
+      estimate: '$0 fixed compute while idle (about 1–2 cents per hour of active Fargate draining; Step Functions Express and EventBridge Scheduler fallback checks stay within pennies/free tier, and when Aurora auto-pauses the fallback checks web traffic before waking the database).',
+    });
     else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: '$0 for worker compute while idle, about 1–2 cents per hour while working' });
     else lines.push({ item: `Worker ${name} (always on)`, estimate: 'about $13 per month for a quarter vCPU, 0.5 GB of memory and a public IPv4 address', fixedMonthlyUsd: 13 });
   }
@@ -109,7 +114,13 @@ export function azureCostReview(environment: EnvironmentSpec, _name?: string, sp
   if (web > warm) lines.push({ item: `${web - warm} Container App(s) that scale to zero`, estimate: '$0 for compute at zero replicas' });
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind !== 'worker') continue;
-    if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: service.cpu || service.memory ? 'Worker compute scales to zero. Active compute is billed at the configured CPU and memory rates.' : '$0 for worker compute at zero replicas, about 3 cents per hour while working (0.25 vCPU)' });
+    if (isQueueOnDemandWorker(service)) {
+      lines.push({
+        item: `Worker ${name} (on demand via internal HTTP wake; 5-minute fallback = ~8,760 checks/month)`,
+        fixedMonthlyUsd: 0,
+        estimate: '$0 fixed compute at zero replicas (fallback checks and draining use Container Apps Consumption active rates after the monthly free grant; HTTP wake requests are capped at 240 seconds).',
+      });
+    } else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: service.cpu || service.memory ? 'Worker compute scales to zero. Active compute is billed at the configured CPU and memory rates.' : '$0 for worker compute at zero replicas, about 3 cents per hour while working (0.25 vCPU)' });
     else lines.push({ item: `Worker ${name} (always on)`, estimate: 'one replica running around the clock, subject to Container Apps active and idle rates and the monthly free grant' });
   }
   const cron = workloads.filter((service) => service.workloadKind === 'cron').length;

@@ -19,8 +19,10 @@ import { reviewGoogleBucketBackupPlan } from '../../../../application/gcp-bucket
 import { OpenTofuEngine } from '../engine.js';
 import { buildAwsBucketBackup } from '../../../providers/aws/tofu/aws-bucket-backup.config.js';
 import { awsEngineBackend } from '../../../providers/aws/tofu/aws-engine.backend.js';
+import { buildAwsConfiguration } from '../../../providers/aws/tofu/aws-engine.config.js';
 import { buildAzureBucketBackup } from '../../../providers/azure/tofu/azure-bucket-backup.config.js';
 import { azureEngineBackend } from '../../../providers/azure/tofu/azure-engine.backend.js';
+import { buildAzureEnvironmentConfiguration } from '../../../providers/azure/tofu/azure-engine.config.js';
 import { withBackupEnrollmentProvider, frozenEnrollmentWitness } from '../../../providers/backup-enrollment-witness.js';
 import { buildCiReleaseConfiguration } from '../../../providers/gcp/tofu/gcp-ci.backend.js';
 import { verifyProjectRenamePlan } from '../../../providers/gcp/tofu/project-display-name.js';
@@ -410,6 +412,35 @@ describe('OpenTofu engine (real binary, no cloud writes): generated configuratio
     expect(files['cloudtasks.tf.json'].resource.google_cloud_tasks_queue.worker_wake.http_target[0].http_method).toBe('POST');
     expect(files['jobs.tf.json'].resource.google_cloud_scheduler_job.worker_fallback.paused).toBe(true);
     expect(await engine.validate(gcpEngineBackend, configuration)).toEqual({ ok: true });
+  }, 300_000);
+
+  it('validates AWS and Azure queue-triggered on-demand workers against their pinned providers', async () => {
+    const awsConfig = buildAwsConfiguration({
+      accountId: '111122223333', region: 'us-east-1', prefix: 'hv-demo-staging', environmentId: 'env-1',
+      parameterPath: '/hypervibe/env-1/', auroraAutoPauses: true, nativeMonitoring: true,
+      database: { clusterArn: 'arn:aws:rds:us-east-1:111122223333:cluster:hv-demo-shared-postgres', name: 'app_staging' },
+      services: [{ logicalName: 'web', resourceName: 'hv-demo-staging-web', initialImageUri: '111122223333.dkr.ecr.us-east-1.amazonaws.com/hv-demo-staging:v1', public: true }],
+      workers: [{ logicalName: 'worker', resourceName: 'hv-demo-staging-worker', initialImageUri: '111122223333.dkr.ecr.us-east-1.amazonaws.com/hv-demo-staging:v1', queueOnDemand: true, startCommand: 'node worker.js' }],
+      jobs: [{ logicalName: 'nightly', resourceName: 'hv-demo-staging-nightly', initialImageUri: '111122223333.dkr.ecr.us-east-1.amazonaws.com/hv-demo-staging:v1', schedule: '0 3 * * *', command: ['sh', '-c', 'node nightly.js'] }],
+      secretKeys: ['API_KEY'], secretScopes: { API_KEY: ['worker'] },
+    });
+    expect(await engine.validate(awsEngineBackend, awsConfig)).toEqual({ ok: true });
+
+    const azureId = '11111111-2222-4333-8444-555555555555';
+    const azureConfig = buildAzureEnvironmentConfiguration({
+      kind: 'environment', tenantId: azureId, subscriptionId: azureId, resourceGroup: 'hv-demo', location: 'eastus2',
+      prefix: 'hv-demo-staging', environmentId: 'env-1', environmentName: 'staging',
+      shared: {
+        registryId: `/subscriptions/${azureId}/resourceGroups/hv-demo/providers/Microsoft.ContainerRegistry/registries/hvdemoreg`,
+        registryLoginServer: 'hvdemoreg.azurecr.io',
+        appsEnvironmentId: `/subscriptions/${azureId}/resourceGroups/hv-demo/providers/Microsoft.App/managedEnvironments/hv-demo-shared-apps`,
+      },
+      vault: { id: `/subscriptions/${azureId}/resourceGroups/hv-demo/providers/Microsoft.KeyVault/vaults/hv-demo-kv`, uri: 'https://hv-demo-kv.vault.azure.net/' },
+      services: [{ logicalName: 'web', resourceName: 'hv-demo-staging-web', initialImage: 'hvdemoreg.azurecr.io/app:v1', public: true, targetPort: 8080 }],
+      workers: [{ logicalName: 'worker', resourceName: 'hv-demo-staging-worker', initialImage: 'hvdemoreg.azurecr.io/app:v1', queueOnDemand: true, targetPort: 8080 }],
+      secretKeys: ['API_KEY'], secretServices: { API_KEY: ['worker'] },
+    });
+    expect(await engine.validate(azureEngineBackend, azureConfig)).toEqual({ ok: true });
   }, 300_000);
 
   it('validates Pub/Sub queues (runtime access comes from the queue setup add-on)', async () => {

@@ -3,7 +3,9 @@ import { GetScheduleCommand, SchedulerClient } from '@aws-sdk/client-scheduler';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import { workloadBinding, workloadOwnerTag, type EngineWorkloadBinding } from '../../../domain/ports/workload-diagnostics.port.js';
 import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../../../domain/spec/worker-mode.js';
 import { awsWebServiceArn, webServiceUrl, type AwsReleaseTarget } from './aws-release.client.js';
+import { awsWorkerWakeArn } from './tofu/aws-engine.config.js';
 import { awsWorkloadRoleArn } from './aws-secret-scope.js';
 import { taskDefinitionIdentity } from './aws-task-identity.js';
 
@@ -36,7 +38,8 @@ export async function inspectAwsManualWorkload(input: {
   const bound = workloadBinding(environment, name);
   const service = spec.environments[environment.name]!.services[name]!;
   const kind = service.workloadKind ?? 'web';
-  const type = kind === 'cron' ? 'ecs-task' : kind === 'web' && (service.public ?? true) ? 'ecs-express' : 'ecs-service';
+  const queueOnDemand = isQueueOnDemandWorker(service);
+  const type = kind === 'cron' || queueOnDemand ? 'ecs-task' : kind === 'web' && (service.public ?? true) ? 'ecs-express' : 'ecs-service';
   const clusterArn = `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;
   const serviceArn = awsWebServiceArn(target, resource);
   if (expectedOwner && bound.ownerEnvironmentId && expectedOwner !== bound.ownerEnvironmentId) throw new Error(refused);
@@ -65,11 +68,15 @@ export async function inspectAwsManualWorkload(input: {
       || live.status !== 'ACTIVE' || taskDefinitionIdentity(live.taskDefinition)?.familyArn !== recorded.familyArn || taggedOwner(live.tags) !== owner) throw new Error(refused);
     currentId = live.taskDefinition!;
   } else {
-    const expectedArn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${resource}`;
+    const scheduleName = queueOnDemand ? `${resource}-fallback` : resource;
+    const expectedArn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${scheduleName}`;
     if (bound.scheduleArn !== expectedArn) throw new Error(refused);
     const scheduler = new SchedulerClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
-    const schedule = await scheduler.send(new GetScheduleCommand({ Name: resource, GroupName: 'default' }));
-    if (schedule.Arn !== expectedArn || schedule.State !== 'ENABLED' || schedule.Target?.Arn !== clusterArn
+    const schedule = await scheduler.send(new GetScheduleCommand({ Name: scheduleName, GroupName: 'default' }));
+    if (queueOnDemand) {
+      const wakeArn = awsWorkerWakeArn(target.accountId, target.region, resource);
+      if (schedule.Arn !== expectedArn || schedule.State !== 'ENABLED' || schedule.Target?.Arn !== wakeArn) throw new Error(refused);
+    } else if (schedule.Arn !== expectedArn || schedule.State !== 'ENABLED' || schedule.Target?.Arn !== clusterArn
       || schedule.Target.EcsParameters?.TaskDefinitionArn !== recorded.familyArn) throw new Error(refused);
   }
   const current = currentId === bound.taskDefinitionArn ? snapshot : await read(currentId);

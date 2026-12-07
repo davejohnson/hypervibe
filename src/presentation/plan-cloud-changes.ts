@@ -68,10 +68,14 @@ function subjectsFor({ id, kind, name, provider }: PlanReportAction): Subjects |
     ['aws_ecs_express_gateway_service.' + key]: 'the service that handles web requests',
     ['aws_ecs_task_definition.' + key]: 'the instructions AWS uses to run the app container',
     ['aws_scheduler_schedule.' + key]: 'the schedule for starting the job',
+    ['aws_sfn_state_machine.' + key + '_wake']: 'the Step Functions wake doorbell for the worker',
+    ['aws_scheduler_schedule.' + key + '_fallback']: 'the 5-minute fallback schedule for waking the worker',
+    ['aws_cloudwatch_event_target.' + key + '_wake']: 'the scheduled-job completion trigger for waking the worker',
   };
   if (provider === 'azure') return {
     ['azurerm_container_app.' + key]: 'the service that runs the app',
     ['azurerm_container_app_job.' + key]: 'the job that runs the app’s code',
+    ['azurerm_container_app_job.' + key + '_fallback']: 'the 5-minute fallback schedule for waking the worker',
   };
 }
 
