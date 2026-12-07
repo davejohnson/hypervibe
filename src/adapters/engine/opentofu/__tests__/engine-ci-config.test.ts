@@ -28,7 +28,7 @@ describe('CI identity graphs with pinned provider binaries', () => {
     try {
       const installed = await ensureEngineBinary();
       if (!installed.ok) throw new Error(installed.error);
-      engine = new OpenTofuEngine({ binary: installed.binary, cipher, dataDir, pluginCacheDir: path.join(dataDir, 'plugins'), timeoutMs: 300_000 });
+      engine = new OpenTofuEngine({ binary: installed.binary, cipher, dataDir, pluginCacheDir: process.env.TF_PLUGIN_CACHE_DIR || path.join(dataDir, 'plugins'), timeoutMs: 300_000 });
       fs.mkdirSync(path.join(dataDir, 'plugins'), { recursive: true });
     } finally {
       if (previous === undefined) delete process.env.HYPERVIBE_DATA_DIR;

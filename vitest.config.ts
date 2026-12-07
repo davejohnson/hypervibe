@@ -9,25 +9,23 @@ import { configDefaults, defineConfig } from 'vitest/config';
 // renamed, simply runs with the fast group, so nothing can be skipped by mistake.
 const heavyGroups = {
   'heavy-1': [
-    'src/adapters/engine/opentofu/__tests__/database-backup-preservation.test.ts',
+    'src/adapters/engine/opentofu/__tests__/turnstile-widget.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.lifecycle.test.ts',
-    'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-race.test.ts',
+    'src/adapters/engine/opentofu/__tests__/database-backup-preservation.test.ts',
     'src/__tests__/packaged-mcp.test.ts',
-    'src/interfaces/cli/__tests__/install.test.ts',
     'src/adapters/engine/opentofu/__tests__/engine-ci-config.test.ts',
     'src/adapters/engine/opentofu/__tests__/build-token-config.test.ts',
     'src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts',
   ],
   'heavy-2': [
-    'src/adapters/engine/opentofu/__tests__/recaptcha-key.test.ts',
-    'src/adapters/engine/opentofu/__tests__/turnstile-widget.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-handoff.test.ts',
+    'src/adapters/engine/opentofu/__tests__/recaptcha-key.test.ts',
+    'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-race.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.validation.test.ts',
     'src/adapters/dns/tofu/__tests__/dns-provider-validation.test.ts',
     'src/adapters/engine/opentofu/__tests__/project-store-providers.test.ts',
     'src/__tests__/macos-package-smoke.test.ts',
-    'src/adapters/providers/gcp/__tests__/gcp-transfer-bucket-image.test.ts',
-    'test/collaboration/collaboration-opentofu.test.ts',
+    'src/interfaces/cli/__tests__/install.test.ts',
   ],
 };
 const heavyTests = Object.values(heavyGroups).flat();
@@ -42,7 +40,7 @@ export default defineConfig({
     globals: true,
     environment: 'node',
     setupFiles: ['src/test/setup.ts'],
-    globalSetup: ['scripts/build-bucket-workers.mjs'],
+    globalSetup: ['scripts/build-bucket-workers.mjs', 'src/test/opentofu-cache-setup.ts'],
     include: selectedHeavy ?? ['src/**/*.test.ts', 'test/**/*.test.ts'],
     exclude: group === 'fast' ? [...configDefaults.exclude, ...heavyTests] : configDefaults.exclude,
     // Keep passing tests quiet while retaining failures, logs, and CI annotations.

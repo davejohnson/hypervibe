@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -34,18 +34,27 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
   const codexState = () => path.join(userHome, '.codex', 'config.toml');
   const openCodeConfig = (extension = 'jsonc') => path.join(userHome, '.config/opencode', `opencode.${extension}`);
   const writeConfig = (file: string, text: string) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); };
+  const transpiledSources = new Map<string, string>();
+  beforeAll(() => {
+    for (const relative of ['index.ts', 'entrypoint.ts', 'version.ts', 'utils/redact-sensitive-string.ts', 'interfaces/cli/install.ts', 'interfaces/cli/io.ts']) {
+      const source = readFileSync(new URL(`../../../${relative}`, import.meta.url), 'utf8');
+      transpiledSources.set(relative.replace(/\.ts$/, '.js'), ts.transpileModule(source, {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+      }).outputText);
+    }
+  });
+  afterAll(() => {
+    transpiledSources.clear();
+  });
   const packagedExecutable = (version = HYPERVIBE_VERSION) => {
     const packageDirectory = path.join(directory, `package-${version}`);
     const outputDirectory = path.join(packageDirectory, 'dist');
     mkdirSync(outputDirectory, { recursive: true });
     writeFileSync(path.join(packageDirectory, 'package.json'), JSON.stringify({ type: 'module', version }));
-    for (const relative of ['index.ts', 'entrypoint.ts', 'version.ts', 'utils/redact-sensitive-string.ts', 'interfaces/cli/install.ts', 'interfaces/cli/io.ts']) {
-      const source = readFileSync(new URL(`../../../${relative}`, import.meta.url), 'utf8');
-      const outputPath = path.join(outputDirectory, relative.replace(/\.ts$/, '.js'));
+    for (const [relative, outputText] of transpiledSources) {
+      const outputPath = path.join(outputDirectory, relative);
       mkdirSync(path.dirname(outputPath), { recursive: true });
-      writeFileSync(outputPath, ts.transpileModule(source, {
-        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-      }).outputText);
+      writeFileSync(outputPath, outputText);
     }
     cpSync(new URL('../../../../skills', import.meta.url), path.join(packageDirectory, 'skills'), { recursive: true });
     if (version !== HYPERVIBE_VERSION) {
