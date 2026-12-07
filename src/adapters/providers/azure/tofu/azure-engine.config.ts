@@ -1,5 +1,7 @@
 import { directDatabaseAliasEntries } from '../../../../domain/services/database-env.js';
 import type { ServiceSpec } from '../../../../domain/spec/spec.schema.js';
+import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
+import { GCP_JOB_NODE_IMAGE } from '../../gcp/gcp-node-image.js';
 import { addAzureRecoveryCopy, type AzureRecoverySource } from './azure-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAzureMonitoring, addAzureDatabaseMonitoring, dedicatedServerAlertMapping } from './azure-monitoring.config.js';
@@ -97,6 +99,8 @@ export interface AzureEngineInput extends AzurePlacement {
   buildRegistry?: AzureBuildRegistry;
   /** Role assignments an interrupted apply created but the engine never recorded: address → Azure id, imported instead of recreated. */
   adoptRoleAssignments?: Record<string, string>;
+  /** Workers that previously used queue-triggered on-demand mode and may still own a fallback schedule job in state. */
+  retainedQueueWorkers?: string[];
 }
 
 interface AzureWorkloadInput {
@@ -128,6 +132,26 @@ export interface AzureWorkerInput extends AzureWorkloadInput {
    * scaler, once a minute, with the waker login in WAKER_SECRET_KEY).
    */
   pendingWorkQuery?: string;
+  /** Scale 0↔1 on private internal HTTP POSTs to /_hypervibe/drain with a 5-minute fallback job. */
+  queueOnDemand?: boolean;
+  /** Container port listening for POST /_hypervibe/drain when queueOnDemand is true (defaults to 8080). */
+  targetPort?: number;
+}
+
+export const AZURE_WORKER_DRAIN_PATH = '/_hypervibe/drain';
+export const AZURE_WORKER_FALLBACK_CRON = '*/5 * * * *';
+const AZURE_WORKER_FALLBACK_SCRIPT =
+  "fetch(process.env.WORKER_WAKE_URL, { method: 'POST', signal: AbortSignal.timeout(210000) }).then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));";
+
+/** Private internal Container Apps Environment wake URL (Envoy short-name service discovery, never public). */
+export function azureWorkerWakeUrl(resourceName: string): string {
+  return `http://${resourceName}${AZURE_WORKER_DRAIN_PATH}`;
+}
+
+/** Container Apps Job name (2-32 chars) for an on-demand worker's 5-minute fallback wake job. */
+export function azureFallbackJobName(resourceName: string): string {
+  if (resourceName.length <= 29) return `${resourceName}-fb`;
+  return `${resourceName.slice(0, 22).replace(/-+$/, '')}-${suffixOf(resourceName, 'fallback')}-fb`;
 }
 
 export interface AzureJobInput extends AzureWorkloadInput {
@@ -345,6 +369,15 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   });
 
   const workers = input.workers ?? [];
+  const queueWorkers = workers.filter((worker) => worker.queueOnDemand);
+  const wakeEnv: Record<string, string> = {};
+  for (const worker of queueWorkers) {
+    wakeEnv[workerWakeUrlEnvName(worker.logicalName)] = azureWorkerWakeUrl(worker.resourceName);
+  }
+  if (queueWorkers.length === 1) {
+    wakeEnv[WORKER_WAKE_URL_KEY] = azureWorkerWakeUrl(queueWorkers[0]!.resourceName);
+  }
+  const wakeEnvKeys = Object.keys(wakeEnv);
   const onDemand = workers.some((worker) => worker.pendingWorkQuery);
   const secretKeys = [...new Set([...(input.secretKeys ?? []).filter((key) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)), ...(onDemand ? [WAKER_SECRET_KEY] : [])])];
   const secrets = secretKeys.map((key) => ({ key, name: azureSecretName(key), vaultName: azureVaultSecretName(input.environmentName, key) }));
@@ -474,7 +507,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   const container = (workload: AzureWorkloadInput, extra: Record<string, unknown> = {}, scaleRule = false) => {
     const runtimeSecrets = secretsOf(workload.logicalName, scaleRule).filter(({ key }) => key !== WAKER_SECRET_KEY);
     const database = runtimeSecrets.find(({ key }) => key === 'DATABASE_URL');
-    const conflicts = Object.keys(workload.env ?? {}).filter((name) => secretKeys.includes(name) || name === 'AZURE_CLIENT_ID');
+    const conflicts = Object.keys(workload.env ?? {}).filter((name) => secretKeys.includes(name) || name === 'AZURE_CLIENT_ID' || wakeEnvKeys.includes(name));
     if (conflicts.length) throw new Error(`${conflicts.join(', ')} ${conflicts.length === 1 ? 'is' : 'are'} set by Hypervibe; remove ${conflicts.length === 1 ? 'it' : 'them'} from envVars.`);
     return {
       name: 'app', image: workload.initialImage, cpu: workload.cpu ?? 0.25, memory: `${workload.memory ?? 0.5}Gi`,
@@ -484,6 +517,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
         ...Object.entries(workload.env ?? {}).filter(([key]) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value: value.replace(/([$%])\{/g, '$1$1{') })),
         // DefaultAzureCredential picks the runtime identity with this; it is an id, not a secret.
         { name: 'AZURE_CLIENT_ID', value: `\${azurerm_user_assigned_identity.${identityOf(workload.logicalName)}.client_id}` },
+        ...Object.entries(wakeEnv).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value })),
         ...runtimeSecrets.map(({ key, name }) => ({ name: key, secret_name: name })),
         ...directDatabaseAliasEntries(database?.name, workload.databaseEnvAliases).map(([name, secret_name]) => ({ name, secret_name })),
       ],
@@ -528,11 +562,46 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     };
     outputs[`service_${key}_url`] = { value: `https://\${azurerm_container_app.${key}.ingress[0].fqdn}` };
   }
+  const jobs: Record<string, unknown> = {};
   for (const worker of workers) {
     checkName(worker.resourceName);
     const key = azureKey(worker.logicalName);
-    resources[`azurerm_container_app.${key}`] = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true,
+    const mapping: EngineResourceMapping = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true,
       costAttributes: ['template.*.container.*.cpu', 'template.*.container.*.memory', 'template.*.min_replicas', 'template.*.max_replicas'] };
+    resources[`azurerm_container_app.${key}`] = mapping;
+    if (worker.queueOnDemand) {
+      const fallbackName = azureFallbackJobName(worker.resourceName);
+      checkName(fallbackName);
+      apps[key] = {
+        name: worker.resourceName, revision_mode: 'Single', ...platform(worker),
+        // Internal-only ingress inside the Container Apps Environment VNet; short-name http://<app> routing requires allow_insecure_connections.
+        ingress: [{ external_enabled: false, target_port: worker.targetPort ?? 8080, transport: 'auto', allow_insecure_connections: true,
+          traffic_weight: [{ latest_revision: true, percentage: 100 }] }],
+        template: [{
+          min_replicas: 0, max_replicas: 1,
+          http_scale_rule: [{ name: 'wake', concurrent_requests: '1' }],
+          container: [container(worker)],
+        }],
+        lifecycle: [{ ignore_changes: ['template[0].container[0].image', 'workload_profile_name'] }],
+      };
+      jobs[`${key}_fallback`] = {
+        name: fallbackName, location: input.location, resource_group_name: input.resourceGroup,
+        container_app_environment_id: input.shared.appsEnvironmentId, tags,
+        replica_timeout_in_seconds: 240, replica_retry_limit: 0,
+        schedule_trigger_config: [{ cron_expression: AZURE_WORKER_FALLBACK_CRON, parallelism: 1, replica_completion_count: 1 }],
+        template: [{
+          container: [{
+            name: 'wake', image: GCP_JOB_NODE_IMAGE, cpu: 0.25, memory: '0.5Gi',
+            command: ['node'], args: ['-e', AZURE_WORKER_FALLBACK_SCRIPT],
+            env: [{ name: WORKER_WAKE_URL_KEY, value: azureWorkerWakeUrl(worker.resourceName) }],
+          }],
+        }],
+        depends_on: [`azurerm_container_app.${key}`],
+        lifecycle: [{ ignore_changes: ['workload_profile_name'] }],
+      };
+      resources[`azurerm_container_app_job.${key}_fallback`] = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true };
+      continue;
+    }
     apps[key] = {
       name: worker.resourceName, revision_mode: 'Single', ...platform(worker, Boolean(worker.pendingWorkQuery)),
       template: [{
@@ -550,9 +619,14 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
       lifecycle: [{ ignore_changes: ['template[0].container[0].image', 'workload_profile_name'] }],
     };
   }
+  for (const retained of input.retainedQueueWorkers ?? []) {
+    const address = `azurerm_container_app_job.${azureKey(retained)}_fallback`;
+    if (!(address in resources)) {
+      resources[address] = { actionId: `service:${retained}`, kind: 'service', name: retained, billable: true };
+    }
+  }
   if (Object.keys(apps).length) files['apps.tf.json'] = { resource: { azurerm_container_app: apps }, ...(Object.keys(outputs).length ? { output: outputs } : {}) };
 
-  const jobs: Record<string, unknown> = {};
   for (const job of input.jobs ?? []) {
     checkName(job.resourceName);
     const key = azureKey(job.logicalName);

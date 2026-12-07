@@ -1,4 +1,5 @@
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
+import { continuousWorkerWarnings } from './environment-costs.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
@@ -17,6 +18,7 @@ import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
+import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -344,15 +346,20 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     const targets = [`AWS task definition for "${key}"`, `ECS task family "${native}"`];
     const schedule = (suffix: string) => [`AWS schedule definition for "${key}${suffix.replaceAll('-', '_')}"`, `AWS schedule "${native}${suffix}"`];
     if (service.workloadKind === 'cron') return [...targets, ...schedule('')];
+    if (isQueueOnDemandWorker(service)) return [...targets, ...schedule('-fallback')];
     targets.push(`ECS service "${native}"`);
     if (service.onDemand) targets.push(...schedule('-waker'));
     if (service.onDemand?.nextWorkAtQuery) targets.push(...schedule('-waker-next'));
     return targets;
   }));
+  const wakeReserved = workerWakeEnvNames(environment);
   for (const [name, service] of Object.entries(environment.services)) {
+    if (isQueueOnDemandWorker(service) && !service.startCommand) {
+      problems.push(`Service ${name}: add startCommand so AWS can run the on-demand worker task and drain /_hypervibe/drain before scaling back to zero.`);
+    }
     if (service.databaseEnvAliases) {
       const reserved = ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'ECS_CONTAINER_METADATA_URI_V4', 'ECS_CONTAINER_METADATA_URI', 'ECS_AGENT_URI',
-        'AWS_EXECUTION_ENV', 'AWS_REGION', 'AWS_DEFAULT_REGION'];
+        'AWS_EXECUTION_ENV', 'AWS_REGION', 'AWS_DEFAULT_REGION', ...wakeReserved];
       if ((service.workloadKind ?? 'web') === 'web') reserved.push('PORT');
       if (Object.values(environment.storage ?? {}).some(storage => storage.injectInto.includes(name))) {
         reserved.push('OBJECT_STORAGE_PROVIDER', 'OBJECT_STORAGE_BUCKET', 'AWS_S3_BUCKET_NAME', 'AWS_ENDPOINT_URL', 'AWS_S3_URL_STYLE');
@@ -433,12 +440,33 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
       ...(webImageUri && service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
       ...workloadEnv(logicalName), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
     })),
-    workers: withImage.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
-      ...(service.workerPaused ? { paused: true } : {}),
-      logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
-      ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
-      ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery, ...(service.onDemand.nextWorkAtQuery ? { nextWorkAtQuery: service.onDemand.nextWorkAtQuery } : {}) } : {}),
-    })),
+    workers: withImage.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => {
+      const queueOnDemand = isQueueOnDemandWorker(service);
+      return {
+        ...(service.workerPaused ? { paused: true } : {}),
+        logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
+        ...(queueOnDemand ? { queueOnDemand: true, ...(service.startCommand ? { startCommand: service.startCommand } : {}) }
+          : service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
+        ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery, ...(service.onDemand.nextWorkAtQuery ? { nextWorkAtQuery: service.onDemand.nextWorkAtQuery } : {}) } : {}),
+      };
+    }),
+    ...(() => {
+      const hasQueueWorker = withImage.some(([, service]) => isQueueOnDemandWorker(service));
+      const dbSettings = environmentSpec.database
+        ? (context.shared.placement === 'dedicated'
+          ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(environmentSpec) }
+          : { ...sharedDatabaseServerDefaults.aws, ...spec.databaseServers?.aws })
+        : undefined;
+      const boundServices = (context.environment.platformBindings as { services?: Record<string, { workloadKind?: string; resourceType?: string }> } | undefined)?.services ?? {};
+      const retainedQueueWorkers = Object.entries(boundServices)
+        .filter(([logicalName, bound]) => bound.workloadKind === 'worker' && bound.resourceType === 'ecs-task'
+          && (!environmentSpec.services[logicalName] || !isQueueOnDemandWorker(environmentSpec.services[logicalName]!)))
+        .map(([logicalName]) => logicalName);
+      return {
+        ...(hasQueueWorker && dbSettings && dbSettings.minCapacity === 0 ? { auroraAutoPauses: true } : {}),
+        ...(retainedQueueWorkers.length ? { retainedQueueWorkers } : {}),
+      };
+    })(),
     jobs: withImage.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
       logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
       schedule: service.cronSchedule!, timeZone: service.timeZone ?? 'UTC', ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
@@ -891,6 +919,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const warnings = [
     `AWS region ${context.connection.region}.`,
     ...placement.warnings,
+    ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     ...(environmentSpec.database ? [`${environmentName} gets its own database and logins on ${context.shared.placement === 'app' ? "the app's shared" : 'its dedicated'} Aurora cluster (${context.shared.clusterIdentifier}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),

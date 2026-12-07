@@ -196,7 +196,28 @@ export const CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES = ['roles/workflows.invoker', '
 /** Changing a worker pool's instance count requires acting as the pool's identity: the runtime identity, on itself only. */
 export const CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES = ['roles/iam.serviceAccountUser'] as const;
 
-export type WorkerPrepareAccess = 'check' | 'lifecycle';
+/**
+ * Queue-triggered on-demand workers: a private Cloud Run service woken by a
+ * Cloud Tasks queue (and a 5-minute Cloud Scheduler fallback). Queue-level
+ * enqueuer and service-level invoker grants live in OpenTofu per resource;
+ * project setup only enables Cloud Tasks and grants queue administration to
+ * the deployment identity. Selected explicitly with workerAccess="queue".
+ */
+export const WORKER_QUEUE_PREPARE_ADDON = {
+  requiredApis: ['cloudtasks.googleapis.com'],
+  requiredRoles: ['roles/cloudtasks.queueAdmin'],
+} as const;
+
+export type WorkerPrepareAccess = 'check' | 'lifecycle' | 'queue';
+
+/** Whether GCP setup granted Cloud Tasks queue access for queue-triggered on-demand workers. */
+export function isCloudPreparedForQueueWorker(project: Pick<Project, 'policies'> | null | undefined, environmentProjectId?: string): boolean {
+  if (!project) return false;
+  const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  return Boolean(record
+    && WORKER_QUEUE_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
+    && WORKER_QUEUE_PREPARE_ADDON.requiredRoles.every((role) => record.requiredRoles.includes(role)));
+}
 
 /** Whether GCP setup granted on-demand worker access (the workerAccess="lifecycle" add-on). */
 export function isCloudPreparedForWorkerWake(project: Pick<Project, 'policies'> | null | undefined, environmentProjectId?: string): boolean {

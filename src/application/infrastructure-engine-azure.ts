@@ -12,13 +12,14 @@ import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/az
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
-import { azureDatabaseCost } from './environment-costs.js';
+import { azureDatabaseCost, continuousWorkerWarnings } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
 import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
+import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -240,9 +241,10 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   if (Object.keys(environment.queues ?? {}).length) problems.push('Queues are not available on the Azure engine yet.');
   const domainProblem = cloudDomainProblem(environment);
   if (domainProblem) problems.push(domainProblem);
+  const wakeReserved = workerWakeEnvNames(environment);
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.databaseEnvAliases) {
-      const reserved = ['PORT', 'AZURE_CLIENT_ID', 'IDENTITY_ENDPOINT', 'IDENTITY_HEADER', WAKER_SECRET_KEY,
+      const reserved = ['PORT', 'AZURE_CLIENT_ID', 'IDENTITY_ENDPOINT', 'IDENTITY_HEADER', WAKER_SECRET_KEY, ...wakeReserved,
         ...(service.workloadKind === 'cron' ? ['CONTAINER_APP_JOB_NAME', 'CONTAINER_APP_JOB_EXECUTION_NAME'] :
           ['CONTAINER_APP_NAME', 'CONTAINER_APP_REVISION', 'CONTAINER_APP_HOSTNAME', 'CONTAINER_APP_ENV_DNS_SUFFIX', 'CONTAINER_APP_PORT', 'CONTAINER_APP_REPLICA_NAME'])];
       if (Object.values(environment.storage ?? {}).some(storage => storage.injectInto.includes(name))) {
@@ -497,10 +499,27 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, public: service.public ?? true, targetPort: port, ...settings,
         ...(service.alwaysOn ? { alwaysOn: true } : {}), ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
     }),
-    workers: services.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
-      ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, ...workloadEnv(logicalName), ...command(service.startCommand),
-      ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
-    })),
+    workers: services.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => {
+      const settings = workloadEnv(logicalName);
+      const queueOnDemand = isQueueOnDemandWorker(service);
+      const port = Number(settings.env.PORT);
+      if (queueOnDemand && (!Number.isInteger(port) || port < 1 || port > 65535)) {
+        throw new Error(`Service ${logicalName}: PORT must be a port number.`);
+      }
+      return {
+        ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, ...settings, ...command(service.startCommand),
+        ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
+        ...(queueOnDemand ? { queueOnDemand: true, targetPort: port } : {}),
+      };
+    }),
+    ...(() => {
+      const boundServices = (context.environment.platformBindings as { services?: Record<string, { workloadKind?: string }> } | undefined)?.services ?? {};
+      const retainedQueueWorkers = Object.entries(boundServices)
+        .filter(([name, bound]) => bound.workloadKind === 'worker'
+          && (!environmentSpec.services[name] || !isQueueOnDemandWorker(environmentSpec.services[name]!)))
+        .map(([name]) => name);
+      return retainedQueueWorkers.length ? { retainedQueueWorkers } : {};
+    })(),
     jobs: services.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
       ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, ...workloadEnv(logicalName),
       schedule: service.cronSchedule!, ...command(service.startCommand),
@@ -915,6 +934,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const actions = [...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
   const warnings = [
     ...placement.warnings,
+    ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     `Azure environments in ${azureLocationFor(spec, environmentName, context.connection)} share the project's private network (about $26/month).`,
     ...(sharedInput.database ? [`Databases with app placement share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),

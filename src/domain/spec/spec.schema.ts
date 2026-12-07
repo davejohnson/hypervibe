@@ -100,6 +100,12 @@ export const serviceSpecSchema = z.object({
    * workers are already always on unless onDemand is set.
    */
   alwaysOn: z.boolean().optional(),
+  /**
+   * Background workers on Google Cloud, AWS and Azure: "on-demand" scales to
+   * zero when idle; "continuous" keeps one worker running around the clock.
+   * Omitting mode preserves existing behavior (continuous unless onDemand is set).
+   */
+  mode: z.enum(['on-demand', 'continuous']).optional(),
   /** Hold a fixed-size Cloud Run worker pool or ECS worker service at zero configured instances. */
   workerPaused: z.boolean().optional(),
   /**
@@ -146,6 +152,20 @@ export const serviceSpecSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'onDemand applies only to background workers (workloadKind "worker")',
       path: ['onDemand'],
+    });
+  }
+  if (service.mode !== undefined && service.workloadKind !== 'worker') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'mode applies only to background workers (workloadKind "worker")',
+      path: ['mode'],
+    });
+  }
+  if (service.mode === 'continuous' && service.onDemand) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'mode "continuous" cannot be combined with onDemand',
+      path: ['mode'],
     });
   }
   if (service.workloadKind === 'cron' && !service.startCommand) {
@@ -2081,7 +2101,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
   }
   for (const [serviceName, service] of Object.entries(environment.services)) {
-    if (service.workerPaused !== undefined && (!['cloudrun', 'aws'].includes(environment.hosting.provider) || service.workloadKind !== 'worker' || service.onDemand)) {
+    if (service.mode !== undefined && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'mode'],
+        message: 'worker mode is supported only on Google Cloud, AWS and Azure.' });
+    }
+    if (service.workerPaused !== undefined && (!['cloudrun', 'aws'].includes(environment.hosting.provider) || service.workloadKind !== 'worker' || service.onDemand || service.mode === 'on-demand')) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'workerPaused'],
         message: 'workerPaused requires a fixed-size Google Cloud or AWS worker. On-demand workers have a separate wake-up mechanism.' });
     }

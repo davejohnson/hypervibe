@@ -29,13 +29,15 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
   const resources = stateResources(state); const result: Record<string, EngineWorkloadBinding> = {};
   for (const [name, spec] of Object.entries(services)) {
     const key = awsKey(name); const kind = spec.workloadKind ?? 'web';
-    // A public web service is an Express Mode service; a private one is an ordinary ECS service, like a worker.
+    // A public web service is an Express Mode service; a private one is an ordinary ECS service.
+    // Scheduled jobs and queue-triggered on-demand workers run as on-demand ECS tasks (no ECS service).
     const express = kind === 'web' ? resources.get(`aws_ecs_express_gateway_service.${key}`) : undefined;
-    const resource = express ?? resources.get(`${kind === 'cron' ? 'aws_ecs_task_definition' : 'aws_ecs_service'}.${key}`);
+    const taskOnly = kind === 'cron' || (kind === 'worker' && !resources.has(`aws_ecs_service.${key}`));
+    const resource = express ?? resources.get(`${taskOnly ? 'aws_ecs_task_definition' : 'aws_ecs_service'}.${key}`);
     const serviceId = stateString(express?.service_arn) ?? stateString(resource?.arn) ?? stateString(resource?.id);
     if (!serviceId) continue;
     if (!serviceId.startsWith(`arn:aws:ecs:${scope.region}:${scope.accountId}:`)) throw new Error('Engine workload identity is outside the reviewed account or region.');
-    const binding: EngineWorkloadBinding = { serviceId, workloadKind: kind, resourceType: express ? 'ecs-express' : kind === 'cron' ? 'ecs-task' : 'ecs-service', region: scope.region };
+    const binding: EngineWorkloadBinding = { serviceId, workloadKind: kind, resourceType: express ? 'ecs-express' : taskOnly ? 'ecs-task' : 'ecs-service', region: scope.region };
     const owner = scope.includeReleaseOwner && workloadOwnerTag(resource?.tags_all);
     if (owner) binding.ownerEnvironmentId = owner;
     if (express) {
@@ -51,7 +53,9 @@ export function projectAwsWorkloadBindings(state: unknown, services: Record<stri
       binding.clusterArn = stateString(resources.get('aws_ecs_cluster.main')?.arn);
       const task = resources.get(`aws_ecs_task_definition.${key}`);
       binding.taskDefinitionArn = stateString(task?.arn);
-      if (scope.includeReleaseOwner && kind === 'cron') binding.scheduleArn = stateString(resources.get(`aws_scheduler_schedule.${key}`)?.arn);
+      if (scope.includeReleaseOwner && taskOnly) {
+        binding.scheduleArn = stateString(resources.get(`aws_scheduler_schedule.${kind === 'cron' ? key : `${key}_fallback`}`)?.arn);
+      }
       const containers = JSON.parse(String(task?.container_definitions ?? '[]')) as Array<{ name?: string; logConfiguration?: { options?: Record<string, string> } }>;
       const logs = containers.find((c) => c.name === 'app')?.logConfiguration?.options;
       binding.logGroup = logs?.['awslogs-group'];

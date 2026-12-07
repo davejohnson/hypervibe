@@ -55,6 +55,10 @@ export interface AwsEngineInput {
   secretScopes?: Record<string, string[]>;
   /** Declared, present package token: CodeBuild alone can read it. */
   packageTokenKey?: string;
+  /** True when the environment's Aurora cluster auto-pauses (minCapacity === 0), so queue worker fallbacks avoid waking an idle database. */
+  auroraAutoPauses?: boolean;
+  /** Workers that previously used queue-triggered on-demand mode and may still own wake/fallback resources in state. */
+  retainedQueueWorkers?: string[];
 }
 
 export interface AwsTaskInput {
@@ -76,6 +80,17 @@ export interface AwsWorkerInput extends AwsTaskInput {
   pendingWorkQuery?: string;
   /** Earliest time future work is due; the waker sets a one-time wake for it so a paused database can stay paused. */
   nextWorkAtQuery?: string;
+  /** On-demand Fargate task triggered by a Step Functions Express wake doorbell and 5-minute fallback schedule. */
+  queueOnDemand?: boolean;
+  /** Raw shell command to start the worker's HTTP server when queueOnDemand is true (wrapped by Hypervibe's self-drain runner). */
+  startCommand?: string;
+}
+
+export const AWS_WORKER_DRAIN_PATH = '/_hypervibe/drain';
+
+/** Deterministic Step Functions Express state machine ARN used as an AWS queue worker's wake doorbell. */
+export function awsWorkerWakeArn(accountId: string, region: string, resourceName: string): string {
+  return `arn:aws:states:${region}:${accountId}:stateMachine:${resourceName}-wake`;
 }
 
 export interface AwsJobInput extends AwsTaskInput {
@@ -222,15 +237,22 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     ...(buckets.length ? [{ Sid: 'Storage', Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:ListBucket'],
       Resource: buckets.flatMap((bucket) => [`arn:aws:s3:::${bucket.bucket}`, `arn:aws:s3:::${bucket.bucket}/*`]) }] : []),
   ];
-  const runtimeStatements = workloadStatements(identity.sharedSecretKeys);
   const account = `${input.region}:${input.accountId}`;
   const runtimeRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${input.prefix}-runtime`;
   const jobs = input.jobs ?? [];
   const onDemandWorkers = (input.workers ?? []).filter((worker) => worker.pendingWorkQuery);
+  const queueWorkers = (input.workers ?? []).filter((worker) => worker.queueOnDemand);
+  const queueWakeArns = queueWorkers.map((worker) => awsWorkerWakeArn(input.accountId, input.region, worker.resourceName));
   const onDemand = onDemandWorkers.length > 0;
+  const hasQueueWorkers = queueWorkers.length > 0;
+  const queueChecksWeb = hasQueueWorkers && Boolean(input.auroraAutoPauses) && (input.services ?? []).some((service) => service.public);
   if (onDemand && input.database && !new RegExp(`^arn:aws:rds:${account}:cluster:[a-zA-Z0-9-]+$`).test(input.database.clusterArn)) {
     throw new Error('An on-demand worker needs an exact Aurora cluster ARN in this account and region.');
   }
+  const workloadWakeStatements = queueWakeArns.length
+    ? [{ Sid: 'WakeWorkers', Effect: 'Allow', Action: 'states:StartExecution', Resource: queueWakeArns }]
+    : [];
+  const runtimeStatements = [...workloadStatements(identity.sharedSecretKeys), ...workloadWakeStatements];
   // Existing logins need their marker before their scheduler starts relying on it.
   const loginDependencies = onDemand ? { depends_on: onDemandWorkers.map(worker => awsWorkerLoginAddress(worker.logicalName)) } : {};
   const wakerStatements = (roleArn: string) => input.database ? [
@@ -243,7 +265,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
       Resource: [input.database.clusterArn, `arn:aws:ecs:${account}:service/${input.prefix}/*`, `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*`, roleArn] },
     { Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
   ] : [];
-  if (!identity.scoped && (jobs.length || onDemand)) {
+  if (!identity.scoped && (jobs.length || onDemand || hasQueueWorkers)) {
     // Schedules start this environment's tasks and wakers, handing them only this role.
     runtimeStatements.push(
       { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: `arn:aws:ecs:${account}:task-definition/${input.prefix}-*` },
@@ -252,6 +274,12 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     );
   }
   if (!identity.scoped && onDemand) runtimeStatements.push(...wakerStatements(runtimeRoleArn));
+  if (!identity.scoped && !onDemand && queueChecksWeb) {
+    runtimeStatements.push(
+      { Sid: 'DescribeWebForFallback', Effect: 'Allow', Action: 'ecs:DescribeServices', Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
+      { Sid: 'WebTrafficForFallback', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
+    );
+  }
   const boundary = `arn:aws:iam::${input.accountId}:policy/hypervibe/hypervibe-app-boundary`;
   const trust = (services: string[]) => JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { Service: services } }] });
   const policy = (statements: unknown[]) => JSON.stringify({ Version: '2012-10-17', Statement: statements });
@@ -263,23 +291,32 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements), ...(!identity.scoped && loginDependencies) } };
   for (const role of identity.serviceRoles) {
     roles[role.key] = { name: role.name, path: '/hypervibe/app/', permissions_boundary: boundary, assume_role_policy: trust(['ecs-tasks.amazonaws.com']) };
-    policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy(workloadStatements(role.secretKeys)) };
+    policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy([...workloadStatements(role.secretKeys), ...workloadWakeStatements]) };
     resources[`aws_iam_role.${role.key}`] = runtime;
     resources[`aws_iam_role_policy.${role.key}`] = runtime;
   }
-  if (identity.scoped && (jobs.length || onDemand)) {
+  if (identity.scoped && (jobs.length || onDemand || hasQueueWorkers)) {
     // No container runs as this role. It starts exactly this environment's scheduled jobs and wakers.
     const controlRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${awsControlRoleName(input.prefix)}`;
+    const runnableTasks = [...jobs, ...queueWorkers];
+    const startMachineArns = [
+      ...onDemandWorkers.map((worker) => `arn:aws:states:${account}:stateMachine:${worker.resourceName}-waker`),
+      ...queueWakeArns,
+    ];
     roles.control = { name: awsControlRoleName(input.prefix), path: '/hypervibe/app/', permissions_boundary: boundary,
-      assume_role_policy: trust(['scheduler.amazonaws.com', ...(onDemand ? ['states.amazonaws.com', 'events.amazonaws.com'] : [])]) };
+      assume_role_policy: trust(['scheduler.amazonaws.com', ...(onDemand || hasQueueWorkers ? ['states.amazonaws.com', 'events.amazonaws.com'] : [])]) };
     policies.control = { name: 'control', role: '${aws_iam_role.control.id}', ...loginDependencies, policy: policy([
-      ...(jobs.length ? [
-        { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: jobs.flatMap((job) => [`arn:aws:ecs:${account}:task-definition/${job.resourceName}`, `arn:aws:ecs:${account}:task-definition/${job.resourceName}:*`]) },
-        { Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: awsTaskRoleArns(input, jobs), Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } },
+      ...(runnableTasks.length ? [
+        { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: runnableTasks.flatMap((task) => [`arn:aws:ecs:${account}:task-definition/${task.resourceName}`, `arn:aws:ecs:${account}:task-definition/${task.resourceName}:*`]) },
+        { Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: awsTaskRoleArns(input, runnableTasks), Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } },
       ] : []),
-      ...(onDemand ? [
-        { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: onDemandWorkers.map((worker) => `arn:aws:states:${account}:stateMachine:${worker.resourceName}-waker`) },
-        ...wakerStatements(controlRoleArn),
+      ...(startMachineArns.length ? [
+        { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: startMachineArns },
+      ] : []),
+      ...(onDemand ? wakerStatements(controlRoleArn) : []),
+      ...(!onDemand && queueChecksWeb ? [
+        { Sid: 'DescribeWebForFallback', Effect: 'Allow', Action: 'ecs:DescribeServices', Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
+        { Sid: 'WebTrafficForFallback', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
       ] : []),
     ]) };
     resources['aws_iam_role.control'] = runtime;

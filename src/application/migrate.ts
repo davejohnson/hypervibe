@@ -19,6 +19,7 @@ import { gcpDatabaseConnectionName, gcpDatabaseLocation, gcpDatabaseOnSharedServ
 import { sharedDatabase } from './shared-database/index.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { deepMergeSpec, SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
@@ -687,7 +688,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const replacesCopy = Boolean(migration()?.copiedAt || migration()?.copyAttempt)
     && (params.cutover ? sourceSpec.domainTarget?.environment !== params.to : Boolean(params.copyData && params.refreshData));
   const runningWorkers = sourceSpec.database && replacesCopy && ['cloudrun', 'aws'].includes(targetSpec.hosting.provider)
-    ? Object.entries(targetSpec.services).filter(([, service]) => service.workloadKind === 'worker' && !service.onDemand && service.workerPaused !== true).map(([name]) => name)
+    ? Object.entries(targetSpec.services).filter(([, service]) => service.workloadKind === 'worker' && !isOnDemandWorker(service) && service.workerPaused !== true).map(([name]) => name)
     : [];
   if (runningWorkers.length) {
     return { status: 'blocked', message: `${params.to}'s worker (${runningWorkers.join(', ')}) would write to the database while the new copy is restored and checked, and the check would fail. `

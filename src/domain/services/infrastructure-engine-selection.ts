@@ -1,6 +1,7 @@
 import { sharedServerOldestMajor } from '../spec/database-defaults.js';
 import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
 import { secretServiceScopeProblems } from './secret-service-scope.js';
 import { gcpSecretScopeProblems } from './gcp-secret-scope.js';
 import { gcpDatabaseAliasProblems } from './gcp-runtime-env.js';
@@ -154,9 +155,16 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
     if (service.workloadKind === 'cron' && (!service.cronSchedule || !service.startCommand)) {
       problems.push(`Scheduled job ${name} needs cronSchedule and startCommand (the command each run executes).`);
     }
-    if (service.workloadKind !== 'web' && service.cpu && Number(service.cpu) < 1) {
+    if (service.workloadKind !== 'web' && !isQueueOnDemandWorker(service) && service.cpu && Number(service.cpu) < 1) {
       // Worker pools and jobs keep CPU always allocated, which Cloud Run allows only from 1 vCPU.
       problems.push(`Service ${name}: background workers and scheduled jobs on Cloud Run need at least 1 vCPU (cpu "${service.cpu}" is rejected by Google).`);
+    }
+    if (isQueueOnDemandWorker(service) && service.cpu && Number(service.cpu) < 1) {
+      const memory = service.memory ?? '512Mi';
+      const memoryMiB = memory.endsWith('Gi') ? parseInt(memory, 10) * 1024 : parseInt(memory, 10);
+      if (memoryMiB > 512) {
+        problems.push(`Service ${name}: Cloud Run services with more than 512Mi memory (${memory}) need at least 1 vCPU (cpu "${service.cpu}" is rejected by Google).`);
+      }
     }
     if (service.onDemand && !environment.database) {
       problems.push(`Service ${name}: an on-demand worker counts pending work in the app database, so the environment needs a database.`);

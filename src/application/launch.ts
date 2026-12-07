@@ -57,7 +57,8 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import {
   applyInfrastructureEngine,
   gcpUnboundStateConflict,
@@ -99,7 +100,7 @@ export type LaunchResult =
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: LaunchWorkflow };
 
-export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
+export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'worker-queue', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
 export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
 
@@ -121,6 +122,9 @@ export function neededResourceAccess(environment: EnvironmentSpec): Array<{ id: 
   if (Object.values(environment.storage ?? {}).some((storage) => storage.access === 's3')) needed.push({ id: 'storage-s3', label: 'create S3-style access keys for the app' });
   if (environment.spendWarning) needed.push({ id: 'budgets', label: 'manage budget warnings and their recipients for this Google project' });
   if (environment.cache) needed.push({ id: 'memorystore', label: 'create a private Redis cache' });
+  if (Object.values(environment.services).some((service) => isQueueOnDemandWorker(service))) {
+    needed.push({ id: 'worker-queue', label: 'manage Cloud Tasks wake queues for on-demand background workers' });
+  }
   if (Object.values(environment.services).some((service) => service.onDemand)) needed.push({ id: 'workers', label: 'start and stop background workers when they have work' });
   if (Object.keys(environment.queues ?? {}).length) needed.push({ id: 'queues', label: 'create Pub/Sub queues the app can use' });
   return needed;
@@ -529,6 +533,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     { id: 'memorystore' as const, needed: Boolean(environmentSpec.cache),
       ready: isCloudPreparedForCache, options: { memorystoreAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage a private Redis cache and connect the app to it.' },
+    { id: 'worker-queue' as const, needed: Object.values(environmentSpec.services).some((service) => isQueueOnDemandWorker(service)),
+      ready: isCloudPreparedForQueueWorker, options: { workerAccess: 'queue' as const },
+      description: 'Let Hypervibe manage Cloud Tasks wake queues for on-demand background workers.' },
     { id: 'workers' as const, needed: Object.values(environmentSpec.services).some((service) => service.onDemand),
       ready: isCloudPreparedForWorkerWake, options: { workerAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage the scheduled checks and permissions for workers that run only while they have work.' },

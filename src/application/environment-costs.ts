@@ -3,10 +3,54 @@ import { awsDatabaseServerSettings, azureDatabaseServerSettings, dedicatedAurora
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { azureProjectEnvironments, environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { gcpDatabaseShape } from './gcp-database-shape.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 
 export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: number; sharedMonthlyUsd?: number }
 
 const monthlySeconds = 730 * 3600;
+/** Cloud Run Services Tier 1 list prices (us-central1, instance-based). */
+const gcpServiceCpuPerSecondUsd = 0.000018;
+const gcpServiceMemoryGiBPerSecondUsd = 0.000002;
+/** Cloud Run Worker Pools Tier 1 list prices (us-central1): ~$31.17/mo for 1 vCPU, 512 MiB over 730 hours. */
+const gcpWorkerPoolCpuPerSecondUsd = 0.000011244;
+const gcpWorkerPoolMemoryGiBPerSecondUsd = 0.000001235;
+
+function gcpWorkerPoolMonthlyUsd(service: Pick<EnvironmentSpec['services'][string], 'cpu' | 'memory'>) {
+  const cpu = Number(service.cpu ?? '1');
+  const memory = service.memory ?? '512Mi';
+  const memoryGiB = memory.endsWith('Gi') ? parseInt(memory, 10) : parseInt(memory, 10) / 1024;
+  const exactMonthly = (cpu * gcpWorkerPoolCpuPerSecondUsd + memoryGiB * gcpWorkerPoolMemoryGiBPerSecondUsd) * monthlySeconds;
+  return { cpu, memory, exactMonthly, monthly: Math.round(exactMonthly) };
+}
+
+/** Plain-language warnings for workers configured to run continuously (GCP, AWS and Azure). */
+export function continuousWorkerWarnings(environment: EnvironmentSpec): string[] {
+  const provider = environment.hosting.provider;
+  if (!['cloudrun', 'aws', 'azure'].includes(provider)) return [];
+  const warnings: string[] = [];
+  for (const [name, service] of Object.entries(environment.services)) {
+    if (service.workloadKind !== 'worker' || service.workerPaused || service.onDemand || service.mode === 'on-demand') continue;
+    let costNote: string;
+    if (provider === 'cloudrun') {
+      const { cpu, memory, monthly } = gcpWorkerPoolMonthlyUsd(service);
+      costNote = `about $${monthly} per month (${cpu} vCPU, ${memory} in us-central1 before discounts and free-tier credits)`;
+    } else if (provider === 'aws') {
+      costNote = 'about $13 per month (0.25 vCPU, 0.5 GB and a public IPv4 address in us-east-1 before discounts)';
+    } else {
+      costNote = 'one Container Apps replica billed around the clock at active and idle rates after the monthly free grant';
+    }
+    const nonProd = environment.production === false
+      ? provider === 'azure'
+        ? ' This is a non-production environment; keep continuous mode only if it must run constantly, or switch to on-demand when idle.'
+        : ' This is a non-production environment; keep continuous mode only if it must run constantly, or pause or switch it to on-demand when idle.'
+      : '';
+    const explicit = service.mode === undefined
+      ? ' Set mode to "continuous" if always-on execution is intended, or use on-demand to avoid paying while idle.'
+      : '';
+    warnings.push(`Worker ${name} runs continuously: ${costNote}.${nonProd}${explicit}`);
+  }
+  return warnings;
+}
 
 /** Approximate list prices for an AWS environment (us-east-1). Never a quote. */
 export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec?: ProjectSpec) {
@@ -21,6 +65,11 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind !== 'worker') continue;
     if (service.workerPaused) lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute after all its tasks stop' });
+    else if (isQueueOnDemandWorker(service)) lines.push({
+      item: `Worker ${name} (on demand via Step Functions wake + Fargate task; 5-minute fallback = ~8,760 checks/month)`,
+      fixedMonthlyUsd: 0,
+      estimate: '$0 fixed compute while idle (about 1–2 cents per hour of active Fargate draining; Step Functions Express and EventBridge Scheduler fallback checks stay within pennies/free tier, and when Aurora auto-pauses the fallback checks web traffic before waking the database).',
+    });
     else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: '$0 for worker compute while idle, about 1–2 cents per hour while working' });
     else lines.push({ item: `Worker ${name} (always on)`, estimate: 'about $13 per month for a quarter vCPU, 0.5 GB of memory and a public IPv4 address', fixedMonthlyUsd: 13 });
   }
@@ -65,7 +114,13 @@ export function azureCostReview(environment: EnvironmentSpec, _name?: string, sp
   if (web > warm) lines.push({ item: `${web - warm} Container App(s) that scale to zero`, estimate: '$0 for compute at zero replicas' });
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind !== 'worker') continue;
-    if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: service.cpu || service.memory ? 'Worker compute scales to zero. Active compute is billed at the configured CPU and memory rates.' : '$0 for worker compute at zero replicas, about 3 cents per hour while working (0.25 vCPU)' });
+    if (isQueueOnDemandWorker(service)) {
+      lines.push({
+        item: `Worker ${name} (on demand via internal HTTP wake; 5-minute fallback = ~8,760 checks/month)`,
+        fixedMonthlyUsd: 0,
+        estimate: '$0 fixed compute at zero replicas (fallback checks and draining use Container Apps Consumption active rates after the monthly free grant; HTTP wake requests are capped at 240 seconds).',
+      });
+    } else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: service.cpu || service.memory ? 'Worker compute scales to zero. Active compute is billed at the configured CPU and memory rates.' : '$0 for worker compute at zero replicas, about 3 cents per hour while working (0.25 vCPU)' });
     else lines.push({ item: `Worker ${name} (always on)`, estimate: 'one replica running around the clock, subject to Container Apps active and idle rates and the monthly free grant' });
   }
   const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
@@ -105,16 +160,31 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
       lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute while paused' });
       continue;
     }
+    if (service.workloadKind === 'worker') {
+      if (isQueueOnDemandWorker(service)) {
+        const cpu = Number(service.cpu ?? '1');
+        const memory = service.memory ?? '512Mi';
+        lines.push({
+          item: `Worker ${name} (on demand via Cloud Tasks, ${cpu} vCPU, ${memory}; 5-minute fallback = ~8,760 checks/month)`,
+          fixedMonthlyUsd: 0,
+          estimate: '$0 fixed compute floor at zero instances (Cloud Tasks free up to 1M operations/month; Cloud Scheduler includes 3 free jobs then ~$0.10/month). Brief fallback checks still run every 5 minutes and missed wakes wait until the next check; active compute is billed per second while draining.',
+        });
+        continue;
+      }
+      const { cpu, memory, exactMonthly, monthly } = gcpWorkerPoolMonthlyUsd(service);
+      if (service.onDemand) {
+        // Workflows: ~43,200 checks a month at ~4 steps, $0.01 per 1,000 steps after 5,000 free.
+        lines.push({ item: `Worker ${name} (on demand, ${cpu} vCPU, ${memory}; checks for work every minute)`, fixedMonthlyUsd: 2, estimate: `about $2 per month for the checks, plus about $${(exactMonthly / 730).toFixed(2)} per hour while working` });
+        continue;
+      }
+      lines.push({ item: `Worker ${name} (always on, ${cpu} vCPU, ${memory})`, estimate: `about $${monthly} per month`, fixedMonthlyUsd: monthly });
+      continue;
+    }
     const cpu = Number(service.cpu ?? '1');
     const memory = service.memory ?? '512Mi';
     const memoryGiB = memory.endsWith('Gi') ? parseInt(memory, 10) : parseInt(memory, 10) / 1024;
-    const monthly = Math.round((cpu * 0.000018 + memoryGiB * 0.000002) * monthlySeconds);
-    if (service.onDemand) {
-      // Workflows: ~43,200 checks a month at ~4 steps, $0.01 per 1,000 steps after 5,000 free.
-      lines.push({ item: `Worker ${name} (on demand, ${cpu} vCPU, ${memory}; checks for work every minute)`, fixedMonthlyUsd: 2, estimate: `about $2 per month for the checks, plus about $${(monthly / 730).toFixed(2)} per hour while working` });
-      continue;
-    }
-    lines.push({ item: `${service.workloadKind === 'worker' ? 'Worker' : 'Web service'} ${name} (always on, ${cpu} vCPU, ${memory})`, estimate: `about $${monthly} per month`, fixedMonthlyUsd: monthly });
+    const monthly = Math.round((cpu * gcpServiceCpuPerSecondUsd + memoryGiB * gcpServiceMemoryGiBPerSecondUsd) * monthlySeconds);
+    lines.push({ item: `Web service ${name} (always on, ${cpu} vCPU, ${memory})`, estimate: `about $${monthly} per month`, fixedMonthlyUsd: monthly });
   }
   if (environment.database?.hostEnvironment) lines.push({ item: `Postgres database on ${environment.database.hostEnvironment}’s existing Cloud SQL instance`,
     estimate: 'The existing instance covers compute. Additional data and backups can increase storage charges.' });

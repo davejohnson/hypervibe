@@ -51,7 +51,11 @@ function subjectsFor({ id, kind, name, provider }: PlanReportAction): Subjects |
   if (provider === 'gcp') return {
     ['google_cloud_run_v2_service.' + key]: 'the service that runs the app',
     ['google_cloud_run_v2_service_iam_member.' + key + '_public']: 'the rule for who can call the app service',
+    ['google_cloud_run_v2_service_iam_member.' + key + '_invoker']: 'permission for the wake queue to invoke the worker service',
     ['google_cloud_run_v2_worker_pool.' + key]: 'the pool of background workers',
+    ['google_cloud_tasks_queue.' + key + '_wake']: 'the Cloud Tasks wake queue for the worker',
+    ['google_cloud_tasks_queue_iam_member.' + key + '_enqueuer_runtime']: 'permission to enqueue worker wakes',
+    ['google_cloud_scheduler_job.' + key + '_fallback']: 'the 5-minute fallback schedule for waking the worker',
     ['google_cloud_run_v2_job.' + key]: 'the job that runs the app’s code',
     ['google_cloud_scheduler_job.' + key + '_schedule']: 'the schedule for starting the job',
     ['google_cloud_run_v2_job_iam_member.' + key + '_invoker']: 'permission to start the scheduled job',
@@ -64,10 +68,14 @@ function subjectsFor({ id, kind, name, provider }: PlanReportAction): Subjects |
     ['aws_ecs_express_gateway_service.' + key]: 'the service that handles web requests',
     ['aws_ecs_task_definition.' + key]: 'the instructions AWS uses to run the app container',
     ['aws_scheduler_schedule.' + key]: 'the schedule for starting the job',
+    ['aws_sfn_state_machine.' + key + '_wake']: 'the Step Functions wake doorbell for the worker',
+    ['aws_scheduler_schedule.' + key + '_fallback']: 'the 5-minute fallback schedule for waking the worker',
+    ['aws_cloudwatch_event_target.' + key + '_wake']: 'the scheduled-job completion trigger for waking the worker',
   };
   if (provider === 'azure') return {
     ['azurerm_container_app.' + key]: 'the service that runs the app',
     ['azurerm_container_app_job.' + key]: 'the job that runs the app’s code',
+    ['azurerm_container_app_job.' + key + '_fallback']: 'the 5-minute fallback schedule for waking the worker',
   };
 }
 

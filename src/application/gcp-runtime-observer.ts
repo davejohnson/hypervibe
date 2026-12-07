@@ -130,8 +130,8 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
     for (const [name, service] of Object.entries(env.services)) {
       const kind = service.workloadKind ?? 'web';
       const native = resources?.[name];
-      const collection = kind === 'cron' ? 'jobs' : kind === 'worker' ? 'workerPools' : 'services';
-      const short = kind === 'cron' ? native?.jobName : kind === 'worker' ? native?.workerPoolName : native?.serviceId;
+      const collection = kind === 'cron' ? 'jobs' : native?.workerPoolName ? 'workerPools' : 'services';
+      const short = kind === 'cron' ? native?.jobName : native?.workerPoolName ?? native?.serviceId;
       if (!short || !/^[a-z][a-z0-9-]{0,62}$/.test(short)) throw new Error('Monitoring needs an applied Cloud Run workload identity for ' + name + '. Apply the environment first.');
       services[name] = { workloadKind: kind, region, serviceId: `projects/${gcpProject}/locations/${region}/${collection}/${short}` };
     }
