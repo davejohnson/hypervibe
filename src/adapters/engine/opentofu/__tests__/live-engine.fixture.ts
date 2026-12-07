@@ -49,7 +49,7 @@ export function useLiveEngine() {
       const installed = await ensureEngineBinary();
       if (!installed.ok) throw new Error(installed.error);
       binary = installed.binary;
-      engine = new OpenTofuEngine({ binary, cipher, dataDir, pluginCacheDir: path.join(dataDir, 'plugins'), timeoutMs: 300_000 });
+      engine = new OpenTofuEngine({ binary, cipher, dataDir, pluginCacheDir: process.env.TF_PLUGIN_CACHE_DIR || path.join(dataDir, 'plugins'), timeoutMs: 300_000 });
     } finally {
       if (previous === undefined) delete process.env.HYPERVIBE_DATA_DIR;
       else process.env.HYPERVIBE_DATA_DIR = previous;

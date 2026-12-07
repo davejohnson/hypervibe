@@ -334,11 +334,10 @@ Ordinary CI runs two offline collaboration suites with no cloud credentials:
   creation, `managementState: "project"`, clone hydration, teammate spec and
   binding updates, stale production checkout/plan rejection, Git reverts, and
   divergent-binding conflict detection.
-- [`test/collaboration/collaboration-opentofu.test.ts`](../test/collaboration/collaboration-opentofu.test.ts)
-  (in `heavy-2`) combines that two-installation Git workflow with the real
-  pinned OpenTofu binary and a shared encrypted state file to verify create,
-  teammate clone noop, teammate addition, stale-plan rejection, and service
-  removal across installations.
+- [`src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-handoff.test.ts`](../src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-handoff.test.ts)
+  (in `heavy-2`) exercises the real pinned OpenTofu binary across two
+  installations sharing an encrypted state file to verify create, teammate
+  addition, stale-plan rejection, lineage checks, and resource removal.
 
 For live cloud proof against real remote state and two distinct cloud
 identities, select `gcp-collaboration`, `aws-collaboration` or

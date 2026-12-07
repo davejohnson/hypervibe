@@ -44,8 +44,8 @@ describe('native credential lifecycle (real PostgreSQL)', () => {
     directory = await mkdtemp(join(tmpdir(), 'hv-auth-'));
     const data = join(directory, 'data'), socket = join(directory, 'socket');
     await mkdir(socket);
-    await execute('initdb', ['-D', data, '-U', 'auth_admin', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { env });
-    await writeFile(join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\n`);
+    await execute('initdb', ['-D', data, '-U', 'auth_admin', '--auth-local=trust', '--auth-host=reject', '--no-locale', '--no-sync'], { env });
+    await writeFile(join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n`);
     await writeFile(join(data, 'pg_hba.conf'), 'local all auth_admin trust\nlocal all all scram-sha-256\n');
     await execute('pg_ctl', ['-D', data, '-l', join(directory, 'postgres.log'), '-w', 'start'], { env });
     started = true;

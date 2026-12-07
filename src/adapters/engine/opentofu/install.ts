@@ -51,7 +51,11 @@ export async function ensureEngineBinary(): Promise<{ ok: true; binary: string }
     const version = await verifyEngineVersion(path.join(staging, 'tofu'), staging);
     if (!version.ok) return { ok: false, error: version.error };
     fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
-    fs.renameSync(path.join(staging, 'tofu'), binary);
+    try {
+      fs.renameSync(path.join(staging, 'tofu'), binary);
+    } catch {
+      if (!fs.existsSync(binary)) throw new Error('Installing OpenTofu failed while moving binary into place.');
+    }
     return { ok: true, binary };
   } catch (error) {
     return { ok: false, error: `Installing OpenTofu failed: ${error instanceof Error ? error.message : String(error)}` };
@@ -62,7 +66,8 @@ export async function ensureEngineBinary(): Promise<{ ok: true; binary: string }
 
 /** Shared cache of checksum-verified public provider packages. */
 export function enginePluginCacheDir(): string {
-  const directory = path.join(engineHome(), 'plugins');
+  const override = process.env.HYPERVIBE_TOFU_PLUGIN_CACHE_DIR?.trim();
+  const directory = override || path.join(engineHome(), 'plugins');
   ensurePrivateDirectory(directory);
   return directory;
 }
