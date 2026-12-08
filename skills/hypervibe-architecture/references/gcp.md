@@ -93,7 +93,13 @@ web services and queue-triggered workers scale to zero.
 - **Live evidence boundaries:** Core Cloud Run web, Cloud SQL (including
   standalone backups and one live `placement: "app"` lifecycle + version
   upgrade), GCS, and one trial Railway copy have live runs. Queue-triggered
-  `mode: "on-demand"` workers, Redis, `autoTiering`, per-service secret
-  scoping, spend alerts/budgets, and full Railway production cutover/large data
-  are offline-verified and pending live proof—state limits honestly before
-  relying on them.
+  `mode: "on-demand"` workers passed a disposable live GCP run on 2026-12-08
+  (`us-central1`, `60ed7ddf`) covering `workerAccess="queue"` setup, private
+  Cloud Run service + Cloud Tasks wake queue + paused fallback creation, release
+  resuming the 5-minute fallback schedule, end-to-end wake-to-drain job
+  completion, noop plan, closed database, and verified teardown (including Cloud
+  Tasks queue absence); the later update/rollback tail and Billforge staging
+  cutover remain pending. Redis, `autoTiering`, per-service secret scoping,
+  spend alerts/budgets, and full Railway production cutover/large data are
+  offline-verified and pending live proof—state limits honestly before relying
+  on them.

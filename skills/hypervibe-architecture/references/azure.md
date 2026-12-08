@@ -73,5 +73,12 @@ Basic Container Registry + ~$24/mo default shared PostgreSQL Flexible Server
 - **Live verification status:** OpenTofu generation, private VNet wake
   doorbells, Key Vault scoping, CI workflows, storage, domains, and cost
   estimates are verified offline against the pinned `hashicorp/azurerm`
-  provider. Live Azure cloud qualification is still pending—do not claim
-  live-proven status until verified in a real account.
+  provider. Queue-triggered `mode: "on-demand"` workers passed a disposable live
+  Azure run on 2026-12-07 (`westus2`, `3ea0681f`) covering private internal
+  Container App (`external_enabled: false`, `allow_insecure_connections: true`,
+  0–1 HTTP scale) + 5-minute Container Apps Job fallback across create, internal
+  HTTP wake-to-drain job completion, noop plan, closed database, and verified
+  teardown (the later sibling-environment/update/rollback tail hit a transient
+  Azure ARM connection reset). Broader Azure features such as custom domains,
+  CI OIDC releases, and spend alerts remain offline-verified only—state limits
+  honestly before relying on them.

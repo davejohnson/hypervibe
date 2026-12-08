@@ -10,9 +10,10 @@ const literal = (text: string) => text.replace(/\$\{(?!aws_|jsonencode\()/g, () 
 const AWS_WORKER_DRAIN_PATH = '/_hypervibe/drain';
 
 const AWS_QUEUE_WORKER_SCRIPT = [
-  'set -eu',
+  'set -e',
   '[ -n "$PORT" ] || PORT=8080',
   'export PORT',
+  'set -u',
   'sh -c "$1" &',
   'PID=$!',
   'cleanup() { kill "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; }',

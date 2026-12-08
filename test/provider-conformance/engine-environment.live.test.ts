@@ -109,7 +109,7 @@ verify('already deployed cloud fixtures', () => {
       const settings = value as Json;
       if (settings.production !== false || !supported.has(settings.hosting?.provider) || (names.length && !names.includes(env))) return [];
       const revision = settings.envVars?.CONFORMANCE_APP_REVISION;
-      return typeof revision === 'string' && revision ? [{ env, provider: settings.hosting.provider as string, revision }] : [];
+      return typeof revision === 'string' && revision ? [{ env, provider: settings.hosting.provider as string, revision, hasQueueWorker: Boolean(settings.services?.queueworker) }] : [];
     });
     if (!environments.length || names.some(name => !environments.some(({env}) => env === name))) {
       throw new Error('Select deployed, nonproduction fixture environments with a declared revision.');
@@ -119,7 +119,7 @@ verify('already deployed cloud fixtures', () => {
     const cli = fixtureCli(tmpdir(), dataDir);
     const release = process.env.HYPERVIBE_LIVE_VERIFY_RELEASE?.trim();
     const verifyLogs = process.env.HYPERVIBE_LIVE_VERIFY_LOGS === '1';
-    const results = await Promise.allSettled(environments.map(async ({ env, provider, revision }) => {
+    const results = await Promise.allSettled(environments.map(async ({ env, provider, revision, hasQueueWorker }) => {
       const input = { project, env, service: 'web' };
       const { data } = await cli(['health'], { ...input, path: '/health', timeoutMs: 5000 });
       if (typeof data?.baseUrl !== 'string' || new URL(data.baseUrl).protocol !== 'https:') {
@@ -128,7 +128,7 @@ verify('already deployed cloud fixtures', () => {
       if (!data.deploymentHealth?.environments?.some((bound: Json) => bound.environment === env && bound.provider === provider)) {
         throw new Error('Hypervibe reported a different hosting provider for this fixture.');
       }
-      await webAnswer(data.baseUrl, (status, body) => engineFixtureResponseProblem(status, body, revision), 12);
+      await webAnswer(data.baseUrl, (status, body) => engineFixtureResponseProblem(status, body, revision, undefined, hasQueueWorker), 12);
       if (release) await readReleaseProof(data.baseUrl, release);
       if (!verifyLogs) return;
       await assertFixtureLog(cli, input, data.baseUrl);
@@ -216,7 +216,7 @@ live('AWS, Azure and Google Cloud engine disposable environment fixture', () => 
       const tokens = azure ? new AzureTokens(azure) : undefined;
       const inventoryNow = async (): Promise<NativeFixtureResource[]> => {
         if (azure) return readAzureInventory(tokens!, azure.subscriptionId, azure.resourceGroup);
-        if (google) return readGcpInventory(google, includeLegacyCache);
+        if (google) return readGcpInventory(google, includeLegacyCache, true);
         const auth = await awsEngineAuthentication(aws!); // One-hour role credentials; taken fresh for each read.
         return readAwsInventory({ region: effectiveRegion, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } });
       };

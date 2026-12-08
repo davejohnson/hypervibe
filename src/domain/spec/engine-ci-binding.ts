@@ -43,8 +43,8 @@ export function parseEngineCiBinding(value: unknown): EngineCiBinding {
       || a.packageParameter && !new RegExp(`^/hypervibe/${b.environmentId.toLowerCase()}/(?:NODE_AUTH_TOKEN|NPM_TOKEN)$`).test(a.packageParameter)) fail();
     for (const w of Object.values(b.services)) {
       if (w.region !== b.region) fail();
-      // A public web service is an Express Mode service; a private one is an ordinary ECS service.
-      const expected = w.workloadKind === 'web' ? ['ecs-express', 'ecs-service'] : w.workloadKind === 'worker' ? ['ecs-service'] : ['ecs-task'];
+      // A public web service is an Express Mode service; a private one is an ordinary ECS service. Queue-triggered on-demand workers run as ECS tasks.
+      const expected = w.workloadKind === 'web' ? ['ecs-express', 'ecs-service'] : w.workloadKind === 'worker' ? ['ecs-service', 'ecs-task'] : ['ecs-task'];
       if (!expected.includes(w.resourceType)) fail();
       const path = w.resourceType === 'ecs-task' ? `arn:aws:ecs:${scope}:task-definition/${b.prefix}-` : `arn:aws:ecs:${scope}:service/${b.prefix}/${b.prefix}-`;
       if (!w.serviceId.startsWith(path) || /[\s*?]/.test(w.serviceId)) fail();

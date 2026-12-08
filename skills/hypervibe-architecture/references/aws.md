@@ -81,6 +81,12 @@ Serverless v2 and `mode: "on-demand"` workers both scale to `$0` idle compute.
   only import runtime settings into an existing AWS environment).
 - **Live verification status:** OpenTofu generation, IAM scoping, Aurora-safe
   fallback JSONata, CI workflows, storage, domains, and cost estimates are
-  verified offline against the pinned `hashicorp/aws` provider. Live AWS cloud
-  qualification is still pending—do not claim live-proven status until verified
-  in a real account.
+  verified offline against the pinned `hashicorp/aws` provider. Queue-triggered
+  `mode: "on-demand"` workers passed a disposable live AWS run on 2026-12-07
+  (`us-west-2`, `3ea0681f`) covering Step Functions Express wake doorbell +
+  self-draining Fargate task + Aurora-pause-safe 5-minute EventBridge Scheduler
+  fallback across create, update, wake-to-drain job completion, noop plan,
+  sibling isolation, logs, and verified teardown (the unrelated web
+  failed-release/rollback tail stopped on AWS API throttling). Broader AWS
+  features such as custom domains, CI OIDC releases, and spend alerts remain
+  offline-verified only—state limits honestly before relying on them.

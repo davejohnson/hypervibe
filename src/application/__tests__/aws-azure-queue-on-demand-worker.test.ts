@@ -1,3 +1,4 @@
+import { spawnSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import {
@@ -14,6 +15,7 @@ import { awsEngineProblems, buildAwsEngineInput } from '../infrastructure-engine
 import { awsCostReview, azureCostReview, continuousWorkerWarnings } from '../environment-costs.js';
 import { describeCloudChanges } from '../../presentation/plan-cloud-changes.js';
 import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../domain/spec/worker-mode.js';
+import { parseEngineCiBinding } from '../../domain/spec/engine-ci-binding.js';
 
 const UUID = '11111111-1111-4111-8111-111111111111';
 const AZURE_CTX = {
@@ -331,5 +333,46 @@ describe('AWS queue-triggered on-demand workers (mode: "on-demand")', () => {
     });
     expect(described?.effects).toContain('Create the Step Functions wake doorbell for the worker.');
     expect(described?.effects).toContain('Create the 5-minute fallback schedule for waking the worker.');
+  });
+
+  it('passes POSIX sh syntax checks and safely defaults PORT without OpenTofu ${} interpolation', () => {
+    const [shell, flag, script] = awsQueueWorkerCommand('node worker.js');
+    expect(shell).toBe('sh');
+    expect(flag).toBe('-c');
+    expect(script).not.toMatch(/\$\{/);
+    const syntax = spawnSync('sh', ['-n', '-c', script], { encoding: 'utf8' });
+    expect(syntax.status).toBe(0);
+    // Verify the preamble safely defaults PORT when unset and keeps set -u active afterward.
+    const preamble = `${script!.split('\n').slice(0, 4).join('\n')}\nprintf '%s' "$PORT"`;
+    const env = { ...process.env };
+    delete env.PORT;
+    const run = spawnSync('sh', ['-c', preamble], { env, encoding: 'utf8' });
+    expect(run.status).toBe(0);
+    expect(run.stdout).toBe('8080');
+  });
+
+  it('accepts ecs-task bindings for AWS queue-triggered on-demand workers in CI bindings', () => {
+    const parsed = parseEngineCiBinding({
+      version: 1, provider: 'aws', environmentId: 'env-1', environmentName: 'staging', repository: 'owner/app',
+      branch: 'main', region: 'us-east-1', prefix: 'hv-studio-staging', appliedContractHash: 'a'.repeat(64),
+      aws: {
+        accountId: '111122223333',
+        roleArn: 'arn:aws:iam::111122223333:role/hypervibe/app/hv-studio-staging-ci',
+        buildProjectArn: 'arn:aws:codebuild:us-east-1:111122223333:project/hv-studio-staging-images',
+        sourceBucket: 'hv-studio-staging-build-111122223333',
+        repositoryUrl: '111122223333.dkr.ecr.us-east-1.amazonaws.com/hv-studio-staging',
+      },
+      services: {
+        worker: {
+          workloadKind: 'worker',
+          resourceType: 'ecs-task',
+          region: 'us-east-1',
+          serviceId: 'arn:aws:ecs:us-east-1:111122223333:task-definition/hv-studio-staging-worker:1',
+          clusterArn: 'arn:aws:ecs:us-east-1:111122223333:cluster/hv-studio-staging',
+          taskDefinitionArn: 'arn:aws:ecs:us-east-1:111122223333:task-definition/hv-studio-staging-worker:1',
+        },
+      },
+    });
+    expect(parsed.services.worker?.resourceType).toBe('ecs-task');
   });
 });

@@ -4,6 +4,7 @@ import { pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
 import { unavailableMetrics, type EnvironmentMetricsReport } from '../domain/services/runtime-metrics.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import type { CommandContext } from './context.js';
 import type { SpendContext } from './environment-spend.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -26,13 +27,14 @@ export async function gcpMetrics({ ctx, project, environment, spec, signal }: Sp
   const services: Array<{ logicalName: string; kind: 'web' | 'worker' | 'cron'; nativeName: string; region: string }> = [];
   for (const [logicalName, svc] of Object.entries(desired.services)) {
     const kind = svc.workloadKind ?? 'web';
+    const isQueueWorker = isQueueOnDemandWorker(svc);
     const native = boundServices?.[logicalName];
     const nativeName = kind === 'cron'
       ? native?.jobName
-      : kind === 'worker'
+      : kind === 'worker' && !isQueueWorker
         ? native?.workerPoolName
         : native?.serviceId;
-    if (nativeName) services.push({ logicalName, kind, nativeName, region });
+    if (nativeName) services.push({ logicalName, kind: isQueueWorker ? 'web' : kind, nativeName, region });
   }
 
   const engine = bindings.engine as (GcpDatabaseBinding & { cache?: { instanceName?: string }; storage?: string[]; queues?: string[] }) | undefined;
