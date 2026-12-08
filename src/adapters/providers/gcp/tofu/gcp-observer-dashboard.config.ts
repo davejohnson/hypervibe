@@ -24,7 +24,7 @@ export function buildGcpObservationDashboard(binding: DashboardScope, key: strin
   const resources: EngineConfiguration['resources'] = {};
   for (const [name, service] of Object.entries(binding.services).sort(([a], [b]) => a.localeCompare(b))) {
     const job = service.workloadKind === 'cron';
-    const worker = service.workloadKind === 'worker';
+    const worker = service.workloadKind === 'worker' && !service.serviceId.includes('/services/');
     const type = job ? 'cloud_run_job' : worker ? 'cloud_run_worker_pool' : 'cloud_run_revision';
     const label = job ? 'job_name' : worker ? 'worker_pool_name' : 'service_name';
     const nativeName = service.serviceId.split('/').at(-1)!;

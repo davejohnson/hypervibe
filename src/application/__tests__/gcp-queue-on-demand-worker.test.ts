@@ -17,6 +17,7 @@ import { readGoogleProjectManagementAccess } from '../../adapters/providers/gcp/
 import { parseEnginePlan, translateEnginePlan } from '../../adapters/engine/opentofu/plan-mapping.js';
 import { buildEngineInput } from '../infrastructure-engine.js';
 import { resolveHostSqlWakerState } from '../gcp-database-host.js';
+import { buildGcpObservationDashboard } from '../../adapters/providers/gcp/tofu/gcp-observer-dashboard.config.js';
 import { gcpCostReview } from '../environment-costs.js';
 import { describeCloudChanges } from '../../presentation/plan-cloud-changes.js';
 
@@ -389,5 +390,23 @@ describe('GCP queue-triggered on-demand workers', () => {
       .toEqual({ onDemand: false, legacySqlWakerRetained: false });
     expect(resolveHostSqlWakerState({ savedOnDemand: true, removing: true, services: queueServices }))
       .toEqual({ onDemand: true, legacySqlWakerRetained: false });
+  });
+
+  it('monitors a GCP queue-triggered on-demand worker as a Cloud Run service rather than a worker pool', () => {
+    const config = buildGcpObservationDashboard({
+      repository: 'owner/app', environmentName: 'staging',
+      gcp: { projectId: 'demo-project' },
+      services: {
+        queueworker: {
+          workloadKind: 'worker',
+          region: 'us-central1',
+          serviceId: 'projects/demo-project/locations/us-central1/services/queueworker-staging',
+        },
+      },
+    } as never, 'obs');
+    const serialized = JSON.stringify(config.files);
+    expect(serialized).toContain('cloud_run_revision');
+    expect(serialized).toContain('service_name');
+    expect(serialized).not.toContain('cloud_run_worker_pool');
   });
 });

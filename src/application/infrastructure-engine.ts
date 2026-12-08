@@ -2675,7 +2675,7 @@ function originalSecretRequired(id: string): string {
 }
 
 /** Preserve a legacy pin before a refresh can overwrite the only evidence of the original workload. */
-async function preserveLegacyReleaseIdentities(ctx: CommandContext, context: EngineContext, specs: Record<string, { workloadKind?: string }>, tofu: Pick<OpenTofuEngine, 'inspectState'>) {
+async function preserveLegacyReleaseIdentities(ctx: CommandContext, context: EngineContext, specs: EnvironmentSpec['services'], tofu: Pick<OpenTofuEngine, 'inspectState'>) {
   const environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
   const services = { ...(environment.platformBindings.services ?? {}) } as Record<string, Partial<GcpReleaseIdentity> & Record<string, unknown>>;
   const engine = environment.platformBindings.engine as EngineBinding | undefined;
@@ -2689,7 +2689,7 @@ async function preserveLegacyReleaseIdentities(ctx: CommandContext, context: Eng
   };
   for (const w of legacy) {
     const prior = original(w.kind, w.name, w.resource);
-    const worker = !prior && w.kind === 'services' && specs[w.name]?.workloadKind === 'worker' ? original('workerPools', w.name, w.resource) : undefined;
+    const worker = !prior && w.kind === 'services' && specs[w.name]?.workloadKind === 'worker' && !isQueueOnDemandWorker(specs[w.name]) ? original('workerPools', w.name, w.resource) : undefined;
     const label = services[w.name]?.environmentLabel;
     const candidate = prior ?? worker;
     const identity = candidate && (label === undefined || candidate.environmentLabel === label) ? candidate : unknownReleaseIdentity;
@@ -2858,8 +2858,9 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
     : await resolveReleaseSource({ ...params, reviewedCommit: saved?.source.commitSha ?? params.reviewedCommit, revision: params.revision ?? environmentSpec?.deploy?.branch ?? 'main' });
   if ('blocked' in source) return source;
   const workloads = new Map(boundWorkloads(context.environment).map(workload => {
-    // Historical worker bindings can name a service. Only private worker-pool state can repair one.
-    const repair = workload.kind === 'services' && environmentSpec!.services[workload.name]?.workloadKind === 'worker';
+    // Historical worker bindings can name a service. Only private worker-pool state can repair one; queue-triggered on-demand workers intentionally run as Cloud Run services.
+    const serviceSpec = environmentSpec!.services[workload.name];
+    const repair = workload.kind === 'services' && serviceSpec?.workloadKind === 'worker' && !isQueueOnDemandWorker(serviceSpec);
     return [workload.name, { ...workload, kind: repair ? 'workerPools' as const : workload.kind, repair }];
   }));
   const missing = selected.filter((name) => !environmentSpec!.services[name] || !workloads.get(name));

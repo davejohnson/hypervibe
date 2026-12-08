@@ -702,8 +702,9 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     const spec = params.spec.environments[params.environmentName]!;
     const targets = ciReleaseTargets(spec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName: params.environmentName });
     const matchesKinds = targets.every(target => {
-      const kind = spec.services[target.name]?.workloadKind;
-      return target.kind === (kind === 'cron' ? 'jobs' : kind === 'worker' ? 'workerPools' : 'services');
+      const serviceSpec = spec.services[target.name];
+      const kind = serviceSpec?.workloadKind;
+      return target.kind === (kind === 'cron' ? 'jobs' : kind === 'worker' && !isQueueOnDemandWorker(serviceSpec) ? 'workerPools' : 'services');
     });
     if (binding.engine?.kind !== 'opentofu' || targets.length !== Object.keys(spec.services).length || !targets.length || !matchesKinds) {
       return { status: 'blocked', message: 'Apply the environment’s complete Cloud Run workload bindings before preparing its release workflow.' };
