@@ -34,7 +34,9 @@ function googleTargets(environments: Environment[]): Target[] {
 /** Signs in as the app's deployment identity for that Google project and gathers what the module asks for. */
 async function serverRequest(ctx: CommandContext, project: Project, target: Pick<Target, 'gcpProjectId' | 'region'>): Promise<SharedServerRequest | { blocked: string }> {
   // An environment may have named its Google project or used the repository's default connection.
-  const adapter = await engineGcpAdapter(project, target.gcpProjectId) ?? await engineGcpAdapter(project);
+  let adapter;
+  try { adapter = await engineGcpAdapter(project, { provider: 'cloudrun', gcpProjectId: target.gcpProjectId }); }
+  catch (error) { return { blocked: error instanceof Error ? error.message : String(error) }; }
   const connection = adapter?.engineConnection();
   if (!adapter || !connection || connection.projectId !== target.gcpProjectId) {
     return { blocked: `Hypervibe has no saved access to Google Cloud project ${target.gcpProjectId} for ${project.name}. Connect it again with hv_connections, then plan the removal again.` };
@@ -45,7 +47,11 @@ async function serverRequest(ctx: CommandContext, project: Project, target: Pick
   const token = await adapter.engineAccessToken();
   return {
     project: { id: project.id, name: project.name }, gcpProjectId: target.gcpProjectId, region: target.region, engine: boundEngine(auth),
-    cloud: googleSharedDatabaseCloud({ token, credentials: () => JSON.parse(connection.credentials) as Record<string, unknown> }),
+    cloud: googleSharedDatabaseCloud({
+      token,
+      ...(connection.operatorToken && { operatorToken: connection.operatorToken }),
+      credentials: () => connection.credentials ? JSON.parse(connection.credentials) as Record<string, unknown> : {},
+    }),
     recorded: ctx.repos.environments.findByProjectId(project.id).map((environment) => ({ environment: environment.name, binding: (environment.platformBindings as { engine?: GcpDatabaseBinding }).engine })),
   };
 }
