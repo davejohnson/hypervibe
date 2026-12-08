@@ -7,9 +7,9 @@ import { awsRuntimeRoleArn, awsServiceRoleArn } from './tofu/aws-engine.identity
  * single runtime role and its generated configuration does not change.
  */
 export function awsSecretScopes(spec: Pick<ProjectSpec, 'secrets'>, environmentName: string): Record<string, string[]> | undefined {
-  const secrets = (spec.secrets ?? {}) as Record<string, { environments: string[]; services?: string[] } | undefined>;
+  const secrets = (spec.secrets ?? {}) as Record<string, { ownership?: string; environments: string[]; services?: string[] } | undefined>;
   const scoped = Object.entries(secrets)
-    .filter(([, secret]) => secret?.services && secret.environments.includes(environmentName))
+    .filter(([, secret]) => secret?.ownership !== 'federated' && secret?.services && secret.environments.includes(environmentName))
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([key, secret]) => [key, [...secret!.services!].sort()] as const);
   return scoped.length ? Object.fromEntries(scoped) : undefined;

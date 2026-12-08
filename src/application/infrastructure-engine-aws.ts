@@ -20,6 +20,7 @@ import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagno
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
+import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
 import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
@@ -411,8 +412,14 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
       AWS_ENDPOINT_URL: s3Endpoint(context.connection.region), AWS_DEFAULT_REGION: context.connection.region, AWS_S3_URL_STYLE: 'virtual',
     } : {};
     for (const key of Object.keys(storage)) if (key in environmentSpec.envVars) throw new Error(`Environment variable ${key} conflicts with storage ${buckets[0]}.`);
+    const federatedEnv = federatedRuntimeEnvVarsForService(spec, environmentName, service);
+    for (const key of Object.keys(federatedEnv)) {
+      if (key in environmentSpec.envVars || key in storage) {
+        throw new Error(`Environment variable ${key} conflicts with federated credential settings for ${service}.`);
+      }
+    }
     const aliases = environmentSpec.services[service]!.databaseEnvAliases;
-    const env = { ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage };
+    const env = { ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage, ...federatedEnv };
     return { env, ...(aliases && { databaseEnvAliases: aliases }) };
   };
   const point = environmentSpec.database?.restoreCopy;
@@ -473,6 +480,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
     ...(awsSecretScopes(spec, environmentName) ? { secretScopes: awsSecretScopes(spec, environmentName) } : {}),
+    ...(federatedAwsOutboundAudiences(spec, environmentName) ? { outboundWebIdentity: federatedAwsOutboundAudiences(spec, environmentName)! } : {}),
     ...(extra.secretKeys.find((key) => isBuildTokenKey(key) && engineOutsideKeys(spec, environmentName).includes(key)) ? { packageTokenKey: extra.secretKeys.find((key) => isBuildTokenKey(key) && engineOutsideKeys(spec, environmentName).includes(key))! } : {}),
   };
 }
@@ -745,6 +753,13 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
     turnstile: spec.environments[environmentName]?.turnstile,
+    spec,
+    storeName: 'AWS Parameter Store',
+    importedSecrets: aliasReview.imported,
+    cloudContext: {
+      hostingProvider: 'aws',
+      awsRoleArn: `arn:aws:iam::${context.connection.accountId}:role/hypervibe/app/${context.prefix}-runtime`,
+    },
     environmentName, generated, outside: imported, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => parameterExists(access, `${context.parameterPath}${key}`),
     action: (key, stored) => {

@@ -1,5 +1,12 @@
 import { recaptchaInputGuidance, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
 import { turnstileInputGuidance, type TurnstileSpec } from '../domain/spec/turnstile.js';
+import {
+  buildCloudKeylessCredentialGuidance,
+  federatedConflictingRuntimeSecretKeys,
+  WORKLOAD_IDENTITY_PROVIDERS,
+  workloadIdentityProviderForKey,
+  type CloudRuntimeHostingProvider,
+} from '../domain/services/workload-identity-federation.js';
 import { projectOwnsSharedPartition } from './project-state-partitions.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
@@ -150,12 +157,86 @@ export async function openTofuEngine(options: { timeoutMs?: number } = {}): Prom
     binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) });
 }
 
-/** A plan stops on missing outside keys with the one command that collects them all. */
-export function missingOutsideKeysMessage(environmentName: string, keys: string[], recaptcha?: RecaptchaSpec, turnstile?: TurnstileSpec): string {
+export interface CloudKeylessGuidanceContext {
+  hostingProvider: CloudRuntimeHostingProvider;
+  gcpServiceAccountEmail?: string;
+  awsRoleArn?: string;
+  azureTenantId?: string;
+  azureIssuer?: string;
+}
+
+/** A plan stops on missing outside keys with keyless OIDC first (when applicable) or the one command that collects them all. */
+export function missingOutsideKeysMessage(
+  environmentName: string,
+  keys: string[],
+  recaptcha?: RecaptchaSpec,
+  turnstile?: TurnstileSpec,
+  cloudContext?: CloudKeylessGuidanceContext
+): string {
   const issuedKeys = recaptchaInputGuidance(recaptcha, keys, environmentName) ?? turnstileInputGuidance(turnstile, keys, environmentName);
   if (issuedKeys) return issuedKeys;
-  return `${environmentName} needs ${keys.length === 1 ? 'a key' : `${keys.length} keys`} Hypervibe cannot create: ${keys.join(', ')}. `
+  const keylessHints: string[] = [];
+  if (cloudContext) {
+    const seenProviders = new Set<string>();
+    for (const key of keys) {
+      const provider = workloadIdentityProviderForKey(key);
+      if (!provider || seenProviders.has(provider)) continue;
+      seenProviders.add(provider);
+      keylessHints.push(buildCloudKeylessCredentialGuidance({
+        provider,
+        hostingProvider: cloudContext.hostingProvider,
+        environmentName,
+        ...(cloudContext.gcpServiceAccountEmail ? { gcpServiceAccountEmail: cloudContext.gcpServiceAccountEmail } : {}),
+        ...(cloudContext.awsRoleArn ? { awsRoleArn: cloudContext.awsRoleArn } : {}),
+        ...(cloudContext.azureTenantId ? { azureTenantId: cloudContext.azureTenantId } : {}),
+        ...(cloudContext.azureIssuer ? { azureIssuer: cloudContext.azureIssuer } : {}),
+      }).summary);
+    }
+  }
+  const collectFallback = `${environmentName} needs ${keys.length === 1 ? 'a key' : `${keys.length} keys`} Hypervibe cannot create: ${keys.join(', ')}. `
     + `Run hv_secrets action="collect" env="${environmentName}" to add ${keys.length === 1 ? 'it' : 'them all'} on one local page (hv_launch does this itself), then plan again.`;
+  return keylessHints.length ? `${keylessHints.join(' ')} Fallback: ${collectFallback}` : collectFallback;
+}
+
+/**
+ * Checks that no conflicting static OpenAI/Anthropic secret remains in the cloud
+ * secret store (or migration imports) when a federated runtime credential targets
+ * this environment. Static ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN values override
+ * federation in Anthropic SDKs, so an unknown read blocks honestly rather than assuming absence.
+ */
+export async function checkFederatedSecretConflicts(params: {
+  spec: ProjectSpec;
+  environmentName: string;
+  storeName: string;
+  importedSecrets?: readonly string[];
+  observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
+}): Promise<{ blocked: string[] } | undefined> {
+  const conflicts = federatedConflictingRuntimeSecretKeys(params.spec, params.environmentName);
+  if (!conflicts.length) return undefined;
+  const blockers: string[] = [];
+  const imported = new Set(params.importedSecrets ?? []);
+  for (const conflict of conflicts) {
+    const serviceName = WORKLOAD_IDENTITY_PROVIDERS[conflict.provider].serviceName;
+    if (imported.has(conflict.secretKey)) {
+      blockers.push(
+        `Conflicting static secret ${conflict.secretKey} is still imported for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation. ' : ''}`
+        + `Remove ${conflict.secretKey} from ${params.storeName} and clear the old import before using keyless federation.`
+      );
+      continue;
+    }
+    const observed = await params.observe(conflict.secretKey);
+    if (typeof observed === 'object') {
+      return { blocked: [`Could not verify whether conflicting static ${serviceName} secret ${conflict.secretKey} exists in ${params.storeName}: ${observed.unknown}`] };
+    }
+    if (observed === 'present') {
+      blockers.push(
+        `Conflicting static secret ${conflict.secretKey} is still present in ${params.storeName} for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation and must be removed first.' : 'Remove the old static key from the secret store before running keyless.'}`
+      );
+    }
+  }
+  return blockers.length ? { blocked: blockers } : undefined;
 }
 
 /**
@@ -170,11 +251,25 @@ export async function planEngineSecrets(params: {
   outside: string[];
   recaptcha?: RecaptchaSpec;
   turnstile?: TurnstileSpec;
+  spec?: ProjectSpec;
+  storeName?: string;
+  importedSecrets?: readonly string[];
+  cloudContext?: CloudKeylessGuidanceContext;
   /** Outside keys the spec declares required: false. Without a value they never block; they are returned in unset so workloads leave them out. */
   optional?: string[];
   observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
   action: (key: string, stored: boolean) => PlanAction;
 }): Promise<{ actions: PlanAction[]; unset?: string[] } | { blocked: string[]; missingOutsideKeys?: string[] }> {
+  if (params.spec && params.storeName) {
+    const conflict = await checkFederatedSecretConflicts({
+      spec: params.spec,
+      environmentName: params.environmentName,
+      storeName: params.storeName,
+      ...(params.importedSecrets ? { importedSecrets: params.importedSecrets } : {}),
+      observe: params.observe,
+    });
+    if (conflict) return conflict;
+  }
   const missing: string[] = [];
   const unset: string[] = [];
   for (const key of params.outside) {
@@ -182,7 +277,12 @@ export async function planEngineSecrets(params: {
     if (typeof observed === 'object') return { blocked: [observed.unknown] };
     if (observed === 'absent') (params.optional?.includes(key) ? unset : missing).push(key);
   }
-  if (missing.length) return { blocked: [missingOutsideKeysMessage(params.environmentName, missing, params.recaptcha, params.turnstile)], missingOutsideKeys: missing };
+  if (missing.length) {
+    return {
+      blocked: [missingOutsideKeysMessage(params.environmentName, missing, params.recaptcha, params.turnstile, params.cloudContext)],
+      missingOutsideKeys: missing,
+    };
+  }
   const actions: PlanAction[] = [];
   for (const key of params.generated) {
     const observed = await params.observe(key);

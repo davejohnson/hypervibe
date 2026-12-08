@@ -2044,7 +2044,7 @@ export async function planGitHubInfrastructure(params: {
   const declaredOpenAI = params.spec.secrets?.[OPENAI_ACTIONS_SECRET];
   const openaiAuthMode: OpenAIWorkflowAuthMode = declaredOpenAI?.ownership === 'federated'
     && declaredOpenAI.provider === 'openai'
-    && declaredOpenAI.githubActions.repository
+    && Boolean(declaredOpenAI.githubActions?.repository)
     ? 'federated'
     : 'secret';
   const federatedSlots = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName);

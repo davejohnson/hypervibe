@@ -254,7 +254,7 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       })).toThrow(/Static API keys cannot be stored/i);
     });
 
-    it('rejects runtime environments and service scoping on federated credentials', () => {
+    it('rejects Railway environments (no workload identity) and service scoping without runtime environments', () => {
       expect(() => baseProjectSpec({
         secrets: {
           OPENAI_API_KEY: {
@@ -268,7 +268,22 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
             },
           },
         },
-      })).toThrow(/GitHub Actions only/i);
+      })).toThrow(/has no workload identity/i);
+
+      expect(() => baseProjectSpec({
+        secrets: {
+          OPENAI_API_KEY: {
+            ownership: 'federated',
+            provider: 'openai',
+            services: ['web'],
+            githubActions: { repository: true },
+            federation: {
+              identityProviderId: 'wip_123',
+              serviceAccountId: 'sa_123',
+            },
+          },
+        },
+      })).toThrow(/requires at least one runtime environment/i);
     });
   });
 

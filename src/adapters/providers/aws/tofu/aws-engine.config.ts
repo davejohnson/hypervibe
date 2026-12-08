@@ -59,6 +59,11 @@ export interface AwsEngineInput {
   auroraAutoPauses?: boolean;
   /** Workers that previously used queue-triggered on-demand mode and may still own wake/fallback resources in state. */
   retainedQueueWorkers?: string[];
+  /**
+   * Outbound web identity audiences for federated OpenAI/Anthropic credentials.
+   * Grants least-privilege sts:GetWebIdentityToken scoped to these audiences.
+   */
+  outboundWebIdentity?: { shared: string[]; byService: Record<string, string[]> };
 }
 
 export interface AwsTaskInput {
@@ -227,8 +232,8 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const buckets = input.storage ?? [];
   const identity = awsRuntimeIdentity(input, runtimeSecretKeys);
   const parameterArn = (key: string) => `arn:aws:ssm:${input.region}:${input.accountId}:parameter${input.parameterPath}${key}`;
-  /** What a container's role may do: write logs, read exactly its own secrets, pull the image, use the environment's buckets. */
-  const workloadStatements = (secretKeys: string[]): unknown[] => [
+  /** What a container's role may do: write logs, read exactly its own secrets, pull the image, use the environment's buckets, and mint declared outbound OIDC tokens. */
+  const workloadStatements = (secretKeys: string[], outboundAudiences: string[] = []): unknown[] => [
     { Sid: 'Logs', Effect: 'Allow', Action: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'], Resource: '*' },
     ...(secretKeys.length ? [{ Sid: 'Secrets', Effect: 'Allow', Action: ['ssm:GetParameter', 'ssm:GetParameters'], Resource: secretKeys.map(parameterArn) }] : []),
     // Decryption happens only inside a Parameter Store read, which the statement above limits to the listed parameters.
@@ -236,7 +241,22 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     { Sid: 'PullImages', Effect: 'Allow', Action: ['ecr:GetAuthorizationToken', 'ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability'], Resource: '*' },
     ...(buckets.length ? [{ Sid: 'Storage', Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:ListBucket'],
       Resource: buckets.flatMap((bucket) => [`arn:aws:s3:::${bucket.bucket}`, `arn:aws:s3:::${bucket.bucket}/*`]) }] : []),
+    ...(outboundAudiences.length ? [{
+      Sid: 'OutboundWebIdentity',
+      Effect: 'Allow',
+      Action: 'sts:GetWebIdentityToken',
+      Resource: '*',
+      Condition: {
+        'ForAllValues:StringEquals': { 'sts:IdentityTokenAudience': outboundAudiences },
+        NumericLessThanEquals: { 'sts:DurationSeconds': 900 },
+      },
+    }] : []),
   ];
+  const sharedOutboundAudiences = input.outboundWebIdentity
+    ? (identity.scoped
+      ? input.outboundWebIdentity.shared
+      : [...new Set([...input.outboundWebIdentity.shared, ...Object.values(input.outboundWebIdentity.byService).flat()])].sort())
+    : [];
   const account = `${input.region}:${input.accountId}`;
   const runtimeRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${input.prefix}-runtime`;
   const jobs = input.jobs ?? [];
@@ -252,7 +272,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const workloadWakeStatements = queueWakeArns.length
     ? [{ Sid: 'WakeWorkers', Effect: 'Allow', Action: 'states:StartExecution', Resource: queueWakeArns }]
     : [];
-  const runtimeStatements = [...workloadStatements(identity.sharedSecretKeys), ...workloadWakeStatements];
+  const runtimeStatements = [...workloadStatements(identity.sharedSecretKeys, sharedOutboundAudiences), ...workloadWakeStatements];
   // Existing logins need their marker before their scheduler starts relying on it.
   const loginDependencies = onDemand ? { depends_on: onDemandWorkers.map(worker => awsWorkerLoginAddress(worker.logicalName)) } : {};
   const wakerStatements = (roleArn: string) => input.database ? [
@@ -290,8 +310,11 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   } };
   const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements), ...(!identity.scoped && loginDependencies) } };
   for (const role of identity.serviceRoles) {
+    const roleAudiences = input.outboundWebIdentity
+      ? [...new Set([...input.outboundWebIdentity.shared, ...(input.outboundWebIdentity.byService[role.task.logicalName] ?? [])])].sort()
+      : [];
     roles[role.key] = { name: role.name, path: '/hypervibe/app/', permissions_boundary: boundary, assume_role_policy: trust(['ecs-tasks.amazonaws.com']) };
-    policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy([...workloadStatements(role.secretKeys), ...workloadWakeStatements]) };
+    policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy([...workloadStatements(role.secretKeys, roleAudiences), ...workloadWakeStatements]) };
     resources[`aws_iam_role.${role.key}`] = runtime;
     resources[`aws_iam_role_policy.${role.key}`] = runtime;
   }

@@ -29,6 +29,11 @@ export const AZURE_SCOPES = {
   postgres: 'https://ossrdbms-aad.database.windows.net/.default',
 } as const;
 
+/** Microsoft Entra ID v2.0 OIDC issuer URL for Managed Identity workload identity federation. */
+export function azureEntraOidcIssuer(tenantId: string): string {
+  return `https://login.microsoftonline.com/${tenantId}/v2.0`;
+}
+
 export class InvalidAzureClientSecret extends Error {}
 
 export async function azureClientToken(access: AzureAccess, scope: string, fetchImpl: Fetch, signal: AbortSignal, onCredentialRejected?: () => boolean) {

@@ -8,8 +8,11 @@ import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import {
+  desiredFederatedRuntimeEnvVars,
   looksLikeStaticAiApiKey,
   OPENAI_WIF_DEFAULT_AUDIENCE,
+  WORKLOAD_IDENTITY_PROVIDERS,
+  type CloudRuntimeHostingProvider,
 } from '../services/workload-identity-federation.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
@@ -1009,20 +1012,17 @@ const anthropicFederationConfigSchema = z.object({
 }).strict();
 
 const federatedCommonFields = {
-  /** Non-secret OIDC federation identifiers; values are stored as GitHub Actions variables, not secrets. */
+  /** Non-secret OIDC federation identifiers; injected as non-secret env vars (cloud runtime) or Actions variables (GitHub). */
   ownership: z.literal('federated'),
-  /** Federated OpenAI/Anthropic credentials currently target GitHub Actions only. */
-  environments: z.array(z.string().min(1)).max(
-    0,
-    'Federated OpenAI/Anthropic credentials currently support GitHub Actions only; runtime cloud workload identity is not yet supported.'
-  ).default([]),
-  /** Runtime service scoping is rejected on federated GitHub Actions credentials. */
+  /** Cloud runtime environments (Google Cloud, AWS, or Azure; not Railway) that receive these non-secret federation env vars. */
+  environments: z.array(z.string().min(1)).default([]),
+  /** Limit runtime injection to named services instead of every service in each environment. */
   services: secretServicesSchema.optional(),
-  /** GitHub Actions destinations managed by the canonical GitHub environment plan. */
+  /** Optional GitHub Actions destinations managed by the canonical GitHub environment plan. */
   githubActions: z.object({
     repository: z.boolean().default(false),
     environments: z.array(z.string().min(1)).default([]),
-  }).strict(),
+  }).strict().optional(),
 };
 
 export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
@@ -1037,21 +1037,32 @@ export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
     federation: anthropicFederationConfigSchema,
   }).strict(),
 ]).superRefine((secret, ctx) => {
-  if (!secret.githubActions.repository && secret.githubActions.environments.length === 0) {
+  if (
+    secret.environments.length === 0
+    && !secret.githubActions?.repository
+    && (secret.githubActions?.environments.length ?? 0) === 0
+  ) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'federated credentials require at least one GitHub Actions destination (repository=true or environments)',
-      path: ['githubActions'],
+      message: 'federated credentials require at least one cloud runtime environment or GitHub Actions destination',
+      path: ['environments'],
     });
   }
-  if (secret.services !== undefined) {
+  if (secret.services && secret.environments.length === 0) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'services limits runtime injection and is not supported on federated GitHub Actions credentials',
+      message: 'services limits runtime injection and requires at least one runtime environment',
       path: ['services'],
     });
   }
-  const githubEnvironments = secret.githubActions.environments;
+  if (new Set(secret.environments).size !== secret.environments.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'federated credential environments cannot contain duplicates',
+      path: ['environments'],
+    });
+  }
+  const githubEnvironments = secret.githubActions?.environments ?? [];
   if (new Set(githubEnvironments).size !== githubEnvironments.length) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -2865,7 +2876,79 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     });
   }
   for (const [key, secret] of Object.entries(spec.secrets)) {
-    if (secret.ownership === 'federated') continue;
+    if (secret.ownership === 'federated') {
+      const seenEnv = new Set<string>();
+      for (const environmentName of secret.environments) {
+        if (seenEnv.has(environmentName)) continue;
+        seenEnv.add(environmentName);
+        const environment = spec.environments[environmentName];
+        if (!environment) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `federated credential "${key}" references unknown environment "${environmentName}"`,
+          });
+          continue;
+        }
+        if (!SECRET_SERVICE_SCOPE_PROVIDERS.includes(environment.hosting.provider)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Federated ${secret.provider} credential "${key}" supports Google Cloud, AWS, and Azure workloads only; "${environmentName}" uses hosting provider "${environment.hosting.provider}", which has no workload identity. Use ownership="delegated" instead.`,
+          });
+          continue;
+        }
+        const hostingProvider = environment.hosting.provider as CloudRuntimeHostingProvider;
+        if (hostingProvider === 'azure') {
+          if (secret.provider === 'anthropic' && !secret.federation.audience) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'audience'],
+              message: `Anthropic workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra app registration ID or api://<app-id>.`,
+            });
+          }
+          if (secret.provider === 'openai' && secret.federation.audience === OPENAI_WIF_DEFAULT_AUDIENCE) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'audience'],
+              message: `OpenAI workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra Application ID URI (for example api://<app-id>), not ${OPENAI_WIF_DEFAULT_AUDIENCE}.`,
+            });
+          }
+        }
+        if (secret.services) {
+          for (const serviceName of secret.services) {
+            if (!Object.hasOwn(environment.services, serviceName)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['secrets', key, 'services'],
+                message: `federated credential "${key}" names service "${serviceName}", which environment "${environmentName}" does not declare`,
+              });
+            }
+          }
+        }
+        const injectedVars = desiredFederatedRuntimeEnvVars(secret, hostingProvider);
+        for (const varName of Object.keys(injectedVars)) {
+          if (Object.hasOwn(environment.envVars, varName)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['environments', environmentName, 'envVars', varName],
+              message: `${varName} is injected automatically by federated credential "${key}"; remove it from envVars.`,
+            });
+          }
+        }
+        for (const conflictKey of WORKLOAD_IDENTITY_PROVIDERS[secret.provider].conflictingSecrets) {
+          const conflicting = spec.secrets[conflictKey];
+          if (conflicting && conflicting.ownership !== 'federated' && conflicting.environments.includes(environmentName)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', conflictKey, 'environments'],
+              message: `Static secret "${conflictKey}" cannot target "${environmentName}" alongside federated ${secret.provider} credential "${key}" (static keys conflict with or override workload identity federation).`,
+            });
+          }
+        }
+      }
+      continue;
+    }
     if (isReservedRuntimeEnvKey(key) && secret.environments.length > 0) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: RESERVED_RUNTIME_ENV_ERROR, path: ['secrets', key, 'environments'] });
     }

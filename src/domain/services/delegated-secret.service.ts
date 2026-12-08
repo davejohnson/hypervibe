@@ -155,7 +155,7 @@ export function federatedGitHubCredentialsForEnvironment(
   if (githubActionsCanonicalEnvironment(spec) !== environmentName) return [];
   return Object.entries(spec.secrets)
     .filter((entry): entry is [string, FederatedSecretSpec] => entry[1].ownership === 'federated')
-    .filter(([, secret]) => secret.githubActions.repository || secret.githubActions.environments.length > 0)
+    .filter(([, secret]) => Boolean(secret.githubActions?.repository || secret.githubActions?.environments.length))
     .sort(([left], [right]) => left.localeCompare(right));
 }
 

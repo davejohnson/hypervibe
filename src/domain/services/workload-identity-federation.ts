@@ -10,7 +10,9 @@
  */
 
 export const GITHUB_ACTIONS_OIDC_ISSUER = 'https://token.actions.githubusercontent.com';
+export const GCP_OIDC_ISSUER = 'https://accounts.google.com';
 export const OPENAI_WIF_DEFAULT_AUDIENCE = 'https://api.openai.com/v1';
+export const ANTHROPIC_WIF_DEFAULT_AUDIENCE = 'https://api.anthropic.com';
 export const OPENAI_WIF_TOKEN_ENDPOINT = 'https://auth.openai.com/oauth/token';
 export const ANTHROPIC_WIF_TOKEN_ENDPOINT = 'https://api.anthropic.com/v1/oauth/token';
 
@@ -20,6 +22,7 @@ export const ANTHROPIC_WIF_SETUP_URL = 'https://platform.claude.com/keys/workloa
 export const ANTHROPIC_WIF_DOCS_URL = 'https://platform.claude.com/docs/en/manage-claude/workload-identity-federation';
 
 export type WorkloadIdentityProvider = 'openai' | 'anthropic';
+export type CloudRuntimeHostingProvider = 'cloudrun' | 'aws' | 'azure';
 
 export interface OpenAIFederationConfig {
   identityProviderId: string;
@@ -144,6 +147,214 @@ export function desiredFederatedVariables(
     unset.push('ANTHROPIC_WIF_AUDIENCE');
   }
   return { set, unset };
+}
+
+type FederatedRuntimeSpecLike = {
+  environments: Record<string, { hosting: { provider: string }; services: Record<string, unknown> } | undefined>;
+  secrets?: Record<string, {
+    ownership: string;
+    environments: string[];
+    services?: string[];
+    provider?: WorkloadIdentityProvider;
+    federation?: OpenAIFederationConfig | AnthropicFederationConfig;
+  } | undefined>;
+};
+
+/** Non-secret runtime env vars injected into cloud workloads for a federated OpenAI/Anthropic credential. */
+export function desiredFederatedRuntimeEnvVars(
+  spec:
+    | { provider: 'openai'; federation: OpenAIFederationConfig }
+    | { provider: 'anthropic'; federation: AnthropicFederationConfig },
+  hostingProvider: CloudRuntimeHostingProvider
+): Record<string, string> {
+  if (spec.provider === 'openai') {
+    return {
+      OPENAI_IDENTITY_PROVIDER_ID: spec.federation.identityProviderId,
+      OPENAI_SERVICE_ACCOUNT_ID: spec.federation.serviceAccountId,
+      OPENAI_WIF_AUDIENCE: spec.federation.audience,
+    };
+  }
+  const audience = spec.federation.audience
+    ?? (hostingProvider === 'azure' ? undefined : ANTHROPIC_WIF_DEFAULT_AUDIENCE);
+  return {
+    ANTHROPIC_FEDERATION_RULE_ID: spec.federation.federationRuleId,
+    ANTHROPIC_ORGANIZATION_ID: spec.federation.organizationId,
+    ...(spec.federation.serviceAccountId ? { ANTHROPIC_SERVICE_ACCOUNT_ID: spec.federation.serviceAccountId } : {}),
+    ...(spec.federation.workspaceId ? { ANTHROPIC_WORKSPACE_ID: spec.federation.workspaceId } : {}),
+    ...(audience ? { ANTHROPIC_WIF_AUDIENCE: audience } : {}),
+  };
+}
+
+/** Collect all non-secret federated AI env vars that target one service in one cloud environment. */
+export function federatedRuntimeEnvVarsForService(
+  spec: FederatedRuntimeSpecLike,
+  environmentName: string,
+  serviceName: string
+): Record<string, string> {
+  const env = spec.environments[environmentName];
+  if (!env || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider)) return {};
+  const hostingProvider = env.hosting.provider as CloudRuntimeHostingProvider;
+  const result: Record<string, string> = {};
+  for (const [, secret] of Object.entries(spec.secrets ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!secret || secret.ownership !== 'federated' || !secret.provider || !secret.federation) continue;
+    if (!secret.environments.includes(environmentName)) continue;
+    if (secret.services && !secret.services.includes(serviceName)) continue;
+    const vars = secret.provider === 'openai'
+      ? desiredFederatedRuntimeEnvVars({ provider: 'openai', federation: secret.federation as OpenAIFederationConfig }, hostingProvider)
+      : desiredFederatedRuntimeEnvVars({ provider: 'anthropic', federation: secret.federation as AnthropicFederationConfig }, hostingProvider);
+    for (const [k, v] of Object.entries(vars)) {
+      if (k in result && result[k] !== v) {
+        throw new Error(`Federated runtime variable ${k} has conflicting values in ${environmentName}/${serviceName}.`);
+      }
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+/**
+ * Audiences AWS ECS task IAM roles must be permitted to mint via sts:GetWebIdentityToken.
+ * Shared audiences apply to the environment runtime role; scoped ones apply per named service.
+ */
+export function federatedAwsOutboundAudiences(
+  spec: FederatedRuntimeSpecLike,
+  environmentName: string
+): { shared: string[]; byService: Record<string, string[]> } | undefined {
+  const env = spec.environments[environmentName];
+  if (!env || env.hosting.provider !== 'aws') return undefined;
+  const shared = new Set<string>();
+  const byService = new Map<string, Set<string>>();
+  for (const [, secret] of Object.entries(spec.secrets ?? {})) {
+    if (!secret || secret.ownership !== 'federated' || !secret.provider || !secret.federation) continue;
+    if (!secret.environments.includes(environmentName)) continue;
+    const audience = secret.provider === 'openai'
+      ? (secret.federation as OpenAIFederationConfig).audience
+      : ((secret.federation as AnthropicFederationConfig).audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE);
+    if (!audience) continue;
+    if (secret.services?.length) {
+      for (const service of secret.services) {
+        const set = byService.get(service) ?? new Set<string>();
+        set.add(audience);
+        byService.set(service, set);
+      }
+    } else {
+      shared.add(audience);
+    }
+  }
+  if (shared.size === 0 && byService.size === 0) return undefined;
+  return {
+    shared: [...shared].sort(),
+    byService: Object.fromEntries([...byService.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => [k, [...v].sort()])),
+  };
+}
+
+/** Static secret keys that must not remain in the cloud secret store alongside a federated runtime credential. */
+export function federatedConflictingRuntimeSecretKeys(
+  spec: FederatedRuntimeSpecLike,
+  environmentName: string
+): Array<{ slotKey: string; provider: WorkloadIdentityProvider; secretKey: string }> {
+  const found: Array<{ slotKey: string; provider: WorkloadIdentityProvider; secretKey: string }> = [];
+  const seen = new Set<string>();
+  for (const [slotKey, secret] of Object.entries(spec.secrets ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
+    if (!secret || secret.ownership !== 'federated' || !secret.provider) continue;
+    if (!secret.environments.includes(environmentName)) continue;
+    for (const secretKey of WORKLOAD_IDENTITY_PROVIDERS[secret.provider].conflictingSecrets) {
+      const dedupe = `${secret.provider}:${secretKey}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      found.push({ slotKey, provider: secret.provider, secretKey });
+    }
+  }
+  return found;
+}
+
+/**
+ * Cloud-specific keyless OIDC setup instructions for Google Cloud (Cloud Run),
+ * AWS (ECS), and Azure (Container Apps) workloads calling OpenAI or Anthropic.
+ */
+export function buildCloudKeylessCredentialGuidance(params: {
+  provider: WorkloadIdentityProvider;
+  hostingProvider: CloudRuntimeHostingProvider;
+  environmentName: string;
+  gcpServiceAccountEmail?: string;
+  awsRoleArn?: string;
+  azureTenantId?: string;
+  azureIssuer?: string;
+}): KeylessCredentialGuidance {
+  const meta = WORKLOAD_IDENTITY_PROVIDERS[params.provider];
+  const defaultAudience = params.provider === 'openai'
+    ? OPENAI_WIF_DEFAULT_AUDIENCE
+    : ANTHROPIC_WIF_DEFAULT_AUDIENCE;
+
+  let issuer: string;
+  let audience: string;
+  let claimsToTrust: string[];
+  let cloudNote: string;
+
+  if (params.hostingProvider === 'cloudrun') {
+    issuer = GCP_OIDC_ISSUER;
+    audience = defaultAudience;
+    const sa = params.gcpServiceAccountEmail ?? '<runtime-service-account-email>';
+    claimsToTrust = [
+      `email == "${sa}"`,
+      `sub == "<service-account-unique-id>" (from gcloud iam service-accounts describe ${sa} --format='value(uniqueId)')`,
+    ];
+    cloudNote = 'Cloud Run issues Google-signed identity tokens from the metadata server automatically (format=full) with no extra GCP setup.';
+  } else if (params.hostingProvider === 'aws') {
+    issuer = 'https://<your-account-id-uuid>.tokens.sts.global.api.aws (enable IAM Account Settings -> Outbound web identity federation)';
+    audience = defaultAudience;
+    claimsToTrust = [`sub == "${params.awsRoleArn ?? 'arn:aws:iam::<account-id>:role/hypervibe/app/<prefix>-runtime'}"`];
+    cloudNote = 'Hypervibe automatically grants sts:GetWebIdentityToken on the ECS task role for the declared audience.';
+  } else {
+    const tid = params.azureTenantId ?? '<azure-tenant-id>';
+    issuer = params.azureIssuer ?? `<your-entra-v2-issuer-for-tenant-${tid}>`;
+    audience = params.provider === 'openai' ? 'api://<entra-app-id>' : '<entra-app-id>';
+    claimsToTrust = [
+      'oid / sub == "<managed-identity-object-id>"',
+      `tid == "${tid}"`,
+    ];
+    cloudNote = 'Register one Microsoft Entra app registration + service principal for the audience; Container Apps exposes IDENTITY_ENDPOINT + IDENTITY_HEADER and Hypervibe sets AZURE_CLIENT_ID automatically.';
+  }
+
+  const collectFields = params.provider === 'openai'
+    ? [
+        { name: 'identityProviderId', variable: 'OPENAI_IDENTITY_PROVIDER_ID', required: true, hint: 'OpenAI Workload Identity Provider ID' },
+        { name: 'serviceAccountId', variable: 'OPENAI_SERVICE_ACCOUNT_ID', required: true, hint: 'Target OpenAI project service account ID' },
+        { name: 'audience', variable: 'OPENAI_WIF_AUDIENCE', required: true, hint: `Exact audience configured on the provider (e.g. ${audience})` },
+      ]
+    : [
+        { name: 'federationRuleId', variable: 'ANTHROPIC_FEDERATION_RULE_ID', required: true, hint: 'Anthropic federation rule ID (fdrl_...)' },
+        { name: 'organizationId', variable: 'ANTHROPIC_ORGANIZATION_ID', required: true, hint: 'Anthropic organization UUID' },
+        { name: 'serviceAccountId', variable: 'ANTHROPIC_SERVICE_ACCOUNT_ID', required: false, hint: 'Optional target service account ID (svac_...)' },
+        { name: 'workspaceId', variable: 'ANTHROPIC_WORKSPACE_ID', required: false, hint: 'Required when the rule covers multiple workspaces (wrkspc_...)' },
+        ...(params.hostingProvider === 'azure'
+          ? [{ name: 'audience', variable: 'ANTHROPIC_WIF_AUDIENCE', required: true, hint: 'Microsoft Entra app registration ID / Application ID URI' }]
+          : [{ name: 'audience', variable: 'ANTHROPIC_WIF_AUDIENCE', required: false, hint: `Defaults to ${ANTHROPIC_WIF_DEFAULT_AUDIENCE}` }]),
+      ];
+
+  const summary = [
+    `Keyless option (recommended for ${params.environmentName}): use ${meta.serviceName} Workload Identity Federation instead of storing a static ${meta.defaultKeyName}.`,
+    `Open ${meta.setupUrl} with issuer "${issuer}", audience "${audience}", and trust ${claimsToTrust.join('; ')}.`,
+    cloudNote,
+    `Then record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in hv_spec under secrets.${meta.defaultKeyName} with ownership="federated", provider="${params.provider}", and environments=["${params.environmentName}"].`,
+    params.provider === 'anthropic'
+      ? 'Remove any existing static ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN secret because static keys override federation.'
+      : 'Remove any existing static OPENAI_API_KEY secret once switched.',
+  ].join(' ');
+
+  return {
+    provider: params.provider,
+    serviceName: meta.serviceName,
+    keyName: meta.defaultKeyName,
+    setupUrl: meta.setupUrl,
+    docsUrl: meta.docsUrl,
+    issuer,
+    audience,
+    claimsToTrust,
+    collectFields,
+    conflictingSecrets: meta.conflictingSecrets,
+    summary,
+  };
 }
 
 /**

@@ -16,6 +16,7 @@ import type { CommandContext } from './context.js';
 import { contextRows } from './local-connect-page.js';
 import { escapeHtml, serveMultiPastePage, type PasteField } from './local-paste-page.js';
 import { checkKnownSecret, keyHintHtml, KNOWN_SECRETS } from './local-secret-page.js';
+import { WORKLOAD_IDENTITY_PROVIDERS, workloadIdentityProviderForKey } from '../domain/services/workload-identity-federation.js';
 import { serveRevealPage } from './local-reveal-page.js';
 import { requestingAgent } from './requesting-agent.js';
 
@@ -210,8 +211,12 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
     const parent = companionOf(key);
     if (parent) return { id: key, ...fromFile, noteHtml: parent[1].companions!.find((companion) => companion.key === key)!.hintHtml };
     const known = KNOWN_SECRETS[key];
+    const wifProvider = workloadIdentityProviderForKey(key);
+    const wifNoteHtml = wifProvider
+      ? `<br><strong>Keyless option:</strong> You can also configure <a href="${escapeHtml(WORKLOAD_IDENTITY_PROVIDERS[wifProvider].setupUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(WORKLOAD_IDENTITY_PROVIDERS[wifProvider].serviceName)} Workload Identity Federation</a> and record its non-secret IDs in <code>hv_spec</code> with <code>ownership: "federated"</code> instead of storing a static key.`
+      : '';
     return known
-      ? { id: key, ...fromFile, link: { url: known.url, label: `Open ${known.service}'s key page`, hintHtml: keyHintHtml(known), copy: { label: 'Name it', value: `${domain}-${params.environmentName}` } } }
+      ? { id: key, ...fromFile, link: { url: known.url, label: `Open ${known.service}'s key page`, hintHtml: keyHintHtml(known) + wifNoteHtml, copy: { label: 'Name it', value: `${domain}-${params.environmentName}` } } }
       : { id: key, ...fromFile };
   });
   const agent = requestingAgent();

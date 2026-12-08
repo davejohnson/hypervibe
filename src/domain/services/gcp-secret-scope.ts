@@ -22,7 +22,7 @@ type ScopeSpec = Pick<ProjectSpec, 'environments' | 'secrets'>;
 /** Declared secrets that name services in this environment: key -> sorted service names. */
 export function gcpScopedSecrets(spec: ScopeSpec, environmentName: string): Record<string, string[]> {
   return Object.fromEntries(Object.entries(spec.secrets ?? {})
-    .filter(([, secret]) => secret.services && secret.environments.includes(environmentName))
+    .filter(([, secret]) => secret.ownership !== 'federated' && secret.services && secret.environments.includes(environmentName))
     .map(([key, secret]) => [key, [...secret.services!].sort()] as const)
     .sort(([a], [b]) => a.localeCompare(b)));
 }
