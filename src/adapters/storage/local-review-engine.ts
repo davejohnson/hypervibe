@@ -36,7 +36,7 @@ export function matchingRunEngineFiles(root: string, projectId: string, plan: Re
     if (typeof planId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(planId) || state.projectId !== projectId
       || !['environment','project-shared'].includes(String(state.partition))
       || !components.every((part): part is string => typeof part === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(part))) return false;
-    const signature = JSON.stringify([segment.planDigest,segment.configurationDigest,segment.engineVersion]);
+    const signature = JSON.stringify([segment.planDigest,segment.configurationDigest,segment.engineVersion,segment.projectStateDigest ?? null]);
     if (verified.has(segment.id)) {
       if (verified.get(segment.id) !== signature) return false;
       continue;

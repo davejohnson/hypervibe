@@ -223,4 +223,40 @@ describe('DNS zone authority is serialized across application projects', () => {
     } }).id;
     expect(new ConvergeExecutor().loadPlan(unreferencedEntry)).toHaveProperty('error');
   });
+
+  it('loads and executes a shared-state dns-engine plan with projectStateDigest and rejects malformed or mismatched digests', async () => {
+    const projectId = new ProjectRepository().create({ name: 'shared-dns-app' }).id;
+    const environmentId = new EnvironmentRepository().create({ projectId, name: 'staging' }).id;
+    const digest = 'a'.repeat(64);
+    const address = 'cloudflare_dns_record.traffic';
+    const save = (descriptorDigest: string | undefined, actionDigest: string | undefined) => {
+      const base = { id: 'opentofu:shared-release', engine: 'opentofu' as const, planDigest: 'saved-digest', configurationDigest: 'config-digest', engineVersion: '1.13.9', providerVersions: { cloudflare: '5.19.1' } };
+      const descriptorSegment = descriptorDigest === undefined ? base : { ...base, projectStateDigest: descriptorDigest };
+      const actionSegment = actionDigest === undefined ? { ...base, addresses: [address] } : { ...base, projectStateDigest: actionDigest, addresses: [address] };
+      const action = { id: `dns:${address}`, type: 'destroy' as const, resource: { kind: 'domain' as const, name: 'staging.example.com', provider: 'dns-cloudflare' },
+        verified: true, requiresConfirm: true, reason: 'Stop forwarding staging.example.com', metadata: { operation: 'dnsEngine', engineSegment: actionSegment } };
+      return new RunRepository().create({ projectId, environmentId, type: 'plan', plan: {
+        kind: 'hv_plan', scope: 'dns-engine', environmentName: 'staging', specRevision: 1, observedFingerprint: null, actions: [action],
+        dns: { descriptor: { version: 1, planId: 'shared-release', segment: descriptorSegment,
+          state: { provider: 'dns-cloudflare', projectId, environmentId, partition: 'environment' },
+          zone: cfZone, owner: 'edge-domain', domain: 'staging.example.com', connectionId: 'verified-connection',
+          zoneFingerprint: 'provider-observed-scope', payloadEncrypted: 'private-plan-ciphertext' } },
+      } }).id;
+    };
+
+    const validPlanId = save(digest, digest);
+    const loaded = new ConvergeExecutor().loadPlan(validPlanId);
+    expect(loaded).not.toHaveProperty('error');
+    const seenSegments: Array<{ projectStateDigest?: string }> = [];
+    const applied = await new ConvergeExecutor().execute({
+      planRunId: validPlanId, currentSpecRevision: 1, confirmActions: [`dns:${address}`], handler: vi.fn(),
+      segmentHandler: async segment => { seenSegments.push(segment); return { outcomes: { [address]: 'succeeded' }, diagnostics: [] }; },
+    });
+    expect(applied.success).toBe(true);
+    expect(seenSegments).toEqual([expect.objectContaining({ projectStateDigest: digest })]);
+
+    expect(new ConvergeExecutor().loadPlan(save('not-a-sha256', 'not-a-sha256'))).toHaveProperty('error');
+    expect(new ConvergeExecutor().loadPlan(save(digest, 'b'.repeat(64)))).toHaveProperty('error');
+    expect(new ConvergeExecutor().loadPlan(save(digest, undefined))).toHaveProperty('error');
+  });
 });

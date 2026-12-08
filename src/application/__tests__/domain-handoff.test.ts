@@ -152,9 +152,14 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       return { zone, connectionId: 'dns-connection', traffic: { id: 'zone/record', key: 'traffic', name: hostname, type: 'CNAME' as const,
         value: mutable.routeTo, proxied: mutable.proxied, modifiedAt: mutable.modifiedAt, address: trafficAddress }, verification: mutable.proof ? [proof] : [], pending: false };
     });
-    const segment = { engine: 'opentofu' as const, id: 'saved', planDigest: 'plan-digest', configurationDigest: 'config-digest',
+    const baseSegment = { engine: 'opentofu' as const, id: 'saved', planDigest: 'plan-digest', configurationDigest: 'config-digest',
       engineVersion: '1.12.2', providerVersions: { cloudflare: '5.19.1' } };
+    const segmentFor = (env: { platformBindings: Record<string, unknown> }, owner: string) => {
+      const shared = env.platformBindings.edgeDomainShared as { dnsLineage?: string } | undefined;
+      return owner === 'edge-domain' && shared?.dnsLineage ? { ...baseSegment, projectStateDigest: 'c'.repeat(64) } : baseSegment;
+    };
     vi.spyOn(dns, 'prepareDnsEnginePlan').mockImplementation(async input => {
+      const segment = segmentFor(input.environment, input.owner);
       if (input.handoff?.stage === 'direct' || input.handoff?.stage === 'restore-worker') {
         const proxied = input.handoff.stage === 'restore-worker';
         expect(input.records[0]).toMatchObject({ key: 'traffic', type: 'CNAME', ttl: 1, proxied,
@@ -819,6 +824,9 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(await review()).not.toHaveProperty('warnings');
       removeFromSpec();
       await step(`dns:${f.trafficAddress}`);
+      expect(vi.mocked(dns.executeDnsEngineSegment)).toHaveBeenLastCalledWith(expect.objectContaining({
+        segment: expect.objectContaining({ projectStateDigest: 'c'.repeat(64) }),
+      }));
       expect(shared.value).toMatchObject({ record: { edgeDomain: { hostname } } });
       await step(releaseStep);
       expect(shared.value).toEqual({ version: 1, environment: f.targetEnv.id, record: null });
