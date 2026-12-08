@@ -85,3 +85,119 @@ it('lets the steps a cutover runs itself proceed past its own writes, at the com
   writeFileSync(file('.github/workflows/release.yml'), 'name: changed\n');
   expect(await productionSource.run(admitted, () => refused('hv_plan', { env: 'staging' }))).toEqual(unpublished);
 });
+
+it('allows production teardown when only other environments changed locally and rejects edits to the target itself', async () => {
+  const remote = path.join(directory, 'teardown-origin.git'), checkout = path.join(directory, 'teardown-app');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+  execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
+  const git = (...args: string[]) => execFileSync('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { stdio: 'pipe' }).toString('utf8').trim();
+  git('remote', 'add', 'origin', remote);
+  const file = (name: string) => path.join(checkout, name);
+  mkdirSync(file('.hypervibe')); mkdirSync(file('.github/workflows'), { recursive: true });
+  const baseSpec = {
+    version: 1, project: 'shop',
+    secrets: {
+      APP_KEY: { ownership: 'delegated', principal: 'owner', environments: ['staging-gcp', 'production-gcp'] },
+      STAGING_ONLY: { ownership: 'delegated', principal: 'owner', environments: ['staging-gcp'] },
+    },
+    environments: {
+      production: { hosting: { provider: 'railway' }, domain: 'example.com', domainProxy: true, domainTarget: { environment: 'production-gcp', service: 'web' }, maintenance: { enabled: true, mode: 'application', page: 'off' }, services: { web: {} } },
+      'staging-gcp': { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } },
+      'production-gcp': { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+    },
+  };
+  const baseBindings = {
+    version: 1, project: 'shop',
+    environments: {
+      'staging-gcp': { platformBindings: { provider: 'cloudrun', projectId: 'gcp-1' } },
+      'production-gcp': { platformBindings: { provider: 'cloudrun', projectId: 'gcp-1' } },
+    },
+  };
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(baseSpec, null, 2) + '\n');
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify(baseBindings, null, 2) + '\n');
+  writeFileSync(file('.github/workflows/hypervibe-release-staging-gcp.yml'), 'name: staging\n');
+  writeFileSync(file('.github/workflows/hypervibe-release-production-gcp.yml'), 'name: production\n');
+  git('add', '.'); git('commit', '-qm', 'published setup'); git('push', '-q', 'origin', 'main');
+  const publishedCommit = git('rev-parse', 'HEAD');
+
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create({ name: 'shop', defaultPlatform: 'cloudrun', gitRemoteUrl: remote });
+  const prodEnv = ctx.repos.environments.create({ projectId: project.id, name: 'production-gcp' });
+  const check = (command: string, input: Record<string, unknown>) => runWithWorkspaceDirectories([checkout], () => checkedProductionSource(ctx, command, { project: project.id, ...input }));
+  const refused = (command: string, input: Record<string, unknown>) => check(command, input).then(() => 'admitted', error => (error as Error).message);
+
+  // Staging teardown + Railway cleanup leave uncommitted changes in spec, bindings, and workflows, while production-gcp is untouched.
+  const afterStaging = {
+    version: 1, project: 'shop',
+    secrets: { APP_KEY: { ownership: 'delegated', principal: 'owner', environments: ['production-gcp'] } },
+    environments: {
+      production: { hosting: { provider: 'railway' }, services: { web: {} } },
+      'production-gcp': { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+    },
+  };
+  const bindingsAfterStaging = {
+    version: 1, project: 'shop',
+    environments: { 'production-gcp': { platformBindings: { provider: 'cloudrun', projectId: 'gcp-1' } } },
+  };
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(afterStaging, null, 2) + '\n');
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify(bindingsAfterStaging, null, 2) + '\n');
+  rmSync(file('.github/workflows/hypervibe-release-staging-gcp.yml'));
+
+  // Teardown planning and apply for production-gcp are admitted; normal production planning is still blocked.
+  const admitted = await check('hv_plan', { env: 'production-gcp', scope: 'teardown' });
+  expect(admitted).toMatchObject({ environment: 'production-gcp', branch: 'main', commit: publishedCommit });
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'infrastructure' })).toEqual(unpublished);
+
+  const teardownPlanId = ctx.repos.runs.create({
+    projectId: project.id, environmentId: prodEnv.id, type: 'plan',
+    plan: { kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: 'production-gcp', specRevision: 2, observedFingerprint: null,
+      actions: [], engine: { planId: 'td-1', teardown: true }, productionSource: admitted },
+  }).id;
+  expect(await check('hv_apply', { planId: teardownPlanId })).toEqual(admitted);
+
+  // Any local edit to production-gcp itself (spec, secrets, bindings, or its own release workflow) must still be refused.
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify({ ...afterStaging, environments: { ...afterStaging.environments, 'production-gcp': { hosting: { provider: 'cloudrun', gcpProjectId: 'other-gcp' }, services: { web: {} } } } }, null, 2) + '\n');
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toEqual(unpublished);
+
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify({ ...afterStaging, secrets: {} }, null, 2) + '\n');
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toEqual(unpublished);
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(afterStaging, null, 2) + '\n');
+
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify({ ...bindingsAfterStaging, environments: { 'production-gcp': { platformBindings: { provider: 'cloudrun', projectId: 'other-gcp' } } } }, null, 2) + '\n');
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toEqual(unpublished);
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify(bindingsAfterStaging, null, 2) + '\n');
+
+  writeFileSync(file('.github/workflows/hypervibe-release-production-gcp.yml'), 'name: tampered\n');
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toEqual(unpublished);
+  writeFileSync(file('.github/workflows/hypervibe-release-production-gcp.yml'), 'name: production\n');
+
+  // After production-gcp is torn down locally, shared-database server removal still succeeds without a second PR merge.
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify({ version: 1, project: 'shop', secrets: {}, environments: { production: { hosting: { provider: 'railway' }, services: { web: {} } } } }, null, 2) + '\n');
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify({ version: 1, project: 'shop', environments: {} }, null, 2) + '\n');
+  rmSync(file('.github/workflows/hypervibe-release-production-gcp.yml'));
+
+  expect(await check('hv_plan', { scope: 'shared-database', intent: 'remove' })).toBeUndefined();
+  const removalPlanId = ctx.repos.runs.create({
+    projectId: project.id, environmentId: prodEnv.id, type: 'plan',
+    plan: { kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: 'production-gcp', specRevision: 3, observedFingerprint: null,
+      actions: [{ id: 'shared-database:unprotect-server', type: 'update', resource: { kind: 'database', name: 'postgres', provider: 'gcp' }, verified: true, requiresConfirm: true, reason: 'Unprotect shared server', metadata: { operation: 'gcpSharedDatabase', step: 'unprotect-server' } }],
+      engine: { planId: 'srv-1', serverRemoval: true } },
+  }).id;
+  expect(await check('hv_apply', { planId: removalPlanId })).toBeUndefined();
+
+  // A forged serverRemoval flag on a non-server-removal action must not bypass the production checkout guard.
+  const forgedPlanId = ctx.repos.runs.create({
+    projectId: project.id, environmentId: prodEnv.id, type: 'plan',
+    plan: { kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: 'production-gcp', specRevision: 3, observedFingerprint: null,
+      actions: [{ id: 'service:web', type: 'update', resource: { kind: 'service', name: 'web', provider: 'gcp' }, verified: true, reason: 'Sneak update' }],
+      engine: { planId: 'forged-1', serverRemoval: true }, productionSource: admitted },
+  }).id;
+  expect(await refused('hv_apply', { planId: forgedPlanId })).toEqual(unpublished);
+
+  // Committing locally off origin/main still refuses production teardown.
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(afterStaging, null, 2) + '\n');
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify(bindingsAfterStaging, null, 2) + '\n');
+  writeFileSync(file('.github/workflows/hypervibe-release-production-gcp.yml'), 'name: production\n');
+  git('add', '.'); git('commit', '-qm', 'unpushed local commit');
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toContain('origin/main');
+});
