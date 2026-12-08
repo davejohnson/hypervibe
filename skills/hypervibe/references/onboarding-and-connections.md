@@ -128,6 +128,36 @@ If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
 
+## Keyless OpenAI and Anthropic access for GitHub Actions
+
+When a plan needs OpenAI or Anthropic credentials for GitHub Actions workflows,
+offer **keyless Workload Identity Federation (OIDC)** before asking for a static
+API key:
+
+1. Give the user the direct vendor setup page and the exact project values from
+   the plan: issuer `https://token.actions.githubusercontent.com`, the audience,
+   and the exact repository (and branch or environment) claims to trust.
+   - OpenAI: `https://platform.openai.com/settings/organization/security/workload-identity-provider`
+   - Anthropic: `https://platform.claude.com/keys/workload-identity`
+2. Collect back only the **non-secret** identifiers the vendor returns (never an
+   `sk-...` API key):
+   - OpenAI: `identityProviderId`, `serviceAccountId`, and `audience` (stored as
+     GitHub Actions variables `OPENAI_IDENTITY_PROVIDER_ID`,
+     `OPENAI_SERVICE_ACCOUNT_ID`, `OPENAI_WIF_AUDIENCE`).
+   - Anthropic: `federationRuleId` (`fdrl_...`), `organizationId`, and optional
+     `serviceAccountId` (`svac_...`) / `workspaceId` (`wrkspc_...`, required
+     when the rule covers multiple workspaces).
+3. Record them in `hv_spec` under `secrets.OPENAI_API_KEY` or
+   `secrets.ANTHROPIC_API_KEY` with `ownership: "federated"`, `provider: "openai"`
+   or `"anthropic"`, and `githubActions` targets. Hypervibe stores them as
+   ordinary GitHub Actions variables, adds `id-token: write` to generated
+   workflows, and flags any conflicting static secret (`OPENAI_API_KEY`,
+   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`) for confirmed removal because
+   static Anthropic keys override federation.
+4. Confirm the setup by running the generated `Hypervibe: Verify AI OIDC
+   federation` manual workflow (`workflow_dispatch`). Runtime cloud workloads
+   (GCP/AWS/Azure/Railway) still use managed runtime secrets for now.
+
 ## Google reCAPTCHA for a website
 
 Use this flow when the app needs a website SCORE key and the legacy secret for

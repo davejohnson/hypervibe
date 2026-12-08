@@ -85,7 +85,7 @@ export async function engineSecretStore(ctx: CommandContext, project: Project, s
  */
 export function engineOutsideKeys(spec: ProjectSpec, environmentName: string, importedSecrets: string[] = []): string[] {
   const declared = Object.entries(spec.secrets ?? {})
-    .filter(([, secret]) => secret.ownership !== 'hypervibe' && secret.environments.includes(environmentName))
+    .filter(([, secret]) => secret.ownership === 'delegated' && secret.environments.includes(environmentName))
     .map(([key]) => key);
   const environment = spec.environments?.[environmentName];
   // The managed engines supply declared database aliases from the target login, even if an old migration imported the same name.

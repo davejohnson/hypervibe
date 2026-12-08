@@ -5,8 +5,8 @@ import type { PlanAction } from '../plan/plan.types.js';
 import { hashEnvValue, type ObservedState } from '../ports/observe.port.js';
 import type {
   DelegatedSecretSpec,
+  FederatedSecretSpec,
   HypervibeSecretSpec,
-  ProjectSecretSpec,
   ProjectSpec,
 } from '../spec/spec.schema.js';
 import { githubActionsCanonicalEnvironment } from '../spec/devops-selection.js';
@@ -105,9 +105,11 @@ export function delegatedSecretActionId(key: string): string {
 export function managedSecretsForEnvironment(
   spec: ProjectSpec,
   environmentName: string
-): Array<[string, ProjectSecretSpec]> {
+): Array<[string, DelegatedSecretSpec | HypervibeSecretSpec]> {
   return Object.entries(spec.secrets)
-    .filter(([, secret]) => secret.environments.includes(environmentName))
+    .filter((entry): entry is [string, DelegatedSecretSpec | HypervibeSecretSpec] => (
+      entry[1].ownership !== 'federated' && entry[1].environments.includes(environmentName)
+    ))
     .sort(([left], [right]) => left.localeCompare(right));
 }
 
@@ -143,6 +145,17 @@ export function delegatedGitHubSecretsForEnvironment(
   return Object.entries(spec.secrets)
     .filter((entry): entry is [string, DelegatedSecretSpec] => entry[1].ownership === 'delegated')
     .filter(([, secret]) => secret.githubActions?.repository || secret.githubActions?.environments.length)
+    .sort(([left], [right]) => left.localeCompare(right));
+}
+
+export function federatedGitHubCredentialsForEnvironment(
+  spec: ProjectSpec,
+  environmentName: string
+): Array<[string, FederatedSecretSpec]> {
+  if (githubActionsCanonicalEnvironment(spec) !== environmentName) return [];
+  return Object.entries(spec.secrets)
+    .filter((entry): entry is [string, FederatedSecretSpec] => entry[1].ownership === 'federated')
+    .filter(([, secret]) => secret.githubActions.repository || secret.githubActions.environments.length > 0)
     .sort(([left], [right]) => left.localeCompare(right));
 }
 

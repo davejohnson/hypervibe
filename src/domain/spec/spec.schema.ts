@@ -7,6 +7,10 @@ import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
+import {
+  looksLikeStaticAiApiKey,
+  OPENAI_WIF_DEFAULT_AUDIENCE,
+} from '../services/workload-identity-federation.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
 import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
@@ -974,10 +978,94 @@ export const hypervibeRandomSecretSpecSchema = z.object({
 
 export const hypervibeSecretSpecSchema = hypervibeRandomSecretSpecSchema;
 
-/** Existing specs default to delegated; Hypervibe ownership is always explicit. */
+const nonSecretFederationIdSchema = z.string().trim().min(1)
+  .refine((value) => !/\s/.test(value), 'federation identifier cannot contain whitespace')
+  .refine(
+    (value) => !looksLikeStaticAiApiKey(value),
+    'Static API keys cannot be stored in federated identifier fields; enter the non-secret provider, rule, or service account ID instead.'
+  );
+
+const openaiFederationConfigSchema = z.object({
+  identityProviderId: nonSecretFederationIdSchema,
+  serviceAccountId: nonSecretFederationIdSchema,
+  audience: nonSecretFederationIdSchema.default(OPENAI_WIF_DEFAULT_AUDIENCE),
+}).strict();
+
+const anthropicFederationConfigSchema = z.object({
+  federationRuleId: nonSecretFederationIdSchema.refine(
+    (value) => value.startsWith('fdrl_'),
+    'Anthropic federationRuleId must start with "fdrl_"'
+  ),
+  organizationId: nonSecretFederationIdSchema,
+  serviceAccountId: nonSecretFederationIdSchema.refine(
+    (value) => value.startsWith('svac_'),
+    'Anthropic serviceAccountId must start with "svac_"'
+  ).optional(),
+  workspaceId: nonSecretFederationIdSchema.refine(
+    (value) => value.startsWith('wrkspc_'),
+    'Anthropic workspaceId must start with "wrkspc_"'
+  ).optional(),
+  audience: nonSecretFederationIdSchema.optional(),
+}).strict();
+
+const federatedCommonFields = {
+  /** Non-secret OIDC federation identifiers; values are stored as GitHub Actions variables, not secrets. */
+  ownership: z.literal('federated'),
+  /** Federated OpenAI/Anthropic credentials currently target GitHub Actions only. */
+  environments: z.array(z.string().min(1)).max(
+    0,
+    'Federated OpenAI/Anthropic credentials currently support GitHub Actions only; runtime cloud workload identity is not yet supported.'
+  ).default([]),
+  /** Runtime service scoping is rejected on federated GitHub Actions credentials. */
+  services: secretServicesSchema.optional(),
+  /** GitHub Actions destinations managed by the canonical GitHub environment plan. */
+  githubActions: z.object({
+    repository: z.boolean().default(false),
+    environments: z.array(z.string().min(1)).default([]),
+  }).strict(),
+};
+
+export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('openai'),
+    federation: openaiFederationConfigSchema,
+  }).strict(),
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('anthropic'),
+    federation: anthropicFederationConfigSchema,
+  }).strict(),
+]).superRefine((secret, ctx) => {
+  if (!secret.githubActions.repository && secret.githubActions.environments.length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'federated credentials require at least one GitHub Actions destination (repository=true or environments)',
+      path: ['githubActions'],
+    });
+  }
+  if (secret.services !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'services limits runtime injection and is not supported on federated GitHub Actions credentials',
+      path: ['services'],
+    });
+  }
+  const githubEnvironments = secret.githubActions.environments;
+  if (new Set(githubEnvironments).size !== githubEnvironments.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'GitHub Actions environment destinations cannot contain duplicates',
+      path: ['githubActions', 'environments'],
+    });
+  }
+});
+
+/** Existing specs default to delegated; Hypervibe and federated ownership are always explicit. */
 export const projectSecretSpecSchema = z.union([
   delegatedSecretSpecSchema,
   hypervibeSecretSpecSchema,
+  federatedSecretSpecSchema,
 ]);
 
 export const migrationsSpecSchema = z.object({
@@ -2761,7 +2849,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     });
   }
   const githubSecretKeys = Object.entries(spec.secrets).flatMap(([key, secret]) =>
-    secret.ownership === 'delegated'
+    (secret.ownership === 'delegated' || secret.ownership === 'federated')
       && (secret.githubActions?.repository || secret.githubActions?.environments.length)
       ? [key]
       : []
@@ -2777,6 +2865,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     });
   }
   for (const [key, secret] of Object.entries(spec.secrets)) {
+    if (secret.ownership === 'federated') continue;
     if (isReservedRuntimeEnvKey(key) && secret.environments.length > 0) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: RESERVED_RUNTIME_ENV_ERROR, path: ['secrets', key, 'environments'] });
     }
@@ -2979,6 +3068,7 @@ export type EnvFileSpec = z.infer<typeof envFileSpecSchema>;
 export type DelegatedSecretSpec = z.infer<typeof delegatedSecretSpecSchema>;
 export type HypervibeRandomSecretSpec = z.infer<typeof hypervibeRandomSecretSpecSchema>;
 export type HypervibeSecretSpec = z.infer<typeof hypervibeSecretSpecSchema>;
+export type FederatedSecretSpec = z.infer<typeof federatedSecretSpecSchema>;
 export type ProjectSecretSpec = z.infer<typeof projectSecretSpecSchema>;
 export type CollaborationSpec = z.infer<typeof collaborationSpecSchema>;
 export type GitHubScheduleSpec = z.infer<typeof githubScheduleSpecSchema>;

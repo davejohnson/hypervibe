@@ -16,6 +16,7 @@ import type { PlanAction } from '../plan/plan.types.js';
 import { hashEnvValue } from '../ports/observe.port.js';
 import type {
   DelegatedSecretSpec,
+  FederatedSecretSpec,
   GitHubAutomationSpec,
   GitHubSpec,
   ProjectRuntimeSpec,
@@ -29,8 +30,17 @@ import { formatConnectionGuidance } from './connection-guidance.js';
 import { getGitHubAdapter } from './github-ops.service.js';
 import {
   delegatedGitHubSecretsForEnvironment,
+  federatedGitHubCredentialsForEnvironment,
   type DelegatedSecretInputRequirement,
 } from './delegated-secret.service.js';
+import {
+  buildAnthropicOidcExchangeScript,
+  buildKeylessCredentialGuidance,
+  buildOpenAiOidcExchangeScript,
+  desiredFederatedVariables,
+  WORKLOAD_IDENTITY_PROVIDERS,
+  workloadIdentityProviderForKey,
+} from './workload-identity-federation.js';
 
 export const GITHUB_INFRASTRUCTURE_OPERATION = 'githubInfrastructurePullRequest';
 export const GITHUB_INFRASTRUCTURE_BRANCH = 'hypervibe/github-infrastructure';
@@ -49,6 +59,21 @@ export const GITHUB_ACTIONS_PR_PERMISSION_ACTION_ID = 'repo:github-actions-pr-pe
 export const GITHUB_COLLABORATION_SETTINGS_ACTION_ID = 'repo:github-collaboration-settings';
 export const GITHUB_DELEGATED_SECRET_OPERATION = 'githubDelegatedSecretSync';
 export const GITHUB_DELEGATED_SECRET_DESTROY_OPERATION = 'githubDelegatedSecretDestroy';
+export const GITHUB_FEDERATED_VARIABLE_OPERATION = 'githubFederatedVariableSync';
+export const GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION = 'githubFederatedConflictSecretDestroy';
+export const GITHUB_AI_OIDC_VERIFY_WORKFLOW = '.github/workflows/hypervibe-verify-ai-oidc.yml';
+
+export type OpenAIWorkflowAuthMode = 'secret' | 'federated';
+
+export interface CompileManagedGitHubFilesOptions {
+  /** Use OIDC workload identity federation instead of secrets.OPENAI_API_KEY in generated Codex workflows. */
+  openaiAuthMode?: OpenAIWorkflowAuthMode;
+  /** Emit an on-demand workflow_dispatch verifier for declared federated AI providers. */
+  federatedVerifyTargets?: {
+    openai?: GitHubSecretTarget[];
+    anthropic?: GitHubSecretTarget[];
+  };
+}
 
 const MANAGED_HEADER = '# Managed by Hypervibe. Change desired state with hv_spec; manual edits will be reconciled.';
 const CODE_AUDIT_NETWORK_PROFILE = 'provider-docs';
@@ -491,11 +516,98 @@ function sourceFailureEvidence(github: GitHubSpec, sources: string[]): Record<st
   return required;
 }
 
+function openAiWifStepLines(condition?: string): string[] {
+  return [
+    '      - name: Exchange GitHub OIDC token for OpenAI access',
+    ...(condition ? [`        if: ${condition}`] : []),
+    '        id: openai_wif',
+    '        shell: bash',
+    '        env:',
+    '          OPENAI_WIF_AUDIENCE: ${{ vars.OPENAI_WIF_AUDIENCE }}',
+    '          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}',
+    '          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}',
+    '        run: |',
+    "          node <<'EOF'",
+    ...indentBlock(buildOpenAiOidcExchangeScript(), 10),
+    '          EOF',
+  ];
+}
+
+function buildAiOidcVerifyWorkflow(targets: {
+  openai?: GitHubSecretTarget[];
+  anthropic?: GitHubSecretTarget[];
+}): string {
+  const jobs: string[] = [];
+  const pushJobs = (
+    provider: 'openai' | 'anthropic',
+    providerTargets: GitHubSecretTarget[] | undefined
+  ) => {
+    for (const target of providerTargets ?? []) {
+      const suffix = target.scope === 'repository'
+        ? 'repository'
+        : `env_${target.environment.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+      const jobId = `verify_${provider}_${suffix}`;
+      const envLines = provider === 'openai'
+        ? [
+            '          OPENAI_WIF_AUDIENCE: ${{ vars.OPENAI_WIF_AUDIENCE }}',
+            '          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}',
+            '          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}',
+          ]
+        : [
+            '          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}',
+            '          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}',
+            '          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}',
+            '          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}',
+            '          ANTHROPIC_WIF_AUDIENCE: ${{ vars.ANTHROPIC_WIF_AUDIENCE }}',
+          ];
+      const script = provider === 'openai'
+        ? buildOpenAiOidcExchangeScript()
+        : buildAnthropicOidcExchangeScript();
+      const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
+      jobs.push(
+        `  ${jobId}:`,
+        '    runs-on: ubuntu-latest',
+        ...(target.scope === 'environment' ? [`    environment: ${yamlString(target.environment)}`] : []),
+        '    permissions:',
+        '      contents: read',
+        '      id-token: write',
+        '    steps:',
+        `      - name: Verify ${label} OIDC token exchange`,
+        `        id: ${provider}_wif`,
+        '        shell: bash',
+        '        env:',
+        ...envLines,
+        '        run: |',
+        "          node <<'EOF'",
+        ...indentBlock(script, 10),
+        '          EOF',
+        ''
+      );
+    }
+  };
+  pushJobs('openai', targets.openai);
+  pushJobs('anthropic', targets.anthropic);
+  return [
+    MANAGED_HEADER,
+    'name: "Hypervibe: Verify AI OIDC federation"',
+    '',
+    'on:',
+    '  workflow_dispatch:',
+    '',
+    'permissions:',
+    '  contents: read',
+    '',
+    'jobs:',
+    ...jobs,
+  ].join('\n');
+}
+
 function buildAutofixWorkflow(
   id: string,
   automation: Extract<GitHubAutomationSpec, { kind: 'autofix' }>,
   github: GitHubSpec,
-  projectRuntime?: ProjectRuntimeSpec
+  projectRuntime?: ProjectRuntimeSpec,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
 ): string {
   const workflowNames = sourceWorkflowNames(github, automation.sources).map(yamlString).join(', ');
   const requiredEvidence = sourceFailureEvidence(github, automation.sources);
@@ -585,6 +697,7 @@ function buildAutofixWorkflow(
     '    permissions:',
     '      actions: read',
     '      contents: read',
+    ...(openaiAuthMode === 'federated' ? ['      id-token: write'] : []),
     '    outputs:',
     '      actionable: ${{ steps.evidence.outputs.actionable }}',
     '      has_patch: ${{ steps.patch.outputs.has_patch }}',
@@ -652,6 +765,9 @@ function buildAutofixWorkflow(
     '              return;',
     '            }',
     '            core.setOutput("actionable", "true");',
+    ...(openaiAuthMode === 'federated'
+      ? openAiWifStepLines("steps.evidence.outputs.actionable == 'true'")
+      : []),
     '      - name: Ask the configured AI agent for a focused fix',
     "        if: steps.evidence.outputs.actionable == 'true'",
     '        id: codex',
@@ -659,7 +775,9 @@ function buildAutofixWorkflow(
     '        with:',
     `          model: ${automation.agent.model}`,
     `          effort: ${automation.agent.effort}`,
-    '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
+    openaiAuthMode === 'federated'
+      ? '          openai-api-key: ${{ steps.openai_wif.outputs.token }}'
+      : '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
     '          permission-profile: ":workspace"',
     '          safety-strategy: drop-sudo',
     '          allow-bots: true',
@@ -781,7 +899,11 @@ function buildAutofixWorkflow(
   ].join('\n');
 }
 
-function buildReviewWorkflow(id: string, automation: Extract<GitHubAutomationSpec, { kind: 'pull-request-review' }>): string {
+function buildReviewWorkflow(
+  id: string,
+  automation: Extract<GitHubAutomationSpec, { kind: 'pull-request-review' }>,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
+): string {
   return [
     MANAGED_HEADER,
     `name: ${yamlString(githubWorkflowName(id))}`,
@@ -799,18 +921,22 @@ function buildReviewWorkflow(id: string, automation: Extract<GitHubAutomationSpe
     '    runs-on: ubuntu-latest',
     '    permissions:',
     '      contents: read',
+    ...(openaiAuthMode === 'federated' ? ['      id-token: write'] : []),
     '    steps:',
     '      - uses: actions/checkout@v7',
     '        with:',
     '          ref: ${{ github.event.pull_request.head.sha }}',
     '          fetch-depth: 0',
     '          persist-credentials: false',
+    ...(openaiAuthMode === 'federated' ? openAiWifStepLines() : []),
     `      - uses: ${PINNED_ACTIONS.codex}`,
     '        id: review',
     '        with:',
     `          model: ${automation.agent.model}`,
     `          effort: ${automation.agent.effort}`,
-    '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
+    openaiAuthMode === 'federated'
+      ? '          openai-api-key: ${{ steps.openai_wif.outputs.token }}'
+      : '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
     '          permission-profile: ":read-only"',
     '          safety-strategy: drop-sudo',
     '          output-file: hypervibe-review.md',
@@ -880,7 +1006,8 @@ function buildAuditPrompt(automation: CodeAuditAutomation, shard?: CodeAuditShar
 function buildAuditJob(
   id: string,
   automation: CodeAuditAutomation,
-  shard?: CodeAuditShard
+  shard?: CodeAuditShard,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
 ): string[] {
   const documentationAccess = automation.documentationDomains.length > 0;
   const outputFile = shard ? `hypervibe-findings-${shard.id}.json` : 'hypervibe-findings.json';
@@ -890,16 +1017,20 @@ function buildAuditJob(
     '    runs-on: ubuntu-latest',
     '    permissions:',
     '      contents: read',
+    ...(openaiAuthMode === 'federated' ? ['      id-token: write'] : []),
     '    steps:',
     '      - uses: actions/checkout@v7',
     '        with:',
     '          persist-credentials: false',
+    ...(openaiAuthMode === 'federated' ? openAiWifStepLines() : []),
     `      - uses: ${PINNED_ACTIONS.codex}`,
     '        id: audit',
     '        with:',
     `          model: ${automation.agent.model}`,
     `          effort: ${automation.agent.effort}`,
-    '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
+    openaiAuthMode === 'federated'
+      ? '          openai-api-key: ${{ steps.openai_wif.outputs.token }}'
+      : '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
     `          permission-profile: ${yamlString(documentationAccess ? CODE_AUDIT_NETWORK_PROFILE : ':read-only')}`,
     ...(documentationAccess ? [`          codex-home: ${auditCodexHome(id)}`] : []),
     '          safety-strategy: drop-sudo',
@@ -963,11 +1094,15 @@ function buildAuditCombineJob(id: string, shards: CodeAuditShard[]): string[] {
   ];
 }
 
-function buildAuditWorkflow(id: string, automation: CodeAuditAutomation): string {
+function buildAuditWorkflow(
+  id: string,
+  automation: CodeAuditAutomation,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
+): string {
   const sharded = automation.shards.length > 0;
   const auditJobs = sharded
-    ? automation.shards.flatMap((shard) => buildAuditJob(id, automation, shard))
-    : buildAuditJob(id, automation);
+    ? automation.shards.flatMap((shard) => buildAuditJob(id, automation, shard, openaiAuthMode))
+    : buildAuditJob(id, automation, undefined, openaiAuthMode);
   return [
     MANAGED_HEADER,
     `name: ${yamlString(githubWorkflowName(id))}`,
@@ -1040,13 +1175,14 @@ export function compileGitHubAutomationWorkflow(
   id: string,
   automation: GitHubAutomationSpec,
   github: GitHubSpec,
-  projectRuntime?: ProjectRuntimeSpec
+  projectRuntime?: ProjectRuntimeSpec,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
 ): string {
   switch (automation.kind) {
     case 'check': return buildCheckWorkflow(id, automation, projectRuntime);
-    case 'autofix': return buildAutofixWorkflow(id, automation, github, projectRuntime);
-    case 'pull-request-review': return buildReviewWorkflow(id, automation);
-    case 'code-audit': return buildAuditWorkflow(id, automation);
+    case 'autofix': return buildAutofixWorkflow(id, automation, github, projectRuntime, openaiAuthMode);
+    case 'pull-request-review': return buildReviewWorkflow(id, automation, openaiAuthMode);
+    case 'code-audit': return buildAuditWorkflow(id, automation, openaiAuthMode);
   }
 }
 
@@ -1185,8 +1321,10 @@ export function compileManagedGitHubFiles(
   github: GitHubSpec,
   projectRuntime?: ProjectRuntimeSpec,
   extraManagedFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
-  repository = github.repository
+  repository = github.repository,
+  options?: CompileManagedGitHubFilesOptions
 ): ManagedGitHubFile[] {
+  const openaiAuthMode: OpenAIWorkflowAuthMode = options?.openaiAuthMode ?? 'secret';
   const runtimeIssues = unresolvedGitHubCheckRuntimeIssues(github, projectRuntime);
   if (runtimeIssues.length > 0) {
     throw new Error(runtimeIssues.join(' '));
@@ -1232,8 +1370,23 @@ export function compileManagedGitHubFiles(
     }
     files.push(managedFile(
       `.github/workflows/hypervibe-${id}.yml`,
-      compileGitHubAutomationWorkflow(id, automation, github, projectRuntime),
+      compileGitHubAutomationWorkflow(id, automation, github, projectRuntime, openaiAuthMode),
       automationReview(id, automation)
+    ));
+  }
+  const verifyTargets = options?.federatedVerifyTargets;
+  if ((verifyTargets?.openai?.length ?? 0) > 0 || (verifyTargets?.anthropic?.length ?? 0) > 0) {
+    files.push(managedFile(
+      GITHUB_AI_OIDC_VERIFY_WORKFLOW,
+      buildAiOidcVerifyWorkflow(verifyTargets!),
+      {
+        title: 'AI OIDC federation verification workflow',
+        summary: 'Adds a manual workflow_dispatch check that verifies keyless OIDC token exchange with OpenAI and/or Anthropic.',
+        details: [
+          'Grants id-token: write to request a GitHub OIDC token and exchanges it using non-secret GitHub Actions variables.',
+          'Reports plain-language vendor errors on failure and never stores static API keys.',
+        ],
+      }
     ));
   }
   const dependabot = dependabotContent(github);
@@ -1431,8 +1584,16 @@ export function githubDelegatedSecretActionId(name: string, target: GitHubSecret
   return `secret:github:${githubSecretTargetKey(target)}:${name}`;
 }
 
+export function githubFederatedVariableActionId(name: string, target: GitHubSecretTarget): string {
+  return `variable:github:${githubSecretTargetKey(target)}:${name}`;
+}
+
+export function githubFederatedConflictDestroyActionId(name: string, target: GitHubSecretTarget): string {
+  return `secret:github:${githubSecretTargetKey(target)}:${name}:conflict-destroy`;
+}
+
 function githubSecretTargets(
-  secret: DelegatedSecretSpec
+  secret: Pick<DelegatedSecretSpec | FederatedSecretSpec, 'githubActions'>
 ): GitHubSecretTarget[] {
   return [
     ...(secret.githubActions?.repository ? [{ scope: 'repository' as const }] : []),
@@ -1475,16 +1636,19 @@ function githubDelegatedSecretActionIds(
   const desired = delegatedGitHubSecretsForEnvironment(spec, environmentName)
     .flatMap(([name, secret]) => githubSecretTargets(secret)
       .map((target) => githubDelegatedSecretActionId(name, target)));
+  const federated = federatedGitHubCredentialsForEnvironment(spec, environmentName)
+    .flatMap(([name, secret]) => githubSecretTargets(secret)
+      .map((target) => githubFederatedVariableActionId(name, target)));
   const desiredIds = new Set(desired);
   const retired = parseGitHubDelegatedBindings(environment)
     .filter((binding) => !desiredIds.has(binding.actionId))
     .map((binding) => `${binding.actionId}:destroy`);
-  return [...new Set([...desired, ...retired])].sort();
+  return [...new Set([...desired, ...federated, ...retired])].sort();
 }
 
 type GitHubSecretObservationAdapter = Pick<
   GitHubAdapter,
-  'listRepositorySecrets' | 'listEnvironmentSecrets'
+  'listRepositorySecrets' | 'listEnvironmentSecrets' | 'getRepositoryVariable' | 'getEnvironmentVariable'
 >;
 
 async function planGitHubDelegatedSecrets(params: {
@@ -1563,8 +1727,19 @@ async function planGitHubDelegatedSecrets(params: {
           : present
             ? `GitHub Actions secret ${name} exists but has not been accepted for ${slot.principal}`
             : `GitHub Actions secret ${name} has not been supplied by ${slot.principal}`;
-        inputRequired.push({ key: name, principal: slot.principal, reason: `${reason} (${targetKey})` });
-        warnings.push(`${reason}. Supply secretRefs["${name}"] when planning the canonical GitHub environment.`);
+        const keylessProvider = workloadIdentityProviderForKey(name);
+        const keylessHint = keylessProvider
+          ? ` ${buildKeylessCredentialGuidance({
+            provider: keylessProvider,
+            repository: `${params.owner}/${params.repo}`,
+            ...(params.spec.github?.collaboration.pullRequests.targetBranch
+              ? { targetBranch: params.spec.github.collaboration.pullRequests.targetBranch }
+              : {}),
+            ...(target.scope === 'environment' ? { environments: [target.environment] } : {}),
+          }).summary}`
+          : '';
+        inputRequired.push({ key: name, principal: slot.principal, reason: `${reason} (${targetKey})${keylessHint}` });
+        warnings.push(`${reason}. Supply secretRefs["${name}"] when planning the canonical GitHub environment.${keylessHint}`);
         if (observation.status === 'unknown') blockedReason = 'github_secret_observation_unknown';
       }
       actions.push({
@@ -1615,8 +1790,151 @@ async function planGitHubDelegatedSecrets(params: {
 export function isGitHubDelegatedSecretAction(action: PlanAction): boolean {
   return action.resource.kind === 'secret'
     && action.resource.provider === 'github'
-    && [GITHUB_DELEGATED_SECRET_OPERATION, GITHUB_DELEGATED_SECRET_DESTROY_OPERATION]
-      .includes(String(action.metadata?.operation));
+    && [
+      GITHUB_DELEGATED_SECRET_OPERATION,
+      GITHUB_DELEGATED_SECRET_DESTROY_OPERATION,
+      GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+    ].includes(String(action.metadata?.operation));
+}
+
+export function isGitHubFederatedVariableAction(action: PlanAction): boolean {
+  return action.resource.kind === 'ci'
+    && action.resource.provider === 'github'
+    && action.metadata?.operation === GITHUB_FEDERATED_VARIABLE_OPERATION;
+}
+
+async function planGitHubFederatedCredentials(params: {
+  adapter: GitHubSecretObservationAdapter;
+  owner: string;
+  repo: string;
+  spec: ProjectSpec;
+  environmentName: string;
+  alreadyPlannedSecretDestroys: Set<string>;
+}): Promise<{ actions: PlanAction[]; warnings: string[] }> {
+  const slots = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName);
+  if (slots.length === 0) return { actions: [], warnings: [] };
+  const repository = `${params.owner}/${params.repo}`;
+  const actions: PlanAction[] = [];
+  const warnings: string[] = [];
+  const observedSecrets = new Map<string, { status: 'known'; names: Set<string> } | { status: 'unknown'; error: string }>();
+
+  const observeSecrets = async (target: GitHubSecretTarget) => {
+    const key = githubSecretTargetKey(target);
+    const cached = observedSecrets.get(key);
+    if (cached) return cached;
+    try {
+      const names = target.scope === 'repository'
+        ? await params.adapter.listRepositorySecrets(params.owner, params.repo)
+        : await params.adapter.listEnvironmentSecrets(params.owner, params.repo, target.environment);
+      const result = { status: 'known' as const, names: new Set(names) };
+      observedSecrets.set(key, result);
+      return result;
+    } catch (error) {
+      const result = { status: 'unknown' as const, error: error instanceof Error ? error.message : String(error) };
+      observedSecrets.set(key, result);
+      return result;
+    }
+  };
+
+  for (const [slotKey, slot] of slots) {
+    const providerMeta = WORKLOAD_IDENTITY_PROVIDERS[slot.provider];
+    const desired = desiredFederatedVariables(slot);
+    for (const target of githubSecretTargets(slot)) {
+      const targetKey = githubSecretTargetKey(target);
+      const diff: NonNullable<PlanAction['diff']> = [];
+      let verified = true;
+      let blockedReason: string | undefined;
+
+      const readVar = async (varName: string) => (
+        target.scope === 'repository'
+          ? params.adapter.getRepositoryVariable(params.owner, params.repo, varName)
+          : params.adapter.getEnvironmentVariable(params.owner, params.repo, target.environment, varName)
+      );
+
+      for (const [varName, value] of Object.entries(desired.set)) {
+        try {
+          const current = await readVar(varName);
+          if (current?.value !== value) {
+            diff.push({ field: `var:${varName}`, from: current?.value ?? '(absent)', to: value });
+          }
+        } catch (error) {
+          verified = false;
+          blockedReason = 'github_variable_observation_unknown';
+          warnings.push(`Could not observe GitHub Actions variable ${varName} at ${targetKey}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      for (const varName of desired.unset) {
+        try {
+          const current = await readVar(varName);
+          if (current !== null) {
+            diff.push({ field: `var:${varName}`, from: current.value, to: '(unset)' });
+          }
+        } catch (error) {
+          verified = false;
+          blockedReason = 'github_variable_observation_unknown';
+          warnings.push(`Could not observe GitHub Actions variable ${varName} at ${targetKey}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      const secretObs = await observeSecrets(target);
+      if (secretObs.status === 'unknown') {
+        verified = false;
+        blockedReason ??= 'github_secret_observation_unknown';
+        warnings.push(
+          `Could not check whether conflicting static ${providerMeta.serviceName} secrets (${providerMeta.conflictingSecrets.join(', ')}) exist at ${targetKey}: ${secretObs.error}`
+        );
+      } else {
+        for (const conflictKey of providerMeta.conflictingSecrets) {
+          if (!secretObs.names.has(conflictKey)) continue;
+          const conflictReason = slot.provider === 'anthropic'
+            ? `Static secret ${conflictKey} is still set in GitHub Actions (${targetKey}) and overrides Anthropic workload identity federation; remove it so keyless authentication takes effect.`
+            : `Static secret ${conflictKey} is still set in GitHub Actions (${targetKey}) alongside keyless OpenAI workload identity federation; remove it to avoid keeping a long-lived key.`;
+          warnings.push(conflictReason);
+          if (params.alreadyPlannedSecretDestroys.has(`${targetKey}\0${conflictKey}`)) continue;
+          actions.push({
+            id: githubFederatedConflictDestroyActionId(conflictKey, target),
+            type: 'destroy',
+            resource: { kind: 'secret', name: conflictKey, provider: 'github' },
+            verified: true,
+            requiresConfirm: true,
+            reason: `Remove conflicting GitHub Actions secret ${conflictKey} from ${targetKey} for keyless ${providerMeta.serviceName} OIDC`,
+            metadata: {
+              operation: GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+              repository,
+              targetScope: target.scope,
+              ...(target.scope === 'environment' ? { targetEnvironment: target.environment } : {}),
+              provider: slot.provider,
+              slotKey,
+            },
+          });
+        }
+      }
+
+      const type: PlanAction['type'] = diff.length > 0 || !verified ? 'update' : 'noop';
+      actions.push({
+        id: githubFederatedVariableActionId(slotKey, target),
+        type,
+        resource: { kind: 'ci', name: slotKey, provider: 'github' },
+        verified,
+        reason: type === 'noop'
+          ? `Keyless ${providerMeta.serviceName} OIDC variables are in sync at ${targetKey}`
+          : `Sync keyless ${providerMeta.serviceName} OIDC GitHub Actions variables at ${targetKey}`,
+        ...(diff.length > 0 ? { diff } : {}),
+        metadata: {
+          operation: GITHUB_FEDERATED_VARIABLE_OPERATION,
+          repository,
+          targetScope: target.scope,
+          ...(target.scope === 'environment' ? { targetEnvironment: target.environment } : {}),
+          provider: slot.provider,
+          slotKey,
+          variablesToSet: desired.set,
+          variablesToUnset: desired.unset,
+          ...(blockedReason ? { blockedReason } : {}),
+        },
+      });
+    }
+  }
+  return { actions, warnings };
 }
 
 export async function planGitHubInfrastructure(params: {
@@ -1660,18 +1978,49 @@ export async function planGitHubInfrastructure(params: {
     ? {
         listRepositorySecrets: async () => { throw new Error(adapterResult.error); },
         listEnvironmentSecrets: async () => { throw new Error(adapterResult.error); },
+        getRepositoryVariable: async () => { throw new Error(adapterResult.error); },
+        getEnvironmentVariable: async () => { throw new Error(adapterResult.error); },
       }
     : adapterResult.adapter;
   const delegatedSecrets = params.includeDelegatedSecrets !== false ? await planGitHubDelegatedSecrets({
     adapter: observationAdapter, ...parts, spec: params.spec, environmentName: params.environmentName, environment,
     suppliedValues: params.suppliedSecretValues ?? {},
   }) : { actions: [], warnings: [], inputRequired: [] };
+  const alreadyPlannedSecretDestroys = new Set(
+    delegatedSecrets.actions
+      .filter((action) => action.type === 'destroy' && action.resource.kind === 'secret')
+      .map((action) => {
+        const scope = action.metadata?.targetScope === 'environment'
+          ? `environment:${String(action.metadata?.targetEnvironment ?? '')}`
+          : 'repository';
+        return `${scope}\0${action.resource.name}`;
+      })
+  );
+  const federatedCredentials = params.includeDelegatedSecrets !== false ? await planGitHubFederatedCredentials({
+    adapter: observationAdapter, ...parts, spec: params.spec, environmentName: params.environmentName,
+    alreadyPlannedSecretDestroys,
+  }) : { actions: [], warnings: [] };
+  const combinedCredentialActions = [...delegatedSecrets.actions, ...federatedCredentials.actions];
+  const combinedCredentialWarnings = [...delegatedSecrets.warnings, ...federatedCredentials.warnings];
   if ('error' in adapterResult) {
-    delegatedSecrets.actions = delegatedSecrets.actions.map(action => action.type === 'noop' ? action : {
-      ...action, metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
-    });
+    for (let i = 0; i < combinedCredentialActions.length; i++) {
+      const action = combinedCredentialActions[i]!;
+      if (action.type !== 'noop') {
+        combinedCredentialActions[i] = {
+          ...action,
+          metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
+        };
+      }
+    }
   }
-  if (!plansInfrastructure) return { ...delegatedSecrets, blocked: [] };
+  if (!plansInfrastructure) {
+    return {
+      actions: combinedCredentialActions,
+      warnings: combinedCredentialWarnings,
+      blocked: [],
+      inputRequired: delegatedSecrets.inputRequired,
+    };
+  }
 
   const githubSpec = params.spec.github!;
 
@@ -1692,7 +2041,27 @@ export async function planGitHubInfrastructure(params: {
       inputRequired: [],
     };
   }
-  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, [], repository);
+  const declaredOpenAI = params.spec.secrets?.[OPENAI_ACTIONS_SECRET];
+  const openaiAuthMode: OpenAIWorkflowAuthMode = declaredOpenAI?.ownership === 'federated'
+    && declaredOpenAI.provider === 'openai'
+    && declaredOpenAI.githubActions.repository
+    ? 'federated'
+    : 'secret';
+  const federatedSlots = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName);
+  const federatedVerifyTargets = federatedSlots.length > 0
+    ? {
+        openai: federatedSlots
+          .filter(([, slot]) => slot.provider === 'openai')
+          .flatMap(([, slot]) => githubSecretTargets(slot)),
+        anthropic: federatedSlots
+          .filter(([, slot]) => slot.provider === 'anthropic')
+          .flatMap(([, slot]) => githubSecretTargets(slot)),
+      }
+    : undefined;
+  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, [], repository, {
+    openaiAuthMode,
+    ...(federatedVerifyTargets ? { federatedVerifyTargets } : {}),
+  });
   if ('error' in adapterResult) {
     return {
       actions: [infrastructureAction({
@@ -1702,9 +2071,9 @@ export async function planGitHubInfrastructure(params: {
         verified: false,
         drift: [],
         blockedReason: 'github_observation_unavailable',
-      }), ...delegatedSecrets.actions],
+      }), ...combinedCredentialActions],
       warnings: [
-        ...delegatedSecrets.warnings,
+        ...combinedCredentialWarnings,
         ...artifactContractIssues,
         `Cannot observe GitHub infrastructure for ${repository}: ${adapterResult.error}`,
       ],
@@ -1791,28 +2160,36 @@ export async function planGitHubInfrastructure(params: {
   });
   const actions: PlanAction[] = [publicationAction];
   const blocked: GitHubInfrastructureConnectionBlock[] = [];
-  // Secret writes and retirement must follow the reviewed files even when a
+  // Secret writes, variable syncs, and retirement must follow the reviewed files even when a
   // full plan moves confirmation-gated publication behind ordinary actions.
-  // Accepted secrets remain noops; secret-only setups have no publication.
-  actions.push(...delegatedSecrets.actions.map((action) => (
+  // Accepted secrets and synced variables remain noops; credential-only setups have no publication.
+  actions.push(...combinedCredentialActions.map((action) => (
     action.type !== 'noop' && publicationAction.type !== 'noop'
       ? { ...action, dependsOn: [GITHUB_INFRASTRUCTURE_ACTION_ID] }
       : action
   )));
-  warnings.push(...delegatedSecrets.warnings);
+  warnings.push(...combinedCredentialWarnings);
 
-  // AI-backed automations read OPENAI_API_KEY like any other user-supplied
-  // API key: a delegated project secret delivered to GitHub Actions.
+  // AI-backed automations prefer keyless OpenAI OIDC federation (vars + id-token: write)
+  // and keep static delegated OPENAI_API_KEY as a fallback.
   if (githubSpecNeedsOpenAI(githubSpec)) {
     const declared = params.spec.secrets?.[OPENAI_ACTIONS_SECRET];
-    const deliveredToActions = Boolean(declared && 'githubActions' in declared && declared.githubActions?.repository);
+    const deliveredToActions = Boolean(
+      declared
+      && (declared.ownership === 'delegated' || (declared.ownership === 'federated' && declared.provider === 'openai'))
+      && declared.githubActions?.repository
+    );
     if (!deliveredToActions) {
+      const guidance = buildKeylessCredentialGuidance({
+        provider: 'openai',
+        repository,
+        targetBranch: githubSpec.collaboration.pullRequests.targetBranch,
+      });
       blocked.push({
         provider: 'github',
         scope: repository,
         policy: 'hard',
-        reason: `Autofix, pull-request review and code-audit automations need ${OPENAI_ACTIONS_SECRET} in GitHub Actions. `
-          + `Declare secrets.${OPENAI_ACTIONS_SECRET} with githubActions.repository=true, then supply the key you create in your OpenAI account as a secretRef when planning.`,
+        reason: `Autofix, pull-request review and code-audit automations need OpenAI access in GitHub Actions. ${guidance.summary}`,
       });
     }
   }
@@ -2739,6 +3116,55 @@ export async function applyGitHubDelegatedSecret(params: {
   const operation = params.action.metadata?.operation;
   const existingBinding = bindings.find((binding) => `${binding.target}\0${binding.name}` === identity);
 
+  if (operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION) {
+    const slotKey = typeof params.action.metadata?.slotKey === 'string'
+      ? params.action.metadata.slotKey
+      : undefined;
+    const federatedSlot = slotKey
+      ? federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName)
+        .find(([name, candidate]) => name === slotKey
+          && githubSecretTargets(candidate).some((item) => githubSecretTargetKey(item) === targetKey))
+      : undefined;
+    const stillDelegated = delegatedGitHubSecretsForEnvironment(params.spec, params.environmentName)
+      .some(([name, candidate]) => name === params.action.resource.name
+        && githubSecretTargets(candidate).some((item) => githubSecretTargetKey(item) === targetKey));
+    if (
+      !federatedSlot
+      || stillDelegated
+      || params.action.id !== githubFederatedConflictDestroyActionId(params.action.resource.name, target)
+      || !WORKLOAD_IDENTITY_PROVIDERS[federatedSlot[1].provider].conflictingSecrets.includes(params.action.resource.name)
+    ) {
+      return { success: false, status: 'blocked', message: 'Conflicting GitHub secret deletion authority is stale', error: 'Re-run hv_plan.' };
+    }
+    try {
+      if (target.scope === 'repository') {
+        await adapter.deleteSecret(parts.owner, parts.repo, params.action.resource.name);
+      } else {
+        await adapter.deleteEnvironmentSecret(parts.owner, parts.repo, target.environment, params.action.resource.name);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !/404|not found/i.test(error.message)) throw error;
+    }
+    const remaining = target.scope === 'repository'
+      ? await adapter.listRepositorySecrets(parts.owner, parts.repo)
+      : await adapter.listEnvironmentSecrets(parts.owner, parts.repo, target.environment);
+    if (remaining.includes(params.action.resource.name)) {
+      return { success: false, message: `GitHub did not delete conflicting Actions secret ${params.action.resource.name}`, error: 'Provider read-back still contains the secret.' };
+    }
+    if (existingBinding) {
+      const next = bindings.filter((binding) => `${binding.target}\0${binding.name}` !== identity);
+      const github = asObject(environment.platformBindings.github) ?? {};
+      environments.updatePlatformBindings(environment.id, {
+        github: { ...github, delegatedActionsBindings: next },
+      });
+    }
+    return {
+      success: true,
+      message: `Removed conflicting GitHub Actions secret ${params.action.resource.name} from ${targetKey}`,
+      data: { repository, secretName: params.action.resource.name, target: targetKey },
+    };
+  }
+
   if (operation === GITHUB_DELEGATED_SECRET_DESTROY_OPERATION) {
     const bindingActionId = typeof params.action.metadata?.bindingActionId === 'string'
       ? params.action.metadata.bindingActionId
@@ -2817,6 +3243,97 @@ export async function applyGitHubDelegatedSecret(params: {
     github: { ...github, delegatedActionsBindings: next },
   });
   return { success: true, message: `Synced GitHub Actions secret ${params.action.resource.name} to ${targetKey}`, data: { repository, secretName: params.action.resource.name, target: targetKey } };
+}
+
+export async function applyGitHubFederatedVariables(params: {
+  project: Project;
+  spec: ProjectSpec;
+  environmentName: string;
+  action: PlanAction;
+}): Promise<{ success: boolean; status?: 'blocked'; message: string; error?: string; data?: Record<string, unknown> }> {
+  if (params.action.type === 'noop') {
+    return { success: true, message: 'GitHub Actions workload identity variables are already in sync' };
+  }
+  if (params.action.verified !== true || params.action.metadata?.blockedReason) {
+    return { success: false, status: 'blocked', message: 'GitHub Actions workload identity state was not fully observed. Plan again before applying.' };
+  }
+  const repository = typeof params.action.metadata?.repository === 'string'
+    ? params.action.metadata.repository
+    : undefined;
+  const parts = repository ? repoParts(repository) : null;
+  const targetScope = params.action.metadata?.targetScope;
+  const targetEnvironment = typeof params.action.metadata?.targetEnvironment === 'string'
+    ? params.action.metadata.targetEnvironment
+    : undefined;
+  const target: GitHubSecretTarget | undefined = targetScope === 'repository'
+    ? { scope: 'repository' }
+    : targetScope === 'environment' && targetEnvironment
+      ? { scope: 'environment', environment: targetEnvironment }
+      : undefined;
+  const slotKey = typeof params.action.metadata?.slotKey === 'string' ? params.action.metadata.slotKey : undefined;
+  if (!repository || !parts || !target || !slotKey || !isGitHubFederatedVariableAction(params.action)) {
+    return { success: false, status: 'blocked', message: 'GitHub federated variable action is invalid', error: 'Repository, target, or slot metadata is missing.' };
+  }
+  const targetKey = githubSecretTargetKey(target);
+  const slot = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName)
+    .find(([name, candidate]) => name === slotKey
+      && githubSecretTargets(candidate).some((item) => githubSecretTargetKey(item) === targetKey));
+  if (!slot || params.action.id !== githubFederatedVariableActionId(slotKey, target)) {
+    return { success: false, status: 'blocked', message: 'GitHub federated variable authority is stale', error: 'Re-run hv_plan.' };
+  }
+  const desired = desiredFederatedVariables(slot[1]);
+  const plannedSet = asObject(params.action.metadata?.variablesToSet);
+  const plannedUnset = Array.isArray(params.action.metadata?.variablesToUnset)
+    ? params.action.metadata.variablesToUnset.filter((item): item is string => typeof item === 'string')
+    : [];
+  const matchesDesired = plannedSet !== undefined
+    && Object.keys(plannedSet).length === Object.keys(desired.set).length
+    && Object.entries(desired.set).every(([key, value]) => plannedSet[key] === value)
+    && plannedUnset.length === desired.unset.length
+    && desired.unset.every((key) => plannedUnset.includes(key));
+  if (!matchesDesired) {
+    return { success: false, status: 'blocked', message: 'Planned workload identity variables no longer match the current spec', error: 'Re-run hv_plan.' };
+  }
+  const adapterResult = getGitHubAdapter(repository);
+  if ('error' in adapterResult) {
+    return { success: false, status: 'blocked', message: 'GitHub connection is unavailable', error: adapterResult.error };
+  }
+  const adapter = adapterResult.adapter;
+  for (const [varName, value] of Object.entries(desired.set)) {
+    if (target.scope === 'repository') {
+      await adapter.setRepositoryVariable(parts.owner, parts.repo, varName, value);
+    } else {
+      await adapter.setEnvironmentVariable(parts.owner, parts.repo, target.environment, varName, value);
+    }
+    const readBack = target.scope === 'repository'
+      ? await adapter.getRepositoryVariable(parts.owner, parts.repo, varName)
+      : await adapter.getEnvironmentVariable(parts.owner, parts.repo, target.environment, varName);
+    if (readBack?.value !== value) {
+      return { success: false, message: `GitHub did not verify Actions variable ${varName}`, error: 'Provider read-back did not match the expected non-secret value.' };
+    }
+  }
+  for (const varName of desired.unset) {
+    try {
+      if (target.scope === 'repository') {
+        await adapter.deleteRepositoryVariable(parts.owner, parts.repo, varName);
+      } else {
+        await adapter.deleteEnvironmentVariable(parts.owner, parts.repo, target.environment, varName);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !/404|not found/i.test(error.message)) throw error;
+    }
+    const remaining = target.scope === 'repository'
+      ? await adapter.getRepositoryVariable(parts.owner, parts.repo, varName)
+      : await adapter.getEnvironmentVariable(parts.owner, parts.repo, target.environment, varName);
+    if (remaining !== null) {
+      return { success: false, message: `GitHub did not unset Actions variable ${varName}`, error: 'Provider read-back still contains the variable.' };
+    }
+  }
+  return {
+    success: true,
+    message: `Synced keyless ${WORKLOAD_IDENTITY_PROVIDERS[slot[1].provider].serviceName} OIDC variables to ${targetKey}`,
+    data: { repository, target: targetKey, variables: Object.keys(desired.set).sort() },
+  };
 }
 
 export async function applyGitHubNativeSetting(params: {
