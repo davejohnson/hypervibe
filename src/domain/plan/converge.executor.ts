@@ -214,7 +214,8 @@ export function isManagedCiBindingAction(action: PlanAction): boolean {
 const dnsPlanDescriptorSchema = z.object({
   version: z.literal(1), planId: z.string().min(1),
   segment: z.object({ id: z.string().min(1), engine: z.literal('opentofu'), planDigest: z.string().min(1),
-    configurationDigest: z.string().min(1), engineVersion: z.string().min(1), providerVersions: z.record(z.string(), z.string()) }).strict(),
+    configurationDigest: z.string().min(1), engineVersion: z.string().min(1), providerVersions: z.record(z.string(), z.string()),
+    projectStateDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict(),
   state: z.object({ provider: z.string().regex(/^dns-(cloudflare|gcp|aws|azure)$/), projectId: z.string().min(1),
     environmentId: z.string().min(1), partition: z.literal('environment') }).strict(),
   zone: z.object({ provider: z.enum(['cloudflare', 'gcp', 'aws', 'azure']), zoneId: z.string().min(1), zoneName: z.string().min(1),
