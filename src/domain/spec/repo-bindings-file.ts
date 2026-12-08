@@ -545,6 +545,20 @@ export function matchesLocalHandoffDnsExport(root: string, project: string, envi
   });
 }
 
+/** Teardown may proceed when the target environment's own tracked binding still matches the published commit. */
+export function environmentBindingsUnchanged(root: string, project: string, environmentName: string, published: string): boolean {
+  try {
+    const file = bindingsPath(root);
+    const pathspec = HYPERVIBE_DIR + '/' + BINDINGS_FILE;
+    const tracked = Boolean(bindingGit(root, ['ls-tree', published, '--', pathspec]));
+    const original = tracked ? repoBindingsFileSchema.parse(parseBindingsJson(bindingGit(root, ['show', published + ':' + pathspec]), file)) : undefined;
+    const localRaw = readExistingBindingsFile(file);
+    const local = localRaw === null ? undefined : repoBindingsFileSchema.parse(parseBindingsJson(localRaw, file));
+    if (original && original.project !== project || local && local.project !== project) return false;
+    return isDeepStrictEqual(local?.environments[environmentName], original?.environments[environmentName]);
+  } catch { return false; }
+}
+
 /**
  * The HEAD commit when the working file is exactly what HEAD holds. A local write that leaves the file like that
  * published nothing new, so this device still agrees with HEAD and has nothing waiting to appear in Git.
