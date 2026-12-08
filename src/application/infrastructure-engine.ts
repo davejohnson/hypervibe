@@ -57,7 +57,8 @@ import {
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { ENGINE_PLAN_SCOPE, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
+import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
+import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevocation } from './gcp-runtime-observer.js';
@@ -483,6 +484,12 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
           secretEnv[alias] = reference;
         }
       }
+      const federatedEnv = federatedRuntimeEnvVarsForService(spec, environmentName, name);
+      for (const key of Object.keys(federatedEnv)) {
+        if (Object.hasOwn(environmentSpec.envVars, key) || Object.hasOwn(secretEnv, key)) {
+          throw new Error(`Service ${name}'s federated variable ${key} conflicts with an existing environment variable or secret.`);
+        }
+      }
       return {
         logicalName: name,
         resourceName: context.resourceNameFor(name),
@@ -490,7 +497,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         initialImage: ENGINE_HOLDING_IMAGE,
         runtimeServiceAccountEmail: context.serviceIdentities?.[name] ?? context.runtimeServiceAccountEmail,
         // Queue names follow the shared Pub/Sub contract so apps see the same variables on every path.
-        env: { ...buildQueueEnvVars({ environmentSpec, environment: { name: environmentName, platformBindings: { projectId: context.gcpProjectId } }, backend: environmentSpec.queues ? 'pubsub' : undefined, gcpProjectId: context.gcpProjectId }), ...environmentSpec.envVars },
+        env: { ...buildQueueEnvVars({ environmentSpec, environment: { name: environmentName, platformBindings: { projectId: context.gcpProjectId } }, backend: environmentSpec.queues ? 'pubsub' : undefined, gcpProjectId: context.gcpProjectId }), ...environmentSpec.envVars, ...federatedEnv },
         secretEnv,
         public: service.public ?? workload === 'web',
         ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
@@ -1420,6 +1427,20 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // A teardown keeps nothing, imported values included.
   const pendingImportedSecrets = options.teardown ? [] : importBinding.pendingImportedSecrets ?? [];
   const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets);
+  if (!options.teardown) {
+    const federatedConflict = await checkFederatedSecretConflicts({
+      spec,
+      environmentName,
+      storeName: 'Google Secret Manager',
+      importedSecrets: [...importedSecrets, ...pendingImportedSecrets],
+      observe: async (key) => {
+        const observed = await observeSecret(token, context.gcpProjectId, engineSecretId(environmentName, key));
+        if (observed.state === 'unknown') return { unknown: observed.reason };
+        return observed.state === 'present' && observed.value.hasEnabledVersion ? 'present' : 'absent';
+      },
+    });
+    if (federatedConflict) return federatedConflict;
+  }
   const retainedAliasIds = new Set((options.teardown ? [] : importBinding.retainedDatabaseAliasImports ?? []).map(key => engineSecretId(environmentName, key)));
   const reused = retainedImportConflict(environmentName, retainedAliasIds, [...desiredKeys, ...importedSecrets, ...pendingImportedSecrets]);
   if (reused) return { blocked: [reused] };
@@ -1442,8 +1463,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     }
     secretVersions[key] = observed.value.latestVersion;
   }
+  const cloudKeylessContext = { hostingProvider: 'cloudrun' as const, gcpServiceAccountEmail: context.runtimeServiceAccountEmail };
   if (missingKeys.length && !outsideContainersMissing) {
-    return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile)], missingOutsideKeys: missingKeys };
+    return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)], missingOutsideKeys: missingKeys };
   }
   const credentials = await observeStorageS3Access(token, context, environmentName, environmentSpec!);
   if (credentials.state !== 'ready') return { blocked: [credentials.message] };
@@ -1965,7 +1987,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const warnings = [
     ...secretScope.warnings,
     gcpInfrastructureNotes.release,
-    ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile)] : []),
+    ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)] : []),
     ...(!anyService ? ['This environment declares no services; any previously created services will be deleted.'] : []),
     ...(databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt) ? [boundDatabase && (databaseSpec?.size === undefined || databaseSpec.deletionProtection === undefined)
         ? 'The existing Cloud SQL instance keeps its current size and deletion protection wherever those settings are omitted.' : databaseShape.summary] : []),

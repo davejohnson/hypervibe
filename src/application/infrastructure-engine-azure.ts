@@ -21,11 +21,12 @@ import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapter
 import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
+import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
 import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
-import { ARM, AZURE_SCOPES, azureRest, azureVaultUri } from '../adapters/providers/azure/azure-ops.client.js';
+import { ARM, AZURE_SCOPES, azureEntraOidcIssuer, azureRest, azureVaultUri } from '../adapters/providers/azure/azure-ops.client.js';
 import { AzureResourceManagerClient } from '../adapters/providers/azure/azure-resource-manager.client.js';
 import { azureSelectedBuildRegistry, projectAzureCiRegistry, type AzureBuildRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
 import { AZURE_IMAGE_REPOSITORY, inspectAzureWorkloadImage } from '../adapters/providers/azure/azure-release.client.js';
@@ -156,8 +157,8 @@ export { azureProjectEnvironments };
  * service runs as its own identity and no other workload's identity can read the secret.
  */
 export function azureSecretServices(spec: ProjectSpec, environmentName: string): Record<string, string[]> {
-  const declared = (spec.secrets ?? {}) as Record<string, { environments: string[]; services?: string[] } | undefined>;
-  return Object.fromEntries(Object.keys(declared).filter((key) => declared[key]?.services && declared[key]!.environments.includes(environmentName)).sort()
+  const declared = (spec.secrets ?? {}) as Record<string, { ownership?: string; environments: string[]; services?: string[] } | undefined>;
+  return Object.fromEntries(Object.keys(declared).filter((key) => declared[key]?.ownership !== 'federated' && declared[key]?.services && declared[key]!.environments.includes(environmentName)).sort()
     .map((key) => [key, secretServicesFor(spec, environmentName, key)]));
 }
 
@@ -459,8 +460,14 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       AZURE_STORAGE_CONTAINER_NAME: azureContainerName(buckets[0]), AZURE_STORAGE_BLOB_ENDPOINT: `https://${storageAccount}.blob.core.windows.net/`,
     } : {};
     for (const key of Object.keys(storage)) if (key in environmentSpec.envVars) throw new Error(`Environment variable ${key} conflicts with storage ${buckets[0]}.`);
+    const federatedEnv = federatedRuntimeEnvVarsForService(spec, environmentName, service);
+    for (const key of Object.keys(federatedEnv)) {
+      if (key in environmentSpec.envVars || key in storage || key === 'AZURE_CLIENT_ID') {
+        throw new Error(`Environment variable ${key} conflicts with federated credential settings for ${service}.`);
+      }
+    }
     const aliases = environmentSpec.services[service]!.databaseEnvAliases;
-    const env = { PORT: '8080', ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage };
+    const env = { PORT: '8080', ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage, ...federatedEnv };
     return { env, ...(aliases && { databaseEnvAliases: aliases }) };
   };
   const command = (startCommand?: string) => startCommand ? { command: ['sh', '-c', startCommand] } : {};
@@ -796,6 +803,14 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
     turnstile: spec.environments[environmentName]?.turnstile,
+    spec,
+    storeName: 'Azure Key Vault',
+    importedSecrets: aliasReview.imported,
+    cloudContext: {
+      hostingProvider: 'azure',
+      azureTenantId: context.connection.tenantId,
+      azureIssuer: azureEntraOidcIssuer(context.connection.tenantId),
+    },
     environmentName, generated: keys.generated, outside: keys.outside, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => store.observe(key),
     action: (key, stored) => ({

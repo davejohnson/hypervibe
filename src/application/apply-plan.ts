@@ -79,6 +79,8 @@ import {
 import {
   applyGitHubInfrastructure,
   applyGitHubDelegatedSecret,
+  applyGitHubFederatedVariables,
+  isGitHubFederatedVariableAction,
   applyGitHubNativeSetting,
   resolveGitHubInfrastructureRepository,
   shouldPlanGitHubDelegatedSecrets,
@@ -726,6 +728,7 @@ async function executeRepositoryPlanApply(
     if (
       action.resource.name !== actionRepository
       && authority.capability !== 'github.delegated-secret.sync'
+      && authority.capability !== 'github.federated-variable.sync'
     ) {
       return blockedActionIdentity(
         action,
@@ -757,6 +760,19 @@ async function executeRepositoryPlanApply(
           environmentName: params.envName,
           action,
           value: params.delegatedSecretValues?.[action.resource.name],
+        });
+      case 'github.federated-variable.sync':
+        if (stringField(asRecord(action.metadata), 'repository') !== expectedRepository) {
+          return blockedActionIdentity(
+            action,
+            `The reviewed variable destination must be ${expectedRepository ?? 'a configured GitHub repository'}.`
+          );
+        }
+        return applyGitHubFederatedVariables({
+          project: projectForApply,
+          spec: params.spec,
+          environmentName: params.envName,
+          action,
         });
       default:
         return {
@@ -825,7 +841,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     action.type !== 'noop' && resolvePlanActionAuthority(action)?.capability === 'github.infrastructure.sync');
   if (githubPublication && loaded.document.actions.some(action =>
     action.type !== 'noop'
-    && resolvePlanActionAuthority(action)?.capability === 'github.delegated-secret.sync'
+    && ['github.delegated-secret.sync', 'github.federated-variable.sync']
+      .includes(resolvePlanActionAuthority(action)?.capability ?? '')
     && !action.dependsOn?.includes(githubPublication.id))) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
       reason: 'This plan must publish and verify the reviewed GitHub workflows before changing their keys. Run hv_plan again.' }] };
@@ -837,7 +854,9 @@ export async function executePlanApply(ctx: CommandContext, params: {
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
-    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github'));
+    && (action.resource.kind === 'repo'
+      || action.resource.kind === 'secret' && action.resource.provider === 'github'
+      || isGitHubFederatedVariableAction(action)));
   if (repositoryChanges) {
     const canonical = repositoryEnvironment(spec);
     const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), envName);
@@ -1615,6 +1634,21 @@ export async function executePlanApply(ctx: CommandContext, params: {
         value: delegatedSecretEnvVars?.[action.resource.name],
       });
     }
+    if (capability === 'github.federated-variable.sync') {
+      const expectedRepository = resolveGitHubInfrastructureRepository(applyProject, spec);
+      if (stringField(asRecord(action.metadata), 'repository') !== expectedRepository) {
+        return blockedActionIdentity(
+          action,
+          `The reviewed variable destination must be ${expectedRepository ?? 'a configured GitHub repository'}.`
+        );
+      }
+      return applyGitHubFederatedVariables({
+        project: applyProject,
+        spec,
+        environmentName: envName,
+        action,
+      });
+    }
     if (capability === 'github.setting.sync') {
       const expectedRepository = resolveGitHubInfrastructureRepository(applyProject, spec);
       if (action.resource.name !== expectedRepository) {
@@ -1703,6 +1737,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
         );
       }
 
+      if (declaredSecret.ownership === 'federated') {
+        return blockedActionIdentity(
+          action,
+          `${key} uses federated GitHub Actions OIDC and cannot be synced as a runtime hosting secret.`
+        );
+      }
       const hypervibeOwned = declaredSecret.ownership === 'hypervibe';
       let bindingOnly = false;
       let bindingEnvironment = latestEnvironment;

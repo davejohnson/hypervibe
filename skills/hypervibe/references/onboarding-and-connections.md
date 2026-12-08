@@ -128,6 +128,49 @@ If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
 
+## Keyless OpenAI and Anthropic access (GitHub Actions and cloud runtimes)
+
+When a plan needs OpenAI or Anthropic credentials for **GitHub Actions** or for
+**Google Cloud (Cloud Run), AWS (ECS), or Azure (Container Apps)** workloads,
+offer **keyless Workload Identity Federation (OIDC)** before asking for a static
+API key (Railway has no workload identity and still uses static secrets):
+
+1. Give the user the direct vendor setup page and the exact issuer, audience,
+   and identity claims returned by the plan:
+   - OpenAI: `https://platform.openai.com/settings/organization/security/workload-identity-provider`
+   - Anthropic: `https://platform.claude.com/keys/workload-identity`
+   - **GitHub Actions:** issuer `https://token.actions.githubusercontent.com`,
+     trust `repository` (and branch or environment).
+   - **Google Cloud (Cloud Run):** issuer `https://accounts.google.com`, trust
+     the runtime service account `email` and numeric `sub` (`uniqueId`).
+   - **AWS (ECS):** enable account-level IAM Outbound web identity federation
+     (`https://<uuid>.tokens.sts.global.api.aws`) and trust the ECS task role
+     ARN in `sub`. Hypervibe automatically grants `sts:GetWebIdentityToken` on
+     the task role for the declared audience.
+   - **Azure (Container Apps):** issuer
+     `https://login.microsoftonline.com/<tenant-id>/v2.0`, register one Entra
+     app registration + service principal for the audience (`api://<app-id>` for
+     OpenAI or `<app-id>` for Anthropic), and trust the managed identity's
+     `oid`/`sub` and `tid`. Container Apps uses `IDENTITY_ENDPOINT` +
+     `IDENTITY_HEADER`, and Hypervibe sets `AZURE_CLIENT_ID` automatically.
+2. Collect back only the **non-secret** identifiers the vendor returns (never an
+   `sk-...` API key):
+   - OpenAI: `identityProviderId`, `serviceAccountId`, and `audience`.
+   - Anthropic: `federationRuleId` (`fdrl_...`), `organizationId`, optional
+     `serviceAccountId` (`svac_...`), optional `workspaceId` (`wrkspc_...`,
+     required when the rule covers multiple workspaces), and `audience`
+     (required on Azure; defaults to `https://api.anthropic.com` on GCP/AWS).
+3. Record them in `hv_spec` under `secrets.OPENAI_API_KEY` or
+   `secrets.ANTHROPIC_API_KEY` with `ownership: "federated"`, `provider: "openai"`
+   or `"anthropic"`, and `githubActions` and/or cloud `environments` (with
+   optional `services` scoping). Hypervibe injects them as non-secret runtime
+   environment variables or GitHub Actions variables, adds `id-token: write` to
+   generated workflows, and blocks or schedules confirmed removal of any
+   conflicting static secret (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`) because static Anthropic keys override federation.
+4. Confirm GitHub Actions federation by running the generated
+   `Hypervibe: Verify AI OIDC federation` manual workflow (`workflow_dispatch`).
+
 ## Google reCAPTCHA for a website
 
 Use this flow when the app needs a website SCORE key and the legacy secret for

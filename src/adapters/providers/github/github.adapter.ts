@@ -790,7 +790,63 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
    * Delete a repository secret.
    */
   async deleteSecret(owner: string, repo: string, secretName: string): Promise<void> {
-    await this.request<void>('DELETE', `/repos/${owner}/${repo}/actions/secrets/${secretName}`);
+    await this.request<void>('DELETE', `/repos/${owner}/${repo}/actions/secrets/${encodeURIComponent(secretName)}`);
+  }
+
+  // ============= Repository Variables =============
+
+  /**
+   * Read an Actions variable scoped to a repository.
+   * Returns null when the variable has not been created yet.
+   */
+  async getRepositoryVariable(
+    owner: string,
+    repo: string,
+    variableName: string
+  ): Promise<GitHubActionsVariable | null> {
+    const variable = encodeURIComponent(variableName);
+    try {
+      return await this.request<GitHubActionsVariable>(
+        'GET',
+        `/repos/${owner}/${repo}/actions/variables/${variable}`
+      );
+    } catch (error) {
+      if (isGitHubNotFound(error)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Create or update an Actions variable scoped to a repository.
+   */
+  async setRepositoryVariable(
+    owner: string,
+    repo: string,
+    variableName: string,
+    value: string
+  ): Promise<void> {
+    const variable = encodeURIComponent(variableName);
+    const endpoint = `/repos/${owner}/${repo}/actions/variables`;
+    const existing = await this.getRepositoryVariable(owner, repo, variableName);
+    if (existing) {
+      await this.request<void>('PATCH', `${endpoint}/${variable}`, { name: variableName, value });
+      return;
+    }
+    await this.request<void>('POST', endpoint, { name: variableName, value });
+  }
+
+  /**
+   * Delete an Actions variable scoped to a repository.
+   */
+  async deleteRepositoryVariable(
+    owner: string,
+    repo: string,
+    variableName: string
+  ): Promise<void> {
+    const variable = encodeURIComponent(variableName);
+    await this.request<void>('DELETE', `/repos/${owner}/${repo}/actions/variables/${variable}`);
   }
 
   // ============= Environment Variables =============
@@ -847,6 +903,23 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       return;
     }
     await this.request<void>('POST', endpoint, { name: variableName, value });
+  }
+
+  /**
+   * Delete an Actions variable scoped to a GitHub environment.
+   */
+  async deleteEnvironmentVariable(
+    owner: string,
+    repo: string,
+    environmentName: string,
+    variableName: string
+  ): Promise<void> {
+    const environment = encodeURIComponent(environmentName);
+    const variable = encodeURIComponent(variableName);
+    await this.request<void>(
+      'DELETE',
+      `/repos/${owner}/${repo}/environments/${environment}/variables/${variable}`
+    );
   }
 
   // ============= Repository Labels =============

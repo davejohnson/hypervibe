@@ -19,8 +19,11 @@ import { isGitHubCollaborationAction } from '../services/repo-collaboration.serv
 import {
   isGitHubInfrastructureAction,
   isGitHubDelegatedSecretAction,
+  isGitHubFederatedVariableAction,
   GITHUB_DELEGATED_SECRET_DESTROY_OPERATION,
   GITHUB_DELEGATED_SECRET_OPERATION,
+  GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+  GITHUB_FEDERATED_VARIABLE_OPERATION,
   isGitHubNativeSettingAction,
 } from '../services/github-infrastructure.service.js';
 import { IOS_OPERATIONS, isIosAction } from '../services/appstore-plan.service.js';
@@ -78,6 +81,7 @@ export type PlanMutationCapability =
   | 'github.collaboration.sync'
   | 'github.infrastructure.sync'
   | 'github.delegated-secret.sync'
+  | 'github.federated-variable.sync'
   | 'github.setting.sync'
   | 'appstore.mutate'
   | 'queue.mutate'
@@ -540,11 +544,23 @@ export function resolvePlanActionAuthority(
     && (
       (action.metadata?.operation === GITHUB_DELEGATED_SECRET_OPERATION && action.type === 'update')
       || (action.metadata?.operation === GITHUB_DELEGATED_SECRET_DESTROY_OPERATION && action.type === 'destroy')
+      || (action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION && action.type === 'destroy')
     )
     && metadataString(action, 'repository')
     && metadataString(action, 'targetScope')
   ) {
     return authority(action, 'github.delegated-secret.sync');
+  }
+  if (
+    isGitHubFederatedVariableAction(action)
+    && exactResource(action, 'ci', 'github')
+    && action.metadata?.operation === GITHUB_FEDERATED_VARIABLE_OPERATION
+    && action.type === 'update'
+    && metadataString(action, 'repository')
+    && metadataString(action, 'targetScope')
+    && metadataString(action, 'slotKey')
+  ) {
+    return authority(action, 'github.federated-variable.sync');
   }
   if (
     isGitHubNativeSettingAction(action)
