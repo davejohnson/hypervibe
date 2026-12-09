@@ -1069,7 +1069,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       let dnsActionsChanged = false;
       let dnsBlockers: Array<{ category: 'prerequisite'; provider: string; reason: string; actionIds?: string[] }> = [];
-      let hasIndependentActionsWithDnsBlock = false;
+      let independentServiceNamesWithDnsBlock: string[] = [];
       if (currentSpec && result.scope === 'full' && (scope === undefined || scope === 'full')
         && !result.actions.some(isNativeAutoDeployAction)
         && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined)) {
@@ -1093,10 +1093,26 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               : result.actions
                 .filter((action) => action.metadata?.operation === 'emailDnsSync' || action.metadata?.operation === 'emailDnsAdopt')
                 .map((action) => action.id);
-            const dnsActionIdSet = new Set(dnsActionIds);
-            hasIndependentActionsWithDnsBlock = result.actions.some((action) =>
-              action.type !== 'noop' && !dnsActionIdSet.has(action.id)
-            );
+            const dnsDependentIds = new Set(dnsActionIds);
+            let grew = true;
+            while (grew) {
+              grew = false;
+              for (const action of result.actions) {
+                if (!dnsDependentIds.has(action.id) && action.dependsOn?.some((dep) => dnsDependentIds.has(dep))) {
+                  dnsDependentIds.add(action.id);
+                  grew = true;
+                }
+              }
+            }
+            independentServiceNamesWithDnsBlock = result.actions
+              .filter((action) =>
+                action.type !== 'noop'
+                && action.type !== 'destroy'
+                && action.resource.kind === 'service'
+                && Boolean(envSpecForDns?.services[action.resource.name])
+                && !dnsDependentIds.has(action.id)
+              )
+              .map((action) => action.resource.name);
             const normalizedReasons = [...new Set(
               dns.blocked
                 .map((reason) => reason.trim())
@@ -1145,6 +1161,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ...(dnsBlockers.length ? { dnsBlockers } : {}),
           });
         } catch (error) {
+          if (dnsBlockers.length > 0) {
+            try {
+              ctx.repos.runs.updateStatus(result.planRunId, 'cancelled', 'Failed to persist DNS plan blockers');
+            } catch {
+              // Best-effort fail-closed invalidation when local storage is unavailable.
+            }
+          }
           return commandError('INTERNAL', `Plan ${result.planRunId} was saved, but its final review could not be written: ${error instanceof Error ? error.message : String(error)}`, {
             details: { planId: result.planRunId, persisted: true },
             hint: 'Restore write access to local Hypervibe storage and run hv_plan again before applying.',
@@ -1192,11 +1215,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const dnsOnlyHardBlocks = dnsBlockers.length > 0 && hardBlocked.every((entry) =>
         dnsBlockers.some((dnsEntry) => dnsEntry.category === entry.category && dnsEntry.reason === entry.reason)
       );
+      const independentDnsServiceHint = dnsOnlyHardBlocks && independentServiceNamesWithDnsBlock.length > 0
+        ? ` Independent service updates (${independentServiceNamesWithDnsBlock.join(', ')}) can still be planned separately with services=${JSON.stringify(independentServiceNamesWithDnsBlock)} while DNS is resolved.`
+        : '';
       if (hardBlockRecovery) {
-        hint = hardBlockRecovery.hint;
-        if (dnsOnlyHardBlocks && hasIndependentActionsWithDnsBlock) {
-          hint += ' Independent service or secret changes can still be planned and applied separately with services or scope="secrets" while DNS is resolved.';
-        }
+        hint = hardBlockRecovery.hint + independentDnsServiceHint;
       } else if (connectBeforeApply.length > 0) {
         hint = connectionRecoveryHint(connectBeforeApply, {
           project: project.name,
@@ -1290,7 +1313,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ...(currentSpec && scope !== 'retained-cleanup' && scope !== 'secrets' ? environmentResourceWarnings(currentSpec, result.environmentName) : []),
           ],
           next,
-          ...(hardBlockRecovery?.agentInstruction ? { agentInstruction: hardBlockRecovery.agentInstruction }
+          ...(hardBlockRecovery?.agentInstruction ? {
+            agentInstruction: independentDnsServiceHint
+              ? {
+                  ...hardBlockRecovery.agentInstruction,
+                  message: `${hardBlockRecovery.agentInstruction.message}${independentDnsServiceHint}`,
+                }
+              : hardBlockRecovery.agentInstruction,
+          }
             : result.inputRequired.length > 0
             ? {
               agentInstruction: {

@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
@@ -122,7 +121,8 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
       },
     ]);
     expect(plan.hint).toContain(dnsReason);
-    expect(plan.hint).toMatch(/services|scope="secrets"/);
+    expect(plan.hint).toContain('services=["web"]');
+    expect(plan.agentInstruction?.message).toContain('services=["web"]');
     expect(plan.next).toEqual(['hv_spec', 'hv_connections', 'hv_plan']);
 
     // Applying the full saved plan still fails closed with the persisted DNS prerequisite block.
@@ -216,14 +216,40 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
     vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
     const mixedHard = await hardReg.execute('hv_plan', { project: hardProj.name, env: 'staging' });
     expect(mixedHard.ok).toBe(true);
-    expect(mixedHard.hint).not.toMatch(/scope="secrets"/);
+    expect(mixedHard.hint).not.toContain('services=["web"]');
 
-    // No independent pending actions: omit services/secrets bypass hint.
+    // No independent pending actions: omit services bypass hint.
     const { registry: dnsOnlyReg, project: dnsOnlyProj } = setup([actions[1]!]);
     vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
     const dnsOnly = await dnsOnlyReg.execute('hv_plan', { project: dnsOnlyProj.name, env: 'staging' });
     expect(dnsOnly.ok).toBe(true);
-    expect(dnsOnly.hint).not.toMatch(/scope="secrets"/);
+    expect(dnsOnly.hint).not.toContain('services=');
+
+    // DNS-dependent action (e.g. email verification depending on DNS) is not treated as independent.
+    const dependentActions: PlanAction[] = [
+      {
+        id: 'email:cloudflare:dns',
+        type: 'update',
+        resource: { kind: 'domain', name: 'example.com', provider: 'cloudflare' },
+        verified: true,
+        reason: 'Sync SendGrid DNS records',
+        metadata: { operation: 'emailDnsSync' },
+      },
+      {
+        id: 'email:sendgrid:verify',
+        type: 'update',
+        resource: { kind: 'service', name: 'sendgrid-verify', provider: 'sendgrid' },
+        verified: true,
+        reason: 'Verify SendGrid domain',
+        dependsOn: ['email:cloudflare:dns'],
+      },
+    ];
+    const { registry: depReg, project: depProj } = setup(dependentActions);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue(null);
+    vi.spyOn(dnsIntegrations, 'planEmailDns').mockResolvedValue({ blocked: [dnsReason] });
+    const depPlan = await depReg.execute('hv_plan', { project: depProj.name, env: 'staging' });
+    expect(depPlan.ok).toBe(true);
+    expect(depPlan.hint).not.toContain('services=');
   });
 
   it('enforces persisted dnsBlockers even on full plans with migration actions and persists ready hosted mutations alongside email DNS blocks', async () => {
@@ -291,5 +317,39 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
     const apply = await registry.execute('hv_apply', { project: project.name, planId: data.planId });
     expect(apply.ok).toBe(false);
     expect(apply.error?.code).toBe('VALIDATION');
+    expect((apply.error?.details as Record<string, any>).blocked).toEqual([
+      {
+        category: 'prerequisite',
+        provider: 'dns',
+        reason: emailReason,
+        actionIds: ['email:cloudflare:dns'],
+      },
+    ]);
+  });
+
+  it('invalidates the saved plan if persisting dnsBlockers fails so hv_apply cannot execute it', async () => {
+    const dnsReason = 'Choose the DNS provider and exact zone in environment.dns.';
+    const actions: PlanAction[] = [
+      {
+        id: 'service:web',
+        type: 'update',
+        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        verified: true,
+        reason: 'Update web service',
+      },
+    ];
+    const { registry, project, run, ctx } = setup(actions);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
+    vi.spyOn(ctx.repos.runs, 'updatePlanReview').mockImplementation(() => {
+      throw new Error('ENOSPC: disk full');
+    });
+
+    const plan = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
+    expect(plan.ok).toBe(false);
+    expect(plan.error?.code).toBe('INTERNAL');
+    expect(ctx.repos.runs.findById(run.id)?.status).toBe('cancelled');
+
+    const apply = await registry.execute('hv_apply', { project: project.name, planId: run.id });
+    expect(apply.ok).toBe(false);
   });
 });

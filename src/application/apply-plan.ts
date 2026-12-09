@@ -1000,6 +1000,9 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };
   }
+  if (loaded.document.dnsBlockers?.length) {
+    return { kind: 'blocked', applyBlocked: loaded.document.dnsBlockers };
+  }
 
   const envSpec = spec.environments[envName];
   if (planScope === 'repository' || !envSpec) {
