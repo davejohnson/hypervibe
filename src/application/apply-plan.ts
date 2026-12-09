@@ -1000,6 +1000,9 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };
   }
+  if (loaded.document.dnsBlockers?.length) {
+    return { kind: 'blocked', applyBlocked: loaded.document.dnsBlockers };
+  }
 
   const envSpec = spec.environments[envName];
   if (planScope === 'repository' || !envSpec) {
@@ -1141,7 +1144,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const selectedCi = resolveDevOpsSelection(spec)?.ci;
   const credentialConnectionProvider = selectedCi
     ? devOpsProviderRegistry.ciProvider(selectedCi.provider)?.connectionProvider : undefined;
-  const blocked = secretsOnly
+  const preflightBlocked = secretsOnly
     ? planService.providerPreflight([envSpec.hosting.provider])
     : retainedCleanupOnly
     ? planService.providerPreflight([
@@ -1166,6 +1169,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
         ...planService.projectPreflight(projectForPreflight, spec, envName),
         ...planService.providerPreflight(cleanupProviders),
       ];
+  const blocked = [
+    ...preflightBlocked,
+    ...(loaded.document.dnsBlockers ?? []),
+  ];
   const { hardBlocked, actionScopedBlocked } = splitActionScopedConnectionBlocks(blocked, loaded.document.actions, {
     project: projectForPreflight.name, repositoryUrl: projectForPreflight.gitRemoteUrl,
   });

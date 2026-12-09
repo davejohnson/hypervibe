@@ -433,10 +433,18 @@ export class RunRepository {
   }
 
   /** Preserve other plan fields, including frozen inputs, when the command finishes its review. */
-  updatePlanReview(id: string, review: { actions?: PlanAction[]; reviewBlockers: string[] }): void {
+  updatePlanReview(id: string, review: {
+    actions?: PlanAction[];
+    reviewBlockers: string[];
+    dnsBlockers?: Array<{ category: 'prerequisite'; provider: string; reason: string; actionIds?: string[] }>;
+  }): void {
     getDb().transaction(() => {
       const run = this.findById(id);
-      if (run && isSavedPlan(run)) this.updatePlan(id, { ...run.plan, ...review });
+      if (run && isSavedPlan(run)) {
+        this.updatePlan(id, { ...run.plan, ...review });
+      } else if (review.dnsBlockers?.length) {
+        throw new Error(`Saved plan ${id} could not be updated with DNS blockers.`);
+      }
     }).immediate();
   }
 
