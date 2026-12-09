@@ -610,12 +610,15 @@ describe('hosting DNS saved-plan boundary', () => {
       dnsRecords: [{ name: 'app.example.com', type: 'DNS_RECORD_TYPE_CNAME', value: 'web.up.railway.app.', purpose: 'DNS_RECORD_PURPOSE_TRAFFIC_ROUTE' }],
     };
     const env = f.ctx.repos.environments.findById(f.environment.id)!;
+    const webService = f.ctx.repos.services.create({ projectId: f.project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
     const diff = diffEnvironment({
       spec: legacySpec,
       envName: 'production',
       observed: f.observed,
       local: {
-        services: [{ name: 'web', externalId: 'rs-1', buildConfig: {}, envVarSpec: {} }],
+        projectExists: true,
+        environmentExists: true,
+        services: [webService],
         components: [],
         bindings: parseHostingBindings(env),
       },
