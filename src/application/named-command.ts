@@ -6,6 +6,7 @@ import { ProjectSpecRepository } from '../adapters/db/repositories/spec.reposito
 import { readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { environmentKey, environmentName, type EnvironmentNames } from '../domain/spec/environment-names.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { CommandContext } from './context.js';
 import { HvError, type CommandEnvelope } from './results.js';
 
@@ -19,7 +20,7 @@ function commandNames(ctx: CommandContext, requested: string[], projectRef?: str
   const checkout = file && (project ? project.name === file.spec.project : (!projectRef || projectRef === file.spec.project)) ? file : undefined;
   const stored = project ? new ProjectSpecRepository().findLatest(project.id)?.document : undefined;
   const recorded = stored && typeof stored === 'object' && Object.hasOwn(stored, 'environmentNames')
-    ? projectSpecSchema.parse(stored).environmentNames : undefined;
+    ? projectSpecSchema.parse(stripRetiredSpecFields(stored).document).environmentNames : undefined;
   if (checkout && stored && !isDeepStrictEqual(checkout.spec.environmentNames, recorded)) {
     throw new HvError('VALIDATION', 'This checkout and the recorded revision use different environment names. Read hv_spec in the intended checkout before selecting an environment.');
   }

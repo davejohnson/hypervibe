@@ -1020,13 +1020,14 @@ export class PlanService {
     for (const action of actions.filter(candidate => candidate.metadata?.blockedReason)) {
       blocked.push({ provider: spec.hosting.provider, policy: 'hard', reason: action.reason });
     }
+    const allWarnings = [...(specResult.warnings ?? []), ...warnings];
     const document: PlanRunDocument = { kind: 'hv_plan', scope, environmentName, specRevision: specResult.revision,
-      observedFingerprint: null, actions, warnings };
+      observedFingerprint: null, actions, warnings: allWarnings };
     const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
       plan: document as unknown as Record<string, unknown> });
     this.runRepo.updateStatus(run.id, 'succeeded');
     return { planRunId: run.id, scope, specRevision: specResult.revision, specSource: specResult.source ?? { kind: 'local' },
-      environmentName, verified: !blocked.length, observed, actions, unmanaged: [], warnings, inputRequired: [], blocked };
+      environmentName, verified: !blocked.length, observed, actions, unmanaged: [], warnings: allWarnings, inputRequired: [], blocked };
   }
 
   /**
@@ -1144,9 +1145,12 @@ export class PlanService {
       };
     }
 
-    const specWarnings = specResult.adopted && specResult.source?.kind === 'repo'
-      ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
-      : [];
+    const specWarnings = [
+      ...(specResult.adopted && specResult.source?.kind === 'repo'
+        ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
+        : []),
+      ...(specResult.warnings ?? []),
+    ];
     const blocked = [...this.projectPreflight(projectForPlan, specResult.spec, environmentName), ...github.blocked];
     const document: PlanRunDocument = {
       kind: 'hv_plan',
@@ -1579,9 +1583,12 @@ export class PlanService {
       };
     }
 
-    const specWarnings = specResult.adopted && specResult.source?.kind === 'repo'
-      ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
-      : [];
+    const specWarnings = [
+      ...(specResult.adopted && specResult.source?.kind === 'repo'
+        ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
+        : []),
+      ...(specResult.warnings ?? []),
+    ];
     const warnings = Array.from(new Set([
       ...specWarnings,
       ...observeWarnings,
@@ -1687,8 +1694,9 @@ export class PlanService {
       return { error: 'Both declared reCAPTCHA runtime slots must be eligible for private installation.' };
     }
     warnings.push('This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.');
+    const secretWarnings = [...(specResult.warnings ?? []), ...warnings];
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,
-      observedFingerprint: evidence.fingerprint, actions, warnings,
+      observedFingerprint: evidence.fingerprint, actions, warnings: secretWarnings,
       overrides: { delegatedSecretKeys: keys, ...(privatePair
         ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values }) }
         : { delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) }) } };
@@ -1696,7 +1704,7 @@ export class PlanService {
     this.runRepo.updateStatus(run.id, 'succeeded');
     return { planRunId: run.id, scope: 'secrets', specRevision: specResult.revision,
       specSource: specResult.source ?? { kind: 'local' }, environmentName, verified: true,
-      observed, actions, unmanaged: [], warnings, inputRequired: [], blocked: [] };
+      observed, actions, unmanaged: [], warnings: secretWarnings, inputRequired: [], blocked: [] };
   }
 
   async plan(
@@ -1800,7 +1808,7 @@ export class PlanService {
         return { error: 'API policy is an isolated plan stage; remove deploy overrides and re-run hv_plan.' };
       }
       const actions = [apiPolicy.action];
-      const warnings = ['API routes and compatibility tests remain application-owned. Recording this policy does not deploy code or retire a route.'];
+      const warnings = [...(specResult.warnings ?? []), 'API routes and compatibility tests remain application-owned. Recording this policy does not deploy code or retire a route.'];
       const document: PlanRunDocument = { kind: 'hv_plan', scope: 'api-policy', environmentName, specRevision: specResult.revision,
         observedFingerprint: null, actions, unmanaged: [], warnings };
       const record = policyEnvironment ?? this.envRepo.create({ projectId: project.id, name: environmentName });
@@ -1985,9 +1993,12 @@ export class PlanService {
       };
     }
 
-    const specWarnings = specResult.adopted && specResult.source?.kind === 'repo'
-      ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
-      : [];
+    const specWarnings = [
+      ...(specResult.adopted && specResult.source?.kind === 'repo'
+        ? [`${specResult.source.path} changed outside hypervibe; recorded as revision ${specResult.revision}.`]
+        : []),
+      ...(specResult.warnings ?? []),
+    ];
 
     const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
     const sharedProjectBinding = this.sharedProjectBindingForEnvironment(

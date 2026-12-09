@@ -4,6 +4,7 @@ import { releaseSource } from '../domain/services/github-release-source.js';
 import { isManualNativeDeploy, resolveGitDeploySource } from '../domain/services/deploy-source.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { productionSource } from '../lib/production-source.js';
 import { readOriginBranch, readPublishedSetup, verifyProductionCheckout } from './production-git.js';
@@ -51,6 +52,6 @@ export async function readNativeReleaseSource(project: Project, spec: ProjectSpe
   const text = await github.getFileContent(owner, repo, '.hypervibe/spec.json', defaultSha);
   let published: unknown;
   try { published = JSON.parse(text ?? 'null'); } catch { /* Unknown policy blocks the release. */ }
-  checkPublished(projectSpecSchema.safeParse(published).data);
+  checkPublished(projectSpecSchema.safeParse(stripRetiredSpecFields(published).document).data);
   return { ...source, commitSha: source.branch === repository.default_branch ? defaultSha : await head(source.branch) };
 }
