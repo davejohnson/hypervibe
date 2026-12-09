@@ -189,7 +189,7 @@ describe('structured CommandEnvelope resolutions', () => {
       blocked: [],
     };
 
-    // 1. Removed push-deploy notice triggers removedPushDeployResolutions.
+    // 1. Removed push-deploy notice in workflow action reason (as produced by managed CI planner) triggers removedPushDeployResolutions.
     const notice = removedPushDeployNotice(
       'on:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n',
       'on:\n  workflow_dispatch:\n',
@@ -199,7 +199,16 @@ describe('structured CommandEnvelope resolutions', () => {
     vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue(null);
     vi.spyOn(PlanService.prototype, 'plan').mockResolvedValueOnce({
       ...basePlan,
-      warnings: [notice],
+      actions: [
+        ...basePlan.actions,
+        {
+          id: 'ci:github-actions:staging:deploy-branch',
+          type: 'update',
+          resource: { kind: 'ci', name: '.github/workflows/deploy-railway-staging.yml', provider: 'github' },
+          verified: true,
+          reason: `Update workflow. ${notice}`,
+        },
+      ],
     });
     const pushRes = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
     expect(pushRes.ok).toBe(true);
@@ -207,15 +216,40 @@ describe('structured CommandEnvelope resolutions', () => {
     expect(pushRes.resolutions?.options[0]?.specPatch).toEqual({
       environments: { staging: { deploy: { autoDeploy: true } } },
     });
+    expect(pushRes.resolutions?.options[0]?.command).toBe('hv_spec project="resolutions-tool-app"');
 
-    // 2. Missing delegated input triggers missingDelegatedInputResolutions, unless hard-blocked.
+    // 2. Missing delegated input triggers missingDelegatedInputResolutions; only consistent liveAcceptable keys get acceptLiveSecrets.
     vi.spyOn(PlanService.prototype, 'plan').mockResolvedValueOnce({
       ...basePlan,
-      inputRequired: [{ key: 'STRIPE_KEY', principal: 'user', reason: 'Missing STRIPE_KEY' }],
+      actions: [
+        ...basePlan.actions,
+        {
+          id: 'secret:STRIPE_KEY',
+          type: 'update',
+          resource: { kind: 'secret', name: 'STRIPE_KEY', provider: 'railway' },
+          verified: true,
+          reason: 'Live delegated secret STRIPE_KEY has not been accepted for user',
+          metadata: { inputRequired: true, liveAcceptable: true },
+        },
+        {
+          id: 'secret:INCONSISTENT_KEY',
+          type: 'update',
+          resource: { kind: 'secret', name: 'INCONSISTENT_KEY', provider: 'railway' },
+          verified: true,
+          reason: 'Live delegated secret INCONSISTENT_KEY has not been accepted for user',
+          metadata: { inputRequired: true },
+        },
+      ],
+      inputRequired: [
+        { key: 'STRIPE_KEY', principal: 'user', reason: 'Live delegated secret STRIPE_KEY has not been accepted for user' },
+        { key: 'INCONSISTENT_KEY', principal: 'user', reason: 'Live delegated secret INCONSISTENT_KEY has not been accepted for user' },
+      ],
     });
     const inputRes = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
     expect(inputRes.ok).toBe(true);
     expect(inputRes.resolutions?.kind).toBe('missing_input');
+    const acceptOpt = inputRes.resolutions?.options.find((o) => o.command?.includes('acceptLiveSecrets'));
+    expect(acceptOpt?.command).toBe('hv_plan project="resolutions-tool-app" env="staging" acceptLiveSecrets=["STRIPE_KEY"]');
 
     vi.spyOn(PlanService.prototype, 'plan').mockResolvedValueOnce({
       ...basePlan,
@@ -226,17 +260,29 @@ describe('structured CommandEnvelope resolutions', () => {
     expect(hardBlockedRes.ok).toBe(true);
     expect(hardBlockedRes.resolutions).toBeUndefined();
 
-    // 3. DNS planning block attaches dnsPlanBlockResolutions with pending service names.
-    vi.spyOn(PlanService.prototype, 'plan').mockResolvedValueOnce(basePlan);
+    // 3. DNS planning block attaches dnsPlanBlockResolutions excluding removed/destroyed services.
+    vi.spyOn(PlanService.prototype, 'plan').mockResolvedValueOnce({
+      ...basePlan,
+      actions: [
+        ...basePlan.actions,
+        {
+          id: 'service:removed-worker',
+          type: 'destroy',
+          resource: { kind: 'service', name: 'removed-worker', provider: 'railway' },
+          verified: true,
+          reason: 'Remove deleted worker service',
+        },
+      ],
+    });
     vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValueOnce({
       blocked: ['Choose the DNS provider and exact zone in environment.dns.'],
     });
     const dnsRes = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
-    expect(dnsRes.ok).toBe(false);
+    expect(dnsRes.ok).toBe(true);
     expect(dnsRes.resolutions?.kind).toBe('missing_input');
     expect(dnsRes.resolutions?.options.map((o) => o.command)).toEqual([
-      'hv_spec',
-      'hv_plan env="staging" services=["web"]',
+      'hv_spec project="resolutions-tool-app"',
+      'hv_plan project="resolutions-tool-app" env="staging" services=["web"]',
     ]);
   });
 });

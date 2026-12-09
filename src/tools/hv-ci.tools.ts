@@ -305,7 +305,10 @@ function ciStatusOptionWarnings(
   });
 }
 
-function throwOnAppliedContractMismatch(mismatch: ManagedCiAppliedContractMismatch | null): void {
+function throwOnAppliedContractMismatch(
+  mismatch: ManagedCiAppliedContractMismatch | null,
+  projectName?: string
+): void {
   if (!mismatch) return;
   const appliedLabel = mismatch.appliedHash ? mismatch.appliedHash.slice(0, 12) : 'missing';
   const desiredLabel = mismatch.desiredHash.slice(0, 12);
@@ -316,7 +319,10 @@ function throwOnAppliedContractMismatch(mismatch: ManagedCiAppliedContractMismat
       details: mismatch,
       hint: `Run hv_plan and hv_apply for ${mismatch.environment} to reconcile the environment and update the applied deployment contract, then retry hv_ci_trigger.`,
       next: ['hv_plan', 'hv_apply', 'hv_ci_trigger'],
-      resolutions: appliedContractMismatchResolutions(mismatch.environment, { includeRollbackOption: true }),
+      resolutions: appliedContractMismatchResolutions(mismatch.environment, {
+        project: projectName,
+        includeRollbackOption: true,
+      }),
     }
   );
 }
@@ -638,7 +644,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
               ref: selectedRef,
               targetCommit: source?.commit ?? sha,
               inputs: preparedInputs,
-            }));
+            }), project.name);
           }
         }
         const run = await canonical.ci.dispatch(canonical.repository, {
@@ -698,7 +704,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
           ref: selectedRef,
           targetCommit: source?.commit,
           inputs: preparedInputs,
-        }));
+        }), project.name);
       }
       await adapter.triggerWorkflow(owner, repo, selectedDefinition, selectedRef, preparedInputs);
       ctx.repos.audit.create({

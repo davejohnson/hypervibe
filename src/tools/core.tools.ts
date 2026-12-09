@@ -1003,8 +1003,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
             : planned.warnings),
         ];
-        const engineResolutions = engineWarnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+        const engineResolutions = (
+          engineWarnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+          || planned.actions.some((action) => /pushing code will no longer deploy to/i.test(action.reason))
+        )
           ? removedPushDeployResolutions(planned.environmentName, planned.planRunId, {
+            project: project.name,
             hasPromoteFrom: Boolean(desired?.deploy?.promoteFrom),
             confirmActions: planned.confirmActions,
           })
@@ -1289,20 +1293,38 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : ['hv_apply'];
       }
 
-      const planResolutions = !hardBlockRecovery && connectBeforeApply.length === 0
+      const hasRemovedPushDeployNotice = result.warnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+        || result.actions.some((action) => /pushing code will no longer deploy to/i.test(action.reason));
+      const acceptableLiveSecretKeys = result.actions
+        .filter((action) =>
+          action.resource.kind === 'secret'
+          && action.metadata?.inputRequired === true
+          && action.metadata?.liveAcceptable === true
+        )
+        .map((action) => action.resource.name);
+      const planResolutions = dnsOnlyHardBlocks
+        ? dnsPlanBlockResolutions(
+          result.environmentName,
+          dnsBlockers.map((entry) => entry.reason),
+          {
+            project: project.name,
+            serviceNames: independentServiceNamesWithDnsBlock,
+          }
+        )
+        : !hardBlockRecovery && connectBeforeApply.length === 0
         ? result.inputRequired.length > 0
           ? missingDelegatedInputResolutions(
             result.environmentName,
             result.inputRequired.map((entry) => entry.key),
             {
+              project: project.name,
               credentialRequestInput: credentialRequest?.input,
-              liveKeys: result.inputRequired
-                .filter(({ reason }) => /^Live delegated secret /.test(reason))
-                .map(({ key }) => key),
+              liveKeys: acceptableLiveSecretKeys,
             }
           )
-          : result.warnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+          : hasRemovedPushDeployNotice
             ? removedPushDeployResolutions(result.environmentName, result.planRunId, {
+              project: project.name,
               hasPromoteFrom: Boolean(plannedEnvironmentSpec?.deploy?.promoteFrom),
               confirmActions: confirmIds,
             })
@@ -1905,7 +1927,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             && delegatedSecrets.inputRequired.length === 0 && delegatedSecrets.blockers.length === 0
             && deployStrategy === 'branch' && deployTrigger === 'ci'
             && !ciNeedsSync && !ciDeploy.error && appliedContractState === 'needs-sync'
-            ? { resolutions: appliedContractMismatchResolutions(envName) }
+            ? { resolutions: appliedContractMismatchResolutions(envName, { project: project.name }) }
             : {}),
         }
       );

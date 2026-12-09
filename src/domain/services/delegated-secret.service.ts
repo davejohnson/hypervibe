@@ -823,6 +823,7 @@ export function planDelegatedSecrets(params: {
         principal: slot.principal,
         inputProvided: false,
         inputRequired: true,
+        ...(live.state === 'consistent' && live.hash ? { liveAcceptable: true } : {}),
         driftPolicy: slot.driftPolicy,
         services: serviceNames,
       },

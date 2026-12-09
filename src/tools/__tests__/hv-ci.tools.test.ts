@@ -639,8 +639,8 @@ describe('hv_ci_trigger', () => {
     expect(res.resolutions).toMatchObject({
       kind: 'policy',
       options: [
-        expect.objectContaining({ command: 'hv_plan env="production"' }),
-        expect.objectContaining({ command: 'hv_rollback env="production"' }),
+        expect.objectContaining({ command: `hv_plan project=${JSON.stringify(project.name)} env="production"` }),
+        expect.objectContaining({ command: `hv_rollback project=${JSON.stringify(project.name)} env="production"` }),
       ],
     });
     expect(trigger).not.toHaveBeenCalled();
