@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
-import { projectSpecSchema } from '../domain/spec/spec.schema.js';
+import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { ProductionSource } from '../lib/production-source.js';
 import { HvError } from './results.js';
@@ -51,12 +51,21 @@ export async function readPublishedSetup(root: string) {
   return { defaultCommit, defaultBranch, spec: parsed.data };
 }
 
+export async function readSpecAtCommit(root: string, commit: string): Promise<ProjectSpec | undefined> {
+  const config = await git(root, ['show', `${commit}:.hypervibe/spec.json`]);
+  if (!config.ok) return undefined;
+  let document: unknown;
+  try { document = JSON.parse(config.out); } catch { return undefined; }
+  const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(document).document);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
   { published, localBindingExport, ownWrites, teardownTarget, moveHint }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localBindingExport?: (commit: string) => boolean;
     /** Files this command, or the command that started it, wrote itself after the checkout was found published and clean. Workflows are never among them. */
     ownWrites?: (admitted: { repository: string; commit: string }) => { bindings?: boolean; spec?: boolean };
     /** For teardown, unpublished edits limited to other environments may wait for one combined cleanup PR if the target itself matches origin. */
-    teardownTarget?: { specUnchanged: () => boolean; bindingsUnchanged: (commit: string) => boolean };
+    teardownTarget?: { specUnchanged: (commit: string) => boolean | Promise<boolean>; bindingsUnchanged: (commit: string) => boolean };
     /** Say how a move continues, when the only unpublished file is the one a move writes. */
     moveHint?: boolean } = {}): Promise<ProductionSource> {
   const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
@@ -96,7 +105,7 @@ export async function verifyProductionCheckout(root: string, project: string, en
       git(root, ['status', '--porcelain', '--untracked-files=all', '--', `.github/workflows/hypervibe-release-${environment}.yml`, `.github/workflows/deploy-${provider}-${slug}.yml`]),
     ]);
     targetUnchanged = specStatus.ok && bindingsStatus.ok && workflowStatus.ok && !workflowStatus.out
-      && (!specStatus.out || teardownTarget.specUnchanged())
+      && (!specStatus.out || await teardownTarget.specUnchanged(commit))
       && (!bindingsStatus.out || teardownTarget.bindingsUnchanged(commit));
   }
   if (!changes.ok || changes.out && !targetUnchanged && !(changes.out === 'M .hypervibe/bindings.json' && localBindingExport?.(commit)) && !changes.out.split('\n').every(written)) {

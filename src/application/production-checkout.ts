@@ -1,7 +1,7 @@
 import { commandEnvironment } from './command-environment.js';
 import path from 'node:path';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
-import { readPublishedSetup, verifyProductionCheckout } from './production-git.js';
+import { readPublishedSetup, readSpecAtCommit, verifyProductionCheckout } from './production-git.js';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
@@ -192,7 +192,10 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
         ? { bindings: true, spec: true }
         : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
       const teardownTarget = isTeardown ? {
-        specUnchanged: () => teardownSpecUnchanged(file?.spec, published?.spec, environment),
+        specUnchanged: async (commit: string) => {
+          const committed = commit === published?.defaultCommit ? published.spec : await readSpecAtCommit(root, commit);
+          return teardownSpecUnchanged(file?.spec, committed, environment);
+        },
         bindingsUnchanged: (commit: string) => environmentBindingsUnchanged(root, name, environment, commit),
       } : undefined;
       const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localBindingExport: checkRelease ?? localHandoffExport, ownWrites, teardownTarget, moveHint: command === 'hv_apply' || command === 'hv_launch' });

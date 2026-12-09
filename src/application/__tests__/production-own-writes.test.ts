@@ -201,3 +201,78 @@ it('allows production teardown when only other environments changed locally and 
   git('add', '.'); git('commit', '-qm', 'unpushed local commit');
   expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toContain('origin/main');
 });
+
+it('compares sequential production teardown against the published release branch commit rather than the default branch', async () => {
+  const remote = path.join(directory, 'release-origin.git'), checkout = path.join(directory, 'release-app');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);
+  execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
+  const git = (...args: string[]) => execFileSync('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', ...args], { stdio: 'pipe' }).toString('utf8').trim();
+  git('remote', 'add', 'origin', remote);
+  const file = (name: string) => path.join(checkout, name);
+  mkdirSync(file('.hypervibe')); mkdirSync(file('.github/workflows'), { recursive: true });
+
+  const releaseSpec = {
+    version: 1, project: 'shop',
+    secrets: {
+      APP_KEY: { ownership: 'delegated', principal: 'owner', environments: ['staging-gcp', 'production-gcp'] },
+    },
+    environments: {
+      'staging-gcp': { production: false, hosting: { provider: 'cloudrun' }, services: { web: {} } },
+      'production-gcp': { hosting: { provider: 'cloudrun', region: 'us-central1' }, deploy: { branch: 'release' }, services: { web: {} } },
+    },
+  };
+  const baseBindings = {
+    version: 1, project: 'shop',
+    environments: {
+      'staging-gcp': { platformBindings: { provider: 'cloudrun', projectId: 'gcp-1' } },
+      'production-gcp': { platformBindings: { provider: 'cloudrun', projectId: 'gcp-1' } },
+    },
+  };
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(releaseSpec, null, 2) + '\n');
+  writeFileSync(file('.hypervibe/bindings.json'), JSON.stringify(baseBindings, null, 2) + '\n');
+  writeFileSync(file('.github/workflows/hypervibe-release-production-gcp.yml'), 'name: production\n');
+  git('add', '.'); git('commit', '-qm', 'initial release');
+  git('checkout', '-qb', 'release');
+  git('push', '-q', 'origin', 'release');
+  const releaseCommit = git('rev-parse', 'HEAD');
+
+  // Advance main with a newer production-gcp setting that has not been merged to release yet.
+  git('checkout', '-q', 'main');
+  const mainSpec = {
+    ...releaseSpec,
+    environments: {
+      ...releaseSpec.environments,
+      'production-gcp': { hosting: { provider: 'cloudrun', region: 'us-east1' }, deploy: { branch: 'release' }, services: { web: {} } },
+    },
+  };
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(mainSpec, null, 2) + '\n');
+  git('add', '.'); git('commit', '-qm', 'advance main'); git('push', '-q', 'origin', 'main');
+
+  // Check out the published release commit and verify a clean checkout passes.
+  git('checkout', '-q', 'release');
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create({ name: 'shop', defaultPlatform: 'cloudrun', gitRemoteUrl: remote });
+  const check = (command: string, input: Record<string, unknown>) => runWithWorkspaceDirectories([checkout], () => checkedProductionSource(ctx, command, { project: project.id, ...input }));
+  const refused = (command: string, input: Record<string, unknown>) => check(command, input).then(() => 'admitted', error => (error as Error).message);
+
+  expect(await check('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toMatchObject({
+    environment: 'production-gcp', branch: 'release', commit: releaseCommit,
+  });
+
+  // Editing only staging locally on the release checkout must still admit production teardown.
+  const stagingEditedOnRelease = {
+    ...releaseSpec,
+    secrets: { APP_KEY: { ownership: 'delegated', principal: 'owner', environments: ['production-gcp'] } },
+    environments: {
+      'production-gcp': releaseSpec.environments['production-gcp'],
+    },
+  };
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(stagingEditedOnRelease, null, 2) + '\n');
+  expect(await check('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toMatchObject({
+    environment: 'production-gcp', branch: 'release', commit: releaseCommit,
+  });
+
+  // Editing production-gcp relative to origin/release must still be refused (even if it matches main).
+  writeFileSync(file('.hypervibe/spec.json'), JSON.stringify(mainSpec, null, 2) + '\n');
+  expect(await refused('hv_plan', { env: 'production-gcp', scope: 'teardown' })).toEqual(unpublished);
+});
