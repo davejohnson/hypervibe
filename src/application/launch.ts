@@ -47,6 +47,7 @@ import { connectAws } from './aws-connect.js';
 import { resolveAwsEngineContext } from './infrastructure-engine-aws.js';
 import { resolveAzureConnection } from './infrastructure-engine-azure.js';
 import { awsAccessCurrent } from '../adapters/providers/aws/aws-setup.client.js';
+import { federatedAwsOutboundAudiences } from '../domain/services/workload-identity-federation.js';
 import { azureCiSetupReady, azureMonitoringSetupReady } from '../adapters/providers/azure/azure-setup.client.js';
 import { cloudDomainProblem } from './cloud-domain.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -580,8 +581,9 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   if (!('blocked' in existing)) {
     const env = params.spec.environments[params.environmentName];
     const customDomains = !!env && environmentDomains(env).length > 0;
-    if (!env?.spendWarning && !customDomains) return undefined;
-    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, false, Boolean(env?.spendWarning), customDomains);
+    const outboundWebIdentity = !!env && Boolean(federatedAwsOutboundAudiences(params.spec, params.environmentName));
+    if (!env?.spendWarning && !customDomains && !outboundWebIdentity) return undefined;
+    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, false, Boolean(env?.spendWarning), customDomains, outboundWebIdentity);
     if (readiness === 'current') return undefined;
     if (typeof readiness === 'object') return { status: 'blocked', message: readiness.unknown };
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };

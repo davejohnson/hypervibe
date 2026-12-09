@@ -95,7 +95,10 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   try {
     verified = readVerifiedSecretScope(project.id, context.gcpProjectId);
     const environments = gcpSecretScopeEnvironments(ctx, project, spec, context.gcpProjectId, environmentName);
-    anyLimited = environments.some((environment) => Object.keys(gcpScopedSecrets(spec, environment.name)).length > 0);
+    anyLimited = environments.some((environment) =>
+      Object.keys(gcpScopedSecrets(spec, environment.name)).length > 0
+      || gcpScopedServices(spec, environment.name).length > 0
+    );
     if (!anyLimited && !verified && !getGcpProjectSetupContribution(project.id, context.gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION)) return inactive;
   } catch (error) {
     return { ...inactive, active: true, blocked: error instanceof Error ? error.message : String(error) };
@@ -104,8 +107,13 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   const problems = gcpSecretScopeProblems(spec, environmentName);
   if (problems.length) return stop(problems.join(' '));
   const limited = gcpScopedSecrets(spec, environmentName);
-  if (Object.keys(limited).length && Object.keys(context.runtimeSecretGrantOrigins ?? {}).length) {
-    return stop(`${environmentName} still has per-secret grants for the shared runtime identity from gcpRuntimeSecretGrants. Apply their removal before limiting a secret to named services: remove "services" from ${Object.keys(limited).join(', ')}, run hv_plan and hv_apply, then add it back.`);
+  const scopedServices = gcpScopedServices(spec, environmentName);
+  if ((Object.keys(limited).length || scopedServices.length) && Object.keys(context.runtimeSecretGrantOrigins ?? {}).length) {
+    const allScopedKeys = Object.entries(spec.secrets ?? {})
+      .filter(([, secret]) => secret.services && secret.environments.includes(environmentName))
+      .map(([key]) => key)
+      .sort();
+    return stop(`${environmentName} still has per-secret grants for the shared runtime identity from gcpRuntimeSecretGrants. Apply their removal before limiting a secret to named services: remove "services" from ${allScopedKeys.join(', ')}, run hv_plan and hv_apply, then add it back.`);
   }
   if (getGcpRuntimeIsolation(project.id, context.gcpProjectId, context.runtimeServiceAccountEmail)) {
     return stop('This Google Cloud project carries a migration copy restriction on the shared runtime identity. Secrets limited to named services cannot be combined with it yet.');

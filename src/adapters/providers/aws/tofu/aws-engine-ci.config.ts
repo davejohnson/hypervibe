@@ -13,8 +13,12 @@ export function addAwsCiConfiguration(input: AwsEngineInput, files: EngineConfig
   const express = (input.services ?? []).filter((service) => service.public);
   const services = [...(input.workers ?? []).filter((worker) => !worker.queueOnDemand), ...(input.services ?? []).filter((service) => !service.public)];
   const tasks = [...services, ...(input.workers ?? []).filter((worker) => worker.queueOnDemand), ...(input.jobs ?? [])];
-  // The roles a release hands back to ECS: the shared runtime role, and the own role of each service a limited secret names.
-  const passed = input.secretScopes && Object.keys(input.secretScopes).length ? awsTaskRoleArns(input, [...express, ...tasks])
+  // The roles a release hands back to ECS: the shared runtime role, and the own role of each service a limited secret or scoped federated OIDC credential names.
+  const hasScopedRoles = Boolean(
+    (input.secretScopes && Object.keys(input.secretScopes).length)
+    || Object.keys(input.outboundWebIdentity?.byService ?? {}).length
+  );
+  const passed = hasScopedRoles ? awsTaskRoleArns(input, [...express, ...tasks])
     : `arn:aws:iam::${input.accountId}:role/hypervibe/app/${input.prefix}-runtime`;
   const taskFamilies = tasks.map((task) => `arn:aws:ecs:${scope}:task-definition/${task.resourceName}:*`);
   const statements = [

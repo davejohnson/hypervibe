@@ -8,7 +8,9 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
 import { resolvePlanActionAuthority } from '../../plan/action-authority.js';
+import { orderActions } from '../../plan/converge.executor.js';
 import {
+  aiOidcVerifyJobId,
   applyGitHubDelegatedSecret,
   applyGitHubFederatedVariables,
   compileManagedGitHubFiles,
@@ -499,11 +501,41 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
     function stubGitHub(overrides: {
       repoSecrets?: string[];
       repoVars?: Record<string, string>;
+      varUpdatedAt?: string;
       failSecrets?: boolean;
       failVars?: boolean;
+      verifyRuns?: Array<{
+        id: number;
+        status?: string;
+        conclusion?: string | null;
+        event?: string;
+        head_branch?: string;
+        created_at?: string;
+        updated_at?: string;
+        jobs: Array<{
+          id: number;
+          name: string;
+          status: string;
+          conclusion: string | null;
+          started_at: string | null;
+          completed_at?: string | null;
+        }>;
+      }>;
+      delegatedBindings?: Array<{
+        name: string;
+        target: string;
+        principal: string;
+        valueHash: string;
+        actionId: string;
+        syncedAt: string;
+      }>;
     } = {}) {
       const secrets = new Set(overrides.repoSecrets ?? []);
-      const vars = new Map<string, string>(Object.entries(overrides.repoVars ?? {}));
+      let defaultUpdatedAt = overrides.varUpdatedAt ?? '2026-12-08T00:00:00Z';
+      const vars = new Map<string, { value: string; updated_at: string }>(
+        Object.entries(overrides.repoVars ?? {}).map(([k, v]) => [k, { value: v, updated_at: defaultUpdatedAt }])
+      );
+      const runs = overrides.verifyRuns ?? [];
       const adapter = {
         getFileContent: vi.fn(async () => null),
         listRepositorySecrets: vi.fn(async () => {
@@ -515,10 +547,11 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
         deleteEnvironmentSecret: vi.fn(async () => {}),
         getRepositoryVariable: vi.fn(async (_o: string, _r: string, name: string) => {
           if (overrides.failVars) throw new Error('HTTP 500 vars unavailable');
-          return vars.has(name) ? { name, value: vars.get(name)! } : null;
+          const entry = vars.get(name);
+          return entry ? { name, value: entry.value, updated_at: entry.updated_at } : null;
         }),
         setRepositoryVariable: vi.fn(async (_o: string, _r: string, name: string, value: string) => {
-          vars.set(name, value);
+          vars.set(name, { value, updated_at: defaultUpdatedAt });
         }),
         deleteRepositoryVariable: vi.fn(async (_o: string, _r: string, name: string) => {
           vars.delete(name);
@@ -526,6 +559,31 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
         getEnvironmentVariable: vi.fn(async () => null),
         setEnvironmentVariable: vi.fn(async () => {}),
         deleteEnvironmentVariable: vi.fn(async () => {}),
+        listWorkflowRuns: vi.fn(async () => ({
+          total_count: runs.length,
+          workflow_runs: runs.map((run) => ({
+            id: run.id,
+            status: run.status ?? 'completed',
+            conclusion: run.conclusion ?? 'success',
+            event: run.event ?? 'workflow_dispatch',
+            head_branch: run.head_branch ?? 'main',
+            created_at: run.created_at ?? '2026-12-08T01:00:00Z',
+            updated_at: run.updated_at ?? '2026-12-08T01:01:00Z',
+          })),
+        })),
+        getRepository: vi.fn(async () => ({ default_branch: 'main' })),
+        listWorkflowRunJobs: vi.fn(async (_o: string, _r: string, runId: number) => {
+          const match = runs.find((run) => run.id === runId);
+          return {
+            total_count: match?.jobs.length ?? 0,
+            jobs: (match?.jobs ?? []).map((job) => ({
+              ...job,
+              run_id: runId,
+              completed_at: job.completed_at ?? '2026-12-08T01:00:30Z',
+              html_url: `https://github.com/acme/demo/actions/runs/${runId}/job/${job.id}`,
+            })),
+          };
+        }),
       };
       vi.spyOn(githubOps, 'getGitHubAdapter').mockReturnValue({
         adapter: adapter as unknown as ReturnType<typeof githubOps.getGitHubAdapter> extends { adapter: infer A } ? A : never,
@@ -536,12 +594,20 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
         id: 'env_prod',
         projectId: 'proj_1',
         name: 'production',
-        platformBindings: {},
+        platformBindings: overrides.delegatedBindings
+          ? { github: { delegatedActionsBindings: overrides.delegatedBindings } }
+          : {},
         createdAt: new Date(),
         updatedAt: new Date(),
       } as ReturnType<EnvironmentRepository['findByProjectAndName']>);
       vi.spyOn(EnvironmentRepository.prototype, 'updatePlatformBindings').mockImplementation(() => undefined as never);
-      return { adapter, secrets, vars };
+      return {
+        adapter,
+        secrets,
+        vars,
+        runs,
+        setVarUpdatedAt: (iso: string) => { defaultUpdatedAt = iso; },
+      };
     }
 
     it('offers keyless OIDC setup first when OpenAI is needed but undeclared', async () => {
@@ -571,10 +637,20 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       expect(anthropicGuidance.claimsToTrust.join(' ')).toContain('environment in ["production"]');
     });
 
-    it('never asks for a static key when keyless is recorded, syncs variables, removes conflicting static secrets on confirm, and converges to noop', async () => {
-      const { adapter, secrets, vars } = stubGitHub({
+    it('never asks for a static key when keyless is recorded, syncs variables first while keeping keys intact, deletes keys only after passing verification, and converges to noop', async () => {
+      const { adapter, secrets, vars, runs } = stubGitHub({
         repoSecrets: ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN'],
         repoVars: { ANTHROPIC_WORKSPACE_ID: 'wrkspc_old_unused' },
+        varUpdatedAt: '2026-12-08T00:10:00Z',
+        // Also simulate OPENAI_API_KEY having been previously managed as a delegated GitHub secret.
+        delegatedBindings: [{
+          name: 'OPENAI_API_KEY',
+          target: 'repository',
+          principal: 'github:dave',
+          valueHash: 'sha256:old',
+          actionId: 'github:secret:repository:OPENAI_API_KEY',
+          syncedAt: '2026-12-07T00:00:00Z',
+        }],
       });
       const spec = baseProjectSpec({
         secrets: {
@@ -600,31 +676,19 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
         },
       });
 
-      const planned = await planGitHubInfrastructure({
+      // Phase 1: variables are not synced yet, so NO static secrets (not even formerly delegated ones) are deleted yet.
+      const phase1 = await planGitHubInfrastructure({
         project: fakeProject(),
         spec,
         environmentName: 'production',
       });
-      expect(planned.blocked).toEqual([]);
-      expect(planned.inputRequired).toEqual([]);
+      expect(phase1.blocked).toEqual([]);
+      expect(phase1.inputRequired).toEqual([]);
+      expect(phase1.actions.some((action) => action.type === 'destroy' && action.resource.kind === 'secret')).toBe(false);
+      expect(phase1.warnings.some((warning) => warning.includes('kept intact'))).toBe(true);
 
-      // Conflicting static secrets are surfaced with confirmation-gated destroy actions + warnings
-      const conflictDestroys = planned.actions.filter(
-        (action) => action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION
-      );
-      expect(conflictDestroys.map((action) => action.resource.name).sort()).toEqual([
-        'ANTHROPIC_API_KEY',
-        'ANTHROPIC_AUTH_TOKEN',
-        'OPENAI_API_KEY',
-      ]);
-      for (const action of conflictDestroys) {
-        expect(action.requiresConfirm).toBe(true);
-        expect(resolvePlanActionAuthority(action)?.capability).toBe('github.delegated-secret.sync');
-      }
-      expect(planned.warnings.some((warning) => warning.includes('overrides Anthropic workload identity federation'))).toBe(true);
-
-      // Variable sync actions for OpenAI and Anthropic
-      const varActions = planned.actions.filter(
+      // Apply variable sync for OpenAI and Anthropic.
+      const varActions = phase1.actions.filter(
         (action) => action.metadata?.operation === GITHUB_FEDERATED_VARIABLE_OPERATION
       );
       expect(varActions).toHaveLength(2);
@@ -640,16 +704,103 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
         expect(applied.success).toBe(true);
       }
 
-      // Non-secret variables written and unused optional ANTHROPIC_WORKSPACE_ID unset (never blanked)
-      expect(vars.get('OPENAI_IDENTITY_PROVIDER_ID')).toBe('wip_live_1');
-      expect(vars.get('OPENAI_SERVICE_ACCOUNT_ID')).toBe('sa_live_2');
-      expect(vars.get('OPENAI_WIF_AUDIENCE')).toBe('https://api.openai.com/v1');
-      expect(vars.get('ANTHROPIC_FEDERATION_RULE_ID')).toBe('fdrl_live_1');
-      expect(vars.get('ANTHROPIC_ORGANIZATION_ID')).toBe('11111111-1111-1111-1111-111111111111');
+      // Non-secret variables written and unused optional ANTHROPIC_WORKSPACE_ID unset (never blanked).
+      expect(vars.get('OPENAI_IDENTITY_PROVIDER_ID')?.value).toBe('wip_live_1');
+      expect(vars.get('OPENAI_SERVICE_ACCOUNT_ID')?.value).toBe('sa_live_2');
+      expect(vars.get('OPENAI_WIF_AUDIENCE')?.value).toBe('https://api.openai.com/v1');
+      expect(vars.get('ANTHROPIC_FEDERATION_RULE_ID')?.value).toBe('fdrl_live_1');
+      expect(vars.get('ANTHROPIC_ORGANIZATION_ID')?.value).toBe('11111111-1111-1111-1111-111111111111');
       expect(vars.has('ANTHROPIC_WORKSPACE_ID')).toBe(false);
       expect(adapter.deleteRepositoryVariable).toHaveBeenCalledWith('acme', 'demo', 'ANTHROPIC_WORKSPACE_ID');
 
-      // Apply confirmed conflicting secret deletions
+      // Phase 2a: stale run (started before varUpdatedAt), untrusted feature-branch run, and wrong-provider pass (OpenAI only) must NOT authorize deleting Anthropic.
+      runs.push({
+        id: 499,
+        head_branch: 'untrusted-branch',
+        event: 'workflow_dispatch',
+        created_at: '2026-12-08T01:30:00Z',
+        updated_at: '2026-12-08T01:31:00Z',
+        jobs: [
+          { id: 4991, name: 'verify_anthropic_repository', status: 'completed', conclusion: 'success', started_at: '2026-12-08T01:30:05Z' },
+        ],
+      });
+      runs.push({
+        id: 498,
+        head_branch: 'main',
+        event: 'push',
+        created_at: '2026-12-08T01:35:00Z',
+        updated_at: '2026-12-08T01:36:00Z',
+        jobs: [
+          { id: 4981, name: 'verify_anthropic_repository', status: 'completed', conclusion: 'success', started_at: '2026-12-08T01:35:05Z' },
+        ],
+      });
+      runs.push({
+        id: 500,
+        created_at: '2026-12-08T00:05:00Z',
+        updated_at: '2026-12-08T00:06:00Z',
+        jobs: [
+          { id: 5001, name: 'verify_anthropic_repository', status: 'completed', conclusion: 'success', started_at: '2026-12-08T00:05:10Z' },
+        ],
+      });
+      // Distinct environment names that normalize to the same slug must produce distinct verification job IDs.
+      expect(aiOidcVerifyJobId('openai', { scope: 'environment', environment: 'prod-1' }))
+        .not.toBe(aiOidcVerifyJobId('openai', { scope: 'environment', environment: 'prod_1' }));
+      runs.push({
+        id: 501,
+        created_at: '2026-12-08T01:00:00Z',
+        updated_at: '2026-12-08T01:01:00Z',
+        jobs: [
+          { id: 5011, name: 'verify_openai_repository', status: 'completed', conclusion: 'success', started_at: '2026-12-08T01:00:05Z' },
+          { id: 5012, name: 'verify_anthropic_repository', status: 'completed', conclusion: 'failure', started_at: '2026-12-08T01:00:05Z' },
+        ],
+      });
+      const partialVerifyPlan = await planGitHubInfrastructure({
+        project: fakeProject(),
+        spec,
+        environmentName: 'production',
+      });
+      const partialDestroys = partialVerifyPlan.actions.filter(
+        (action) => action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION
+      );
+      // Only OpenAI passed after varUpdatedAt; Anthropic keys remain protected.
+      expect(partialDestroys.map((action) => action.resource.name)).toEqual(['OPENAI_API_KEY']);
+
+      // Phase 2b: Anthropic verification also succeeds after varUpdatedAt.
+      runs.push({
+        id: 502,
+        created_at: '2026-12-08T02:00:00Z',
+        updated_at: '2026-12-08T02:01:00Z',
+        jobs: [
+          { id: 5021, name: 'verify_anthropic_repository', status: 'completed', conclusion: 'success', started_at: '2026-12-08T02:00:05Z' },
+        ],
+      });
+      const verifiedPlan = await planGitHubInfrastructure({
+        project: fakeProject(),
+        spec,
+        environmentName: 'production',
+      });
+      const conflictDestroys = verifiedPlan.actions.filter(
+        (action) => action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION
+      );
+      expect(conflictDestroys.map((action) => action.resource.name).sort()).toEqual([
+        'ANTHROPIC_API_KEY',
+        'ANTHROPIC_AUTH_TOKEN',
+        'OPENAI_API_KEY',
+      ]);
+      // Every conflict destroy depends on its corresponding variable sync action and orders strictly after it.
+      const ordered = orderActions(verifiedPlan.actions);
+      for (const action of conflictDestroys) {
+        expect(action.requiresConfirm).toBe(true);
+        expect(action.dependsOn).toHaveLength(1);
+        expect(resolvePlanActionAuthority(action)?.capability).toBe('github.delegated-secret.sync');
+        const varIndex = ordered.findIndex((item) => item.id === action.dependsOn![0]);
+        const destroyIndex = ordered.findIndex((item) => item.id === action.id);
+        expect(varIndex).toBeGreaterThanOrEqual(0);
+        expect(destroyIndex).toBeGreaterThan(varIndex);
+      }
+      expect(verifiedPlan.warnings.some((warning) => warning.includes('overrides Anthropic workload identity federation'))).toBe(true);
+
+      // Apply confirmed conflicting secret deletions after verification passed.
       for (const destroyAction of conflictDestroys) {
         const res = await applyGitHubDelegatedSecret({
           project: fakeProject(),
@@ -661,7 +812,7 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       }
       expect(secrets.size).toBe(0);
 
-      // Re-plan converges cleanly to noop for federated variables with zero conflicts
+      // Re-plan converges cleanly to noop for federated variables with zero conflicts.
       const replanned = await planGitHubInfrastructure({
         project: fakeProject(),
         spec,
@@ -674,6 +825,78 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       expect(replanned.actions.some(
         (action) => action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION
       )).toBe(false);
+    });
+
+    it('keeps existing GitHub static secrets intact when variables are unsynced or OIDC verification fails, and deletes only after a passing verification run for the same provider and target', async () => {
+      const { secrets, vars } = stubGitHub({
+        repoSecrets: ['ANTHROPIC_API_KEY'],
+        repoVars: {
+          ANTHROPIC_FEDERATION_RULE_ID: 'fdrl_live_1',
+          ANTHROPIC_ORGANIZATION_ID: '11111111-1111-1111-1111-111111111111',
+        },
+        varUpdatedAt: '2026-12-08T00:00:00Z',
+        verifyRuns: [{
+          id: 701,
+          conclusion: 'failure',
+          jobs: [{
+            id: 901,
+            name: 'verify_anthropic_repository',
+            status: 'completed',
+            conclusion: 'failure',
+            started_at: '2026-12-08T01:00:05Z',
+          }],
+        }],
+      });
+
+      const spec = baseProjectSpec({
+        secrets: {
+          ANTHROPIC_API_KEY: {
+            ownership: 'federated',
+            provider: 'anthropic',
+            githubActions: { repository: true },
+            federation: {
+              federationRuleId: 'fdrl_live_1',
+              organizationId: '11111111-1111-1111-1111-111111111111',
+            },
+          },
+        },
+      });
+
+      const failedExchangePlan = await planGitHubInfrastructure({
+        project: fakeProject(),
+        spec,
+        environmentName: 'production',
+      });
+      expect(failedExchangePlan.actions.some(
+        (action) => action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION
+      )).toBe(false);
+      expect(secrets.has('ANTHROPIC_API_KEY')).toBe(true);
+      expect(vars.get('ANTHROPIC_FEDERATION_RULE_ID')?.value).toBe('fdrl_live_1');
+
+      // Direct apply of a conflict-secret destroy must also refuse when verification has not succeeded.
+      const blockedApply = await applyGitHubDelegatedSecret({
+        project: fakeProject(),
+        spec,
+        environmentName: 'production',
+        action: {
+          id: 'github:secret:repository:ANTHROPIC_API_KEY:federated-conflict-destroy',
+          type: 'destroy',
+          resource: { kind: 'secret', name: 'ANTHROPIC_API_KEY', provider: 'github' },
+          verified: true,
+          requiresConfirm: true,
+          reason: 'Remove conflicting GitHub Actions secret',
+          metadata: {
+            operation: GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+            repository: 'acme/demo',
+            targetScope: 'repository',
+            provider: 'anthropic',
+            slotKey: 'ANTHROPIC_API_KEY',
+          },
+        },
+      });
+      expect(blockedApply.success).toBe(false);
+      expect(blockedApply.status).toBe('blocked');
+      expect(secrets.has('ANTHROPIC_API_KEY')).toBe(true);
     });
 
     it('blocks honestly when GitHub secret or variable observation is unknown', async () => {

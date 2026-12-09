@@ -1,4 +1,5 @@
 import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
+import { federatedAwsOutboundAudiences } from '../../../domain/services/workload-identity-federation.js';
 import { awsRuntimeRoleArn, awsServiceRoleArn } from './tofu/aws-engine.identity.js';
 
 /**
@@ -17,10 +18,14 @@ export function awsSecretScopes(spec: Pick<ProjectSpec, 'secrets'>, environmentN
 
 /**
  * The role a workload's task definition must name (task and execution role alike): its own
- * when a limited secret names the service, otherwise the environment's shared runtime role.
- * `family` is the workload's ECS task family.
+ * when a limited secret or service-scoped federated OIDC credential names the service,
+ * otherwise the environment's shared runtime role. `family` is the workload's ECS task family.
  */
-export function awsWorkloadRoleArn(spec: Pick<ProjectSpec, 'secrets'>, environmentName: string, target: { accountId: string; prefix: string }, service: string, family: string): string {
-  const named = Object.values(awsSecretScopes(spec, environmentName) ?? {}).some((services) => services.includes(service));
-  return named ? awsServiceRoleArn(target.accountId, family) : awsRuntimeRoleArn(target);
+export function awsWorkloadRoleArn(spec: Pick<ProjectSpec, 'environments' | 'secrets'>, environmentName: string, target: { accountId: string; prefix: string }, service: string, family: string): string {
+  const namedBySecret = Object.values(awsSecretScopes(spec, environmentName) ?? {}).some((services) => services.includes(service));
+  const namedByFederated = Boolean(
+    spec.environments?.[environmentName]
+    && federatedAwsOutboundAudiences(spec, environmentName)?.byService[service]?.length
+  );
+  return (namedBySecret || namedByFederated) ? awsServiceRoleArn(target.accountId, family) : awsRuntimeRoleArn(target);
 }

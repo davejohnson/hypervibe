@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { buildEngineInput } from '../infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { gcpScopedServices, gcpSecretScopeDescriptor } from '../../domain/services/gcp-secret-scope.js';
 import { buildAwsEngineInput } from '../infrastructure-engine-aws.js';
 import { buildAwsConfiguration } from '../../adapters/providers/aws/tofu/aws-engine.config.js';
+import { awsWorkloadRoleArn } from '../../adapters/providers/aws/aws-secret-scope.js';
+import { appBoundaryDocument } from '../../adapters/providers/aws/aws-setup.client.js';
 import { buildAzureEngineInput } from '../infrastructure-engine-azure.js';
 import { buildAzureEnvironmentConfiguration } from '../../adapters/providers/azure/tofu/azure-engine.config.js';
 import { azureEntraOidcIssuer } from '../../adapters/providers/azure/azure-ops.client.js';
@@ -163,6 +166,27 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
           },
         }
       )).toThrow(/injected automatically by federated credential/i);
+
+      expect(() => multiCloudSpec(
+        {
+          ANTHROPIC_API_KEY: {
+            ownership: 'federated',
+            provider: 'anthropic',
+            environments: ['gcp'],
+            services: ['worker'],
+            federation: {
+              federationRuleId: 'fdrl_1',
+              organizationId: '11111111-1111-1111-1111-111111111111',
+            },
+          },
+        },
+        {
+          gcp: {
+            hosting: { provider: 'cloudrun', region: 'us-central1', gcpRuntimeSecretGrants: 'per-secret' },
+            services: { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } },
+          },
+        }
+      )).toThrow(/cannot be combined with gcpRuntimeSecretGrants/i);
     });
   });
 
@@ -264,13 +288,29 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
       });
       const config = buildAwsConfigFor(spec);
       const base = config.files['base.tf.json'] as {
-        resource: { aws_iam_role_policy: { runtime: { policy: string } } };
+        resource: { aws_iam_role_policy: Record<string, { policy: string }> };
       };
-      const policy = JSON.parse(base.resource.aws_iam_role_policy.runtime.policy) as {
+      const sharedPolicy = JSON.parse(base.resource.aws_iam_role_policy.runtime!.policy) as {
         Statement: Array<{ Sid?: string; Action?: unknown; Condition?: Record<string, Record<string, unknown>> }>;
       };
-      const wifStmt = policy.Statement.find((stmt) => stmt.Sid === 'OutboundWebIdentity');
-      expect(wifStmt).toEqual({
+      // Shared runtime role receives only the unscoped OpenAI audience (never worker-only Anthropic).
+      expect(sharedPolicy.Statement.find((stmt) => stmt.Sid === 'OutboundWebIdentity')).toEqual({
+        Sid: 'OutboundWebIdentity',
+        Effect: 'Allow',
+        Action: 'sts:GetWebIdentityToken',
+        Resource: '*',
+        Condition: {
+          'ForAllValues:StringEquals': {
+            'sts:IdentityTokenAudience': [OPENAI_WIF_DEFAULT_AUDIENCE],
+          },
+          NumericLessThanEquals: { 'sts:DurationSeconds': 900 },
+        },
+      });
+      // Worker gets its own role receiving both the shared OpenAI audience and worker-only Anthropic audience.
+      const workerPolicy = JSON.parse(base.resource.aws_iam_role_policy.service_worker!.policy) as {
+        Statement: Array<{ Sid?: string; Action?: unknown; Condition?: Record<string, Record<string, unknown>> }>;
+      };
+      expect(workerPolicy.Statement.find((stmt) => stmt.Sid === 'OutboundWebIdentity')).toEqual({
         Sid: 'OutboundWebIdentity',
         Effect: 'Allow',
         Action: 'sts:GetWebIdentityToken',
@@ -299,6 +339,167 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
         resource: { aws_iam_role_policy: { runtime: { policy: string } } };
       };
       expect(base.resource.aws_iam_role_policy.runtime.policy).not.toContain('GetWebIdentityToken');
+    });
+
+    it('isolates worker-only federated OIDC to a dedicated role and allows sts:GetWebIdentityToken in both role policy and permissions boundary', () => {
+      type IamStatement = { Effect?: string; Action?: string | string[]; Resource?: string | string[]; Condition?: Record<string, Record<string, unknown>> };
+      type IamPolicy = { Statement: IamStatement[] };
+      const policyAllowsWebIdentityToken = (policy: IamPolicy, audience: string, durationSeconds: number): boolean => {
+        const matches = (stmt: IamStatement): boolean => {
+          const actions = Array.isArray(stmt.Action) ? stmt.Action : stmt.Action ? [stmt.Action] : [];
+          if (!actions.includes('sts:GetWebIdentityToken') && !actions.includes('sts:*') && !actions.includes('*')) return false;
+          const resources = Array.isArray(stmt.Resource) ? stmt.Resource : stmt.Resource ? [stmt.Resource] : [];
+          if (!resources.includes('*')) return false;
+          const cond = stmt.Condition ?? {};
+          const audCond = cond['ForAllValues:StringEquals']?.['sts:IdentityTokenAudience'];
+          if (audCond !== undefined) {
+            const allowedAudiences = Array.isArray(audCond) ? audCond : [audCond];
+            if (!allowedAudiences.includes(audience)) return false;
+          }
+          const maxDur = cond.NumericLessThanEquals?.['sts:DurationSeconds'];
+          if (typeof maxDur === 'number' && durationSeconds > maxDur) return false;
+          return true;
+        };
+        const denied = policy.Statement.some((stmt) => stmt.Effect === 'Deny' && matches(stmt));
+        const allowed = policy.Statement.some((stmt) => stmt.Effect === 'Allow' && matches(stmt));
+        return allowed && !denied;
+      };
+
+      const spec = multiCloudSpec({
+        ANTHROPIC_API_KEY: {
+          ownership: 'federated',
+          provider: 'anthropic',
+          environments: ['aws'],
+          services: ['worker'],
+          federation: {
+            federationRuleId: 'fdrl_worker_only',
+            organizationId: '11111111-1111-1111-1111-111111111111',
+          },
+        },
+      });
+      const input = buildAwsEngineInput(
+        spec,
+        'aws',
+        {
+          connection: { accountId: '123456789012', region: 'us-east-1' },
+          prefix: 'hv-demo-aws',
+          parameterPath: '/hypervibe/env-aws/',
+          environment: { id: 'env-aws', platformBindings: {} },
+          shared: { clusterArn: '', placement: 'app' },
+          database: { name: 'app' },
+        } as Parameters<typeof buildAwsEngineInput>[2],
+        { secretKeys: [], image: '123456789012.dkr.ecr.us-east-1.amazonaws.com/hv-demo-aws:v1' }
+      );
+      const config = buildAwsConfiguration(input);
+      const base = config.files['base.tf.json'] as {
+        resource: {
+          aws_iam_role: Record<string, { name: string; permissions_boundary: string }>;
+          aws_iam_role_policy: Record<string, { policy: string }>;
+        };
+      };
+
+      // Worker gets its own IAM role while sibling web stays on the shared runtime role.
+      expect(base.resource.aws_iam_role.service_worker).toBeDefined();
+      expect(base.resource.aws_iam_role.service_worker!.name).toBe('hv-demo-aws-worker-rt');
+      expect(base.resource.aws_iam_role.runtime!.name).toBe('hv-demo-aws-runtime');
+
+      const boundary = appBoundaryDocument() as unknown as IamPolicy;
+      const workerPolicy = JSON.parse(base.resource.aws_iam_role_policy.service_worker!.policy) as IamPolicy;
+      const sharedPolicy = JSON.parse(base.resource.aws_iam_role_policy.runtime!.policy) as IamPolicy;
+
+      // Effective AWS IAM permission requires BOTH the role policy AND the permissions boundary to allow.
+      expect(
+        policyAllowsWebIdentityToken(workerPolicy, ANTHROPIC_WIF_DEFAULT_AUDIENCE, 300)
+        && policyAllowsWebIdentityToken(boundary, ANTHROPIC_WIF_DEFAULT_AUDIENCE, 300)
+      ).toBe(true);
+      // Sibling web service must NOT be able to mint an Anthropic token.
+      expect(policyAllowsWebIdentityToken(sharedPolicy, ANTHROPIC_WIF_DEFAULT_AUDIENCE, 300)).toBe(false);
+      // Duration above the 900s ceiling is blocked by both policies.
+      expect(policyAllowsWebIdentityToken(boundary, ANTHROPIC_WIF_DEFAULT_AUDIENCE, 3600)).toBe(false);
+
+      // Release/CI paths resolve and allow passing the worker's dedicated role ARN.
+      expect(awsWorkloadRoleArn(spec, 'aws', { accountId: '123456789012', prefix: 'hv-demo-aws' }, 'worker', 'hv-demo-aws-worker'))
+        .toBe('arn:aws:iam::123456789012:role/hypervibe/app/hv-demo-aws-worker-rt');
+      expect(awsWorkloadRoleArn(spec, 'aws', { accountId: '123456789012', prefix: 'hv-demo-aws' }, 'web', 'hv-demo-aws-web'))
+        .toBe('arn:aws:iam::123456789012:role/hypervibe/app/hv-demo-aws-runtime');
+      const ciConfig = buildAwsConfiguration({
+        ...input,
+        ci: { repository: 'acme/demo', branch: 'main', environmentName: 'aws' },
+      });
+      const ciFile = ciConfig.files['ci.tf.json'] as {
+        resource: { aws_iam_role_policy: { ci: { policy: string } } };
+      };
+      const ciStatements = (JSON.parse(ciFile.resource.aws_iam_role_policy.ci.policy) as IamPolicy).Statement;
+      const passRoles = ciStatements.find((stmt) => (stmt as { Sid?: string }).Sid === 'PassRuntimeRole');
+      expect(passRoles?.Resource).toContain('arn:aws:iam::123456789012:role/hypervibe/app/hv-demo-aws-worker-rt');
+      expect(passRoles?.Resource).toContain('arn:aws:iam::123456789012:role/hypervibe/app/hv-demo-aws-runtime');
+    });
+
+    it('isolates worker-only federated OIDC into dedicated runtime identities on GCP and Azure as well', () => {
+      const spec = multiCloudSpec({
+        ANTHROPIC_API_KEY: {
+          ownership: 'federated',
+          provider: 'anthropic',
+          environments: ['gcp', 'azure'],
+          services: ['worker'],
+          federation: {
+            federationRuleId: 'fdrl_worker_only',
+            organizationId: '11111111-1111-1111-1111-111111111111',
+            audience: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          },
+        },
+      });
+
+      // GCP: worker gets its own service account while sibling web stays on the shared runtime SA.
+      expect(gcpScopedServices(spec, 'gcp')).toEqual(['worker']);
+      const gcpDescriptor = gcpSecretScopeDescriptor({
+        spec,
+        gcpProjectId: 'demo-gcp-proj',
+        runtimeServiceAccountEmail: 'hv-runtime@demo-gcp-proj.iam.gserviceaccount.com',
+        environments: [{ name: 'gcp', boundWorkloads: ['web', 'worker'], applied: {} }],
+      });
+      expect(gcpDescriptor.identities.map((id) => `${id.environment}/${id.service}`)).toEqual(['gcp/worker']);
+      expect(gcpDescriptor.runtimeExcludedSecretIds).toEqual([]);
+
+      // Azure: worker gets its own User-Assigned Managed Identity while sibling web stays on runtime.
+      const azInput = buildAzureEngineInput(
+        spec,
+        'azure',
+        {
+          connection: {
+            tenantId: '22222222-2222-2222-2222-222222222222',
+            subscriptionId: '33333333-3333-3333-3333-333333333333',
+            resourceGroup: 'hv-demo',
+            location: 'eastus',
+            deployPrincipalId: '44444444-4444-4444-4444-444444444444',
+          },
+          prefix: 'hv-demo-az',
+          shared: {
+            prefix: 'hv-demo',
+            registryId: '/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/hv-demo/providers/Microsoft.ContainerRegistry/registries/hvdemo',
+            registryLoginServer: 'hvdemo.azurecr.io',
+            appsEnvironmentId: '/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/hv-demo/providers/Microsoft.App/managedEnvironments/hvdemo',
+          },
+          vault: {
+            id: '/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/hv-demo/providers/Microsoft.KeyVault/vaults/hvdemokv',
+            uri: 'https://hvdemokv.vault.azure.net/',
+          },
+          environment: { id: 'env-az', platformBindings: {} },
+        } as Parameters<typeof buildAzureEngineInput>[2],
+        { secretKeys: [], image: 'hvdemo.azurecr.io/app:v1' }
+      );
+      const azConfig = buildAzureEnvironmentConfiguration(azInput);
+      const azBase = azConfig.files['base.tf.json'] as {
+        resource: { azurerm_user_assigned_identity: Record<string, { name: string }> };
+      };
+      const azApps = azConfig.files['apps.tf.json'] as {
+        resource: { azurerm_container_app: Record<string, { identity: Array<{ identity_ids: string[] }> }> };
+      };
+      expect(azBase.resource.azurerm_user_assigned_identity.app_worker).toBeDefined();
+      expect(azApps.resource.azurerm_container_app.worker!.identity[0]!.identity_ids)
+        .toEqual(['${azurerm_user_assigned_identity.app_worker.id}']);
+      expect(azApps.resource.azurerm_container_app.web!.identity[0]!.identity_ids)
+        .toEqual(['${azurerm_user_assigned_identity.runtime.id}']);
     });
   });
 

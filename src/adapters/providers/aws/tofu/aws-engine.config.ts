@@ -252,11 +252,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
       },
     }] : []),
   ];
-  const sharedOutboundAudiences = input.outboundWebIdentity
-    ? (identity.scoped
-      ? input.outboundWebIdentity.shared
-      : [...new Set([...input.outboundWebIdentity.shared, ...Object.values(input.outboundWebIdentity.byService).flat()])].sort())
-    : [];
+  const sharedOutboundAudiences = input.outboundWebIdentity ? input.outboundWebIdentity.shared : [];
   const account = `${input.region}:${input.accountId}`;
   const runtimeRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${input.prefix}-runtime`;
   const jobs = input.jobs ?? [];

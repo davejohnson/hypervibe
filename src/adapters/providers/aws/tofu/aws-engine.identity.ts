@@ -35,14 +35,25 @@ export const awsServiceRoleName = (resourceName: string): string => `${resourceN
 export const awsServiceRoleArn = (accountId: string, resourceName: string): string => `arn:aws:iam::${accountId}:role/hypervibe/app/${awsServiceRoleName(resourceName)}`;
 
 /** Role ARNs CI or a scheduler may hand to ECS for these workloads: the shared role and each named service's own. */
-export function awsTaskRoleArns(input: Pick<AwsEngineInput, 'accountId' | 'prefix' | 'secretScopes'>, tasks: Array<Pick<AwsTaskInput, 'logicalName' | 'resourceName'>>): string[] {
-  const named = new Set(Object.values(input.secretScopes ?? {}).flat());
+export function awsTaskRoleArns(
+  input: Pick<AwsEngineInput, 'accountId' | 'prefix' | 'secretScopes' | 'outboundWebIdentity'>,
+  tasks: Array<Pick<AwsTaskInput, 'logicalName' | 'resourceName'>>
+): string[] {
+  const named = new Set([
+    ...Object.values(input.secretScopes ?? {}).flat(),
+    ...Object.keys(input.outboundWebIdentity?.byService ?? {}),
+  ]);
   return [...new Set(tasks.map((task) => named.has(task.logicalName) ? awsServiceRoleArn(input.accountId, task.resourceName) : awsRuntimeRoleArn(input)))].sort();
 }
 
 export function awsRuntimeIdentity(input: AwsEngineInput, runtimeSecretKeys: string[]): AwsRuntimeIdentity {
   const scopes = input.secretScopes ?? {};
-  if (!Object.keys(scopes).length) {
+  const outboundByService = input.outboundWebIdentity?.byService ?? {};
+  const named = new Set([
+    ...Object.values(scopes).flat(),
+    ...Object.keys(outboundByService),
+  ]);
+  if (!named.size) {
     return { scoped: false, roleKey: () => 'runtime', secretKeys: () => runtimeSecretKeys, controlKey: 'runtime', serviceRoles: [], sharedSecretKeys: runtimeSecretKeys };
   }
   const tasks: AwsTaskInput[] = [...(input.services ?? []), ...(input.workers ?? []), ...(input.jobs ?? [])];
@@ -55,7 +66,6 @@ export function awsRuntimeIdentity(input: AwsEngineInput, runtimeSecretKeys: str
       seen.set(value(task), task.logicalName);
     }
   }
-  const named = new Set(Object.values(scopes).flat());
   const keysFor = (logicalName: string) => runtimeSecretKeys.filter((key) => !scopes[key] || scopes[key]!.includes(logicalName));
   const serviceRoles = tasks.filter((task) => named.has(task.logicalName)).map((task) => ({
     task, key: `service_${awsKey(task.logicalName)}`, name: awsServiceRoleName(task.resourceName), arn: awsServiceRoleArn(input.accountId, task.resourceName), secretKeys: keysFor(task.logicalName),

@@ -91,6 +91,8 @@ export interface AzureEngineInput extends AzurePlacement {
    * own identity, and only those identities may read the secret. Omitted: every workload shares the runtime identity.
    */
   secretServices?: Record<string, string[]>;
+  /** Services that need their own managed identity (for example, service-scoped federated OIDC credentials). */
+  isolatedServices?: string[];
   /** Services that receive storage variables. Read only for a service with its own identity, which gets the storage role only when listed. */
   storageServices?: string[];
   /** Declared, present package token; only the build task can read it. */
@@ -392,7 +394,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   for (const key of scopes.keys()) {
     if (key === WAKER_SECRET_KEY || ['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)) throw new Error(`Secret ${key} cannot be limited to named services on Azure.`);
   }
-  const ownIdentity = new Set([...scopes.values()].flat());
+  const ownIdentity = new Set([...[...scopes.values()].flat(), ...(input.isolatedServices ?? [])]);
   const identityOf = (logicalName: string) => ownIdentity.has(logicalName) ? `app_${azureKey(logicalName)}` : 'runtime';
   /** The secrets one workload may read. The shared identity never reads a limited secret, whoever asks. */
   const secretsOf = (logicalName: string, scaleRule: boolean) => ownIdentity.has(logicalName)
