@@ -1,0 +1,118 @@
+{
+  "version": 1,
+  "project": "legacy-railway-app",
+  "environments": {
+    "staging": {
+      "platformBindings": {
+        "provider": "railway",
+        "projectId": "rail-proj-1",
+        "environmentId": "rail-env-staging",
+        "services": {
+          "web": {
+            "serviceId": "rail-svc-stg-web",
+            "url": "https://web-staging.up.railway.app",
+            "customDomains": ["staging.legacy-app.example.com"],
+            "workloadKind": "web"
+          },
+          "worker": {
+            "serviceId": "rail-svc-stg-worker",
+            "workloadKind": "worker"
+          }
+        },
+        "domainDns": {
+          "name": "staging.legacy-app.example.com",
+          "proxied": true,
+          "providerDomainId": "rail-dom-stg-1",
+          "serviceName": "web",
+          "serviceId": "rail-svc-stg-web",
+          "environmentId": "rail-env-staging"
+        },
+        "email": {
+          "enabled": true,
+          "provider": "sendgrid",
+          "domain": "staging.legacy-app.example.com",
+          "services": ["web", "worker"],
+          "configuredAt": "2026-07-26T16:15:44.138Z",
+          "authorization": {
+            "mode": "domain",
+            "domain": "staging.legacy-app.example.com",
+            "externalId": "32041235",
+            "configHash": "5ad32f76d8807ea25f7c703cf3f851ace286afa68d1b3923bf809fa3a315fc7e",
+            "verified": true,
+            "updatedAt": "2026-08-05T23:04:33.946Z"
+          },
+          "dns": {
+            "configHash": "00e18db8401aec99bb6095457b44d3d0f14cd1dff016299cf6bd8c8f09abc22c",
+            "provider": "cloudflare",
+            "zoneId": "cf-zone-1",
+            "records": [
+              {
+                "id": "cf-rec-1",
+                "type": "CNAME",
+                "name": "s1._domainkey.staging.legacy-app.example.com",
+                "priority": null
+              }
+            ],
+            "updatedAt": "2026-08-05T23:04:33.624Z"
+          }
+        }
+      }
+    },
+    "production": {
+      "platformBindings": {
+        "provider": "railway",
+        "projectId": "rail-proj-1",
+        "environmentId": "rail-env-production",
+        "services": {
+          "web": {
+            "serviceId": "rail-svc-prod-web",
+            "url": "https://web-production.up.railway.app",
+            "customDomains": ["legacy-app.example.com"],
+            "workloadKind": "web"
+          },
+          "worker": {
+            "serviceId": "rail-svc-prod-worker",
+            "workloadKind": "worker"
+          }
+        },
+        "domainDns": {
+          "name": "legacy-app.example.com",
+          "proxied": true,
+          "providerDomainId": "rail-dom-prod-1",
+          "serviceName": "web",
+          "serviceId": "rail-svc-prod-web",
+          "environmentId": "rail-env-production"
+        },
+        "email": {
+          "enabled": true,
+          "provider": "sendgrid",
+          "domain": "legacy-app.example.com",
+          "services": ["web", "worker"],
+          "configuredAt": "2026-07-26T16:15:44.138Z",
+          "authorization": {
+            "mode": "domain",
+            "domain": "legacy-app.example.com",
+            "externalId": "32041236",
+            "configHash": "d805b4e86428dddf1a02f33b8639c9f57299122cc93ed752e99d8cf298bf30ab",
+            "verified": true,
+            "updatedAt": "2026-08-05T23:04:33.946Z"
+          },
+          "dns": {
+            "configHash": "b8456b8ed0e7a5cc1021faa5fe22a1087e366845e864068530ab0f16df567521",
+            "provider": "cloudflare",
+            "zoneId": "cf-zone-1",
+            "records": [
+              {
+                "id": "cf-rec-2",
+                "type": "CNAME",
+                "name": "s1._domainkey.legacy-app.example.com",
+                "priority": null
+              }
+            ],
+            "updatedAt": "2026-08-05T23:04:33.624Z"
+          }
+        }
+      }
+    }
+  }
+}
