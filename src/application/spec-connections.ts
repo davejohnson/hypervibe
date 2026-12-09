@@ -6,6 +6,7 @@ import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
+import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selection.js';
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -65,7 +66,7 @@ export function requiredConnectionChecklist(ctx: CommandContext, spec: ProjectSp
         ...cloudflareScopeHintsForDomain(envSpec.domain),
       ]);
     }
-    if (envSpec.email.enabled) add('sendgrid', envName, 'transactional email');
+    if (hasSendGridEmail(envSpec.email)) add('sendgrid', envName, 'transactional email');
     if (envSpec.deploy?.strategy === 'branch' && envSpec.deploy.trigger !== 'native' && devops?.ci) {
       const registration = devOpsProviderRegistry.ciProvider(devops.ci.provider);
       const packagePull = needsGitHubImageKey(envSpec, devops.ci.provider);

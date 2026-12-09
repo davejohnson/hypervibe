@@ -7,6 +7,7 @@ import type { Project } from '../entities/project.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import { getProjectScopeHints } from './project-scope.js';
+import { hasSendGridEmail } from './infrastructure-engine-selection.js';
 import { inspectEmailDnsReadiness, type EmailDnsReadiness } from './email-dns-readiness.service.js';
 
 type SenderStatus = 'verified' | 'unverified' | 'unknown';
@@ -42,7 +43,7 @@ export async function inspectEmailSenderReadiness(params: {
   const live = observed?.services.filter(service => Object.hasOwn(spec.services, service.name)) ?? [];
   const keys = [...new Set([...Object.keys(values), ...live.flatMap(service => service.envVarKeys)])]
     .filter(key => !spec.email.enabled || !['SENDGRID_FROM_EMAIL', 'SENDGRID_REPLY_TO'].includes(key));
-  if (!spec.email.enabled && !keys.includes('SENDGRID_API_KEY')) return undefined;
+  if (!hasSendGridEmail(spec.email) && !keys.includes('SENDGRID_API_KEY')) return undefined;
   const from = keys.filter(key => fromKey.test(key)).sort().map(key => ({ key, value: values[key] }));
   if (spec.email.sender) from.push({ key: 'email.sender.address', value: spec.email.sender.address });
   const replies = keys.filter(key => replyKey.test(key)).sort().map(key => ({ key, value: values[key] }));

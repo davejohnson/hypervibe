@@ -137,6 +137,12 @@ describe('declarative email schema', () => {
       email: { enabled: true, forwarding: { aliases: { support: 'owner@example.net' } } },
     })).success).toBe(false);
 
+    const dupForwarding = environmentSpecSchema.safeParse(environment({
+      email: { enabled: true, forwarding: { aliases: { Support: 'a@example.net', support: 'b@example.net' } } },
+    }));
+    expect(dupForwarding.success).toBe(false);
+    if (!dupForwarding.success) expect(dupForwarding.error.message).toContain('declared more than once');
+
     const result = projectSpecSchema.safeParse({
       version: 1,
       project: 'email-app',

@@ -62,4 +62,21 @@ describe('engine selection', () => {
     } });
     expect(engineEnvironmentProblems(spec, 'staging')).toEqual([]);
   });
+
+  it.each(['cloudrun', 'aws', 'azure'] as const)('allows Cloudflare Email Routing forwarding on %s while still refusing SendGrid email', (provider) => {
+    const spec = specFor(provider);
+    spec.environments.staging.domain = 'app.example.com';
+    spec.environments.staging.email = {
+      enabled: true,
+      forwarding: { aliases: { support: 'owner@example.net' }, catchAll: { action: 'drop' } },
+    };
+    expect(engineEnvironmentProblems(spec, 'staging')).toEqual([]);
+
+    spec.environments.staging.email = {
+      enabled: true,
+      sender: { address: 'hello@app.example.com' },
+      forwarding: { aliases: { support: 'owner@example.net' }, catchAll: { action: 'drop' } },
+    };
+    expect(engineEnvironmentProblems(spec, 'staging').join('\n')).toContain('email');
+  });
 });

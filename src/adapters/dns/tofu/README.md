@@ -47,10 +47,11 @@ SendGrid domain authentication must be bound and freshly observed before its
 complete automated-security record set can be frozen. The engine also supports
 the inbound MX record. The exact authorization ID and returned targets are
 checked again before apply. Legacy or incomplete SendGrid DNS layouts stop.
-Cloudflare Email Routing's automatic DNS activation remains blocked until its
-exact DNS resources have an engine capability; destinations and routing rules
-retain their existing separate workflow. Historical email DNS actions
-cannot perform direct provider record writes.
+Cloudflare Email Routing (DNS activation, destination addresses, forwarding
+rules and catch-all) uses its own encrypted OpenTofu state partition backed by
+the same pinned Cloudflare 5.19.1 provider (`hv_plan scope="email-routing"`).
+Historical direct DNS and Email Routing write methods have been removed from the
+Cloudflare adapter.
 
 ## Verified evidence
 

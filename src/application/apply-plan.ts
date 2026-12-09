@@ -882,6 +882,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const result = await applyTurnstile(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
+  if (planScope === 'email-routing') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-email-routing',
+      reason: 'Use hv_apply to apply the exact Cloudflare Email Routing review.' }] };
+    const { applyEmailRouting } = await import('./email-routing.js');
+    const result = await applyEmailRouting(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);

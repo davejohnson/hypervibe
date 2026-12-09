@@ -1,7 +1,7 @@
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
-import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
+import { hasSendGridEmail, isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
 import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
@@ -877,7 +877,7 @@ export class PlanService {
     if (environmentSpec.domain) {
       required.push({ provider: 'cloudflare', scopeHints: cloudflareScopeHintsForDomain(environmentSpec.domain) });
     }
-    if (environmentSpec.email.enabled) required.push({ provider: 'sendgrid' });
+    if (hasSendGridEmail(environmentSpec.email)) required.push({ provider: 'sendgrid' });
     if (environmentSpec.deploy?.strategy === 'branch' && environmentSpec.deploy.trigger !== 'native') {
       const selection = projectSpec ? resolveDevOpsSelection(projectSpec) : null;
       if (selection?.ci) {

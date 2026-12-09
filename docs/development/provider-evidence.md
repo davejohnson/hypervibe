@@ -191,3 +191,30 @@ Cloudflare reorders hostnames or resets settings omitted from an update, and
 whether it accepts an explicit `clearance_level` on every plan. A widget
 existing does not protect a form; the app must render it and verify each
 response on its server.
+
+## Cloudflare Email Routing
+
+The schemas and Go implementations of `cloudflare_email_routing_dns`,
+`cloudflare_email_routing_address`, `cloudflare_email_routing_rule` and
+`cloudflare_email_routing_catch_all` were read from the pinned Cloudflare
+provider (5.19.1) via `tofu providers schema` and the pinned v5.19.1 resource
+source. `cloudflare_email_routing_dns` omits optional `name` (marked
+`no_refresh` in v5.19.1) so import and refresh do not drift, and carries
+`prevent_destroy = true`. Account-wide destination addresses also carry
+`prevent_destroy = true` and are retained once managed so shared destinations
+are never implicitly deleted.
+
+When DNS is not yet enabled or a required destination address has not been
+verified by Cloudflare's confirmation email, `hv_plan scope="email-routing"`
+plans DNS and destination setup first and waits for verified destinations before
+planning forwarding rules and catch-all. Previously bound Railway forwarding
+resources are imported into OpenTofu state with zero live mutations before any
+retired alias rule is removed.
+
+Required CI exercises the pinned Cloudflare 5.19.1 provider against a local
+Cloudflare API fixture through `hv_plan scope="email-routing"` and `hv_apply`.
+It proves DNS activation, destination creation and verification pause, alias
+rule creation/update/destruction, catch-all adoption/update, shared destination
+preservation, converged noop, and zero-write upgrade adoption from legacy
+bindings. Not yet observed against live Cloudflare: real token permission errors
+and live MX/SPF propagation latency.
