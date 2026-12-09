@@ -27,6 +27,20 @@ export interface BuildIdentity {
   status?: 'stale' | 'current' | 'offline';
 }
 
+export type ResolutionKind = 'safety' | 'migration' | 'policy' | 'missing_input';
+
+export interface ResolutionOption {
+  label: string;
+  effect: string;
+  command?: string;
+  specPatch?: Record<string, unknown>;
+}
+
+export interface CommandResolutions {
+  kind: ResolutionKind;
+  options: ResolutionOption[];
+}
+
 export interface CommandEnvelope {
   build?: BuildIdentity;
   ok: boolean;
@@ -51,6 +65,8 @@ export interface CommandEnvelope {
   warnings?: string[];
   /** Suggested follow-up tool calls, e.g. ["hv_plan"]. */
   next?: string[];
+  /** Structured resolution paths for blocks, policy notices, or missing inputs. */
+  resolutions?: CommandResolutions;
   /** Safe, machine-readable retry metadata for an interactive interface. */
   confirmation?: {
     message: string;
@@ -64,6 +80,7 @@ export interface ResponseExtras {
   hint?: string;
   warnings?: string[];
   next?: string[];
+  resolutions?: CommandResolutions;
   agentInstruction?: CommandEnvelope['agentInstruction'];
 }
 
@@ -833,6 +850,14 @@ export function formatCommandGuidanceLines(payload: CommandEnvelope): string[] {
     lines.push('', '💡  HINT', payload.hint);
   }
 
+  if (payload.resolutions?.options.length) {
+    lines.push('', `🧭  OPTIONS (${payload.resolutions.kind.replace(/_/g, ' ')})`);
+    payload.resolutions.options.forEach((option, index) => {
+      lines.push(`${index + 1}. ${option.label} — ${option.effect}`);
+      if (option.command) lines.push(`   Run: ${option.command}`);
+    });
+  }
+
   if (payload.next?.length) {
     lines.push('', '➡️  NEXT', payload.next.map((step) => `\`${step}\``).join(' → '));
   }
@@ -895,6 +920,7 @@ export function commandSuccess(data?: unknown, extras?: ResponseExtras): Command
     ...(extras?.hint ? { hint: extras.hint } : {}),
     ...(extras?.warnings?.length ? { warnings: extras.warnings } : {}),
     ...(extras?.next?.length ? { next: extras.next } : {}),
+    ...(extras?.resolutions?.options.length ? { resolutions: extras.resolutions } : {}),
   });
 }
 
@@ -915,6 +941,7 @@ export function commandError(
     ...(extras?.hint ? { hint: extras.hint } : {}),
     ...(extras?.warnings?.length ? { warnings: extras.warnings } : {}),
     ...(extras?.next?.length ? { next: extras.next } : {}),
+    ...(extras?.resolutions?.options.length ? { resolutions: extras.resolutions } : {}),
   });
 }
 
