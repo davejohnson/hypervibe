@@ -43,7 +43,11 @@ import { deriveHypervibeSecretValues } from '../domain/services/hypervibe-secret
 import { withReceiptValidatedManagedSecretBindings } from '../domain/services/managed-secret-binding-receipts.js';
 import { runtimeRolloutRequirements } from '../domain/services/runtime-rollout.service.js';
 import { databaseConsumerReadiness, databaseConsumerRolloutRequirements, databaseConsumersUnknown } from '../domain/services/database-consumer-readiness.service.js';
-import { planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
+import { planManagedCiAppliedSpecHash, planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
+import { environmentUsesGitHubActionsDeploy } from '../domain/services/ci-deploy.service.js';
+import { environmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
+import { engineCiIntent } from '../domain/spec/engine-ci.js';
+import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { retainedDatabaseStatus } from '../application/retained-diagnostics.js';
 import { requiredConnectionChecklist } from '../application/spec-connections.js';
@@ -1289,8 +1293,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
+          const engineWarnings = workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`);
+          if (retainedEnvironment?.platformBindings.engineCi) {
+            try {
+              if (engineCiIntent(specResult.spec, envName)) {
+                const binding = parseEngineCiBinding(retainedEnvironment.platformBindings.engineCi);
+                if (binding.appliedContractHash !== environmentDeploymentContractHashForApply(specResult.spec, envName)) {
+                  engineWarnings.push(`The recorded CI deployment contract for ${envName} is out of date. Run hv_plan and hv_apply for ${envName} so managed releases accept the current spec.`);
+                }
+              }
+            } catch { /* Ignore unreadable or currently ineligible engineCi bindings here. */ }
+          }
           return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}), ...(nativeBackups && { nativeBackups }) }, {
-            warnings: workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`),
+            warnings: engineWarnings,
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
             next: ['hv_health', 'hv_plan'],
           });
@@ -1476,14 +1491,33 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const ciMetadata = asRecord(ciAction?.metadata);
       const ciWorkflow = asRecord(ciMetadata?.workflow);
       const ciNeedsSync = Boolean(ciAction && ciAction.type !== 'noop');
+      const appliedSpecHash = deployTrigger === 'ci' && !ciDeploy.error
+        ? await planManagedCiAppliedSpecHash({
+          project: projectForStatus,
+          spec: specResult.spec,
+          environmentName: envName,
+          environmentSpec: envSpec,
+          environment: environment ?? null,
+        })
+        : { actions: [] as PlanAction[], warnings: [] as string[] };
+      const appliedSpecHashAction = appliedSpecHash.actions[0];
+      const appliedSpecHashDrift = appliedSpecHash.actions.filter((action) => action.type !== 'noop');
+      const appliedContractState = appliedSpecHashAction
+        ? appliedSpecHashAction.type === 'noop'
+          ? 'in-sync'
+          : appliedSpecHashAction.verified
+            ? 'needs-sync'
+            : 'unverified'
+        : undefined;
       const ciAutoDeployOnPush = booleanField(ciWorkflow, 'autoDeployOnPush')
         ?? effectiveBranchCiAutoDeploy(envSpec.deploy?.autoDeploy, envSpec.production);
       const ciProvider = resolveDevOpsSelection(specResult.spec)?.ci?.provider;
       const ciDeploySource = deployStrategy === 'branch' && deployTrigger === 'ci'
         ? {
           provider: ciProvider ?? 'unavailable',
-          setup: ciDeploy.error ? 'blocked' : ciNeedsSync ? 'needs-sync' : 'in-sync',
-          ...(ciDeploy.error ? { error: ciDeploy.error } : {}),
+          setup: ciDeploy.error || appliedSpecHash.error ? 'blocked' : (ciNeedsSync || appliedSpecHashDrift.length > 0) ? 'needs-sync' : 'in-sync',
+          ...((ciDeploy.error || appliedSpecHash.error) ? { error: ciDeploy.error ?? appliedSpecHash.error } : {}),
+          ...(appliedContractState ? { appliedContract: appliedContractState } : {}),
           ...(ciWorkflow
             ? {
               workflow: {
@@ -1565,6 +1599,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const hasConfigurationDrift = pendingSchedules.length > 0 || Boolean(apiPolicy.action || apiPolicy.error)
         || maintenanceDrift.length > 0
         || nativeDeploySourceDrift.length > 0
+        || appliedSpecHashDrift.length > 0
+        || Boolean(appliedSpecHash.error)
         || drift.length > 0
         || cacheDrift.length > 0
         || databaseResilienceDrift.length > 0
@@ -1668,8 +1704,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                 },
               }
             : {}),
-          summary: summarizeActions([...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenance.actions, ...nativeDeploySources.actions, ...diff.actions, ...cache.actions, ...databaseResilience.actions, ...ios.actions, ...queues.actions, ...storage.actions, ...delegatedSecrets.actions, ...stripeSync.actions, ...email.actions]),
-          drift: [...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenanceDrift, ...nativeDeploySourceDrift, ...drift, ...cacheDrift, ...databaseResilienceDrift, ...iosDrift, ...queueDrift, ...storageDrift, ...delegatedSecretDrift, ...stripeDrift, ...emailDrift],
+          summary: summarizeActions([...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenance.actions, ...nativeDeploySources.actions, ...appliedSpecHash.actions, ...diff.actions, ...cache.actions, ...databaseResilience.actions, ...ios.actions, ...queues.actions, ...storage.actions, ...delegatedSecrets.actions, ...stripeSync.actions, ...email.actions]),
+          drift: [...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenanceDrift, ...nativeDeploySourceDrift, ...appliedSpecHashDrift, ...drift, ...cacheDrift, ...databaseResilienceDrift, ...iosDrift, ...queueDrift, ...storageDrift, ...delegatedSecretDrift, ...stripeDrift, ...emailDrift],
           unmanaged: [...diff.unmanaged, ...cache.unmanaged, ...databaseResilience.unmanaged, ...storage.unmanaged],
           ...(envSpec.database?.resilience
             ? {
@@ -1700,7 +1736,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           },
         },
         {
-          warnings: [...warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
+          warnings: [...warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
           hint: blocked.length > 0
             ? connectionRecoveryHint(blocked, {
               project: project.name,
@@ -1715,6 +1751,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                 ? 'Use a safe local secretRef if the value is available here. Otherwise run hv_plan for this environment and offer its hv_cloud_requests handoff for externally owned runtime inputs. Confirm the recipient and secure invitation; do not paste values into chat or interpret unverified live state as absence.'
               : delegatedSecrets.blockers.length > 0
                 ? `Resolve the managed-secret safety block before planning: ${delegatedSecrets.blockers.map((entry) => entry.reason).join('; ')}.`
+              : deployStrategy === 'branch' && deployTrigger === 'ci' && appliedSpecHashDrift.length > 0
+                ? appliedContractState === 'unverified'
+                  ? `Could not verify ${envName}'s applied deployment contract in GitHub Actions. Check GitHub access, then run hv_status or hv_plan for ${envName}.`
+                  : `The applied deployment contract in GitHub Actions is out of date for ${envName}, so managed deployments will be blocked at the safety gate. Run hv_plan and hv_apply for ${envName} before deploying.`
               : hasConfigurationDrift
                 ? 'Run hv_plan to get an executable plan for this drift.'
                 : restartRequired
@@ -1726,6 +1766,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                   : 'Configuration is in sync, but runtime health is unverified. Use hv_health for HTTP services and hv_logs source="service" errorsOnly=true for workers.',
           next: blocked.length > 0
             ? ['hv_connections']
+            : sourceWarnings.length === 0 && delegatedSecrets.inputRequired.length === 0 && delegatedSecrets.blockers.length === 0
+              && deployStrategy === 'branch' && deployTrigger === 'ci' && !ciNeedsSync && !ciDeploy.error && appliedSpecHashDrift.length > 0
+              ? appliedContractState === 'unverified' ? ['hv_status', 'hv_plan'] : ['hv_plan', 'hv_apply']
             : !hasConfigurationDrift && restartRequired && deployStrategy === 'branch' && deployTrigger === 'ci'
               ? ['hv_ci_trigger', 'hv_ci_status', 'hv_status']
               : undefined,
@@ -1825,6 +1868,28 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(result.error && { error: result.error }) }, { hint, next: [typeof destination === 'string' ? 'hv_runs' : 'hv_plan'] });
       }
 
+      const hasWorkflowPublicationPr = appliedScope !== 'repository'
+        && pending.some((receipt) => receipt.actionId.startsWith('ci:') && typeof asRecord(receipt.data)?.pullRequestUrl === 'string');
+      const staleOtherEnvWarnings: string[] = [];
+      if (result.success && pending.length === 0 && appliedScope !== 'repository') {
+        for (const [otherName, otherSpec] of Object.entries(specResult.spec.environments)) {
+          if (otherName === envName || !environmentUsesGitHubActionsDeploy(otherSpec)) continue;
+          const otherEnv = ctx.repos.environments.findByProjectAndName(project.id, otherName);
+          const ciBinding = asRecord(otherEnv?.platformBindings.ci);
+          const recordedHash = stringField(asRecord(ciBinding?.appliedSpecHash), 'hash');
+          if (!recordedHash) continue;
+          try {
+            const desiredOtherHash = environmentDeploymentContractHashForApply(specResult.spec, otherName);
+            if (recordedHash !== desiredOtherHash) {
+              staleOtherEnvWarnings.push(
+                `Other environment "${otherName}" still has an older recorded deployment contract; run hv_plan and hv_apply for "${otherName}" before deploying it.`
+              );
+            }
+          } catch { /* Ignore environments whose contract cannot be hashed locally. */ }
+        }
+      }
+      const combinedWarnings = [...(outcome.actionScopedWarnings ?? []), ...staleOtherEnvWarnings];
+
       return commandSuccess(
         {
           applied: result.success,
@@ -1842,7 +1907,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               : pending.length > 0
                 ? appliedScope === 'repository'
                   ? 'Review the open GitHub pull request. After it merges, run hv_plan scope="repository" again to review native settings.'
-                  : `Apply has pending provider workflows: ${pending.map((r) => r.actionId).join(', ')}. Re-run hv_plan and hv_apply after they progress.`
+                  : hasWorkflowPublicationPr
+                    ? `Review and merge the GitHub pull request, then run hv_plan and hv_apply for ${envName} to update the applied deployment contract before deploying.`
+                    : `Apply has pending provider workflows: ${pending.map((r) => r.actionId).join(', ')}. Re-run hv_plan and hv_apply after they progress.`
             : result.success
               ? secretOnly
                 ? 'The selected secrets are saved. They take effect after the managed CI deployment; select its workflow with hv_ci_status, then use hv_ci_trigger.'
@@ -1850,8 +1917,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                   ? 'Review the GitHub pull request if one was opened. After its files merge, run hv_plan scope="repository" again to review native settings and verify convergence.'
                   : 'Apply complete. Check hv_status to verify convergence.'
               : 'Apply failed; compensations ran where registered. Inspect receipts and re-run hv_plan.',
-          warnings: outcome.actionScopedWarnings,
-          next: [appliedScope === 'repository' ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
+          warnings: combinedWarnings.length > 0 ? combinedWarnings : undefined,
+          next: [appliedScope === 'repository' || hasWorkflowPublicationPr ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
         }
       );
     })

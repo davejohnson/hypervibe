@@ -17,6 +17,7 @@ import {
   resolveManagedWorkflowContract,
 } from './ci-deploy.service.js';
 import { GITHUB_ACTIONS_ROLLBACK_OPERATION } from './ci-rollback.contract.js';
+import { APPLIED_SPEC_HASH_VARIABLE, environmentDeploymentContractHashForApply } from './deployment-contract.service.js';
 import { MANAGED_CI_RELEASE_EVIDENCE_VERSION, managedCiReleaseArtifactPrefix } from './managed-ci-evidence.js';
 
 const runRepo = new RunRepository();
@@ -71,6 +72,7 @@ type ManagedCiRollbackObservation = {
   currentRelease?: ReleaseEvidence;
   targetRelease: ReleaseEvidence;
   specRevision: number;
+  appliedContractStale?: boolean;
 };
 
 export type CiRollbackResult = {
@@ -91,6 +93,7 @@ export type CiRollbackResult = {
   sourceWorkflowRunId: string | number;
   observedLatestWorkflowRunId: string | number;
   selection: RollbackSelection;
+  appliedContractStale?: boolean;
   receipts: Awaited<ReturnType<ConvergeExecutor['execute']>>['receipts'];
   errors?: string[];
 };
@@ -249,7 +252,7 @@ async function observeManagedCiRollback(params: {
   const adapter = adapterResult.adapter;
 
   try {
-    const [workflowObservation, workflows, workflowRef] = await Promise.all([
+    const [workflowObservation, workflows, workflowRef, currentAppliedVar] = await Promise.all([
       observeManagedWorkflowFiles({
         adapter,
         owner,
@@ -258,6 +261,9 @@ async function observeManagedCiRollback(params: {
       }),
       adapter.listWorkflows(owner, repo),
       adapter.getRef(owner, repo, `heads/${workflow.branch}`),
+      params.redeployCurrent
+        ? adapter.getEnvironmentVariable(owner, repo, params.environment.name, APPLIED_SPEC_HASH_VARIABLE).catch(() => undefined)
+        : Promise.resolve(undefined),
     ]);
     const liveWorkflow = workflows.workflows.find((candidate) => candidate.path === workflow.path);
     const workflowRefSha = workflowRef && releaseSource.trustedReleaseHead(workflowRef, workflow.branch);
@@ -405,6 +411,14 @@ async function observeManagedCiRollback(params: {
       releaseSource.assertRollbackRunOrder(targetRun, successfulRuns);
     }
 
+    let appliedContractStale = false;
+    if (params.redeployCurrent && currentAppliedVar !== undefined) {
+      try {
+        const desiredHash = environmentDeploymentContractHashForApply(storedSpec.spec, params.environment.name);
+        appliedContractStale = (currentAppliedVar?.value?.trim() || '') !== desiredHash;
+      } catch { /* Informational only; never block restarting the running release. */ }
+    }
+
     return {
       ok: true,
       observation: {
@@ -421,6 +435,7 @@ async function observeManagedCiRollback(params: {
         ...(currentRelease ? { currentRelease } : {}),
         targetRelease,
         specRevision: storedSpec.revision,
+        ...(appliedContractStale ? { appliedContractStale: true } : {}),
       },
     };
   } catch (error) {
@@ -644,6 +659,7 @@ export async function executeManagedCiRollback(params: {
     sourceWorkflowRunId: planned.targetRelease.workflowRunId,
     observedLatestWorkflowRunId: planned.latestWorkflowRunId,
     selection: planned.selection,
+    ...(planned.appliedContractStale ? { appliedContractStale: true } : {}),
     receipts: converge.receipts,
     ...(errors.length > 0 ? { errors } : {}),
   };

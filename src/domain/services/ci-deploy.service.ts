@@ -35,9 +35,11 @@ import { getVerifiedAppStoreConnectCredentials } from './appstore-ops.service.js
 import { proposeGitHubInfrastructureFiles } from './github-infrastructure.service.js';
 import { connectionSetupDetails, formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import { resolveExternalDatabaseUrl } from './database-ops.service.js';
+import path from 'node:path';
 import {
   APPLIED_SPEC_HASH_OPERATION,
   APPLIED_SPEC_HASH_VARIABLE,
+  environmentDeploymentContractHash,
   environmentDeploymentContractHashForApply,
 } from './deployment-contract.service.js';
 import { managedCiReleaseArtifactName } from './managed-ci-evidence.js';
@@ -1415,6 +1417,63 @@ export async function applyGitHubActionsAppliedSpecHash(params: {
       desiredHash,
     },
   };
+}
+
+export type ManagedCiAppliedContractMismatch = {
+  environment: string;
+  targetRef: string;
+  appliedHash: string | null;
+  desiredHash: string;
+};
+
+/**
+ * Preflight for hv_ci_trigger: when dispatching a managed GitHub Actions deploy
+ * workflow (non-rollback), detect a definite HYPERVIBE_APPLIED_SPEC_HASH mismatch
+ * before spending a runner on a guaranteed safety-gate failure. Fails open on
+ * observation errors so the workflow gate remains the authoritative boundary.
+ */
+export async function checkManagedCiAppliedContractBeforeTrigger(params: {
+  adapter: GitHubAdapter;
+  owner: string;
+  repo: string;
+  spec: ProjectSpec;
+  definition: string;
+  ref: string;
+  targetCommit?: string;
+  inputs?: Record<string, string>;
+}): Promise<ManagedCiAppliedContractMismatch | null> {
+  if (params.inputs?.rollback === 'true') return null;
+  const requestedBase = path.posix.basename(params.definition.trim());
+  if (!requestedBase) return null;
+
+  const matches = Object.entries(params.spec.environments)
+    .filter(([envName, envSpec]) =>
+      environmentUsesGitHubActionsDeploy(envSpec)
+      && path.posix.basename(branchDeployWorkflowPath(envSpec.hosting.provider, envName)) === requestedBase
+    );
+  if (matches.length !== 1) return null;
+  const [envName, envSpec] = matches[0]!;
+  const workflowPath = branchDeployWorkflowPath(envSpec.hosting.provider, envName);
+  const targetRef = params.inputs?.commit_sha?.trim() || params.targetCommit || params.ref;
+
+  try {
+    const [appliedVar, rawSpec] = await Promise.all([
+      params.adapter.getEnvironmentVariable(params.owner, params.repo, envName, APPLIED_SPEC_HASH_VARIABLE),
+      params.adapter.getFileContent(params.owner, params.repo, '.hypervibe/spec.json', targetRef),
+    ]);
+    if (!rawSpec) return null;
+    const remoteSpec = JSON.parse(rawSpec) as Record<string, unknown>;
+    const desiredHash = environmentDeploymentContractHash(remoteSpec, envName);
+    const appliedHash = appliedVar?.value?.trim() || null;
+    if (appliedHash === desiredHash) return null;
+    const workflowContent = await params.adapter.getFileContent(params.owner, params.repo, workflowPath, params.ref);
+    if (!workflowContent || !workflowContent.includes(APPLIED_SPEC_HASH_VARIABLE)) {
+      return null;
+    }
+    return { environment: envName, targetRef, appliedHash, desiredHash };
+  } catch {
+    return null;
+  }
 }
 
 async function findVerifiedRelease(params: {

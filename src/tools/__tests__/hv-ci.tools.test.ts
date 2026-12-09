@@ -18,6 +18,7 @@ import '../../application/devops-providers.js';
 import { createToolContext } from '../../application/context.js';
 import { registerHvCiTools } from '../hv-ci.tools.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
+import { environmentDeploymentContractHash } from '../../domain/services/deployment-contract.service.js';
 import * as credentialActivation from '../../adapters/providers/github/github-credential-activation.js';
 
 let tempDir: string;
@@ -587,6 +588,168 @@ describe('hv_ci_trigger', () => {
     const res = await t.call('hv_ci_trigger', { project: 'no-remote-app', workflow: 'deploy.yml' });
     expect(res.ok).toBe(false);
     expect(res.error.code).toBe('VALIDATION');
+    await t.close();
+  });
+
+  it('blocks hv_ci_trigger before dispatch when HYPERVIBE_APPLIED_SPEC_HASH does not match the target ref spec', async () => {
+    const project = seedProject();
+    const specDoc = {
+      version: 1 as const,
+      project: project.name,
+      gitRemoteUrl: project.gitRemoteUrl!,
+      environments: {
+        production: {
+          hosting: { provider: 'railway' },
+          services: { web: { startCommand: 'npm start' } },
+          deploy: { strategy: 'branch' as const, trigger: 'ci' as const, branch: 'main' },
+        },
+      },
+    };
+    new SpecStore().replace(project, specDoc);
+    const desiredHash = environmentDeploymentContractHash(specDoc, 'production');
+    const staleHash = 'a'.repeat(64);
+    vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+      name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+      value: staleHash,
+    });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, filePath) => {
+      if (filePath === '.hypervibe/spec.json') return JSON.stringify(specDoc);
+      return 'env:\n  HYPERVIBE_APPLIED_SPEC_HASH: ${{ vars.HYPERVIBE_APPLIED_SPEC_HASH }}\n';
+    });
+    const trigger = vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow').mockResolvedValue();
+
+    const t = await makeClient();
+    const res = await t.call('hv_ci_trigger', {
+      project: project.name,
+      definition: '.github/workflows/deploy-railway-production.yml',
+      ref: 'main',
+    });
+
+    expect(res.ok).toBe(false);
+    expect(res.error.code).toBe('VALIDATION');
+    expect(res.error.message).toContain('production');
+    expect(res.error.details).toMatchObject({
+      environment: 'production',
+      appliedHash: staleHash,
+      desiredHash,
+    });
+    expect(res.hint).toContain('hv_plan');
+    expect(res.hint).toContain('hv_apply');
+    expect(res.next).toEqual(['hv_plan', 'hv_apply', 'hv_ci_trigger']);
+    expect(trigger).not.toHaveBeenCalled();
+    await t.close();
+  });
+
+  it('does not block a pre-gate workflow without HYPERVIBE_APPLIED_SPEC_HASH, blocks missing hash on gated workflows, and honors commit_sha', async () => {
+    const project = seedProject();
+    const specDoc = {
+      version: 1 as const,
+      project: project.name,
+      gitRemoteUrl: project.gitRemoteUrl!,
+      environments: {
+        production: {
+          hosting: { provider: 'railway' },
+          services: { web: { startCommand: 'npm start' } },
+          deploy: { strategy: 'branch' as const, trigger: 'ci' as const, branch: 'main' },
+        },
+      },
+    };
+    new SpecStore().replace(project, specDoc);
+    const getVar = vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+      name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+      value: 'a'.repeat(64),
+    });
+    const getFile = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, filePath) => {
+      if (filePath === '.hypervibe/spec.json') return JSON.stringify(specDoc);
+      return 'name: Legacy Deploy\non: workflow_dispatch\n';
+    });
+    const trigger = vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow').mockResolvedValue();
+
+    const t = await makeClient();
+    // 1. Pre-gate workflow without HYPERVIBE_APPLIED_SPEC_HASH must not be falsely refused even when a hash variable exists.
+    const legacyRes = await t.call('hv_ci_trigger', {
+      project: project.name,
+      definition: '.github/workflows/deploy-railway-production.yml',
+      ref: 'release/v1',
+    });
+    expect(legacyRes.ok).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(1);
+
+    // 2. Missing HYPERVIBE_APPLIED_SPEC_HASH on a gated workflow blocks and reads .hypervibe/spec.json from inputs.commit_sha.
+    const commitSha = 'f'.repeat(40);
+    getVar.mockResolvedValue(null);
+    getFile.mockImplementation(async (_owner, _repo, filePath) => {
+      if (filePath === '.hypervibe/spec.json') return JSON.stringify(specDoc);
+      return 'env:\n  HYPERVIBE_APPLIED_SPEC_HASH: ${{ vars.HYPERVIBE_APPLIED_SPEC_HASH }}\n';
+    });
+    const missingRes = await t.call('hv_ci_trigger', {
+      project: project.name,
+      definition: '.github/workflows/deploy-railway-production.yml',
+      ref: 'main',
+      inputs: { commit_sha: commitSha },
+    });
+    expect(missingRes.ok).toBe(false);
+    expect(missingRes.error.code).toBe('VALIDATION');
+    expect(missingRes.error.details).toMatchObject({
+      environment: 'production',
+      targetRef: commitSha,
+      appliedHash: null,
+    });
+    expect(getFile).toHaveBeenCalledWith('davejohnson', 'billforge', '.hypervibe/spec.json', commitSha);
+    expect(trigger).toHaveBeenCalledTimes(1);
+    await t.close();
+  });
+
+  it('allows hv_ci_trigger when rollback=true even if HYPERVIBE_APPLIED_SPEC_HASH differs, and when hashes match', async () => {
+    const project = seedProject();
+    const specDoc = {
+      version: 1 as const,
+      project: project.name,
+      gitRemoteUrl: project.gitRemoteUrl!,
+      environments: {
+        production: {
+          hosting: { provider: 'railway' },
+          services: { web: { startCommand: 'npm start' } },
+          deploy: { strategy: 'branch' as const, trigger: 'ci' as const, branch: 'main' },
+        },
+      },
+    };
+    new SpecStore().replace(project, specDoc);
+    const desiredHash = environmentDeploymentContractHash(specDoc, 'production');
+    const getVar = vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+      name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+      value: 'a'.repeat(64),
+    });
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(JSON.stringify(specDoc));
+    const trigger = vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow').mockResolvedValue();
+
+    const t = await makeClient();
+    const rollbackRes = await t.call('hv_ci_trigger', {
+      project: project.name,
+      definition: '.github/workflows/deploy-railway-production.yml',
+      ref: 'main',
+      inputs: { rollback: 'true', commit_sha: 'b'.repeat(40) },
+    });
+    expect(rollbackRes.ok).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(1);
+
+    getVar.mockResolvedValue({ name: 'HYPERVIBE_APPLIED_SPEC_HASH', value: desiredHash });
+    const matchRes = await t.call('hv_ci_trigger', {
+      project: project.name,
+      definition: '.github/workflows/deploy-railway-production.yml',
+      ref: 'main',
+    });
+    expect(matchRes.ok).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(2);
+
+    getVar.mockRejectedValue(new Error('GitHub variable read rate limited'));
+    const failOpenRes = await t.call('hv_ci_trigger', {
+      project: project.name,
+      definition: '.github/workflows/deploy-railway-production.yml',
+      ref: 'main',
+    });
+    expect(failOpenRes.ok).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(3);
     await t.close();
   });
 });

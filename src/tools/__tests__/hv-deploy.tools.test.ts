@@ -211,6 +211,7 @@ function mockPreviousSuccessfulRelease(
     total_count: 1,
     artifacts: [runId === 20 ? releaseArtifact(20, currentSha) : releaseArtifact(10, previousSha)],
   }));
+  vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockRejectedValue(new Error('No applied hash mocked in rollback fixture'));
   return vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow').mockResolvedValue();
 }
 
@@ -1423,6 +1424,30 @@ describe('hv_rollback', () => {
       source_artifact_id: String(sourceRun * 10),
       source_workflow_run_id: String(sourceRun),
     });
+    await t.close();
+  });
+
+  it('warns without blocking when redeployCurrent runs while the applied deployment contract is stale', async () => {
+    const { project, workflow } = seedManagedCiRollbackProject('redeploy-current-stale-hash-app');
+    const currentSha = 'c'.repeat(40);
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(workflow.content);
+    const trigger = mockPreviousSuccessfulRelease(workflow, currentSha, currentSha);
+    vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+      name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+      value: '0'.repeat(64),
+    });
+    vi.mocked(GitHubAdapter.prototype.listWorkflowRuns).mockResolvedValue({
+      total_count: 1,
+      workflow_runs: [workflowRun(20, 'completed', 'success', '2026-07-20T00:00:00Z')],
+    });
+
+    const t = await makeClient();
+    const result = await t.call('hv_deploy', { project: project.name, env: 'production', redeployCurrent: true, confirm: true });
+
+    expect(result.ok).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(1);
+    expect(result.warnings).toContainEqual(expect.stringMatching(/does not update production.*applied deployment contract.*hv_plan.*hv_apply/i));
+    expect(result.next).toContain('hv_plan');
     await t.close();
   });
 

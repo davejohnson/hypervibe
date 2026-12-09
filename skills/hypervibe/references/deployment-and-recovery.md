@@ -68,7 +68,9 @@ Save the value first, then apply it. Non-secret values go in the environment's
 
 The existing Railway rollback workflow refuses the release already running. Do not push a commit, re-run a provider deployment or use
 a provider console to force a restart. If the deploy workflow needs a sync first,
-the tools say so: complete that reviewed `hv_plan`/`hv_apply` before dispatching.
+the tools say so: merge the pull request and run `hv_plan`/`hv_apply` again to
+update the applied deployment contract before dispatching (`redeployCurrent=true`
+restarts the existing image without updating that contract marker).
 
 ### Roll back application code
 
