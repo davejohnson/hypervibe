@@ -14,6 +14,8 @@ import { createServer } from '../../../server.js';
 import { runWithWorkspaceDirectories } from '../../../lib/workspace-context.js';
 import { parseToolEnvelope } from '../../../tools/__tests__/tool-result.js';
 import * as publishedSetup from '../../../application/production-git.js';
+import { parseCommittedProjectSpecV1 } from '../../../application/hosted/committed-spec-inspection.js';
+import { createHash } from 'node:crypto';
 import { admitEngineCiRelease } from '../engine-ci-binding.js';
 import type { Project } from '../../entities/project.entity.js';
 
@@ -67,10 +69,11 @@ function legacySpecDocument(projectName: string): Record<string, unknown> {
     gitRemoteUrl: `https://github.com/acme/${projectName}.git`,
     github: {
       actions: {
-        testerSetup: {
+        'tester-setup': {
           kind: 'environment-task',
           environment: 'staging',
-          command: 'npm run setup-testers',
+          service: 'web',
+          command: ['npm', 'run', 'setup-testers'],
         },
       },
     },
@@ -122,7 +125,7 @@ describe('curated retired spec field tolerance', () => {
     expect(file!.spec.github?.actions).toEqual({});
     expect(file!.warnings?.length).toBe(6);
     expect(file!.warnings?.join('\n')).toContain('environments.staging.database.credentialAliases');
-    expect(file!.warnings?.join('\n')).toContain('github.actions.testerSetup');
+    expect(file!.warnings?.join('\n')).toContain('github.actions.tester-setup');
     expect(file!.warnings?.join('\n')).toContain('environments.staging.runtimeObservation');
     expect(file!.warnings?.join('\n')).toContain('environments.staging.inboundTestEmail');
     expect(file!.warnings?.join('\n')).toContain('environments.staging.messaging');
@@ -217,7 +220,7 @@ describe('curated retired spec field tolerance', () => {
         const readRes = await call('hv_spec', { project: project.name });
         expect(readRes.ok).toBe(true);
         expect(readRes.warnings?.some(w => w.includes('database.credentialAliases'))).toBe(true);
-        expect(readRes.warnings?.some(w => w.includes('github.actions.testerSetup'))).toBe(true);
+        expect(readRes.warnings?.some(w => w.includes('github.actions.tester-setup'))).toBe(true);
 
         const statusRes = await call('hv_status', { project: project.name });
         expect(statusRes.ok).toBe(true);
@@ -227,7 +230,7 @@ describe('curated retired spec field tolerance', () => {
         expect(planRes.error).toBeUndefined();
         expect(planRes.ok).toBe(true);
         expect(planRes.warnings?.some(w => w.includes('database.credentialAliases'))).toBe(true);
-        expect(planRes.warnings?.some(w => w.includes('github.actions.testerSetup'))).toBe(true);
+        expect(planRes.warnings?.some(w => w.includes('github.actions.tester-setup'))).toBe(true);
 
         // Attempting to write retired fields via hv_spec remains rejected.
         const writeRes = await call('hv_spec', {
@@ -375,6 +378,70 @@ describe('curated retired spec field tolerance', () => {
     expect(published.spec?.environments.staging.database).toEqual({
       provider: 'railway',
       engine: 'postgres',
+    });
+  });
+
+  it('rejects malformed environment-task entries, accepts valid legacy specs in hosted committed inspection, and supersedes newer-writer revisions on repaired checkouts', async () => {
+    // Malformed environment-task (invalid ID / non-array command / missing service) stays rejected.
+    const badTaskRepo = createGitRepo('malformed-task-app', {
+      version: 1,
+      project: 'malformed-task-app',
+      github: {
+        actions: {
+          testerSetup: {
+            kind: 'environment-task',
+            environment: 'staging',
+            command: 'npm run setup-testers',
+          },
+        },
+      },
+      environments: {
+        staging: { hosting: { provider: 'railway' }, services: { web: {} } },
+      },
+    });
+    expect(() => readRepoSpecFile(badTaskRepo)).toThrow(/does not match the project spec schema/i);
+
+    // Hosted committed-spec inspection accepts valid legacy retired fields while scanning raw content.
+    const rawDoc = legacySpecDocument('hosted-legacy');
+    const bytes = Buffer.from(JSON.stringify(rawDoc, null, 2) + '\n', 'utf8');
+    const inspected = parseCommittedProjectSpecV1({
+      schemaVersion: 1,
+      provider: 'github',
+      repository: {
+        id: 'repo-1',
+        path: 'acme/hosted-legacy',
+        remoteIdentity: 'github.com/acme/hosted-legacy',
+      },
+      revision: 'b'.repeat(40),
+      contentSha256: createHash('sha256').update(bytes).digest('hex'),
+      content: bytes,
+    });
+    expect(inspected.spec.project).toBe('hosted-legacy');
+    expect(inspected.receipt.status).toBe('accepted');
+
+    // A repaired checkout supersedes a strictly newer writer revision rather than reusing it.
+    const project = makeProject('repaired-newer-writer');
+    rawInsertSpec(project.id, 1, legacySpecDocument(project.name), {
+      version: '99.0.0',
+      schema: 'f'.repeat(16),
+    });
+    const cleanRepo = createGitRepo(project.name, {
+      version: 1,
+      project: project.name,
+      gitRemoteUrl: `https://github.com/acme/${project.name}.git`,
+      environments: {
+        staging: {
+          production: false,
+          hosting: { provider: 'railway' },
+          database: { provider: 'railway', engine: 'postgres' },
+          services: { web: {} },
+        },
+      },
+    });
+    await runWithWorkspaceDirectories([cleanRepo], async () => {
+      const res = new SpecStore().get(project);
+      expect(res?.adopted).toBe(true);
+      expect(res?.revision).toBe(2);
     });
   });
 });

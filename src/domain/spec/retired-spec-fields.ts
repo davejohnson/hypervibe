@@ -66,9 +66,17 @@ export function stripRetiredSpecFields(raw: unknown): RetiredSpecStripResult {
   const github = asRecord(root.github);
   const actions = asRecord(github?.actions);
   if (actions) {
+    const validActionId = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
     for (const [actionName, actionValue] of Object.entries(actions)) {
       const action = asRecord(actionValue);
-      if (action?.kind === 'environment-task') {
+      const hasValidLegacyTaskShape = action?.kind === 'environment-task'
+        && validActionId.test(actionName)
+        && typeof action.environment === 'string' && action.environment.length > 0
+        && typeof action.service === 'string' && action.service.length > 0
+        && Array.isArray(action.command)
+        && action.command.length > 0
+        && action.command.every((arg) => typeof arg === 'string' && arg.length > 0);
+      if (hasValidLegacyTaskShape) {
         const targetActions = asRecord(asRecord(ensureClone().github)?.actions);
         if (targetActions) delete targetActions[actionName];
         warnings.push(

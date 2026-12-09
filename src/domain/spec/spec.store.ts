@@ -375,8 +375,15 @@ export class SpecStore {
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);
       const effective = this.withRepositoryOwner(project.id, structuredClone(repoSpec.spec));
-      // A repaired repository document can supersede an invalid historical revision.
-      const previous = latest && projectSpecSchema.safeParse(stripRetiredSpecFields(latest.document).document);
+      // A repaired repository document can supersede an invalid or newer-writer historical revision.
+      const reader = currentSpecWriter();
+      const latestOrder = latest?.writer ? compareReleaseVersions(latest.writer.version, reader.version) : null;
+      const latestIsStrictlyNewer = Boolean(
+        latest?.writer && latest.writer.schema !== reader.schema && latestOrder !== null && latestOrder > 0
+      );
+      const previous = latest && projectSpecSchema.safeParse(
+        latestIsStrictlyNewer ? latest.document : stripRetiredSpecFields(latest.document).document
+      );
       if (latest && previous?.success && sameSpec(previous.data, repoSpec.spec)) {
         return {
           spec: effective,
