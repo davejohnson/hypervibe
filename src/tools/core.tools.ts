@@ -1068,6 +1068,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
       }
       let dnsActionsChanged = false;
+      let dnsBlockers: Array<{ category: 'prerequisite'; provider: string; reason: string; actionIds?: string[] }> = [];
+      let hasIndependentActionsWithDnsBlock = false;
       if (currentSpec && result.scope === 'full' && (scope === undefined || scope === 'full')
         && !result.actions.some(isNativeAutoDeployAction)
         && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined)) {
@@ -1076,26 +1078,71 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const dns = hosted ?? await planEmailDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
           specRevision: result.specRevision, actions: result.actions });
         if (dns) {
-          if ('blocked' in dns) return commandError('VALIDATION', 'DNS planning is blocked.', {
-            details: { blocked: dns.blocked }, next: ['hv_spec', 'hv_connections'],
-          });
-          const pendingDns = dns.actions.filter(action => action.type !== 'noop');
-          return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
-            specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
-            unchanged: dns.actions.length - pendingDns.length, confirmActions: dns.confirmActions,
-          }, { warnings: [...(currentSpecResult?.warnings ?? []), ...dns.warnings], hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
-        }
-        const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
-        if (readyDnsIds.size) {
-          result.blocked = result.blocked.filter(block => !block.actionIds?.length || !block.actionIds.every(id => readyDnsIds.has(id)));
-          dnsActionsChanged = true;
+          if ('blocked' in dns) {
+            const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
+            if (readyDnsIds.size) {
+              result.blocked = result.blocked.filter(block => !block.actionIds?.length || !block.actionIds.every(id => readyDnsIds.has(id)));
+              dnsActionsChanged = true;
+            }
+            const envSpecForDns = currentSpec.environments[result.environmentName];
+            const dnsProvider = envSpecForDns?.dns?.provider ?? 'dns';
+            const dnsActionIds = hosted
+              ? result.actions
+                .filter((action) => action.resource.kind === 'domain' && action.resource.provider === envSpecForDns?.hosting.provider)
+                .map((action) => action.id)
+              : result.actions
+                .filter((action) => action.metadata?.operation === 'emailDnsSync' || action.metadata?.operation === 'emailDnsAdopt')
+                .map((action) => action.id);
+            const dnsActionIdSet = new Set(dnsActionIds);
+            hasIndependentActionsWithDnsBlock = result.actions.some((action) =>
+              action.type !== 'noop' && !dnsActionIdSet.has(action.id)
+            );
+            const normalizedReasons = [...new Set(
+              dns.blocked
+                .map((reason) => reason.trim())
+                .filter((reason) => reason.length > 0)
+            )];
+            const effectiveReasons = normalizedReasons.length > 0
+              ? normalizedReasons
+              : ['DNS planning is blocked.'];
+            dnsBlockers = effectiveReasons.map((reason) => ({
+              category: 'prerequisite' as const,
+              provider: dnsProvider,
+              reason,
+              ...(dnsActionIds.length > 0 ? { actionIds: dnsActionIds } : {}),
+            }));
+            const existingPrerequisiteReasons = new Set(
+              result.blocked
+                .filter((entry) => entry.category === 'prerequisite')
+                .map((entry) => entry.reason)
+            );
+            for (const entry of dnsBlockers) {
+              if (!existingPrerequisiteReasons.has(entry.reason)) {
+                result.blocked.push(entry);
+                existingPrerequisiteReasons.add(entry.reason);
+              }
+            }
+          } else {
+            const pendingDns = dns.actions.filter(action => action.type !== 'noop');
+            return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
+              specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
+              unchanged: dns.actions.length - pendingDns.length, confirmActions: dns.confirmActions,
+            }, { warnings: [...(currentSpecResult?.warnings ?? []), ...dns.warnings], hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
+          }
+        } else {
+          const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
+          if (readyDnsIds.size) {
+            result.blocked = result.blocked.filter(block => !block.actionIds?.length || !block.actionIds.every(id => readyDnsIds.has(id)));
+            dnsActionsChanged = true;
+          }
         }
       }
-      if (dnsActionsChanged || result.blocked.length) {
+      if (dnsActionsChanged || dnsBlockers.length || result.blocked.length) {
         try {
           ctx.repos.runs.updatePlanReview(result.planRunId, {
             ...(dnsActionsChanged ? { actions: result.actions } : {}),
             reviewBlockers: result.blocked.map(block => block.reason),
+            ...(dnsBlockers.length ? { dnsBlockers } : {}),
           });
         } catch (error) {
           return commandError('INTERNAL', `Plan ${result.planRunId} was saved, but its final review could not be written: ${error instanceof Error ? error.message : String(error)}`, {
@@ -1123,7 +1170,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           `${entry.reason} Connect this provider before applying the plan.`
         ),
         ...softActionScopedBlocked.map((entry) =>
-          `${entry.reason} This blocks only the related action; independent service and CI actions can still be applied from this plan.`
+          hardBlocked.length > 0
+            ? `${entry.reason}`
+            : `${entry.reason} This blocks only the related action; independent service and CI actions can still be applied from this plan.`
         ),
       ];
       const credentialRequirements = currentSpec
@@ -1140,8 +1189,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let hint: string;
       let next: string[] | undefined;
 
+      const dnsOnlyHardBlocks = dnsBlockers.length > 0 && hardBlocked.every((entry) =>
+        dnsBlockers.some((dnsEntry) => dnsEntry.category === entry.category && dnsEntry.reason === entry.reason)
+      );
       if (hardBlockRecovery) {
         hint = hardBlockRecovery.hint;
+        if (dnsOnlyHardBlocks && hasIndependentActionsWithDnsBlock) {
+          hint += ' Independent service or secret changes can still be planned and applied separately with services or scope="secrets" while DNS is resolved.';
+        }
       } else if (connectBeforeApply.length > 0) {
         hint = connectionRecoveryHint(connectBeforeApply, {
           project: project.name,
@@ -1184,7 +1239,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
 
       if (hardBlockRecovery) {
-        next = hardBlockRecovery.next;
+        next = dnsBlockers.length > 0
+          ? [...new Set(['hv_spec', 'hv_connections', ...hardBlockRecovery.next])]
+          : hardBlockRecovery.next;
       } else if (result.inputRequired.length > 0) {
         next = credentialRequest ? ['hv_cloud_requests', 'hv_plan'] : ['hv_plan'];
       } else if (pending.length > 0) {

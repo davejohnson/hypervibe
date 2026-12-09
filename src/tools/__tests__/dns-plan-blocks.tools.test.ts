@@ -1,0 +1,295 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { CommandRegistry } from '../../application/commands.js';
+import { createCommandContext } from '../../application/context.js';
+import { PlanService, type EnvironmentPlan } from '../../domain/plan/plan.service.js';
+import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import * as dnsHosting from '../../application/dns-hosting.js';
+import * as dnsIntegrations from '../../application/dns-integrations.js';
+import { registerCoreTools } from '../core.tools.js';
+import type { PlanAction } from '../../domain/plan/plan.types.js';
+
+let directory: string;
+
+beforeEach(() => {
+  directory = mkdtempSync(path.join(tmpdir(), 'hv-dns-plan-blocks-'));
+  SqliteAdapter.resetInstance();
+  SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  SqliteAdapter.resetInstance();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+function setup(actions: PlanAction[], initialBlocked: EnvironmentPlan['blocked'] = []) {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create({
+    name: `dns-block-app-${Math.random().toString(36).slice(2, 8)}`,
+    defaultPlatform: 'railway',
+  });
+  const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+  const store = new SpecStore();
+  store.replace(project, {
+    version: 1,
+    project: project.name,
+    environments: {
+      staging: {
+        hosting: { provider: 'railway' },
+        domain: 'staging.example.com',
+        services: { web: {} },
+      },
+    },
+  });
+  const spec = store.get(project)!;
+  const run = ctx.repos.runs.create({
+    projectId: project.id,
+    environmentId: environment.id,
+    type: 'plan',
+    plan: {
+      kind: 'hv_plan',
+      scope: 'full',
+      environmentName: 'staging',
+      specRevision: spec.revision,
+      observedFingerprint: null,
+      actions,
+    },
+  });
+  const planned: EnvironmentPlan = {
+    planRunId: run.id,
+    scope: 'full',
+    environmentName: 'staging',
+    specRevision: spec.revision,
+    verified: true,
+    observed: null,
+    actions,
+    unmanaged: [],
+    warnings: [],
+    inputRequired: [],
+    blocked: [...initialBlocked],
+  };
+  vi.spyOn(PlanService.prototype, 'plan').mockResolvedValue(planned);
+  vi.spyOn(PlanService.prototype, 'preflight').mockReturnValue([...initialBlocked]);
+  vi.spyOn(PlanService.prototype, 'projectPreflight').mockReturnValue([]);
+  vi.spyOn(PlanService.prototype, 'providerPreflight').mockReturnValue([]);
+  const registry = new CommandRegistry();
+  registerCoreTools(registry, ctx);
+  return { registry, project, run, ctx };
+}
+
+describe('DNS planning blockers in hv_plan and hv_apply', () => {
+  it('preserves full plan visibility with structured prerequisite block when hosted DNS is blocked alongside independent actions, and fails closed on full hv_apply', async () => {
+    const dnsReason = 'Choose the DNS provider and exact zone in environment.dns. Hosting does not choose DNS, and existing records are never adopted by name.';
+    const actions: PlanAction[] = [
+      {
+        id: 'service:web',
+        type: 'update',
+        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        verified: true,
+        reason: 'Update web service environment variables',
+      },
+      {
+        id: 'domain:railway:staging.example.com',
+        type: 'update',
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'railway' },
+        verified: true,
+        reason: 'Attach custom domain staging.example.com',
+      },
+    ];
+    const { registry, project } = setup(actions);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
+
+    const plan = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
+    expect(plan.ok).toBe(true);
+    const data = plan.data as Record<string, any>;
+    expect(data.planId).toBeTruthy();
+    expect(data.actions.map((a: { id: string }) => a.id)).toEqual([
+      'service:web',
+      'domain:railway:staging.example.com',
+    ]);
+    expect(data.blocked).toEqual([
+      {
+        category: 'prerequisite',
+        provider: 'dns',
+        reason: dnsReason,
+        actionIds: ['domain:railway:staging.example.com'],
+      },
+    ]);
+    expect(plan.hint).toContain(dnsReason);
+    expect(plan.hint).toMatch(/services|scope="secrets"/);
+    expect(plan.next).toEqual(['hv_spec', 'hv_connections', 'hv_plan']);
+
+    // Applying the full saved plan still fails closed with the persisted DNS prerequisite block.
+    const apply = await registry.execute('hv_apply', { project: project.name, planId: data.planId });
+    expect(apply.ok).toBe(false);
+    expect(apply.error?.code).toBe('VALIDATION');
+    const details = apply.error?.details as Record<string, any>;
+    expect(details.blocked).toEqual([
+      {
+        category: 'prerequisite',
+        provider: 'dns',
+        reason: dnsReason,
+        actionIds: ['domain:railway:staging.example.com'],
+      },
+    ]);
+  });
+
+  it('routes email DNS blocks through the same prerequisite PlanBlock without discarding the plan', async () => {
+    const emailReason = 'The DNS consumer needs its exact verified provider connection before DNS planning.';
+    const actions: PlanAction[] = [
+      {
+        id: 'email:cloudflare:dns',
+        type: 'update',
+        resource: { kind: 'domain', name: 'example.com', provider: 'cloudflare' },
+        verified: true,
+        reason: 'Sync SendGrid DNS records',
+        metadata: { operation: 'emailDnsSync' },
+      },
+    ];
+    const { registry, project } = setup(actions);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue(null);
+    vi.spyOn(dnsIntegrations, 'planEmailDns').mockResolvedValue({ blocked: [emailReason] });
+
+    const plan = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
+    expect(plan.ok).toBe(true);
+    const data = plan.data as Record<string, any>;
+    expect(data.blocked).toEqual([
+      {
+        category: 'prerequisite',
+        provider: 'dns',
+        reason: emailReason,
+        actionIds: ['email:cloudflare:dns'],
+      },
+    ]);
+
+    const apply = await registry.execute('hv_apply', { project: project.name, planId: data.planId });
+    expect(apply.ok).toBe(false);
+    expect(apply.error?.code).toBe('VALIDATION');
+  });
+
+  it('does not emit contradictory applyable warnings or scoped-bypass hints when other blockers coexist or no independent actions exist', async () => {
+    const dnsReason = 'Verify Cloudflare DNS ownership before continuing.';
+    const softConnBlock = {
+      category: 'connection' as const,
+      provider: 'cloudflare',
+      policy: 'action-scoped-if-independent-actions' as const,
+      reason: 'Missing Cloudflare connection.',
+      actionIds: ['domain:railway:staging.example.com'],
+    };
+    const actions: PlanAction[] = [
+      {
+        id: 'service:web',
+        type: 'update',
+        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        verified: true,
+        reason: 'Update web service',
+      },
+      {
+        id: 'domain:railway:staging.example.com',
+        type: 'update',
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'railway' },
+        verified: true,
+        reason: 'Attach custom domain',
+      },
+    ];
+    const { registry, project } = setup(actions, [softConnBlock]);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
+
+    const mixedSoft = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
+    expect(mixedSoft.ok).toBe(true);
+    expect((mixedSoft.warnings ?? []).join('\n')).not.toContain('can still be applied from this plan');
+
+    // Mixed hard hosting connection block + DNS prerequisite: do not advertise services/secrets bypass.
+    const hardConnBlock = {
+      category: 'connection' as const,
+      provider: 'railway',
+      policy: 'hard' as const,
+      reason: 'A verified Railway connection is required.',
+    };
+    const { registry: hardReg, project: hardProj } = setup(actions, [hardConnBlock]);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
+    const mixedHard = await hardReg.execute('hv_plan', { project: hardProj.name, env: 'staging' });
+    expect(mixedHard.ok).toBe(true);
+    expect(mixedHard.hint).not.toMatch(/scope="secrets"/);
+
+    // No independent pending actions: omit services/secrets bypass hint.
+    const { registry: dnsOnlyReg, project: dnsOnlyProj } = setup([actions[1]!]);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({ blocked: [dnsReason] });
+    const dnsOnly = await dnsOnlyReg.execute('hv_plan', { project: dnsOnlyProj.name, env: 'staging' });
+    expect(dnsOnly.ok).toBe(true);
+    expect(dnsOnly.hint).not.toMatch(/scope="secrets"/);
+  });
+
+  it('enforces persisted dnsBlockers even on full plans with migration actions and persists ready hosted mutations alongside email DNS blocks', async () => {
+    const emailReason = 'Email DNS records need explicit Cloudflare zone ownership.';
+    const actions: PlanAction[] = [
+      {
+        id: 'data-migration:initial:database',
+        type: 'update',
+        resource: { kind: 'database', name: 'postgres-migration', provider: 'railway' },
+        verified: true,
+        reason: 'Copy database contents',
+        metadata: { operation: 'dataMigrationDatabaseCopy' },
+      },
+      {
+        id: 'domain:railway:staging.example.com',
+        type: 'update',
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'railway' },
+        verified: true,
+        reason: 'Attach custom domain',
+      },
+      {
+        id: 'email:cloudflare:dns',
+        type: 'update',
+        resource: { kind: 'domain', name: 'example.com', provider: 'cloudflare' },
+        verified: true,
+        reason: 'Sync SendGrid DNS records',
+        metadata: { operation: 'emailDnsSync' },
+      },
+    ];
+    const { registry, project, ctx } = setup(actions);
+    vi.spyOn(dnsHosting, 'planHostedDns').mockImplementation(async (_ctx, params) => {
+      const domainAction = params.actions?.find((a) => a.id === 'domain:railway:staging.example.com');
+      if (domainAction) {
+        domainAction.type = 'noop';
+        domainAction.metadata = { dnsEngineReady: true, operation: 'domainDnsReady' };
+      }
+      return null;
+    });
+    vi.spyOn(dnsIntegrations, 'planEmailDns').mockResolvedValue({ blocked: [emailReason, emailReason, ''] });
+
+    const plan = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
+    expect(plan.ok).toBe(true);
+    const data = plan.data as Record<string, any>;
+    const saved = ctx.repos.runs.findById(data.planId);
+    const parsedDoc = planRunDocumentSchema.safeParse(saved?.plan);
+    expect(parsedDoc.success ? null : parsedDoc.error.issues).toBeNull();
+    expect(parsedDoc.success && parsedDoc.data.dnsBlockers).toEqual([
+      {
+        category: 'prerequisite',
+        provider: 'dns',
+        reason: emailReason,
+        actionIds: ['email:cloudflare:dns'],
+      },
+    ]);
+    // Hosted mutation persisted alongside email DNS block.
+    const savedDomain = parsedDoc.success
+      ? parsedDoc.data.actions.find((a) => a.id === 'domain:railway:staging.example.com')
+      : undefined;
+    expect(savedDomain?.metadata?.dnsEngineReady).toBe(true);
+    if (typeof data.htmlPath === 'string') {
+      expect(readFileSync(data.htmlPath, 'utf8')).toContain(emailReason);
+    }
+
+    // Even with a migration action present, hv_apply still fails closed on dnsBlockers.
+    const apply = await registry.execute('hv_apply', { project: project.name, planId: data.planId });
+    expect(apply.ok).toBe(false);
+    expect(apply.error?.code).toBe('VALIDATION');
+  });
+});

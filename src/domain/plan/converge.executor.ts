@@ -277,6 +277,12 @@ export const planRunDocumentSchema = z.object({
   actions: z.array(planActionSchema),
   unmanaged: z.array(z.object({ kind: z.string(), name: z.string(), detail: z.string().optional() })).optional(),
   warnings: z.array(z.string()).optional(),
+  dnsBlockers: z.array(z.object({
+    category: z.literal('prerequisite'),
+    provider: z.string().min(1),
+    reason: z.string().min(1),
+    actionIds: z.array(z.string().min(1)).optional(),
+  }).strict()).optional(),
   inputRequired: z.array(z.object({ key: z.string(), principal: z.string(), reason: z.string() })).optional(),
   overrides: z.object({
     services: z.array(z.string()).optional(),
