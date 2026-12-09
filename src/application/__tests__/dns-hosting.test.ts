@@ -588,4 +588,68 @@ describe('hosting DNS saved-plan boundary', () => {
       expect(partial.result.receipts.map(r => r.status)).toEqual(['succeeded', 'failed', 'aborted']);
     }
   });
+
+  it('preserves an already-verified legacy Railway domain without environment.dns when the domain action is noop', async () => {
+    const f = fixture();
+    const legacySpec = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      domain: 'app.example.com',
+      services: { web: {} },
+    });
+    const spec = projectSpecSchema.parse({ version: 1, project: 'dns-hosting', environments: { production: legacySpec } });
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+      provider: 'railway', projectId: 'rp-1', environmentId: 're-1',
+      services: { web: { serviceId: 'rs-1', customDomains: ['app.example.com'] } },
+      domainDns: { name: 'app.example.com', proxied: true, providerDomainId: 'rd-1', serviceName: 'web', serviceId: 'rs-1', environmentId: 're-1' },
+    });
+    f.observed.services[0]!.customDomainStatus!['app.example.com'] = {
+      providerDomainId: 'rd-1',
+      providerVerified: true,
+      dnsConfigured: true,
+      certificateStatus: 'CERTIFICATE_STATUS_TYPE_VALID',
+      dnsRecords: [{ name: 'app.example.com', type: 'DNS_RECORD_TYPE_CNAME', value: 'web.up.railway.app.', purpose: 'DNS_RECORD_PURPOSE_TRAFFIC_ROUTE' }],
+    };
+    const env = f.ctx.repos.environments.findById(f.environment.id)!;
+    const diff = diffEnvironment({
+      spec: legacySpec,
+      envName: 'production',
+      observed: f.observed,
+      local: {
+        services: [{ name: 'web', externalId: 'rs-1', buildConfig: {}, envVarSpec: {} }],
+        components: [],
+        bindings: parseHostingBindings(env),
+      },
+      customDomainManagement: 'managed',
+    });
+    const domainAction = diff.actions.find(action => action.id === 'domain:app.example.com');
+    expect(domainAction?.type).toBe('noop');
+
+    dns.prepare.mockResolvedValue({ actions: [], ready: false, blocked: ['Choose the DNS provider and exact zone in environment.dns. Hosting does not choose DNS, and existing records are never adopted by name.'] });
+
+    // 1. Untouched, verified legacy Railway domain without environment.dns must not block ordinary plans.
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions,
+    })).toBeNull();
+    expect(dns.prepare).not.toHaveBeenCalled();
+
+    // 2. Explicit domain adoption still routes through the DNS engine.
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions, adoptTrafficOnly: true,
+    })).toHaveProperty('blocked');
+    expect(dns.prepare).toHaveBeenCalledTimes(1);
+
+    // 3. A non-noop (unverified) domain still routes through the DNS engine.
+    const unverifiedActions: PlanAction[] = diff.actions.map(action =>
+      action.id === 'domain:app.example.com' ? { ...action, type: 'update' } : action);
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: unverifiedActions,
+    })).toHaveProperty('blocked');
+    expect(dns.prepare).toHaveBeenCalledTimes(2);
+
+    // 4. Once environment.dns is declared, the DNS engine still runs even on noop.
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec: f.spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions,
+    })).toHaveProperty('blocked');
+    expect(dns.prepare).toHaveBeenCalledTimes(3);
+  });
 });

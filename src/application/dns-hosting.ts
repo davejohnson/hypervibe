@@ -146,6 +146,21 @@ export async function planHostedDns(ctx: CommandContext, params: {
     managed = Boolean(getDnsBindingIdentity(environment));
   } catch { return { blocked: ['The saved DNS ownership is unreadable. Preserve the hosting claim and repair its ownership evidence.'] }; }
   let remove = !spec.domain;
+  // Preserve already-verified legacy hosting domains when the environment has
+  // neither opted into environment.dns nor recorded engine-managed DNS ownership.
+  if (
+    !remove
+    && !retarget
+    && !params.adoptTrafficOnly
+    && !params.verifyOnly
+    && !binding.dnsStagePending
+    && domainAction?.type === 'noop'
+    && !spec.dns
+    && !owned
+    && !managed
+  ) {
+    return null;
+  }
   let retargetSource: Record<string, unknown> | undefined;
   if (retarget) {
     const target = params.observed && retargetDestination(environment, spec, params.observed, domain);
