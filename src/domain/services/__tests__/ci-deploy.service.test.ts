@@ -599,11 +599,25 @@ describe('ci-deploy.service', () => {
       expect(plan.action?.metadata?.workflowPublicationRequired).toBe(true);
       const report = makePlanReport({ planId: 'test', project: 'example', environment: 'production', scope: 'full', actions: [plan.action] });
       expect(renderPlanReportHtml(report).split('id="action-')[0]).toContain('pushing code will no longer deploy to “production”');
+      expect(plan.action?.reason).toContain('deploy.autoDeploy=true');
+      expect(plan.action?.reason).toContain('production=false');
       mockVerifiedGitHub();
       const { createPull } = mockManagedPublication(1);
       vi.spyOn(GitHubAdapter.prototype, 'getFile').mockResolvedValue({ sha: 'previous', content: previous.content });
       await applyGitHubActionsDeploy({ ...params, action: plan.action!, authority: 'publication-only' });
       expect(createPull.mock.calls[0]?.[2].body).toContain('pushing code will no longer deploy to “production”');
+      expect(createPull.mock.calls[0]?.[2].body).toContain('deploy.autoDeploy=true');
+
+      // Following either spec instruction (deploy.autoDeploy=true or production=false) preserves push deploys and clears the notice.
+      for (const keepPushSpec of [
+        environmentSpecSchema.parse({ ...changedSpec, deploy: { ...changedSpec.deploy, autoDeploy: true } }),
+        environmentSpecSchema.parse({ ...changedSpec, production: false }),
+      ]) {
+        new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: keepPushSpec } });
+        const kept = await planGitHubActionsDeploy({ ...params, environmentSpec: keepPushSpec });
+        expect(kept.action?.reason).not.toContain('no longer deploy');
+        expect((kept.action?.metadata?.workflow as { autoDeployOnPush?: boolean } | undefined)?.autoDeployOnPush).toBe(true);
+      }
     });
 
     it('returns no action when the environment does not use GitHub Actions deploys', async () => {
