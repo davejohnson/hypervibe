@@ -290,11 +290,15 @@ so Cloudflare can flatten the existing CNAME without deleting the serving record
 
 Use `hv_plan scope="domain-handoff"` on the target. The switch requires a
 current Google-issued certificate for the hostname and a successful HTTPS
-health response when connected directly to Google's addresses. Google labels
-native mappings Preview, discourages them for production, and may need the
-serving DNS changed before it can issue the certificate. If this prevents
-verification, the Worker continues serving and the direct cutover stays blocked.
-Discuss this limitation before choosing native mapping for a production apex.
+health response when connected directly to Google's addresses. Google labels native mappings Preview, discourages them for production, and may
+need the serving DNS changed before it can issue the certificate. If this
+prevents verification, the Worker continues serving and the direct cutover stays
+blocked. For an explicitly non-production environment (`production: false`),
+`hv_plan scope="domain-handoff" allowPendingCertificate=true` reviews moving DNS
+to Google first so Google can issue the certificate; explain that HTTPS can be
+unavailable until Google finishes and that the Worker stays available for
+rollback. Discuss this limitation before choosing native mapping for a
+production apex.
 [Google's requirements and limits](https://docs.cloud.google.com/run/docs/mapping-custom-domains)
 
 After a reviewed in-place DNS switch, Hypervibe waits at least the previous
@@ -513,10 +517,41 @@ provider combinations, missing recovery prerequisites, and unknown observations
 remain blockers. Do not reconstruct historical evidence from the current desired
 state or replace a retained baseline to make recovery appear possible.
 
-For destruction, use `hv_destroy` or the supported lifecycle plan and require
-the exact consequential confirmations. Preserve dependencies and stop after
-failed or unknown deletion. Report success only when terminal absence is
-verified; a submitted deletion request is not proof that data is gone.
+For managed-CI environments that need delegated runtime secret updates without
+deploying or changing unrelated infrastructure, use `hv_plan scope="secrets"`
+with `secretRefs`. For isolated removal of retained provider resources adopted
+through `hv_import` cleanup modes (on providers with a cleanup driver), use
+`hv_plan scope="retained-cleanup"` without deploy inputs.
+
+For iOS App Store Connect releases, use `hv_appstore_status` for read-only
+TestFlight builds, beta groups, testers, submission readiness and App ID
+capabilities, and `hv_appstore_submit` to preview and explicitly confirm
+promoting a verified TestFlight build to App Store review after verifying
+compatible deployed server evidence.
+
+For cloud shutdown and destruction, follow the supported order and require exact
+consequential confirmations at each step:
+
+1. Remove each cloud environment with `hv_plan scope="teardown"` (adding
+   `deleteFinalSnapshot=true` on AWS when the user also wants the final database
+   snapshot deleted) and `hv_apply`, then commit and push the removed release
+   workflow and spec/binding updates.
+2. On Google Cloud with `database.placement: "app"`, remove the empty shared
+   database server with `hv_plan scope="shared-database" intent="remove"` and
+   `hv_apply` (two confirmed steps: turn off deletion protection, then delete).
+3. Remove Hypervibe's cloud project/account setup with
+   `hv_connections action="remove-project"` (preview first, then confirm with
+   `previewId` and `confirm=true`): `provider="cloudrun"` with `gcpProjectId`
+   and `adminAuth="default"` (deletes a Hypervibe-created Google project,
+   including its container image repository, build bucket, Hypervibe state
+   bucket and logs), `provider="aws"` with `awsAccountId`, or `provider="azure"`
+   (confirming with `azureSubscriptionId` from the preview).
+4. Use `hv_destroy` only when the user wants to delete **local Hypervibe records**
+   (never touches provider resources).
+
+Preserve dependencies and stop after failed or unknown deletion. Report success
+only when terminal absence is verified; a submitted deletion request is not
+proof that data is gone.
 
 End with the practical outcome, exact public links where available, and any
 failed, skipped, pending, blocked, unsupported, or untested part. A command never

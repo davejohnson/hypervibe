@@ -372,6 +372,26 @@ Changing database placement (`placement: "app"`, `dedicated`, or `database.hostE
 on an already-provisioned Cloud SQL database is not supported in place; choose the
 placement when creating the environment (or provision a fresh environment).
 
+To tear down an OpenTofu-managed environment on Google Cloud, AWS or Azure, run
+`hv_plan project="<name>" env="<env>" scope="teardown"` and apply with all
+returned `confirmActions`. Teardown removes every resource in that environment,
+removes it from the spec, and deletes its `hypervibe-release-<env>.yml` workflow
+locally (commit and push that cleanup so GitHub stops running it). On AWS the
+database keeps a final snapshot by default; pass `deleteFinalSnapshot=true` on
+teardown (or on a follow-up teardown plan after the environment has left the
+spec) to delete that snapshot too. Once every environment (and on Google Cloud
+any shared database server) is torn down, remove Hypervibe's cloud project setup
+with `hv_connections action="remove-project"` (preview first, then confirm with
+the returned `previewId` and `confirm=true`):
+
+- Google Cloud: `hv_connections provider="cloudrun" action="remove-project" project="<name>" gcpProjectId="<id>" adminAuth="default"` deletes a Google project that Hypervibe bootstrap created (including its container image repository, build bucket, Hypervibe project-state bucket and logs) and removes Hypervibe's saved connections for it.
+- AWS: `hv_connections provider="aws" action="remove-project" project="<name>" awsAccountId="<12-digit-id>"` removes Hypervibe's IAM roles, policies, local user/key and unused GitHub sign-in while keeping database snapshots.
+- Azure: `hv_connections provider="azure" action="remove-project" project="<name>"` signs in, previews, then confirms with `azureSubscriptionId`, `previewId` and `confirm=true` to remove the resource group, Key Vault, deploy app and roles.
+
+`hv_destroy` deletes **local Hypervibe records only** and never touches cloud
+resources; always use `hv_plan scope="teardown"` and `hv_connections action="remove-project"`
+to delete live cloud infrastructure.
+
 For read-only questions, use read-only commands without editing desired state or
 adopting infrastructure. Use `hv_inspect` for provider forensics; `hv_import`
 requires explicit intent to adopt and the exact reviewed mapping.

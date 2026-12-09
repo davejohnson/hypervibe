@@ -16,6 +16,9 @@ import { sharedServerRemovalCall } from './shared-database/index.js';
 import { buildSourceBucketName, getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { GCP_PROJECT_ID_PATTERN } from '../domain/services/gcp-environment-target.js';
 import { readGcpBootstrappedProject } from '../domain/services/gcp-project-setup.service.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { canonicalJsonSha256 } from '../lib/canonical-json.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 
 export interface GcpProjectRemovalDependencies {
   getDefaultAdminAccessToken: () => Promise<string>;
@@ -73,6 +76,33 @@ function recordedEnvironments(gcpProjectId: string, onlyOutstandingHostAccess: b
       return database?.gcpProjectId === gcpProjectId || bindings.projectId === gcpProjectId
         && (holds(bindings.services) || ['database', 'cache', 'storage', 'queues', 'secrets', 'releaseJob'].some((key) => typeof engine[key] === 'string' ? Boolean(engine[key]) : holds(engine[key])));
     }).map((environment) => `${project.name}/${environment.name}`));
+}
+
+/** Hypervibe's own setup buckets in this Google project: the Cloud Build bucket and this app's deterministic project-state bucket. */
+function ownProjectBucketMatcher(project: Project, gcpProjectId: string): (name: string, entry: Record<string, unknown>) => boolean {
+  const known = new Set<string>([buildSourceBucketName(gcpProjectId)]);
+  const stateBucket = (repository: string, region: string) =>
+    'hv-state-' + canonicalJsonSha256([repository.toLowerCase(), project.name, gcpProjectId, region]).slice(0, 24);
+  const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase();
+  for (const environment of environmentRepo.findByProjectId(project.id)) {
+    const bindings = asRecord(environment.platformBindings);
+    const state = projectStateBindingSchema.safeParse(bindings.projectState);
+    if (state.success && state.data.project === project.id && state.data.store.provider === 'gcp'
+      && state.data.store.project === gcpProjectId
+      && state.data.store.bucket === stateBucket(state.data.repository, state.data.store.region)) {
+      known.add(state.data.store.bucket);
+    }
+    const region = typeof bindings.environmentId === 'string' && bindings.environmentId
+      ? bindings.environmentId : typeof bindings.region === 'string' ? bindings.region : undefined;
+    if (repository && region && bindings.provider === 'cloudrun' && bindings.projectId === gcpProjectId) {
+      known.add(stateBucket(repository, region));
+    }
+  }
+  return (name, entry) => {
+    if (known.has(name)) return true;
+    return Boolean(repository && typeof entry.location === 'string' && entry.location.trim()
+      && name === stateBucket(repository, entry.location.trim().toLowerCase()));
+  };
 }
 
 /** After Google accepts the deletion: the keys, the setup record and the saved state for the project are of no further use. */
@@ -216,7 +246,7 @@ export async function runGcpProjectRemoval(
     if (mode === 'confirm') return reviewed() ? pending() : blocked(stale);
     return { ...pending(), ...savePreview(true) };
   }
-  const contents = await readGcpProjectContents(deps.fetch, token, gcpProjectId, buildSourceBucketName(gcpProjectId));
+  const contents = await readGcpProjectContents(deps.fetch, token, gcpProjectId, ownProjectBucketMatcher(params.project, gcpProjectId));
   if (contents.state === 'unknown') return blocked(`${contents.reason} Whether the project is empty is unknown, so nothing was deleted.`);
   if (contents.notChecked.includes('storage buckets') && projectRepo.findAll().some(project => environmentRepo.findByProjectId(project.id)
     .some(env => env.platformBindings.projectId === gcpProjectId && env.platformBindings.gcpBucketBackups))) {
@@ -236,7 +266,7 @@ export async function runGcpProjectRemoval(
       warnings: [
         ...(provedByGoogle ? ['This computer has no record of creating this project. Google shows that Hypervibe\'s setup created it, which is what this removal relies on.'] : []),
         ...(contents.notChecked.length ? [`Not checked, because their Google API is switched off in this project: ${contents.notChecked.join(', ')}. If any were ever created here they may still exist and will be deleted.`] : []),
-        'Everything in the project is deleted, including things Hypervibe did not check for, such as Google sign-in clients and container images.',
+        'Everything in the project is deleted, including things Hypervibe did not check for, such as Google sign-in clients, container images and Hypervibe project state storage.',
         'Google keeps a deleted project for 30 days, during which it can be restored in the Google Cloud console. After that it is gone for good and its id cannot be reused.',
         'Hypervibe will also remove its saved Cloud Run and Cloud SQL connections for this project.',
       ] };
