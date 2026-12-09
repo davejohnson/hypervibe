@@ -18,6 +18,12 @@ import { projectDefaultBranch } from '../application/project-care-defaults.js';
 import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
 import { classifyPlanBlocks } from '../domain/plan/plan-block.js';
+import {
+  appliedContractMismatchResolutions,
+  dnsPlanBlockResolutions,
+  missingDelegatedInputResolutions,
+  removedPushDeployResolutions,
+} from '../application/resolutions.js';
 import { planApiPolicy } from '../domain/services/api-policy.js';
 import { collectProjectDeploymentHealth } from '../domain/services/health.service.js';
 import type { CommandRegistrar } from '../application/commands.js';
@@ -991,6 +997,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const desired = specResult.spec.environments[environmentName];
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
         const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
+        const engineWarnings = [
+          ...(specResult.warnings ?? []),
+          ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
+            ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
+            : planned.warnings),
+        ];
+        const engineResolutions = engineWarnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+          ? removedPushDeployResolutions(planned.environmentName, planned.planRunId, {
+            hasPromoteFrom: Boolean(desired?.deploy?.promoteFrom),
+            confirmActions: planned.confirmActions,
+          })
+          : undefined;
         return commandSuccess({
           planId: planned.planRunId,
           ...ctx.repos.runs.planReport(planned.planRunId),
@@ -1007,12 +1025,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(planned.customDomains && { customDomains: planned.customDomains }),
           confirmActions: planned.confirmActions,
         }, {
-          warnings: [
-            ...(specResult.warnings ?? []),
-            ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
-              ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
-              : planned.warnings),
-          ],
+          warnings: engineWarnings,
+          ...(engineResolutions ? { resolutions: engineResolutions } : {}),
           hint: waiting.length && !pending.length
             ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
             : pending.length === 0 ? 'No infrastructure changes are needed.'
@@ -1275,6 +1289,26 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : ['hv_apply'];
       }
 
+      const planResolutions = !hardBlockRecovery && connectBeforeApply.length === 0
+        ? result.inputRequired.length > 0
+          ? missingDelegatedInputResolutions(
+            result.environmentName,
+            result.inputRequired.map((entry) => entry.key),
+            {
+              credentialRequestInput: credentialRequest?.input,
+              liveKeys: result.inputRequired
+                .filter(({ reason }) => /^Live delegated secret /.test(reason))
+                .map(({ key }) => key),
+            }
+          )
+          : result.warnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+            ? removedPushDeployResolutions(result.environmentName, result.planRunId, {
+              hasPromoteFrom: Boolean(plannedEnvironmentSpec?.deploy?.promoteFrom),
+              confirmActions: confirmIds,
+            })
+            : undefined
+        : undefined;
+
       return commandSuccess(
         {
           planId: result.planRunId,
@@ -1313,6 +1347,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             ...(currentSpec && scope !== 'retained-cleanup' && scope !== 'secrets' ? environmentResourceWarnings(currentSpec, result.environmentName) : []),
           ],
           next,
+          ...(planResolutions ? { resolutions: planResolutions } : {}),
           ...(hardBlockRecovery?.agentInstruction ? {
             agentInstruction: independentDnsServiceHint
               ? {
@@ -1866,6 +1901,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : !hasConfigurationDrift && restartRequired && deployStrategy === 'branch' && deployTrigger === 'ci'
               ? ['hv_ci_trigger', 'hv_ci_status', 'hv_status']
               : undefined,
+          ...(blocked.length === 0 && sourceWarnings.length === 0
+            && delegatedSecrets.inputRequired.length === 0 && delegatedSecrets.blockers.length === 0
+            && deployStrategy === 'branch' && deployTrigger === 'ci'
+            && !ciNeedsSync && !ciDeploy.error && appliedContractState === 'needs-sync'
+            ? { resolutions: appliedContractMismatchResolutions(envName) }
+            : {}),
         }
       );
     }))

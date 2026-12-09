@@ -19,6 +19,7 @@ import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField } from './schemas.js';
 import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
+import { appliedContractMismatchResolutions } from '../application/resolutions.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -315,6 +316,7 @@ function throwOnAppliedContractMismatch(mismatch: ManagedCiAppliedContractMismat
       details: mismatch,
       hint: `Run hv_plan and hv_apply for ${mismatch.environment} to reconcile the environment and update the applied deployment contract, then retry hv_ci_trigger.`,
       next: ['hv_plan', 'hv_apply', 'hv_ci_trigger'],
+      resolutions: appliedContractMismatchResolutions(mismatch.environment, { includeRollbackOption: true }),
     }
   );
 }

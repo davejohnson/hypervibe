@@ -636,6 +636,13 @@ describe('hv_ci_trigger', () => {
     expect(res.hint).toContain('hv_plan');
     expect(res.hint).toContain('hv_apply');
     expect(res.next).toEqual(['hv_plan', 'hv_apply', 'hv_ci_trigger']);
+    expect(res.resolutions).toMatchObject({
+      kind: 'policy',
+      options: [
+        expect.objectContaining({ command: 'hv_plan env="production"' }),
+        expect.objectContaining({ command: 'hv_rollback env="production"' }),
+      ],
+    });
     expect(trigger).not.toHaveBeenCalled();
     await t.close();
   });
