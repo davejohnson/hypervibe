@@ -211,6 +211,7 @@ function mockPreviousSuccessfulRelease(
     total_count: 1,
     artifacts: [runId === 20 ? releaseArtifact(20, currentSha) : releaseArtifact(10, previousSha)],
   }));
+  vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockRejectedValue(new Error('No applied hash mocked in rollback fixture'));
   return vi.spyOn(GitHubAdapter.prototype, 'triggerWorkflow').mockResolvedValue();
 }
 
@@ -1430,11 +1431,11 @@ describe('hv_rollback', () => {
     const { project, workflow } = seedManagedCiRollbackProject('redeploy-current-stale-hash-app');
     const currentSha = 'c'.repeat(40);
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(workflow.content);
+    const trigger = mockPreviousSuccessfulRelease(workflow, currentSha, currentSha);
     vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
       name: 'HYPERVIBE_APPLIED_SPEC_HASH',
       value: '0'.repeat(64),
     });
-    const trigger = mockPreviousSuccessfulRelease(workflow, currentSha, currentSha);
     vi.mocked(GitHubAdapter.prototype.listWorkflowRuns).mockResolvedValue({
       total_count: 1,
       workflow_runs: [workflowRun(20, 'completed', 'success', '2026-07-20T00:00:00Z')],
