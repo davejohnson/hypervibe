@@ -74,6 +74,36 @@ export function forgetTornDownEnvironment(project: Project, spec: ProjectSpec, e
   return removeReleaseWorkflow(root, environmentName) + envFile;
 }
 
+export type CloudProjectRemovalTarget =
+  | { provider: 'cloudrun'; projectName: string; gcpProjectId: string }
+  | { provider: 'aws'; projectName: string; awsAccountId: string }
+  | { provider: 'azure'; projectName: string };
+
+/** The exact `hv_connections` call that removes Hypervibe's cloud project or account setup once no environments remain. */
+export function removeProjectCall(target: CloudProjectRemovalTarget): string {
+  if (target.provider === 'cloudrun') {
+    return `hv_connections provider="cloudrun" action="remove-project" project="${target.projectName}" gcpProjectId="${target.gcpProjectId}" adminAuth="default"`;
+  }
+  if (target.provider === 'aws') {
+    return `hv_connections provider="aws" action="remove-project" project="${target.projectName}" awsAccountId="${target.awsAccountId}"`;
+  }
+  return `hv_connections provider="azure" action="remove-project" project="${target.projectName}"`;
+}
+
+/** One-sentence follow-up appended when the last environment on a cloud provider leaves the spec. */
+export function lastEnvironmentRemovalHint(spec: ProjectSpec, removedEnvironmentName: string, target: CloudProjectRemovalTarget): string {
+  const otherSameCloud = Object.entries(spec.environments).some(([name, env]) =>
+    name !== removedEnvironmentName && env.hosting?.provider === target.provider);
+  if (otherSameCloud) return '';
+  if (target.provider === 'cloudrun') {
+    return ` No other Google Cloud environment remains in the spec. If no shared database server remains in ${target.gcpProjectId}, remove a Hypervibe-created Google project and its setup (image repository, build storage, logs) with ${removeProjectCall(target)}.`;
+  }
+  if (target.provider === 'aws') {
+    return ` No other AWS environment remains in the spec. To remove Hypervibe's setup from AWS account ${target.awsAccountId}, run ${removeProjectCall(target)}.`;
+  }
+  return ` No other Azure environment remains in the spec. To remove Hypervibe's Azure setup (resource group, Key Vault, deploy identity), run ${removeProjectCall(target)}.`;
+}
+
 export function describeFixedWorkerCountChanges(actions: PlanAction[], environment: EnvironmentSpec, countField: string): void {
   for (const action of actions) {
     const worker = environment.services[action.resource.name];

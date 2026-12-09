@@ -22,7 +22,7 @@ import { azureProjectEnvironments, commonEngineProblems } from '../domain/servic
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
+import { forgetTornDownEnvironment, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
@@ -1074,7 +1074,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
     ...(environmentSpec.database ? ['Azure keeps no final snapshot of a deleted database; export it first if you need the data.'] : []),
     !remaining.length ? 'The last Azure environment is being removed, including the project network, app environment and registry.' : `The shared network, app environment and registry stay for ${remaining.join(', ')}.`,
     ...(retiringSharedServer ? ['The last database on the project’s shared PostgreSQL server is being removed. This teardown also removes that server.'] : []),
-    `Hypervibe's access (resource group, Key Vault, deploy identity) stays, for other environments of ${project.name}.`,
+    `Hypervibe's access (resource group, Key Vault, deploy identity) stays, for other environments of ${project.name}. Once no environments remain, remove Hypervibe's setup with ${removeProjectCall({ provider: 'azure', projectName: project.name })}.`,
   ];
   return recordPlan(project, context, params, actions, warnings, { planId, teardown: true, build: { planId: buildPlanId, state: context.buildState }, ...shared });
 }
@@ -1222,7 +1222,8 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
       ctx.repos.environments.updatePlatformBindings(current.id, { ...rest, engine: {}, azure: { tornDownAt: new Date().toISOString() } });
       // The environment is gone; removing it from the spec keeps the next plan from recreating it.
       const workflow = forgetTornDownEnvironment(params.project, params.spec, context.environmentName);
-      return { success: true, message: `Purged ${purged.removed} secret(s) from Key Vault and confirmed that the app resources tagged for ${context.environmentName} are gone.${workflow}` };
+      const projectHint = lastEnvironmentRemovalHint(params.spec, context.environmentName, { provider: 'azure', projectName: params.project.name });
+      return { success: true, message: `Purged ${purged.removed} secret(s) from Key Vault and confirmed that the app resources tagged for ${context.environmentName} are gone.${workflow}${projectHint}` };
     }
     default:
       return { success: false, status: 'blocked', message: `No engine-stage authority exists for ${action.id}.` };
