@@ -62,23 +62,38 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
     estimate: 'CloudFront charges depend on viewer requests and data delivered. Your DNS provider’s existing zone and query pricing also applies.' });
   const publicWeb = workloads.some(service => (service.workloadKind ?? 'web') === 'web' && service.public !== false);
   if (publicWeb) lines.push({ item: 'Shared public load balancer', estimate: 'about $25 a month for the shared load balancer. The environment’s share is unknown.', sharedMonthlyUsd: 25 });
+  const auroraSettings = environment.database
+    ? {
+        ...sharedDatabaseServerDefaults.aws,
+        ...(environment.database.placement === 'dedicated'
+          ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(environment) }
+          : spec?.databaseServers?.aws),
+      }
+    : undefined;
+  const fallbackGatedByWebTraffic = Boolean(auroraSettings && auroraSettings.minCapacity === 0 && publicWeb);
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind !== 'worker') continue;
     if (service.workerPaused) lines.push({ item: `Worker ${name} (paused)`, estimate: '$0 for worker compute after all its tasks stop' });
-    else if (isQueueOnDemandWorker(service)) lines.push({
-      item: `Worker ${name} (on demand via Step Functions wake + Fargate task; 5-minute fallback = ~8,760 checks/month)`,
-      fixedMonthlyUsd: 0,
-      estimate: '$0 fixed compute while idle (about 1–2 cents per hour of active Fargate draining; Step Functions Express and EventBridge Scheduler fallback checks stay within pennies/free tier, and when Aurora auto-pauses the fallback checks web traffic before waking the database).',
-    });
+    else if (isQueueOnDemandWorker(service)) lines.push(
+      fallbackGatedByWebTraffic
+        ? {
+            item: `Worker ${name} (on demand via Step Functions wake + Fargate task; 5-minute fallback = ~8,760 checks/month)`,
+            fixedMonthlyUsd: 0,
+            estimate: '$0 fixed compute while idle (about 1–2 cents per hour of active Fargate draining; Step Functions Express and EventBridge Scheduler fallback checks stay within pennies/free tier, and when Aurora auto-pauses with a public web service the fallback skips quiet periods with no recent web traffic so it does not wake the database—if a private producer’s direct wake fails during quiet hours, queued work waits until web traffic or another wake arrives).',
+          }
+        : {
+            item: `Worker ${name} (on demand via Step Functions wake + Fargate task; unconditional 5-minute fallback = ~8,760 launches/month)`,
+            fixedMonthlyUsd: 3,
+            estimate: 'about $3 per month for recurring 5-minute fallback launches while idle (~8,760 starts × AWS Fargate’s 1-minute billing minimum = ~146 task-hours/month at 0.25 vCPU, 0.5 GB and a public IPv4 address in us-east-1), plus about 1–2 cents per hour of active Fargate draining.',
+          }
+    );
     else if (service.onDemand) lines.push({ item: `Worker ${name} (on demand)`, estimate: '$0 for worker compute while idle, about 1–2 cents per hour while working' });
     else lines.push({ item: `Worker ${name} (always on)`, estimate: 'about $13 per month for a quarter vCPU, 0.5 GB of memory and a public IPv4 address', fixedMonthlyUsd: 13 });
   }
   const cron = workloads.filter((service) => service.workloadKind === 'cron').length;
   if (cron) lines.push({ item: `${cron} scheduled job(s) on Fargate`, estimate: 'Compute is billed when a scheduled job runs, even with zero incoming requests.' });
-  if (environment.database) {
-    const dedicated = environment.database.placement === 'dedicated';
-    const { minCapacity, maxCapacity, pauseAfterSeconds } = { ...sharedDatabaseServerDefaults.aws,
-      ...(dedicated ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(environment) } : spec?.databaseServers?.aws) };
+  if (auroraSettings) {
+    const { minCapacity, maxCapacity, pauseAfterSeconds } = auroraSettings;
     lines.push({ item: `Aurora Serverless Postgres, ${minCapacity}–${maxCapacity} capacity units${minCapacity === 0 ? `, pauses after ${pauseAfterSeconds} seconds idle` : ''}`,
       estimate: minCapacity === 0 ? '$0 compute while paused. Active compute, storage and I/O are billed separately.'
         : `Compute is billed for at least ${minCapacity} capacity units even when idle. Storage and I/O are billed separately.` });

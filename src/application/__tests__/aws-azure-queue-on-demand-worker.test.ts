@@ -324,6 +324,44 @@ describe('AWS queue-triggered on-demand workers (mode: "on-demand")', () => {
     const workerLine = review.items.find((line) => line.item.includes('Worker worker'));
     expect(workerLine?.fixedMonthlyUsd).toBe(0);
     expect(workerLine?.estimate).toContain('Aurora auto-pauses');
+    expect(workerLine?.estimate).toContain('private producer');
+
+    // Without an auto-pausing Aurora + public web traffic gate, the 5-minute fallback launches a Fargate task
+    // every 5 minutes (~8,760 starts × 1-minute billing minimum = ~146 task-hours/month), so idle cost is non-zero.
+    const noWebSpec = projectSpecSchema.parse({
+      version: 1, project: 'studio',
+      environments: {
+        staging: {
+          hosting: { provider: 'aws' },
+          database: { provider: 'rds', version: 17 },
+          services: {
+            worker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'node worker.js' },
+          },
+        },
+      },
+    });
+    const noWebReview = awsCostReview(noWebSpec.environments.staging!, 'staging', noWebSpec);
+    const noWebWorker = noWebReview.items.find((line) => line.item.includes('Worker worker'));
+    expect(noWebWorker?.fixedMonthlyUsd).toBe(3);
+    expect(noWebWorker?.estimate).toContain('146 task-hours');
+    expect(noWebWorker?.estimate).toContain('1-minute');
+
+    const dedicatedDbSpec = projectSpecSchema.parse({
+      version: 1, project: 'studio',
+      environments: {
+        prod: {
+          hosting: { provider: 'aws' },
+          database: { provider: 'rds', version: 17, placement: 'dedicated' },
+          services: {
+            web: { workloadKind: 'web', public: true, startCommand: 'node server.js' },
+            worker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'node worker.js' },
+          },
+        },
+      },
+    });
+    const dedicatedReview = awsCostReview(dedicatedDbSpec.environments.prod!, 'prod', dedicatedDbSpec);
+    const dedicatedWorker = dedicatedReview.items.find((line) => line.item.includes('Worker worker'));
+    expect(dedicatedWorker?.fixedMonthlyUsd).toBe(3);
 
     const described = describeCloudChanges({
       id: 'service:worker', name: 'worker', kind: 'service', provider: 'aws', type: 'create', verified: true,

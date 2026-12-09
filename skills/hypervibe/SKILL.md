@@ -211,9 +211,12 @@ maximum before approval. An unknown amount must be shown as unknown.
 
 Keep running costs low by default. For bursty background queues on Google Cloud,
 AWS and Azure, recommend `mode: "on-demand"` on `workloadKind: "worker"` (it
-sleeps at `$0` fixed compute when idle, wakes within seconds via the injected
-`WORKER_WAKE_URL` doorbell, and runs a 5-minute fallback check against
-`POST /_hypervibe/drain`). Use `mode: "continuous"` only when the worker must
+sleeps at `$0` fixed compute when idle on GCP, Azure, and AWS with auto-pausing
+Aurora + public web—or ~$3/mo on AWS when the 5-minute fallback runs
+unconditionally—wakes within seconds via the injected `WORKER_WAKE_URL`
+doorbell, and runs a 5-minute fallback check against `POST /_hypervibe/drain`;
+on AWS with auto-pausing Aurora and public web, quiet periods with zero web
+traffic skip the fallback to preserve database auto-pause). Use `mode: "continuous"` only when the worker must
 listen continuously and show its monthly baseline cost first, especially in
 non-production environments. Existing specs using `onDemand.pendingWorkQuery`
 (one read-only `SELECT count(*)` polled once a minute) remain supported. See
