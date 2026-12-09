@@ -505,6 +505,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? unresolvedGitHubCheckRuntimeIssues(result.spec.github, result.spec.runtime)
           : [];
         const warnings = [
+          ...(result.warnings ?? []),
           ...(result.adopted && result.source?.kind === 'repo'
             ? [`${result.source.path} changed outside hypervibe; recorded as revision ${result.revision}.`] : []),
           ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
@@ -1006,9 +1007,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(planned.customDomains && { customDomains: planned.customDomains }),
           confirmActions: planned.confirmActions,
         }, {
-          warnings: scope !== 'teardown' && selected && dailyBucketNames(selected).length
-            ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
-            : planned.warnings,
+          warnings: [
+            ...(specResult.warnings ?? []),
+            ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
+              ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
+              : planned.warnings),
+          ],
           hint: waiting.length && !pending.length
             ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
             : pending.length === 0 ? 'No infrastructure changes are needed.'
@@ -1079,7 +1083,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
             specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
             unchanged: dns.actions.length - pendingDns.length, confirmActions: dns.confirmActions,
-          }, { warnings: dns.warnings, hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
+          }, { warnings: [...(currentSpecResult?.warnings ?? []), ...dns.warnings], hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
         }
         const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
         if (readyDnsIds.size) {
@@ -1293,7 +1297,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
-          const engineWarnings = workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`);
+          const engineWarnings = [
+            ...(specResult.warnings ?? []),
+            ...workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`),
+          ];
           if (retainedEnvironment?.platformBindings.engineCi) {
             try {
               if (engineCiIntent(specResult.spec, envName)) {
@@ -1314,12 +1321,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec);
         const observations = { ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
         if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), partial: true, workers: 'not read', ...observations },
-          { warnings: ['The target environment has no local hosting binding yet.'] });
+          { warnings: [...(specResult.warnings ?? []), 'The target environment has no local hosting binding yet.'] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [...(specResult.warnings ?? []), engine.blocked] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
           environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained,
-        }, { warnings: [engine.blocked] });
+        }, { warnings: [...(specResult.warnings ?? []), engine.blocked] });
         if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { details: { accessReview: access() }, next: ['hv_connections'] });
         const ages = await secretAges(ctx, project, specResult.spec, envName);
         if (!('blocked' in ages)) {
@@ -1329,7 +1336,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
         return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
-          warnings: engine.warnings,
+          warnings: [...(specResult.warnings ?? []), ...engine.warnings],
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],
         });
@@ -1338,7 +1345,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (lifecycleFailure && envSpec) {
         if (!retainedDatabases.length) validateInstalledProviders(specResult.spec, envName);
         return commandSuccess({ environment: envName, partial: true, verified: false, ...retained },
-          { warnings: [lifecycleFailure.message, 'Full infrastructure drift is unavailable. Only the listed operations were observed.'] });
+          { warnings: [...(specResult.warnings ?? []), lifecycleFailure.message, 'Full infrastructure drift is unavailable. Only the listed operations were observed.'] });
       }
       if (!envSpec) {
         if (shouldPlanGitHubInfrastructure(specResult.spec, envName)) {
@@ -1367,7 +1374,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             blocked,
             ...(blocked.length > 0 ? connectionRecoveryDetails(blocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl }) : {}),
           }, {
-            warnings: github.warnings,
+            warnings: [...(specResult.warnings ?? []), ...github.warnings],
             hint: blocked.length > 0
               ? connectionRecoveryHint(blocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, after: 'Then rerun hv_status or hv_plan.' })
               : drift.length > 0
@@ -1736,7 +1743,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           },
         },
         {
-          warnings: [...warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
+          warnings: [...(specResult.warnings ?? []), ...warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
           hint: blocked.length > 0
             ? connectionRecoveryHint(blocked, {
               project: project.name,

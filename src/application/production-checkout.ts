@@ -8,6 +8,7 @@ import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { CommandContext } from './context.js';
 import { environmentBindingsUnchanged, matchesLocalHandoffDnsExport, matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
 import { handoffReviewSchema, type HandoffReview } from '../domain/plan/domain-handoff.js';
@@ -132,7 +133,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   const crossEnvironment = ['credentials', 'domain-handoff', 'shared-database'].includes(String(input.scope));
 
   const roots = new Set((currentWorkspaceDirectories() ?? [process.cwd()]).map(dir => findRepoRoot(dir)));
-  const stored = project ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(project.id)?.document) : undefined;
+  const stored = project ? projectSpecSchema.safeParse(stripRetiredSpecFields(new ProjectSpecRepository().findLatest(project.id)?.document).document) : undefined;
   const recorded = stored?.success ? stored.data : undefined;
   let verified;
   for (const root of roots) {
@@ -148,7 +149,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     if (!file && !matchesOrigin) continue;
     const name = matched?.name ?? file?.spec.project;
     if (!name) continue;
-    const storedSpec = !file && matched ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(matched.id)?.document) : undefined;
+    const storedSpec = !file && matched ? projectSpecSchema.safeParse(stripRetiredSpecFields(new ProjectSpecRepository().findLatest(matched.id)?.document).document) : undefined;
     const spec = file?.spec ?? (storedSpec?.success ? storedSpec.data : undefined);
     let selection = input;
     if (resolveDefinition) {

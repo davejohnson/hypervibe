@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { ProductionSource } from '../lib/production-source.js';
 import { HvError } from './results.js';
 
@@ -45,7 +46,7 @@ export async function readPublishedSetup(root: string) {
   }
   let document: unknown;
   try { document = JSON.parse(config.out); } catch { /* report a missing or unreadable published setup below */ }
-  const parsed = projectSpecSchema.safeParse(document);
+  const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(document).document);
   if (!parsed.success) throw new HvError('VALIDATION', 'Hypervibe could not read the published project setup. Check .hypervibe/spec.json on the default branch.');
   return { defaultCommit, defaultBranch, spec: parsed.data };
 }

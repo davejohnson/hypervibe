@@ -5,6 +5,7 @@ import {
   type EnvironmentSpec,
   type ProjectSpec,
 } from '../../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../../domain/spec/retired-spec-fields.js';
 
 export const MAX_COMMITTED_SPEC_BYTES = 1024 * 1024;
 export const COMMITTED_SPEC_PATH = '.hypervibe/spec.json' as const;
@@ -518,7 +519,7 @@ export function parseCommittedProjectSpecV1(
   input: CommittedSpecInspectionInputV1
 ): { spec: ProjectSpec; receipt: CommittedSpecInspectionReceiptV1 } {
   const { source, actualSha256, document } = readCommittedJsonSourceV1(input);
-  const parsed = projectSpecSchema.safeParse(document);
+  const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(document).document);
   if (!parsed.success) {
     inspectionError('INVALID_SPEC', 'Committed spec does not match the Hypervibe project schema.', {
       issues: parsed.error.issues.slice(0, 5).map((issue) => ({

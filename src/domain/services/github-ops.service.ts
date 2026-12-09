@@ -12,6 +12,7 @@ import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js
 import type { GitHubCredentials } from '../../adapters/providers/github/github.adapter.js';
 import type { Project } from '../entities/project.entity.js';
 import { projectSpecSchema, type IosSpec } from '../spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../spec/retired-spec-fields.js';
 import { effectiveRuntimeInstallCommand, type ProjectRuntime } from '../spec/project-runtime.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
@@ -158,7 +159,7 @@ export function resolveBranchDeployTargets(project: Project, installedPromotion?
   skippedEnvironments: string[];
 } {
   const specRow = projectSpecRepo.findLatest(project.id);
-  const parsedSpec = specRow ? projectSpecSchema.safeParse(specRow.document) : null;
+  const parsedSpec = specRow ? projectSpecSchema.safeParse(stripRetiredSpecFields(specRow.document).document) : null;
   if (parsedSpec?.success) {
     const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, installedPromotion, mobileEnvironment);
     const byEnvironment = new Map(resolved.targets.map((target) => [target.environmentName, target]));

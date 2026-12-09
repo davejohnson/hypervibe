@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
+import { stripRetiredSpecFields } from './retired-spec-fields.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import {
@@ -27,6 +28,8 @@ export interface RepoSpecFile {
   /** Original JSON document, retained for release-contract hashing. */
   document: unknown;
   spec: ProjectSpec;
+  /** Non-blocking warnings for retired spec declarations ignored during read. */
+  warnings?: string[];
 }
 
 export interface RepoSpecWrite {
@@ -187,7 +190,8 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
   } catch {
     throw new Error(`${specPath} is not valid JSON. Fix the file (or intentionally delete it to fall back to the local spec) and retry.`);
   }
-  const parsed = projectSpecSchema.safeParse(document);
+  const stripped = stripRetiredSpecFields(document);
+  const parsed = projectSpecSchema.safeParse(stripped.document);
   if (!parsed.success) {
     const issues = parsed.error.issues
       .slice(0, 5)
@@ -195,7 +199,13 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
       .join('; ');
     throw new Error(`${specPath} does not match the project spec schema: ${issues}. Fix the file (or delete it to fall back to the local spec) and retry.`);
   }
-  return { root, path: specPath, document, spec: parsed.data };
+  return {
+    root,
+    path: specPath,
+    document,
+    spec: parsed.data,
+    ...(stripped.warnings.length > 0 ? { warnings: stripped.warnings } : {}),
+  };
 }
 
 /** Replace just the repository document when ancillary files and release contracts must stay byte-for-byte intact. */

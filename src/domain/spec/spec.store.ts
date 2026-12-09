@@ -5,6 +5,7 @@ import { ProjectSpecRepository, type ProjectSpecRow } from '../../adapters/db/re
 import { HvError } from '../../application/results.js';
 import type { Project } from '../entities/project.entity.js';
 import { currentProjectSpecSchema, projectSpecSchema, type ProjectSpec, type EnvironmentSpec, type ServiceSpec } from './spec.schema.js';
+import { stripRetiredSpecFields } from './retired-spec-fields.js';
 import {
   preflightRepoSpecWrite,
   readRepoSpecFile,
@@ -193,6 +194,8 @@ export interface SpecResult {
    * should surface this so out-of-band edits are visible, not silent.
    */
   adopted?: boolean;
+  /** Non-blocking warnings for retired spec declarations ignored during read. */
+  warnings?: string[];
 }
 
 function sameSpec(a: unknown, b: unknown): boolean {
@@ -212,73 +215,82 @@ function isRetiredSchemaRejection(issues: readonly { message: string }[]): boole
   return issues.length > 0 && issues.every(issue => /\b(?:was|has been) removed\b/i.test(issue.message));
 }
 
-function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'writer'>, projectId: string): ProjectSpec {
+function parseStoredSpecWithWarnings(
+  row: Pick<ProjectSpecRow, 'document' | 'revision' | 'writer'>,
+  projectId: string
+): { spec: ProjectSpec; warnings: string[] } {
   const { document, revision, writer } = row;
-  const parsed = projectSpecSchema.safeParse(document);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const path = issue?.path.join('.') || '(root)';
-    const detail = `persisted JSON has an invalid shape (${path}: ${issue?.message ?? 'unknown'})`;
-    const reader = currentSpecWriter();
-    if (writer && writer.schema !== reader.schema) {
-      const order = compareReleaseVersions(writer.version, reader.version);
-      const olderWriter = (order !== null && order < 0)
-        || ((order === null || order <= 0) && isRetiredSchemaRejection(parsed.error.issues));
-      if (olderWriter) {
-        throw new HvError(
-          'VALIDATION',
-          `Cannot read stored desired state for project ${projectId} at revision ${revision}: `
-          + `it was written by an older Hypervibe build (${writer.version}, spec schema ${writer.schema}) `
-          + `and this runtime (${reader.version}, spec schema ${reader.schema}) rejects it: ${detail}. `
-          + 'Update .hypervibe/spec.json or replace the desired state with hv_spec replace=true. '
-          + 'Hypervibe refuses to treat unreadable desired state as empty; do not edit or delete the stored revision.',
-          {
-            details: {
-              reason: 'spec-schema-retired',
-              projectId,
-              revision,
-              writer,
-              reader,
-            },
-            next: ['hv_spec'],
-          },
-        );
-      }
-      // A different build wrote this revision. Fail closed, but say how to
-      // recover: the state is most likely valid for that build, not corrupt.
-      const relation = order !== null && order > 0 ? 'a newer Hypervibe' : 'a different Hypervibe build';
-      const upgrade = order !== null && order > 0
-        ? `Upgrade Hypervibe to ${writer.version} or later`
-        : 'Upgrade or rebuild this Hypervibe runtime to match the writer';
+  const reader = currentSpecWriter();
+  const order = writer ? compareReleaseVersions(writer.version, reader.version) : null;
+  const strictlyNewerWriter = Boolean(writer && writer.schema !== reader.schema && order !== null && order > 0);
+  const stripped = strictlyNewerWriter ? { document, warnings: [] as string[] } : stripRetiredSpecFields(document);
+  const parsed = projectSpecSchema.safeParse(stripped.document);
+  if (parsed.success) {
+    return { spec: parsed.data, warnings: stripped.warnings };
+  }
+  const issue = parsed.error.issues[0];
+  const path = issue?.path.join('.') || '(root)';
+  const detail = `persisted JSON has an invalid shape (${path}: ${issue?.message ?? 'unknown'})`;
+  if (writer && writer.schema !== reader.schema) {
+    const olderWriter = (order !== null && order < 0)
+      || ((order === null || order <= 0) && isRetiredSchemaRejection(parsed.error.issues));
+    if (olderWriter) {
       throw new HvError(
-        'UNSUPPORTED',
+        'VALIDATION',
         `Cannot read stored desired state for project ${projectId} at revision ${revision}: `
-        + `it was written by ${relation} (${writer.version}, spec schema ${writer.schema}) `
+        + `it was written by an older Hypervibe build (${writer.version}, spec schema ${writer.schema}) `
         + `and this runtime (${reader.version}, spec schema ${reader.schema}) rejects it: ${detail}. `
-        + `${upgrade}, then restart its MCP server. Hypervibe refuses to treat unreadable desired state as empty; `
-        + 'do not edit or delete the stored revision.',
+        + 'Update .hypervibe/spec.json or replace the desired state with hv_spec replace=true. '
+        + 'Hypervibe refuses to treat unreadable desired state as empty; do not edit or delete the stored revision.',
         {
           details: {
-            reason: 'spec-writer-mismatch',
+            reason: 'spec-schema-retired',
             projectId,
             revision,
             writer,
             reader,
           },
-          agentInstruction: {
-            action: 'ask_user',
-            message: 'Stop here. Tell the user which Hypervibe version wrote this project and that this runtime must be upgraded and restarted; do not modify stored state or retry with workarounds.',
-          },
+          next: ['hv_spec'],
         },
       );
     }
-    throw new Error(
+    // A different build wrote this revision. Fail closed, but say how to
+    // recover: the state is most likely valid for that build, not corrupt.
+    const relation = order !== null && order > 0 ? 'a newer Hypervibe' : 'a different Hypervibe build';
+    const upgrade = order !== null && order > 0
+      ? `Upgrade Hypervibe to ${writer.version} or later`
+      : 'Upgrade or rebuild this Hypervibe runtime to match the writer';
+    throw new HvError(
+      'UNSUPPORTED',
       `Cannot read stored desired state for project ${projectId} at revision ${revision}: `
-      + `${detail}. `
-      + 'Hypervibe refuses to treat unreadable desired state as empty.'
+      + `it was written by ${relation} (${writer.version}, spec schema ${writer.schema}) `
+      + `and this runtime (${reader.version}, spec schema ${reader.schema}) rejects it: ${detail}. `
+      + `${upgrade}, then restart its MCP server. Hypervibe refuses to treat unreadable desired state as empty; `
+      + 'do not edit or delete the stored revision.',
+      {
+        details: {
+          reason: 'spec-writer-mismatch',
+          projectId,
+          revision,
+          writer,
+          reader,
+        },
+        agentInstruction: {
+          action: 'ask_user',
+          message: 'Stop here. Tell the user which Hypervibe version wrote this project and that this runtime must be upgraded and restarted; do not modify stored state or retry with workarounds.',
+        },
+      },
     );
   }
-  return parsed.data;
+  throw new Error(
+    `Cannot read stored desired state for project ${projectId} at revision ${revision}: `
+    + `${detail}. `
+    + 'Hypervibe refuses to treat unreadable desired state as empty.'
+  );
+}
+
+function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'writer'>, projectId: string): ProjectSpec {
+  return parseStoredSpecWithWarnings(row, projectId).spec;
 }
 
 /**
@@ -328,18 +340,29 @@ export class SpecStore {
   getForInspection(project: Project): SpecResult | null {
     const latest = this.repo.findLatest(project.id);
     if (!latest) return null;
-    const spec = parseStoredSpec(latest, project.id);
+    const stored = parseStoredSpecWithWarnings(latest, project.id);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
-      if (!sameSpec(spec, repoSpec.spec)) {
+      if (!sameSpec(stored.spec, repoSpec.spec)) {
         throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.', {
           hint: `Review ${repoSpec.path}. To record the checkout setup on this device, run hv_spec project=${JSON.stringify(project.name)} spec={} and repeat the preview.`,
           next: ['hv_spec'],
         });
       }
-      return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
+      const warnings = repoSpec.warnings?.length ? repoSpec.warnings : stored.warnings;
+      return {
+        spec: this.withRepositoryOwner(project.id, stored.spec),
+        revision: latest.revision,
+        source: { kind: 'repo', path: repoSpec.path },
+        ...(warnings.length > 0 ? { warnings } : {}),
+      };
     }
-    return { spec: this.withRepositoryOwner(project.id, spec), revision: latest.revision, source: { kind: 'local' } };
+    return {
+      spec: this.withRepositoryOwner(project.id, stored.spec),
+      revision: latest.revision,
+      source: { kind: 'local' },
+      ...(stored.warnings.length > 0 ? { warnings: stored.warnings } : {}),
+    };
   }
 
   /**
@@ -352,21 +375,41 @@ export class SpecStore {
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);
       const effective = this.withRepositoryOwner(project.id, structuredClone(repoSpec.spec));
-      // A repaired repository document can supersede an invalid historical revision.
-      const previous = latest && projectSpecSchema.safeParse(latest.document);
+      // A repaired repository document can supersede an invalid or newer-writer historical revision.
+      const reader = currentSpecWriter();
+      const latestOrder = latest?.writer ? compareReleaseVersions(latest.writer.version, reader.version) : null;
+      const latestIsStrictlyNewer = Boolean(
+        latest?.writer && latest.writer.schema !== reader.schema && latestOrder !== null && latestOrder > 0
+      );
+      const previous = latest && projectSpecSchema.safeParse(
+        latestIsStrictlyNewer ? latest.document : stripRetiredSpecFields(latest.document).document
+      );
       if (latest && previous?.success && sameSpec(previous.data, repoSpec.spec)) {
-        return { spec: effective, revision: latest.revision, source: { kind: 'repo', path: repoSpec.path } };
+        return {
+          spec: effective,
+          revision: latest.revision,
+          source: { kind: 'repo', path: repoSpec.path },
+          ...(repoSpec.warnings?.length ? { warnings: repoSpec.warnings } : {}),
+        };
       }
       const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, repoSpec.spec);
-      return { spec: effective, revision: row.revision, source: { kind: 'repo', path: repoSpec.path }, adopted: true };
+      return {
+        spec: effective,
+        revision: row.revision,
+        source: { kind: 'repo', path: repoSpec.path },
+        adopted: true,
+        ...(repoSpec.warnings?.length ? { warnings: repoSpec.warnings } : {}),
+      };
     }
 
     const latest = this.repo.findLatest(project.id);
     if (latest) {
+      const stored = parseStoredSpecWithWarnings(latest, project.id);
       return {
-        spec: this.withRepositoryOwner(project.id, parseStoredSpec(latest, project.id)),
+        spec: this.withRepositoryOwner(project.id, stored.spec),
         revision: latest.revision,
         source: { kind: 'local' },
+        ...(stored.warnings.length > 0 ? { warnings: stored.warnings } : {}),
       };
     }
 
@@ -406,6 +449,8 @@ export class SpecStore {
     if (row.writer && row.writer.schema !== reader.schema && order !== null && order > 0) {
       parseStoredSpec(row, projectId);
     }
+    const stripped = projectSpecSchema.safeParse(stripRetiredSpecFields(row.document).document);
+    if (stripped.success) return { status: 'parsed', spec: stripped.data };
     if (row.document && typeof row.document === 'object' && !Array.isArray(row.document)) {
       return { status: 'legacy', document: row.document as Record<string, unknown> };
     }
@@ -438,7 +483,7 @@ export class SpecStore {
     // before appending a revision. A failed repo write must not leave the
     // journal claiming desired state that never reached the checkout.
     const latest = this.repo.findLatest(project.id);
-    const previous = latest && projectSpecSchema.safeParse(latest.document);
+    const previous = latest && projectSpecSchema.safeParse(stripRetiredSpecFields(latest.document).document);
     this.withRepositoryOwner(project.id, parsed, previous?.success ? previous.data : undefined);
     // Re-parse after in-place owner defaults so .hypervibe/spec.json keeps canonical schema key order across teammate clones.
     parsed = currentProjectSpecSchema.parse(parsed);

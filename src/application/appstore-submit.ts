@@ -5,6 +5,7 @@ import type { CommandContext } from './context.js';
 import { commandError, commandSuccess, HvError, type CommandEnvelope } from './results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { getAppStoreConnectAdapter } from '../domain/services/appstore-ops.service.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
@@ -257,7 +258,7 @@ async function historicalSpec(github: GitHubAdapter, owner: string, repo: string
   if (content === null) invalid('The release source has no committed Hypervibe spec.');
   try {
     const raw = JSON.parse(content) as ProjectSpec;
-    const parsed = projectSpecSchema.safeParse(raw);
+    const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(raw).document);
     if (!parsed.success) invalid('The release source spec is invalid.');
     return { raw, spec: parsed.data };
   } catch {

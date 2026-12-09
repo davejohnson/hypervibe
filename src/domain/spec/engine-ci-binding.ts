@@ -2,6 +2,7 @@ import { z } from 'zod';
 import { environmentDeploymentContractHash } from '../services/deployment-contract.service.js';
 import { assertEngineCiIntent, engineCiIntent } from './engine-ci.js';
 import { projectSpecSchema } from './spec.schema.js';
+import { stripRetiredSpecFields } from './retired-spec-fields.js';
 import { azureCiRegistry } from './engine-ci-registry.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
 
@@ -74,7 +75,7 @@ export function parseEngineCiBinding(value: unknown): EngineCiBinding {
 /** Admission runs before authentication, uploads or builds. Missing evidence is a neutral no-deploy. */
 export function admitEngineCiRelease(input: { rawSpec: unknown; bindings: unknown; environmentName: string; repository: string; ref: string; sha: string }):
   { status: 'ready'; binding: EngineCiBinding; spec: z.infer<typeof projectSpecSchema> } | { status: 'skipped'; message: string } {
-  const spec = projectSpecSchema.parse(input.rawSpec);
+  const spec = projectSpecSchema.parse(stripRetiredSpecFields(input.rawSpec).document);
   const envelope = input.bindings === undefined ? undefined : repoBindingsFileSchema.parse(input.bindings);
   const value = envelope?.environments?.[input.environmentName]?.platformBindings?.engineCi;
   if (value === undefined || value === null) return { status: 'skipped', message: 'No applied CI binding is recorded. Apply the infrastructure and commit its bindings before enabling releases.' };
