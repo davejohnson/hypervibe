@@ -57,7 +57,7 @@ import {
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, forgetTornDownEnvironment } from './engine-shared.js';
+import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
@@ -1178,7 +1178,8 @@ export async function finishGcpTeardown(ctx: CommandContext, token: string, cont
   ctx.repos.environments.updatePlatformBindings(current.id, { ...rest, services: {}, engine: {}, gcp: { tornDownAt: new Date().toISOString() } });
   // The environment is gone; removing it from the spec keeps the next plan from recreating it.
   const workflow = forgetTornDownEnvironment(params.project, params.spec, environmentName);
-  return { success: true, message: `Google confirms ${environmentName}'s recorded resources are gone from ${context.gcpProjectId}. It was removed from the spec.${workflow}` };
+  const projectHint = lastEnvironmentRemovalHint(params.spec, environmentName, { provider: 'cloudrun', projectName: params.project.name, gcpProjectId: context.gcpProjectId });
+  return { success: true, message: `Google confirms ${environmentName}'s recorded resources are gone from ${context.gcpProjectId}. It was removed from the spec.${workflow}${projectHint}` };
 }
 
 export const GCP_STORAGE_EMPTY_OPERATION = 'gcpStorageEmpty';
@@ -2018,7 +2019,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       `Removes Google Cloud environment ${environmentName} (project ${context.gcpProjectId}, ${context.region}). This cannot be undone.`,
       ...googleBackupTeardownWarnings(context.environment),
       ...(placed ? placed.warnings : engineBinding.database ? ['The database is deleted with its backups; export it first if you need the data.'] : []),
-      `The project's own setup (enabled services, permissions, image repository and build storage) stays, for ${project.name}'s other environments.`);
+      `The project's own setup (enabled services, permissions, image repository and build storage) stays, for ${project.name}'s other environments. Once no environments (or shared database server) remain in ${context.gcpProjectId}, remove a Hypervibe-created project with ${removeProjectCall({ provider: 'cloudrun', projectName: project.name, gcpProjectId: context.gcpProjectId })}.`);
   }
   const observedGenerations = await serviceGenerations(token, context, environmentName);
   if ('blocked' in observedGenerations) return { blocked: [observedGenerations.blocked] };

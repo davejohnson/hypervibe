@@ -21,7 +21,7 @@ import { commonEngineProblems, environmentDomains, routeEnvironment } from '../d
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
+import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
@@ -718,7 +718,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
       ? 'The database\'s final snapshot is deleted too, so its data cannot be restored.'
       : `This environment is the only tenant of the Aurora cluster being removed. It keeps a final snapshot (${context.shared.prefix}-postgres-final) so its data can be restored; it costs a few cents per GB each month. Plan with deleteFinalSnapshot=true to remove it as well.`] : []),
     ...(dropActions.length ? [`${environmentName}'s database is dropped with no snapshot; the shared cluster's backups can restore the whole cluster to a point in the last day.`] : []),
-    `Hypervibe's access to this account stays, for other environments of ${project.name}.`,
+    `Hypervibe's access to this account stays, for other environments of ${project.name}. Once no environments remain in AWS account ${accountId}, remove Hypervibe's setup with ${removeProjectCall({ provider: 'aws', projectName: project.name, awsAccountId: accountId })}.`,
   ];
   return record(actions, warnings, { planId, domainReviews: built.domainReviews, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}) });
 }
@@ -1067,7 +1067,9 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
               aws: { naming: 2, tornDownAt: new Date().toISOString(), ...(kept ? { finalSnapshot: { identifier: kept, region: context.connection.region } } : {}) } });
             // The environment is gone; removing it from the spec keeps the next plan from recreating it.
             const workflow = forgetTornDownEnvironment(params.project, params.spec, environmentName);
-            if (workflow) return { ...removed, message: `${removed.message ?? ''}${workflow}`.trim() };
+            const projectHint = lastEnvironmentRemovalHint(params.spec, environmentName, { provider: 'aws', projectName: params.project.name, awsAccountId: context.connection.accountId });
+            const suffix = `${workflow}${projectHint}`;
+            if (suffix) return { ...removed, message: `${removed.message ?? ''}${suffix}`.trim() };
           }
           return removed;
         }

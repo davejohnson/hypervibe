@@ -49,4 +49,6 @@ it('does not hold the removal of an environment on that read', async () => {
   const { ctx, project, spec } = await arrange();
   const result = await awsEngine.planAwsTeardown(ctx, { project, spec, specRevision: 1, environmentName: 'testing' });
   expect(JSON.stringify(result)).not.toContain(refusal);
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  expect(result.warnings.join(' ')).toContain('hv_connections provider="aws" action="remove-project" project="warned-app" awsAccountId="111122223333"');
 });

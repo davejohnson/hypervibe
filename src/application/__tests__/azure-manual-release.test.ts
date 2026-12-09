@@ -223,6 +223,7 @@ it('plans both newly declared databases on one private Flexible Server and retir
     resource: { name: 'staging database' }, metadata: { host: f.layout.shared.databaseHost },
   });
   expect(removal.actions.find(action => action.id === 'cleanup:leftovers')?.metadata?.sharedRemoved).toBe(false);
+  expect(removal.warnings.join(' ')).toContain(`hv_connections provider="azure" action="remove-project" project="${f.project.name}"`);
   expect(plan.mock.calls.some(([request]) => request.state.partition === 'project-shared')).toBe(false);
 });
 

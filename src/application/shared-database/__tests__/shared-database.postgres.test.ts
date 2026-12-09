@@ -707,11 +707,15 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(await sharedDatabase.applyServerRemoval({ ...serverRequest, action: unprotect.action, reviewed: unprotect.reviewed })).toMatchObject({ success: false, status: 'blocked' });
     expect(google.servers[0]!.deletionProtection).toBe(true);
     saved.shown = honest;
-    expect((await sharedDatabase.applyServerRemoval({ ...serverRequest, action: unprotect.action, reviewed: unprotect.reviewed })).success).toBe(true);
+    const unprotected = await sharedDatabase.applyServerRemoval({ ...serverRequest, action: unprotect.action, reviewed: unprotect.reviewed });
+    expect(unprotected.success).toBe(true);
+    expect(unprotected.message).not.toContain('action="remove-project"');
     expect(google.servers[0]!.deletionProtection).toBe(false);
     const remove = await removalStep();
     expect([remove.action.id, remove.action.type, remove.action.dataBearing, remove.action.requiresConfirm]).toEqual(['shared-database:remove-server', 'destroy', true, true]);
-    expect((await sharedDatabase.applyServerRemoval({ ...serverRequest, action: remove.action, reviewed: remove.reviewed })).success).toBe(true);
+    const removed = await sharedDatabase.applyServerRemoval({ ...serverRequest, action: remove.action, reviewed: remove.reviewed });
+    expect(removed.success).toBe(true);
+    expect(removed.message).toContain(`hv_connections provider="cloudrun" action="remove-project" project="${project.name}" gcpProjectId="${GCP}" adminAuth="default"`);
     expect(google.servers).toEqual([]);
     expect(await sharedDatabase.planServerRemoval(serverRequest)).toEqual({ none: true });
   });

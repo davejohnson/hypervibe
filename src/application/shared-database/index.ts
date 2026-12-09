@@ -1,5 +1,6 @@
 import { chooseCloudSqlVersion, sharedServerOldestMajor, sharedCloudSqlConnections } from '../../domain/spec/database-defaults.js';
 import crypto from 'node:crypto';
+import { removeProjectCall } from '../engine-shared.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
@@ -426,6 +427,15 @@ export const sharedDatabase: SharedDatabaseEntry = {
   migrationTarget,
   async applyServerRemoval(request) {
     const users = recordedOn(scopeOf(request), request.recorded);
-    return users.length ? { success: false, status: 'blocked', message: stillRecorded(users) } : run(request, true);
+    if (users.length) return { success: false, status: 'blocked', message: stillRecorded(users) };
+    const result = await run(request, true);
+    const metadata = request.action.metadata as unknown as StepMetadata;
+    if (result.success && metadata.step === 'remove-server') {
+      return {
+        ...result,
+        message: `${result.message} If no environments remain in ${request.gcpProjectId}, remove a Hypervibe-created Google project and its remaining setup (image repository, build storage, logs) with ${removeProjectCall({ provider: 'cloudrun', projectName: request.project.name, gcpProjectId: request.gcpProjectId })}.`,
+      };
+    }
+    return result;
   },
 };
