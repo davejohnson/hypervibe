@@ -55,6 +55,20 @@ function latestPoint(series: TimeSeriesEntry[]): number | undefined {
   return undefined;
 }
 
+/** Sums the latest point from every returned series (e.g., GCS total_bytes split by storage_class). */
+function sumLatestPoints(series: TimeSeriesEntry[]): number | undefined {
+  let total = 0;
+  let seen = false;
+  for (const entry of series) {
+    const v = pointNumber(entry.points?.[0]);
+    if (v !== undefined) {
+      total += v;
+      seen = true;
+    }
+  }
+  return seen ? total : undefined;
+}
+
 function clampPct(ratioOrPct: number, isRatio = true): number {
   const pct = isRatio ? ratioOrPct * 100 : ratioOrPct;
   return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
@@ -289,7 +303,7 @@ export async function readGcpMetrics(
         startTime: dailyStart,
         endTime,
       }, fetchImpl, options.signal);
-      const val = latestPoint(series);
+      const val = sumLatestPoints(series);
       if (val !== undefined) {
         storage[bucket.logicalName] = { sizeBytes: Math.max(0, Math.round(val)) };
       }

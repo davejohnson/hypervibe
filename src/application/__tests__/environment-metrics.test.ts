@@ -74,6 +74,32 @@ describe('cloud runtime metrics readers', () => {
     expect(report.queues?.jobs).toEqual({ oldestUnackedSeconds: 180 });
   });
 
+  it('sums Google Cloud Storage total_bytes across multiple storage classes', async () => {
+    const fetchImpl = vi.fn(async (input: Parameters<typeof fetch>[0]) => {
+      const url = decodeURIComponent(String(input));
+      if (url.includes('storage/total_bytes')) {
+        return new Response(JSON.stringify({
+          timeSeries: [
+            { metric: { labels: { storage_class: 'STANDARD' } }, points: [{ value: { doubleValue: 1024 } }] },
+            { metric: { labels: { storage_class: 'NEARLINE' } }, points: [{ value: { doubleValue: 2048 } }] },
+          ],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ timeSeries: [] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const report = await readGcpMetrics('token', {
+      gcpProjectId: 'demo-proj',
+      region: 'us-central1',
+      services: [],
+      storage: [{ logicalName: 'documents', bucketName: 'demo-proj-prod-documents' }],
+      queues: [],
+    }, { fetchImpl });
+
+    expect(report.state).toBe('reported');
+    expect(report.storage?.documents).toEqual({ sizeBytes: 3072 });
+  });
+
   it('reports honest unavailability on GCP 403 permission errors', async () => {
     const fetchImpl = vi.fn(async () => new Response('Forbidden', { status: 403 })) as unknown as typeof fetch;
     const report = await readGcpMetrics('token', {
