@@ -8,6 +8,10 @@ import {
   getGitHubAdapter,
 } from '../domain/services/github-ops.service.js';
 import {
+  checkManagedCiAppliedContractBeforeTrigger,
+  type ManagedCiAppliedContractMismatch,
+} from '../domain/services/ci-deploy.service.js';
+import {
   connectionSetupOptions,
 } from '../domain/services/connection-guidance.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
@@ -298,6 +302,21 @@ function ciStatusOptionWarnings(
     logLines: usesLogs ? undefined : options.logLines,
     branch: usesBranch ? undefined : options.branch,
   });
+}
+
+function throwOnAppliedContractMismatch(mismatch: ManagedCiAppliedContractMismatch | null): void {
+  if (!mismatch) return;
+  const appliedLabel = mismatch.appliedHash ? mismatch.appliedHash.slice(0, 12) : 'missing';
+  const desiredLabel = mismatch.desiredHash.slice(0, 12);
+  throw new HvError(
+    'VALIDATION',
+    `Deployment blocked before dispatch for "${mismatch.environment}": the applied deployment contract in GitHub Actions (${appliedLabel}) does not match .hypervibe/spec.json at ${mismatch.targetRef} (${desiredLabel}).`,
+    {
+      details: mismatch,
+      hint: `Run hv_plan and hv_apply for ${mismatch.environment} to reconcile the environment and update the applied deployment contract, then retry hv_ci_trigger.`,
+      next: ['hv_plan', 'hv_apply', 'hv_ci_trigger'],
+    }
+  );
 }
 
 export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContext): void {
@@ -604,6 +623,22 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         const preparedInputs = spec && lifecycle?.prepareCredentialRollout
           ? await lifecycle.prepareCredentialRollout({ project, spec, definition: selectedDefinition, ref: selectedRef, inputs })
           : inputs;
+        if (spec && canonical.ciProvider === 'github-actions') {
+          const [ghOwner, ghRepo] = canonical.repository.canonicalScope.split('/');
+          const ghAdapter = ghOwner && ghRepo ? getGitHubAdapter(canonical.repository.canonicalScope) : null;
+          if (ghAdapter && !('error' in ghAdapter)) {
+            throwOnAppliedContractMismatch(await checkManagedCiAppliedContractBeforeTrigger({
+              adapter: ghAdapter.adapter,
+              owner: ghOwner!,
+              repo: ghRepo!,
+              spec,
+              definition: selectedDefinition,
+              ref: selectedRef,
+              targetCommit: source?.commit ?? sha,
+              inputs: preparedInputs,
+            }));
+          }
+        }
         const run = await canonical.ci.dispatch(canonical.repository, {
           definition: selectedDefinition,
           ref: selectedRef,
@@ -651,6 +686,18 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const preparedInputs = spec ? await devOpsProviderRegistry.ciProvider('github-actions')?.lifecycle.prepareCredentialRollout?.({ project, spec, definition: selectedDefinition, ref: selectedRef, inputs }) ?? inputs : inputs;
+      if (spec) {
+        throwOnAppliedContractMismatch(await checkManagedCiAppliedContractBeforeTrigger({
+          adapter,
+          owner,
+          repo,
+          spec,
+          definition: selectedDefinition,
+          ref: selectedRef,
+          targetCommit: source?.commit,
+          inputs: preparedInputs,
+        }));
+      }
       await adapter.triggerWorkflow(owner, repo, selectedDefinition, selectedRef, preparedInputs);
       ctx.repos.audit.create({
         action: 'hv.ci_trigger',

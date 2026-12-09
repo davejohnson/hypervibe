@@ -104,12 +104,20 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
       next: ['hv_runs'],
     });
   }
+  const staleAppliedContract = mode === 'redeploy'
+    && 'appliedContractStale' in result
+    && result.appliedContractStale === true;
+  const warnings = mode === 'rollback'
+    ? [note]
+    : staleAppliedContract
+      ? [`This restart uses the already-running release and does not update ${result.environment}'s applied deployment contract. Normal deployments will remain blocked at the safety gate until you run hv_plan and hv_apply for ${result.environment}.`]
+      : undefined;
   return commandSuccess(
     { ...payload, note },
     {
       hint: `${label} was dispatched but is not yet proven. Inspect the managed workflow with hv_ci_status; after success, verify the public endpoint with hv_health.`,
-      ...(mode === 'rollback' && { warnings: [note] }),
-      next: ['hv_ci_status'],
+      ...(warnings ? { warnings } : {}),
+      next: staleAppliedContract ? ['hv_ci_status', 'hv_plan'] : ['hv_ci_status'],
       agentInstruction: {
         action: 'stop_and_report',
         message: `Stop here. Report the exact ${mode === 'redeploy' ? 'redeployed' : 'rollback'} SHA and pending workflow, then inspect it only through hv_ci_status before running hv_health after success.`,

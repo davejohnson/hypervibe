@@ -1426,6 +1426,30 @@ describe('hv_rollback', () => {
     await t.close();
   });
 
+  it('warns without blocking when redeployCurrent runs while the applied deployment contract is stale', async () => {
+    const { project, workflow } = seedManagedCiRollbackProject('redeploy-current-stale-hash-app');
+    const currentSha = 'c'.repeat(40);
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(workflow.content);
+    vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+      name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+      value: '0'.repeat(64),
+    });
+    const trigger = mockPreviousSuccessfulRelease(workflow, currentSha, currentSha);
+    vi.mocked(GitHubAdapter.prototype.listWorkflowRuns).mockResolvedValue({
+      total_count: 1,
+      workflow_runs: [workflowRun(20, 'completed', 'success', '2026-07-20T00:00:00Z')],
+    });
+
+    const t = await makeClient();
+    const result = await t.call('hv_deploy', { project: project.name, env: 'production', redeployCurrent: true, confirm: true });
+
+    expect(result.ok).toBe(true);
+    expect(trigger).toHaveBeenCalledTimes(1);
+    expect(result.warnings).toContainEqual(expect.stringMatching(/does not update production.*applied deployment contract.*hv_plan.*hv_apply/i));
+    expect(result.next).toContain('hv_plan');
+    await t.close();
+  });
+
   it('does not combine a redeploy of the running release with deploy inputs', async () => {
     const { project, workflow } = seedManagedCiRollbackProject('redeploy-current-inputs-app');
     const trigger = mockPreviousSuccessfulRelease(workflow, 'c'.repeat(40), 'b'.repeat(40));
