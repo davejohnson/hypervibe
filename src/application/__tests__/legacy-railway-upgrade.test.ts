@@ -223,12 +223,19 @@ function mockHealthyLegacyIntegrations(
     if (filePath === productionWorkflow.path) return productionWorkflow.content;
     return null;
   });
-  vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockImplementation(async (_owner, _repo, envName) => ({
-    name: 'HYPERVIBE_APPLIED_SPEC_HASH',
-    value: appliedHashes[envName] ?? '0'.repeat(64),
-  }));
-  vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentVariable').mockImplementation(async (_owner, _repo, envName, _name, value) => {
-    appliedHashes[envName] = value;
+  const envVars: Record<string, string> = {
+    'staging:HYPERVIBE_APPLIED_SPEC_HASH': appliedHashes.staging ?? '0'.repeat(64),
+    'production:HYPERVIBE_APPLIED_SPEC_HASH': appliedHashes.production ?? '0'.repeat(64),
+  };
+  vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockImplementation(async (_owner, _repo, envName, name) => {
+    const key = `${envName}:${name}`;
+    return Object.hasOwn(envVars, key) ? { name, value: envVars[key]! } : null;
+  });
+  vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentVariable').mockImplementation(async (_owner, _repo, envName, name, value) => {
+    envVars[`${envName}:${name}`] = value;
+    if (name === 'HYPERVIBE_APPLIED_SPEC_HASH') {
+      appliedHashes[envName] = value;
+    }
   });
   vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({
     success: true, login: 'acme', scopes: ['repo', 'workflow'],
@@ -339,16 +346,28 @@ describe('frozen legacy Railway app upgrade compatibility (DG-137)', () => {
     expect(pubAction?.reason).toContain('deploy.autoDeploy=true');
     expect(pubAction?.reason).toContain('production=false');
 
-    // Following the guidance preserves automatic push deploys on staging.
-    const updatedSpec = structuredClone(FROZEN_SPEC);
-    updatedSpec.environments.staging.production = false;
-    updatedSpec.environments.staging.deploy.autoDeploy = true;
-    new SpecStore().replace(project, updatedSpec);
+    // Each documented remedy independently preserves automatic push deploys on staging.
+    const specWithProductionFalse = structuredClone(FROZEN_SPEC);
+    specWithProductionFalse.environments.staging.production = false;
+    new SpecStore().replace(project, specWithProductionFalse);
 
-    const fixedPlan = await t.call('hv_plan', { project: project.name, env: 'staging' });
-    expect(fixedPlan.ok).toBe(true);
-    const fixedAction = fixedPlan.data.actions.find((a: { id: string }) => a.id === 'ci:github-actions:staging:deploy-branch');
-    expect(fixedAction?.reason).not.toContain('no longer deploy');
+    const planWithProductionFalse = await t.call('hv_plan', { project: project.name, env: 'staging' });
+    expect(planWithProductionFalse.ok).toBe(true);
+    const actionWithProductionFalse = planWithProductionFalse.data.actions.find(
+      (a: { id: string }) => a.id === 'ci:github-actions:staging:deploy-branch'
+    );
+    expect(actionWithProductionFalse?.reason ?? '').not.toContain('no longer deploy');
+
+    const specWithAutoDeployTrue = structuredClone(FROZEN_SPEC);
+    specWithAutoDeployTrue.environments.staging.deploy.autoDeploy = true;
+    new SpecStore().replace(project, specWithAutoDeployTrue);
+
+    const planWithAutoDeployTrue = await t.call('hv_plan', { project: project.name, env: 'staging' });
+    expect(planWithAutoDeployTrue.ok).toBe(true);
+    const actionWithAutoDeployTrue = planWithAutoDeployTrue.data.actions.find(
+      (a: { id: string }) => a.id === 'ci:github-actions:staging:deploy-branch'
+    );
+    expect(actionWithAutoDeployTrue?.reason ?? '').not.toContain('no longer deploy');
     await t.close();
   });
 });
