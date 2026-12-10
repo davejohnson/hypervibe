@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { HttpDnsObserver } from '../../adapters/dns-observation/http-observer.js';
 import { PublicDnsClient } from '../../adapters/dns/public-dns.client.js';
+import { CloudflareAdapter } from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
 import { parseEnginePlan, translateEnginePlan } from '../../adapters/engine/opentofu/plan-mapping.js';
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { createCommandRegistry } from '../../application/commands.js';
@@ -66,6 +67,7 @@ async function fixture() {
   vi.spyOn(ctx.adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: adapter as unknown as IProviderLifecycleAdapter });
   const connection = ctx.repos.connections.create({ provider: 'cloudflare', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-token', accountId }) });
   ctx.repos.connections.updateStatus(connection.id, 'verified');
+  vi.spyOn(CloudflareAdapter.prototype, 'checkMaintenanceEdgePrerequisites').mockResolvedValue({ ready: true });
   const railway = ctx.repos.connections.create({ provider: 'railway', credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'synthetic-hosting' }) });
   ctx.repos.connections.updateStatus(railway.id, 'verified');
   vi.spyOn(HttpDnsObserver.prototype, 'observeZone').mockResolvedValue({ status: 'present', value: { identity, providerNativeId: zoneId,

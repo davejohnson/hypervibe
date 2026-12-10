@@ -167,10 +167,10 @@ export async function migrationCutoverReadiness(project: Project, environment: E
     action.id === `maintenance:${from}:edge` && action.metadata?.operation === MAINTENANCE_OPERATIONS.edgeEnable
     && dnsHostnameSchema.safeParse(action.metadata.hostname).data === domain);
   if (!alreadyForwarding && !edgeReady && !domainReady) problems.push(domainProblem);
-  if (!alreadyForwarding && !source.maintenance?.enabled && !routingRequested) {
+  if (!alreadyForwarding && !edgeReady && !routingRequested) {
     const cloudflare = getCloudflareAdapter(domain);
     if (!('error' in cloudflare) && typeof cloudflare.adapter.checkMaintenanceEdgePrerequisites === 'function') {
-      const edgeCheck = await cloudflare.adapter.checkMaintenanceEdgePrerequisites(domain);
+      const edgeCheck = await cloudflare.adapter.checkMaintenanceEdgePrerequisites(domain, cloudflare.scope ?? undefined);
       if (!edgeCheck.ready) problems.push(edgeCheck.reason);
     }
   }
