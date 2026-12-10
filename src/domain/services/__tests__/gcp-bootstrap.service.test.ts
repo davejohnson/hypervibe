@@ -230,6 +230,82 @@ describe('runGcpBootstrap', () => {
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
   });
 
+  it('attaches the sole active GCP organization and requested initial display name when creating a new project', async () => {
+    const project = { ...seedProject(), name: 'hls-property-care' };
+    const org = { name: 'organizations/95406390600', orgId: '95406390600', displayName: 'landseaproperty.com' };
+    const client = makeClient({
+      getProject: vi.fn(async () => null),
+      listActiveOrganizations: vi.fn(async () => [org]),
+    });
+    const dependencies = makeDependencies(client);
+    const preview = await runGcpBootstrap({
+      project, gcpProjectId: 'lspc-staging', billingAccountName: BILLING_ACCOUNT, gcpProjectDisplayName: 'LSPC Staging',
+    }, dependencies);
+    expect(preview.success).toBe(true);
+    const input = vi.mocked(dependencies.setupProject).mock.lastCall![0];
+    expect(input.contribution.configuration.files['bootstrap.tf.json']).toMatchObject({
+      resource: {
+        google_project: {
+          hypervibe: {
+            project_id: 'lspc-staging',
+            name: 'LSPC Staging',
+            org_id: '95406390600',
+            deletion_policy: 'PREVENT',
+          },
+        },
+      },
+    });
+    expect(preview.target).toMatchObject({
+      projectId: 'lspc-staging',
+      displayName: 'LSPC Staging',
+      organization: org,
+    });
+    expect(preview.activeOrganizations).toEqual([org]);
+  });
+
+  it('requires an explicit gcpOrganizationId when multiple active GCP organizations exist for a new project', async () => {
+    const project = seedProject();
+    const orgs = [
+      { name: 'organizations/11111111111', orgId: '11111111111', displayName: 'first.example' },
+      { name: 'organizations/22222222222', orgId: '22222222222', displayName: 'second.example' },
+    ];
+    const client = makeClient({
+      getProject: vi.fn(async () => null),
+      listActiveOrganizations: vi.fn(async () => orgs),
+    });
+    const dependencies = makeDependencies(client);
+    const blocked = await runGcpBootstrap({
+      project, gcpProjectId: 'lspc-staging', billingAccountName: BILLING_ACCOUNT,
+    }, dependencies);
+    expect(blocked.success).toBe(false);
+    expect(blocked.error).toMatch(/gcpOrganizationId|organization/i);
+
+    const selected = await runGcpBootstrap({
+      project, gcpProjectId: 'lspc-staging', billingAccountName: BILLING_ACCOUNT, gcpOrganizationId: '22222222222',
+    }, dependencies);
+    expect(selected.success).toBe(true);
+    const input = vi.mocked(dependencies.setupProject).mock.lastCall![0];
+    expect(input.contribution.configuration.files['bootstrap.tf.json']).toMatchObject({
+      resource: { google_project: { hypervibe: { org_id: '22222222222' } } },
+    });
+  });
+
+  it('preserves an existing GCP project organization parent in bootstrap configuration', async () => {
+    const project = seedProject();
+    const client = makeClient({
+      getProject: vi.fn(async () => ({ ...observedProject, parent: 'organizations/95406390600' })),
+    });
+    const dependencies = makeDependencies(client);
+    const preview = await runGcpBootstrap({
+      project, gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT,
+    }, dependencies);
+    expect(preview.success).toBe(true);
+    const input = vi.mocked(dependencies.setupProject).mock.lastCall![0];
+    expect(input.contribution.configuration.files['bootstrap.tf.json']).toMatchObject({
+      resource: { google_project: { hypervibe: { org_id: '95406390600' } } },
+    });
+  });
+
   it('shows the new name in the saved review and applies only that change without access to a deployment credential', async () => {
     const selection = { project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, gcpProjectDisplayName: 'Field Notes Production' };
     const address = 'google_project.hypervibe';

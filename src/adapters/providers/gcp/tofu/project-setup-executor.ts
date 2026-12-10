@@ -705,7 +705,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         const projectAction = soleProjectAction(planned.actions);
         const project = configuredBootstrapProject(configuration);
         if (projectAction?.type === 'create' && typeof project.name === 'string') {
-          projectAction.resource.name += ` (display name “${project.name}”)`;
+          const orgDetail = typeof project.org_id === 'string' && project.org_id ? `, organization ${project.org_id}` : '';
+          projectAction.resource.name += ` (display name “${project.name}”${orgDetail})`;
         }
       }
       saved.planned = planned;

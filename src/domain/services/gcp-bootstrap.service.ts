@@ -10,6 +10,7 @@ import {
   GcpBootstrapClient,
   GcpBootstrapKeyCleanupRequiredError,
   type GcpBillingAccount,
+  type GcpBootstrapOrganization,
   type GcpBootstrapProject,
   type GcpProjectBillingInfo,
   type GcpServiceAccount,
@@ -64,7 +65,9 @@ export type GcpBootstrapClientPort = Pick<GcpBootstrapClient,
   | 'createServiceAccountKey'
   | 'getServiceAccountKey'
   | 'deleteServiceAccountKey'
->;
+> & {
+  listActiveOrganizations?: GcpBootstrapClient['listActiveOrganizations'];
+};
 
 export interface GcpBootstrapProviderVerification {
   success: boolean;
@@ -132,6 +135,7 @@ interface ReusableCredential {
 interface BootstrapObservation {
   project: GcpBootstrapProject | null;
   billingAccounts: GcpBillingAccount[];
+  organizations: GcpBootstrapOrganization[];
   billing: GcpProjectBillingInfo | null;
   iamServiceState: GcpServiceState | null;
   serviceAccount: GcpServiceAccount | null | undefined;
@@ -167,6 +171,7 @@ export async function runGcpBootstrap(
     environment?: string;
     environmentProjectId?: string;
     gcpProjectDisplayName?: string;
+    gcpOrganizationId?: string;
     scope?: string;
     billingAccountName?: string;
     recoverProjectState?: string;
@@ -265,21 +270,36 @@ export async function runGcpBootstrap(
     adcLoaded = true;
     sensitiveValues.add(accessToken);
     client = dependencies.createClient(accessToken);
+    let preloadedProject: GcpBootstrapProject | null | undefined;
     if (params.gcpProjectDisplayName !== undefined) {
-      if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
-      return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
-        retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+      if (!params.billingAccountName) {
+        if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
+        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+          retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+      }
+      preloadedProject = await client.getProject(projectId.value);
+      if (preloadedProject !== null) {
+        if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
+        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+          retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+      }
     }
     const observation = await observeBootstrapTarget(
       client,
       scope,
       projectId.value,
       serviceAccountEmail,
-      runtimeServiceAccountEmail
+      runtimeServiceAccountEmail,
+      preloadedProject
     );
 
-    const displayName = observation.project ? observation.project.displayName : defaultProjectDisplayName(params.project.name, projectId.value);
+    const displayName = observation.project
+      ? observation.project.displayName
+      : (params.gcpProjectDisplayName ?? defaultProjectDisplayName(params.project.name, projectId.value));
     if (displayName) target.displayName = displayName;
+
+    const parent = resolveBootstrapParent(observation, params.gcpOrganizationId, Boolean(params.billingAccountName));
+    if (parent.organization) target.organization = parent.organization;
 
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
@@ -297,7 +317,9 @@ export async function runGcpBootstrap(
       }
       const configuration = buildGcpBootstrapConfiguration({ projectId: projectId.value, displayName,
         billingAccountName: params.billingAccountName.trim(), deployServiceAccountEmail: serviceAccountEmail,
-        runtimeServiceAccountEmail, region: params.region });
+        runtimeServiceAccountEmail, region: params.region,
+        ...(parent.orgId ? { orgId: parent.orgId } : {}),
+        ...(parent.folderId ? { folderId: parent.folderId } : {}) });
       const projectNumber = observation.project?.name.match(/^projects\/([1-9][0-9]*)$/)?.[1];
       const observedProject = projectNumber && observation.project?.state === 'ACTIVE'
         && observation.billing?.name === `projects/${projectId.value}/billingInfo`
@@ -356,6 +378,8 @@ export async function runGcpBootstrap(
             name,
             ...(displayName ? { displayName } : {}),
           })),
+        ...(observation.organizations.length > 0 ? { activeOrganizations: observation.organizations } : {}),
+        ...(parent.needsOrganizationSelection ? { needsOrganizationSelection: true } : {}),
         plannedSteps: plannedBootstrapSteps(observation),
         ...(confirmCall ? { requiresPlanId: true, confirmCall } : {}),
         ...(infrastructure ? { planId: infrastructure.planId, htmlPath: infrastructure.htmlPath, actions: infrastructure.actions } : { needsBillingSelection: true }),
@@ -389,6 +413,9 @@ export async function runGcpBootstrap(
     if (!verifiedProject || !serviceAccount || !runtimeServiceAccount) throw new Error('Google project setup identities could not be verified after OpenTofu apply.');
     assertActiveProject(verifiedProject, projectId.value);
     if (verifiedProject.displayName !== displayName) throw new Error('Google did not verify the planned project display name after apply. Preview the current project before continuing.');
+    if (!observation.project && parent.orgId && verifiedProject.parent !== `organizations/${parent.orgId}`) {
+      throw new Error('Google did not verify the planned project organization after apply. Preview the current project before continuing.');
+    }
     assertActiveServiceAccount(serviceAccount, projectId.value, serviceAccountEmail);
     assertActiveServiceAccount(runtimeServiceAccount, projectId.value, runtimeServiceAccountEmail);
     if (verifiedBilling?.billingAccountName !== billingAccountName || !verifiedBilling.billingEnabled) throw new Error('Google project billing did not converge after OpenTofu apply.');
@@ -577,7 +604,7 @@ export async function runGcpBootstrap(
 function bootstrapPreviewRetry(
   projectName: string,
   gcpProjectId: string,
-  selection: { environment?: string; scope?: string; region?: string; gcpProjectDisplayName?: string }
+  selection: { environment?: string; scope?: string; region?: string; gcpProjectDisplayName?: string; gcpOrganizationId?: string }
 ): {
   retryCall: Record<string, string>;
   retryCommand: string;
@@ -588,6 +615,7 @@ function bootstrapPreviewRetry(
     ...(selection.scope ? { scope: selection.scope } : {}),
     ...(selection.region ? { region: selection.region } : {}),
     ...(selection.gcpProjectDisplayName && { gcpProjectDisplayName: selection.gcpProjectDisplayName }),
+    ...(selection.gcpOrganizationId && { gcpOrganizationId: selection.gcpOrganizationId }),
     provider: 'cloudrun',
     action: 'bootstrap',
     gcpProjectId,
@@ -639,16 +667,19 @@ async function observeBootstrapTarget(
   scope: string,
   projectId: string,
   serviceAccountEmail: string,
-  runtimeServiceAccountEmail: string
+  runtimeServiceAccountEmail: string,
+  preloadedProject?: GcpBootstrapProject | null
 ): Promise<BootstrapObservation> {
   const [project, billingAccounts] = await Promise.all([
-    client.getProject(projectId),
+    preloadedProject !== undefined ? Promise.resolve(preloadedProject) : client.getProject(projectId),
     client.listOpenBillingAccounts(),
   ]);
   if (project === null) {
+    const organizations = client.listActiveOrganizations ? await client.listActiveOrganizations() : [];
     return {
       project: null,
       billingAccounts,
+      organizations,
       billing: null,
       iamServiceState: null,
       serviceAccount: null,
@@ -687,6 +718,7 @@ async function observeBootstrapTarget(
   return {
     project,
     billingAccounts,
+    organizations: [],
     billing,
     iamServiceState,
     serviceAccount,
@@ -695,6 +727,44 @@ async function observeBootstrapTarget(
       ? await findReusableCredential(client, scope, projectId, serviceAccountEmail)
       : null,
   };
+}
+
+function resolveBootstrapParent(
+  observation: BootstrapObservation,
+  requestedOrgId: string | undefined,
+  requireSelection: boolean
+): { orgId?: string; folderId?: string; organization?: GcpBootstrapOrganization; needsOrganizationSelection?: true } {
+  if (observation.project !== null) {
+    const parent = observation.project.parent;
+    const orgMatch = parent?.match(/^organizations\/([1-9][0-9]*)$/);
+    if (orgMatch) return { orgId: orgMatch[1] };
+    const folderMatch = parent?.match(/^folders\/([1-9][0-9]*)$/);
+    if (folderMatch) return { folderId: folderMatch[1] };
+    return {};
+  }
+  const active = observation.organizations;
+  if (requestedOrgId !== undefined) {
+    const normalized = requestedOrgId.trim().replace(/^organizations\//, '');
+    if (!/^[1-9][0-9]*$/.test(normalized)) {
+      throw new Error('gcpOrganizationId must be a numeric Google Cloud organization ID (or organizations/<id>).');
+    }
+    const matched = active.find((org) => org.orgId === normalized);
+    if (!matched) {
+      throw new Error('The selected gcpOrganizationId is not an active organization visible to Application Default Credentials.');
+    }
+    return { orgId: matched.orgId, organization: matched };
+  }
+  if (active.length === 1) {
+    return { orgId: active[0]!.orgId, organization: active[0]! };
+  }
+  if (active.length > 1) {
+    if (requireSelection) {
+      const list = active.map((org) => org.displayName ? `${org.name} (${org.displayName})` : org.name).join(', ');
+      throw new Error(`Multiple active Google Cloud organizations are visible (${list}). Pass gcpOrganizationId to select which organization should own the new project.`);
+    }
+    return { needsOrganizationSelection: true };
+  }
+  return {};
 }
 
 async function findReusableCredential(
@@ -959,7 +1029,7 @@ function bootstrapTarget(
   projectId: string,
   serviceAccountEmail: string,
   runtimeServiceAccountEmail: string
-): Record<string, string> {
+): Record<string, unknown> {
   return {
     projectId,
     accountId: GCP_BOOTSTRAP_ACCOUNT_ID,
