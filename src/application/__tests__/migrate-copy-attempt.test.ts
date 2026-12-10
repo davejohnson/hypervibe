@@ -848,7 +848,7 @@ describe('private source values of a Railway copy', () => {
     const f = fixture('database');
     const store = new SpecStore();
     store.merge(f.project, { environments: {
-      source: { database: { provider: 'railway' } },
+      source: { database: { provider: 'railway', version: null } },
       target: { services: { web: { workloadKind: 'web', public: true } } },
     } });
     const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source')!;
@@ -1258,6 +1258,36 @@ describe('private source values of a Railway copy', () => {
     permitted = 'other-project';
     expect(await f.migrate()).toMatchObject({ status: 'blocked', message: expect.stringContaining('SSH') });
     expect(f.versionInspection.inspect).toHaveBeenCalledTimes(1);
+  });
+
+  it('trusts a recorded PostgreSQL major version on a Railway source without SSH inspection', async () => {
+    const f = railwayFixture();
+    f.store.merge(f.project, { environments: { source: { database: { version: 16 } }, target: { database: { version: 16 } } } });
+    f.versionInspection.hasTrustedAccess.mockResolvedValue(false);
+    expect(await f.migrate({ refreshData: true })).toMatchObject({
+      status: 'needs_copy_approval', message: expect.stringContaining(transfer.TRANSFER_SECRET_NOTICE),
+    });
+    expect(f.versionInspection.observe).not.toHaveBeenCalled();
+    expect(f.versionInspection.inspect).not.toHaveBeenCalled();
+
+    exportBucket();
+    vi.mocked(transfer.runTransferJob).mockImplementation(async () => ({ ok: true, target: manifest, restoreWarnings: 0 }) as any);
+    f.runPrivateTask.mockImplementation(async () => ({ exitCode: 0, output: 'HV_TRANSFER_RESULT ' + JSON.stringify({ ok: true, source: manifest, sourceIdentity: '42:617070' }) }));
+    expect(await f.migrate({ copyData: true, refreshData: true })).toMatchObject({ status: 'migrated', database: { tables: 1, rows: '1', match: true } });
+    expect((f.runPrivateTask.mock.calls.find(([task]) => task.command.includes('pg_dump'))![0] as any).image).toBe('postgres:16-alpine');
+    expect(vi.mocked(transfer.runTransferJob).mock.calls[0]![1].image).toBe('postgres:16-alpine');
+
+    f.store.merge(f.project, { environments: { source: { database: { version: 17 } } } });
+    const upgrade = await f.migrate({ refreshData: true });
+    expect(upgrade).toMatchObject({ status: 'needs_setup_approval', message: expect.stringContaining('PostgreSQL 17') });
+    expect(f.versionInspection.observe).not.toHaveBeenCalled();
+  });
+
+  it('still runs SSH inspection when explicitly requested even if Railway source records a version', async () => {
+    const f = railwayFixture();
+    f.store.merge(f.project, { environments: { source: { database: { version: 16 } } } });
+    f.versionInspection.hasTrustedAccess.mockResolvedValue(true);
+    expect(await f.migrate({ inspectSource: true })).toMatchObject({ status: 'needs_confirmation' });
   });
 
   it.each([
