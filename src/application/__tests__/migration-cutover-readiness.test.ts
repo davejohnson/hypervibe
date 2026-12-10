@@ -459,3 +459,25 @@ it.each(['missing', 'incomplete'] as const)('protects a live target when histori
   expect(launch.launchEnvironment).not.toHaveBeenCalled();
   expect(f.apply).not.toHaveBeenCalled();
 });
+
+it('verifies Google Cloud credentials before pausing the source environment during cutover (#1223)', async () => {
+  const f = fixture(protectedSource);
+  f.actions(domainProof);
+  vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({
+    environment: f.target,
+    gcpProjectId: 'fixture',
+    adapter: {
+      engineAccessToken: async () => {
+        throw new Error('Your Google Cloud login session expired or requires reauthentication. Run `gcloud auth application-default login` in your terminal, then retry.');
+      },
+    },
+  } as never);
+
+  const result = await f.migrate({ cutover: true, confirmCutover: true });
+  expect(result).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/before pausing production.*gcloud auth application-default login/i),
+  });
+  expect(f.spec().environments.production?.maintenance).toBeUndefined();
+  expect(f.apply).not.toHaveBeenCalled();
+});

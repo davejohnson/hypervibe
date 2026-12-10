@@ -1211,6 +1211,24 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrationRunParam
   // 1. Pause the source so nothing writes during the final copy.
   let pausedReadiness = readiness;
   if (!readiness.pauseFingerprint) {
+    // Verify target Google Cloud credentials are valid BEFORE pausing the live source.
+    if (target.hosting.provider === 'cloudrun') {
+      const targetContext = await resolveEngineContext(ctx, params.project, spec, params.to);
+      if ('blocked' in targetContext) return { status: 'blocked', message: targetContext.blocked };
+      if (typeof targetContext.adapter?.engineAccessToken === 'function') {
+        try {
+          await targetContext.adapter.engineAccessToken();
+        } catch (error) {
+          return {
+            status: 'blocked',
+            message: `Verify Google Cloud sign-in before pausing ${params.from}: ${error instanceof Error ? error.message : String(error)}`,
+          };
+        }
+        if (store.getForInspection(params.project)?.revision !== revision) {
+          return { status: 'blocked', message: 'The cutover configuration changed while verifying Google Cloud sign-in. Review the current cutover again.' };
+        }
+      }
+    }
     const pauseRevision = source.maintenance?.enabled && source.maintenance.mode === 'application' ? revision
       : store.merge(params.project, { environments: { [params.from]: { maintenance: { enabled: true, mode: 'application', page: 'active' } } } }).revision;
     const paused = await applySourceStage(ctx, params.project, params.from, params.confirmActions, 'pause', pauseRevision, params.planId);

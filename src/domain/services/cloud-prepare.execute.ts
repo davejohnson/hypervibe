@@ -603,13 +603,33 @@ async function getExistingAdminAccessToken(): Promise<string> {
   return token;
 }
 
+export function isExpiredGoogleAdcError(error: unknown): boolean {
+  if (process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim()) return false;
+  const parts: string[] = [];
+  if (error instanceof Error) parts.push(error.message);
+  else if (typeof error === 'string') parts.push(error);
+  const record = error && typeof error === 'object' ? error as Record<string, unknown> : undefined;
+  const response = record?.response && typeof record.response === 'object'
+    ? record.response as Record<string, unknown>
+    : undefined;
+  if (response?.data !== undefined) {
+    try { parts.push(JSON.stringify(response.data)); } catch { /* ignore */ }
+  }
+  const text = parts.join(' ');
+  if (/invalid jwt|service account/i.test(text)) return false;
+  return /reauthentication required|rapt_required|invalid_scope|token has been expired or revoked|gcloud auth application-default login|\binvalid_grant\b/i.test(text);
+}
+
 /** Ordinary GCP setup offers browser sign-in when existing credentials are unavailable. */
 export async function getDefaultAdminAccessToken(): Promise<string> {
   try {
     return await getExistingAdminAccessToken();
-  } catch {
+  } catch (error) {
     const oauthClient = configuredGoogleOAuthClient();
     if (!oauthClient) {
+      if (isExpiredGoogleAdcError(error)) {
+        throw new Error('Your Google Cloud login session expired or requires reauthentication. Run `gcloud auth application-default login` in your terminal, then retry.');
+      }
       throw new Error('Google sign-in is not available: no local Google login was found and this Hypervibe build has no Google sign-in client configured.');
     }
     return signInWithGoogle({ client: oauthClient });
