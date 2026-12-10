@@ -41,7 +41,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Record<string, unknown>; actions: PlanAction[]; teardown?: boolean; teardownResourceIds?: string[] }) {
+function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Record<string, unknown>; actions: PlanAction[]; teardown?: boolean; teardownResourceIds?: string[]; observedGenerations?: Record<string, string | null> }) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'target-test', gitRemoteUrl: 'https://github.com/example/app' });
   const environment = ctx.repos.environments.create({ projectId: project.id, name: 'production', platformBindings: options?.bindings ?? prior });
@@ -59,7 +59,7 @@ function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Recor
   const run = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: {
     kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: environment.name, specRevision: 1, observedFingerprint: null,
     engine: { planId: 'tofu-plan', state: { provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' },
-      gcpProjectId: production, region, ...(options?.teardown ? { teardown: true, teardownResourceIds: options.teardownResourceIds, observedGenerations: {} } : options ? { observedGenerations: { web: '1', worker: '1', cron: '1' } } : {}) },
+      gcpProjectId: production, region, ...(options?.teardown ? { teardown: true, teardownResourceIds: options.teardownResourceIds, observedGenerations: {} } : options ? { observedGenerations: options.observedGenerations ?? { web: '1', worker: '1', cron: '1' } } : {}) },
     actions: options?.actions ?? [{ id: 'service:web', type, requiresConfirm: true, resource: { kind: 'service', name: 'web', provider: 'gcp' },
       verified: true, reason: 'Reviewed service', metadata: { engineSegment: { id: 'opentofu:tofu-plan', engine: 'opentofu',
         planDigest: 'p', configurationDigest: 'c', engineVersion: '1.13.9', providerVersions: {}, addresses: ['google_cloud_run_v2_service.web'] } } }],
@@ -254,3 +254,85 @@ it.each(['ordinary update', 'enable billing labels', 'companion removal', 'faile
       : mode === 'missing legacy evidence' ? { releaseIdentityUnknown: true } : original;
     for (const w of workloads) expect(w.name === 'release' ? recorded.engine.releaseJobIdentity : recorded.services[w.name]).toMatchObject(expected);
   });
+
+it('records verified Cloud Run workload UIDs when the workload succeeds but a sibling IAM binding fails', async () => {
+  const releaseResource = resourceName('release-command', { maxLength: 49, scope: [production, 'production'] });
+  const workloads = [
+    { name: 'web', kind: 'services', field: 'serviceId', address: 'google_cloud_run_v2_service.web', resource: resourceName('web', { maxLength: 49, scope: [production, 'production'] }) },
+    { name: 'worker', kind: 'workerPools', field: 'workerPoolName', address: 'google_cloud_run_v2_worker_pool.worker', resource: resourceName('worker', { maxLength: 49, scope: [production, 'production'] }) },
+    { name: 'cron', kind: 'jobs', field: 'jobName', address: 'google_cloud_run_v2_job.cron', resource: resourceName('cron', { maxLength: 49, scope: [production, 'production'] }) },
+    { name: 'release', kind: 'jobs', field: 'jobName', address: 'google_cloud_run_v2_job.release_command', resource: releaseResource },
+  ];
+  const actions: PlanAction[] = workloads.map(w => ({
+    id: w.name === 'release' ? 'release-job:migrations' : 'service:' + w.name,
+    type: 'create',
+    requiresConfirm: true,
+    resource: { kind: 'service', provider: 'gcp', name: w.name },
+    reason: 'Create workload and sibling IAM binding',
+    verified: true,
+    metadata: {
+      engineSegment: {
+        id: 'opentofu:tofu-plan',
+        engine: 'opentofu',
+        planDigest: 'p',
+        configurationDigest: 'c',
+        engineVersion: '1.13.9',
+        providerVersions: {},
+        addresses: [w.address, 'google_cloud_run_v2_service_iam_member.' + w.name + '_public'],
+      },
+    },
+  }));
+  let applied = false;
+  vi.stubGlobal('fetch', async () => applied
+    ? Response.json({ generation: '1', uid: 'created-uid', uri: 'https://web.example.run.app' })
+    : new Response('', { status: 404 }));
+  const f = fixture('create', {
+    actions,
+    observedGenerations: {},
+    bindings: { provider: 'cloudrun', projectId: production, environmentId: region, region, services: {}, engine: { kind: 'opentofu' } },
+  });
+  vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async request => ({
+    ok: true,
+    present: true,
+    value: request.project({
+      values: {
+        root_module: {
+          resources: workloads.map(w => ({
+            mode: 'managed',
+            type: w.address.split('.')[0],
+            address: w.address,
+            values: {
+              id: `projects/${production}/locations/${region}/${w.kind}/${w.resource}`,
+              uid: 'created-uid',
+              labels: { 'hv-environment': f.owner },
+            },
+          })),
+        },
+      },
+    }),
+  }));
+  vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async request => {
+    const resource_changes = workloads.flatMap(w => [
+      { address: w.address, type: w.address.split('.')[0], mode: 'managed', change: { actions: ['create'] } },
+      { address: 'google_cloud_run_v2_service_iam_member.' + w.name + '_public', type: 'google_cloud_run_v2_service_iam_member', mode: 'managed', change: { actions: ['create'] } },
+    ]);
+    if (request.verifySavedPlan) expect(request.verifySavedPlan({ resource_changes })).toBe(true);
+    applied = true;
+    return {
+      outcomes: Object.fromEntries(workloads.flatMap(w => [
+        [w.address, 'succeeded' as const],
+        ['google_cloud_run_v2_service_iam_member.' + w.name + '_public', 'failed' as const],
+      ])),
+      diagnostics: ['iam.allowedPolicyMemberDomains org policy rejected allUsers'],
+    };
+  });
+
+  const result = await f.apply(actions.map(a => a.id));
+  expect(applied, JSON.stringify(result)).toBe(true);
+  const recorded = f.read() as { services: Record<string, Record<string, unknown>>; engine: { releaseJob?: string; releaseJobIdentity?: Record<string, unknown> } };
+  expect(recorded.services.web).toMatchObject({ serviceId: workloads[0]!.resource, url: 'https://web.example.run.app', resourceUid: 'created-uid', environmentLabel: f.owner });
+  expect(recorded.services.worker).toMatchObject({ workerPoolName: workloads[1]!.resource, resourceUid: 'created-uid', environmentLabel: f.owner });
+  expect(recorded.services.cron).toMatchObject({ jobName: workloads[2]!.resource, resourceUid: 'created-uid', environmentLabel: f.owner });
+  expect(recorded.engine.releaseJob).toBe(releaseResource);
+  expect(recorded.engine.releaseJobIdentity).toMatchObject({ resourceUid: 'created-uid', environmentLabel: f.owner });
+});

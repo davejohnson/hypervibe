@@ -146,8 +146,8 @@ export async function collectProjectDeploymentHealth(params: {
 
     const services = [] as ProjectDeploymentHealth['environments'][number]['services'];
     for (const service of desiredServiceNames) {
-      const binding = bindings.services?.[service] as { serviceId?: string; workerPoolName?: string } | undefined;
-      const serviceId = binding?.serviceId ?? binding?.workerPoolName;
+      const binding = bindings.services?.[service] as { serviceId?: string; workerPoolName?: string; jobName?: string } | undefined;
+      const serviceId = binding?.serviceId ?? binding?.workerPoolName ?? binding?.jobName;
       if (!serviceId) {
         services.push({
           service,

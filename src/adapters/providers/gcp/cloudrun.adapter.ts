@@ -696,7 +696,9 @@ export class CloudRunAdapter implements
       const resourceType = targetBinding?.resourceType;
       const workloadKind = targetBinding?.workloadKind;
       const scheduledTarget = resourceType === 'scheduledJob' || workloadKind === 'cron';
-      const jobTarget = scheduledTarget || resourceType === 'taskJob';
+      const jobTarget = scheduledTarget
+        || resourceType === 'taskJob'
+        || Boolean(targetBinding?.jobName && !targetBinding.serviceId && !targetBinding.schedulerJobName);
       const serviceTarget = resourceType === 'service'
         || workloadKind === 'web'
         || workloadKind === 'worker';
