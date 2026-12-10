@@ -20,7 +20,7 @@ import { getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from '../../storage/
 import { interpretApplyEvents, parseEnginePlan, translateEnginePlan } from './plan-mapping.js';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
 import { runTofu, projectStateLineage, stateContentsDigest, transferDestination, transferPrivateState, verifyEngineVersion, type TofuCommand, type TofuRunResult } from './runner.js';
-import { enrichGcpOrgPolicyDiagnostics } from './gcp-org-diagnostics.js';
+import { enrichCloudOrgPolicyDiagnostics } from './gcp-org-diagnostics.js';
 import { OPENTOFU_VERSION } from './versions.js';
 import {
   configurationDigest,
@@ -592,7 +592,7 @@ export class OpenTofuEngine {
           diagnostics.push('Project state could not be verified after apply. Check the versioned state and repository bindings.');
         }
       }
-      return { outcomes, diagnostics: enrichGcpOrgPolicyDiagnostics(diagnostics) };
+      return { outcomes, diagnostics: enrichCloudOrgPolicyDiagnostics(diagnostics) };
     } finally {
       fs.rmSync(prepared.directory, { recursive: true, force: true });
     }

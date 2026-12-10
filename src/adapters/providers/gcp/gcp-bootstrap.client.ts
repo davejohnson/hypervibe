@@ -89,6 +89,8 @@ export interface GcpIamPolicy extends Record<string, unknown> {
   bindings: GcpIamBinding[];
 }
 
+export { probeGcpOrgPolicies } from './gcp-org-preflight.js';
+export type { OrgPolicyFinding, OrgPolicyPreflightResult } from '../../../domain/ports/org-policy.port.js';
 export class GcpBootstrapApiError extends Error {
   constructor(
     readonly status: number | undefined,

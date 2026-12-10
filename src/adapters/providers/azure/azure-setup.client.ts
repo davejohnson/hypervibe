@@ -11,6 +11,8 @@ import { inspectAzureCredential, type AzureEngineCredentials, type AzureProjectS
 import crypto from 'crypto';
 import os from 'os';
 import { azureProjectVaultName } from './tofu/azure-engine.config.js';
+import { probeAzureOrgPolicies } from './azure-org-preflight.js';
+import type { OrgPolicyFinding } from '../../../domain/ports/org-policy.port.js';
 import { ARM_SCOPE, GRAPH_SCOPE, azureTokenFor, type AzureSignInSession } from './azure-entra.client.js';
 
 /**
@@ -172,6 +174,7 @@ export interface AzureSetupPlan {
   repository?: string;
   environments: string[];
   changes: AzureSetupChange[];
+  orgPolicyFindings?: OrgPolicyFinding[];
   /** True when every change is already in place. */
   ready: boolean;
 }
@@ -363,11 +366,19 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
     { id: 'state-roles', state: stateOperator.missingRoles.length ? 'create' : 'ok', change: `Contributor and Storage Blob Data Contributor for the operator on ${stateOperator.group} only.` },
     { id: 'state-local-secret', state: 'update', change: `Verify this computer's private operator credential or issue a ${AZURE_LOCAL_SECRET_DAYS}-day credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
   );
+  const orgPreflight = await probeAzureOrgPolicies({
+    subscriptionId,
+    location: target.location,
+    armToken: tokens.arm,
+    graphToken: tokens.graph,
+    fetchImpl,
+  }).catch(() => ({ findings: [], unchecked: [] }));
   return {
     ...(stateOperator && { stateOperator }),
     ...(guid(appId) && guid(principal?.body.id) && { workloadIdentity: { clientId: appId, principalId: principal.body.id } }),
     tenantId, subscriptionId, subscriptionName: target.subscription.displayName, location: target.location, signedInAs: session.username,
     resourceGroup: group, appName, vaultName, ...(target.monitoringResourceProviders || target.runtimeObservation ? { monitoringResourceProviders: true as const } : {}), ...(withReader ? { bucketBackupReader: true as const } : {}), ...(withObserver ? { runtimeObservation: true as const } : {}), ...(target.repository ? { repository: target.repository } : {}), environments: target.environments,
+    ...(orgPreflight.findings.length > 0 ? { orgPolicyFindings: orgPreflight.findings } : {}),
     changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }

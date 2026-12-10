@@ -35,7 +35,7 @@ export function chooseAwsRegion(spec?: ProjectSpec): string {
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; orgPolicyFindings?: AwsSetupPlan['orgPolicyFindings']; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
 function accessDisplay(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, visible: AwsSetupChange[]) {
@@ -113,6 +113,7 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   const planFor = async (session: AwsSignInSession): Promise<ConnectionPlan> => {
     const saved = savedAccountKeys(scope, session, params.project.id);
     const plan = await planAwsSetup(session, { project: params.project.name, region, savedKeys: saved.keys,
+      ...(params.spec && { spec: params.spec }),
       ...(saved.unreadable && { recoverUnreadableConnection: true }),
       ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }),
       ...(repo && { repository: repo }) });
@@ -137,7 +138,10 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in ${escapeHtml(display.target)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(display.note)} `
           + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
-        items: display.changes.map((change) => escapeHtml(change.change)),
+        items: [
+          ...(plan.orgPolicyFindings ?? []).map((f) => `<strong>[Org policy ${escapeHtml(f.severity)}]</strong> ${escapeHtml(f.message)}`),
+          ...display.changes.map((change) => escapeHtml(change.change)),
+        ],
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
           try {
@@ -163,6 +167,7 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: display.accountId, region: display.region, signedInAs: display.signedInAs,
     changes: display.changes,
+    ...(plan.orgPolicyFindings?.length ? { orgPolicyFindings: plan.orgPolicyFindings } : {}),
     message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to ${display.target}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${display.note}`,
   };
 }
