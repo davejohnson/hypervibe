@@ -2937,6 +2937,25 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
               });
             }
           }
+          if (environment.hosting.provider === 'cloudrun') {
+            if (environment.hosting.gcpRuntimeSecretGrants) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['secrets', key, 'services'],
+                message: `federated credential "${key}" is limited to named services, which cannot be combined with gcpRuntimeSecretGrants in "${environmentName}": that setting grants each secret to the shared runtime identity`,
+              });
+            }
+            for (const serviceName of secret.services) {
+              const service = environment.services[serviceName];
+              if (service?.workloadKind === 'worker' && service.onDemand) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  path: ['secrets', key, 'services'],
+                  message: `federated credential "${key}" names "${serviceName}", an on-demand worker in "${environmentName}". Its waker must act as the worker's identity, which Hypervibe cannot isolate yet. Name another service or remove onDemand`,
+                });
+              }
+            }
+          }
         }
         const injectedVars = desiredFederatedRuntimeEnvVars(secret, hostingProvider);
         for (const varName of Object.keys(injectedVars)) {

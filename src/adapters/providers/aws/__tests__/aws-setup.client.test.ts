@@ -192,6 +192,23 @@ describe('saved AWS access', () => {
     expect(await awsAccessCurrent(session, account)).toBe('outdated');
   });
 
+  it('keeps unchanged AWS accounts current on upgrade while requiring the updated boundary for outbound web identity', async () => {
+    const legacyBoundary = appBoundaryDocument(false, false);
+    const deploy = deployPolicyDocument(account);
+    vi.spyOn(IAMClient.prototype, 'send').mockImplementation(async command => {
+      if (command instanceof GetPolicyCommand) return { Policy: { DefaultVersionId: 'v1' } };
+      if (command instanceof GetPolicyVersionCommand) {
+        const policy = command.input.PolicyArn?.endsWith('/' + BOUNDARY) ? legacyBoundary : deploy;
+        return { PolicyVersion: { Document: encodeURIComponent(JSON.stringify(policy)) } };
+      }
+      throw new Error('Unexpected IAM request');
+    });
+    // Unchanged apps without outbound web identity are not blocked on upgrade.
+    expect(await awsAccessCurrent(session, account, false, false, false, false)).toBe('current');
+    // Environments using AWS outbound web identity federation require the updated boundary ceiling.
+    expect(await awsAccessCurrent(session, account, false, false, false, true)).toBe('outdated');
+  });
+
   it('accepts the account deploy role as well as per-project roles from earlier versions', async () => {
     const { AwsEngineCredentialsSchema } = await import('../aws-engine.adapter.js');
     const base = { accessKeyId: 'AKIAEXAMPLEEXAMPLE12', secretAccessKey: 'x'.repeat(40), accountId: '123456789012', region: 'us-west-2' };

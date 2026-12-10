@@ -27,10 +27,15 @@ export function gcpScopedSecrets(spec: ScopeSpec, environmentName: string): Reco
     .sort(([a], [b]) => a.localeCompare(b)));
 }
 
-/** Services that some limited secret names; each runs as its own identity. */
+/** Services that some limited secret or service-scoped federated OIDC credential names; each runs as its own identity. */
 export function gcpScopedServices(spec: ScopeSpec, environmentName: string): string[] {
   const declared = Object.keys(spec.environments[environmentName]?.services ?? {});
-  const named = new Set(Object.values(gcpScopedSecrets(spec, environmentName)).flat());
+  const named = new Set([
+    ...Object.values(gcpScopedSecrets(spec, environmentName)).flat(),
+    ...Object.values(spec.secrets ?? {})
+      .filter((secret) => secret.ownership === 'federated' && secret.services && secret.environments.includes(environmentName))
+      .flatMap((secret) => secret.services ?? []),
+  ]);
   return declared.filter((service) => named.has(service)).sort();
 }
 
@@ -50,15 +55,21 @@ export function gcpSecretScopeProblems(spec: ScopeSpec, environmentName: string)
   const environment = spec.environments[environmentName];
   if (!environment || environment.hosting.provider !== 'cloudrun') return [];
   const scoped = gcpScopedSecrets(spec, environmentName);
-  if (!Object.keys(scoped).length) return [];
+  const scopedServices = gcpScopedServices(spec, environmentName);
+  if (!Object.keys(scoped).length && !scopedServices.length) return [];
   const problems: string[] = [];
-  if ((environment.hosting as { gcpRuntimeSecretGrants?: string }).gcpRuntimeSecretGrants) {
-    problems.push(`${environmentName} sets gcpRuntimeSecretGrants, which grants each secret to the shared runtime identity. It cannot be combined with secrets limited to named services (${Object.keys(scoped).join(', ')}). Remove one of the two.`);
+  const allScopedEntries = Object.entries(spec.secrets ?? {})
+    .filter(([, secret]) => secret.services && secret.environments.includes(environmentName))
+    .map(([key, secret]) => [key, secret.services!] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (scopedServices.length && (environment.hosting as { gcpRuntimeSecretGrants?: string }).gcpRuntimeSecretGrants) {
+    const keys = allScopedEntries.map(([key]) => key);
+    problems.push(`${environmentName} sets gcpRuntimeSecretGrants, which grants each secret to the shared runtime identity. It cannot be combined with secrets limited to named services (${keys.join(', ')}). Remove one of the two.`);
   }
-  for (const service of gcpScopedServices(spec, environmentName)) {
+  for (const service of scopedServices) {
     const declared = environment.services[service] as { workloadKind?: string; onDemand?: unknown } | undefined;
     if (declared?.workloadKind === 'worker' && declared.onDemand) {
-      const keys = Object.entries(scoped).filter(([, services]) => services.includes(service)).map(([key]) => key);
+      const keys = allScopedEntries.filter(([, services]) => services.includes(service)).map(([key]) => key);
       problems.push(`${keys.join(', ')} ${keys.length === 1 ? 'is' : 'are'} limited to ${service}, an on-demand worker. Its waker must act as the worker's identity, which Hypervibe cannot isolate yet. Remove ${service} from "services" or remove its onDemand setting.`);
     }
   }

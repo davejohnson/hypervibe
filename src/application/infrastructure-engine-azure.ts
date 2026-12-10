@@ -162,6 +162,16 @@ export function azureSecretServices(spec: ProjectSpec, environmentName: string):
     .map((key) => [key, secretServicesFor(spec, environmentName, key)]));
 }
 
+/** Services that need their own Azure managed identity for service-scoped federated OIDC credentials. */
+export function azureFederatedIsolatedServices(spec: ProjectSpec, environmentName: string): string[] {
+  const declared = (spec.secrets ?? {}) as Record<string, { ownership?: string; environments: string[]; services?: string[] } | undefined>;
+  return [...new Set(
+    Object.keys(declared)
+      .filter((key) => declared[key]?.ownership === 'federated' && declared[key]?.services && declared[key]!.environments.includes(environmentName))
+      .flatMap((key) => secretServicesFor(spec, environmentName, key))
+  )].sort();
+}
+
 /** Limited secrets Azure cannot isolate: they are refused, never accepted with a weaker guarantee. */
 function azureSecretScopeProblems(spec: ProjectSpec, environmentName: string): string[] {
   return Object.keys(azureSecretServices(spec, environmentName)).flatMap((key) => {
@@ -472,6 +482,7 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   };
   const command = (startCommand?: string) => startCommand ? { command: ['sh', '-c', startCommand] } : {};
   const secretServices = azureSecretServices(spec, environmentName);
+  const isolatedServices = azureFederatedIsolatedServices(spec, environmentName);
   const database = environmentSpec.database;
   const target = azureDatabaseTarget(environmentSpec, context);
   const point = database?.restoreCopy;
@@ -532,9 +543,12 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       schedule: service.cronSchedule!, ...command(service.startCommand),
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
-    // Only an environment that limits a secret gets identities of its own; every other environment is generated as before.
-    ...(Object.keys(secretServices).length ? { secretServices,
-      storageServices: [...new Set(Object.values(environmentSpec.storage ?? {}).flatMap((storage) => storage.injectInto))].sort() } : {}),
+    // Only an environment that limits a secret or scopes federated OIDC gets per-service identities; every other environment is generated as before.
+    ...(Object.keys(secretServices).length || isolatedServices.length ? {
+      ...(Object.keys(secretServices).length ? { secretServices } : {}),
+      ...(isolatedServices.length ? { isolatedServices } : {}),
+      storageServices: [...new Set(Object.values(environmentSpec.storage ?? {}).flatMap((storage) => storage.injectInto))].sort(),
+    } : {}),
     ...(extra.secretKeys.find((key) => isBuildTokenKey(key) && engineOutsideKeys(spec, environmentName).includes(key)) ? { packageTokenKey: extra.secretKeys.find((key) => isBuildTokenKey(key) && engineOutsideKeys(spec, environmentName).includes(key))! } : {}),
   };
 }
@@ -762,7 +776,10 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   const legacy = Boolean(existing && azureLegacyNames(existing));
   const prefix = azurePrefix(project.name, environmentName, legacy);
-  const namedIdentities = new Set(Object.values(azureSecretServices(spec, environmentName)).flat());
+  const namedIdentities = new Set([
+    ...Object.values(azureSecretServices(spec, environmentName)).flat(),
+    ...azureFederatedIsolatedServices(spec, environmentName),
+  ]);
   problems.push(...workloadNameProblems(environmentSpec.services, (name, service) => {
     const resource = service.workloadKind === 'cron' ? 'Azure Container Apps job' : 'Azure Container App';
     const key = azureKey(name);

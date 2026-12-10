@@ -736,7 +736,14 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if (problems.length) return { blocked: problems };
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };
-  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, false, Boolean(environmentSpec.spendWarning), Boolean(environmentDomains(environmentSpec).length || awsBinding(context.environment).customDomain || awsBinding(context.environment).customDomains?.length));
+  const setup = await awsAccessCurrent(
+    context.credentials,
+    context.connection.accountId,
+    false,
+    Boolean(environmentSpec.spendWarning),
+    Boolean(environmentDomains(environmentSpec).length || awsBinding(context.environment).customDomain || awsBinding(context.environment).customDomains?.length),
+    Boolean(federatedAwsOutboundAudiences(spec, environmentName)),
+  );
   if (setup === 'outdated') {
     return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   }
