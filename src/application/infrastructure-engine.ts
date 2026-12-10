@@ -2757,7 +2757,61 @@ async function recordServiceBindings(
   };
   for (const member of members) {
     const addresses = engineSegmentOf(member)?.addresses ?? [];
-    if (!addresses.every((address) => outcomes[address] === 'succeeded')) continue;
+    const allSucceeded = addresses.every((address) => outcomes[address] === 'succeeded');
+    if (member.id === 'release-job:migrations') {
+      const resource = serviceResourceName(context, environmentName, 'release-command');
+      const address = releaseAddress('jobs', 'release', true);
+      if (!addresses.includes(address)) continue;
+      if (member.type === 'destroy') {
+        if (allSucceeded && changes.get(address) === 'deleted') engine = { ...engine, releaseJob: undefined, releaseJobIdentity: undefined };
+      } else if (outcomes[address] === 'succeeded') {
+        engine = { ...engine, releaseJob: resource, releaseJobIdentity: identityFor(member, address, 'jobs', resource, engine.releaseJob === resource ? engine.releaseJobIdentity : undefined) };
+      }
+      continue;
+    }
+    if (member.id.startsWith('service:')) {
+      const name = member.resource.name;
+      if (member.type === 'destroy') {
+        const existing = services[name];
+        const kind = existing?.jobName ? 'jobs' : existing?.workerPoolName ? 'workerPools' : 'services';
+        const address = releaseAddress(kind, name);
+        if (allSucceeded && addresses.includes(address) && changes.get(address) === 'deleted') delete services[name];
+        continue;
+      }
+      const resource = serviceResourceName(context, environmentName, name);
+      const previous = services[name] as (Partial<GcpReleaseIdentity> & Record<string, unknown>) | undefined;
+      const jobAddress = releaseAddress('jobs', name);
+      if (addresses.includes(jobAddress) && changes.get(jobAddress) !== 'deleted') {
+        if (outcomes[jobAddress] === 'succeeded') {
+          services[name] = { jobName: resource, ...identityFor(member, jobAddress, 'jobs', resource, previous?.jobName === resource ? previous : undefined) };
+        }
+        continue;
+      }
+      const workerAddress = releaseAddress('workerPools', name);
+      if (addresses.includes(workerAddress) && changes.get(workerAddress) !== 'deleted') {
+        if (outcomes[workerAddress] === 'succeeded') {
+          services[name] = {
+            workerPoolName: resource,
+            // Preserve a prior queue-worker serviceId while companion cleanup is still incomplete so retry planning owns it.
+            ...(previous?.serviceId && !allSucceeded ? { serviceId: previous.serviceId } : {}),
+            ...identityFor(member, workerAddress, 'workerPools', resource, previous?.workerPoolName === resource ? previous : undefined),
+          };
+        }
+        continue;
+      }
+      // A change to only a workload's companions (for example a worker's waker) keeps its binding.
+      const serviceAddress = releaseAddress('services', name);
+      if (!addresses.includes(serviceAddress) || outcomes[serviceAddress] !== 'succeeded') continue;
+      // A failed read of the address must not stop the record of what the engine created (live 2026-11-20: the network
+      // dropped here, nothing was recorded, and later plans refused to remove what the apply had created).
+      const identity = identityFor(member, serviceAddress, 'services', resource, previous?.serviceId === resource ? previous : undefined);
+      const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource).catch(() => undefined);
+      const url = observed?.state === 'present' && observed.value.uid === identity.resourceUid && typeof observed.value.uri === 'string' ? observed.value.uri
+        : previous?.serviceId === resource && typeof previous.url === 'string' ? previous.url : undefined;
+      services[name] = { serviceId: resource, ...(url ? { url } : {}), ...identity };
+      continue;
+    }
+    if (!allSucceeded) continue;
     if (member.id.startsWith('secret-runtime-access:')) {
       const grant = runtimeGrants![member.id]!;
       const origins = { ...engine.runtimeSecretGrantOrigins };
@@ -2794,17 +2848,6 @@ async function recordServiceBindings(
       }
       continue;
     }
-    if (member.id === 'release-job:migrations') {
-      const resource = serviceResourceName(context, environmentName, 'release-command');
-      const address = releaseAddress('jobs', 'release', true);
-      if (!addresses.includes(address)) continue;
-      if (member.type === 'destroy') {
-        if (changes.get(address) === 'deleted') engine = { ...engine, releaseJob: undefined, releaseJobIdentity: undefined };
-      } else {
-        engine = { ...engine, releaseJob: resource, releaseJobIdentity: identityFor(member, address, 'jobs', resource, engine.releaseJob === resource ? engine.releaseJobIdentity : undefined) };
-      }
-      continue;
-    }
     if (member.id === 'cache:redis') {
       if (member.type === 'destroy') engine = { ...engine, cache: undefined };
       continue;
@@ -2813,34 +2856,6 @@ async function recordServiceBindings(
       engine = member.type === 'destroy' ? { ...engine, database: gcpRecordWithoutOwnInstance(engine) } : { ...engine, database: gcpOwnInstanceRecord(engine, databaseInstanceName!) };
       continue;
     }
-    if (!member.id.startsWith('service:')) continue;
-    const name = member.resource.name;
-    if (member.type === 'destroy') {
-      const existing = services[name];
-      const kind = existing?.jobName ? 'jobs' : existing?.workerPoolName ? 'workerPools' : 'services';
-      const address = releaseAddress(kind, name);
-      if (addresses.includes(address) && changes.get(address) === 'deleted') delete services[name];
-      continue;
-    }
-    const resource = serviceResourceName(context, environmentName, name);
-    const previous = services[name] as (Partial<GcpReleaseIdentity> & Record<string, unknown>) | undefined;
-    if (addresses.includes(releaseAddress('jobs', name)) && changes.get(releaseAddress('jobs', name)) !== 'deleted') {
-      services[name] = { jobName: resource, ...identityFor(member, releaseAddress('jobs', name), 'jobs', resource, previous?.jobName === resource ? previous : undefined) };
-      continue;
-    }
-    if (addresses.includes(releaseAddress('workerPools', name)) && changes.get(releaseAddress('workerPools', name)) !== 'deleted') {
-      services[name] = { workerPoolName: resource, ...identityFor(member, releaseAddress('workerPools', name), 'workerPools', resource, previous?.workerPoolName === resource ? previous : undefined) };
-      continue;
-    }
-    // A change to only a workload's companions (for example a worker's waker) keeps its binding.
-    if (!addresses.includes(releaseAddress('services', name))) continue;
-    // A failed read of the address must not stop the record of what the engine created (live 2026-11-20: the network
-    // dropped here, nothing was recorded, and later plans refused to remove what the apply had created).
-    const identity = identityFor(member, releaseAddress('services', name), 'services', resource, previous?.serviceId === resource ? previous : undefined);
-    const observed = await cloudRunGet(token, context.gcpProjectId, context.region, resource).catch(() => undefined);
-    const url = observed?.state === 'present' && observed.value.uid === identity.resourceUid && typeof observed.value.uri === 'string' ? observed.value.uri
-      : previous?.serviceId === resource && typeof previous.url === 'string' ? previous.url : undefined;
-    services[name] = { serviceId: resource, ...(url ? { url } : {}), ...identity };
   }
   ctx.repos.environments.updatePlatformBindings(current.id, {
     engine: JSON.parse(JSON.stringify(engine)) as EngineBinding,
