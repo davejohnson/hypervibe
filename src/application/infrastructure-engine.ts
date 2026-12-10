@@ -2790,7 +2790,12 @@ async function recordServiceBindings(
       const workerAddress = releaseAddress('workerPools', name);
       if (addresses.includes(workerAddress) && changes.get(workerAddress) !== 'deleted') {
         if (outcomes[workerAddress] === 'succeeded') {
-          services[name] = { workerPoolName: resource, ...identityFor(member, workerAddress, 'workerPools', resource, previous?.workerPoolName === resource ? previous : undefined) };
+          services[name] = {
+            workerPoolName: resource,
+            // Preserve a prior queue-worker serviceId while companion cleanup is still incomplete so retry planning owns it.
+            ...(previous?.serviceId && !allSucceeded ? { serviceId: previous.serviceId } : {}),
+            ...identityFor(member, workerAddress, 'workerPools', resource, previous?.workerPoolName === resource ? previous : undefined),
+          };
         }
         continue;
       }

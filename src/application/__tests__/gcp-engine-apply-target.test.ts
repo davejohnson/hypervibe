@@ -336,3 +336,82 @@ it('records verified Cloud Run workload UIDs when the workload succeeds but a si
   expect(recorded.engine.releaseJob).toBe(releaseResource);
   expect(recorded.engine.releaseJobIdentity).toMatchObject({ resourceUid: 'created-uid', environmentLabel: f.owner });
 });
+
+it('preserves prior queue-worker serviceId while worker-pool migration companion cleanup is incomplete', async () => {
+  const poolResource = 'legacy-queue-worker-svc';
+  const actions: PlanAction[] = [{
+    id: 'service:worker',
+    type: 'create',
+    requiresConfirm: true,
+    resource: { kind: 'service', provider: 'gcp', name: 'worker' },
+    reason: 'Migrate queue worker to worker pool',
+    verified: true,
+    metadata: {
+      engineSegment: {
+        id: 'opentofu:tofu-plan',
+        engine: 'opentofu',
+        planDigest: 'p',
+        configurationDigest: 'c',
+        engineVersion: '1.13.9',
+        providerVersions: {},
+        addresses: ['google_cloud_run_v2_worker_pool.worker', 'google_cloud_tasks_queue.worker_wake'],
+      },
+    },
+  }];
+  vi.stubGlobal('fetch', async () => Response.json({ generation: '1' }));
+  const f = fixture('create', {
+    actions,
+    observedGenerations: { worker: '1' },
+    bindings: {
+      provider: 'cloudrun',
+      projectId: production,
+      environmentId: region,
+      region,
+      services: { worker: { serviceId: 'legacy-queue-worker-svc', resourceUid: 'old-uid', environmentLabel: 'old-owner' } },
+      engine: { kind: 'opentofu' },
+    },
+  });
+  vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async request => ({
+    ok: true,
+    present: true,
+    value: request.project({
+      values: {
+        root_module: {
+          resources: [{
+            mode: 'managed',
+            type: 'google_cloud_run_v2_worker_pool',
+            address: 'google_cloud_run_v2_worker_pool.worker',
+            values: {
+              id: `projects/${production}/locations/${region}/workerPools/${poolResource}`,
+              uid: 'new-pool-uid',
+              labels: { 'hv-environment': f.owner },
+            },
+          }],
+        },
+      },
+    }),
+  }));
+  vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async request => {
+    const resource_changes = [
+      { address: 'google_cloud_run_v2_worker_pool.worker', type: 'google_cloud_run_v2_worker_pool', mode: 'managed', change: { actions: ['create'] } },
+      { address: 'google_cloud_tasks_queue.worker_wake', type: 'google_cloud_tasks_queue', mode: 'managed', change: { actions: ['delete'] } },
+    ];
+    if (request.verifySavedPlan) expect(request.verifySavedPlan({ resource_changes })).toBe(true);
+    return {
+      outcomes: {
+        'google_cloud_run_v2_worker_pool.worker': 'succeeded' as const,
+        'google_cloud_tasks_queue.worker_wake': 'failed' as const,
+      },
+      diagnostics: ['Failed deleting wake queue'],
+    };
+  });
+
+  await f.apply(['service:worker']);
+  const recorded = f.read() as { services: Record<string, Record<string, unknown>> };
+  expect(recorded.services.worker).toMatchObject({
+    workerPoolName: poolResource,
+    serviceId: 'legacy-queue-worker-svc',
+    resourceUid: 'new-pool-uid',
+    environmentLabel: f.owner,
+  });
+});

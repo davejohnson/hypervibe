@@ -806,15 +806,17 @@ it('rejects a runtime service account from a different GCP project', async () =>
         },
       },
     };
+    let jobResponse: Record<string, unknown> | null = {
+      name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc',
+      uid: 'uid-1',
+      terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+    };
     const urls: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
       const url = String(input);
       urls.push(url);
       if (url.endsWith('/jobs/cron-abc')) {
-        return Response.json({
-          name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc',
-          terminalCondition: { state: 'CONDITION_SUCCEEDED' },
-        });
+        return jobResponse ? Response.json(jobResponse) : new Response('', { status: 404 });
       }
       throw new Error(`Unexpected URL: ${url}`);
     }));
@@ -824,6 +826,21 @@ it('rejects a runtime service account from a different GCP project', async () =>
     expect(urls).toEqual([
       'https://run.googleapis.com/v2/projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc',
     ]);
+
+    // A reconciling job must report deploying, not absent.
+    jobResponse = { name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc', uid: 'uid-1', reconciling: true };
+    expect(await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc'))
+      .toEqual({ status: 'deploying' });
+
+    // A replaced job with a different or missing UID must not report healthy.
+    jobResponse = { name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc', uid: 'other-uid', terminalCondition: { state: 'CONDITION_SUCCEEDED' } };
+    expect(await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc'))
+      .toMatchObject({ status: 'unknown', reason: expect.stringContaining('recorded resource identity') });
+
+    // Only a 404 reports the job as absent.
+    jobResponse = null;
+    expect(await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc'))
+      .toMatchObject({ status: 'unknown', reason: expect.stringContaining('absent in region northamerica-northeast2') });
   });
 
   it('explains the required IAM roles when Cloud Logging rejects log view access', async () => {

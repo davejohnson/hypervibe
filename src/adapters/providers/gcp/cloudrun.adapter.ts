@@ -736,6 +736,21 @@ export class CloudRunAdapter implements
       if (jobTarget) {
         const jobName = targetBinding?.jobName ?? deploymentId;
         const job = await this.getCloudRunJob(jobName, token);
+        if (!job) {
+          return {
+            status: 'unknown',
+            reason: `Cloud Run job ${jobName} is absent in region ${this.credentials.region}.`,
+          };
+        }
+        const pinnedUid = typeof (targetBinding as { resourceUid?: unknown } | undefined)?.resourceUid === 'string'
+          ? (targetBinding as { resourceUid: string }).resourceUid
+          : undefined;
+        if (pinnedUid && job.uid !== pinnedUid) {
+          return {
+            status: 'unknown',
+            reason: `Cloud Run job ${jobName} does not match its recorded resource identity.`,
+          };
+        }
         const readiness = this.cloudRunJobReadiness(job);
         if (readiness.ready) {
           return { status: 'deployed' };
@@ -743,10 +758,7 @@ export class CloudRunAdapter implements
         if (readiness.error) {
           return { status: 'failed', reason: readiness.error };
         }
-        return {
-          status: 'unknown',
-          reason: `Cloud Run job ${jobName} is absent in region ${this.credentials.region}.`,
-        };
+        return { status: 'deploying' };
       }
 
       const service = await this.getService(deploymentId);
