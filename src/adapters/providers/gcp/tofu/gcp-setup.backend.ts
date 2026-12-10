@@ -4,7 +4,7 @@ import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBa
 import { gcpEngineBackend } from './gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from './gcp-project.backend.js';
 import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
-  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, getCloudPrepareProfile } from '../../../../domain/services/cloud-prepare.js';
+  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, environmentBudgetRole, getCloudPrepareProfile, type GcpBootstrapAddon } from '../../../../domain/services/cloud-prepare.js';
 
 export {
   composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
@@ -160,6 +160,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
 
 export function buildGcpBootstrapConfiguration(input: {
   projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string; orgId?: string; folderId?: string; operatorMember?: string;
+  addons?: readonly GcpBootstrapAddon[];
 }): EngineConfiguration {
   const prep = defaultGcpPreparationInput(input.projectId, input.deployServiceAccountEmail, input.runtimeServiceAccountEmail);
   prep.enableApis.push('iam.googleapis.com');
@@ -167,6 +168,18 @@ export function buildGcpBootstrapConfiguration(input: {
     prep.enableApis.push('iamcredentials.googleapis.com');
     prep.buildIdentityGrantRoles = [...(prep.buildIdentityGrantRoles ?? []), 'roles/iam.serviceAccountTokenCreator'];
     prep.operatorMember = input.operatorMember;
+  }
+  for (const addon of input.addons ?? []) {
+    prep.enableApis.push(...addon.apis);
+    prep.grantRoles.push(...addon.deployRoles);
+    prep.runtimeGrantRoles.push(...addon.runtimeRoles);
+    if (addon.runtimeSelfRoles.length) {
+      prep.runtimeSelfGrantRoles = [...(prep.runtimeSelfGrantRoles ?? []), ...addon.runtimeSelfRoles];
+    }
+    if (addon.budgetAccess) {
+      prep.budgetAccess = true;
+      prep.grantRoles.push(environmentBudgetRole(input.projectId));
+    }
   }
   prep.region = input.region;
   const configuration = buildGcpPreparationConfiguration(prep, true);

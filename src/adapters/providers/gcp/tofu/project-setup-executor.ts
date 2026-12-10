@@ -80,6 +80,7 @@ export interface GcpProjectSetupParams {
   observeRecaptchaApiEnabled?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
+  bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   ciReleaseAdoptionDigest?: string;
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
@@ -110,6 +111,7 @@ export interface SetupPreview {
   manifest: SetupManifest; configuration: EngineConfiguration;
   createdAt?: string; projectName?: string;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
+  bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
   requiresPlanId?: true;
@@ -492,7 +494,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         }
         if (preview.planId !== params.gcpSetupPlanId || !readReviewApproval(dataDir, preview.planId, originalReviewDigest)
           || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
-            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)))) {
+            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)
+            || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])))) {
           return { ...fail('This exact setup and its connection scope still need approval. Open the saved review before continuing.'),
             ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
         }
@@ -530,6 +533,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     } else {
       saved = { planId: `setup-${randomUUID()}`, reviewContributionId: params.contribution.id, createdAt: new Date().toISOString(), projectName: params.projectName,
         ...(bootstrap && params.bootstrapConnection && { bootstrapConnection: params.bootstrapConnection }),
+        ...(bootstrap && params.bootstrapCapabilityAccess?.length && { bootstrapCapabilityAccess: params.bootstrapCapabilityAccess }),
         ...(params.contribution.id.startsWith('observer_') && params.runtimeObservationAccess && { runtimeObservationAccess: params.runtimeObservationAccess }),
         ...(params.contribution.id === 'ci-release' && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
         intent, baseline: digest(existing), manifest, configuration, planned: undefined as unknown as EnginePlanResult };

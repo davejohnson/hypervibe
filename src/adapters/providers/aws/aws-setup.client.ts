@@ -198,7 +198,7 @@ export function deployTrustDocument(accountId: string, owners: string[]): Record
   };
 }
 
-export interface AwsSetupChange { id: string; change: string; state: 'create' | 'update' | 'ok' }
+export interface AwsSetupChange { id: string; change: string; state: 'create' | 'update' | 'ok'; capability?: string }
 export interface AwsSetupPlan {
   accountId: string;
   region: string;
@@ -212,6 +212,8 @@ export interface AwsSetupPlan {
   runtimeObservation?: boolean;
   spendWarnings?: boolean;
   customDomains?: boolean;
+  outboundWebIdentity?: boolean;
+  capabilityBreakdown?: string[];
   /** Per-project deploy roles from earlier versions, removed once connections use the account role. */
   retiringRoles: string[];
   savedKeyReview?: string;
@@ -405,7 +407,7 @@ async function reviewSavedKeys(iam: IAMClient, account: string, region: string, 
 }
 
 /** Read-only: what setup would create or update in this account. */
-export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; savedKeys?: LocalKey[]; recoverUnreadableConnection?: boolean }): Promise<AwsSetupPlan> {
+export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; outboundWebIdentity?: boolean; savedKeys?: LocalKey[]; recoverUnreadableConnection?: boolean }): Promise<AwsSetupPlan> {
   const iam = iamClient(session);
   const account = session.accountId;
   const keys = await reviewSavedKeys(iam, account, params.region, params.savedKeys ?? [], !!params.recoverUnreadableConnection);
@@ -416,17 +418,26 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const runtimeObservation = params.runtimeObservation === true
     || (existingBoundary !== undefined && (iamDocumentMatches(existingBoundary, appBoundaryDocument(true, true)) || iamDocumentMatches(existingBoundary, appBoundaryDocument(true, false))));
   const boundary = existingBoundary === undefined ? undefined : iamDocumentMatches(existingBoundary, appBoundaryDocument(runtimeObservation, true));
-  changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update', change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access); includes a ceiling for short-lived outbound OIDC tokens (sts:GetWebIdentityToken up to 15 minutes) when an app role explicitly declares them${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
+  const boundaryAddons = runtimeObservation ? ['runtime-observation'] : [];
+  changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update',
+    capability: boundaryAddons.length ? `base + ${boundaryAddons.join(', ')}` : 'base',
+    change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access); includes a ceiling for short-lived outbound OIDC tokens (sts:GetWebIdentityToken up to 15 minutes) when an app role explicitly declares them${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
   const { matches: deploy, spendWarnings, customDomains } = await reviewDeployPolicy(iam, account, params.spendWarnings, params.customDomains);
-  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions in this account and ACM certificates and their tags in us-east-1" : ""}` });
+  const deployAddons = [
+    ...(spendWarnings ? ['spend-warnings'] : []),
+    ...(customDomains ? ['custom-domains'] : []),
+  ];
+  changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update',
+    capability: deployAddons.length ? `base + ${deployAddons.join(', ')}` : 'base',
+    change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions in this account and ACM certificates and their tags in us-east-1" : ""}` });
   const webRole = await inspectWebRole(iam, account);
-  changes.push({ id: 'web-infrastructure-role', state: webRole.state,
+  changes.push({ id: 'web-infrastructure-role', state: webRole.state, capability: 'base',
     change: webRole.state === 'update' ? `Attach AWS's AmazonECSInfrastructureRoleforExpressGatewayServices policy to ${AWS_WEB_INFRASTRUCTURE_ROLE} so ECS can manage web services.`
       : `Role ${AWS_WEB_INFRASTRUCTURE_ROLE}: lets Amazon ECS (and nothing else) manage the load balancer, HTTPS certificate and scaling of your web services` });
   if (params.repository) {
     const providers = await iam.send(new ListOpenIDConnectProvidersCommand({}));
     const hasGithub = (providers.OpenIDConnectProviderList ?? []).some((entry) => entry.Arn?.endsWith(`oidc-provider/${GITHUB_OIDC_HOST}`));
-    changes.push({ id: 'github-oidc', state: hasGithub ? 'ok' : 'create', change: 'GitHub sign-in for AWS, so CI deploys without stored keys' });
+    changes.push({ id: 'github-oidc', state: hasGithub ? 'ok' : 'create', capability: 'github-ci', change: 'GitHub sign-in for AWS, so CI deploys without stored keys' });
   }
   let currentTrust: string | undefined;
   const hasRole = await exists(async () => { currentTrust = (await iam.send(new GetRoleCommand({ RoleName: role }))).Role?.AssumeRolePolicyDocument; });
@@ -435,6 +446,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   const githubOwners = [...new Set([...trusted, ...(owner ? [owner] : [])])].sort();
   const roleCurrent = hasRole && iamDocumentMatches(currentTrust ?? '{}', deployTrustDocument(account, githubOwners));
   changes.push({ id: 'deploy-role', state: !hasRole ? 'create' : roleCurrent ? 'ok' : 'update',
+    capability: githubOwners.length ? 'base + github-ci' : 'base',
     change: `Role ${role}: what Hypervibe deploys every project in this account with, from this computer${githubOwners.length ? ` and from GitHub Actions in ${githubOwners.map((name) => `${name}/*`).join(', ')}` : ''}` });
   const retiringRoles: string[] = [];
   let marker: string | undefined;
@@ -444,15 +456,22 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
     marker = page.IsTruncated ? page.Marker : undefined;
   } while (marker);
   if (retiringRoles.length) {
-    changes.push({ id: 'retire-project-roles', state: 'update', change: `Remove the older per-project roles (${retiringRoles.join(', ')}); ${role} replaces them` });
+    changes.push({ id: 'retire-project-roles', state: 'update', capability: 'base', change: `Remove the older per-project roles (${retiringRoles.join(', ')}); ${role} replaces them` });
   }
   const hasUser = keys ? Boolean(keys.userId) : await exists(() => iam.send(new GetUserCommand({ UserName: LOCAL_USER })));
-  changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
-  if (keys?.revoked.length && !keys.reusable) changes.push({ id: 'replace-deployment-key', state: 'create',
+  changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', capability: 'base', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
+  if (keys?.revoked.length && !keys.reusable) changes.push({ id: 'replace-deployment-key', state: 'create', capability: 'base',
     change: `Replace the revoked deployment key for ${LOCAL_USER} in AWS account ${account} and update its saved connections on this computer.` });
+  const capabilityBreakdown = [
+    'Base setup: ECS Fargate, Aurora/RDS, S3, SQS, CodeBuild, app permissions boundary (including outbound OIDC token ceiling), and local deploy identity',
+    ...(spendWarnings ? ['Declared capability — Spend warnings: AWS Organizations read and hv-budget-* budget alerts'] : []),
+    ...(customDomains ? ['Declared capability — Custom domains: CloudFront distributions and ACM certificates in us-east-1'] : []),
+    ...(params.repository ? ['Declared capability — GitHub Actions CI: keyless GitHub OIDC provider and deploy-role trust'] : []),
+    ...(runtimeObservation ? ['Declared capability — Runtime observation: CloudWatch logs and ECS task read ceiling'] : []),
+  ];
   return {
     ...(keys && { savedKeyReview: keys.digest }),
-    accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
+    accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), ...(params.outboundWebIdentity ? { outboundWebIdentity: true } : {}), capabilityBreakdown, retiringRoles,
     ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }

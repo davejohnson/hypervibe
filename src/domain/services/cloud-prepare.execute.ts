@@ -33,6 +33,7 @@ import {
   WORKER_QUEUE_PREPARE_ADDON,
   CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES,
   CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES,
+  type GcpBootstrapAddon,
   type WorkerPrepareAccess,
   type GcsPrepareAccess,
   type MemorystorePrepareAccess,
@@ -929,12 +930,39 @@ export function buildSourceBucketName(gcpProjectId: string): string {
   return `${gcpProjectId}-hv-build-source`;
 }
 
-/** Bootstrap already applied this entire base configuration in its saved plan. */
-export async function verifyAndRecordBootstrapPreparation(project: Project, token: string, projectId: string, deployEmail: string, runtimeEmail: string, region = 'us-central1', environmentProjectId?: string): Promise<void> {
+/** Bootstrap already applied this entire base configuration (plus any spec-declared add-ons) in its saved plan. */
+export async function verifyAndRecordBootstrapPreparation(
+  project: Project,
+  token: string,
+  projectId: string,
+  deployEmail: string,
+  runtimeEmail: string,
+  region = 'us-central1',
+  environmentProjectId?: string,
+  addons: readonly GcpBootstrapAddon[] = []
+): Promise<void> {
   if (environmentProjectId !== undefined && environmentProjectId !== projectId) {
     throw new Error('Bootstrap verified a different GCP project from the project selected for this environment.');
   }
   const input = defaultGcpPreparationInput(projectId, deployEmail, runtimeEmail);
+  for (const addon of addons) {
+    input.enableApis.push(...addon.apis);
+    input.grantRoles.push(...addon.deployRoles);
+    input.runtimeGrantRoles.push(...addon.runtimeRoles);
+    if (addon.runtimeSelfRoles.length) {
+      input.runtimeSelfGrantRoles = [...(input.runtimeSelfGrantRoles ?? []), ...addon.runtimeSelfRoles];
+    }
+    if (addon.budgetAccess) {
+      input.budgetAccess = true;
+      input.grantRoles.push(environmentBudgetRole(projectId));
+    }
+  }
+  input.enableApis = [...new Set(input.enableApis)];
+  input.grantRoles = [...new Set(input.grantRoles)];
+  input.runtimeGrantRoles = [...new Set(input.runtimeGrantRoles)];
+  if (input.runtimeSelfGrantRoles) {
+    input.runtimeSelfGrantRoles = [...new Set(input.runtimeSelfGrantRoles)];
+  }
   const profile = getCloudPrepareProfile('cloudrun')!;
   const plan: CloudPreparePlan = { ...input, region, projectName: project.name, provider: 'cloudrun', version: profile.version,
     member: `serviceAccount:${deployEmail}`, runtimeMember: `serviceAccount:${runtimeEmail}`, revokeRoles: [], runtimeRevokeRoles: [] };
@@ -942,6 +970,10 @@ export async function verifyAndRecordBootstrapPreparation(project: Project, toke
   projectRepo.updatePolicies(project.id, (currentProject) => {
     const previous = getCloudPreparation(currentProject, 'cloudrun', environmentProjectId);
     const sameTarget = previous?.gcpProjectId === projectId && previous.deployServiceAccountEmail === deployEmail && previous.runtimeServiceAccountEmail === runtimeEmail;
+    const runtimeSelfRoles = [...new Set([
+      ...(sameTarget ? previous.runtimeSelfRoles ?? [] : []),
+      ...(input.runtimeSelfGrantRoles ?? []),
+    ])];
     return withCloudPreparationRecord(currentProject.policies, 'cloudrun', {
       provider: 'cloudrun', version: profile.version, preparedAt: new Date().toISOString(), gcpProjectId: projectId,
       deployServiceAccountEmail: deployEmail, runtimeServiceAccountEmail: runtimeEmail,
@@ -951,7 +983,7 @@ export async function verifyAndRecordBootstrapPreparation(project: Project, toke
       runtimeRequiredRoles: [...new Set([...(sameTarget ? previous.runtimeRequiredRoles ?? [] : []), ...input.runtimeGrantRoles])],
       artifactRepositoryRegions: [...new Set([...(sameTarget ? previous.artifactRepositoryRegions ?? [] : []), region])],
       runtimeServiceAccountAccessRoles: input.runtimeServiceAccountGrantRoles,
-      ...(sameTarget ? { runtimeSelfRoles: previous.runtimeSelfRoles } : {}),
+      ...(runtimeSelfRoles.length > 0 ? { runtimeSelfRoles } : {}),
     }, environmentProjectId);
   });
 }

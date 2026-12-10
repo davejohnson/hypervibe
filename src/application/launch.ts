@@ -58,7 +58,7 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { declaredGcpBootstrapAddons, isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import {
   applyInfrastructureEngine,
@@ -461,7 +461,8 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
-    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project });
+    const bootstrapAddons = declaredGcpBootstrapAddons(params.spec, params.environmentName, environmentProjectId);
+    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, addons: bootstrapAddons });
     if (!preview.success) return { status: 'blocked', message: String(preview.error ?? 'GCP setup preview failed.'), details: preview };
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
@@ -472,10 +473,12 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       if (accounts.length === 0) {
         return { status: 'blocked', message: 'Your Google login cannot see any open billing account. Open https://console.cloud.google.com/billing to create one or get access, then run hv_launch again.' };
       }
+      const bundledIds = new Set(bootstrapAddons.map((addon) => addon.id === 'cache' ? 'memorystore' : addon.id));
+      const remainingResourceAccess = resourceAccess.filter((entry) => !bundledIds.has(entry.id as never));
       return {
         status: 'needs_billing_choice', gcpProjectId: target, openBillingAccounts: accounts,
         plannedSteps: [...((preview as { plannedSteps?: string[] }).plannedSteps ?? []),
-          ...(resourceAccess.length ? [`Grant the access the app's resources need: ${resourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
+          ...(remainingResourceAccess.length ? [`Grant the access the app's resources need: ${remainingResourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
         includedAccess: resourceAccess.map((entry) => entry.id),
       };
     }
@@ -483,6 +486,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const browserSetup = Boolean(setupPlanId) && !approvedAccess.has('gcp-setup');
     const setupApproved = approvedAccess.has('gcp-setup') || browserSetup;
     const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
+      addons: bootstrapAddons,
       ...(setupPlanId ? { gcpSetupPlanId: setupPlanId } : {}),
       ...(browserSetup && { requireBrowserApproval: true }),
     });
@@ -597,7 +601,8 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes,
+          ...(connected.capabilityBreakdown?.length ? { capabilityBreakdown: connected.capabilityBreakdown } : {}) } };
   }
 }
 
@@ -631,7 +636,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes,
+          ...(connected.capabilityBreakdown?.length ? { capabilityBreakdown: connected.capabilityBreakdown } : {}) } };
   }
 }
 

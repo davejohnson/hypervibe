@@ -28,6 +28,12 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import type { Project } from '../entities/project.entity.js';
 import { providerRegistry } from '../registry/provider.registry.js';
+import { SpecStore } from '../spec/spec.store.js';
+import {
+  declaredGcpBootstrapAddons,
+  gcpBootstrapCapabilitySummaryLines,
+  type GcpBootstrapAddon,
+} from './cloud-prepare.js';
 import {
   getDefaultAdminAccessToken,
   isMissingDefaultCredentialsError,
@@ -182,6 +188,7 @@ export async function runGcpBootstrap(
     gcpSetupPlanId?: string;
     requireBrowserApproval?: boolean;
     region?: string;
+    addons?: readonly GcpBootstrapAddon[];
     confirm?: boolean;
   },
   dependencyOverrides: Partial<GcpBootstrapDependencies> = {}
@@ -307,6 +314,16 @@ export async function runGcpBootstrap(
     const useKeylessImpersonation = Boolean(observation.operatorEmail)
       && observation.reusableCredential?.authMode !== 'key';
 
+    const resolvedAddons: readonly GcpBootstrapAddon[] = params.addons ?? (() => {
+      try {
+        const stored = new SpecStore().getForInspection(params.project);
+        return declaredGcpBootstrapAddons(stored?.spec, params.environment, params.environmentProjectId);
+      } catch {
+        return [];
+      }
+    })();
+    const capabilityBreakdown = gcpBootstrapCapabilitySummaryLines(projectId.value, resolvedAddons);
+
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
       if (!observation.billingAccounts.some((account) => account.open && account.name === params.billingAccountName!.trim())) {
@@ -324,6 +341,7 @@ export async function runGcpBootstrap(
       const configuration = buildGcpBootstrapConfiguration({ projectId: projectId.value, displayName,
         billingAccountName: params.billingAccountName.trim(), deployServiceAccountEmail: serviceAccountEmail,
         runtimeServiceAccountEmail, region: params.region,
+        ...(resolvedAddons.length > 0 ? { addons: resolvedAddons } : {}),
         ...(parent.orgId ? { orgId: parent.orgId } : {}),
         ...(parent.folderId ? { folderId: parent.folderId } : {}),
         ...(useKeylessImpersonation && observation.operatorEmail ? { operatorMember: `user:${observation.operatorEmail}` } : {}) });
@@ -342,6 +360,7 @@ export async function runGcpBootstrap(
         auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: accessToken, GOOGLE_PROJECT: projectId.value }, redact: [accessToken] },
         ...(params.environmentProjectId ? { authenticationScope: scope } : {}),
         bootstrapConnection: { scope, deploymentAccount: serviceAccountEmail }, reviewAfterVerification: true,
+        ...(capabilityBreakdown.length > 0 ? { bootstrapCapabilityAccess: capabilityBreakdown } : {}),
         ...(params.requireBrowserApproval && { requireBrowserApproval: true }),
         ...(observedUnlinkedProject ? { observedUnlinkedProject } : {}),
         ...(observedLinkedProject ? { observedLinkedProject } : {}),
@@ -387,7 +406,8 @@ export async function runGcpBootstrap(
           })),
         ...(observation.organizations.length > 0 ? { activeOrganizations: observation.organizations } : {}),
         ...(parent.needsOrganizationSelection ? { needsOrganizationSelection: true } : {}),
-        plannedSteps: plannedBootstrapSteps(observation, useKeylessImpersonation),
+        plannedSteps: plannedBootstrapSteps(observation, useKeylessImpersonation, resolvedAddons),
+        ...(capabilityBreakdown.length > 0 ? { capabilityBreakdown, bundledAddons: resolvedAddons.map((addon) => addon.id) } : {}),
         ...(confirmCall ? { requiresPlanId: true, confirmCall } : {}),
         ...(infrastructure ? { planId: infrastructure.planId, htmlPath: infrastructure.htmlPath, actions: infrastructure.actions } : { needsBillingSelection: true }),
         requiresConfirmation: true,
@@ -431,7 +451,11 @@ export async function runGcpBootstrap(
     progress.iamService = observation.iamServiceState === 'ENABLED' ? 'already-enabled' : 'enabled';
     progress.serviceAccount = observation.serviceAccount ? 'reused' : 'created';
     progress.runtimeServiceAccount = observation.runtimeServiceAccount ? 'reused' : 'created';
-    await dependencies.verifyPreparation(params.project, accessToken, projectId.value, serviceAccountEmail, runtimeServiceAccountEmail, params.region, params.environmentProjectId);
+    if (resolvedAddons.length > 0) {
+      await dependencies.verifyPreparation(params.project, accessToken, projectId.value, serviceAccountEmail, runtimeServiceAccountEmail, params.region, params.environmentProjectId, resolvedAddons);
+    } else {
+      await dependencies.verifyPreparation(params.project, accessToken, projectId.value, serviceAccountEmail, runtimeServiceAccountEmail, params.region, params.environmentProjectId);
+    }
     progress.cloudPreparation = 'succeeded';
 
     let credentialJson: string;
@@ -1107,7 +1131,11 @@ function safeObservation(observation: BootstrapObservation): Record<string, unkn
   };
 }
 
-function plannedBootstrapSteps(observation: BootstrapObservation, useKeylessImpersonation = false): string[] {
+function plannedBootstrapSteps(
+  observation: BootstrapObservation,
+  useKeylessImpersonation = false,
+  addons: readonly GcpBootstrapAddon[] = []
+): string[] {
   const enableIamBeforeBilling = observation.project !== null
     && observation.iamServiceState !== 'ENABLED';
   return [
@@ -1125,6 +1153,7 @@ function plannedBootstrapSteps(observation: BootstrapObservation, useKeylessImpe
       ? [useKeylessImpersonation ? 'configure-keyless-impersonation' : 'create-repository-credential']
       : []),
     'prepare-cloud-run-and-cloud-sql-access',
+    ...addons.map((addon) => `prepare-addon-${addon.id}`),
     'verify-both-provider-connections',
     'store-both-repository-connections',
   ];
