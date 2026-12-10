@@ -35,11 +35,13 @@ import {
 } from './delegated-secret.service.js';
 import {
   buildAnthropicOidcExchangeScript,
+  buildGeminiOidcPreflightScript,
   buildKeylessCredentialGuidance,
   buildOpenAiOidcExchangeScript,
   desiredFederatedVariables,
   WORKLOAD_IDENTITY_PROVIDERS,
   workloadIdentityProviderForKey,
+  type WorkloadIdentityProvider,
 } from './workload-identity-federation.js';
 
 export const GITHUB_INFRASTRUCTURE_OPERATION = 'githubInfrastructurePullRequest';
@@ -65,6 +67,8 @@ export const GITHUB_AI_OIDC_VERIFY_WORKFLOW = '.github/workflows/hypervibe-verif
 
 export type OpenAIWorkflowAuthMode = 'secret' | 'federated';
 
+export type GeminiVerifyTarget = GitHubSecretTarget & { serviceAccount?: boolean };
+
 export interface CompileManagedGitHubFilesOptions {
   /** Use OIDC workload identity federation instead of secrets.OPENAI_API_KEY in generated Codex workflows. */
   openaiAuthMode?: OpenAIWorkflowAuthMode;
@@ -72,6 +76,7 @@ export interface CompileManagedGitHubFilesOptions {
   federatedVerifyTargets?: {
     openai?: GitHubSecretTarget[];
     anthropic?: GitHubSecretTarget[];
+    gemini?: GeminiVerifyTarget[];
   };
 }
 
@@ -534,7 +539,7 @@ function openAiWifStepLines(condition?: string): string[] {
 }
 
 export function aiOidcVerifyJobId(
-  provider: 'openai' | 'anthropic',
+  provider: WorkloadIdentityProvider,
   target: GitHubSecretTarget
 ): string {
   if (target.scope === 'repository') return `verify_${provider}_repository`;
@@ -546,6 +551,7 @@ export function aiOidcVerifyJobId(
 function buildAiOidcVerifyWorkflow(targets: {
   openai?: GitHubSecretTarget[];
   anthropic?: GitHubSecretTarget[];
+  gemini?: GeminiVerifyTarget[];
 }): string {
   const jobs: string[] = [];
   const pushJobs = (
@@ -594,6 +600,72 @@ function buildAiOidcVerifyWorkflow(targets: {
   };
   pushJobs('openai', targets.openai);
   pushJobs('anthropic', targets.anthropic);
+  for (const target of targets.gemini ?? []) {
+    const jobId = aiOidcVerifyJobId('gemini', target);
+    const preflight = buildGeminiOidcPreflightScript();
+    const withLines = [
+      '          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}',
+      ...(target.serviceAccount
+        ? [
+            '          service_account: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}',
+            '          token_format: access_token',
+          ]
+        : []),
+    ];
+    const confirmLines = target.serviceAccount
+      ? [
+          '      - name: Confirm Vertex AI access token minted',
+          '        shell: bash',
+          '        env:',
+          '          VERTEX_ACCESS_TOKEN: ${{ steps.gemini_wif.outputs.access_token }}',
+          '        run: |',
+          '          if [ -z "$VERTEX_ACCESS_TOKEN" ]; then',
+          '            echo "Google Cloud Workload Identity Federation did not return an access token." >&2',
+          '            exit 1',
+          '          fi',
+          '          echo "Exchanged GitHub OIDC token for short-lived Google Cloud access token for Vertex AI Gemini."',
+        ]
+      : [
+          '      - name: Confirm Vertex AI direct WIF credentials',
+          '        shell: bash',
+          '        env:',
+          '          WIF_CREDENTIALS_FILE: ${{ steps.gemini_wif.outputs.credentials_file_path }}',
+          '        run: |',
+          '          if [ -z "$WIF_CREDENTIALS_FILE" ] || [ ! -s "$WIF_CREDENTIALS_FILE" ]; then',
+          '            echo "Google Cloud direct Workload Identity Federation did not produce a credentials file." >&2',
+          '            exit 1',
+          '          fi',
+          '          echo "Configured Google Cloud direct Workload Identity Federation credentials for Vertex AI Gemini."',
+        ];
+    jobs.push(
+      `  ${jobId}:`,
+      '    runs-on: ubuntu-latest',
+      ...(target.scope === 'environment' ? [`    environment: ${yamlString(target.environment)}`] : []),
+      '    permissions:',
+      '      contents: read',
+      '      id-token: write',
+      '    steps:',
+      '      - name: Verify Gemini (Vertex AI) federation variables',
+      '        shell: bash',
+      '        env:',
+      '          GOOGLE_GENAI_USE_VERTEXAI: ${{ vars.GOOGLE_GENAI_USE_VERTEXAI }}',
+      '          GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}',
+      '          GOOGLE_CLOUD_LOCATION: ${{ vars.GOOGLE_CLOUD_LOCATION }}',
+      '          GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}',
+      '          GCP_SERVICE_ACCOUNT_EMAIL: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}',
+      '        run: |',
+      "          node <<'EOF'",
+      ...indentBlock(preflight, 10),
+      '          EOF',
+      '      - name: Authenticate to Google Cloud for Vertex AI Gemini',
+      '        id: gemini_wif',
+      `        uses: ${PINNED_ACTIONS.googleAuth}`,
+      '        with:',
+      ...withLines,
+      ...confirmLines,
+      ''
+    );
+  }
   return [
     MANAGED_HEADER,
     'name: "Hypervibe: Verify AI OIDC federation"',
@@ -1382,13 +1454,17 @@ export function compileManagedGitHubFiles(
     ));
   }
   const verifyTargets = options?.federatedVerifyTargets;
-  if ((verifyTargets?.openai?.length ?? 0) > 0 || (verifyTargets?.anthropic?.length ?? 0) > 0) {
+  if (
+    (verifyTargets?.openai?.length ?? 0) > 0
+    || (verifyTargets?.anthropic?.length ?? 0) > 0
+    || (verifyTargets?.gemini?.length ?? 0) > 0
+  ) {
     files.push(managedFile(
       GITHUB_AI_OIDC_VERIFY_WORKFLOW,
       buildAiOidcVerifyWorkflow(verifyTargets!),
       {
         title: 'AI OIDC federation verification workflow',
-        summary: 'Adds a manual workflow_dispatch check that verifies keyless OIDC token exchange with OpenAI and/or Anthropic.',
+        summary: 'Adds a manual workflow_dispatch check that verifies keyless OIDC token exchange with OpenAI, Anthropic, and/or Gemini (Vertex AI).',
         details: [
           'Grants id-token: write to request a GitHub OIDC token and exchanges it using non-secret GitHub Actions variables.',
           'Reports plain-language vendor errors on failure and never stores static API keys.',
@@ -1729,7 +1805,7 @@ async function observeVerifiedAiOidcExchange(params: {
   spec: ProjectSpec;
   owner: string;
   repo: string;
-  provider: 'openai' | 'anthropic';
+  provider: WorkloadIdentityProvider;
   target: GitHubSecretTarget;
   latestVariableUpdatedAtMs: number | null;
   branchCache?: { branch?: string | null };
@@ -2302,6 +2378,14 @@ export async function planGitHubInfrastructure(params: {
         anthropic: federatedSlots
           .filter(([, slot]) => slot.provider === 'anthropic')
           .flatMap(([, slot]) => githubSecretTargets(slot)),
+        gemini: federatedSlots
+          .filter(([, slot]) => slot.provider === 'gemini')
+          .flatMap(([, slot]) =>
+            githubSecretTargets(slot).map((target) => ({
+              ...target,
+              ...(slot.provider === 'gemini' && slot.federation.serviceAccountEmail ? { serviceAccount: true } : {}),
+            }))
+          ),
       }
     : undefined;
   let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, [], repository, {

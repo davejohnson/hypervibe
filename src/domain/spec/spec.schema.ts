@@ -8,9 +8,10 @@ import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import {
-  desiredFederatedRuntimeEnvVars,
+  GEMINI_VERTEX_DEFAULT_LOCATION,
   looksLikeStaticAiApiKey,
   OPENAI_WIF_DEFAULT_AUDIENCE,
+  reservedFederatedRuntimeEnvKeys,
   WORKLOAD_IDENTITY_PROVIDERS,
   type CloudRuntimeHostingProvider,
 } from '../services/workload-identity-federation.js';
@@ -1011,6 +1012,26 @@ const anthropicFederationConfigSchema = z.object({
   audience: nonSecretFederationIdSchema.optional(),
 }).strict();
 
+const geminiFederationConfigSchema = z.object({
+  projectId: nonSecretFederationIdSchema.refine(
+    (value) => GCP_PROJECT_ID_PATTERN.test(value),
+    'Gemini (Vertex AI) projectId must be a valid Google Cloud project ID (6-30 lowercase letters, digits, or hyphens)'
+  ).optional(),
+  location: nonSecretFederationIdSchema.refine(
+    (value) => /^(?:global|[a-z]+-[a-z]+[0-9]+)$/.test(value),
+    'Gemini (Vertex AI) location must be "global" or a Google Cloud region such as "us-central1"'
+  ).default(GEMINI_VERTEX_DEFAULT_LOCATION),
+  workloadIdentityProvider: nonSecretFederationIdSchema.refine(
+    (value) => /^projects\/[1-9][0-9]*\/locations\/[a-z0-9-]+\/workloadIdentityPools\/[a-z0-9-]{4,32}\/providers\/[a-z0-9-]{4,32}$/.test(value),
+    'Gemini workloadIdentityProvider must be a full GCP provider resource name (projects/<project-number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>)'
+  ).optional(),
+  serviceAccountEmail: nonSecretFederationIdSchema.refine(
+    (value) => /^[^\s@]+@[^\s@]+\.iam\.gserviceaccount\.com$/.test(value),
+    'Gemini serviceAccountEmail must be a Google Cloud service account email (*@<project>.iam.gserviceaccount.com)'
+  ).optional(),
+  audience: nonSecretFederationIdSchema.optional(),
+}).strict();
+
 const federatedCommonFields = {
   /** Non-secret OIDC federation identifiers; injected as non-secret env vars (cloud runtime) or Actions variables (GitHub). */
   ownership: z.literal('federated'),
@@ -1036,17 +1057,37 @@ export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
     provider: z.literal('anthropic'),
     federation: anthropicFederationConfigSchema,
   }).strict(),
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('gemini'),
+    federation: geminiFederationConfigSchema.default({ location: GEMINI_VERTEX_DEFAULT_LOCATION }),
+  }).strict(),
 ]).superRefine((secret, ctx) => {
-  if (
-    secret.environments.length === 0
-    && !secret.githubActions?.repository
-    && (secret.githubActions?.environments.length ?? 0) === 0
-  ) {
+  const hasGitHubTarget = Boolean(
+    secret.githubActions?.repository || (secret.githubActions?.environments.length ?? 0) > 0
+  );
+  if (secret.environments.length === 0 && !hasGitHubTarget) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'federated credentials require at least one cloud runtime environment or GitHub Actions destination',
       path: ['environments'],
     });
+  }
+  if (secret.provider === 'gemini' && hasGitHubTarget) {
+    if (!secret.federation.projectId) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Gemini (Vertex AI) federation in GitHub Actions requires federation.projectId (your Google Cloud project ID).',
+        path: ['federation', 'projectId'],
+      });
+    }
+    if (!secret.federation.workloadIdentityProvider) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Gemini (Vertex AI) federation in GitHub Actions requires federation.workloadIdentityProvider.',
+        path: ['federation', 'workloadIdentityProvider'],
+      });
+    }
   }
   if (secret.services && secret.environments.length === 0) {
     ctx.addIssue({
@@ -2911,6 +2952,22 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           continue;
         }
         const hostingProvider = environment.hosting.provider as CloudRuntimeHostingProvider;
+        if (secret.provider === 'gemini' && hostingProvider !== 'cloudrun') {
+          if (!secret.federation.projectId) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'projectId'],
+              message: `Gemini (Vertex AI) federation on ${hostingProvider === 'aws' ? 'AWS' : 'Azure'} ("${environmentName}") requires federation.projectId (your Google Cloud project ID).`,
+            });
+          }
+          if (!secret.federation.workloadIdentityProvider) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'workloadIdentityProvider'],
+              message: `Gemini (Vertex AI) federation on ${hostingProvider === 'aws' ? 'AWS' : 'Azure'} ("${environmentName}") requires federation.workloadIdentityProvider.`,
+            });
+          }
+        }
         if (hostingProvider === 'azure') {
           if (secret.provider === 'anthropic' && !secret.federation.audience) {
             ctx.addIssue({
@@ -2924,6 +2981,13 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
               code: z.ZodIssueCode.custom,
               path: ['secrets', key, 'federation', 'audience'],
               message: `OpenAI workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra Application ID URI (for example api://<app-id>), not ${OPENAI_WIF_DEFAULT_AUDIENCE}.`,
+            });
+          }
+          if (secret.provider === 'gemini' && !secret.federation.audience) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'audience'],
+              message: `Gemini (Vertex AI) workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra app registration ID or api://<app-id>.`,
             });
           }
         }
@@ -2957,8 +3021,8 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
             }
           }
         }
-        const injectedVars = desiredFederatedRuntimeEnvVars(secret, hostingProvider);
-        for (const varName of Object.keys(injectedVars)) {
+        const injectedVars = reservedFederatedRuntimeEnvKeys(secret, hostingProvider);
+        for (const varName of injectedVars) {
           if (Object.hasOwn(environment.envVars, varName)) {
             ctx.addIssue({
               code: z.ZodIssueCode.custom,

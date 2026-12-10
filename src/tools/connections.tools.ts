@@ -219,6 +219,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       frontendAccess: z.literal('lifecycle').optional().describe('Prepare the deployment identity for a Google-managed HTTPS frontend in the selected project.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly add Memorystore access to the reused service account. "inspect" grants roles/redis.viewer; "lifecycle" grants roles/redis.admin.'),
       queueAccess: z.enum(['lifecycle', 'remove']).optional().describe('action="prepare" for cloudrun: explicitly grant Pub/Sub queue lifecycle access or remove that exact role from the reused service account.'),
+      vertexAiAccess: z.enum(['user']).optional().describe('action="prepare" for cloudrun: explicitly enable aiplatform.googleapis.com and grant roles/aiplatform.user to the runtime identity for keyless Gemini (Vertex AI).'),
       migrationAccess: z.enum(migrationAccessModes).optional().describe('With action="prepare" and provider="cloudrun", reserve an empty secret and copy account, restrict app access, test both accounts with disposable data, retest file access, or prepare a documents copy job for one selected storage bucket. Select project, migrationSourceEnvironment and destination environment. Each operation has its own saved plan and uses existing Google Application Default Credentials.'),
       migrationStorage: z.string().optional().describe('For prepare-bucket-copy, select the one declared data bucket to copy.'),
       migrationSourceEnvironment: z.string().min(1).optional().describe('Existing source environment in the selected project for migration access preparation.'),
@@ -263,6 +264,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         gcsAccess,
         memorystoreAccess, frontendAccess,
         queueAccess,
+        vertexAiAccess,
         migrationAccess,
         migrationSourceEnvironment,
         migrationStorage,
@@ -425,6 +427,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           || gcsAccess !== undefined
           || frontendAccess !== undefined || memorystoreAccess !== undefined
           || queueAccess !== undefined
+          || vertexAiAccess !== undefined
           || workerAccess !== undefined || budgetAccess !== undefined
           || secretScopeAccess !== undefined
           || adminAuth !== undefined
@@ -556,7 +559,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'describe') {
         const incompatible = suppliedOptionNames({ credentials, credentialsRef, credentialsKey, credentialsMap,
           gcpProjectId, region, billingAccountName, deployServiceAccountEmail,
-          gcsAccess, memorystoreAccess, frontendAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
+          gcsAccess, memorystoreAccess, frontendAccess, queueAccess, vertexAiAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
         if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
         const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
@@ -585,6 +588,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         gcsAccess,
         memorystoreAccess, frontendAccess,
         queueAccess,
+        vertexAiAccess,
         workerAccess, budgetAccess,
         secretScopeAccess,
         adminCredentialsJson,
@@ -641,33 +645,36 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         !['action', 'provider', 'project', 'environment', 'region', 'gcpProjectId', 'frontendAccess', 'gcpSetupPlanId'].includes(key)))) {
         return commandError('VALIDATION', 'Select the project and environment. Use the saved deployment identity and approve HTTPS frontend access on the review page.');
       }
-      if (frontendAccess && (provider !== 'cloudrun' || requestedAction !== 'prepare' || secretScopeAccess || migrationAccess || queueAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
+      if (frontendAccess && (provider !== 'cloudrun' || requestedAction !== 'prepare' || secretScopeAccess || migrationAccess || queueAccess || vertexAiAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
         return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a Google HTTPS frontend.');
       }
       if (requestedAction === 'prepare' && memorystoreAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'memorystoreAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || migrationAccess || secretScopeAccess)) {
+      if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || migrationAccess || secretScopeAccess)) {
         return commandError('VALIDATION', 'Review Google project billing warning access separately with action="prepare" and provider="cloudrun".');
       }
       if (requestedAction === 'prepare' && workerAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'workerAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (workerAccess === 'check' && (requestedAction !== 'prepare' || confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
+      if (workerAccess === 'check' && (requestedAction !== 'prepare' || confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
         return commandError('VALIDATION', 'Use action="prepare" to check worker permissions on their own. Omit confirmation and other preparation options.');
       }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
-        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, frontendAccess, queueAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
+        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, frontendAccess, queueAccess, vertexAiAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
         if (other.length) return commandError('VALIDATION', `secretScopeAccess is reviewed on its own and signs in with adminAuth="default" or an access token; remove: ${other.join(', ')}.`);
       }
       if (requestedAction === 'prepare' && queueAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'queueAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (requestedAction === 'prepare' && queueAccess === 'remove' && (gcsAccess || memorystoreAccess)) {
+      if (requestedAction === 'prepare' && vertexAiAccess && provider !== 'cloudrun') {
+        return commandError('VALIDATION', 'vertexAiAccess is supported only when preparing the shared cloudrun connection.');
+      }
+      if (requestedAction === 'prepare' && queueAccess === 'remove' && (gcsAccess || memorystoreAccess || vertexAiAccess)) {
         return commandError(
           'VALIDATION',
-          'queueAccess="remove" is an exact removal-only operation and cannot be combined with GCS or Memorystore grants.'
+          'queueAccess="remove" is an exact removal-only operation and cannot be combined with GCS, Memorystore, or Vertex AI grants.'
         );
       }
       const adminJsonSupplied = adminCredentialsJson !== undefined || adminCredentialsJsonRef !== undefined;
@@ -834,6 +841,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcsAccess,
           memorystoreAccess, frontendAccess,
           queueAccess,
+          vertexAiAccess,
           workerAccess, budgetAccess,
           ...(migrationAccess ? { migrationAccess, migrationSourceEnvironment, ...(migrationStorage && { migrationStorage }) } : {}),
           ...(gcpSetupPlanId && { gcpSetupPlanId }),

@@ -58,7 +58,8 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForVertexAi, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import {
   applyInfrastructureEngine,
@@ -101,7 +102,7 @@ export type LaunchResult =
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: LaunchWorkflow };
 
-export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'worker-queue', 'ci-release', 'runtime-observer'] as const;
+export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'vertex-ai', 'workers', 'worker-queue', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
 export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
 
@@ -543,6 +544,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     { id: 'queues' as const, needed: Object.keys(environmentSpec.queues ?? {}).length > 0,
       ready: (project: Project, projectId?: string) => isCloudPreparedForQueues(project, 'cloudrun', projectId), options: { queueAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage Pub/Sub queues and let the app send and receive messages.' },
+    { id: 'vertex-ai' as const, needed: hasGcpNativeFederatedGemini(params.spec, params.environmentName, environmentProjectId),
+      ready: isCloudPreparedForVertexAi, options: { vertexAiAccess: 'user' as const },
+      description: 'Enable Vertex AI and let this environment’s Cloud Run runtime identity call Gemini models without an API key.' },
   ];
   const storageS3Access = async () => {
     const context = await resolveEngineContext(ctx, params.project, params.spec, params.environmentName);

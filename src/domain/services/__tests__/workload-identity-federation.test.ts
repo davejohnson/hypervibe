@@ -23,11 +23,15 @@ import {
   ANTHROPIC_WIF_SETUP_URL,
   ANTHROPIC_WIF_TOKEN_ENDPOINT,
   buildKeylessCredentialGuidance,
+  desiredFederatedVariables,
+  explainWorkloadIdentityError,
+  GEMINI_WIF_SETUP_URL,
   GITHUB_ACTIONS_OIDC_ISSUER,
   OPENAI_WIF_DEFAULT_AUDIENCE,
   OPENAI_WIF_SETUP_URL,
   OPENAI_WIF_TOKEN_ENDPOINT,
 } from '../workload-identity-federation.js';
+import { PINNED_ACTIONS } from '../pinned-actions.js';
 import * as githubOps from '../github-ops.service.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import type { Project } from '../../entities/project.entity.js';
@@ -932,6 +936,138 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       });
       expect(applied.success).toBe(false);
       expect(applied.status).toBe('blocked');
+    });
+  });
+
+  describe('keyless Gemini (Vertex AI) in GitHub Actions', () => {
+    const providerResource = 'projects/123456789012/locations/global/workloadIdentityPools/hypervibe-github/providers/github';
+
+    it('validates GitHub Actions Gemini federation schema, rejects AIza static keys, and syncs/unsets non-secret variables', () => {
+      const spec = baseProjectSpec({
+        secrets: {
+          GEMINI_API_KEY: {
+            ownership: 'federated',
+            provider: 'gemini',
+            githubActions: { repository: true },
+            federation: {
+              projectId: 'demo-vertex-proj',
+              location: 'us-central1',
+              workloadIdentityProvider: providerResource,
+              serviceAccountEmail: 'gemini-ci@demo-vertex-proj.iam.gserviceaccount.com',
+            },
+          },
+        },
+      });
+      const slot = spec.secrets.GEMINI_API_KEY!;
+      expect(slot.ownership).toBe('federated');
+      if (slot.ownership === 'federated' && slot.provider === 'gemini') {
+        expect(desiredFederatedVariables(slot)).toEqual({
+          set: {
+            GOOGLE_GENAI_USE_VERTEXAI: 'true',
+            GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
+            GOOGLE_CLOUD_LOCATION: 'us-central1',
+            GCP_WORKLOAD_IDENTITY_PROVIDER: providerResource,
+            GCP_SERVICE_ACCOUNT_EMAIL: 'gemini-ci@demo-vertex-proj.iam.gserviceaccount.com',
+          },
+          unset: ['GCP_WIF_AUDIENCE'],
+        });
+      }
+
+      // GitHub Actions requires both projectId and workloadIdentityProvider
+      expect(() => baseProjectSpec({
+        secrets: {
+          GEMINI_API_KEY: {
+            ownership: 'federated',
+            provider: 'gemini',
+            githubActions: { repository: true },
+            federation: { location: 'global' },
+          },
+        },
+      })).toThrow(/requires federation\.projectId/i);
+
+      // Static Google AI Studio API keys (AIza...) are refused in federation fields
+      expect(() => baseProjectSpec({
+        secrets: {
+          GEMINI_API_KEY: {
+            ownership: 'federated',
+            provider: 'gemini',
+            githubActions: { repository: true },
+            federation: {
+              projectId: 'demo-vertex-proj',
+              workloadIdentityProvider: providerResource,
+              audience: 'AIzaSyD1234567890abcdefghijkLMNOPQRSTU',
+            },
+          },
+        },
+      })).toThrow(/Static API keys cannot be stored/i);
+    });
+
+    it('offers keyless Vertex AI WIF guidance and translates Google Cloud errors in plain language', () => {
+      const guidance = buildKeylessCredentialGuidance({
+        provider: 'gemini',
+        repository: 'acme/demo',
+        targetBranch: 'main',
+      });
+      expect(guidance.setupUrl).toBe(GEMINI_WIF_SETUP_URL);
+      expect(guidance.issuer).toBe(GITHUB_ACTIONS_OIDC_ISSUER);
+      expect(guidance.conflictingSecrets).toEqual(['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
+      expect(guidance.summary).toContain('roles/aiplatform.user');
+      expect(guidance.summary).toContain('GEMINI_API_KEY or GOOGLE_API_KEY');
+
+      expect(explainWorkloadIdentityError('gemini', 403, { error: { message: 'PERMISSION_DENIED on aiplatform' } }))
+        .toContain('roles/aiplatform.user');
+      expect(explainWorkloadIdentityError('gemini', 400, { error: 'invalid_grant', error_description: 'audience mismatch' }))
+        .toContain('GCP_WORKLOAD_IDENTITY_PROVIDER');
+    });
+
+    it('emits pinned google-github-actions/auth verification jobs for both service-account and direct WIF and runs the preflight script', async () => {
+      const spec = baseProjectSpec();
+      const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], 'acme/demo', {
+        federatedVerifyTargets: {
+          gemini: [
+            { scope: 'repository', serviceAccount: true },
+            { scope: 'environment', environment: 'staging' },
+          ],
+        },
+      });
+      const verify = files.find((file) => file.path === GITHUB_AI_OIDC_VERIFY_WORKFLOW)!.content;
+      expect(verify).toContain('verify_gemini_repository:');
+      expect(verify).toContain(`uses: ${PINNED_ACTIONS.googleAuth}`);
+      expect(verify).toContain('workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}');
+      expect(verify).toContain('service_account: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}');
+      expect(verify).toContain('token_format: access_token');
+      expect(verify).toContain('Confirm Vertex AI direct WIF credentials');
+      expect(verify).not.toContain('secrets.GEMINI_API_KEY');
+      expect(verify).not.toContain('secrets.GOOGLE_API_KEY');
+
+      const preflight = extractNodeHeredoc(verify, 'Verify Gemini (Vertex AI) federation variables');
+      const runPreflight = async (env: Record<string, string>) => {
+        try {
+          const { stdout, stderr } = await execFileAsync(process.execPath, ['-e', preflight], { env: { PATH: process.env.PATH ?? '', ...env } });
+          return { exitCode: 0, stdout, stderr };
+        } catch (err) {
+          const e = err as { code?: number; stdout?: string; stderr?: string };
+          return { exitCode: e.code ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
+        }
+      };
+
+      const ok = await runPreflight({
+        GOOGLE_GENAI_USE_VERTEXAI: 'true',
+        GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
+        GOOGLE_CLOUD_LOCATION: 'us-central1',
+        GCP_WORKLOAD_IDENTITY_PROVIDER: providerResource,
+      });
+      expect(ok.exitCode).toBe(0);
+
+      const conflict = await runPreflight({
+        GEMINI_API_KEY: 'AIzaSyFakeConflictKey1234567890abcdef',
+        GOOGLE_GENAI_USE_VERTEXAI: 'true',
+        GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
+        GOOGLE_CLOUD_LOCATION: 'us-central1',
+        GCP_WORKLOAD_IDENTITY_PROVIDER: providerResource,
+      });
+      expect(conflict.exitCode).not.toBe(0);
+      expect(conflict.stderr).toContain('Static GEMINI_API_KEY or GOOGLE_API_KEY');
     });
   });
 });

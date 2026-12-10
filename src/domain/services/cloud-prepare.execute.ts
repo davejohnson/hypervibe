@@ -29,10 +29,13 @@ import {
   MEMORYSTORE_PREPARE_ADDONS,
   withCloudPreparationRecord,
   QUEUE_PREPARE_ADDON,
+  VERTEX_AI_PREPARE_ADDON,
+  CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES,
   WORKER_WAKE_PREPARE_ADDON,
   WORKER_QUEUE_PREPARE_ADDON,
   CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES,
   CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES,
+  type VertexAiPrepareAccess,
   type WorkerPrepareAccess,
   type GcsPrepareAccess,
   type MemorystorePrepareAccess,
@@ -111,6 +114,7 @@ interface CloudPreparePlan {
   gcsAccess?: GcsPrepareAccess;
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
+  vertexAiAccess?: VertexAiPrepareAccess;
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
@@ -139,6 +143,7 @@ export async function runCloudPrepare(params: {
   gcsAccess?: GcsPrepareAccess;
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
+  vertexAiAccess?: VertexAiPrepareAccess;
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
@@ -164,6 +169,7 @@ export async function runCloudPrepare(params: {
     gcsAccess,
     memorystoreAccess,
     queueAccess,
+    vertexAiAccess,
     workerAccess, budgetAccess, frontendAccess,
     confirm = false,
   } = params;
@@ -200,7 +206,7 @@ export async function runCloudPrepare(params: {
   }
 
   if (workerAccess === 'check' && (confirm || params.gcpSetupPlanId || params.requireBrowserApproval ||
-      gcsAccess || queueAccess || memorystoreAccess || budgetAccess || params.migrationAccess)) {
+      gcsAccess || queueAccess || vertexAiAccess || memorystoreAccess || budgetAccess || params.migrationAccess)) {
     return { success: false, error: 'Check worker access separately. Omit confirmation, saved plans and other preparation options.' };
   }
 
@@ -214,7 +220,7 @@ export async function runCloudPrepare(params: {
     }
     if (!params.environmentName || !params.migrationSourceEnvironment || params.environmentName === params.migrationSourceEnvironment ||
       ((isMigrationAccessCheck(params.migrationAccess) || params.migrationAccess === 'prepare-bucket-copy') && (runtimeServiceAccountEmail || adminCredentialSource)) ||
-      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || deployServiceAccountEmail ||
+      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || budgetAccess || frontendAccess || deployServiceAccountEmail ||
       adminCredentialsJson || adminAccessToken || adminAuth || (confirm !== !!params.gcpSetupPlanId)) {
       return { success: false, error: 'Select distinct source and target environments for the transfer slot. Confirm only with the saved migration setup plan ID.' };
     }
@@ -236,10 +242,10 @@ export async function runCloudPrepare(params: {
     });
   }
 
-  if (frontendAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || params.migrationAccess)) {
+  if (frontendAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || budgetAccess || params.migrationAccess)) {
     return { success: false, error: 'Review the optional Google HTTPS frontend access separately.' };
   }
-  if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || params.migrationAccess)) {
+  if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || params.migrationAccess)) {
     return { success: false, error: 'Review project billing warning access as a separate setup operation.' };
   }
   const member = `serviceAccount:${resolved.deployServiceAccountEmail}`;
@@ -251,19 +257,21 @@ export async function runCloudPrepare(params: {
     ? MEMORYSTORE_PREPARE_ADDONS[memorystoreAccess]
     : undefined;
   const queueAddon = queueAccess === 'lifecycle' ? QUEUE_PREPARE_ADDON : undefined;
+  const vertexAiAddon = vertexAiAccess === 'user' ? VERTEX_AI_PREPARE_ADDON : undefined;
   const removalOnly = queueAccess === 'remove';
   const workerAddon = workerAccess === 'lifecycle'
     ? WORKER_WAKE_PREPARE_ADDON
     : workerAccess === 'queue'
       ? WORKER_QUEUE_PREPARE_ADDON
       : undefined;
-  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !workerAccess && !budgetAccess && !frontendAccess;
+  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !vertexAiAccess && !workerAccess && !budgetAccess && !frontendAccess;
   // Every add-on is explicit and independently reviewable. A GCS or
   // Memorystore preparation must never broaden queue permissions, and vice
   // versa.
   const requiredApis = Array.from(new Set([
     ...(basePreparation ? profile.requiredApis : []),
     ...(queueAddon?.requiredApis ?? []),
+    ...(vertexAiAddon?.requiredApis ?? []),
     ...(gcsAddon?.requiredApis ?? []),
     ...(memorystoreAddon?.requiredApis ?? []),
     ...(workerAddon?.requiredApis ?? []),
@@ -284,6 +292,7 @@ export async function runCloudPrepare(params: {
       : []),
     ...(basePreparation ? CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES : []),
     ...(queueAddon?.requiredRoles ?? []),
+    ...(vertexAiAccess === 'user' && !resolved.runtimeServiceAccountEmail ? CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES : []),
     ...(gcsAddon?.requiredRoles ?? []),
     ...(memorystoreAddon?.requiredRoles ?? []),
     ...(workerAddon?.requiredRoles ?? []),
@@ -300,6 +309,7 @@ export async function runCloudPrepare(params: {
     ? Array.from(new Set([
       ...(basePreparation ? CLOUD_RUN_RUNTIME_BASE_ROLES : []),
       ...(queueAccess === 'lifecycle' ? CLOUD_RUN_RUNTIME_QUEUE_ROLES : []),
+      ...(vertexAiAccess === 'user' ? CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES : []),
       ...(gcsAccess === 'lifecycle' ? CLOUD_RUN_RUNTIME_STORAGE_ROLES : []),
       ...(workerAccess === 'lifecycle' ? CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES : []),
     ]))
@@ -359,6 +369,7 @@ export async function runCloudPrepare(params: {
     ...(gcsAccess ? { gcsAccess } : {}),
     ...(memorystoreAccess ? { memorystoreAccess } : {}),
     ...(queueAccess ? { queueAccess } : {}),
+    ...(vertexAiAccess ? { vertexAiAccess } : {}),
     ...(workerAccess ? { workerAccess } : {}),
     ...(frontendAccess ? { frontendAccess } : {}),
     ...(budgetAccess ? { budgetAccess, budgetPermissions: BUDGET_PERMISSIONS } : {}),
@@ -403,7 +414,7 @@ export async function runCloudPrepare(params: {
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
     const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
-      : queueAccess ? 'prepare-queues' : workerAccess === 'queue' ? 'prepare-worker-queue' : workerAccess ? 'prepare-workers' : frontendAccess ? 'prepare-https-frontend' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
+      : queueAccess ? 'prepare-queues' : vertexAiAccess ? 'prepare-vertex-ai' : workerAccess === 'queue' ? 'prepare-worker-queue' : workerAccess ? 'prepare-workers' : frontendAccess ? 'prepare-https-frontend' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
     const adoption = basePreparation ? await reviewGcpPreparationAdoption({ project: projectRepo.findById(project.id) ?? project,
       environmentProjectId: params.environmentProjectId, target: plan, token, contributionId, configuration }) : undefined;
     if (adoption) configuration = adoption.configuration;
@@ -585,6 +596,7 @@ export async function runCloudPrepare(params: {
         gcsAccess,
         memorystoreAccess,
         queueAccess,
+        vertexAiAccess,
         workerAccess, budgetAccess, frontendAccess,
         requiredAdminPermissions,
         requiredAdminRoles,
@@ -776,6 +788,7 @@ function cloudPrepareAuditDetails(params: {
     ...(params.plan.gcsAccess ? { gcsAccess: params.plan.gcsAccess } : {}),
     ...(params.plan.memorystoreAccess ? { memorystoreAccess: params.plan.memorystoreAccess } : {}),
     ...(params.plan.queueAccess ? { queueAccess: params.plan.queueAccess } : {}),
+    ...(params.plan.vertexAiAccess ? { vertexAiAccess: params.plan.vertexAiAccess } : {}),
     ...(params.plan.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.plan.frontendAccess ? { frontendAccess: params.plan.frontendAccess } : {}),
     ...(params.plan.workerAccess ? { workerAccess: params.plan.workerAccess } : {}),
@@ -794,6 +807,7 @@ function cloudPrepareAdminCredentialSetup(params: {
   gcsAccess?: GcsPrepareAccess;
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
+  vertexAiAccess?: VertexAiPrepareAccess;
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
@@ -811,6 +825,7 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.gcsAccess ? { gcsAccess: params.gcsAccess } : {}),
     ...(params.memorystoreAccess ? { memorystoreAccess: params.memorystoreAccess } : {}),
     ...(params.queueAccess ? { queueAccess: params.queueAccess } : {}),
+    ...(params.vertexAiAccess ? { vertexAiAccess: params.vertexAiAccess } : {}),
     ...(params.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.frontendAccess ? { frontendAccess: params.frontendAccess } : {}),
     ...(params.workerAccess ? { workerAccess: params.workerAccess } : {}),
@@ -828,6 +843,7 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.gcsAccess ? [`gcsAccess="${params.gcsAccess}"`] : []),
     ...(params.memorystoreAccess ? [`memorystoreAccess="${params.memorystoreAccess}"`] : []),
     ...(params.queueAccess ? [`queueAccess="${params.queueAccess}"`] : []),
+    ...(params.vertexAiAccess ? [`vertexAiAccess="${params.vertexAiAccess}"`] : []),
     ...(params.budgetAccess ? ['budgetAccess=true'] : []),
     ...(params.frontendAccess ? [`frontendAccess="${params.frontendAccess}"`] : []),
     ...(params.workerAccess ? [`workerAccess="${params.workerAccess}"`] : []),
