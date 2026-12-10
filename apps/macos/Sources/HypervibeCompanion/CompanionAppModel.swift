@@ -478,7 +478,8 @@ final class CompanionAppModel: ObservableObject {
                 for host in MCPHost.allCases {
                     try? await mcpHostConfigurator.disconnect(
                         host,
-                        projects: [project]
+                        projects: [project],
+                        launcherURL: CompanionDistribution.launcherURL
                     )
                 }
             }
@@ -528,7 +529,8 @@ final class CompanionAppModel: ObservableObject {
             if mcpHostStatuses[host]?.isFullyConnected == true {
                 try await mcpHostConfigurator.disconnect(
                     host,
-                    projects: projects
+                    projects: projects,
+                    launcherURL: CompanionDistribution.launcherURL
                 )
             } else {
                 try await mcpHostConfigurator.connect(

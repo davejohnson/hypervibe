@@ -5,6 +5,7 @@
  * the markers the agent puts in its shell environment.
  */
 const KNOWN_CLIENTS: Record<string, string> = {
+  'antigravity-client': 'Antigravity',
   'claude-code': 'Claude Code',
   'claude-ai': 'Claude',
   'codex-mcp-client': 'Codex',

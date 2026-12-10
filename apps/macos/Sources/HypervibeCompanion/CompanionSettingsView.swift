@@ -288,7 +288,7 @@ struct CompanionSettingsView: View {
             VStack(alignment: .leading, spacing: 3) {
                 Text("Coding agents")
                     .font(.title2.weight(.semibold))
-                Text("Connect your projects using the runtime included with Hypervibe. Codex also receives Hypervibe’s workflow guidance.")
+                Text("Connect all registered projects to the agents you use.")
                     .foregroundStyle(.secondary)
             }
 
@@ -347,7 +347,7 @@ struct CompanionSettingsView: View {
                 .companionCardSurface(cornerRadius: 9)
             }
 
-            Text("Restart your coding agent after connecting or updating its guidance. Claude Desktop receives guidance through MCP; it does not use a local skill folder.")
+            Text("Restart your coding agent after connecting or updating its guidance.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Link("Claude Code and OpenCode setup", destination: URL(string: "https://github.com/davejohnson/hypervibe/blob/main/docs/agent-installation.md")!)
@@ -374,7 +374,7 @@ struct CompanionSettingsView: View {
             case .current:
                 return "\(connection) Hypervibe guidance is current."
             case .missing:
-                return "\(connection) Install Hypervibe guidance to complete Codex setup."
+                return "\(connection) Install Hypervibe guidance to finish setup."
             case .updateAvailable:
                 return "\(connection) Updated Hypervibe guidance is available from this app."
             case .modified:

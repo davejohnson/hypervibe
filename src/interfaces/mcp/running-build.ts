@@ -50,6 +50,7 @@ export class RunningBuild {
 }
 
 const installerForClient = new Map([
+  ['antigravity-client', 'agy'],
   ['claude-code', 'claude'],
   ['codex-mcp-client', 'codex'],
   ['codex', 'codex'],

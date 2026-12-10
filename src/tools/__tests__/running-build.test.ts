@@ -53,6 +53,7 @@ it('refuses a confirmed stale deletion while serving reads and refreshing the re
 });
 
 it.each([
+  ['antigravity-client', 'agy'],
   ['claude-code', 'claude'],
   ['codex-mcp-client', 'codex'],
   ['codex', 'codex'],
@@ -70,7 +71,7 @@ it.each([
       const expected = installer ? `npx -y @hypervibe/hypervibe@latest install ${installer}` : 'update';
       expect(notice.toLowerCase()).toContain(expected);
       expect(notice).toMatch(/restart|reconnect/i);
-      if (!installer) expect(notice).not.toMatch(/install (claude|codex|opencode)|\/mcp\b/i);
+      if (!installer) expect(notice).not.toMatch(/install (agy|claude|codex|opencode)|\/mcp\b/i);
       expect(result.structuredContent).toMatchObject({ warnings: expect.arrayContaining([notice]) });
       if (request.name === 'hv_apply') {
         expect(result.structuredContent).toMatchObject({ error: { code: 'STALE_SERVER' } });

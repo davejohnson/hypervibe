@@ -11,14 +11,13 @@ The current v0 slice contains:
 - a user-scoped process lock that keeps packaged and development copies from
   running simultaneously;
 - per-project MCP sessions over stdio using the official Swift SDK;
-- safe one-click registration of every configured project with Claude Desktop
-  and Codex / ChatGPT desktop clients;
-- bundled Hypervibe skill installation for Codex, with separate guidance status
+- safe one-click registration of every configured project with Antigravity, Claude Desktop
+  and Codex / ChatGPT;
+- bundled Hypervibe skill installation for Antigravity and Codex, with separate guidance status
   and preservation of custom skills;
 - update checks against the latest published GitHub release, with a verified
   in-place **Restart and Update** flow for the matching Mac architecture;
-- first-run onboarding that registers any git repository, connects Claude
-  and/or Codex, and hands the user into chat even before a spec exists;
+- first-run onboarding that registers any git repository, connects the selected coding agents, and hands the user into chat even before a spec exists;
 - desired resource topology from `hv_spec`;
 - live environment health, drift identity, and service endpoints from
   `hv_status`;
@@ -97,8 +96,7 @@ configuration is not silently deleted outside Hypervibe's reconciliation loop.
 1. Open the architecture-specific Hypervibe DMG.
 2. Drag `Hypervibe.app` to Applications and launch it.
 3. Choose a git repository. It does not need a `.hypervibe/spec.json` yet.
-4. Select Claude Desktop and/or Codex / ChatGPT. Hypervibe configures the
-   selected coding agent during the same flow.
+4. Select Antigravity, Claude Desktop or Codex / ChatGPT and choose **Add and Connect**. You can select multiple agents. For an existing project, use **Settings → Coding agents → Connect**.
 5. Fully quit and restart the selected client, then use the starter prompt.
    Chat inspects the repository, determines the user's task, and creates the
    first desired-state spec when appropriate.
@@ -119,7 +117,9 @@ bundled launcher with an absolute repository path, so the server resolves that
 project's repo-backed spec and bindings. Existing unrelated MCP entries and
 other host settings are preserved.
 
-Codex setup also installs the Hypervibe skill included with the app. This uses
+![Coding agents in Settings with Antigravity connected to one project](../../docs/images/macos-coding-agents.png)
+
+Antigravity and Codex setup also install the operating and architecture skills included with the app. This uses
 the bundled runtime, so it requires no npm download or separate CLI. Settings
 shows guidance status separately from the MCP connection and offers **Install
 guidance** or **Update guidance** when needed. An app update can supply newer
@@ -133,6 +133,7 @@ one-click targets in this version of the companion.
 
 The host configuration files are:
 
+- Antigravity uses `~/.gemini/config/mcp_config.json`, shared by its app and CLI.
 - Claude Desktop:
   `~/Library/Application Support/Claude/claude_desktop_config.json`
 - Codex and ChatGPT desktop clients: `~/.codex/config.toml`

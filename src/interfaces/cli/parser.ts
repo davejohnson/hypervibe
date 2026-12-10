@@ -273,7 +273,7 @@ export function rootHelp(registry: CommandRegistry): string {
     'Desired-state infrastructure orchestration through the same command core as Hypervibe MCP.',
     '',
     'Commands:',
-    '  install <client>             Install skill + MCP for codex, claude, or opencode with npx.',
+    '  install <client>             Install skills + MCP for agy, claude, codex, or opencode with npx.',
     '  diagram                      Draw an environment, live status, or saved plan in the terminal (--live, --tui).',
     '  reviews                      Open saved plans, approvals and test results in your browser.',
   ];
