@@ -155,6 +155,29 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
     expect(result.outcomes).toMatchObject({ 'terraform_data.good': 'succeeded', 'terraform_data.bad': 'failed' });
   }, 300_000);
 
+  it('encrypts and inspects state with the default production PBKDF2 settings', async () => {
+    const previous = process.env.HYPERVIBE_TEST_FAST_PBKDF2;
+    delete process.env.HYPERVIBE_TEST_FAST_PBKDF2;
+    try {
+      const isolatedState = { ...state, environmentId: 'default-pbkdf2' };
+      const isolatedPaths = engineStatePaths(isolatedState, dataDir);
+      const configuration = config({ prod: { input: '${var.secret}' } });
+      const planned = await engine.plan({ backend: builtinBackend, configuration, auth, state: isolatedState, planId: 'prod-default' });
+      if (!planned.ok) throw new Error(planned.error);
+      const addresses = ['terraform_data.prod'];
+      const applied = await engine.apply({ backend: builtinBackend, auth, state: isolatedState, planId: 'prod-default',
+        segment: { ...planned.segment, addresses }, approvedAddresses: addresses });
+      expect(applied.outcomes).toEqual({ 'terraform_data.prod': 'succeeded' });
+      expect(fs.readFileSync(isolatedPaths.statePath, 'utf8')).not.toContain(SECRET);
+      const inspected = await engine.inspectState({ backend: builtinBackend, configuration, auth, state: isolatedState,
+        project: value => (value as { values: { root_module: { resources: Array<{ address: string }> } } }).values.root_module.resources.map(r => r.address) });
+      expect(inspected).toEqual({ ok: true, present: true, value: ['terraform_data.prod'] });
+    } finally {
+      if (previous === undefined) delete process.env.HYPERVIBE_TEST_FAST_PBKDF2;
+      else process.env.HYPERVIBE_TEST_FAST_PBKDF2 = previous;
+    }
+  }, 300_000);
+
   it('refuses to mint a new key for existing state', () => {
     const existing = engineStatePaths({ ...state, environmentId: 'missing-key' }, dataDir);
     fs.mkdirSync(existing.root, { recursive: true });

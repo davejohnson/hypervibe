@@ -1,0 +1,94 @@
+name: Warm CI caches
+
+# Seeds default-branch (`main`) caches so every new PR gets immediate cache
+# hits for OpenTofu providers, SwiftPM dependencies, and npm packages without
+# running full test suites on every push to main.
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "package-lock.json"
+      - "apps/macos/Package.swift"
+      - "apps/macos/Package.resolved"
+      - "src/adapters/engine/opentofu/versions.ts"
+      - "src/adapters/providers/gcp/tofu/gcp-engine.backend.ts"
+      - "src/adapters/providers/gcp/tofu/gcp-setup.backend.ts"
+      - "src/adapters/providers/aws/tofu/aws-engine.backend.ts"
+      - "src/adapters/providers/azure/tofu/azure-engine.backend.ts"
+      - "src/adapters/providers/azure/tofu/azure-domain.config.ts"
+      - "src/adapters/providers/backup-enrollment-witness.ts"
+      - "src/adapters/dns/tofu/provider-pins.ts"
+      - "src/test/opentofu-cache-setup.ts"
+      - ".github/workflows/warm-ci-caches.yml"
+  schedule:
+    # Weekly refresh keeps caches alive past GitHub Actions' 7-day unused TTL.
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-ci-caches-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  warm-opentofu:
+    name: Warm OpenTofu test cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        id: setup-node
+        with:
+          node-version: "24"
+          check-latest: true
+          cache: npm
+      - name: Restore OpenTofu test cache
+        id: tofu-cache
+        uses: actions/cache@v4
+        with:
+          path: ".build/test-tofu-cache"
+          key: ${{ runner.os }}-hv-opentofu-test-cache-${{ hashFiles('src/adapters/engine/opentofu/versions.ts', 'src/adapters/providers/gcp/tofu/gcp-engine.backend.ts', 'src/adapters/providers/gcp/tofu/gcp-setup.backend.ts', 'src/adapters/providers/aws/tofu/aws-engine.backend.ts', 'src/adapters/providers/azure/tofu/azure-engine.backend.ts', 'src/adapters/dns/tofu/provider-pins.ts', 'src/adapters/providers/backup-enrollment-witness.ts', 'src/adapters/providers/azure/tofu/azure-domain.config.ts') }}
+          restore-keys: |
+            ${{ runner.os }}-hv-opentofu-test-cache-
+      - name: Install dependencies
+        if: steps.tofu-cache.outputs.cache-hit != 'true' || steps.setup-node.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
+      - name: Prewarm OpenTofu binary and pinned providers
+        if: steps.tofu-cache.outputs.cache-hit != 'true'
+        env:
+          HYPERVIBE_PREWARM_OPENTOFU: "1"
+        run: npx vitest run src/adapters/engine/opentofu/__tests__/install.test.ts
+
+  warm-swiftpm:
+    name: Warm SwiftPM build cache
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        id: setup-node
+        with:
+          node-version: "24"
+          check-latest: true
+          cache: npm
+      - name: Populate npm cache
+        if: steps.setup-node.outputs.cache-hit != 'true'
+        run: npm ci --no-audit --no-fund
+      - name: Restore SwiftPM build cache
+        id: swiftpm-cache
+        uses: actions/cache@v4
+        with:
+          path: "apps/macos/.build"
+          key: ${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}
+          restore-keys: |
+            ${{ runner.os }}-hv-swiftpm-build-
+      - name: Build SwiftPM test targets
+        if: steps.swiftpm-cache.outputs.cache-hit != 'true'
+        run: swift build --build-tests --package-path apps/macos

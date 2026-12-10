@@ -29,7 +29,7 @@ describe('DNS real pinned-provider configuration (no cloud writes)', () => {
   }, 300_000);
   afterAll(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
-  it.each(['cloudflare', 'gcp', 'aws', 'azure'] satisfies DnsProvider[])('validates %s records, explicit import and exact-zone read probe', async provider => {
+  it.concurrent.each(['cloudflare', 'gcp', 'aws', 'azure'] satisfies DnsProvider[])('validates %s records, explicit import and exact-zone read probe', async provider => {
     const zone = DNS_ZONES[provider];
     const backend = dnsEngineBackend(zone);
     const nativeId = dnsRecordNativeId(zone, 'www.example.com', 'A', provider === 'cloudflare' ? 'c'.repeat(32) : undefined);
@@ -50,7 +50,7 @@ describe('DNS real pinned-provider configuration (no cloud writes)', () => {
     expect(await engine.validate(backend, buildDnsAuthenticationProbe(zone))).toEqual({ ok: true });
   }, 300_000);
 
-  it.each(['cloudflare', 'gcp', 'aws', 'azure'] satisfies DnsProvider[])('validates %s when the last record is removed', async provider => {
+  it.concurrent.each(['cloudflare', 'gcp', 'aws', 'azure'] satisfies DnsProvider[])('validates %s when the last record is removed', async provider => {
     const zone = DNS_ZONES[provider];
     const configuration = buildDnsConfiguration({ zone, records: [], retiredRecords: [record({ authority: {
       kind: 'managed', nativeId: dnsRecordNativeId(zone, 'www.example.com', 'A', provider === 'cloudflare' ? 'c'.repeat(32) : undefined), preserveValues: [],

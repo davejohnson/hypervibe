@@ -25,7 +25,7 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: |
-          npm install --global npm@11.19.0 && npm ci
+          npm install --global npm@11.19.0 && npm ci --no-audit --no-fund
       - name: Prepare failure evidence
         run: mkdir -p hypervibe-failure-evidence
       - name: "test 1"
