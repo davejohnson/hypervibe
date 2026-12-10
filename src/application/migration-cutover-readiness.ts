@@ -16,6 +16,7 @@ import { environmentSpecSchema, type EnvironmentSpec, type ProjectSpec } from '.
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { verifyAdoptedHostingTraffic } from './dns-hosting.js';
 import { importedTrafficClaim } from './dns-engine.js';
+import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 
 interface CutoverReadiness {
   domain?: string;
@@ -166,6 +167,13 @@ export async function migrationCutoverReadiness(project: Project, environment: E
     action.id === `maintenance:${from}:edge` && action.metadata?.operation === MAINTENANCE_OPERATIONS.edgeEnable
     && dnsHostnameSchema.safeParse(action.metadata.hostname).data === domain);
   if (!alreadyForwarding && !edgeReady && !domainReady) problems.push(domainProblem);
+  if (!alreadyForwarding && !source.maintenance?.enabled && !routingRequested) {
+    const cloudflare = getCloudflareAdapter(domain);
+    if (!('error' in cloudflare) && typeof cloudflare.adapter.checkMaintenanceEdgePrerequisites === 'function') {
+      const edgeCheck = await cloudflare.adapter.checkMaintenanceEdgePrerequisites(domain);
+      if (!edgeCheck.ready) problems.push(edgeCheck.reason);
+    }
+  }
   if (routingRequested && !route) problems.push(`The source plan could not verify the requested traffic route from ${domain} to ${to}.`);
   return { domain, problems, alreadyForwarding, inbound, pauseFingerprint: observedPause(environment, source, domain, plan.actions) };
 }

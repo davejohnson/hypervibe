@@ -400,6 +400,79 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     return { name, source, contentHash };
   }
 
+  /**
+   * Read-only pre-flight check before starting a maintenance window or migration cutover:
+   * verifies Workers Routes & Scripts permissions and confirms live DNS for the hostname
+   * is proxied through Cloudflare (orange cloud) instead of DNS-only (gray cloud).
+   */
+  async checkMaintenanceEdgePrerequisites(
+    hostname: string
+  ): Promise<{ ready: true } | { ready: false; reason: string }> {
+    hostname = normalizedEdgeHostname(hostname);
+    let scope: { zoneId: string; zoneName: string; accountId: string };
+    try {
+      scope = await this.resolveZoneScope(hostname);
+    } catch (error) {
+      return {
+        ready: false,
+        reason: error instanceof Error ? error.message : `Cloudflare zone could not be resolved for ${hostname}.`,
+      };
+    }
+
+    const workerPermissionGuidance = `The Cloudflare token for ${hostname} cannot manage Workers. Create a replacement from this pre-filled form (keep Zone > Workers Routes > Edit and Account > Workers Scripts > Edit, and select your account under Account Resources and ${scope.zoneName} under Zone Resources): ${CLOUDFLARE_TOKEN_URLS.user}. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${scope.zoneName}" and retry.`;
+
+    try {
+      await this.listPaginated<{ id: string; pattern: string; script?: string }>(
+        `/zones/${scope.zoneId}/workers/routes`
+      );
+    } catch (error) {
+      const denied = (error instanceof CloudflareApiError && (error.status === 401 || error.status === 403))
+        || /authentication error|unauthorized|forbidden/i.test(error instanceof Error ? error.message : String(error));
+      return {
+        ready: false,
+        reason: denied
+          ? workerPermissionGuidance
+          : `Could not verify Cloudflare Workers Routes access for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+
+    const expected = this.maintenanceScript(hostname);
+    try {
+      await this.rawRequest('GET', `/accounts/${scope.accountId}/workers/scripts/${encodeURIComponent(expected.name)}`);
+    } catch (error) {
+      if (!(error instanceof CloudflareApiError && error.status === 404)) {
+        const denied = (error instanceof CloudflareApiError && (error.status === 401 || error.status === 403))
+          || /authentication error|unauthorized|forbidden/i.test(error instanceof Error ? error.message : String(error));
+        return {
+          ready: false,
+          reason: denied
+            ? workerPermissionGuidance
+            : `Could not verify Cloudflare Workers Scripts access for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    }
+
+    try {
+      const records = await this.listRecords(scope.zoneId);
+      const trafficRecords = records.filter((record) =>
+        ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
+        && normalizedEdgeHostname(record.name) === hostname
+      );
+      if (trafficRecords.length > 0 && !trafficRecords.some((record) => record.proxied === true)) {
+        const dnsUrl = `https://dash.cloudflare.com/${scope.accountId}/${scope.zoneName}/dns/records`;
+        const sslUrl = `https://dash.cloudflare.com/${scope.accountId}/${scope.zoneName}/ssl-tls`;
+        return {
+          ready: false,
+          reason: `Cloudflare DNS for ${hostname} is currently set to "DNS only" (gray cloud), so traffic bypasses Cloudflare and cannot use Hypervibe's maintenance page or cutover forwarding. Toggle ${hostname} to "Proxied" (orange cloud) at ${dnsUrl} and confirm SSL/TLS encryption mode is "Full" or "Full (strict)" at ${sslUrl} before starting the cutover.`,
+        };
+      }
+    } catch {
+      // Do not fail closed on transient DNS list errors if Workers permissions already verified.
+    }
+
+    return { ready: true };
+  }
+
   async observeMaintenanceEdge(
     hostname: string,
     binding?: MaintenanceEdgeBinding
@@ -1010,13 +1083,14 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     return zones[0] ?? null;
   }
 
-  async resolveZoneScope(hostname: string): Promise<{ zoneId: string; accountId: string }> {
+  async resolveZoneScope(hostname: string): Promise<{ zoneId: string; zoneName: string; accountId: string }> {
     const labels = hostname.trim().replace(/\.$/, '').toLowerCase().split('.');
     for (let index = 0; index <= labels.length - 2; index++) {
       const zone = await this.findZoneByName(labels.slice(index).join('.'));
       if (!zone) continue;
       return {
         zoneId: zone.id,
+        zoneName: zone.name,
         accountId: zone.account?.id ?? await this.resolveAccountId(),
       };
     }
