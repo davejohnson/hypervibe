@@ -47,6 +47,13 @@ const selectedHeavy = group && group in heavyGroups ? heavyGroups[group as keyof
 // Zod and ~20 cloud SDKs hundreds of times per shard.
 const MUTATES_GLOBAL_STATE = /\b(?:vi\.(?:mock|doMock|resetModules)|process\.chdir|providerRegistry\.register|devopsProviderRegistry\.register|secretManagerRegistry\.register)\s*\(|\bprocess\.env\.[A-Z0-9_]+\s*=|delete\s+process\.env\./;
 const USES_SINGLETON_STORE = /\b(?:SqliteAdapter|initializeDatabase|getSecretStore|SecretStore)\b/;
+// Unit tests that intentionally assert behavior when built-in provider and
+// secret-manager adapters have not been registered into the global registries.
+const REQUIRES_EMPTY_REGISTRIES = new Set([
+  'src/domain/services/__tests__/cache-plan.service.test.ts',
+  'src/domain/services/__tests__/secret.resolver.test.ts',
+  'src/domain/services/__tests__/storage-plan.service.test.ts',
+]);
 
 function collectTestFiles(dir: string, out: string[] = []): string[] {
   if (!fs.existsSync(dir)) return out;
@@ -63,7 +70,7 @@ function splitByIsolation(files: string[]): { shared: string[]; isolated: string
   const shared: string[] = [];
   const isolated: string[] = [];
   for (const file of files) {
-    if (heavySet.has(file)) {
+    if (heavySet.has(file) || REQUIRES_EMPTY_REGISTRIES.has(file)) {
       isolated.push(file);
       continue;
     }
@@ -83,7 +90,9 @@ const projects = selectedHeavy
       const eligible = group === 'fast' ? all.filter((file) => !heavySet.has(file)) : all;
       const { shared, isolated } = splitByIsolation(eligible);
       return [
-        ...(shared.length ? [{ extends: true as const, test: { name: 'shared', include: shared, isolate: false } }] : []),
+        ...(shared.length
+          ? [{ extends: true as const, test: { name: 'shared', include: shared, isolate: false, setupFiles: ['src/test/setup.ts', 'src/test/shared-setup.ts'] } }]
+          : []),
         ...(isolated.length ? [{ extends: true as const, test: { name: 'isolated', include: isolated, isolate: true } }] : []),
       ];
     })();

@@ -11,6 +11,7 @@ import { SqliteAdapter } from '../../../db/sqlite.adapter.js';
 import * as configuration from '../../../providers/cloudflare/tofu/turnstile-widget.js';
 import { ensureEngineBinary } from '../install.js';
 import * as runner from '../runner.js';
+import { stubFastTestEncryption } from './live-engine.fixture.js';
 
 it('uses the pinned Cloudflare provider to create, adopt and edit Turnstile widgets through reviewed plans', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'hv-widget-contract-'));
@@ -73,6 +74,7 @@ it('uses the pinned Cloudflare provider to create, adopt and edit Turnstile widg
       throw new Error('Unexpected request in local Cloudflare fixture');
     });
     const realConfiguration = configuration.turnstileConfiguration;
+    stubFastTestEncryption();
     vi.spyOn(configuration, 'turnstileConfiguration').mockImplementation(intent => {
       const config = realConfiguration(intent);
       const file = config.files['widget.tf.json'] as { provider: { cloudflare: Record<string, unknown>[] } };

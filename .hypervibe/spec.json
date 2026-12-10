@@ -177,6 +177,7 @@
         },
         "changeScope": "all",
         "commands": [
+          "npm run typecheck",
           "npm run test:fast -- --shard=2/3"
         ],
         "failureArtifacts": []
@@ -195,7 +196,6 @@
         },
         "changeScope": "all",
         "commands": [
-          "npm run typecheck",
           "npm run test:heavy:1"
         ],
         "caches": [

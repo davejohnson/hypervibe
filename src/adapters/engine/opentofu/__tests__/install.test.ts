@@ -29,18 +29,14 @@ describe('OpenTofu install paths', () => {
     }
   });
 
-  it('keeps production PBKDF2 defaults unless HYPERVIBE_TEST_FAST_PBKDF2=1 is set', () => {
+  it('ignores HYPERVIBE_TEST_FAST_PBKDF2 in the environment and keeps production PBKDF2 defaults', () => {
     const passphrase = 'a'.repeat(43);
-    vi.stubEnv('HYPERVIBE_TEST_FAST_PBKDF2', '');
+    vi.stubEnv('HYPERVIBE_TEST_FAST_PBKDF2', '1');
     const prod = encryptionEnvironment(passphrase).TF_ENCRYPTION!;
     expect(prod).toContain(`key_provider "pbkdf2" "hypervibe" { passphrase = "${passphrase}" }`);
     expect(prod).not.toContain('iterations');
-
-    vi.stubEnv('HYPERVIBE_TEST_FAST_PBKDF2', '1');
-    const fast = encryptionEnvironment(passphrase).TF_ENCRYPTION!;
-    expect(fast).toContain('iterations = 200000');
-    expect(fast).toContain('hash_function = "sha256"');
-    expect(fast).toContain('enforced = true');
+    expect(prod).not.toContain('sha256');
+    expect(prod).toContain('enforced = true');
   });
 
   it('caches verified engine binaries by file fingerprint and re-verifies when replaced', async () => {

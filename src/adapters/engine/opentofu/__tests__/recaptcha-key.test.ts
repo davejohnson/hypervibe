@@ -12,6 +12,7 @@ import { SqliteAdapter } from '../../../db/sqlite.adapter.js';
 import * as configuration from '../../../providers/gcp/tofu/recaptcha-key.js';
 import { ensureEngineBinary } from '../install.js';
 import * as runner from '../runner.js';
+import { stubFastTestEncryption } from './live-engine.fixture.js';
 
 it('connects a non-Google app and uses the pinned provider to create, adopt and edit keys through reviewed plans', async () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'hv-key-contract-'));
@@ -72,6 +73,7 @@ it('connects a non-Google app and uses the pinned provider to create, adopt and 
       throw new Error('Unexpected request in local Google fixture');
     });
     const realConfiguration = configuration.recaptchaConfiguration;
+    stubFastTestEncryption();
     vi.spyOn(configuration, 'recaptchaConfiguration').mockImplementation(intent => {
       const config = realConfiguration(intent);
       const file = config.files['key.tf.json'] as { provider: { google: Record<string, unknown>[] } };

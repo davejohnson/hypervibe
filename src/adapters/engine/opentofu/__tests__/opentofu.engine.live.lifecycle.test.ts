@@ -156,9 +156,7 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
   }, 300_000);
 
   it('encrypts and inspects state with the default production PBKDF2 settings', async () => {
-    const previous = process.env.HYPERVIBE_TEST_FAST_PBKDF2;
-    delete process.env.HYPERVIBE_TEST_FAST_PBKDF2;
-    try {
+    await live.withProductionDefaultEncryption(async () => {
       const isolatedState = { ...state, environmentId: 'default-pbkdf2' };
       const isolatedPaths = engineStatePaths(isolatedState, dataDir);
       const configuration = config({ prod: { input: '${var.secret}' } });
@@ -172,10 +170,7 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
       const inspected = await engine.inspectState({ backend: builtinBackend, configuration, auth, state: isolatedState,
         project: value => (value as { values: { root_module: { resources: Array<{ address: string }> } } }).values.root_module.resources.map(r => r.address) });
       expect(inspected).toEqual({ ok: true, present: true, value: ['terraform_data.prod'] });
-    } finally {
-      if (previous === undefined) delete process.env.HYPERVIBE_TEST_FAST_PBKDF2;
-      else process.env.HYPERVIBE_TEST_FAST_PBKDF2 = previous;
-    }
+    });
   }, 300_000);
 
   it('refuses to mint a new key for existing state', () => {
