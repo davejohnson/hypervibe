@@ -23,6 +23,11 @@ export function recordMcpClient(clientInfo: { name?: string; title?: string } | 
   mcpClient = KNOWN_CLIENTS[name] ?? clientInfo?.title?.trim() ?? clientInfo?.name?.trim();
 }
 
+/** Clears the recorded MCP client between tests sharing a worker. */
+export function resetMcpClient(): void {
+  mcpClient = undefined;
+}
+
 /** Whether Hypervibe is serving an MCP client (a long-lived process), rather than one CLI command. */
 export function servingMcpClient(): boolean {
   return mcpClient !== undefined;

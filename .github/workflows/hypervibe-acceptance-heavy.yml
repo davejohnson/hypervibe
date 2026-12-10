@@ -40,15 +40,8 @@ jobs:
         run: |
           set -o pipefail
           (
-            npm run typecheck
-          ) 2>&1 | tee hypervibe-failure-evidence/1.log
-      - name: "test 2"
-        shell: bash
-        run: |
-          set -o pipefail
-          (
             npm run test:heavy:1
-          ) 2>&1 | tee hypervibe-failure-evidence/2.log
+          ) 2>&1 | tee hypervibe-failure-evidence/1.log
       - name: Upload non-secret failure evidence
         if: failure()
         uses: actions/upload-artifact@v7

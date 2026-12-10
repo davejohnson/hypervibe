@@ -11,6 +11,7 @@ import { SqliteAdapter } from '../../../db/sqlite.adapter.js';
 import * as emailRoutingTofu from '../../../providers/cloudflare/tofu/email-routing.js';
 import { ensureEngineBinary } from '../install.js';
 import * as runner from '../runner.js';
+import { stubFastTestEncryption } from './live-engine.fixture.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -307,6 +308,7 @@ it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage dest
     });
 
     const realConfig = emailRoutingTofu.emailRoutingConfiguration;
+    stubFastTestEncryption();
     vi.spyOn(emailRoutingTofu, 'emailRoutingConfiguration').mockImplementation(intent => {
       const config = realConfig(intent);
       const file = config.files['email-routing.tf.json'] as { provider: { cloudflare: Record<string, unknown>[] } };

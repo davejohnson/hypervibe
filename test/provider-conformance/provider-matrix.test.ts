@@ -38,9 +38,9 @@ describe('provider conformance matrix', () => {
         'Hypervibe / acceptance-heavy', 'Hypervibe / acceptance-heavy-2', 'Hypervibe / macos-contract'],
     });
     // The full suite is split across five jobs: three parts of the fast tests and two groups of slow files.
-    expect(actions['acceptance-2']).toMatchObject({ kind: 'check', commands: ['npm run test:fast -- --shard=2/3'] });
+    expect(actions['acceptance-2']).toMatchObject({ kind: 'check', commands: ['npm run typecheck', 'npm run test:fast -- --shard=2/3'] });
     expect(actions['acceptance-3']).toMatchObject({ kind: 'check', commands: ['npm run test:fast -- --shard=3/3'] });
-    expect(actions['acceptance-heavy']).toMatchObject({ kind: 'check', commands: ['npm run typecheck', 'npm run test:heavy:1'] });
+    expect(actions['acceptance-heavy']).toMatchObject({ kind: 'check', commands: ['npm run test:heavy:1'] });
     expect(actions['acceptance-heavy-2']).toMatchObject({ kind: 'check', commands: ['npm run test:heavy:2'] });
     for (const id of ['acceptance', 'acceptance-2', 'acceptance-3', 'acceptance-heavy', 'acceptance-heavy-2', 'provider-conformance']) {
       const committed = readFileSync(path.resolve(`.github/workflows/hypervibe-${id}.yml`), 'utf8');
