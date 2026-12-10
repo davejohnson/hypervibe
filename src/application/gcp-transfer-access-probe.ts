@@ -193,7 +193,7 @@ async function runSavedCheck(input: AccessProbeRequest) {
         const verifiedExecution = job.ok || (run.job !== undefined && job.accessPassed === true);
         save({ fileEvidence, appPassed: verifiedExecution && fileEvidence?.outcome === 'denied' });
       } else {
-        const url = ready!.sign!(object.name, object.generation);
+        const url = await ready!.sign!(object.name, object.generation);
         const version = await fixtures.addVersion(marker, url, object, () => save({ pending: 'version' }));
         save({ version, pending: undefined });
         const secret = { secretId: slot.secretId, version: version.name.split('/').at(-1)! };

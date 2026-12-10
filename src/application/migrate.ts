@@ -65,6 +65,7 @@ import {
   databaseRestoreScript,
   parseTransferResult,
   signedObjectUrl,
+  signedObjectUrlWithIam,
   type DatabaseManifest,
   manifestsMatch,
   runTransferJob,
@@ -993,10 +994,13 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   const shared = params.sharedTarget;
   if (shared && params.database?.databaseName !== shared.databaseName) return { blocked: 'The target database changed while the copy was being prepared. Nothing was exported or changed; run hv_migrate again.' };
 
-  const key = JSON.parse(context.adapter.engineConnection().credentials) as { client_email: string; private_key: string };
+  const key = JSON.parse(context.adapter.engineConnection().credentials) as { client_email: string; private_key?: string };
   const bucket = buildSourceBucketName(context.gcpProjectId);
   const object = `${railwayExportPrefix(params.to)}${Date.now()}.dump`;
-  const sign = (method: 'PUT' | 'GET') => signedObjectUrl({ clientEmail: key.client_email, privateKey: key.private_key, bucket, object, method, expiresSeconds: 3600 });
+  const useIamSignBlob = Boolean(context.adapter.usesProjectOperator) && !key.private_key;
+  const sign = async (method: 'PUT' | 'GET') => useIamSignBlob
+    ? signedObjectUrlWithIam({ token: await context.adapter.engineAccessToken(), clientEmail: key.client_email, bucket, object, method, expiresSeconds: 3600 })
+    : signedObjectUrl({ clientEmail: key.client_email, privateKey: key.private_key ?? '', bucket, object, method, expiresSeconds: 3600 });
   // The export file is a copy of the whole database. None is left in the bucket: not from an earlier attempt, and not from this one, however it ends.
   const exportsLeft = `A database export file may remain under ${railwayExportPrefix(params.to)} in bucket ${bucket} and could not be deleted. Run the copy again to remove it, or delete it there.`;
   const noExports = () => removeRailwayExports(() => context.adapter.engineAccessToken(), bucket, params.to);
@@ -1004,7 +1008,7 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   const source = railway.adapter;
   const railwayScope = { projectId: bindings.projectId, environmentId: bindings.environmentId };
   const exportAndRestore = async (): Promise<NonNullable<Extract<MigrateResult, { status: 'migrated' }>['database']> | { blocked: string; details?: unknown }> => {
-  const links = [sign('PUT'), sign('GET')];
+  const links = await Promise.all([sign('PUT'), sign('GET')]);
   // What Railway or the task reports may quote the request it was given, links included.
   const safe = (text: string) => links.reduce((kept, link) => kept.split(link).join('[redacted]'), redactSensitiveString(text)).slice(0, 300);
   // The export runs with the source server's own version of the tools.

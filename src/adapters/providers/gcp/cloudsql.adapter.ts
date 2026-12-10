@@ -1,4 +1,7 @@
 import { googleAuthError, googleTokenError } from './google-key-rejection.js';
+import { googleOperatorToken, parseImpersonationCredential } from './gcp-project-operator.js';
+import { cloudSqlSessionAuth } from './gcp-sql-session-auth.js';
+import { getDefaultAdminAccessToken } from '../../../domain/services/cloud-prepare.execute.js';
 import { environmentResourceName } from '../../../domain/services/resource-names.js';
 import { z } from 'zod';
 import { randomUUID } from 'crypto';
@@ -98,8 +101,10 @@ interface CloudSqlBackupList {
 interface ServiceAccountCredentials {
   type: string;
   project_id: string;
-  private_key: string;
+  private_key?: string;
   client_email: string;
+  auth_mode?: 'impersonation';
+  service_account_unique_id?: string;
 }
 
 function databaseRuntimeString(
@@ -373,10 +378,13 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
     }
 
     const onCredentialRejected = this.onCredentialRejected;
-    const auth = new GoogleAuth({
-      credentials: this.serviceAccountCreds,
-      scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
-    });
+    const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
+    const auth = impersonation && impersonation.project_id === this.credentials.projectId
+      ? cloudSqlSessionAuth(this.serviceAccountCreds as unknown as Record<string, unknown>, await this.getAccessToken())
+      : new GoogleAuth({
+        credentials: this.serviceAccountCreds,
+        scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
+      });
     const connector = new Connector({ auth });
     const directory = await mkdtemp(path.join(tmpdir(), 'hv-cloudsql-'));
     const socketPath = path.join(directory, '.s.PGSQL.5432');
@@ -754,6 +762,22 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
     }
 
     if (!this.serviceAccountCreds) {
+      throw new Error('No service account credentials');
+    }
+
+    const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
+    if (impersonation && impersonation.project_id === this.credentials?.projectId) {
+      const issued = await googleOperatorToken(
+        { deployment: { email: impersonation.client_email, id: impersonation.service_account_unique_id } },
+        await getDefaultAdminAccessToken(),
+        'https://www.googleapis.com/auth/cloud-platform'
+      );
+      this.accessToken = issued.token;
+      this.tokenExpiry = new Date(issued.expiresAt - 60_000);
+      return issued.token;
+    }
+
+    if (!this.serviceAccountCreds.private_key) {
       throw new Error('No service account credentials');
     }
 

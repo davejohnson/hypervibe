@@ -1462,4 +1462,77 @@ describe('runGcpBootstrap', () => {
     });
     expect(JSON.stringify(result)).not.toContain(PRIVATE_KEY);
   });
+
+  it('uses keyless impersonation without creating static keys when ADC resolves a verified user email', async () => {
+    const client = makeClient({
+      getAuthenticatedUserEmail: vi.fn(async () => 'dave@landseaproperty.com'),
+    });
+    const setupProject = vi.fn(async () => ({
+      success: true,
+      mode: 'confirm' as const,
+      planId: 'keyless-plan',
+      htmlPath: '/reports/keyless-plan.html',
+      actions: [],
+    }));
+    const sleep = vi.fn(async () => {});
+    let runAttempts = 0;
+    const verifyProvider = vi.fn(async (
+      provider: 'cloudrun' | 'cloudsql',
+      credentials: Record<string, unknown>
+    ) => {
+      if (provider === 'cloudrun' && runAttempts++ === 0) {
+        return {
+          success: false,
+          error: `Your Google sign-in could not impersonate ${SERVICE_ACCOUNT_EMAIL}. It needs Service Account Token Creator on that deployment account.`,
+        };
+      }
+      return { success: true, email: SERVICE_ACCOUNT_EMAIL, validatedCredentials: credentials };
+    });
+
+    const project = seedProject();
+    const result = await runGcpBootstrap({
+      project,
+      gcpProjectId: GCP_PROJECT_ID,
+      billingAccountName: BILLING_ACCOUNT,
+      confirm: true,
+    }, makeDependencies(client, { setupProject, sleep, verifyProvider }));
+
+    expect(result.success).toBe(true);
+    expect(client.createServiceAccountKey).not.toHaveBeenCalled();
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(verifyProvider).toHaveBeenCalledTimes(3);
+
+    const setupCall = setupProject.mock.calls[0]![0] as { contribution: { configuration: { files: Record<string, unknown> } } };
+    const setupJson = JSON.stringify(setupCall.contribution.configuration.files['project-setup.tf.json']);
+    expect(setupJson).toContain('iamcredentials.googleapis.com');
+    expect(setupJson).toContain('user:dave@landseaproperty.com');
+    expect(setupJson).toContain('roles/iam.serviceAccountTokenCreator');
+
+    const storedRun = new ConnectionRepository().findByProviderAndScope('cloudrun', SCOPE);
+    const storedSql = new ConnectionRepository().findByProviderAndScope('cloudsql', SCOPE);
+    expect(storedRun?.status).toBe('verified');
+    expect(storedSql?.status).toBe('verified');
+    const decryptedRun = getSecretStore().decryptObject<{ credentials: string }>(storedRun!.credentialsEncrypted);
+    expect(JSON.parse(decryptedRun.credentials)).toEqual({
+      type: 'service_account',
+      project_id: GCP_PROJECT_ID,
+      client_email: SERVICE_ACCOUNT_EMAIL,
+      auth_mode: 'impersonation',
+      service_account_unique_id: serviceAccount.uniqueId,
+    });
+
+    // A subsequent bootstrap reuses the saved keyless impersonation connection without touching static keys.
+    const reuseResult = await runGcpBootstrap({
+      project,
+      gcpProjectId: GCP_PROJECT_ID,
+      billingAccountName: BILLING_ACCOUNT,
+      confirm: true,
+    }, makeDependencies(client, { setupProject }));
+    expect(reuseResult).toMatchObject({
+      success: true,
+      partialProgress: { credential: 'reused', connections: 'stored' },
+    });
+    expect(client.createServiceAccountKey).not.toHaveBeenCalled();
+    expect(client.getServiceAccountKey).not.toHaveBeenCalled();
+  });
 });

@@ -1,4 +1,5 @@
 import { invalidGoogleSignature } from '../errors/rejected-cloud-credential.js';
+import { isImpersonationDeniedError, parseImpersonationCredential } from '../../adapters/providers/gcp/gcp-project-operator.js';
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
@@ -67,6 +68,7 @@ export type GcpBootstrapClientPort = Pick<GcpBootstrapClient,
   | 'deleteServiceAccountKey'
 > & {
   listActiveOrganizations?: GcpBootstrapClient['listActiveOrganizations'];
+  getAuthenticatedUserEmail?: GcpBootstrapClient['getAuthenticatedUserEmail'];
 };
 
 export interface GcpBootstrapProviderVerification {
@@ -130,12 +132,14 @@ interface ServiceAccountCredential {
 interface ReusableCredential {
   json: string;
   provider: BootstrapProvider;
+  authMode: 'key' | 'impersonation';
 }
 
 interface BootstrapObservation {
   project: GcpBootstrapProject | null;
   billingAccounts: GcpBillingAccount[];
   organizations: GcpBootstrapOrganization[];
+  operatorEmail: string | null;
   billing: GcpProjectBillingInfo | null;
   iamServiceState: GcpServiceState | null;
   serviceAccount: GcpServiceAccount | null | undefined;
@@ -300,6 +304,8 @@ export async function runGcpBootstrap(
 
     const parent = resolveBootstrapParent(observation, params.gcpOrganizationId, Boolean(params.billingAccountName));
     if (parent.organization) target.organization = parent.organization;
+    const useKeylessImpersonation = Boolean(observation.operatorEmail)
+      && observation.reusableCredential?.authMode !== 'key';
 
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
@@ -319,7 +325,8 @@ export async function runGcpBootstrap(
         billingAccountName: params.billingAccountName.trim(), deployServiceAccountEmail: serviceAccountEmail,
         runtimeServiceAccountEmail, region: params.region,
         ...(parent.orgId ? { orgId: parent.orgId } : {}),
-        ...(parent.folderId ? { folderId: parent.folderId } : {}) });
+        ...(parent.folderId ? { folderId: parent.folderId } : {}),
+        ...(useKeylessImpersonation && observation.operatorEmail ? { operatorMember: `user:${observation.operatorEmail}` } : {}) });
       const projectNumber = observation.project?.name.match(/^projects\/([1-9][0-9]*)$/)?.[1];
       const observedProject = projectNumber && observation.project?.state === 'ACTIVE'
         && observation.billing?.name === `projects/${projectId.value}/billingInfo`
@@ -380,7 +387,7 @@ export async function runGcpBootstrap(
           })),
         ...(observation.organizations.length > 0 ? { activeOrganizations: observation.organizations } : {}),
         ...(parent.needsOrganizationSelection ? { needsOrganizationSelection: true } : {}),
-        plannedSteps: plannedBootstrapSteps(observation),
+        plannedSteps: plannedBootstrapSteps(observation, useKeylessImpersonation),
         ...(confirmCall ? { requiresPlanId: true, confirmCall } : {}),
         ...(infrastructure ? { planId: infrastructure.planId, htmlPath: infrastructure.htmlPath, actions: infrastructure.actions } : { needsBillingSelection: true }),
         requiresConfirmation: true,
@@ -430,13 +437,24 @@ export async function runGcpBootstrap(
     let credentialJson: string;
     if (observation.reusableCredential) {
       credentialJson = observation.reusableCredential.json;
-      addCredentialSensitiveValues(
-        credentialJson,
-        projectId.value,
-        serviceAccountEmail,
-        sensitiveValues
-      );
+      if (observation.reusableCredential.authMode === 'key') {
+        addCredentialSensitiveValues(
+          credentialJson,
+          projectId.value,
+          serviceAccountEmail,
+          sensitiveValues
+        );
+      }
       progress.credential = 'reused';
+    } else if (useKeylessImpersonation) {
+      credentialJson = JSON.stringify({
+        type: 'service_account',
+        project_id: projectId.value,
+        client_email: serviceAccountEmail,
+        auth_mode: 'impersonation',
+        service_account_unique_id: serviceAccount.uniqueId,
+      });
+      progress.credential = 'created';
     } else {
       const createdKey = await client.createServiceAccountKey(
         projectId.value,
@@ -474,9 +492,14 @@ export async function runGcpBootstrap(
     };
     const verifiedCredentials = {} as Record<BootstrapProvider, Record<string, unknown>>;
     let propagationRetries = 0;
+    const shouldRetryPropagation = (verification: GcpBootstrapProviderVerification) =>
+      verification.success === false && (
+        (Boolean(createdKeyName) && verification.error === invalidGoogleSignature)
+        || (useKeylessImpersonation && !observation.reusableCredential && isImpersonationDeniedError(verification.error))
+      );
     for (const provider of BOOTSTRAP_PROVIDERS) {
       let verification = await dependencies.verifyProvider(provider, rawCredentials[provider]);
-      while (createdKeyName && verification.success === false && verification.error === invalidGoogleSignature) {
+      while (shouldRetryPropagation(verification)) {
         const delay = NEW_KEY_VERIFICATION_DELAYS_MS[propagationRetries++];
         if (delay === undefined) break;
         await dependencies.sleep(delay);
@@ -511,7 +534,9 @@ export async function runGcpBootstrap(
       authenticationSource: 'application-default',
       credentialSource: observation.reusableCredential
         ? `existing-${observation.reusableCredential.provider}`
-        : 'new-service-account-key',
+        : useKeylessImpersonation
+          ? 'service-account-impersonation'
+          : 'new-service-account-key',
       partialProgress: progress,
     });
 
@@ -670,9 +695,10 @@ async function observeBootstrapTarget(
   runtimeServiceAccountEmail: string,
   preloadedProject?: GcpBootstrapProject | null
 ): Promise<BootstrapObservation> {
-  const [project, billingAccounts] = await Promise.all([
+  const [project, billingAccounts, operatorEmail] = await Promise.all([
     preloadedProject !== undefined ? Promise.resolve(preloadedProject) : client.getProject(projectId),
     client.listOpenBillingAccounts(),
+    client.getAuthenticatedUserEmail ? client.getAuthenticatedUserEmail() : Promise.resolve(null),
   ]);
   if (project === null) {
     const organizations = client.listActiveOrganizations ? await client.listActiveOrganizations() : [];
@@ -680,6 +706,7 @@ async function observeBootstrapTarget(
       project: null,
       billingAccounts,
       organizations,
+      operatorEmail,
       billing: null,
       iamServiceState: null,
       serviceAccount: null,
@@ -719,12 +746,13 @@ async function observeBootstrapTarget(
     project,
     billingAccounts,
     organizations: [],
+    operatorEmail,
     billing,
     iamServiceState,
     serviceAccount,
     runtimeServiceAccount,
     reusableCredential: serviceAccount
-      ? await findReusableCredential(client, scope, projectId, serviceAccountEmail)
+      ? await findReusableCredential(client, scope, projectId, serviceAccountEmail, serviceAccount.uniqueId)
       : null,
   };
 }
@@ -771,20 +799,37 @@ async function findReusableCredential(
   client: GcpBootstrapClientPort,
   scope: string,
   projectId: string,
-  serviceAccountEmail: string
+  serviceAccountEmail: string,
+  serviceAccountUniqueId?: string
 ): Promise<ReusableCredential | null> {
   for (const provider of BOOTSTRAP_PROVIDERS) {
     const connection = connectionRepo.findByProviderAndScope(provider, scope);
     if (connection?.status !== 'verified') continue;
 
-    let credential: ServiceAccountCredential;
     let json: string;
+    let parsed: unknown;
     try {
       const stored = getSecretStore().decryptObject<Record<string, unknown>>(
         connection.credentialsEncrypted
       );
       if (stored.projectId !== projectId || typeof stored.credentials !== 'string') continue;
       json = stored.credentials;
+      parsed = JSON.parse(json);
+    } catch {
+      continue;
+    }
+    const impersonation = parseImpersonationCredential(parsed);
+    if (impersonation) {
+      if (impersonation.project_id === projectId
+        && impersonation.client_email === serviceAccountEmail
+        && serviceAccountUniqueId !== undefined
+        && impersonation.service_account_unique_id === serviceAccountUniqueId) {
+        return { json, provider, authMode: 'impersonation' };
+      }
+      continue;
+    }
+    let credential: ServiceAccountCredential;
+    try {
       credential = parseExactCredential(json, projectId, serviceAccountEmail);
     } catch {
       // A corrupt or differently scoped identity is not reusable. Confirmed
@@ -793,7 +838,7 @@ async function findReusableCredential(
     }
     const keyName = `projects/${projectId}/serviceAccounts/${serviceAccountEmail}`
       + `/keys/${credential.private_key_id}`;
-    if (await client.getServiceAccountKey(keyName) !== null) return { json, provider };
+    if (await client.getServiceAccountKey(keyName) !== null) return { json, provider, authMode: 'key' };
   }
   return null;
 }
@@ -1062,7 +1107,7 @@ function safeObservation(observation: BootstrapObservation): Record<string, unkn
   };
 }
 
-function plannedBootstrapSteps(observation: BootstrapObservation): string[] {
+function plannedBootstrapSteps(observation: BootstrapObservation, useKeylessImpersonation = false): string[] {
   const enableIamBeforeBilling = observation.project !== null
     && observation.iamServiceState !== 'ENABLED';
   return [
@@ -1076,7 +1121,9 @@ function plannedBootstrapSteps(observation: BootstrapObservation): string[] {
     ...(observation.runtimeServiceAccount === undefined
       ? ['ensure-runtime-service-account']
       : observation.runtimeServiceAccount === null ? ['create-runtime-service-account'] : []),
-    ...(observation.reusableCredential === null ? ['create-repository-credential'] : []),
+    ...(observation.reusableCredential === null
+      ? [useKeylessImpersonation ? 'configure-keyless-impersonation' : 'create-repository-credential']
+      : []),
     'prepare-cloud-run-and-cloud-sql-access',
     'verify-both-provider-connections',
     'store-both-repository-connections',

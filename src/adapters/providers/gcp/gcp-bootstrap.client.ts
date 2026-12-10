@@ -111,7 +111,7 @@ export class GcpBootstrapApiError extends Error {
  * verbatim (which could include request inputs). Only fixed explanations are returned.
  */
 export function explainGcpBootstrapError(operation: string, body: unknown): string | undefined {
-  const error = (body as { error?: { status?: string; details?: Array<Record<string, unknown>> } } | null)?.error;
+  const error = (body as { error?: { status?: string; message?: string; details?: Array<Record<string, unknown>> } } | null)?.error;
   const details = error?.details ?? [];
   const quota = details.find((detail) => detail['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure');
   const violations = (quota?.violations as Array<{ description?: string }> | undefined) ?? [];
@@ -123,6 +123,12 @@ export function explainGcpBootstrapError(operation: string, body: unknown): stri
   }
   if (error?.status === 'PERMISSION_DENIED' && /billing/i.test(operation)) {
     return 'Your Google account cannot link this billing account. Ask its billing administrator for the Billing Account User role, or choose another account.';
+  }
+  if (/service account key/i.test(operation) && (
+    /iam\.disableServiceAccountKeyCreation|Key creation is not allowed/i.test(error?.message ?? '')
+    || details.some((detail) => /iam\.disableServiceAccountKeyCreation|Key creation is not allowed/i.test(JSON.stringify(detail)))
+  )) {
+    return 'Your Google Cloud organization policy (iam.disableServiceAccountKeyCreation) blocks static service-account keys. Sign in with a personal Google account via "gcloud auth application-default login" so Hypervibe can use keyless service-account impersonation instead.';
   }
   return undefined;
 }
@@ -293,6 +299,30 @@ export class GcpBootstrapClient {
       pageToken = payload.nextPageToken;
     }
     throw new Error('GCP organization search pagination exceeded the page limit.');
+  }
+
+  async getAuthenticatedUserEmail(): Promise<string | null> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl('https://www.googleapis.com/oauth2/v2/userinfo', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${this.accessToken}`, Accept: 'application/json' },
+      });
+    } catch {
+      return null;
+    }
+    if (!response.ok) return null;
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      return null;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const record = payload as Record<string, unknown>;
+    if (record.verified_email !== true || typeof record.email !== 'string') return null;
+    const email = record.email.trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
   }
 
   async getProjectBillingInfo(projectId: string): Promise<GcpProjectBillingInfo | null> {

@@ -7,7 +7,7 @@ import { addSecretVersion, createTemporarySecret, deleteSecret, readSecretContai
 import { cloudRunJobRequest, readCloudRunOperation } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { listLogEntries, readGcpProject } from '../adapters/providers/gcp/gcp-data.client.js';
 import type { TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
-export { signedObjectUrl, type TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
+export { signedObjectUrl, signedObjectUrlWithIam, type TransferResources } from '../adapters/providers/gcp/gcp-data.client.js';
 
 /**
  * Data transfer that runs inside the target cloud, next to the target data.
