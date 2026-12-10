@@ -34,6 +34,24 @@ describe('outside keys on OpenTofu environments', () => {
     expect(engineOutsideKeys(spec, 'staging', ['SENDGRID_API_KEY'])).toEqual(['ACME_API_KEY', 'SENDGRID_API_KEY', 'STRIPE_SECRET_KEY']);
   });
 
+  it('drops migrated keys listed in the environment removeEnvVars', () => {
+    const withRemoved = {
+      secrets: {
+        ACME_API_KEY: { ownership: 'delegated', environments: ['staging'] },
+        STRIPE_SECRET_KEY: { ownership: 'delegated', environments: ['staging', 'production'] },
+      },
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', engine: 'opentofu', region: 'us-central1' },
+          services: {},
+          envVars: {},
+          removeEnvVars: ['STALE_KEY'],
+        },
+      },
+    } as never;
+    expect(engineOutsideKeys(withRemoved, 'staging', ['SENDGRID_API_KEY', 'STALE_KEY'])).toEqual(['ACME_API_KEY', 'SENDGRID_API_KEY', 'STRIPE_SECRET_KEY']);
+  });
+
   it('stops a plan with the one command that collects every missing key', () => {
     expect(missingOutsideKeysMessage('staging', ['ACME_API_KEY', 'STRIPE_SECRET_KEY']))
       .toBe('staging needs 2 keys Hypervibe cannot create: ACME_API_KEY, STRIPE_SECRET_KEY. Run hv_secrets action="collect" env="staging" to add them all on one local page (hv_launch does this itself), then plan again.');

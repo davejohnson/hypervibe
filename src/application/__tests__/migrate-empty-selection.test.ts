@@ -125,6 +125,21 @@ describe('hv_migrate empty selections', () => {
     expect(JSON.stringify(preview)).not.toContain('canary-value');
   });
 
+  it('skips source settings listed in the target environment removeEnvVars', async () => {
+    const f = fixture();
+    const project = f.ctx.repos.projects.findByName('empty-selection')!;
+    new SpecStore().merge(project, { environments: { target: { removeEnvVars: ['STALE_KEY', 'NODE_AUTH_TOKEN'] } } });
+    f.read.mockResolvedValue({
+      success: true,
+      provider: 'railway',
+      variables: { API_KEY: 'keep-me', STALE_KEY: 'drop-me', NODE_AUTH_TOKEN: 'drop-token' },
+    });
+    const preview = await f.run();
+    expect(preview).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['API_KEY'] } });
+    expect(JSON.stringify(preview)).not.toContain('drop-me');
+    expect(JSON.stringify(preview)).not.toContain('drop-token');
+  });
+
   it('requests approval for a real secret and proceeds to release after approval when no data is selected', async () => {
     const f = fixture();
     f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { API_KEY: 'fixture-value' } });
