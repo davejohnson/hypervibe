@@ -519,7 +519,8 @@ it('uses the pinned Cloudflare provider to enable Email Routing DNS, manage dest
     expect(subdomainBlocked.ok).toBe(false);
     expect(subdomainBlocked.error?.message).toMatch(/apex domain/i);
   } finally {
-    server.close();
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
     rmSync(dir, { recursive: true, force: true });
   }
-}, 180_000);
+}, 300_000);

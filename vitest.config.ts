@@ -12,7 +12,6 @@ const heavyGroups = {
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.lifecycle.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-race.test.ts',
     'src/adapters/engine/opentofu/__tests__/turnstile-widget.test.ts',
-    'src/adapters/engine/opentofu/__tests__/email-routing.test.ts',
     'src/adapters/engine/opentofu/__tests__/database-backup-preservation.test.ts',
     'src/__tests__/packaged-mcp.test.ts',
     'src/adapters/engine/opentofu/__tests__/engine-ci-config.test.ts',
@@ -22,6 +21,7 @@ const heavyGroups = {
   'heavy-2': [
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.state-handoff.test.ts',
     'src/adapters/engine/opentofu/__tests__/recaptcha-key.test.ts',
+    'src/adapters/engine/opentofu/__tests__/email-routing.test.ts',
     'src/adapters/engine/opentofu/__tests__/opentofu.engine.live.validation.test.ts',
     'src/adapters/dns/tofu/__tests__/dns-provider-validation.test.ts',
     'src/adapters/engine/opentofu/__tests__/project-store-providers.test.ts',
