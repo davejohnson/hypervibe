@@ -97,7 +97,7 @@ beforeAll(async () => {
   socket = path.join(directory, 'socket');
   mkdirSync(socket);
   execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale', '--no-sync'], { stdio: 'pipe' });
-  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n`);
+  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\nshared_buffers = '128MB'\nautovacuum = off\nwal_level = minimal\nmax_wal_senders = 0\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n`);
   writeFileSync(path.join(data, 'pg_hba.conf'), 'local all boot trust\nlocal all all scram-sha-256\n');
   execFileSync(`${bin}/pg_ctl`, ['-D', data, '-l', path.join(directory, 'postgres.log'), '-w', 'start'], { stdio: 'pipe' });
   boot = await connect('boot', undefined, 'postgres');

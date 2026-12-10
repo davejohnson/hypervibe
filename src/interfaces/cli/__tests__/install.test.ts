@@ -101,7 +101,6 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
     const fixture = `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
-const {parseTOML,getStaticTOMLValue} = require(${JSON.stringify(fileURLToPath(new URL('../../../../node_modules/toml-eslint-parser/lib/index.js', import.meta.url)))});
 const client = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.HYPERVIBE_INSTALL_TEST_CALLS, JSON.stringify({client,args})+'\\n');
@@ -117,7 +116,11 @@ if (process.env.HYPERVIBE_INSTALL_TEST_RESULT === 'failure') {
 const file = client === 'claude' ? path.join(process.env.CLAUDE_CONFIG_DIR,'.claude.json') : path.join(process.env.CODEX_HOME,'config.toml');
 fs.mkdirSync(path.dirname(file),{recursive:true});
 const contents = fs.existsSync(file) ? fs.readFileSync(file,'utf8') : '';
-const config = contents ? client === 'claude' ? JSON.parse(contents) : (getStaticTOMLValue(parseTOML(contents)).mcp_servers || {}) : {};
+const loadToml = () => {
+  const {parseTOML,getStaticTOMLValue} = require(${JSON.stringify(fileURLToPath(new URL('../../../../node_modules/toml-eslint-parser/lib/index.js', import.meta.url)))});
+  return getStaticTOMLValue(parseTOML(contents)).mcp_servers || {};
+};
+const config = contents ? (client === 'claude' ? JSON.parse(contents) : loadToml()) : {};
 if (client === 'codex' && args[1] === 'list') {
   if (process.env.HYPERVIBE_INSTALL_TEST_EDIT_SKILL && contents.includes(${JSON.stringify(`@hypervibe/hypervibe@${HYPERVIBE_VERSION}`)})) {
     fs.appendFileSync(process.env.HYPERVIBE_INSTALL_TEST_EDIT_SKILL,'\\nConcurrent user edit\\n');
