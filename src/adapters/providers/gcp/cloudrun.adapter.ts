@@ -1,5 +1,7 @@
 import { googleTokenError } from './google-key-rejection.js';
 import { readGcpProjectNumber } from './gcp-data.client.js';
+import { googleOperatorToken, parseImpersonationCredential } from './gcp-project-operator.js';
+import { getDefaultAdminAccessToken } from '../../../domain/services/cloud-prepare.execute.js';
 import { z } from 'zod';
 import type {
   IProviderAdapter,
@@ -371,6 +373,8 @@ interface CloudLoggingEntry {
 interface ServiceAccountCredentials {
   client_email: string;
   private_key?: string;
+  auth_mode?: 'impersonation';
+  service_account_unique_id?: string;
 }
 
 export class CloudRunAdapter implements
@@ -432,6 +436,14 @@ export class CloudRunAdapter implements
       this.serviceAccountCreds = JSON.parse(this.credentials.credentials);
     } catch {
       throw new Error('Invalid service account JSON');
+    }
+    const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
+    if (impersonation && impersonation.project_id === this.credentials.projectId) {
+      this.operatorToken = async (scope) => googleOperatorToken(
+        { deployment: { email: impersonation.client_email, id: impersonation.service_account_unique_id } },
+        await getDefaultAdminAccessToken(),
+        scope
+      );
     }
   }
 

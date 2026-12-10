@@ -68,6 +68,8 @@ export interface GcpPreparationInput {
   runtimeServiceAccountGrantRoles: string[];
   runtimeSelfGrantRoles?: string[];
   buildIdentityGrantRoles?: string[];
+  /** IAM member (e.g., user:alice@example.com) granted Service Account Token Creator on the deploy account for keyless impersonation. */
+  operatorMember?: string;
   buildSourceBucket?: { name: string; role: string; expiresAfterDays: number };
 }
 export function gcpProjectResourceKey(value: string): string { return value.replace(/[^a-zA-Z0-9_]/g, '_'); }
@@ -123,6 +125,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
     [input.runtimeServiceAccountEmail, deployMember, input.runtimeServiceAccountGrantRoles],
     [input.runtimeServiceAccountEmail, runtimeMember, input.runtimeSelfGrantRoles ?? []],
     [input.deployServiceAccountEmail, deployMember, input.buildIdentityGrantRoles ?? []],
+    ...(input.operatorMember ? [[input.deployServiceAccountEmail, input.operatorMember, ['roles/iam.serviceAccountTokenCreator']] as const] : []),
   ] as const;
   for (const [account, member, roles] of serviceAccountGrants) {
     if (!account || !member) continue;
@@ -156,10 +159,15 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
 }
 
 export function buildGcpBootstrapConfiguration(input: {
-  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string; orgId?: string; folderId?: string;
+  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string; orgId?: string; folderId?: string; operatorMember?: string;
 }): EngineConfiguration {
   const prep = defaultGcpPreparationInput(input.projectId, input.deployServiceAccountEmail, input.runtimeServiceAccountEmail);
   prep.enableApis.push('iam.googleapis.com');
+  if (input.operatorMember) {
+    prep.enableApis.push('iamcredentials.googleapis.com');
+    prep.buildIdentityGrantRoles = [...(prep.buildIdentityGrantRoles ?? []), 'roles/iam.serviceAccountTokenCreator'];
+    prep.operatorMember = input.operatorMember;
+  }
   prep.region = input.region;
   const configuration = buildGcpPreparationConfiguration(prep, true);
   configuration.files['bootstrap.tf.json'] = { resource: {

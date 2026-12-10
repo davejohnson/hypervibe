@@ -61,7 +61,7 @@ async function prepareOwner(client: pg.Client, meta: DatabaseCredentialMetadata)
 
 /** The caller verified the engine-owned hv_app_setup on this exact dedicated instance. No administrator credential is published or persisted. */
 export async function bootstrapGcpDatabaseOwner(token: string, serviceAccount: Record<string, unknown>, meta: DatabaseCredentialMetadata,
-  connectionName: string): Promise<ActionResult | undefined> {
+  connectionName: string, operatorToken?: string): Promise<ActionResult | undefined> {
   const [project, region, instance, extra] = connectionName.split(':');
   if (meta.mode !== 'initialize' || !meta.labels['hv-environment'] || !/^[a-z][a-z0-9_]{0,62}$/.test(meta.databaseName)
     || project !== meta.gcpProjectId || !region || instance !== meta.instanceName || extra !== undefined) {
@@ -72,7 +72,7 @@ export async function bootstrapGcpDatabaseOwner(token: string, serviceAccount: R
   if (set !== 'done') return set;
   let result: ActionResult | undefined;
   try {
-    result = await withCloudSqlSession(serviceAccount, connectionName, GCP_DATABASE_SETUP_LOGIN, password, meta.databaseName, client => prepareOwner(client, meta));
+    result = await withCloudSqlSession(serviceAccount, connectionName, GCP_DATABASE_SETUP_LOGIN, password, meta.databaseName, client => prepareOwner(client, meta), operatorToken);
   } catch {
     // PostgreSQL errors can quote SQL text or identify private objects. Only return the operation's purpose.
     result = { success: false, status: 'pending', message: 'Cloud SQL could not finish setting up the application database owner. Run the same reviewed initialization again.' };

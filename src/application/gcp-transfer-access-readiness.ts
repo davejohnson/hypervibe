@@ -22,7 +22,8 @@ import {
   transferIsolationContribution,
 } from '../adapters/providers/gcp/tofu/transfer-isolation.js';
 import { transferSlot, type TransferSlotTarget } from '../adapters/providers/gcp/tofu/transfer-slot.js';
-import { signedObjectUrl } from '../adapters/providers/gcp/gcp-data.client.js';
+import { signedObjectUrl, signedObjectUrlWithIam } from '../adapters/providers/gcp/gcp-data.client.js';
+import { parseImpersonationCredential } from '../adapters/providers/gcp/gcp-project-operator.js';
 import { readDestroyedTransferProbeVersions, probeDigest } from '../adapters/storage/transfer-access-probe.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { engineGcpAdapter } from './infrastructure-engine.js';
@@ -110,13 +111,34 @@ export async function inspectProbeReadiness(input: AccessProbeRequest, token: st
     connection?.projectId === project && connection.runtimeServiceAccountEmail === scope.runtimeEmail,
     'Restore the verified deployment connection for this exact Google Cloud project.',
   );
+  const parsedJson = JSON.parse(connection.credentials) as unknown;
+  const impersonation = parseImpersonationCredential(parsedJson);
+  if (impersonation && impersonation.project_id === project && impersonation.client_email === input.deployEmail) {
+    requireProbe(
+      input.deployEmail !== scope.runtimeEmail && input.deployEmail !== slot.accountEmail,
+      'The verified deployment identity must be able to sign one download link for the reviewed object.',
+    );
+    return {
+      ...readiness,
+      sign: async (object: string, generation: string) =>
+        signedObjectUrlWithIam({
+          token: await adapter!.engineAccessToken(),
+          clientEmail: impersonation.client_email,
+          bucket: scope.bucket,
+          object,
+          generation,
+          method: 'GET',
+          expiresSeconds: 900,
+        }),
+    };
+  }
   const parsed = z
     .object({
       project_id: z.literal(project),
       client_email: z.literal(input.deployEmail),
       private_key: z.string().min(1),
     })
-    .safeParse(JSON.parse(connection.credentials));
+    .safeParse(parsedJson);
   requireProbe(
     parsed.success &&
       input.deployEmail !== scope.runtimeEmail &&

@@ -323,6 +323,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
   }
   const adapter = new CloudRunAdapter();
   await adapter.connect(credentials, connections.onCredentialRejected(connection));
+  if (adapter.usesProjectOperator) await adapter.engineAccessToken();
   return adapter;
 }
 
@@ -999,7 +1000,11 @@ function sharedDatabaseTarget(context: EngineContext, project: Project, token: s
     gcpProjectId: context.gcpProjectId, region: context.region, engine: boundEngine(context.auth),
     secret: { id: engineSecretId(context.environment.name, ENGINE_DATABASE_URL_KEY), labels: { 'managed-by': 'hypervibe', 'hv-environment': labelValue(context.environment.id) } },
     runningSecretVersions: () => pinnedDatabaseVersions(token, context),
-    cloud: googleSharedDatabaseCloud({ token, credentials: () => JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown> }),
+    cloud: googleSharedDatabaseCloud({
+      token,
+      ...(context.adapter.engineConnection().operatorToken ? { operatorToken: context.adapter.engineConnection().operatorToken } : {}),
+      credentials: () => JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown>,
+    }),
   };
 }
 
@@ -2456,7 +2461,8 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
             if (!owned.ok || !owned.present || !owned.value) return { success: false, status: 'blocked', message: 'The engine state does not confirm this environment owns the database setup login. Run hv_plan again.' };
           }
         }
-        return applyToTarget(() => executeDatabaseCredential(token, JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown>, action));
+        const connection = context.adapter.engineConnection();
+        return applyToTarget(() => executeDatabaseCredential(token, JSON.parse(connection.credentials) as Record<string, unknown>, action, connection.operatorToken));
       }
       if (operation === ENGINE_WORKER_WAKE_GRANT_OPERATION) {
         const meta = action.metadata as unknown as WorkerWakeGrantMetadata;
@@ -2469,7 +2475,8 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
         if ((meta.appAccess || env.database?.appAccess) && (meta.appAccess !== 'database-only' || !matchesDedicatedDatabase(meta))) {
           return { success: false, status: 'blocked', message: 'The database access differs from the reviewed worker login grant. Run hv_plan again.' };
         }
-        const granted = await applyToTarget(() => grantWorkerWakeRead(token, JSON.parse(context.adapter.engineConnection().credentials) as Record<string, unknown>, action));
+        const connection = context.adapter.engineConnection();
+        const granted = await applyToTarget(() => grantWorkerWakeRead(token, JSON.parse(connection.credentials) as Record<string, unknown>, action, connection.operatorToken));
         if (granted.success) {
           const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
           const binding = (current.platformBindings as { engine?: EngineBinding }).engine ?? {};

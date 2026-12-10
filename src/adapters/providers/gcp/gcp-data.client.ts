@@ -135,12 +135,17 @@ export function listLogEntries(token: string, body: Record<string, unknown>, quo
   });
 }
 
-/**
- * V4 signed URL for one Cloud Storage object, signed locally with the
- * deployment identity's key. It grants exactly one method on one object and
- * expires; it carries no reusable credential.
- */
-export function signedObjectUrl(params: { clientEmail: string; privateKey: string; bucket: string; object: string; method: 'PUT' | 'GET'; expiresSeconds: number; generation?: string; now?: Date }): string {
+interface SignedObjectUrlInput {
+  clientEmail: string;
+  bucket: string;
+  object: string;
+  method: 'PUT' | 'GET';
+  expiresSeconds: number;
+  generation?: string;
+  now?: Date;
+}
+
+function signedObjectUrlPayload(params: SignedObjectUrlInput): { path: string; query: string; toSign: string } {
   const now = params.now ?? new Date();
   const datetime = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
   const date = datetime.slice(0, 8);
@@ -158,7 +163,46 @@ export function signedObjectUrl(params: { clientEmail: string; privateKey: strin
   }).map(([key, value]) => `${encode(key)}=${encode(value)}`).sort().join('&');
   const canonical = [params.method, path, query, 'host:storage.googleapis.com', '', 'host', 'UNSIGNED-PAYLOAD'].join('\n');
   const toSign = ['GOOG4-RSA-SHA256', datetime, scope, crypto.createHash('sha256').update(canonical).digest('hex')].join('\n');
+  return { path, query, toSign };
+}
+
+/**
+ * V4 signed URL for one Cloud Storage object, signed locally with the
+ * deployment identity's key. It grants exactly one method on one object and
+ * expires; it carries no reusable credential.
+ */
+export function signedObjectUrl(params: SignedObjectUrlInput & { privateKey: string }): string {
+  const { path, query, toSign } = signedObjectUrlPayload(params);
   const signature = crypto.createSign('RSA-SHA256').update(toSign).sign(params.privateKey, 'hex');
+  return `https://storage.googleapis.com${path}?${query}&X-Goog-Signature=${signature}`;
+}
+
+/**
+ * V4 signed URL for one Cloud Storage object, signed keyless via Google's IAM
+ * Credentials API (:signBlob) so no static private key is needed.
+ */
+export async function signedObjectUrlWithIam(
+  params: SignedObjectUrlInput & { token: string; fetchImpl?: typeof fetch }
+): Promise<string> {
+  const { path, query, toSign } = signedObjectUrlPayload(params);
+  const read = params.fetchImpl ?? fetchWithRetry;
+  const response = await read(
+    `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(params.clientEmail)}:signBlob`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${params.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ payload: Buffer.from(toSign, 'utf8').toString('base64') }),
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Google IAM signBlob failed with HTTP ${response.status} for ${params.clientEmail}. Ensure iamcredentials.googleapis.com is enabled and the deployment identity has Service Account Token Creator on itself.`);
+  }
+  const body = await response.json().catch(() => null) as { signedBlob?: unknown } | null;
+  if (!body || typeof body.signedBlob !== 'string' || body.signedBlob.length === 0) {
+    throw new Error('Google IAM signBlob did not return a signature.');
+  }
+  const signature = Buffer.from(body.signedBlob, 'base64').toString('hex');
+  if (!signature) throw new Error('Google IAM signBlob returned an empty signature.');
   return `https://storage.googleapis.com${path}?${query}&X-Goog-Signature=${signature}`;
 }
 
