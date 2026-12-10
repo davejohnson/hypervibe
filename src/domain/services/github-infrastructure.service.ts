@@ -67,7 +67,7 @@ export const GITHUB_AI_OIDC_VERIFY_WORKFLOW = '.github/workflows/hypervibe-verif
 
 export type OpenAIWorkflowAuthMode = 'secret' | 'federated';
 
-export type GeminiVerifyTarget = GitHubSecretTarget & { serviceAccount?: boolean };
+export type GeminiVerifyTarget = GitHubSecretTarget & { serviceAccount?: boolean; hasAudience?: boolean };
 
 export interface CompileManagedGitHubFilesOptions {
   /** Use OIDC workload identity federation instead of secrets.OPENAI_API_KEY in generated Codex workflows. */
@@ -554,12 +554,15 @@ function buildAiOidcVerifyWorkflow(targets: {
   gemini?: GeminiVerifyTarget[];
 }): string {
   const jobs: string[] = [];
+  const seenJobIds = new Set<string>();
   const pushJobs = (
     provider: 'openai' | 'anthropic',
     providerTargets: GitHubSecretTarget[] | undefined
   ) => {
     for (const target of providerTargets ?? []) {
       const jobId = aiOidcVerifyJobId(provider, target);
+      if (seenJobIds.has(jobId)) continue;
+      seenJobIds.add(jobId);
       const envLines = provider === 'openai'
         ? [
             '          OPENAI_WIF_AUDIENCE: ${{ vars.OPENAI_WIF_AUDIENCE }}',
@@ -600,43 +603,19 @@ function buildAiOidcVerifyWorkflow(targets: {
   };
   pushJobs('openai', targets.openai);
   pushJobs('anthropic', targets.anthropic);
+  const geminiVerifyScript = (targets.gemini?.length ?? 0) > 0
+    ? readFileSync(new URL('../../../templates/managed-ci/verify-gemini-vertex.cjs', import.meta.url), 'utf8').trimEnd()
+    : '';
   for (const target of targets.gemini ?? []) {
     const jobId = aiOidcVerifyJobId('gemini', target);
+    if (seenJobIds.has(jobId)) continue;
+    seenJobIds.add(jobId);
     const preflight = buildGeminiOidcPreflightScript();
     const withLines = [
       '          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}',
-      ...(target.serviceAccount
-        ? [
-            '          service_account: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}',
-            '          token_format: access_token',
-          ]
-        : []),
+      ...(target.serviceAccount ? ['          service_account: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}'] : []),
+      ...(target.hasAudience ? ['          audience: ${{ vars.GCP_WIF_AUDIENCE }}'] : []),
     ];
-    const confirmLines = target.serviceAccount
-      ? [
-          '      - name: Confirm Vertex AI access token minted',
-          '        shell: bash',
-          '        env:',
-          '          VERTEX_ACCESS_TOKEN: ${{ steps.gemini_wif.outputs.access_token }}',
-          '        run: |',
-          '          if [ -z "$VERTEX_ACCESS_TOKEN" ]; then',
-          '            echo "Google Cloud Workload Identity Federation did not return an access token." >&2',
-          '            exit 1',
-          '          fi',
-          '          echo "Exchanged GitHub OIDC token for short-lived Google Cloud access token for Vertex AI Gemini."',
-        ]
-      : [
-          '      - name: Confirm Vertex AI direct WIF credentials',
-          '        shell: bash',
-          '        env:',
-          '          WIF_CREDENTIALS_FILE: ${{ steps.gemini_wif.outputs.credentials_file_path }}',
-          '        run: |',
-          '          if [ -z "$WIF_CREDENTIALS_FILE" ] || [ ! -s "$WIF_CREDENTIALS_FILE" ]; then',
-          '            echo "Google Cloud direct Workload Identity Federation did not produce a credentials file." >&2',
-          '            exit 1',
-          '          fi',
-          '          echo "Configured Google Cloud direct Workload Identity Federation credentials for Vertex AI Gemini."',
-        ];
     jobs.push(
       `  ${jobId}:`,
       '    runs-on: ubuntu-latest',
@@ -662,7 +641,20 @@ function buildAiOidcVerifyWorkflow(targets: {
       `        uses: ${PINNED_ACTIONS.googleAuth}`,
       '        with:',
       ...withLines,
-      ...confirmLines,
+      '      - name: Set up gcloud',
+      `        uses: ${PINNED_ACTIONS.setupGcloud}`,
+      '      - name: Verify Vertex AI Gemini access (countTokens)',
+      '        shell: bash',
+      '        env:',
+      '          GOOGLE_CLOUD_PROJECT: ${{ vars.GOOGLE_CLOUD_PROJECT }}',
+      '          GOOGLE_CLOUD_LOCATION: ${{ vars.GOOGLE_CLOUD_LOCATION }}',
+      '        run: |',
+      '          set -euo pipefail',
+      '          ACCESS_TOKEN="$(gcloud auth print-access-token)"',
+      '          echo "::add-mask::${ACCESS_TOKEN}"',
+      "          VERTEX_ACCESS_TOKEN=\"${ACCESS_TOKEN}\" node <<'EOF'",
+      ...indentBlock(geminiVerifyScript, 10),
+      '          EOF',
       ''
     );
   }
@@ -2384,6 +2376,7 @@ export async function planGitHubInfrastructure(params: {
             githubSecretTargets(slot).map((target) => ({
               ...target,
               ...(slot.provider === 'gemini' && slot.federation.serviceAccountEmail ? { serviceAccount: true } : {}),
+              ...(slot.provider === 'gemini' && slot.federation.audience ? { hasAudience: true } : {}),
             }))
           ),
       }

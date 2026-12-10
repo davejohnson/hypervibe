@@ -43,7 +43,7 @@ export async function readGoogleProjectManagementAccess(input: {
         CLOUD_RUN_RUNTIME_QUEUE_ROLES.every(r => has(input.runtime, r)) && enabled('pubsub.googleapis.com'),
       Boolean(input.workerQueue) && WORKER_QUEUE_PREPARE_ADDON.requiredRoles.every(r => has(input.deployment, r)) && enabled('cloudtasks.googleapis.com'),
       Boolean(input.vertexAi)
-        && CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every(r => has(input.runtime ?? input.deployment, r))
+        && CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every(r => has(input.runtime, r))
         && VERTEX_AI_PREPARE_ADDON.requiredApis.every((api) => api === 'aiplatform.googleapis.com')
         && enabled('aiplatform.googleapis.com'),
     ]);

@@ -3,6 +3,7 @@ import { turnstileInputGuidance, type TurnstileSpec } from '../domain/spec/turns
 import {
   buildCloudKeylessCredentialGuidance,
   federatedConflictingRuntimeSecretKeys,
+  supportsCloudRuntimeKeylessProvider,
   WORKLOAD_IDENTITY_PROVIDERS,
   workloadIdentityProviderForKey,
   type CloudRuntimeHostingProvider,
@@ -210,7 +211,7 @@ export function missingOutsideKeysMessage(
     const seenProviders = new Set<string>();
     for (const key of keys) {
       const provider = workloadIdentityProviderForKey(key);
-      if (!provider || seenProviders.has(provider)) continue;
+      if (!provider || seenProviders.has(provider) || !supportsCloudRuntimeKeylessProvider(provider, cloudContext.hostingProvider)) continue;
       seenProviders.add(provider);
       keylessHints.push(buildCloudKeylessCredentialGuidance({
         provider,

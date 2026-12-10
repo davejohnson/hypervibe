@@ -218,6 +218,13 @@ type FederatedRuntimeSpecLike = {
   } | undefined>;
 };
 
+export function supportsCloudRuntimeKeylessProvider(
+  provider: WorkloadIdentityProvider,
+  hostingProvider: CloudRuntimeHostingProvider
+): boolean {
+  return provider !== 'gemini' || hostingProvider === 'cloudrun';
+}
+
 /** Non-secret runtime env vars injected into cloud workloads for a federated OpenAI, Anthropic, or Gemini (Vertex AI) credential. */
 export function desiredFederatedRuntimeEnvVars(
   spec: FederatedCredentialDescriptor,
@@ -232,20 +239,12 @@ export function desiredFederatedRuntimeEnvVars(
     };
   }
   if (spec.provider === 'gemini') {
-    const projectId = spec.federation.projectId ?? (hostingProvider === 'cloudrun' ? options?.gcpProjectId : undefined);
+    if (hostingProvider !== 'cloudrun') return {};
+    const projectId = spec.federation.projectId ?? options?.gcpProjectId;
     return {
       GOOGLE_GENAI_USE_VERTEXAI: 'true',
       ...(projectId ? { GOOGLE_CLOUD_PROJECT: projectId } : {}),
       GOOGLE_CLOUD_LOCATION: spec.federation.location,
-      ...(hostingProvider !== 'cloudrun' && spec.federation.workloadIdentityProvider
-        ? { GCP_WORKLOAD_IDENTITY_PROVIDER: spec.federation.workloadIdentityProvider }
-        : {}),
-      ...(hostingProvider !== 'cloudrun' && spec.federation.serviceAccountEmail
-        ? { GCP_SERVICE_ACCOUNT_EMAIL: spec.federation.serviceAccountEmail }
-        : {}),
-      ...(hostingProvider !== 'cloudrun' && spec.federation.audience
-        ? { GCP_WIF_AUDIENCE: spec.federation.audience }
-        : {}),
     };
   }
   const audience = spec.federation.audience
@@ -265,7 +264,7 @@ export function reservedFederatedRuntimeEnvKeys(
   hostingProvider: CloudRuntimeHostingProvider
 ): string[] {
   const keys = Object.keys(desiredFederatedRuntimeEnvVars(spec, hostingProvider));
-  if (spec.provider === 'gemini' && !keys.includes('GOOGLE_CLOUD_PROJECT')) {
+  if (spec.provider === 'gemini' && hostingProvider === 'cloudrun' && !keys.includes('GOOGLE_CLOUD_PROJECT')) {
     keys.push('GOOGLE_CLOUD_PROJECT');
   }
   return keys;
@@ -283,7 +282,7 @@ export function hasGcpNativeFederatedGemini(
     if (!secret || secret.ownership !== 'federated' || secret.provider !== 'gemini') return false;
     if (!secret.environments.includes(environmentName)) return false;
     const targetProject = (secret.federation as GeminiFederationConfig | undefined)?.projectId;
-    return !targetProject || !environmentGcpProjectId || targetProject === environmentGcpProjectId;
+    return !targetProject || (Boolean(environmentGcpProjectId) && targetProject === environmentGcpProjectId);
   });
 }
 
@@ -336,7 +335,7 @@ export function federatedAwsOutboundAudiences(
       ? (secret.federation as OpenAIFederationConfig).audience
       : secret.provider === 'anthropic'
         ? ((secret.federation as AnthropicFederationConfig).audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE)
-        : (secret.federation as GeminiFederationConfig).audience;
+        : undefined;
     if (!audience) continue;
     if (secret.services?.length) {
       for (const service of secret.services) {
@@ -390,60 +389,18 @@ export function buildCloudKeylessCredentialGuidance(params: {
 }): KeylessCredentialGuidance {
   const meta = WORKLOAD_IDENTITY_PROVIDERS[params.provider];
   if (params.provider === 'gemini') {
-    if (params.hostingProvider === 'cloudrun') {
-      const sa = params.gcpServiceAccountEmail ?? '<runtime-service-account-email>';
-      const collectFields = [
-        { name: 'location', variable: 'GOOGLE_CLOUD_LOCATION', required: false, hint: `Vertex AI location (defaults to "${GEMINI_VERTEX_DEFAULT_LOCATION}", or a region like "us-central1")` },
-        { name: 'projectId', variable: 'GOOGLE_CLOUD_PROJECT', required: false, hint: 'Defaults to this Cloud Run environment GCP project ID' },
-      ];
-      const summary = [
-        `Keyless option (recommended for ${params.environmentName}): call Gemini through Vertex AI using Cloud Run's native GCP service account (${sa}) instead of storing a static ${meta.defaultKeyName}.`,
-        'No external OIDC provider is needed: declare secrets.GEMINI_API_KEY with ownership="federated", provider="gemini", environments=["' + params.environmentName + '"], and federation={ location: "global" }.',
-        'Hypervibe enables aiplatform.googleapis.com, grants roles/aiplatform.user to the Cloud Run runtime identity during hv_launch (or hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"), and injects GOOGLE_GENAI_USE_VERTEXAI=true, GOOGLE_CLOUD_PROJECT, and GOOGLE_CLOUD_LOCATION automatically.',
-        'Remove any existing static GEMINI_API_KEY or GOOGLE_API_KEY secret because static keys conflict with Vertex AI ADC.',
-      ].join(' ');
-      return {
-        provider: 'gemini',
-        serviceName: meta.serviceName,
-        keyName: meta.defaultKeyName,
-        setupUrl: meta.setupUrl,
-        docsUrl: meta.docsUrl,
-        issuer: GCP_OIDC_ISSUER,
-        claimsToTrust: [`serviceAccount:${sa} -> roles/aiplatform.user`],
-        collectFields,
-        conflictingSecrets: meta.conflictingSecrets,
-        summary,
-      };
+    if (params.hostingProvider !== 'cloudrun') {
+      throw new Error(`Keyless Gemini (Vertex AI) runtime guidance is only supported on Google Cloud (Cloud Run), not ${params.hostingProvider}.`);
     }
-
-    const isAws = params.hostingProvider === 'aws';
-    const tid = params.azureTenantId ?? '<azure-tenant-id>';
-    const issuer = isAws
-      ? 'AWS native STS Workload Identity Provider (or IAM Outbound web identity federation OIDC issuer)'
-      : (params.azureIssuer ?? `<your-entra-v2-issuer-for-tenant-${tid}>`);
-    const audience = isAws
-      ? '//iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>'
-      : 'api://<entra-app-id>';
-    const claimsToTrust = isAws
-      ? [`AWS task role ARN == "${params.awsRoleArn ?? 'arn:aws:iam::<account-id>:role/hypervibe/app/<prefix>-runtime'}"`]
-      : ['oid / sub == "<managed-identity-object-id>"', `tid == "${tid}"`];
-    const cloudNote = isAws
-      ? 'Create a GCP Workload Identity Pool with an AWS provider (no extra AWS IAM policy needed) or an OIDC provider (set federation.audience and Hypervibe grants sts:GetWebIdentityToken automatically), and grant roles/aiplatform.user on the target GCP project.'
-      : 'Create a GCP Workload Identity Pool OIDC provider trusting your Microsoft Entra tenant with an Entra app registration audience; Container Apps exposes IDENTITY_ENDPOINT + IDENTITY_HEADER and Hypervibe sets AZURE_CLIENT_ID automatically.';
+    const sa = params.gcpServiceAccountEmail ?? '<runtime-service-account-email>';
     const collectFields = [
-      { name: 'projectId', variable: 'GOOGLE_CLOUD_PROJECT', required: true, hint: 'Target GCP project ID with Vertex AI enabled' },
-      { name: 'location', variable: 'GOOGLE_CLOUD_LOCATION', required: false, hint: `Vertex AI location (defaults to "${GEMINI_VERTEX_DEFAULT_LOCATION}")` },
-      { name: 'workloadIdentityProvider', variable: 'GCP_WORKLOAD_IDENTITY_PROVIDER', required: true, hint: 'Full GCP WIF provider resource name (projects/<num>/locations/global/workloadIdentityPools/<pool>/providers/<provider>)' },
-      { name: 'serviceAccountEmail', variable: 'GCP_SERVICE_ACCOUNT_EMAIL', required: false, hint: 'Optional GCP service account email to impersonate (omit for direct WIF)' },
-      ...(!isAws
-        ? [{ name: 'audience', variable: 'GCP_WIF_AUDIENCE', required: true, hint: 'Microsoft Entra app registration ID or api://<app-id>' }]
-        : [{ name: 'audience', variable: 'GCP_WIF_AUDIENCE', required: false, hint: 'Optional OIDC audience (only needed when using AWS outbound OIDC instead of a GCP AWS provider)' }]),
+      { name: 'location', variable: 'GOOGLE_CLOUD_LOCATION', required: false, hint: `Vertex AI location (defaults to "${GEMINI_VERTEX_DEFAULT_LOCATION}", or a region like "us-central1")` },
+      { name: 'projectId', variable: 'GOOGLE_CLOUD_PROJECT', required: false, hint: 'Defaults to this Cloud Run environment GCP project ID' },
     ];
     const summary = [
-      `Keyless option (recommended for ${params.environmentName}): call Gemini through Vertex AI using Google Cloud Workload Identity Federation instead of storing a static ${meta.defaultKeyName}.`,
-      `Open ${meta.setupUrl} with issuer "${issuer}", audience "${audience}", and trust ${claimsToTrust.join('; ')}.`,
-      cloudNote,
-      `Then record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in hv_spec under secrets.GEMINI_API_KEY with ownership="federated", provider="gemini", and environments=["${params.environmentName}"].`,
+      `Keyless option (recommended for ${params.environmentName}): call Gemini through Vertex AI using Cloud Run's native GCP service account (${sa}) instead of storing a static ${meta.defaultKeyName}.`,
+      'No external OIDC provider is needed: declare secrets.GEMINI_API_KEY with ownership="federated", provider="gemini", environments=["' + params.environmentName + '"], and federation={ location: "global" }.',
+      'Hypervibe enables aiplatform.googleapis.com, grants roles/aiplatform.user to the Cloud Run runtime identity during hv_launch (or hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"), and injects GOOGLE_GENAI_USE_VERTEXAI=true, GOOGLE_CLOUD_PROJECT, and GOOGLE_CLOUD_LOCATION automatically.',
       'Remove any existing static GEMINI_API_KEY or GOOGLE_API_KEY secret because static keys conflict with Vertex AI ADC.',
     ].join(' ');
     return {
@@ -452,9 +409,8 @@ export function buildCloudKeylessCredentialGuidance(params: {
       keyName: meta.defaultKeyName,
       setupUrl: meta.setupUrl,
       docsUrl: meta.docsUrl,
-      issuer,
-      audience,
-      claimsToTrust,
+      issuer: GCP_OIDC_ISSUER,
+      claimsToTrust: [`serviceAccount:${sa} -> roles/aiplatform.user`],
       collectFields,
       conflictingSecrets: meta.conflictingSecrets,
       summary,

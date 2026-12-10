@@ -300,10 +300,9 @@ export function vertexAiPreparationBlocker(
   const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
   if (
     record
+    && record.runtimeServiceAccountEmail
     && VERTEX_AI_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
-    && (record.runtimeServiceAccountEmail
-      ? CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role))
-      : CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every((role) => record.requiredRoles.includes(role)))
+    && CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role))
   ) {
     return;
   }

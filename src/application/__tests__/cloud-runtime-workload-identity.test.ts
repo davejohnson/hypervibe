@@ -16,7 +16,6 @@ import {
   ANTHROPIC_WIF_DEFAULT_AUDIENCE,
   ANTHROPIC_WIF_SETUP_URL,
   GCP_OIDC_ISSUER,
-  GEMINI_WIF_SETUP_URL,
   hasGcpNativeFederatedGemini,
   OPENAI_WIF_DEFAULT_AUDIENCE,
   OPENAI_WIF_SETUP_URL,
@@ -658,11 +657,12 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
     });
   });
 
-  describe('keyless Gemini (Vertex AI) across GCP Cloud Run, AWS ECS, and Azure Container Apps', () => {
+  describe('keyless Gemini (Vertex AI) on GCP Cloud Run and honest refusal on AWS/Azure', () => {
     const gcpWifProvider = 'projects/123456789012/locations/global/workloadIdentityPools/cross-cloud/providers/workloads';
 
-    it('auto-wires Cloud Run Vertex AI env vars with zero OIDC provider, checks GCP prepare add-on, and mirrors roles/aiplatform.user to scoped service identities', async () => {
-      const spec = multiCloudSpec({
+    it('auto-wires Cloud Run Vertex AI env vars (including alongside GCS storage), refuses service scoping, enforces runtime SA and prepare exclusivity, and mirrors roles/aiplatform.user for other scoped secrets', async () => {
+      // Cloud Run refuses services scoping on Gemini because roles/aiplatform.user is project-level
+      expect(() => multiCloudSpec({
         GEMINI_API_KEY: {
           ownership: 'federated',
           provider: 'gemini',
@@ -670,11 +670,34 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
           services: ['worker'],
           federation: { location: 'us-central1' },
         },
-      });
-      expect(engineOutsideKeys(spec, 'gcp')).toEqual([]);
+      })).toThrow(/cannot isolate it to named services yet/i);
+
+      const spec = multiCloudSpec(
+        {
+          GEMINI_API_KEY: {
+            ownership: 'federated',
+            provider: 'gemini',
+            environments: ['gcp'],
+            federation: { location: 'us-central1' },
+          },
+          STRIPE_KEY: {
+            principal: 'github:dave',
+            environments: ['gcp'],
+            services: ['worker'],
+          },
+        },
+        {
+          gcp: {
+            hosting: { provider: 'cloudrun', region: 'us-central1' },
+            storage: { files: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: ['web'] } },
+            services: { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } },
+          },
+        }
+      );
+      expect(engineOutsideKeys(spec, 'gcp')).toEqual(['STRIPE_KEY']);
       expect(hasGcpNativeFederatedGemini(spec, 'gcp', 'demo-gcp-proj')).toBe(true);
 
-      // Cross-project Vertex AI does not force local GCP project Vertex AI prepare
+      // Cross-project Vertex AI is never treated as local even when hosting projectId is unknown
       const crossProjectSpec = multiCloudSpec({
         GEMINI_API_KEY: {
           ownership: 'federated',
@@ -684,6 +707,7 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
         },
       });
       expect(hasGcpNativeFederatedGemini(crossProjectSpec, 'gcp', 'demo-gcp-proj')).toBe(false);
+      expect(hasGcpNativeFederatedGemini(crossProjectSpec, 'gcp', undefined)).toBe(false);
 
       // Manual GOOGLE_CLOUD_PROJECT collides even when federation.projectId defaults to the Cloud Run project
       expect(() => multiCloudSpec(
@@ -718,14 +742,18 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
         },
       })).toThrow(/conflict with or override workload identity federation/i);
 
-      // Cloud Run receives GOOGLE_GENAI_USE_VERTEXAI=true, defaulted GOOGLE_CLOUD_PROJECT, and GOOGLE_CLOUD_LOCATION on worker only
+      // Cloud Run + GCS bucket sharing GOOGLE_CLOUD_PROJECT compiles cleanly with zero duplicate env var error
       const input = buildEngineInput(spec, 'gcp', {
         gcpProjectId: 'demo-gcp-proj',
         region: 'us-central1',
         runtimeServiceAccountEmail: 'hv-runtime@demo-gcp-proj.iam.gserviceaccount.com',
         resourceNameFor: (svc) => `demo-gcp-${svc}`,
       });
-      const config = buildCloudRunConfiguration(input);
+      const config = buildCloudRunConfiguration({
+        ...input,
+        runtimeServiceAccountEmail: 'hv-runtime@demo-gcp-proj.iam.gserviceaccount.com',
+        storage: [{ name: 'files', bucketName: 'demo-gcp-proj-files', location: 'us-central1', injectInto: ['web'] }],
+      });
       const cloudrun = config.files['cloudrun.tf.json'] as {
         resource: { google_cloud_run_v2_service: Record<string, { template: Array<{ containers: Array<{ env?: Array<{ name: string; value?: string; value_source?: unknown }> }> }> }> };
       };
@@ -733,13 +761,29 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
         resource: { google_cloud_run_v2_worker_pool: Record<string, { template: Array<{ containers: Array<{ env?: Array<{ name: string; value?: string; value_source?: unknown }> }> }> }> };
       };
       const webEnv = cloudrun.resource.google_cloud_run_v2_service.web!.template[0]!.containers[0]!.env ?? [];
-      expect(webEnv.some((item) => item.name === 'GOOGLE_GENAI_USE_VERTEXAI')).toBe(false);
+      expect(webEnv.filter((item) => item.name === 'GOOGLE_CLOUD_PROJECT')).toEqual([
+        { name: 'GOOGLE_CLOUD_PROJECT', value: 'demo-gcp-proj' },
+      ]);
+      expect(webEnv).toContainEqual({ name: 'GOOGLE_GENAI_USE_VERTEXAI', value: 'true' });
+      expect(webEnv).toContainEqual({ name: 'GOOGLE_CLOUD_LOCATION', value: 'us-central1' });
+      expect(webEnv).toContainEqual({ name: 'OBJECT_STORAGE_PROVIDER', value: 'gcs' });
       const workerEnv = workerpools.resource.google_cloud_run_v2_worker_pool.worker!.template[0]!.containers[0]!.env ?? [];
       expect(workerEnv).toContainEqual({ name: 'GOOGLE_GENAI_USE_VERTEXAI', value: 'true' });
       expect(workerEnv).toContainEqual({ name: 'GOOGLE_CLOUD_PROJECT', value: 'demo-gcp-proj' });
       expect(workerEnv).toContainEqual({ name: 'GOOGLE_CLOUD_LOCATION', value: 'us-central1' });
-      expect(workerEnv.some((item) => item.name === 'GCP_WORKLOAD_IDENTITY_PROVIDER')).toBe(false);
-      expect(workerEnv.some((item) => item.value_source !== undefined)).toBe(false);
+
+      // Cross-project Gemini + GCS bucket on the same service throws on mismatched GOOGLE_CLOUD_PROJECT
+      const crossInput = buildEngineInput(crossProjectSpec, 'gcp', {
+        gcpProjectId: 'demo-gcp-proj',
+        region: 'us-central1',
+        runtimeServiceAccountEmail: 'hv-runtime@demo-gcp-proj.iam.gserviceaccount.com',
+        resourceNameFor: (svc) => `demo-gcp-${svc}`,
+      });
+      expect(() => buildCloudRunConfiguration({
+        ...crossInput,
+        runtimeServiceAccountEmail: 'hv-runtime@demo-gcp-proj.iam.gserviceaccount.com',
+        storage: [{ name: 'files', bucketName: 'demo-gcp-proj-files', location: 'us-central1', injectInto: ['web'] }],
+      })).toThrow(/GOOGLE_CLOUD_PROJECT conflicts with storage files/i);
 
       // GCP Vertex AI prepare add-on enables aiplatform.googleapis.com and grants roles/aiplatform.user to runtime SA only
       const prepConfig = buildGcpPreparationConfiguration({
@@ -765,7 +809,7 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
         }),
       ]);
 
-      // Service-scoped identity mirrors roles/aiplatform.user when runtime holds it
+      // Service-scoped identity for another secret (STRIPE_KEY) mirrors roles/aiplatform.user so environment-wide Gemini keeps working
       expect(gcpScopedServices(spec, 'gcp')).toEqual(['worker']);
       const scopeDescriptor = gcpSecretScopeDescriptor({
         spec,
@@ -789,7 +833,7 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
         })
       );
 
-      // Cloud preparation readiness check & blocker
+      // Cloud preparation readiness check & blocker require runtime SA (never deployer)
       const baseRecord = {
         provider: 'cloudrun',
         version: 'gcp-cloudrun-v2',
@@ -822,7 +866,22 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
       };
       expect(isCloudPreparedForVertexAi({ policies: { cloudPreparation: { cloudrun: preparedWithVertex } } })).toBe(true);
 
-      // Remote project management access check verifies aiplatform.googleapis.com + roles/aiplatform.user
+      // Remote project management access check requires runtime SA (not deployer) to hold roles/aiplatform.user
+      const mockGcpFetch = (memberEmail: string) => async (url: string | URL | Request) => {
+        const text = String(url);
+        if (text.endsWith('/projects/demo-gcp-proj')) {
+          return Response.json({ name: 'projects/123456789012', projectId: 'demo-gcp-proj', state: 'ACTIVE' });
+        }
+        if (text.endsWith(':getIamPolicy')) {
+          return Response.json({
+            bindings: [{ role: 'roles/aiplatform.user', members: [`serviceAccount:${memberEmail}`] }],
+          });
+        }
+        if (text.endsWith('/services/aiplatform.googleapis.com')) {
+          return Response.json({ name: 'projects/123456789012/services/aiplatform.googleapis.com', state: 'ENABLED' });
+        }
+        return new Response('', { status: 404 });
+      };
       const remoteAccess = await readGoogleProjectManagementAccess(
         {
           project: 'demo-gcp-proj',
@@ -833,28 +892,25 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
           queues: false,
           vertexAi: true,
         },
-        async (url) => {
-          const text = String(url);
-          if (text.endsWith('/projects/demo-gcp-proj')) {
-            return Response.json({ name: 'projects/123456789012', projectId: 'demo-gcp-proj', state: 'ACTIVE' });
-          }
-          if (text.endsWith(':getIamPolicy')) {
-            return Response.json({
-              bindings: [{ role: 'roles/aiplatform.user', members: ['serviceAccount:hv-runtime@demo-gcp-proj.iam.gserviceaccount.com'] }],
-            });
-          }
-          if (text.endsWith('/services/aiplatform.googleapis.com')) {
-            return Response.json({ name: 'projects/123456789012/services/aiplatform.googleapis.com', state: 'ENABLED' });
-          }
-          return new Response('', { status: 404 });
-        }
+        mockGcpFetch('hv-runtime@demo-gcp-proj.iam.gserviceaccount.com')
       );
       expect(remoteAccess.vertexAi).toBe(true);
+      const deployerOnly = await readGoogleProjectManagementAccess(
+        {
+          project: 'demo-gcp-proj',
+          deployment: 'hv-deploy@demo-gcp-proj.iam.gserviceaccount.com',
+          token: 'tok',
+          storage: false,
+          queues: false,
+          vertexAi: true,
+        },
+        mockGcpFetch('hv-deploy@demo-gcp-proj.iam.gserviceaccount.com')
+      );
+      expect(deployerOnly.vertexAi).toBe(false);
     });
 
-    it('wires AWS ECS and Azure Container Apps for cross-cloud Gemini (Vertex AI) WIF with proper audience and IAM rules', () => {
-      // AWS native STS WIF (no audience) -> zero sts:GetWebIdentityToken needed
-      const awsNativeSpec = multiCloudSpec({
+    it('honestly refuses keyless Gemini on AWS ECS and Azure Container Apps where standard Google ADC is unavailable', () => {
+      expect(() => multiCloudSpec({
         GEMINI_API_KEY: {
           ownership: 'federated',
           provider: 'gemini',
@@ -863,82 +919,11 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
             projectId: 'demo-vertex-proj',
             location: 'us-central1',
             workloadIdentityProvider: gcpWifProvider,
-            serviceAccountEmail: 'aws-gemini@demo-vertex-proj.iam.gserviceaccount.com',
           },
         },
-      });
-      const awsNativeInput = buildAwsEngineInput(
-        awsNativeSpec,
-        'aws',
-        {
-          connection: { accountId: '123456789012', region: 'us-east-1' },
-          prefix: 'hv-demo-aws',
-          parameterPath: '/hypervibe/env-aws/',
-          environment: { id: 'env-aws', platformBindings: {} },
-          shared: { clusterArn: '', placement: 'app' },
-          database: { name: 'app' },
-        } as Parameters<typeof buildAwsEngineInput>[2],
-        { secretKeys: [], image: '123456789012.dkr.ecr.us-east-1.amazonaws.com/hv-demo-aws:v1' }
-      );
-      const awsNativeConfig = buildAwsConfiguration(awsNativeInput);
-      const awsBase = awsNativeConfig.files['base.tf.json'] as { resource: { aws_iam_role_policy: Record<string, { policy: string }> } };
-      expect(awsBase.resource.aws_iam_role_policy.runtime!.policy).not.toContain('sts:GetWebIdentityToken');
-      const awsNativeJson = JSON.stringify(awsNativeConfig.files);
-      expect(awsNativeJson).toContain('GOOGLE_GENAI_USE_VERTEXAI');
-      expect(awsNativeJson).toContain('GOOGLE_CLOUD_PROJECT');
-      expect(awsNativeJson).toContain('demo-vertex-proj');
-      expect(awsNativeJson).toContain('GOOGLE_CLOUD_LOCATION');
-      expect(awsNativeJson).toContain('us-central1');
-      expect(awsNativeJson).toContain('GCP_WORKLOAD_IDENTITY_PROVIDER');
-      expect(awsNativeJson).toContain(gcpWifProvider);
-      expect(awsNativeJson).toContain('GCP_SERVICE_ACCOUNT_EMAIL');
-      expect(awsNativeJson).toContain('aws-gemini@demo-vertex-proj.iam.gserviceaccount.com');
-      expect(awsNativeJson).not.toContain('GEMINI_API_KEY');
-      expect(awsNativeJson).not.toContain('GOOGLE_API_KEY');
+      })).toThrow(/Google Cloud \(Cloud Run\) and GitHub Actions only/i);
 
-      // AWS OIDC WIF (explicit audience) -> grants scoped sts:GetWebIdentityToken
-      const awsOidcSpec = multiCloudSpec({
-        GEMINI_API_KEY: {
-          ownership: 'federated',
-          provider: 'gemini',
-          environments: ['aws'],
-          federation: {
-            projectId: 'demo-vertex-proj',
-            workloadIdentityProvider: gcpWifProvider,
-            audience: 'https://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/cross-cloud/providers/workloads',
-          },
-        },
-      });
-      const awsOidcConfig = buildAwsConfiguration(buildAwsEngineInput(
-        awsOidcSpec,
-        'aws',
-        {
-          connection: { accountId: '123456789012', region: 'us-east-1' },
-          prefix: 'hv-demo-aws',
-          parameterPath: '/hypervibe/env-aws/',
-          environment: { id: 'env-aws', platformBindings: {} },
-          shared: { clusterArn: '', placement: 'app' },
-          database: { name: 'app' },
-        } as Parameters<typeof buildAwsEngineInput>[2],
-        { secretKeys: [], image: '123456789012.dkr.ecr.us-east-1.amazonaws.com/hv-demo-aws:v1' }
-      ));
-      const awsOidcBase = awsOidcConfig.files['base.tf.json'] as { resource: { aws_iam_role_policy: Record<string, { policy: string }> } };
-      expect(awsOidcBase.resource.aws_iam_role_policy.runtime!.policy).toContain('sts:GetWebIdentityToken');
-
-      // Azure requires Entra audience, projectId, and workloadIdentityProvider
       expect(() => multiCloudSpec({
-        GEMINI_API_KEY: {
-          ownership: 'federated',
-          provider: 'gemini',
-          environments: ['azure'],
-          federation: {
-            projectId: 'demo-vertex-proj',
-            workloadIdentityProvider: gcpWifProvider,
-          },
-        },
-      })).toThrow(/Microsoft Entra app registration/i);
-
-      const azureSpec = multiCloudSpec({
         GEMINI_API_KEY: {
           ownership: 'federated',
           provider: 'gemini',
@@ -950,47 +935,10 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
             audience: 'api://00000000-1111-2222-3333-444444444444',
           },
         },
-      });
-      const azureInput = buildAzureEngineInput(
-        azureSpec,
-        'azure',
-        {
-          connection: {
-            subscriptionId: '33333333-3333-3333-3333-333333333333',
-            tenantId: '22222222-2222-2222-2222-222222222222',
-            resourceGroup: 'hv-demo',
-            location: 'eastus',
-            deployPrincipalId: '44444444-4444-4444-4444-444444444444',
-          },
-          prefix: 'hv-demo-az',
-          shared: {
-            prefix: 'hv-demo',
-            registryId: '/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/hv-demo/providers/Microsoft.ContainerRegistry/registries/hvdemo',
-            registryLoginServer: 'hvdemo.azurecr.io',
-            appsEnvironmentId: '/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/hv-demo/providers/Microsoft.App/managedEnvironments/hvdemo',
-          },
-          vault: {
-            id: '/subscriptions/33333333-3333-3333-3333-333333333333/resourceGroups/hv-demo/providers/Microsoft.KeyVault/vaults/hvdemokv',
-            uri: 'https://hvdemokv.vault.azure.net/',
-          },
-          environment: { id: 'env-az', platformBindings: {} },
-        } as Parameters<typeof buildAzureEngineInput>[2],
-        { secretKeys: [], image: 'hvdemo.azurecr.io/app:v1' }
-      );
-      const azureConfig = buildAzureEnvironmentConfiguration(azureInput);
-      const apps = azureConfig.files['apps.tf.json'] as {
-        resource: { azurerm_container_app: Record<string, { template: Array<{ container: Array<{ env: Array<{ name: string; value?: string; secret_name?: string }> }> }> }> };
-      };
-      const azWebEnv = apps.resource.azurerm_container_app.web!.template[0]!.container[0]!.env;
-      expect(azWebEnv).toContainEqual({ name: 'GOOGLE_GENAI_USE_VERTEXAI', value: 'true' });
-      expect(azWebEnv).toContainEqual({ name: 'GOOGLE_CLOUD_PROJECT', value: 'demo-vertex-proj' });
-      expect(azWebEnv).toContainEqual({ name: 'GOOGLE_CLOUD_LOCATION', value: 'global' });
-      expect(azWebEnv).toContainEqual({ name: 'GCP_WORKLOAD_IDENTITY_PROVIDER', value: gcpWifProvider });
-      expect(azWebEnv).toContainEqual({ name: 'GCP_WIF_AUDIENCE', value: 'api://00000000-1111-2222-3333-444444444444' });
-      expect(azWebEnv.some((item) => item.name === 'AZURE_CLIENT_ID')).toBe(true);
+      })).toThrow(/Google Cloud \(Cloud Run\) and GitHub Actions only/i);
     });
 
-    it('offers keyless Vertex AI guidance for GEMINI_API_KEY and blocks static GOOGLE_API_KEY conflicts', async () => {
+    it('offers keyless Vertex AI guidance on Cloud Run, falls back cleanly on AWS/Azure, and blocks static GOOGLE_API_KEY conflicts', async () => {
       const gcpMsg = missingOutsideKeysMessage('prod', ['GEMINI_API_KEY'], undefined, undefined, {
         hostingProvider: 'cloudrun',
         gcpServiceAccountEmail: 'hv-runtime@my-proj.iam.gserviceaccount.com',
@@ -999,12 +947,13 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
       expect(gcpMsg).toContain('roles/aiplatform.user');
       expect(gcpMsg).toContain('vertexAiAccess="user"');
 
+      // AWS and Azure do not suggest broken keyless Gemini guidance
       const awsMsg = missingOutsideKeysMessage('prod', ['GOOGLE_API_KEY'], undefined, undefined, {
         hostingProvider: 'aws',
         awsRoleArn: 'arn:aws:iam::123456789012:role/hypervibe/app/hv-demo-runtime',
       });
-      expect(awsMsg).toContain(GEMINI_WIF_SETUP_URL);
-      expect(awsMsg).toContain('roles/aiplatform.user');
+      expect(awsMsg).not.toContain('Keyless option');
+      expect(awsMsg).toContain('hv_secrets action="collect"');
 
       const spec = multiCloudSpec({
         GEMINI_API_KEY: {

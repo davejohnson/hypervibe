@@ -520,6 +520,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const sharedDatabaseProblems = sharedDatabaseSpecProblems(params.spec, params.environmentName);
   if (sharedDatabaseProblems.length) return { status: 'blocked', message: sharedDatabaseProblems.join(' ') };
 
+  const hostingProjectId = environmentProjectId ?? await scopedGcpProjectId(params.project);
   // Each access approval applies its saved engine preview; never refresh that
   // preview between the user's approval and application.
   const accessRequests = [
@@ -544,7 +545,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     { id: 'queues' as const, needed: Object.keys(environmentSpec.queues ?? {}).length > 0,
       ready: (project: Project, projectId?: string) => isCloudPreparedForQueues(project, 'cloudrun', projectId), options: { queueAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage Pub/Sub queues and let the app send and receive messages.' },
-    { id: 'vertex-ai' as const, needed: hasGcpNativeFederatedGemini(params.spec, params.environmentName, environmentProjectId),
+    { id: 'vertex-ai' as const, needed: hasGcpNativeFederatedGemini(params.spec, params.environmentName, hostingProjectId),
       ready: isCloudPreparedForVertexAi, options: { vertexAiAccess: 'user' as const },
       description: 'Enable Vertex AI and let this environment’s Cloud Run runtime identity call Gemini models without an API key.' },
   ];

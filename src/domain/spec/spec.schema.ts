@@ -2928,8 +2928,36 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       path: spec.devops ? ['devops', 'ci'] : ['github'],
     });
   }
+  const federatedGitHubOwners = new Map<string, string>();
+  const federatedRuntimeOwners = new Map<string, Array<{ key: string; services?: string[] }>>();
   for (const [key, secret] of Object.entries(spec.secrets)) {
     if (secret.ownership === 'federated') {
+      if (secret.githubActions?.repository) {
+        const ghKey = `${secret.provider}:repository`;
+        const prior = federatedGitHubOwners.get(ghKey);
+        if (prior) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'githubActions', 'repository'],
+            message: `Only one federated ${secret.provider} credential can target GitHub Actions repository scope (already declared by "${prior}").`,
+          });
+        } else {
+          federatedGitHubOwners.set(ghKey, key);
+        }
+      }
+      for (const ghEnv of secret.githubActions?.environments ?? []) {
+        const ghKey = `${secret.provider}:env:${ghEnv}`;
+        const prior = federatedGitHubOwners.get(ghKey);
+        if (prior) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'githubActions', 'environments'],
+            message: `Only one federated ${secret.provider} credential can target GitHub Actions environment "${ghEnv}" (already declared by "${prior}").`,
+          });
+        } else {
+          federatedGitHubOwners.set(ghKey, key);
+        }
+      }
       const seenEnv = new Set<string>();
       for (const environmentName of secret.environments) {
         if (seenEnv.has(environmentName)) continue;
@@ -2943,6 +2971,14 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           });
           continue;
         }
+        if (secret.provider === 'gemini' && environment.hosting.provider !== 'cloudrun') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Keyless Gemini (Vertex AI) credential "${key}" supports Google Cloud (Cloud Run) and GitHub Actions only; "${environmentName}" uses hosting provider "${environment.hosting.provider}", which does not supply Google Application Default Credentials automatically. Use ownership="delegated" instead.`,
+          });
+          continue;
+        }
         if (!SECRET_SERVICE_SCOPE_PROVIDERS.includes(environment.hosting.provider)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
@@ -2952,22 +2988,20 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           continue;
         }
         const hostingProvider = environment.hosting.provider as CloudRuntimeHostingProvider;
-        if (secret.provider === 'gemini' && hostingProvider !== 'cloudrun') {
-          if (!secret.federation.projectId) {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              path: ['secrets', key, 'federation', 'projectId'],
-              message: `Gemini (Vertex AI) federation on ${hostingProvider === 'aws' ? 'AWS' : 'Azure'} ("${environmentName}") requires federation.projectId (your Google Cloud project ID).`,
-            });
-          }
-          if (!secret.federation.workloadIdentityProvider) {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              path: ['secrets', key, 'federation', 'workloadIdentityProvider'],
-              message: `Gemini (Vertex AI) federation on ${hostingProvider === 'aws' ? 'AWS' : 'Azure'} ("${environmentName}") requires federation.workloadIdentityProvider.`,
-            });
-          }
+        const runtimeOwnerKey = `${secret.provider}:${environmentName}`;
+        const priorOwners = federatedRuntimeOwners.get(runtimeOwnerKey) ?? [];
+        const overlapping = priorOwners.find((prior) =>
+          !prior.services || !secret.services || prior.services.some((svc) => secret.services!.includes(svc))
+        );
+        if (overlapping) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Only one federated ${secret.provider} credential can target the same service in "${environmentName}" (conflicts with "${overlapping.key}").`,
+          });
         }
+        priorOwners.push({ key, ...(secret.services ? { services: secret.services } : {}) });
+        federatedRuntimeOwners.set(runtimeOwnerKey, priorOwners);
         if (hostingProvider === 'azure') {
           if (secret.provider === 'anthropic' && !secret.federation.audience) {
             ctx.addIssue({
@@ -2983,15 +3017,15 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
               message: `OpenAI workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra Application ID URI (for example api://<app-id>), not ${OPENAI_WIF_DEFAULT_AUDIENCE}.`,
             });
           }
-          if (secret.provider === 'gemini' && !secret.federation.audience) {
-            ctx.addIssue({
-              code: z.ZodIssueCode.custom,
-              path: ['secrets', key, 'federation', 'audience'],
-              message: `Gemini (Vertex AI) workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra app registration ID or api://<app-id>.`,
-            });
-          }
         }
         if (secret.services) {
+          if (secret.provider === 'gemini' && environment.hosting.provider === 'cloudrun') {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'services'],
+              message: `Gemini (Vertex AI) on Cloud Run ("${environmentName}") uses project-level roles/aiplatform.user on the environment runtime identity, so Hypervibe cannot isolate it to named services yet. Remove "services" or run that service in its own environment.`,
+            });
+          }
           for (const serviceName of secret.services) {
             if (!Object.hasOwn(environment.services, serviceName)) {
               ctx.addIssue({

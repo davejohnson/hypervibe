@@ -668,8 +668,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && queueAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'queueAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (requestedAction === 'prepare' && vertexAiAccess && provider !== 'cloudrun') {
-        return commandError('VALIDATION', 'vertexAiAccess is supported only when preparing the shared cloudrun connection.');
+      if (vertexAiAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || migrationAccess || secretScopeAccess)) {
+        return commandError('VALIDATION', 'Review Vertex AI access separately with action="prepare" and provider="cloudrun".');
       }
       if (requestedAction === 'prepare' && queueAccess === 'remove' && (gcsAccess || memorystoreAccess || vertexAiAccess)) {
         return commandError(

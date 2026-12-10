@@ -248,6 +248,12 @@ export async function runCloudPrepare(params: {
   if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || params.migrationAccess)) {
     return { success: false, error: 'Review project billing warning access as a separate setup operation.' };
   }
+  if (vertexAiAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || params.migrationAccess)) {
+    return { success: false, error: 'Review Vertex AI access as a separate setup operation.' };
+  }
+  if (vertexAiAccess && !resolved.runtimeServiceAccountEmail) {
+    return { success: false, error: 'Vertex AI access requires a separate Cloud Run runtime identity so deployment credentials never receive model-calling permissions. Re-run GCP bootstrap first.' };
+  }
   const member = `serviceAccount:${resolved.deployServiceAccountEmail}`;
   const runtimeMember = resolved.runtimeServiceAccountEmail
     ? `serviceAccount:${resolved.runtimeServiceAccountEmail}`
@@ -292,7 +298,6 @@ export async function runCloudPrepare(params: {
       : []),
     ...(basePreparation ? CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES : []),
     ...(queueAddon?.requiredRoles ?? []),
-    ...(vertexAiAccess === 'user' && !resolved.runtimeServiceAccountEmail ? CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES : []),
     ...(gcsAddon?.requiredRoles ?? []),
     ...(memorystoreAddon?.requiredRoles ?? []),
     ...(workerAddon?.requiredRoles ?? []),
