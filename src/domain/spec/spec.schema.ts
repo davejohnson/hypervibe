@@ -1741,6 +1741,18 @@ export const emailSpecSchema = z.object({
     }
     seenAliases.add(normalized);
   }
+  const seenForwardingAliases = new Set<string>();
+  for (const alias of Object.keys(email.forwarding?.aliases ?? {})) {
+    const normalized = alias.toLowerCase();
+    if (seenForwardingAliases.has(normalized)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `forwarding email alias "${alias}" is declared more than once`,
+        path: ['forwarding', 'aliases', alias],
+      });
+    }
+    seenForwardingAliases.add(normalized);
+  }
 });
 
 export const EMAIL_MANAGED_ENV_KEYS = [

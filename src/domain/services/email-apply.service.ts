@@ -23,20 +23,12 @@ import {
   EMAIL_OPERATIONS,
   deliveryEventsUrl,
   emailAuthorizationConfigHash,
-  emailConfigHash,
   emailDeliveryEventsConfigHash,
   emailInboundConfigHash,
   emailRuntimeConfigHash,
   emailRuntimeKeysForService,
   type SendGridInboundParseRoute,
 } from './email-plan.service.js';
-import {
-  catchAllPayload,
-  forwardedTo,
-  resolveCloudflareEmailContext,
-  routingRuleForAddress,
-  rulePayload,
-} from './email-routing.service.js';
 import { removeHostingEnvVars, syncHostingEnvVars } from './hosting-env.service.js';
 import { getProjectScopeHints } from './project-scope.js';
 
@@ -85,31 +77,6 @@ function updateEmailBinding(
       [key]: value,
     },
   });
-}
-
-function updateForwardingBinding(
-  environment: Environment,
-  key: string,
-  value: Record<string, unknown>
-): Environment | null {
-  const latest = environmentRepo.findById(environment.id) ?? environment;
-  const forwarding = asRecord(currentEmailBindings(latest).forwarding) ?? {};
-  return updateEmailBinding(latest, 'forwarding', { ...forwarding, [key]: value });
-}
-
-function updateForwardingMapBinding(
-  environment: Environment,
-  mapKey: 'aliases' | 'destinations',
-  itemKey: string,
-  value?: Record<string, unknown>
-): Environment | null {
-  const latest = environmentRepo.findById(environment.id) ?? environment;
-  const forwarding = asRecord(currentEmailBindings(latest).forwarding) ?? {};
-  const current = asRecord(forwarding[mapKey]) ?? {};
-  const next = { ...current };
-  if (value) next[itemKey] = value;
-  else delete next[itemKey];
-  return updateEmailBinding(latest, 'forwarding', { ...forwarding, [mapKey]: next });
 }
 
 function verifiedSendGridAdapter(project: Project, environmentSpec: EnvironmentSpec):
@@ -670,206 +637,13 @@ async function applyDeliveryEvents(params: {
   return { success: true, message: `Configured SendGrid delivery events at ${expectedUrl}`, data: { url: expectedUrl, events: desired.events } };
 }
 
-function forwardingDomain(environmentSpec: EnvironmentSpec): string | undefined {
-  return environmentSpec.domain && environmentSpec.email.forwarding
-    ? normalizeDomainName(environmentSpec.domain)
-    : undefined;
-}
-
-function forwardingAliasDestination(environmentSpec: EnvironmentSpec, alias: string): string | undefined {
-  const domain = forwardingDomain(environmentSpec);
-  if (!domain) return undefined;
-  const entry = Object.entries(environmentSpec.email.forwarding!.aliases)
-    .find(([local]) => `${local.toLowerCase()}@${domain}` === alias);
-  return entry?.[1].toLowerCase();
-}
-
-async function applyForwardingDns(_params: {
-  environment: Environment;
-  environmentSpec: EnvironmentSpec;
-  action: PlanAction;
-}): Promise<ActionResult> {
-  return { success: false, status: 'blocked', message: 'Email Routing DNS requires an infrastructure engine capability',
-    error: 'Automatic Email Routing DNS activation is unavailable until its exact provider records can be included in a reviewed engine plan. Existing routing and bindings were preserved.' };
-}
-
-async function applyForwardingDestination(params: {
-  environment: Environment;
-  environmentSpec: EnvironmentSpec;
-  action: PlanAction;
-}): Promise<ActionResult> {
-  const metadata = asRecord(params.action.metadata);
-  const domain = forwardingDomain(params.environmentSpec);
-  const destination = stringValue(metadata, 'destination')?.toLowerCase();
-  const desiredDestinations = new Set([
-    ...Object.values(params.environmentSpec.email.forwarding?.aliases ?? {}).map((value) => value.toLowerCase()),
-    ...(params.environmentSpec.email.forwarding?.catchAll.action === 'forward'
-      ? [params.environmentSpec.email.forwarding.catchAll.destination.toLowerCase()]
-      : []),
-  ]);
-  if (
-    !domain
-    || !destination
-    || !desiredDestinations.has(destination)
-    || params.action.resource.provider !== 'cloudflare'
-    || params.action.resource.name !== destination
-    || stringValue(metadata, 'domain') !== domain
-  ) return staleAction('Forwarding destination changed.');
-  const context = await resolveCloudflareEmailContext(domain);
-  if ('error' in context) return { success: false, status: 'blocked', message: 'Cloudflare email context unavailable', error: context.error };
-  const matches = (await context.adapter.listEmailRoutingAddresses(context.accountId))
-    .filter((candidate) => candidate.email.toLowerCase() === destination);
-  if (matches.length > 1) {
-    return { success: false, status: 'blocked', message: `Multiple Cloudflare destinations match ${destination}`, error: 'Resolve duplicate provider identities before applying.' };
-  }
-  const operation = stringValue(metadata, 'operation');
-  let live = matches[0];
-  if (operation === EMAIL_OPERATIONS.forwardingDestinationAdopt) {
-    if (!live || live.id !== stringValue(metadata, 'candidateExternalId')) {
-      return staleAction('The reviewed forwarding destination adoption candidate changed.');
-    }
-  } else if (!live) {
-    live = await context.adapter.createEmailRoutingAddress(context.accountId, destination);
-  }
-  updateForwardingMapBinding(params.environment, 'destinations', destination, {
-    externalId: live.id,
-    verified: Boolean(live.verified),
-    updatedAt: new Date().toISOString(),
-  });
-  if (!live.verified) {
-    return {
-      success: false,
-      status: 'pending',
-      message: `Cloudflare sent destination verification to ${destination}`,
-      data: { destination, verificationRequired: true },
-    };
-  }
-  return { success: true, message: `Forwarding destination ${destination} is verified`, data: { destination } };
-}
-
-async function applyForwardingRule(params: {
-  environment: Environment;
-  environmentSpec: EnvironmentSpec;
-  action: PlanAction;
-}): Promise<ActionResult> {
-  const metadata = asRecord(params.action.metadata);
-  const domain = forwardingDomain(params.environmentSpec);
-  const alias = stringValue(metadata, 'alias')?.toLowerCase();
-  const operation = stringValue(metadata, 'operation');
-  const context = domain ? await resolveCloudflareEmailContext(domain) : { error: 'Email forwarding is no longer declared.' };
-  if ('error' in context) return staleAction(context.error);
-  if (
-    !alias
-    || params.action.resource.provider !== 'cloudflare'
-    || params.action.resource.name !== alias
-    || stringValue(metadata, 'domain') !== domain
-  ) return staleAction('Forwarding rule identity changed.');
-
-  const rules = await context.adapter.listEmailRoutingRules(context.zone.id);
-  const matches = rules.filter((rule) => routingRuleForAddress(rule, alias));
-  if (matches.length > 1) {
-    return { success: false, status: 'blocked', message: `Multiple Cloudflare forwarding rules match ${alias}`, error: 'Resolve duplicate provider identities before applying.' };
-  }
-  if (operation === EMAIL_OPERATIONS.forwardingRuleDestroy) {
-    const externalId = stringValue(metadata, 'externalId');
-    if (!externalId) return staleAction('Forwarding rule deletion identity is missing.');
-    const bound = asRecord(asRecord(asRecord(currentEmailBindings(params.environment).forwarding)?.aliases)?.[alias]);
-    if (stringValue(bound, 'externalId') !== externalId || forwardingAliasDestination(params.environmentSpec, alias)) {
-      return staleAction('Forwarding rule deletion authority changed.');
-    }
-    const byId = rules.find((rule) => rule.id === externalId);
-    if (byId) await context.adapter.deleteEmailRoutingRule(context.zone.id, externalId);
-    const remains = (await context.adapter.listEmailRoutingRules(context.zone.id)).some((rule) => rule.id === externalId);
-    if (remains) return { success: false, message: `Cloudflare did not delete forwarding rule ${alias}`, error: 'Provider read-back still contains the rule.' };
-    updateForwardingMapBinding(params.environment, 'aliases', alias);
-    return { success: true, message: `Deleted forwarding rule ${alias}`, data: { alias } };
-  }
-
-  const destination = forwardingAliasDestination(params.environmentSpec, alias);
-  if (
-    !destination
-    || stringValue(metadata, 'destination') !== destination
-    || stringValue(metadata, 'configHash') !== emailConfigHash({ alias, destination })
-  ) return staleAction('Forwarding rule destination changed.');
-  const destinationMatches = (await context.adapter.listEmailRoutingAddresses(context.accountId))
-    .filter((candidate) => candidate.email.toLowerCase() === destination);
-  if (destinationMatches.length !== 1 || !destinationMatches[0].verified) {
-    return { success: false, status: 'pending', message: `Forwarding destination ${destination} is not verified`, error: 'Accept the Cloudflare verification email, then re-run hv_plan.' };
-  }
-  let rule = matches[0];
-  if (operation === EMAIL_OPERATIONS.forwardingRuleAdopt) {
-    if (!rule || rule.id !== stringValue(metadata, 'candidateExternalId')) {
-      return staleAction('The reviewed forwarding rule adoption candidate changed.');
-    }
-  } else {
-    const payload = rulePayload(alias, destination);
-    rule = rule
-      ? await context.adapter.updateEmailRoutingRule(context.zone.id, rule.id, payload)
-      : await context.adapter.createEmailRoutingRule(context.zone.id, payload);
-  }
-  const verified = (await context.adapter.listEmailRoutingRules(context.zone.id))
-    .find((candidate) => candidate.id === rule.id);
-  if (!verified || !verified.enabled || forwardedTo(verified).map((value) => value.toLowerCase()).join() !== destination) {
-    return { success: false, message: `Cloudflare did not verify forwarding rule ${alias}`, error: 'Provider read-back differs from the reviewed destination.' };
-  }
-  updateForwardingMapBinding(params.environment, 'aliases', alias, {
-    externalId: rule.id,
-    destination,
-    configHash: emailConfigHash({ alias, destination }),
-    updatedAt: new Date().toISOString(),
-  });
-  return { success: true, message: `Configured ${alias} -> ${destination}`, data: { alias, destination } };
-}
-
-async function applyForwardingCatchAll(params: {
-  environment: Environment;
-  environmentSpec: EnvironmentSpec;
-  action: PlanAction;
-}): Promise<ActionResult> {
-  const metadata = asRecord(params.action.metadata);
-  const domain = forwardingDomain(params.environmentSpec);
-  const desired = params.environmentSpec.email.forwarding?.catchAll;
-  if (
-    !domain
-    || !desired
-    || params.action.resource.provider !== 'cloudflare'
-    || params.action.resource.name !== `${domain}:catch-all`
-    || stringValue(metadata, 'domain') !== domain
-    || stringValue(metadata, 'action') !== desired.action
-    || stringValue(metadata, 'configHash') !== emailConfigHash(desired)
-    || (desired.action === 'forward' && stringValue(metadata, 'destination') !== desired.destination.toLowerCase())
-  ) return staleAction('Forwarding catch-all settings changed.');
-  const context = await resolveCloudflareEmailContext(domain);
-  if ('error' in context) return { success: false, status: 'blocked', message: 'Cloudflare email context unavailable', error: context.error };
-  const destination = desired.action === 'forward' ? desired.destination.toLowerCase() : undefined;
-  if (destination) {
-    const matches = (await context.adapter.listEmailRoutingAddresses(context.accountId))
-      .filter((candidate) => candidate.email.toLowerCase() === destination);
-    if (matches.length !== 1 || !matches[0].verified) {
-      return { success: false, status: 'pending', message: `Catch-all destination ${destination} is not verified`, error: 'Accept the Cloudflare verification email, then re-run hv_plan.' };
-    }
-  }
-  const operation = stringValue(metadata, 'operation');
-  let rule = await context.adapter.getEmailRoutingCatchAll(context.zone.id);
-  const matches = desired.action === 'drop'
-    ? rule.enabled && rule.actions.length === 1 && rule.actions[0].type === 'drop'
-    : rule.enabled && forwardedTo(rule).map((value) => value.toLowerCase()).join() === destination;
-  if (operation === EMAIL_OPERATIONS.forwardingCatchAllAdopt) {
-    if (!matches) return staleAction('The reviewed catch-all adoption candidate changed.');
-  } else {
-    rule = await context.adapter.updateEmailRoutingCatchAll(
-      context.zone.id,
-      catchAllPayload(desired.action, destination, true)
-    );
-  }
-  updateForwardingBinding(params.environment, 'catchAll', {
-    externalId: rule.id,
-    configHash: emailConfigHash(desired),
-    action: desired.action,
-    ...(destination ? { destination } : {}),
-    updatedAt: new Date().toISOString(),
-  });
-  return { success: true, message: `Configured ${domain} catch-all to ${desired.action}`, data: { domain, action: desired.action, ...(destination ? { destination } : {}) } };
+async function applyForwardingEngineRequired(): Promise<ActionResult> {
+  return {
+    success: false,
+    status: 'blocked',
+    message: 'Cloudflare Email Routing uses OpenTofu',
+    error: 'Direct Cloudflare Email Routing API writes are retired. Run hv_plan scope="email-routing" (or hv_plan) to review and apply Email Routing through OpenTofu.',
+  };
 }
 
 async function applyVerification(params: {
@@ -966,17 +740,14 @@ export async function applyEmailAction(params: {
       return applyDeliveryEvents({ ...params, environment });
     case EMAIL_OPERATIONS.forwardingDnsEnsure:
     case EMAIL_OPERATIONS.forwardingDnsAdopt:
-      return applyForwardingDns({ ...params, environment });
     case EMAIL_OPERATIONS.forwardingDestinationEnsure:
     case EMAIL_OPERATIONS.forwardingDestinationAdopt:
-      return applyForwardingDestination({ ...params, environment });
     case EMAIL_OPERATIONS.forwardingRuleEnsure:
     case EMAIL_OPERATIONS.forwardingRuleAdopt:
     case EMAIL_OPERATIONS.forwardingRuleDestroy:
-      return applyForwardingRule({ ...params, environment });
     case EMAIL_OPERATIONS.forwardingCatchAllEnsure:
     case EMAIL_OPERATIONS.forwardingCatchAllAdopt:
-      return applyForwardingCatchAll({ ...params, environment });
+      return applyForwardingEngineRequired();
     case EMAIL_OPERATIONS.authorizationVerify:
       return applyVerification({ ...params, environment });
     default:

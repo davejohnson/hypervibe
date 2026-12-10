@@ -135,8 +135,9 @@ DNS selection is independent of hosting. The four existing-zone DNS backends
 have ordinary CI configuration checks with their actual pinned providers; their
 installed live lifecycle remains unverified. See the
 [DNS evidence record](docs/development/provider-evidence.md#existing-zone-dns-evidence)
-for the precise coverage. Historical direct DNS adapter methods are not invoked
-by managed domain or email record workflows; writes use saved engine plans.
+for the precise coverage. Direct DNS and Email Routing write methods have been
+removed from the Cloudflare adapter; all DNS and Email Routing writes use saved
+OpenTofu engine plans.
 
 ## Engine Runtime And Installation
 

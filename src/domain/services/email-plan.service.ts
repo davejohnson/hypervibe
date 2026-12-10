@@ -23,6 +23,7 @@ import {
 import { findCloudflareZone, getCloudflareAdapterFromHints } from './cloudflare-ops.service.js';
 import { cloudflareScopeHintsForDomain, normalizeDomainName } from './domain-scope.js';
 import { getProjectScopeHints } from './project-scope.js';
+import { hasSendGridEmail } from './infrastructure-engine-selection.js';
 import { getSendGridAdapter } from './sendgrid-ops.service.js';
 import {
   forwardedTo,
@@ -228,12 +229,13 @@ export async function resolveEmailIntegrationState(params: {
   runtimeValues?: Record<string, string>;
 }): Promise<EmailIntegrationState> {
   const { project, environmentSpec } = params;
-  const wantsDomain = Boolean(environmentSpec.domain);
-  const wantsSender = Boolean(!environmentSpec.domain && environmentSpec.email.sender);
+  const wantsSendGrid = hasSendGridEmail(environmentSpec.email);
+  const wantsDomain = Boolean(wantsSendGrid && environmentSpec.domain);
+  const wantsSender = Boolean(wantsSendGrid && !environmentSpec.domain && environmentSpec.email.sender);
   const wantsInbound = Boolean(environmentSpec.email.inbound);
   const wantsDeliveryEvents = Boolean(environmentSpec.email.deliveryEvents);
   const wantsForwarding = Boolean(environmentSpec.email.forwarding && environmentSpec.domain);
-  const wantsDns = Boolean(environmentSpec.domain);
+  const wantsDns = Boolean(wantsSendGrid && environmentSpec.domain);
   const warnings: string[] = [];
 
   let domainAuthentications: EmailIntegrationState['domainAuthentications'] = known();
@@ -251,13 +253,13 @@ export async function resolveEmailIntegrationState(params: {
     ...(environmentSpec.domain ? [environmentSpec.domain] : []),
     ...getProjectScopeHints(project),
   ];
-  const sendgrid = getSendGridAdapter(scopeHints);
-  if ('error' in sendgrid) {
+  const sendgrid = wantsSendGrid ? getSendGridAdapter(scopeHints) : null;
+  if (sendgrid && 'error' in sendgrid) {
     if (wantsDomain) domainAuthentications = unknown(sendgrid.error);
     if (wantsSender) verifiedSenders = unknown(sendgrid.error);
     if (wantsInbound) inboundRoutes = unknown(sendgrid.error);
     if (wantsDeliveryEvents) deliveryEvents = unknown(sendgrid.error);
-  } else {
+  } else if (sendgrid) {
     if (wantsDomain) {
       try {
         domainAuthentications = known(await sendgrid.adapter.listDomainAuthentications());
@@ -996,8 +998,9 @@ export async function planEmail(params: {
     },
   });
 
+  const wantsSendGrid = hasSendGridEmail(environmentSpec.email);
   let authorizationAction: PlanAction | undefined;
-  if (environmentSpec.domain) {
+  if (wantsSendGrid && environmentSpec.domain) {
     const domain = normalizeDomainName(environmentSpec.domain);
     const authorizationBinding = asRecord(bindings.authorization);
     const configHash = emailAuthorizationConfigHash(environmentSpec)!;
@@ -1131,7 +1134,7 @@ export async function planEmail(params: {
   }
 
   let dnsAction: PlanAction | undefined;
-  if (environmentSpec.domain) {
+  if (wantsSendGrid && environmentSpec.domain) {
     const domain = normalizeDomainName(environmentSpec.domain);
     const dnsBinding = asRecord(bindings.dns);
     const configHash = emailDnsConfigHash(environmentSpec)!;
@@ -1299,7 +1302,7 @@ export async function planEmail(params: {
   if (!inboundAction || inboundAction.type === 'noop' || inboundAction.metadata?.blockedReason) actions.push(...inboundSigning.actions);
   actions.push(...planForwarding({ environmentSpec, state, bindings }));
 
-  if (environmentSpec.domain) {
+  if (wantsSendGrid && environmentSpec.domain) {
     const domain = normalizeDomainName(environmentSpec.domain);
     const matches = state.domainAuthentications.status === 'known'
       ? state.domainAuthentications.items.filter((auth) => normalizeDomainName(auth.domain) === domain)

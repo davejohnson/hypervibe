@@ -52,30 +52,3 @@ export function forwardedTo(rule: CloudflareEmailRoutingRule): string[] {
     .filter((action) => action.type === 'forward')
     .flatMap((action) => action.value ?? []);
 }
-
-export function rulePayload(address: string, forwardTo: string) {
-  return {
-    name: `Forward ${address} to ${forwardTo}`,
-    enabled: true,
-    matchers: [{
-      type: 'literal' as const,
-      field: 'to' as const,
-      value: address,
-    }],
-    actions: [{
-      type: 'forward' as const,
-      value: [forwardTo],
-    }],
-  };
-}
-
-export function catchAllPayload(action: 'drop' | 'forward', forwardTo: string | undefined, enabled: boolean) {
-  return {
-    name: action === 'forward' && forwardTo ? `Catch-all forward to ${forwardTo}` : 'Catch-all drop',
-    enabled,
-    matchers: [{ type: 'all' as const }],
-    actions: action === 'forward'
-      ? [{ type: 'forward' as const, value: [forwardTo!] }]
-      : [{ type: 'drop' as const }],
-  };
-}

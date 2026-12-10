@@ -21,6 +21,12 @@ export function azureProjectEnvironments(spec: ProjectSpec): string[] {
 const present = (value: unknown): boolean => value !== undefined && value !== null
   && !(typeof value === 'object' && Object.keys(value as object).length === 0);
 
+/** SendGrid email features (anything beyond Cloudflare Email Routing forwarding). */
+export function hasSendGridEmail(email: EnvironmentSpec['email'] | undefined): boolean {
+  if (!email?.enabled) return false;
+  return Boolean(email.sender || email.inbound || email.deliveryEvents || !email.forwarding);
+}
+
 /**
  * Capabilities no OpenTofu engine builds yet. Every cloud refuses them the same way,
  * so declared intent is never silently dropped from a plan. A cloud adds only its own
@@ -35,7 +41,7 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
     ['domainRecreateRevision', environment.domainRecreateRevision],
     ['domainRegistration', environment.hosting.provider === 'cloudrun' ? undefined : environment.domainRegistration], ['webhooks', environment.webhooks], ['ios', environment.ios],
     ['backups', environment.backups?.mode === 'daily' ? environment.backups : undefined],
-    ['email', environment.email?.enabled ? environment.email : undefined],
+    ['email', hasSendGridEmail(environment.email) ? environment.email : undefined],
     ['deploy.trigger="native"', environment.deploy?.trigger === 'native' ? environment.deploy : undefined],
     ['deploy.promoteFrom', environment.deploy?.promoteFrom], ['deploy.promotionTests', environment.deploy?.promotionTests],
   ];

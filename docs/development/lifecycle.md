@@ -305,11 +305,16 @@ A seed consuming new integration configuration waits for those actions and the
 verified exact-source application release.
 
 Email separates runtime metadata, sender authorization, DNS, inbound routes,
-delivery events and forwarding into explicit action authorities. Preserve an
+delivery events and forwarding into explicit action authorities. Cloudflare
+Email Routing (`email.forwarding`) uses its own encrypted OpenTofu state
+partition per environment (`hv_plan scope="email-routing"`), backed by the
+pinned Cloudflare provider for DNS activation, destination addresses, alias
+rules and catch-all. DNS activation and shared account-wide destinations carry
+`prevent_destroy` and are not implicitly deleted; removed alias rules are
+destroyed through OpenTofu after import/adoption. Preserve an
 accepted inbound callback when its domain, service and path are unchanged and
 exact attachment evidence remains valid. Unknown attachment or signing evidence
-blocks route changes. Shared forwarding destinations are not implicitly deleted,
-and an account-level delivery-event webhook has only one environment owner.
+blocks route changes, and an account-level delivery-event webhook has only one environment owner.
 External sender verification remains pending until observed complete. Follow
 [sender readiness](../email-sender-readiness.md),
 [delivery-event signing](../sendgrid-webhook-signing.md) and

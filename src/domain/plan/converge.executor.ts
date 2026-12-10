@@ -1,6 +1,7 @@
 import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { turnstileAction } from './turnstile.contract.js';
+import { emailRoutingAction } from './email-routing.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
@@ -252,6 +253,7 @@ export const planRunDocumentSchema = z.object({
     'recaptcha-install',
     'turnstile',
     'turnstile-install',
+    'email-routing',
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
@@ -356,6 +358,21 @@ export const planRunDocumentSchema = z.object({
       ctx.addIssue({ code: 'custom', message: 'A Turnstile plan requires one exact environment operation and its private review.' });
     }
     return;
+  }
+  if (document.scope === 'email-routing') {
+    const action = emailRoutingAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'emailRoutingEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.emailRoutingEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)) {
+      ctx.addIssue({ code: 'custom', message: 'An Email Routing plan requires one exact domain operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('email-routing:') || action.metadata?.operation === 'cloudflareEmailRouting') || document.emailRoutingEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped Email Routing plan can manage Cloudflare Email Routing.' });
   }
   if (document.actions.some(action => action.id.startsWith('turnstile:') || action.metadata?.operation === 'cloudflareTurnstile') || document.turnstileEncrypted !== undefined) {
     ctx.addIssue({ code: 'custom', message: 'Only a scoped Turnstile plan can manage a Cloudflare widget.' });

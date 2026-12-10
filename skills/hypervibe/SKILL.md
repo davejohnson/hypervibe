@@ -495,9 +495,13 @@ Sender, domain and webhook writes remain live-unverified.
 Defaults are public DNS, required HTTPS, proxy off and no wildcards; preserve
 existing DNSSEC and CAA policy. Required security settings block when evidence
 is missing or unsatisfied. Zone creation, DNSSEC/registrar changes, automatic CAA
-policy edits, private DNS and wildcard workflows are unavailable. Cloudflare
-Email Routing automatic DNS activation and unsupported Cloud Run email remain
-blocked. A pending certificate is not a completed deployment.
+policy edits, private DNS and wildcard workflows are unavailable. For declared
+Cloudflare Email Routing (`email.forwarding`), use `hv_plan scope="email-routing"`
+to manage DNS activation, destinations, alias rules and catch-all through
+OpenTofu (accepting Cloudflare's verification email for any new destination
+before planning rules; offline pinned-provider coverage only, live unverified).
+SendGrid email on Google Cloud, AWS and Azure remains blocked. A pending
+certificate is not a completed deployment.
 
 All four DNS backends have pinned-provider configuration and local lifecycle
 coverage. Their installed live apply, propagation and teardown remain unverified;
