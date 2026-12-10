@@ -184,7 +184,9 @@ function planChangeRows(entries: ReturnType<typeof reviewedPlanActions>, lightTo
       for (const file of action.repositoryFiles ?? []) {
         lines.push(`   ${file.path} · ${file.comments.join(' ') || 'Review the changes in the pull request.'}`);
       }
-      const displayReason = reason ? stripInternalEngineClause(reason) : undefined;
+      const displayReason = reason && action.type !== 'destroy' && action.type !== 'replace'
+        ? stripInternalEngineClause(reason)
+        : reason;
       if (displayReason && !effect?.includes(displayReason) && !more?.includes(displayReason)) lines.push('   ' + displayReason);
     } else {
       // Preserve known facts for unfamiliar command versions without interpreting a new operation or diff.
@@ -994,13 +996,19 @@ const PRESENTERS: Record<string, (data: DataRecord, envelope: CommandEnvelope) =
   hv_logs: logsPresentation,
 };
 
+function formatWarningForDisplay(warning: string): string {
+  return warning
+    .replace(/^Infrastructure is planned by OpenTofu\.\s*/, '')
+    .replace(/^DNS changes use the saved OpenTofu (plans?)\./, 'DNS changes use the saved $1.');
+}
+
 function renderPresentation(presentation: CommandPresentation, envelope: CommandEnvelope): string {
   const lines = [formatHypervibeHeader(presentation.icon, presentation.title)];
   if (presentation.context) lines.push(presentation.context);
   if (presentation.summary) lines.push('', presentation.summary);
   const review = record(envelope.data) ?? record(envelope.error?.details);
   const reviewUrl = stringValue(review?.reviewUrl);
-  const reportPath = stringValue(review?.htmlPath);
+  const reportPath = stringValue(review?.htmlPath) ?? stringValue(record(review?.grants)?.htmlPath);
   if (reviewUrl) lines.push('', stringValue(review?.reviewStatus) ?? 'Open review', reviewUrl);
   else if (reportPath) lines.push('', 'Open the plan in a browser', clickableReportLink(reportPath));
 
@@ -1009,7 +1017,10 @@ function renderPresentation(presentation: CommandPresentation, envelope: Command
     lines.push('', section.title ?? '', '─'.repeat(48), ...section.lines);
   }
 
-  lines.push(...formatCommandGuidanceLines(envelope));
+  const displayEnvelope = envelope.warnings?.length
+    ? { ...envelope, warnings: envelope.warnings.map(formatWarningForDisplay).filter(Boolean) }
+    : envelope;
+  lines.push(...formatCommandGuidanceLines(displayEnvelope));
   return lines.join('\n');
 }
 
