@@ -644,3 +644,42 @@ it('renders unknown deployment evidence as unknown even when HTTP succeeds, and 
   const worker = formatCommandResult('hv_health', commandSuccess({ service: 'worker', httpCheck: 'not-applicable', deploymentHealth: { state: 'healthy' } }));
   expect(worker).toContain('HTTP check not applicable'); expect(worker).toContain('· HEALTHY');
 });
+
+it('renders local plan report paths as clickable file:// URLs (#1228)', () => {
+  const htmlPath = '/Users/dave/.hypervibe/reports/3a9ee055-6253-4bb5-9791-db817e953a3a.html';
+  const output = formatCommandResult('hv_plan', commandSuccess({
+    htmlPath,
+    actions: [{ id: 'service:worker', type: 'update', resource: { kind: 'service', name: 'worker', provider: 'gcp' } }],
+  }));
+  expect(output).toContain(`file://${htmlPath}`);
+});
+
+it('omits internal OpenTofu jargon from user-facing plan rows and apply receipts (#1227)', () => {
+  const planOutput = formatCommandResult('hv_plan', commandSuccess({
+    environment: 'staging-gcp',
+    actions: [{
+      id: 'service:worker',
+      type: 'update',
+      requiresConfirm: true,
+      billable: true,
+      verified: true,
+      resource: { kind: 'service', name: 'worker', provider: 'gcp' },
+      reason: 'Hypervibe will run one instance of this worker. OpenTofu will update google_cloud_run_v2_worker_pool.worker.',
+    }],
+    confirmActions: ['service:worker'],
+  }));
+  expect(planOutput).toContain('Hypervibe will run one instance of this worker.');
+  expect(planOutput).not.toContain('OpenTofu will');
+
+  const applyOutput = formatCommandResult('hv_apply', commandSuccess({
+    applied: true,
+    environment: 'staging-gcp',
+    receipts: [{
+      actionId: 'service:worker',
+      status: 'succeeded',
+      message: 'OpenTofu applied 1 change(s) for worker.',
+    }],
+  }));
+  expect(applyOutput).toContain('Applied 1 change(s) for worker.');
+  expect(applyOutput).not.toContain('OpenTofu applied');
+});

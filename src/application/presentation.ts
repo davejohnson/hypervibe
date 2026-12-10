@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   formatCommandTable,
   formatCommandDataLines,
@@ -147,6 +149,24 @@ function reviewedPlanActions(values: unknown[], confirmActions: unknown) {
   });
 }
 
+function stripInternalEngineClause(reason: string): string {
+  return reason
+    .replace(/\s*OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/g, '')
+    .trim();
+}
+
+function formatReceiptDisplayMessage(message: string): string {
+  return message
+    .replace(/^OpenTofu applied /, 'Applied ')
+    .replace(/^OpenTofu failed to change /, 'Failed to change ')
+    .replace(/^OpenTofu did not start changes /, 'Did not start changes ');
+}
+
+function clickableReportLink(reportPath: string): string {
+  if (/^(?:https?|file):\/\//i.test(reportPath)) return reportPath;
+  return path.isAbsolute(reportPath) ? pathToFileURL(reportPath).href : reportPath;
+}
+
 function planChangeRows(entries: ReturnType<typeof reviewedPlanActions>, lightTone: boolean): string[] {
   const lines: string[] = [];
   for (const { raw, action, needsApproval } of entries) {
@@ -164,7 +184,8 @@ function planChangeRows(entries: ReturnType<typeof reviewedPlanActions>, lightTo
       for (const file of action.repositoryFiles ?? []) {
         lines.push(`   ${file.path} · ${file.comments.join(' ') || 'Review the changes in the pull request.'}`);
       }
-      if (reason && !effect?.includes(reason) && !more?.includes(reason)) lines.push('   ' + reason);
+      const displayReason = reason ? stripInternalEngineClause(reason) : undefined;
+      if (displayReason && !effect?.includes(displayReason) && !more?.includes(displayReason)) lines.push('   ' + displayReason);
     } else {
       // Preserve known facts for unfamiliar command versions without interpreting a new operation or diff.
       const verb = type ? `Recorded action “${type}”` : 'Recorded change';
@@ -190,7 +211,8 @@ function receiptRows(receipts: unknown[]): string[] {
     if (!receipt) return `• ${String(value)}`;
     const status = stringValue(receipt.status)?.toLowerCase() ?? 'unknown';
     const actionId = stringValue(receipt.actionId) ?? 'action';
-    const message = stringValue(receipt.error) ?? stringValue(receipt.message);
+    const rawMessage = stringValue(receipt.error) ?? stringValue(receipt.message);
+    const message = rawMessage ? formatReceiptDisplayMessage(rawMessage) : undefined;
     const statusText = isOutcomeOnlyStatus(status) ? '' : ` · ${status}`;
     return `${statusSymbol(status)} ${actionId}${statusText}${message ? ` · ${message}` : ''}`;
   });
@@ -980,7 +1002,7 @@ function renderPresentation(presentation: CommandPresentation, envelope: Command
   const reviewUrl = stringValue(review?.reviewUrl);
   const reportPath = stringValue(review?.htmlPath);
   if (reviewUrl) lines.push('', stringValue(review?.reviewStatus) ?? 'Open review', reviewUrl);
-  else if (reportPath) lines.push('', 'Open the plan in a browser', reportPath);
+  else if (reportPath) lines.push('', 'Open the plan in a browser', clickableReportLink(reportPath));
 
   for (const section of presentation.sections) {
     if (section.lines.length === 0) continue;
