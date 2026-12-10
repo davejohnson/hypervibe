@@ -240,7 +240,10 @@ Use `hv_migrate` with `inspectSource=true` to review one query of the running
 Railway PostgreSQL database. The connection needs its pre-registered SSH
 identity and trusted host keys. Show the saved action before applying it.
 The result includes the server version, user-table count and estimated live
-rows. The destination can be on any cloud or can be undeclared.
+rows. The destination can be on any cloud or can be undeclared. When a Railway
+source already records its PostgreSQL major version in `database.version`,
+`hv_migrate` uses that recorded version directly without requiring SSH
+inspection.
 
 `hv_migrate` proposes an OpenTofu-managed Google Cloud environment for a new
 destination. At `needs_setup_approval`, show the destination or database version change. After approval, use the returned `confirmSetup` with the displayed inputs to save it. Continue after `setup_saved`. An empty migration that reaches its first release asks for `confirmRelease`. It can import runtime settings into an existing AWS environment.

@@ -728,8 +728,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // 3b. The target database runs at least the source's PostgreSQL major version.
   let copySourceMajor: number | undefined;
   if (sourceSpec.database && spec.environments[params.to]!.database) {
-    // An earlier observation cannot establish the source version for a new copy.
-    const known = reuseCopy ? migration()?.sourceMajor : undefined;
+    // Trust a Railway source's declared major version when recorded in the spec;
+    // otherwise require a reviewed SSH inspection rather than reusing an earlier observation.
+    const declaredRailwayMajor = sourceSpec.database.provider === 'railway' ? sourceSpec.database.version : undefined;
+    const known = (reuseCopy ? migration()?.sourceMajor : undefined) ?? declaredRailwayMajor;
     const hasKnownMajor = typeof known === 'number' && Number.isSafeInteger(known) && known > 0;
     const privateInspection = sourceSpec.database.provider === 'railway' && !hasKnownMajor;
     const sourceMajor = hasKnownMajor ? { major: known } : privateInspection
