@@ -43,12 +43,36 @@ export interface ProjectStateSetup {
 export type PrepareProjectState = (ctx: CommandContext, params: EnginePlanParams, repository: string) => Promise<ProjectStateSetup | { blocked: string }>;
 /** On retry, OpenTofu must retain each existing address unchanged. At apply,
  * compare against the exact creates in the saved and approved segment. */
-/** A provider moves a resource's own last-updated time when a tag or grant is attached to it. Nothing else may differ. */
+/**
+ * A provider moves a resource's own last-updated time when a tag or grant is attached to it,
+ * and hashicorp/google normalizes an omitted deny-policy exception_permissions list from null to [] on refresh.
+ * Nothing else may differ.
+ */
+function normalizeDenyRules(value: unknown): unknown {
+  if (!Array.isArray(value)) return value;
+  return value.map(rule => {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) return rule;
+    const entry = rule as Record<string, unknown>;
+    if (!Array.isArray(entry.deny_rule)) return rule;
+    return {
+      ...entry,
+      deny_rule: entry.deny_rule.map(deny => {
+        if (!deny || typeof deny !== 'object' || Array.isArray(deny)) return deny;
+        const item = deny as Record<string, unknown>;
+        return item.exception_permissions === null ? { ...item, exception_permissions: [] } : deny;
+      }),
+    };
+  });
+}
 function onlyTimestampMoved(row: unknown): boolean {
-  const change = (row as { change?: { actions?: string[]; before?: Record<string, unknown>; after?: Record<string, unknown> } }).change;
+  const entry = row as { type?: string; address?: string; change?: { actions?: string[]; before?: Record<string, unknown>; after?: Record<string, unknown> } };
+  const change = entry.change;
   if (!change?.before || !change.after || change.actions?.length !== 1 || change.actions[0] !== 'update') return false;
+  const denyPolicy = entry.type === 'google_iam_deny_policy' || entry.address?.startsWith('google_iam_deny_policy.');
+  const normalize = (key: string, value: unknown) => denyPolicy && key === 'rules' ? normalizeDenyRules(value) : value;
   const keys = new Set([...Object.keys(change.before), ...Object.keys(change.after)]);
-  return [...keys].every(key => key === 'updated' || canonicalJsonSha256([change.before![key] ?? null]) === canonicalJsonSha256([change.after![key] ?? null]));
+  return [...keys].every(key => key === 'updated'
+    || canonicalJsonSha256([normalize(key, change.before![key] ?? null)]) === canonicalJsonSha256([normalize(key, change.after![key] ?? null)]));
 }
 function setupChanges(configuration: EngineConfiguration, creates?: ReadonlySet<string>) {
   return (raw: unknown) => {
