@@ -3,12 +3,22 @@ import Foundation
 public enum MCPHost: String, CaseIterable, Hashable, Identifiable, Sendable {
     case claudeDesktop
     case codex
+    case antigravity
 
     public var id: String { rawValue }
+
+    var skillClient: String? {
+        switch self {
+        case .antigravity: "agy"
+        case .codex: "codex"
+        case .claudeDesktop: nil
+        }
+    }
 
     public var displayName: String {
         switch self {
         case .claudeDesktop: "Claude Desktop"
+        case .antigravity: "Antigravity"
         case .codex: "Codex / ChatGPT"
         }
     }
@@ -49,6 +59,9 @@ public enum MCPHostConfigurationError: LocalizedError, Equatable {
     case launcherUnavailable(String)
     case invalidProjectRoot(String)
     case invalidClaudeConfiguration(String)
+    case invalidAntigravityConfiguration(String)
+    case linkedAntigravityConfiguration(String)
+    case conflictingAntigravityServer(String)
     case invalidCodexConfiguration(String)
 
     public var errorDescription: String? {
@@ -61,6 +74,12 @@ public enum MCPHostConfigurationError: LocalizedError, Equatable {
             "The project directory is unavailable: \(path)"
         case .invalidClaudeConfiguration(let path):
             "Claude Desktop’s MCP configuration is not valid JSON: \(path)"
+        case .invalidAntigravityConfiguration(let path):
+            "Check that \(path) contains a JSON object with unique keys and an mcpServers object."
+        case .linkedAntigravityConfiguration(let path):
+            "Antigravity’s settings are managed through a symbolic link at \(path). Configure Hypervibe through the tool that owns that file."
+        case .conflictingAntigravityServer(let name):
+            "Antigravity already has a different or disabled server named \(name). Review it in Antigravity’s MCP settings before connecting."
         case .invalidCodexConfiguration(let path):
             "Codex’s MCP configuration contains an incomplete Hypervibe-managed block: \(path)"
         }
@@ -69,21 +88,24 @@ public enum MCPHostConfigurationError: LocalizedError, Equatable {
 
 public actor MCPHostConfigurator {
     public let claudeConfigURL: URL
+    public let antigravityConfigURL: URL
     public let codexConfigURL: URL
 
     private let fileManager: FileManager
 
     public func updateSkill(for host: MCPHost, launcherURL: URL) async throws {
-        guard host == .codex else { return }
-        try await MCPHostSkillManager().install(launcherURL: launcherURL)
+        guard let client = host.skillClient else { return }
+        try await MCPHostSkillManager(client: client).install(launcherURL: launcherURL)
     }
 
     public init(
         claudeConfigURL: URL = MCPHostConfigurator.defaultClaudeConfigURL(),
         codexConfigURL: URL = MCPHostConfigurator.defaultCodexConfigURL(),
+        antigravityConfigURL: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/config/mcp_config.json"),
         fileManager: FileManager = .default
     ) {
         self.claudeConfigURL = claudeConfigURL
+        self.antigravityConfigURL = antigravityConfigURL
         self.codexConfigURL = codexConfigURL
         self.fileManager = fileManager
     }
@@ -111,16 +133,12 @@ public actor MCPHostConfigurator {
     ) async throws -> MCPHostConnectionStatus {
         let connectedCount: Int
         switch host {
-        case .claudeDesktop:
-            let servers = try claudeServers()
+        case .claudeDesktop, .antigravity:
+            let servers = try jsonRoot(for: host)["mcpServers"] as? [String: Any] ?? [:]
             connectedCount = projects.filter { project in
-                guard let server = servers[Self.serverName(for: project)] as? [String: Any],
-                    let command = server["command"] as? String,
-                    let args = server["args"] as? [String] else {
-                    return false
-                }
-                return command == launcherURL.path
-                    && args == Self.launcherArguments(for: project)
+                guard let server = servers[Self.serverName(for: project, host: host)] as? [String: Any],
+                    Self.matchesLauncher(server, project: project, launcherURL: launcherURL) else { return false }
+                return host != .antigravity || Self.enabledLocalServer(server)
             }.count
         case .codex:
             let content = try codexContent()
@@ -132,10 +150,13 @@ public actor MCPHostConfigurator {
             }.count
         }
 
-        let skill: MCPHostSkillStatus = host == .claudeDesktop
-            ? .init(state: .notSupported)
-            : projects.isEmpty ? .init(state: .unavailable)
-                : await MCPHostSkillManager().status(launcherURL: launcherURL)
+        let skill: MCPHostSkillStatus
+        if let client = host.skillClient {
+            skill = projects.isEmpty ? .init(state: .unavailable)
+                : await MCPHostSkillManager(client: client).status(launcherURL: launcherURL)
+        } else {
+            skill = .init(state: .notSupported)
+        }
         return MCPHostConnectionStatus(
             host: host,
             connectedProjectCount: connectedCount,
@@ -152,11 +173,13 @@ public actor MCPHostConfigurator {
     ) async throws {
         try validate(projects: projects, launcherURL: launcherURL)
         switch host {
-        case .claudeDesktop:
-            try connectClaude(projects: projects, launcherURL: launcherURL)
+        case .claudeDesktop, .antigravity:
+            try connectJSON(host, projects: projects, launcherURL: launcherURL)
         case .codex:
             try connectCodex(projects: projects, launcherURL: launcherURL)
-            let skill = await MCPHostSkillManager().status(launcherURL: launcherURL)
+        }
+        if let client = host.skillClient {
+            let skill = await MCPHostSkillManager(client: client).status(launcherURL: launcherURL)
             if skill.needsUpdate {
                 try await updateSkill(for: host, launcherURL: launcherURL)
             }
@@ -165,18 +188,21 @@ public actor MCPHostConfigurator {
 
     public func disconnect(
         _ host: MCPHost,
-        projects: [CompanionProject]
+        projects: [CompanionProject],
+        launcherURL: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/hypervibe-mcp")
     ) throws {
         switch host {
-        case .claudeDesktop:
-            try disconnectClaude(projects: projects)
+        case .claudeDesktop, .antigravity:
+            try disconnectJSON(host, projects: projects, launcherURL: launcherURL)
         case .codex:
             try disconnectCodex(projects: projects)
         }
     }
 
-    public static func serverName(for project: CompanionProject) -> String {
-        let slug = project.displayName
+    public static func serverName(for project: CompanionProject, host: MCPHost = .claudeDesktop) -> String {
+        // Re-adding the same checkout keeps its project ID even when the user edits the display name.
+        let name = host == .antigravity ? URL(fileURLWithPath: project.repositoryPath).lastPathComponent : project.displayName
+        let slug = name
             .lowercased()
             .unicodeScalars
             .map { CharacterSet.alphanumerics.contains($0) ? Character(String($0)) : "_" }
@@ -196,6 +222,7 @@ public actor MCPHostConfigurator {
     private func configURL(for host: MCPHost) -> URL {
         switch host {
         case .claudeDesktop: claudeConfigURL
+        case .antigravity: antigravityConfigURL
         case .codex: codexConfigURL
         }
     }
@@ -226,61 +253,108 @@ public actor MCPHostConfigurator {
         }
     }
 
-    private func claudeRoot() throws -> [String: Any] {
-        guard fileManager.fileExists(atPath: claudeConfigURL.path) else {
-            return [:]
+    private func jsonRoot(for host: MCPHost) throws -> [String: Any] {
+        let url = configURL(for: host)
+        if host == .antigravity, (try? fileManager.destinationOfSymbolicLink(atPath: url.path)) != nil {
+            throw MCPHostConfigurationError.linkedAntigravityConfiguration(url.path)
         }
-        let data = try Data(contentsOf: claudeConfigURL)
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw MCPHostConfigurationError.invalidClaudeConfiguration(
-                claudeConfigURL.path
-            )
+        guard fileManager.fileExists(atPath: url.path) else { return [:] }
+        let data = try Data(contentsOf: url)
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            root["mcpServers"] == nil || root["mcpServers"] is [String: Any] else {
+            throw host == .antigravity ? MCPHostConfigurationError.invalidAntigravityConfiguration(url.path)
+                : MCPHostConfigurationError.invalidClaudeConfiguration(url.path)
         }
-        if let servers = root["mcpServers"], !(servers is [String: Any]) {
-            throw MCPHostConfigurationError.invalidClaudeConfiguration(
-                claudeConfigURL.path
-            )
+        // Foundation silently collapses duplicate keys when decoding a dictionary.
+        if host == .antigravity, !Self.hasUniqueJSONKeys(data) {
+            throw MCPHostConfigurationError.invalidAntigravityConfiguration(url.path)
         }
         return root
     }
 
-    private func claudeServers() throws -> [String: Any] {
-        try claudeRoot()["mcpServers"] as? [String: Any] ?? [:]
+    private static func hasUniqueJSONKeys(_ data: Data) -> Bool {
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        var objects: [Set<String>] = []
+        // The JSON parser already checked syntax. Consume complete quoted strings so braces
+        // and colons inside values are ignored. A string followed by a colon is an object key.
+        let token = #/("(?:\\.|[^"\\])*")(\s*:)?|[{}]/#
+        for match in text.matches(of: token) {
+            if match.0 == "{" { objects.append([]) }
+            else if match.0 == "}" { guard objects.popLast() != nil else { return false } }
+            else if match.2 != nil, let quoted = match.1 {
+                guard let key = try? JSONDecoder().decode(String.self, from: Data(quoted.utf8)),
+                    !objects.isEmpty, objects[objects.count - 1].insert(key).inserted else { return false }
+            }
+        }
+        return objects.isEmpty
     }
 
-    private func connectClaude(
-        projects: [CompanionProject],
-        launcherURL: URL
-    ) throws {
-        var root = try claudeRoot()
+    private static func matchesLauncher(_ entry: [String: Any], project: CompanionProject, launcherURL: URL) -> Bool {
+        entry["command"] as? String == launcherURL.path && entry["args"] as? [String] == launcherArguments(for: project)
+    }
+
+    private static func isProjectRegistration(_ entry: [String: Any], project: CompanionProject, launcherURL: URL) -> Bool {
+        // The server name binds the project ID. Connect owns its data-directory option,
+        // while the bundled executable and checkout must still match.
+        guard entry["command"] as? String == launcherURL.path, entry["serverUrl"] == nil, entry["url"] == nil,
+            let args = entry["args"] as? [String], args.starts(with: ["--project-root", project.repositoryPath]) else { return false }
+        return args.count == 2 || (args.count == 4 && args[2] == "--data-dir" && args[3].hasPrefix("/"))
+    }
+
+    private static func enabledLocalServer(_ entry: [String: Any]) -> Bool {
+        entry["serverUrl"] == nil && entry["url"] == nil && (entry["disabled"] == nil || entry["disabled"] as? Bool == false)
+    }
+
+    private func connectJSON(_ host: MCPHost, projects: [CompanionProject], launcherURL: URL) throws {
+        var root = try jsonRoot(for: host)
         var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        var changed = false
         for project in projects {
-            servers[Self.serverName(for: project)] = [
-                "command": launcherURL.path,
-                "args": Self.launcherArguments(for: project),
-            ]
+            let name = Self.serverName(for: project, host: host)
+            if let existing = servers[name], host == .antigravity {
+                guard var entry = existing as? [String: Any], Self.enabledLocalServer(entry),
+                    Self.isProjectRegistration(entry, project: project, launcherURL: launcherURL) else {
+                    throw MCPHostConfigurationError.conflictingAntigravityServer(name)
+                }
+                if !Self.matchesLauncher(entry, project: project, launcherURL: launcherURL) {
+                    entry["args"] = Self.launcherArguments(for: project)
+                    servers[name] = entry
+                    changed = true
+                }
+                continue
+            }
+            servers[name] = ["command": launcherURL.path, "args": Self.launcherArguments(for: project)]
+            changed = true
         }
+        if changed {
+            root["mcpServers"] = servers
+            try writeJSON(root, to: configURL(for: host))
+        }
+    }
+
+    private func disconnectJSON(_ host: MCPHost, projects: [CompanionProject], launcherURL: URL) throws {
+        var root = try jsonRoot(for: host)
+        var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        let originalCount = servers.count
+        for project in projects {
+            let name = Self.serverName(for: project, host: host)
+            if host == .antigravity {
+                guard let entry = servers[name] as? [String: Any],
+                    Self.isProjectRegistration(entry, project: project, launcherURL: launcherURL) else { continue }
+            }
+            servers.removeValue(forKey: name)
+        }
+        guard servers.count != originalCount else { return }
         root["mcpServers"] = servers
+        try writeJSON(root, to: configURL(for: host))
+    }
+
+    private func writeJSON(_ root: [String: Any], to url: URL) throws {
         let data = try JSONSerialization.data(
             withJSONObject: root,
             options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         )
-        try write(data: data + Data("\n".utf8), to: claudeConfigURL)
-    }
-
-    private func disconnectClaude(projects: [CompanionProject]) throws {
-        guard fileManager.fileExists(atPath: claudeConfigURL.path) else { return }
-        var root = try claudeRoot()
-        var servers = root["mcpServers"] as? [String: Any] ?? [:]
-        for project in projects {
-            servers.removeValue(forKey: Self.serverName(for: project))
-        }
-        root["mcpServers"] = servers
-        let data = try JSONSerialization.data(
-            withJSONObject: root,
-            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        )
-        try write(data: data + Data("\n".utf8), to: claudeConfigURL)
+        try write(data: data + Data("\n".utf8), to: url)
     }
 
     private func codexContent() throws -> String {

@@ -60,12 +60,13 @@ With Node.js 22 or newer, npm and your coding agent installed, run the command f
 your agent:
 
 ```sh
+npx -y @hypervibe/hypervibe@latest install agy     # Antigravity
 npx -y @hypervibe/hypervibe@latest install codex
 npx -y @hypervibe/hypervibe@latest install claude
 npx -y @hypervibe/hypervibe@latest install opencode
 ```
 
-This installs the shared Hypervibe skill and registers its MCP server for your
+This installs the operating and architecture skills and registers the Hypervibe MCP server for your
 user across projects. Restart your agent after setup. Installing Hypervibe does
 not require a global CLI installation, a hosted account or a cloud login;
 connecting a cloud account is a separate step.

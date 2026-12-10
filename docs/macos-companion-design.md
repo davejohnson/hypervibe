@@ -140,7 +140,7 @@ companion to exit, swaps the staged bundle using a rollback copy, and reopens
 the app. It restores the previous bundle if replacement or relaunch fails.
 
 On first launch with no registered projects, the companion opens onboarding
-automatically. The user chooses a repository and Claude and/or Codex in one
+automatically. The user chooses a repository and one or more coding agents in one
 flow. Hypervibe registers the repo even when no spec exists, updates the
 selected host configuration, and ends with a restart instruction and starter
 prompt. The first chat determines the user's actual task; it may inspect an
@@ -153,29 +153,30 @@ credentials can still see repository-backed intent and public endpoint health.
 
 From onboarding or Settings, a user can connect all registered projects to:
 
+- Antigravity via `~/.gemini/config/mcp_config.json`
 - Claude Desktop via
   `~/Library/Application Support/Claude/claude_desktop_config.json`;
 - Codex and ChatGPT desktop surfaces via `~/.codex/config.toml`.
 
-The configurator merges Claude's JSON and uses UUID-scoped marked blocks in
+The configurator merges Antigravity and Claude Desktop JSON and uses UUID-scoped marked blocks in
 Codex's TOML. It preserves unrelated settings, writes atomically, retains
 existing file permissions (or uses `0600` for a new file), and creates a
 one-time sibling backup before editing an existing configuration. Malformed
 or structurally ambiguous host configuration is reported and left untouched.
 Each project receives a distinct server name and explicit project-root
-argument. Removing a project removes its managed entries. Desktop clients must
+argument. Antigravity registrations use the checkout name and project ID so a display-name edit keeps the same server. Reconnecting updates the registered data directory. Removing a project removes its managed entries. Desktop clients must
 be fully restarted after changes.
 
 This is onboarding around the current MCP, not a second server implementation.
 
-Codex connection also invokes the bundled launcher's existing skill-only
+Antigravity and Codex setup also invoke the bundled launcher's existing skill-only
 installer. The shared TypeScript implementation owns skill hashes, installation
 receipts, and safe upgrades; Swift does not duplicate those rules. A read-only
 check reports missing, current, outdated, custom, or unavailable guidance
 separately from MCP registration. Settings can explicitly install/update owned
 guidance, and preserves a custom skill while keeping MCP usable. Claude Desktop
 remains MCP-only. The terminal-client installer continues to serve Claude Code
-and OpenCode; this change does not add new native host configurators.
+and OpenCode.
 
 Connection forms obtain provider and known project context through MCP. Their
 links come from read-only `hv_connections action="describe"`, refreshed when
