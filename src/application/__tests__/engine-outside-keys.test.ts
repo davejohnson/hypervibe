@@ -36,10 +36,15 @@ describe('outside keys on OpenTofu environments', () => {
 
   it('drops migrated keys listed in the environment removeEnvVars', () => {
     const withRemoved = {
-      ...spec,
+      secrets: {
+        ACME_API_KEY: { ownership: 'delegated', environments: ['staging'] },
+        STRIPE_SECRET_KEY: { ownership: 'delegated', environments: ['staging', 'production'] },
+      },
       environments: {
         staging: {
-          ...spec.environments.staging,
+          hosting: { provider: 'cloudrun', engine: 'opentofu', region: 'us-central1' },
+          services: {},
+          envVars: {},
           removeEnvVars: ['STALE_KEY'],
         },
       },
