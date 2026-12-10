@@ -520,7 +520,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const sharedDatabaseProblems = sharedDatabaseSpecProblems(params.spec, params.environmentName);
   if (sharedDatabaseProblems.length) return { status: 'blocked', message: sharedDatabaseProblems.join(' ') };
 
-  const hostingProjectId = environmentProjectId ?? await scopedGcpProjectId(params.project);
+  const hasFederatedGemini = Object.values(params.spec.secrets ?? {}).some(
+    (secret) => secret?.ownership === 'federated' && secret.provider === 'gemini' && secret.environments.includes(params.environmentName)
+  );
+  const hostingProjectId = hasFederatedGemini ? (environmentProjectId ?? await scopedGcpProjectId(params.project)) : environmentProjectId;
   // Each access approval applies its saved engine preview; never refresh that
   // preview between the user's approval and application.
   const accessRequests = [
