@@ -7,7 +7,7 @@ Cloud, AWS, and Azure:
 | Workload | Use when | Idle cost behavior |
 | --- | --- | --- |
 | `web` | Incoming HTTP requests and APIs | Scales to zero on Google Cloud and Azure unless `alwaysOn: true`; always running on AWS Fargate |
-| `worker` with `mode: "on-demand"` *(recommended default)* | Bursty background jobs (emails, PDFs, syncs, renders, webhooks) | Sleeps at `$0` fixed compute when idle, wakes within seconds via the wake doorbell, and drains missed wakes via a 5-minute fallback check |
+| `worker` with `mode: "on-demand"` *(recommended default)* | Bursty background jobs (emails, PDFs, syncs, renders, webhooks) | Sleeps at `$0` fixed compute when idle (except AWS without an auto-pausing Aurora + public web gate, where unconditional 5-minute Fargate fallback launches cost ~$3/mo per worker), wakes within seconds via the wake doorbell, and drains missed wakes via a 5-minute fallback check (see `aws.md` for AWS's Aurora auto-pause quiet-period tradeoff) |
 | `worker` with `mode: "continuous"` *(explicit opt-in)* | Persistent stream consumers, WebSocket/gRPC listeners, or sub-second polling that cannot wait for a wake | Billed around the clock; always surface the monthly baseline before proposing it, especially in non-production environments |
 | `cron` | Predictable scheduled batch tasks | Billed only while each scheduled run executes (avoid `* * * * *` cold container boots when an on-demand worker drain is cheaper) |
 
@@ -40,7 +40,11 @@ and transactional enqueueing. Treat cloud wake infrastructure strictly as a
    Hypervibe injects `WORKER_WAKE_URL` (when one queue-triggered on-demand
    worker exists) and `WORKER_WAKE_URL_<NAME>` (always, uppercased) into every
    workload in the environment. Never fail a user request if the wake ping
-   fails—the 5-minute fallback schedule drains any missed wake.
+   fails—the 5-minute fallback schedule drains any missed wake (on AWS with
+   auto-pausing Aurora and public web services, quiet periods with zero web
+   traffic skip the fallback to preserve database auto-pause, so a failed direct
+   wake from a private producer waits until web traffic or another wake arrives;
+   see [aws.md](aws.md)).
 
 ## Minimal best-effort wake helpers
 

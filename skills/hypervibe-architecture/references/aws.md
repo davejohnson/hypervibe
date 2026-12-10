@@ -12,7 +12,7 @@ Serverless v2 and `mode: "on-demand"` workers both scale to `$0` idle compute.
 | Component | Spec configuration | AWS resources | Idle fixed cost / notes |
 | --- | --- | --- | --- |
 | **Web** | `workloadKind: "web"` | ECS Express Mode service + shared ALB | Always keeps ≥ 1 task running (~$15/mo per web service + ~$25/mo shared load balancer). Avoid splitting web into multiple services unless justified. |
-| **Worker (recommended)** | `workloadKind: "worker"`, `mode: "on-demand"` | Self-draining Fargate task definition (no always-on ECS service) + Step Functions Express wake doorbell (`WORKER_WAKE_URL` = state machine ARN) + 5-min EventBridge Scheduler fallback + `jobs_finished` trigger when crons exist | `$0` fixed compute while idle; ~1–2¢/hr active. ~10–30s Fargate cold start on doorbell wake, up to 5 min fallback. |
+| **Worker (recommended)** | `workloadKind: "worker"`, `mode: "on-demand"` | Self-draining Fargate task definition (no always-on ECS service) + Step Functions Express wake doorbell (`WORKER_WAKE_URL` = state machine ARN) + 5-min EventBridge Scheduler fallback + `jobs_finished` trigger when crons exist | `$0` fixed compute while idle when gated by auto-pausing Aurora + public web traffic; otherwise ~$3/mo per worker for unconditional 5-minute fallback launches (~8,760 starts × 1-minute Fargate minimum = ~146 task-hours/mo). ~1–2¢/hr active; ~10–30s cold start on doorbell wake. |
 | **Worker (legacy SQL poll)** | `onDemand.pendingWorkQuery` | ECS Fargate service scaled 0↔1 + Step Functions Express + Aurora Data API + EventBridge Scheduler (`nextWorkAtQuery` required with DB) | `$0` fixed compute while idle; ~1–2¢/hr active; up to ~1 min wake. |
 | **Worker (continuous)** | `mode: "continuous"` (or omitted `mode` without `onDemand`) | Always-on ECS Fargate service (`desired_count: 1`) | ~$13/mo per env (0.25 vCPU, 0.5 GB + public IPv4). Instant wake; surface baseline first. |
 | **Scheduled job** | `workloadKind: "cron"` | ECS Fargate task definition + EventBridge Scheduler | `$0` while idle; billed while each scheduled run executes. |
@@ -35,7 +35,13 @@ Serverless v2 and `mode: "on-demand"` workers both scale to `$0` idle compute.
   CloudWatch `AWS/ApplicationELB` `RequestCountPerTarget` before launching a
   Fargate task—preventing idle Aurora clusters from waking every 5 minutes.
   Direct doorbell wakes (`states:StartExecution`) and finished crons bypass the
-  check and wake the worker immediately.
+  check and wake the worker immediately. **Tradeoff:** if a private producer
+  enqueues work and its direct doorbell wake fails during quiet hours with zero
+  public web traffic, the fallback keeps skipping until web traffic or another
+  successful wake arrives (there is no guaranteed 5-minute recovery while web
+  traffic is zero). Without both auto-pausing Aurora and a public web service,
+  the fallback launches unconditionally every 5 minutes (~$3/mo per worker at
+  Fargate's 1-minute billing minimum).
 - **Dedicated cluster (`database.placement: "dedicated"`):**
   Defaults to **0.5–2 ACU** (does *not* auto-pause). Choose when production
   needs strict isolation, zero wake latency on DB queries, compliance, or
