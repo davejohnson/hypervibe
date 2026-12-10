@@ -1255,8 +1255,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
         kind: 'blocked',
         applyBlocked: [{
           category: 'prerequisite',
-          provider: envSpec.hosting.provider,
-          reason: rateLimited,
+          provider: rateLimited.provider,
+          reason: rateLimited.reason,
         }],
       };
     }
@@ -5146,12 +5146,21 @@ export async function applyDatabaseSeed(
 /** Detect a provider HTTP 429 rate-limit failure on pre-apply observation so apply does not misreport drift. */
 export function rateLimitObservationBlocker(
   observed: ObservedState | null | undefined,
-  provider: string
-): string | undefined {
+  fallbackProvider: string
+): { provider: string; reason: string } | undefined {
   if (!observed?.partial || !observed.warnings?.length) return undefined;
-  const hit = observed.warnings.find((warning) => /\b429\b|rate limit exceeded/i.test(warning));
+  const hit = observed.warnings.find((warning) =>
+    /(?:Code:\s*429|"status":\s*429|\bHTTP\s+429\b|\bstatus\s+429\b|rate limit exceeded|too many requests)/i.test(warning)
+  );
   if (!hit) return undefined;
+  const providerMatch = hit.match(/^Observation failed \(([^)]+)\):/i);
+  const provider = providerMatch?.[1]?.trim() || fallbackProvider;
   const retry = hit.match(/try again in\s+(\d+(?:\.\d+)?)\s+seconds?/i);
-  const wait = retry ? ` — wait about ${Math.ceil(Number(retry[1]))} seconds and retry.` : ' — wait a moment and retry.';
-  return `Provider ${provider} API rate limit exceeded (HTTP 429)${wait} Live infrastructure was not modified.`;
+  const wait = retry
+    ? `Wait about ${Math.ceil(Number(retry[1]))} seconds, then re-run hv_plan and hv_apply.`
+    : 'Wait a moment, then re-run hv_plan and hv_apply.';
+  return {
+    provider,
+    reason: `Provider ${provider} API rate limit exceeded (HTTP 429). ${wait} Live infrastructure was not modified.`,
+  };
 }

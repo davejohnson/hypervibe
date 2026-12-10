@@ -23,20 +23,6 @@ function canonicalizeEvidence(value) {
   );
 }
 
-function projectSecretForEnvironment(value, environmentName) {
-  const secret = asEvidenceRecord(value);
-  if (!secret) return value;
-  const projected = { ...secret, environments: [environmentName] };
-  const githubActions = asEvidenceRecord(secret.githubActions);
-  if (githubActions && Array.isArray(githubActions.environments)) {
-    projected.githubActions = {
-      ...githubActions,
-      environments: githubActions.environments.includes(environmentName) ? [environmentName] : [],
-    };
-  }
-  return projected;
-}
-
 function deploymentContractFingerprint(spec, environmentName) {
   const document = asEvidenceRecord(spec);
   const environment = asEvidenceRecord(document && document.environments)?.[environmentName];
@@ -50,7 +36,6 @@ function deploymentContractFingerprint(spec, environmentName) {
         return Array.isArray(environments) && environments.includes(environmentName);
       })
       .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-      .map(([key, value]) => [key, projectSecretForEnvironment(value, environmentName)])
   );
   return createHash('sha256').update(JSON.stringify(canonicalizeEvidence({
     version: document.version,
