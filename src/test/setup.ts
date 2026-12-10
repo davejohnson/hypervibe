@@ -1,4 +1,5 @@
 import { afterAll, vi } from 'vitest';
+import { resetMcpClient } from '../application/requesting-agent.js';
 
 function applyTestEnvDefaults(): void {
   process.env.HYPERVIBE_DISABLE_REPO_SPEC ??= '1';
@@ -19,5 +20,6 @@ afterAll(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
+  resetMcpClient();
   applyTestEnvDefaults();
 });
