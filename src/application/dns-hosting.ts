@@ -15,6 +15,7 @@ import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliat
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { completeHostingDomainInventory, desiredDomainServiceName, DOMAIN_ADOPT_OPERATION, DOMAIN_RETARGET_OPERATION, observedDomainService } from '../domain/services/domain-attach-policy.js';
+import { isMaintenanceAction } from '../domain/services/maintenance-plan.service.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { DomainHandoffBlocked, handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { diffEnvironment } from '../domain/plan/diff.engine.js';
@@ -129,8 +130,14 @@ export async function planHostedDns(ctx: CommandContext, params: {
 }): Promise<SavedDnsPlan | { blocked: string[] } | null> {
   const spec = params.spec.environments[params.environmentName];
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  // Forwarding changes the Worker origin. Only an explicit import or its verification may examine source DNS here.
-  if (!spec || !environment || (spec.domainTarget && !params.adoptTrafficOnly)) return null;
+  // Forwarding changes the Worker origin and maintenance stages suppress unrelated reconciliation.
+  // Only an explicit import or its verification may examine source DNS here.
+  if (
+    !spec
+    || !environment
+    || (spec.domainTarget && !params.adoptTrafficOnly)
+    || (!params.adoptTrafficOnly && !params.verifyOnly && params.actions?.some(isMaintenanceAction))
+  ) return null;
   const binding = parseHostingBindings(environment).domainDns;
   const domain = spec.domain ?? binding?.name;
   if (!domain || !binding?.providerDomainId) return null;

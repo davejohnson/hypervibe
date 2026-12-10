@@ -122,7 +122,7 @@ import {
   type EnvironmentVariableCoverageReport,
 } from '../domain/services/environment-variable-coverage.service.js';
 import { isNativeAutoDeployAction, observedNativeAutoDeployByService, planProviderNativeDeploySources } from '../domain/services/provider-native-deploy-source.service.js';
-import { planMaintenance } from '../domain/services/maintenance-plan.service.js';
+import { isMaintenanceAction, planMaintenance } from '../domain/services/maintenance-plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { eligibleCredentialRequirements } from '../application/credential-plan-handoff.js';
 
@@ -1106,6 +1106,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let independentServiceNamesWithDnsBlock: string[] = [];
       if (currentSpec && result.scope === 'full' && (scope === undefined || scope === 'full')
         && !result.actions.some(isNativeAutoDeployAction)
+        && !result.actions.some(isMaintenanceAction)
         && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined)) {
         const hosted = await planHostedDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
           specRevision: result.specRevision, observed: result.observed, actions: result.actions });

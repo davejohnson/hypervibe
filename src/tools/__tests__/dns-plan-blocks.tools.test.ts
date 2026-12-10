@@ -352,4 +352,53 @@ describe('DNS planning blockers in hv_plan and hv_apply', () => {
     const apply = await registry.execute('hv_apply', { project: project.name, planId: run.id });
     expect(apply.ok).toBe(false);
   });
+
+  it('skips hosted and email DNS stage planning during a maintenance stage plan', async () => {
+    const actions: PlanAction[] = [
+      {
+        id: 'maintenance:staging:edge',
+        type: 'update',
+        resource: { kind: 'maintenance', name: 'staging.example.com', provider: 'cloudflare' },
+        verified: true,
+        requiresConfirm: true,
+        reason: 'Serve a verified maintenance response while staging is paused',
+        metadata: { operation: 'maintenanceEdgeEnable', environmentName: 'staging', hostname: 'staging.example.com' },
+      },
+      {
+        id: 'maintenance:staging:workload:web',
+        type: 'update',
+        resource: { kind: 'maintenance', name: 'web', provider: 'railway' },
+        verified: true,
+        reason: 'Suspend web workload web',
+        metadata: { operation: 'maintenanceWorkloadSuspend', environmentName: 'staging', serviceName: 'web' },
+      },
+      {
+        id: 'maintenance:staging:verify',
+        type: 'update',
+        resource: { kind: 'maintenance', name: 'staging', provider: 'local' },
+        verified: true,
+        reason: 'Verify the complete maintenance boundary for staging',
+        metadata: { operation: 'maintenanceVerifyEnter', environmentName: 'staging' },
+      },
+    ];
+    const { registry, project } = setup(actions);
+    const hostedSpy = vi.spyOn(dnsHosting, 'planHostedDns').mockResolvedValue({
+      blocked: ['Choose the DNS provider and exact zone in environment.dns. Hosting does not choose DNS, and existing records are never adopted by name.'],
+    });
+    const emailSpy = vi.spyOn(dnsIntegrations, 'planEmailDns').mockResolvedValue({
+      blocked: ['Email DNS should not run during a maintenance stage.'],
+    });
+
+    const plan = await registry.execute('hv_plan', { project: project.name, env: 'staging' });
+    expect(plan.ok).toBe(true);
+    expect(hostedSpy).not.toHaveBeenCalled();
+    expect(emailSpy).not.toHaveBeenCalled();
+    const data = plan.data as Record<string, any>;
+    expect(data.blocked).toEqual([]);
+    expect(data.actions.map((a: { id: string }) => a.id)).toEqual([
+      'maintenance:staging:edge',
+      'maintenance:staging:workload:web',
+      'maintenance:staging:verify',
+    ]);
+  });
 });
