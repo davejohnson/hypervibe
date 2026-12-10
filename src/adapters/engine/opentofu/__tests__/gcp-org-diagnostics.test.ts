@@ -23,8 +23,21 @@ describe('enrichGcpOrgPolicyDiagnostics (#1214, #1216)', () => {
     expect(result[1]).toBe(raw[0]);
   });
 
-  it('leaves unrelated diagnostics untouched', () => {
+  it('leaves unrelated diagnostics untouched and does not combine separate errors', () => {
     const raw = ['Error: googleapi: Error 409: Resource already exists'];
     expect(enrichGcpOrgPolicyDiagnostics(raw)).toEqual(raw);
+
+    // Separate errors (deny policy 429 + bucket 403) must not synthesize a Deny Admin error.
+    const splitErrors = [
+      'Error reading google_iam_deny_policy.state: googleapi: Error 429: Rate limit exceeded',
+      'Error creating google_storage_bucket.data: googleapi: Error 403: Permission denied',
+    ];
+    expect(enrichGcpOrgPolicyDiagnostics(splitErrors)).toEqual(splitErrors);
+
+    // Non-Cloud-Run domain restriction errors (e.g. backup observer SA grant) must not recommend project-wide Allow all.
+    const nonWebDomainError = [
+      'Error applying IAM policy for backup observer service account: constraints/iam.allowedPolicyMemberDomains',
+    ];
+    expect(enrichGcpOrgPolicyDiagnostics(nonWebDomainError)).toEqual(nonWebDomainError);
   });
 });

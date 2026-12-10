@@ -1224,6 +1224,9 @@ async function cutoverEnvironment(ctx: CommandContext, params: MigrationRunParam
             message: `Verify Google Cloud sign-in before pausing ${params.from}: ${error instanceof Error ? error.message : String(error)}`,
           };
         }
+        if (store.getForInspection(params.project)?.revision !== revision) {
+          return { status: 'blocked', message: 'The cutover configuration changed while verifying Google Cloud sign-in. Review the current cutover again.' };
+        }
       }
     }
     const pauseRevision = source.maintenance?.enabled && source.maintenance.mode === 'application' ? revision
