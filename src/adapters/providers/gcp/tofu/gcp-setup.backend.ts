@@ -156,7 +156,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
 }
 
 export function buildGcpBootstrapConfiguration(input: {
-  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string;
+  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string; orgId?: string; folderId?: string;
 }): EngineConfiguration {
   const prep = defaultGcpPreparationInput(input.projectId, input.deployServiceAccountEmail, input.runtimeServiceAccountEmail);
   prep.enableApis.push('iam.googleapis.com');
@@ -164,6 +164,8 @@ export function buildGcpBootstrapConfiguration(input: {
   const configuration = buildGcpPreparationConfiguration(prep, true);
   configuration.files['bootstrap.tf.json'] = { resource: {
     google_project: { hypervibe: { project_id: input.projectId, name: input.displayName, billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
+      ...(input.orgId ? { org_id: input.orgId } : {}),
+      ...(input.folderId ? { folder_id: input.folderId } : {}),
       auto_create_network: true, deletion_policy: 'PREVENT',
       // Any computer can tell from these that Hypervibe created the project. A project created before they existed is left as it is.
       labels: GCP_CREATED_PROJECT_LABELS, lifecycle: { prevent_destroy: true, ignore_changes: ['labels'] } } },

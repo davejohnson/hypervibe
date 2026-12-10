@@ -208,7 +208,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       project: projectField.describe('Hypervibe project name/id for validated context. Required explicitly for action="bootstrap". With no provider, project-only still lists. Omit for an unscoped list. For GCP bootstrap or prepare, specify environment to select its declared GCP project.'),
       repositoryContext: z.boolean().optional().describe('Read-only discovery/describe only: resolve the current client repository without importing its spec or bindings. Do not combine with project. A fresh repository may supply Git-remote context for form labels and owner prefill, but remains unscoped. Ambiguous or unrecorded committed identities remain blocked.'),
       gcpProjectId: z.string().optional().describe('Exact GCP project ID. An environment with hosting.gcpProjectId uses its declared project. Otherwise bootstrap preview reuses repository-scoped access or derives a stable name, and prepare defaults to the Cloud Run connection projectId. Confirm bootstrap using the exact ID returned by preview.'),
-      gcpProjectDisplayName: z.string().optional().describe('For an existing project created by Cloud Run bootstrap, preview changing only its Google display name. Supply its exact gcpProjectId. New projects default to the app name. Confirm a rename with its exact plan ID.'),
+      gcpProjectDisplayName: z.string().optional().describe('Google Cloud project display name (4–30 characters). When creating a new project with billingAccountName, sets its initial display name instead of defaulting to the app name. For an existing project created by Cloud Run bootstrap, previews changing only its Google display name. Confirm with its exact plan ID.'),
+      gcpOrganizationId: z.string().optional().describe('action="bootstrap": optional Google Cloud organization ID (numeric or organizations/<id>) for a new project. Automatically selected when one active organization is visible; required when multiple active organizations exist.'),
       region: z.string().trim().min(1).optional().describe('GCP bootstrap/prepare target region for shared build resources; defaults to us-central1. Each region is reviewed and retained independently.'),
       billingAccountName: z.string().optional().describe('action="bootstrap": exact open billing account name chosen from discovery. Preview again with this account, then confirm the saved infrastructure plan separately.'),
       recoverProjectState: z.string().trim().min(1).optional().describe('For a Google Cloud bootstrap preview that returned projectRecovery, pass its exact recovery reference to repair the local project record and preview again. Omit confirm.'),
@@ -253,6 +254,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         repositoryContext,
         gcpProjectId,
         gcpProjectDisplayName,
+        gcpOrganizationId,
         region,
         billingAccountName,
         recoverProjectState,
@@ -286,6 +288,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (gcpProjectDisplayName !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
         return commandError('VALIDATION', 'Use gcpProjectDisplayName with action="bootstrap" and provider="cloudrun".');
+      }
+      if (gcpOrganizationId !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
+        return commandError('VALIDATION', 'Use gcpOrganizationId with action="bootstrap" and provider="cloudrun".');
       }
       if (action === 'remove-project' || previewId !== undefined) {
         // Deletes cloud setup, so it accepts nothing but its own fields: the engine names which input identifies the target.
@@ -723,6 +728,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           scope,
           billingAccountName,
           ...(gcpProjectDisplayName !== undefined && { gcpProjectDisplayName }),
+          ...(gcpOrganizationId !== undefined && { gcpOrganizationId }),
           ...(recoverProjectState ? { recoverProjectState } : {}),
           ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
@@ -752,13 +758,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
               return commandError('PROVIDER_ERROR', 'The bootstrap preview did not identify the exact cloud plan to confirm. Preview again.');
             }
             const planId = confirmCall.gcpSetupPlanId;
-            const message = gcpProjectDisplayName !== undefined
+            const isRename = gcpProjectDisplayName !== undefined
+              && (payload.observed as { project?: string } | undefined)?.project !== 'absent';
+            const message = isRename
               ? `Change the display name of Google project ${confirmCall.gcpProjectId} to “${gcpProjectDisplayName}”?`
               : `Apply the changes shown in Google Cloud setup plan ${planId} for ${confirmCall.gcpProjectId}?`;
             return {
               ...commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...payload }, {
-                hint: gcpProjectDisplayName !== undefined ? 'Review the Google project display name and use the exact confirmCall after approval.' : `Review the fresh setup plan and its costs and permissions. After approval, omit recoverProjectState and use the returned confirmCall, or repeat the bootstrap CLI call with --confirm --gcp-setup-plan-id ${planId}.`,
-                agentInstruction: { action: 'ask_user', message: gcpProjectDisplayName !== undefined ? message : `Show the changes and costs in plan ${planId}. After approval, submit its exact confirmCall.` },
+                hint: isRename ? 'Review the Google project display name and use the exact confirmCall after approval.' : `Review the fresh setup plan and its costs and permissions. After approval, omit recoverProjectState and use the returned confirmCall, or repeat the bootstrap CLI call with --confirm --gcp-setup-plan-id ${planId}.`,
+                agentInstruction: { action: 'ask_user', message: isRename ? message : `Show the changes and costs in plan ${planId}. After approval, submit its exact confirmCall.` },
               }),
               confirmation: { message, retryInput: confirmCall, completeInput: true },
             };
