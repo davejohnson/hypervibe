@@ -1972,7 +1972,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.domainTarget || environment.maintenance?.page === 'off') {
     const unsupportedDnsRouting = environment.dns && (environment.dns.provider !== 'cloudflare'
-      || (environment.dns.policy?.proxy ?? (environment.domainProxy === true ? 'on' : 'off')) !== 'on');
+      || (environment.dns.policy?.proxy ?? (environment.domainProxy === false ? 'off' : 'on')) !== 'on');
     if (!environment.domainTarget || !environment.domain || environment.domainProxy === false
       || unsupportedDnsRouting || environment.maintenance?.mode !== 'application' || environment.maintenance.enabled !== true) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['domainTarget'],

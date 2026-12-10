@@ -467,7 +467,6 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       const present = await read(record.name, record.type);
       if (identity.provider === 'cloudflare' && record.purpose !== 'verification') {
         for (const entry of present) if (entry.proxied !== undefined) proxyValues.add(entry.proxied);
-        if (record.purpose === 'traffic' && !present.length) proxyValues.add(false);
       }
       const recordAddress = dnsRecordAddress(identity, { ...record, authority: { kind: 'absent' } });
       if (record.purpose === 'traffic') {
@@ -569,7 +568,10 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
     if (!input.remove && publicSecurity?.caa.status === 'issuance_denied') return blocked('Effective CAA policy denies certificate issuance. Preserve it and review the issuer policy before attaching the domain.');
     for (const record of records) if (identity.provider === 'cloudflare' && trafficTypes.includes(record.type)) {
       if (unchangedAddresses.has(dnsRecordAddress(identity, record))) continue;
-      record.proxied = record.purpose !== 'verification' && policy.policy?.proxy === 'on';
+      const nonHttpRecord = record.purpose === 'verification'
+        || record.key.includes(':integration_')
+        || record.key.startsWith('sendgrid-');
+      record.proxied = !nonHttpRecord && policy.policy?.proxy === 'on';
       if (record.proxied) record.ttl = 1;
     }
     const retired: DnsRecordIntent[] = [];
