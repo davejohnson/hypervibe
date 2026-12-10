@@ -17,7 +17,7 @@ import {
   resolveManagedWorkflowContract,
 } from './ci-deploy.service.js';
 import { GITHUB_ACTIONS_ROLLBACK_OPERATION } from './ci-rollback.contract.js';
-import { APPLIED_SPEC_HASH_VARIABLE, environmentDeploymentContractHashForApply } from './deployment-contract.service.js';
+import { APPLIED_SPEC_HASH_VARIABLE, matchesEnvironmentDeploymentContractHashForApply } from './deployment-contract.service.js';
 import { MANAGED_CI_RELEASE_EVIDENCE_VERSION, managedCiReleaseArtifactPrefix } from './managed-ci-evidence.js';
 
 const runRepo = new RunRepository();
@@ -414,8 +414,7 @@ async function observeManagedCiRollback(params: {
     let appliedContractStale = false;
     if (params.redeployCurrent && currentAppliedVar !== undefined) {
       try {
-        const desiredHash = environmentDeploymentContractHashForApply(storedSpec.spec, params.environment.name);
-        appliedContractStale = (currentAppliedVar?.value?.trim() || '') !== desiredHash;
+        appliedContractStale = !matchesEnvironmentDeploymentContractHashForApply(currentAppliedVar?.value?.trim() || '', storedSpec.spec, params.environment.name);
       } catch { /* Informational only; never block restarting the running release. */ }
     }
 

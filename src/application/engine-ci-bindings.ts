@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { azureBuildTaskContent } from '../adapters/providers/azure/azure-build-task.js';
 import { azureCiRoleDefinitions } from '../adapters/providers/azure/azure-ci-roles.js';
 import { projectAzureCiRegistry } from '../adapters/providers/azure/azure-ci-registry.js';
@@ -19,7 +20,13 @@ import { federatedAwsOutboundAudiences } from '../domain/services/workload-ident
 import { azureKey, azureVaultSecretName } from '../adapters/providers/azure/tofu/azure-engine.config.js';
 import { engineCiIntent, type EngineCiIntent } from '../domain/spec/engine-ci.js';
 import { parseEngineCiBinding, type EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
-import { environmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
+import {
+  environmentDeploymentContractHashForApply,
+  legacyEnvironmentDeploymentContractHashForApply,
+} from '../domain/services/deployment-contract.service.js';
+import { readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
+import { releaseWorkflowPath } from './infrastructure-engine-ci.js';
+import { HYPERVIBE_VERSION } from '../version.js';
 import { engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys } from './engine-secrets.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 
@@ -182,6 +189,32 @@ function azureBuild(state: unknown, params: Extract<Params, { provider: 'azure' 
   return { registryId, registryLoginServer, buildTaskId };
 }
 
+function parseSemverTuple(version: string): [number, number, number] | null {
+  const matchVersion = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
+  if (!matchVersion) return null;
+  return [Number(matchVersion[1]), Number(matchVersion[2]), Number(matchVersion[3])];
+}
+
+function pinnedWorkflowPredatesCurrentRunner(environmentName: string): boolean {
+  const repoRoot = readRepoSpecFile()?.root ?? process.cwd();
+  const workflowPath = releaseWorkflowPath(repoRoot, environmentName);
+  let workflow: string;
+  try {
+    workflow = fs.readFileSync(workflowPath, 'utf8');
+  } catch {
+    return false;
+  }
+  const pinned = /@hypervibe\/hypervibe@(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/.exec(workflow)?.[1];
+  if (!pinned) return false;
+  const pinnedTuple = parseSemverTuple(pinned);
+  const currentTuple = parseSemverTuple(HYPERVIBE_VERSION);
+  if (!pinnedTuple || !currentTuple) return false;
+  for (let i = 0; i < 3; i++) {
+    if (pinnedTuple[i]! !== currentTuple[i]!) return pinnedTuple[i]! < currentTuple[i]!;
+  }
+  return false;
+}
+
 /** A complete reviewed apply (including noop) grants CI readiness only from exact private-state evidence. */
 export async function recordEngineCiBindings(ctx: CommandContext, engine: Pick<OpenTofuEngine, 'inspectState'>, params: Params): Promise<{ ready: boolean }> {
   const { context, spec, environmentName } = params;
@@ -190,10 +223,13 @@ export async function recordEngineCiBindings(ctx: CommandContext, engine: Pick<O
   try {
     const intent = engineCiIntent(spec, environmentName); if (!intent) return { ready: false };
     const env = spec.environments[environmentName]!;
+    const appliedContractHash = pinnedWorkflowPredatesCurrentRunner(environmentName)
+      ? legacyEnvironmentDeploymentContractHashForApply(spec, environmentName)
+      : environmentDeploymentContractHashForApply(spec, environmentName);
     const common = { version: 1, provider: params.provider, repository: intent.repository, branch: intent.branch, environmentName,
       ...(env.production !== undefined && { production: env.production }),
       ...(env.deploy?.autoDeploy !== undefined && { autoDeploy: env.deploy.autoDeploy }),
-      environmentId: context.environment.id, appliedContractHash: environmentDeploymentContractHashForApply(spec, environmentName), prefix: context.prefix };
+      environmentId: context.environment.id, appliedContractHash, prefix: context.prefix };
     let binding: EngineCiBinding;
     if (params.provider === 'aws') {
       const observed = await engine.inspectState({ backend: awsEngineBackend, auth: context.auth, state: context.state, configuration: { files: {}, resources: {} }, project: state => awsEnvironment(state, params, intent) });

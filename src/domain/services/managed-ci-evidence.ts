@@ -23,7 +23,28 @@ function canonicalizeEvidence(value) {
   );
 }
 
-function deploymentContractFingerprint(spec, environmentName) {
+function projectSecretForEnvironment(value, environmentName) {
+  const secret = asEvidenceRecord(value);
+  if (!secret) return value;
+  const projected = { ...secret, environments: [environmentName] };
+  const githubActions = asEvidenceRecord(secret.githubActions);
+  if (githubActions) {
+    const repository = githubActions.repository === true;
+    const environmentTargeted = Array.isArray(githubActions.environments)
+      && githubActions.environments.includes(environmentName);
+    if (repository || environmentTargeted) {
+      projected.githubActions = {
+        ...(repository ? { repository: true } : {}),
+        ...(environmentTargeted ? { environments: [environmentName] } : {}),
+      };
+    } else {
+      delete projected.githubActions;
+    }
+  }
+  return projected;
+}
+
+function buildDeploymentContractFingerprint(spec, environmentName, projectSecrets) {
   const document = asEvidenceRecord(spec);
   const environment = asEvidenceRecord(document && document.environments)?.[environmentName];
   if (!document || !asEvidenceRecord(environment)) {
@@ -36,6 +57,7 @@ function deploymentContractFingerprint(spec, environmentName) {
         return Array.isArray(environments) && environments.includes(environmentName);
       })
       .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      .map(([key, value]) => [key, projectSecrets ? projectSecretForEnvironment(value, environmentName) : value])
   );
   return createHash('sha256').update(JSON.stringify(canonicalizeEvidence({
     version: document.version,
@@ -46,6 +68,14 @@ function deploymentContractFingerprint(spec, environmentName) {
     environment,
     secrets,
   })), 'utf8').digest('hex');
+}
+
+function deploymentContractFingerprint(spec, environmentName) {
+  return buildDeploymentContractFingerprint(spec, environmentName, true);
+}
+
+function legacyDeploymentContractFingerprint(spec, environmentName) {
+  return buildDeploymentContractFingerprint(spec, environmentName, false);
 }
 `.trim();
 

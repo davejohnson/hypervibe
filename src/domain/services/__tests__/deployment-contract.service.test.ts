@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   environmentDeploymentContract,
   environmentDeploymentContractHash,
+  legacyEnvironmentDeploymentContract,
 } from '../deployment-contract.service.js';
 
 const SPEC = {
@@ -43,6 +44,19 @@ const SPEC = {
 describe('environment deployment contract', () => {
   it('includes only the selected environment and its applicable delegated secrets', () => {
     expect(environmentDeploymentContract(SPEC, 'staging')).toEqual({
+      version: 1,
+      project: 'contract-app',
+      gitRemoteUrl: 'git@github.com:dave/contract-app.git',
+      environmentName: 'staging',
+      environment: SPEC.environments.staging,
+      secrets: {
+        SHARED_KEY: {
+          ...SPEC.secrets.SHARED_KEY,
+          environments: ['staging'],
+        },
+      },
+    });
+    expect(legacyEnvironmentDeploymentContract(SPEC, 'staging')).toEqual({
       version: 1,
       project: 'contract-app',
       gitRemoteUrl: 'git@github.com:dave/contract-app.git',

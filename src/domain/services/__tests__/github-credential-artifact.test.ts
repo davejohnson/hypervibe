@@ -12,10 +12,10 @@ const dirs: string[] = [];
 afterEach(() => dirs.splice(0).forEach(dir => rmSync(dir, { recursive: true, force: true })));
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
 it('pins the reviewed server validator for the version-aware activation producer', () => {
-  // Reviewed with the versioned-activation migration at server renderer revision 8.
-  // This migration must not silently change locked server-only workflows.
+  // Reviewed with the scoped deployment-contract migration at server renderer revision 10.
+  // Any unintended change to the embedded validator must fail this pin.
   expect(createHash('sha256').update(releaseEvidenceValidationRuntime().trim() + '\n').digest('hex'))
-    .toBe('d610f35e8cd7d4fc90bb876cc9db305cf05f71835e3f34f854b0074003f96349');
+    .toBe('5d8ac485090c7bc09bd1a2bc872b3269593826eb7380c13c5d371a253fa07bbb');
 });
 it('joins accepted credential operations only to exact native deployment output in the executed producer', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hv-credential-artifact-')); dirs.push(dir);

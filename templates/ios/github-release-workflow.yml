@@ -172,8 +172,8 @@ jobs:
               }
               const serverEvidence = JSON.parse(require('fs').readFileSync(process.env.HYPERVIBE_SERVER_EVIDENCE_PATH, 'utf8'));
               const hashSource = Buffer.from(process.env.HYPERVIBE_SERVER_CONTRACT_RUNTIME, 'base64').toString('utf8');
-              const sourceContract = new Function('spec', 'environmentName', 'createHash', hashSource + '\nreturn deploymentContractFingerprint(spec, environmentName);')(spec, process.env.HYPERVIBE_ENVIRONMENT, require('node:crypto').createHash);
-              if (serverEvidence.deploymentContractFingerprint !== sourceContract) throw new Error('different source deployment contract');
+              const acceptedContracts = new Function('spec', 'environmentName', 'createHash', hashSource + '\nreturn [deploymentContractFingerprint(spec, environmentName), legacyDeploymentContractFingerprint(spec, environmentName)];')(spec, process.env.HYPERVIBE_ENVIRONMENT, require('node:crypto').createHash);
+              if (!acceptedContracts.includes(serverEvidence.deploymentContractFingerprint)) throw new Error('different source deployment contract');
             } catch {
               throw new Error('The deployed source mobile configuration cannot be verified against this reviewed workflow. Apply the matching iOS workflow or select matching deployed source before building.');
             }

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { environmentDeploymentContractHash } from '../services/deployment-contract.service.js';
+import { matchesEnvironmentDeploymentContractHash } from '../services/deployment-contract.service.js';
 import { assertEngineCiIntent, engineCiIntent } from './engine-ci.js';
 import { projectSpecSchema } from './spec.schema.js';
 import { stripRetiredSpecFields } from './retired-spec-fields.js';
@@ -86,7 +86,7 @@ export function admitEngineCiRelease(input: { rawSpec: unknown; bindings: unknow
     || binding.environmentName !== input.environmentName || binding.repository !== intent.repository || binding.branch !== intent.branch
     || input.repository !== binding.repository || input.ref !== `refs/heads/${binding.branch}` || !/^[a-f0-9]{40}$/.test(input.sha)
     || spec.environments[input.environmentName]?.hosting.provider !== binding.provider
-    || environmentDeploymentContractHash(input.rawSpec as Parameters<typeof environmentDeploymentContractHash>[0], input.environmentName) !== binding.appliedContractHash) {
+    || !matchesEnvironmentDeploymentContractHash(binding.appliedContractHash, input.rawSpec as Parameters<typeof matchesEnvironmentDeploymentContractHash>[1], input.environmentName)) {
     throw new Error('The committed deployment contract does not match this applied environment, repository, branch and revision. Run hv_plan and hv_apply before releasing.');
   }
   const services = spec.environments[input.environmentName]!.services;
