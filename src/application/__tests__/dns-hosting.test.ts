@@ -654,5 +654,25 @@ describe('hosting DNS saved-plan boundary', () => {
       project: f.project, spec: f.spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions,
     })).toHaveProperty('blocked');
     expect(dns.prepare).toHaveBeenCalledTimes(3);
+
+    // 5. Maintenance stage plans omit domain actions and must not trigger DNS planning (with or without environment.dns).
+    const maintenanceActions: PlanAction[] = [
+      {
+        id: 'maintenance:production:edge',
+        type: 'update',
+        resource: { kind: 'maintenance', name: 'app.example.com', provider: 'cloudflare' },
+        verified: true,
+        requiresConfirm: true,
+        reason: 'Serve a verified maintenance response while production is paused',
+        metadata: { operation: 'maintenanceEdgeEnable', environmentName: 'production', hostname: 'app.example.com' },
+      },
+    ];
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: maintenanceActions,
+    })).toBeNull();
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec: f.spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: maintenanceActions,
+    })).toBeNull();
+    expect(dns.prepare).toHaveBeenCalledTimes(3);
   });
 });
