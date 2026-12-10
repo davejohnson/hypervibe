@@ -20,6 +20,26 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+function projectSecretForEnvironment(
+  value: unknown,
+  environmentName: string
+): unknown {
+  const secret = asRecord(value);
+  if (!secret) return value;
+  const projected: Record<string, unknown> = {
+    ...secret,
+    environments: [environmentName],
+  };
+  const githubActions = asRecord(secret.githubActions);
+  if (githubActions && Array.isArray(githubActions.environments)) {
+    projected.githubActions = {
+      ...githubActions,
+      environments: githubActions.environments.includes(environmentName) ? [environmentName] : [],
+    };
+  }
+  return projected;
+}
+
 export function environmentDeploymentContract(
   spec: DeploymentContractSpec,
   environmentName: string
@@ -37,6 +57,7 @@ export function environmentDeploymentContract(
         return Array.isArray(environmentsForSecret) && environmentsForSecret.includes(environmentName);
       })
       .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
+      .map(([key, value]) => [key, projectSecretForEnvironment(value, environmentName)])
   );
 
   return {

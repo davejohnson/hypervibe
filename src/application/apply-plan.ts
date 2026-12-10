@@ -1249,6 +1249,17 @@ export async function executePlanApply(ctx: CommandContext, params: {
       envSpec,
       { hostingOnly: retainedCleanupOnly || secretsOnly }
     ));
+    const rateLimited = rateLimitObservationBlocker(observed, envSpec.hosting.provider);
+    if (rateLimited) {
+      return {
+        kind: 'blocked',
+        applyBlocked: [{
+          category: 'prerequisite',
+          provider: envSpec.hosting.provider,
+          reason: rateLimited,
+        }],
+      };
+    }
     freshFingerprint = observed ? fingerprintObservedState(observed) : null;
   }
   if (planScope === 'full' && desiredNativeAutoDeploy(envSpec) !== undefined) {
@@ -5130,4 +5141,17 @@ export async function applyDatabaseSeed(
       },
     },
   };
+}
+
+/** Detect a provider HTTP 429 rate-limit failure on pre-apply observation so apply does not misreport drift. */
+export function rateLimitObservationBlocker(
+  observed: ObservedState | null | undefined,
+  provider: string
+): string | undefined {
+  if (!observed?.partial || !observed.warnings?.length) return undefined;
+  const hit = observed.warnings.find((warning) => /\b429\b|rate limit exceeded/i.test(warning));
+  if (!hit) return undefined;
+  const retry = hit.match(/try again in\s+(\d+(?:\.\d+)?)\s+seconds?/i);
+  const wait = retry ? ` — wait about ${Math.ceil(Number(retry[1]))} seconds and retry.` : ' — wait a moment and retry.';
+  return `Provider ${provider} API rate limit exceeded (HTTP 429)${wait} Live infrastructure was not modified.`;
 }
