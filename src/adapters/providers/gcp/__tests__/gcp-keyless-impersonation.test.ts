@@ -198,7 +198,7 @@ describe('GCP keyless service-account impersonation', () => {
       method: 'PUT',
       expiresSeconds: 3600,
       now,
-      fetchImpl: vi.fn(async (input: string | URL, init?: RequestInit) => {
+      fetchImpl: vi.fn<typeof fetch>(async (input, init) => {
         expect(String(input)).toBe(
           `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(DEPLOY_EMAIL)}:signBlob`
         );

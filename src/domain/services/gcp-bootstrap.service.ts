@@ -1,5 +1,5 @@
 import { invalidGoogleSignature } from '../errors/rejected-cloud-credential.js';
-import { isImpersonationDeniedError, parseImpersonationCredential } from '../../adapters/providers/gcp/gcp-project-operator.js';
+import { isImpersonationDeniedError, parseImpersonationCredential } from './gcp-impersonation.js';
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';

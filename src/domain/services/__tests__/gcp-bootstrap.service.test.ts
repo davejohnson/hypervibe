@@ -1467,7 +1467,7 @@ describe('runGcpBootstrap', () => {
     const client = makeClient({
       getAuthenticatedUserEmail: vi.fn(async () => 'dave@landseaproperty.com'),
     });
-    const setupProject = vi.fn(async () => ({
+    const setupProject = vi.fn(async (_input: unknown) => ({
       success: true,
       mode: 'confirm' as const,
       planId: 'keyless-plan',
