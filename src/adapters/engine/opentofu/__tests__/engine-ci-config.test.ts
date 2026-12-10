@@ -19,7 +19,7 @@ import { ensureEngineBinary } from '../install.js';
 const cipher = { encrypt: (text: string) => Buffer.from(text).toString('base64'), decrypt: (text: string) => Buffer.from(text, 'base64').toString() };
 const spendWarning = { monthlyAmount: 25, ownerEmail: 'owner@example.org' };
 const ci = { repository: 'owner/app', branch: 'main', environmentName: 'test' };
-describe('CI identity graphs with pinned provider binaries', () => {
+describe.concurrent('CI identity graphs with pinned provider binaries', () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-ci-identity-config-'));
   let engine: OpenTofuEngine;
   beforeAll(async () => {

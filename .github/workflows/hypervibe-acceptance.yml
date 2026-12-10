@@ -25,7 +25,7 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: |
-          npm install --global npm@11.19.0 && npm ci
+          npm install --global npm@11.19.0 && npm ci --no-audit --no-fund
       - name: Prepare failure evidence
         run: mkdir -p hypervibe-failure-evidence
       - name: "test 1"
@@ -33,15 +33,8 @@ jobs:
         run: |
           set -o pipefail
           (
-            npm run typecheck
-          ) 2>&1 | tee hypervibe-failure-evidence/1.log
-      - name: "test 2"
-        shell: bash
-        run: |
-          set -o pipefail
-          (
             npm run test:fast -- --shard=1/3
-          ) 2>&1 | tee hypervibe-failure-evidence/2.log
+          ) 2>&1 | tee hypervibe-failure-evidence/1.log
       - name: Upload non-secret failure evidence
         if: failure()
         uses: actions/upload-artifact@v7

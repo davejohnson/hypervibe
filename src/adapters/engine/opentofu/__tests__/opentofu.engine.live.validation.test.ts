@@ -32,7 +32,7 @@ import { engineProcessEnv, runTofu } from '../runner.js';
 import { materializeWorkingDirectory } from '../workspace.js';
 import { builtinBackend, useLiveEngine } from './live-engine.fixture.js';
 
-describe('OpenTofu engine (real binary, no cloud writes): generated configuration against pinned providers', () => {
+describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated configuration against pinned providers', () => {
   const live = useLiveEngine();
   const { dataDir } = live;
   let engine: OpenTofuEngine;

@@ -39,6 +39,19 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
     : client === 'agy' ? agyConfig() : openCodeConfig('json');
   const writeConfig = (file: string, text: string) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); };
   const transpiledSources = new Map<string, string>();
+  let compiledBuildDir: string | undefined;
+  const ensureCompiledBuild = () => {
+    if (compiledBuildDir) return compiledBuildDir;
+    const root = fileURLToPath(new URL('../../../../', import.meta.url));
+    const outDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-install-build-'));
+    const compile = spawnSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
+      '-p', path.join(root, 'tsconfig.build.json'), '--noCheck', '--declaration', 'false',
+      '--declarationMap', 'false', '--sourceMap', 'false', '--outDir', outDir,
+    ], { encoding: 'utf8' });
+    expect(compile.status, compile.stderr || compile.stdout).toBe(0);
+    compiledBuildDir = outDir;
+    return outDir;
+  };
   beforeAll(() => {
     for (const relative of ['index.ts', 'entrypoint.ts', 'version.ts', 'utils/redact-sensitive-string.ts', 'interfaces/cli/install.ts', 'interfaces/cli/io.ts']) {
       const source = readFileSync(new URL(`../../../${relative}`, import.meta.url), 'utf8');
@@ -49,6 +62,7 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
   });
   afterAll(() => {
     transpiledSources.clear();
+    if (compiledBuildDir) rmSync(compiledBuildDir, { recursive: true, force: true });
   });
   const packagedExecutable = (version = HYPERVIBE_VERSION) => {
     const packageDirectory = path.join(directory, `package-${version}`);
@@ -144,12 +158,9 @@ if (client === 'codex' && args[1] === 'list') {
     installPreviousRelease(target);
     const current = packagedExecutable();
     const root = fileURLToPath(new URL('../../../../', import.meta.url));
-    const compile = spawnSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
-      '-p', path.join(root, 'tsconfig.build.json'), '--noCheck', '--declaration', 'false',
-      '--declarationMap', 'false', '--sourceMap', 'false', '--outDir', path.dirname(current),
-    ], { encoding: 'utf8' });
-    expect(compile.status, compile.stderr || compile.stdout).toBe(0);
-    cpSync(path.dirname(current), path.join(directory, 'package-0.0.1/dist'), { recursive: true });
+    const compiled = ensureCompiledBuild();
+    cpSync(compiled, path.dirname(current), { recursive: true });
+    cpSync(compiled, path.join(directory, 'package-0.0.1/dist'), { recursive: true });
 
     for (const version of ['0.0.1', HYPERVIBE_VERSION]) {
       symlinkSync(path.join(root, 'templates'), path.join(directory, `package-${version}/templates`));

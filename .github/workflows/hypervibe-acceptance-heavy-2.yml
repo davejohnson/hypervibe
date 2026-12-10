@@ -25,12 +25,12 @@ jobs:
           cache: npm
       - name: Install dependencies
         run: |
-          npm install --global npm@11.19.0 && npm ci
+          npm install --global npm@11.19.0 && npm ci --no-audit --no-fund
       - name: "Cache OpenTofu test cache"
         uses: actions/cache@v4
         with:
           path: ".build/test-tofu-cache"
-          key: ${{ runner.os }}-hv-opentofu-test-cache-${{ hashFiles('src/adapters/engine/opentofu/versions.ts', 'src/adapters/providers/gcp/tofu/gcp-engine.backend.ts', 'src/adapters/providers/gcp/tofu/gcp-setup.backend.ts', 'src/adapters/providers/aws/tofu/aws-engine.backend.ts', 'src/adapters/providers/azure/tofu/azure-engine.backend.ts', 'src/adapters/dns/tofu/provider-pins.ts') }}
+          key: ${{ runner.os }}-hv-opentofu-test-cache-${{ hashFiles('src/adapters/engine/opentofu/versions.ts', 'src/adapters/providers/gcp/tofu/gcp-engine.backend.ts', 'src/adapters/providers/gcp/tofu/gcp-setup.backend.ts', 'src/adapters/providers/aws/tofu/aws-engine.backend.ts', 'src/adapters/providers/azure/tofu/azure-engine.backend.ts', 'src/adapters/dns/tofu/provider-pins.ts', 'src/adapters/providers/backup-enrollment-witness.ts', 'src/adapters/providers/azure/tofu/azure-domain.config.ts') }}
           restore-keys: |
             ${{ runner.os }}-hv-opentofu-test-cache-
       - name: Prepare failure evidence

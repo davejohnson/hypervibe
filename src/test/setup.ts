@@ -6,3 +6,7 @@ process.env.HYPERVIBE_DISABLE_IMPLICIT_DEPLOY_ENV_FILE ??= '1';
 // ~/.hypervibe key. Security-specific tests explicitly unset this value and
 // point HYPERVIBE_DATA_DIR at their own temporary directory.
 process.env.HYPERVIBE_SECRET_KEY ??= '00'.repeat(32);
+// Use OpenTofu's minimum 200,000 PBKDF2-SHA256 iterations in synthetic tests so
+// hundreds of engine subprocesses do not spend minutes in key derivation. A live
+// lifecycle test explicitly unsets this to exercise the default production settings.
+process.env.HYPERVIBE_TEST_FAST_PBKDF2 ??= '1';

@@ -92,8 +92,20 @@ export function loadOrCreateStatePassphrase(paths: EngineStatePaths, cipher: Eng
  */
 export function encryptionEnvironment(passphrase: string, name = 'hypervibe'): Record<string, string> {
   if (!/^[A-Za-z0-9_-]{32,}$/.test(passphrase)) throw new Error('Engine state passphrase has an unexpected format.');
+  // Production uses OpenTofu's default 600,000 PBKDF2-SHA512 iterations. Tests set
+  // HYPERVIBE_TEST_FAST_PBKDF2=1 to use OpenTofu's minimum 200,000 PBKDF2-SHA256
+  // iterations (hardware-accelerated) across hundreds of synthetic engine runs.
+  const pbkdf2Lines = process.env.HYPERVIBE_TEST_FAST_PBKDF2 === '1'
+    ? [
+        `key_provider "pbkdf2" "${name}" {`,
+        `  passphrase = "${passphrase}"`,
+        '  iterations = 200000',
+        '  hash_function = "sha256"',
+        '}',
+      ]
+    : [`key_provider "pbkdf2" "${name}" { passphrase = "${passphrase}" }`];
   const config = [
-    `key_provider "pbkdf2" "${name}" { passphrase = "${passphrase}" }`,
+    ...pbkdf2Lines,
     `method "aes_gcm" "${name}" { keys = key_provider.pbkdf2.${name} }`,
     'state {', `  method = method.aes_gcm.${name}`, '  enforced = true', '}',
     'plan {', `  method = method.aes_gcm.${name}`, '  enforced = true', '}',
