@@ -224,6 +224,7 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
   const targetSpec = params.spec.environments[params.to]!;
   const declared = new Set([
     ...Object.keys(targetSpec.envVars),
+    ...(targetSpec.removeEnvVars ?? []),
     ...Object.entries(params.spec.secrets)
       .filter(([, secret]) => secret.ownership === 'hypervibe' && secret.environments.includes(params.to)).map(([key]) => key),
     ...databaseEnvAliasKeys(params.sourceSpec),
