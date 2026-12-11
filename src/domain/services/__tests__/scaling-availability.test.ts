@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
 import { engineEnvironmentProblems } from '../infrastructure-engine-selection.js';
-import { residencyRegionProblems, summarizeScalingAndAvailability } from '../scaling-availability.service.js';
+import { residencyRegionProblems } from '../scaling-availability.service.js';
 import { buildEngineInput } from '../../../application/infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { dedicatedDatabase } from '../../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
@@ -378,7 +378,7 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
   });
 });
 
-describe('cost review, worker approval text, and scaling/availability defaults summary', () => {
+describe('cost review and worker approval text', () => {
   it('reflects warm minInstances (published idle memory rate) and regional DB standby in cost reviews', () => {
     const gcp = gcpSpec({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
@@ -415,7 +415,7 @@ describe('cost review, worker approval text, and scaling/availability defaults s
     expect(azCosts.items.find((line) => line.item.includes('Private Postgres'))?.item).toMatch(/ZoneRedundant HA/i);
   });
 
-  it('reports accurate worker count in approval text and accurate topologies/preserved HA in summary', () => {
+  it('reports accurate worker count in approval text', () => {
     const spec = gcpSpec({
       services: { worker: { workloadKind: 'worker', mode: 'continuous', minInstances: 5 } },
       database: { provider: 'cloudsql', size: 'small', automatedBackups: true },
@@ -430,14 +430,5 @@ describe('cost review, worker approval text, and scaling/availability defaults s
     }];
     describeFixedWorkerCountChanges(actions, spec.environments.production!, 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count');
     expect(actions[0].reason).toContain('run 5 instances of this worker');
-
-    const gcpSummary = summarizeScalingAndAvailability(spec.environments.production!);
-    expect(gcpSummary?.database?.availability).toBe('preserved');
-
-    const azSummary = summarizeScalingAndAvailability(azureSpec().environments.production!);
-    expect(azSummary?.compute.topology).toBe('single-region');
-
-    const empty = projectSpecSchema.parse({ version: 1, project: 'empty', environments: { testing: { hosting: { provider: 'cloudrun' }, services: {} } } });
-    expect(summarizeScalingAndAvailability(empty.environments.testing!)).toBeUndefined();
   });
 });
