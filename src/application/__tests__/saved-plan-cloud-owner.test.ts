@@ -137,6 +137,14 @@ describe('the cloud that owns a saved apply', () => {
     expect(f.reached).toEqual([]);
   });
 
+  it.each([undefined, 'europe-west1'])('checks the saved Google region %s against the environment default', async region => {
+    const f = fixture('cloudrun', { ...gcp, region });
+    const result = await f.apply();
+    expect(f.reached).toEqual([]);
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringContaining('cloud target') }] } } });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it('still dispatches the reviewed AWS snapshot after its environment leaves the spec', async () => {
     const f = fixture('aws', { ...aws, teardown: true }, null, { actions: [snapshot], currentAtReview: true });
     const result = await f.apply();
@@ -151,6 +159,22 @@ describe('the cloud that owns a saved apply', () => {
       expect(f.reached).toEqual([]);
       expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringContaining('hv_plan') }] } } });
     });
+
+  describe.each([['removed', null], ['declared', 'aws']] as const)('with a %s AWS environment', (_label, current) => {
+    it.each([
+      ['a different approval ID', { id: 'unrelated-record' }],
+      ['a different resource and confirmation', { resource: { ...snapshot.resource, kind: 'service' }, requiresConfirm: false, dataBearing: false }],
+      ['unverified evidence', { verified: false }],
+      ['extra operation metadata', { metadata: { ...snapshot.metadata, engineSegment: 'unrecognized' } }],
+      ['background execution', { background: true }],
+    ] as const)('refuses a final snapshot review with %s before calling AWS', async (_scenario, changed) => {
+      const f = fixture('aws', { ...aws, teardown: true }, current, { actions: [{ ...snapshot, ...changed }], currentAtReview: true });
+      const result = await f.apply();
+      expect(f.reached).toEqual([]);
+      expect(result).toMatchObject({ ok: false });
+      expect(fetch).not.toHaveBeenCalled();
+    });
+  });
 
   it('uses the shared Google server review when its filing environment now runs on AWS', async () => {
     const action = { id: 'shared-database:unprotect-server', type: 'update', verified: true, requiresConfirm: true,
@@ -172,6 +196,16 @@ describe('the cloud that owns a saved apply', () => {
     resource: { kind: 'storage', provider: 'gcp', name: 'reviewed-project' } };
   const stateReview = { step: 'reuse', configuration: 'reviewed', repository: 'example/project', sources: [],
     bindingDigest: 'binding', existingStore: 'a'.repeat(64), label: 'reviewed-project' };
+
+  it('checks the saved environment identity before preparing a project-state review', async () => {
+    const f = fixture('cloudrun', { projectManagement: stateReview }, 'cloudrun',
+      { scope: 'project-engine-state', actions: [stateAction], previousEnvironment: true, currentAtReview: true });
+    const prepare = vi.spyOn(projectState, 'applyProjectManagement').mockResolvedValue({ kind: 'blocked', reason: 'Reached state manager.' });
+    const result = await f.apply();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringContaining('environment that owns this plan') }] } } });
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it('keeps a project-state review bound to its own environment when it also carries a shared-server flag', async () => {
     const f = fixture('cloudrun', { projectManagement: stateReview, serverRemoval: true }, 'cloudrun',

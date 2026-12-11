@@ -19,7 +19,7 @@ describe('cloud engine registry', () => {
 
   it('requires a reviewed native target for an ordinary infrastructure plan', () => {
     expect(cloudEngineForPlan({ environmentName: 'aws', engine: { aws: { accountId: '1' } } }, spec)?.id).toBe('aws');
-    expect(cloudEngineForPlan({ environmentName: 'gcp', engine: { gcpProjectId: 'p' } }, spec)?.id).toBe('gcp');
+    expect(cloudEngineForPlan({ environmentName: 'gcp', engine: { gcpProjectId: 'p', region: 'us-central1' } }, spec)?.id).toBe('gcp');
     expect(cloudEngineForPlan({ environmentName: 'removed', engine: { azure: {} } }, spec)).toBeUndefined();
     expect(cloudEngineForPlan({ environmentName: 'aws' }, spec)).toBeUndefined();
   });

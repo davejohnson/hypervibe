@@ -1,4 +1,18 @@
 import type { ReportCloudTarget } from './plan-report.js';
+import type { PlanAction } from './plan.types.js';
+
+export const AWS_FINAL_SNAPSHOT_ACTION_ID = 'database-snapshot:final';
+export const AWS_SNAPSHOT_DELETE_OPERATION = 'awsSnapshotDelete';
+
+/** A retained snapshot belongs to the account that reviewed this exact, confirmed deletion. */
+export function isReviewedAwsFinalSnapshot(action: PlanAction, accountId: string): boolean {
+  const { metadata, resource } = action;
+  return action.id === AWS_FINAL_SNAPSHOT_ACTION_ID && action.type === 'destroy'
+    && action.verified && action.dataBearing === true && action.requiresConfirm === true && !action.background
+    && resource.provider === 'aws' && resource.kind === 'database' && resource.name.trim().length > 0
+    && metadata?.operation === AWS_SNAPSHOT_DELETE_OPERATION && metadata.accountId === accountId
+    && metadata.identifier === resource.name && Object.keys(metadata).length === 3;
+}
 
 function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined;

@@ -55,6 +55,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
+import { AWS_FINAL_SNAPSHOT_ACTION_ID, AWS_SNAPSHOT_DELETE_OPERATION } from '../domain/plan/saved-engine-target.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
@@ -75,7 +76,7 @@ export const AWS_PARAMETER_OPERATION = 'awsParameterEnsure';
 export const AWS_DATABASE_LOGIN_OPERATION = 'awsDatabaseLoginEnsure';
 export const AWS_BUCKET_EMPTY_OPERATION = 'awsBucketEmpty';
 export const AWS_TEARDOWN_CLEANUP_OPERATION = 'awsTeardownCleanup';
-export const AWS_SNAPSHOT_DELETE_OPERATION = 'awsSnapshotDelete';
+export { AWS_SNAPSHOT_DELETE_OPERATION };
 export const AWS_IMAGE_BUILD_OPERATION = 'awsImageBuild';
 export const AWS_DATABASE_DROP_OPERATION = 'awsDatabaseDrop';
 
@@ -640,7 +641,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   if (typeof access === 'object') return { blocked: [access.unknown] };
   const snapshotAction = (identifier: string, dependsOn: string[]): PlanAction => ({
-    id: 'database-snapshot:final', type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
+    id: AWS_FINAL_SNAPSHOT_ACTION_ID, type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
     resource: { kind: 'database', name: identifier, provider: 'aws' },
     reason: `Hypervibe will permanently delete the final database snapshot ${identifier}; the database can no longer be restored.`,
     ...(dependsOn.length ? { dependsOn } : {}),

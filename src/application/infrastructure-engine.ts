@@ -112,7 +112,7 @@ import type { Service } from '../domain/entities/service.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import { projectSpecSchema, type EnvironmentSpec, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
+import { DEFAULT_GCP_REGION, gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import {
@@ -157,7 +157,6 @@ import { ENGINE_DATABASE_URL_KEY, engineSecretId } from '../domain/services/engi
 export { ENGINE_DATABASE_URL_KEY, engineSecretId };
 /** Google's public sample container, pinned by digest; serves until the first release. */
 export const ENGINE_HOLDING_IMAGE = 'us-docker.pkg.dev/cloudrun/container/hello@sha256:1fde53e0b892bff3072b3cac1c0e37178e9c0b98cf0b01e83956915e02b828c7';
-const DEFAULT_REGION = 'us-central1';
 
 
 // Traffic handoffs (domainTarget) to an engine-managed environment verify its exact live web service.
@@ -367,7 +366,7 @@ export async function resolveEngineContext(
 ): Promise<EngineContext | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName]!;
   const environmentProjectId = environmentSpec.hosting.gcpProjectId;
-  const region = environmentSpec.hosting.region ?? DEFAULT_REGION;
+  const region = environmentSpec.hosting.region ?? DEFAULT_GCP_REGION;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   if (environmentProjectId) {
     const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, environmentProjectId, region)
