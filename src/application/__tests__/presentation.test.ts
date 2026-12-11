@@ -25,6 +25,17 @@ describe('command presentation', () => {
     expect(formatCommandResult('hv_apply', commandSuccess({ applied: true, environment: 'production', receipts: [],
       cloudTarget: { provider: 'gcp', projectId: 'hv-example-prod' } }))).toContain('Target: Google Cloud project hv-example-prod');
   });
+  it('names who is signed in on this machine and flags a login that cannot open the target', () => {
+    const plan = (cloudLogin: object) => formatCommandResult('hv_plan', commandSuccess({ environment: 'production',
+      cloudTarget: { provider: 'gcp', projectId: 'hv-example-prod' }, cloudLogin, actions: [] }));
+    const reached = plan({ status: 'signed_in', user: 'pat@example.com', reachesTarget: true, targetName: 'Example Prod' });
+    expect(reached).toContain('Target: Google Cloud project Example Prod (hv-example-prod)\nSigned in: pat@example.com\n');
+    expect(reached.split('pat@example.com')).toHaveLength(2);
+    expect(plan({ status: 'signed_in', user: 'pat@example.com', reachesTarget: false }))
+      .toContain("Signed in: pat@example.com. ⚠️ This login cannot open the target; Hypervibe's deployment access makes the change.");
+    expect(plan({ status: 'not_signed_in' })).toContain('Signed in: no usable Google Cloud login on this machine');
+    expect(plan({ status: 'unknown', reason: 'The sign-in check timed out.' })).toContain('Signed in: could not be checked. The sign-in check timed out.');
+  });
   it('keeps complete release failures and their log links readable', () => {
     const message = 'The selected private repository could not be read with the connected GitHub account. Connect repository read access before retrying the deployment.';
     const logsUrl = 'https://console.cloud.google.com/cloud-build/builds/long-build-identifier?project=example';

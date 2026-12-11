@@ -1003,10 +1003,10 @@ function formatWarningForDisplay(warning: string): string {
 }
 
 /** Names the cloud account a plan or apply changes, so it is visible in the harness before approval. */
-function cloudTargetLine(value: unknown): string | undefined {
+function cloudTargetLine(value: unknown, name?: string): string | undefined {
   const target = record(value);
   const named = (label: string, id: unknown, extra?: unknown) => stringValue(id)
-    && [`Target: ${label} ${stringValue(id)}`, stringValue(extra)].filter(Boolean).join(' · ');
+    && [`Target: ${label} ${name ? `${name} (${stringValue(id)})` : stringValue(id)}`, stringValue(extra)].filter(Boolean).join(' · ');
   switch (target?.provider) {
     case 'gcp': return named('Google Cloud project', target.projectId) || undefined;
     case 'aws': return named('AWS account', target.accountId, target.region) || undefined;
@@ -1016,12 +1016,28 @@ function cloudTargetLine(value: unknown): string | undefined {
   }
 }
 
+/** The login on this machine is the person reviewing; Hypervibe's deployment access makes the change. */
+function cloudLoginLine(value: unknown, provider: unknown): string | undefined {
+  const login = record(value);
+  const cloud = provider === 'gcp' ? 'Google Cloud' : provider === 'aws' ? 'AWS' : provider === 'azure' ? 'Azure' : 'cloud';
+  switch (login?.status) {
+    case 'signed_in': return login.reachesTarget === true ? `Signed in: ${stringValue(login.user)}`
+      : `Signed in: ${stringValue(login.user)}. ⚠️ This login cannot open the target; Hypervibe's deployment access makes the change.`;
+    case 'not_signed_in': return `Signed in: no usable ${cloud} login on this machine`;
+    case 'unknown': return `Signed in: could not be checked. ${stringValue(login.reason) ?? ''}`.trimEnd();
+    default: return undefined;
+  }
+}
+
 function renderPresentation(presentation: CommandPresentation, envelope: CommandEnvelope): string {
   const lines = [formatHypervibeHeader(presentation.icon, presentation.title)];
   if (presentation.context) lines.push(presentation.context);
   const review = record(envelope.data) ?? record(envelope.error?.details);
-  const target = cloudTargetLine(review?.cloudTarget);
+  const login = record(review?.cloudLogin);
+  const target = cloudTargetLine(review?.cloudTarget, stringValue(login?.targetName));
   if (target) lines.push(target);
+  const signedIn = target && cloudLoginLine(login, record(review?.cloudTarget)?.provider);
+  if (signedIn) lines.push(signedIn);
   if (presentation.summary) lines.push('', presentation.summary);
   const reviewUrl = stringValue(review?.reviewUrl);
   const reportPath = stringValue(review?.htmlPath) ?? stringValue(record(review?.grants)?.htmlPath);
@@ -1060,7 +1076,7 @@ export function formatCommandResult(commandId: string, envelope: CommandEnvelope
   // The target has its own line above the summary; keep it out of the generic detail rows.
   const shown = record(envelope.data);
   if (envelope.ok && shown?.cloudTarget) {
-    const { cloudTarget: _target, ...rest } = shown;
+    const { cloudTarget: _target, cloudLogin: _login, ...rest } = shown;
     envelope = { ...envelope, data: rest };
   }
   if (!envelope.ok) {
