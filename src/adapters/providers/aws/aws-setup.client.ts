@@ -9,9 +9,6 @@ import {
 } from '@aws-sdk/client-iam';
 import type { AwsSignInSession } from './aws-signin.client.js';
 import { readRolePolicies, sameDocument, tagged } from './aws-setup-iam-reads.js';
-import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
-import { probeAwsOrgPolicies } from './aws-org-preflight.js';
-import type { OrgPolicyFinding } from '../../../domain/ports/org-policy.port.js';
 import { AWS_WEB_INFRASTRUCTURE_ROLE, awsWebInfrastructureRoleArn } from './tofu/aws-engine.config.js';
 
 /**
@@ -219,7 +216,6 @@ export interface AwsSetupPlan {
   retiringRoles: string[];
   savedKeyReview?: string;
   changes: AwsSetupChange[];
-  orgPolicyFindings?: OrgPolicyFinding[];
   /** True when every change is already in place. */
   ready: boolean;
 }
@@ -409,7 +405,7 @@ async function reviewSavedKeys(iam: IAMClient, account: string, region: string, 
 }
 
 /** Read-only: what setup would create or update in this account. */
-export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; savedKeys?: LocalKey[]; recoverUnreadableConnection?: boolean; spec?: ProjectSpec }): Promise<AwsSetupPlan> {
+export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; savedKeys?: LocalKey[]; recoverUnreadableConnection?: boolean }): Promise<AwsSetupPlan> {
   const iam = iamClient(session);
   const account = session.accountId;
   const keys = await reviewSavedKeys(iam, account, params.region, params.savedKeys ?? [], !!params.recoverUnreadableConnection);
@@ -454,11 +450,9 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
   if (keys?.revoked.length && !keys.reusable) changes.push({ id: 'replace-deployment-key', state: 'create',
     change: `Replace the revoked deployment key for ${LOCAL_USER} in AWS account ${account} and update its saved connections on this computer.` });
-  const orgPreflight = await probeAwsOrgPolicies({ session, region: params.region, spec: params.spec }).catch(() => ({ findings: [], unchecked: [] }));
   return {
     ...(keys && { savedKeyReview: keys.digest }),
     accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
-    ...(orgPreflight.findings.length > 0 ? { orgPolicyFindings: orgPreflight.findings } : {}),
     ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }

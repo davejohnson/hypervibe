@@ -40,7 +40,7 @@ export type AzureConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
   | { status: 'needs_subscription'; subscriptions: AzureSubscription[]; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; orgPolicyFindings?: AzureSetupPlan['orgPolicyFindings']; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; message: string }
   | { status: 'connected'; subscriptionId: string; location: string; resourceGroup: string; message: string };
 
 function accessDisplay(project: Project, session: AzureSignInSession, plan: AzureSetupPlan, visible: AzureSetupChange[]) {
@@ -109,10 +109,7 @@ export async function connectAzure(params: {
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in your Azure subscription <span title="Subscription ${escapeHtml(display.subscriptionId)}">${escapeHtml(display.subscriptionName)}</span> and stops using this sign-in. These cost nothing. `
           + `<span class="muted small nowrap" title="The Azure region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
-        items: [
-          ...(plan.orgPolicyFindings ?? []).map((f) => `<strong>[Org policy ${escapeHtml(f.severity)}]</strong> ${escapeHtml(f.message)}`),
-          ...display.changes.map((change) => escapeHtml(change.change)),
-        ],
+        items: display.changes.map((change) => escapeHtml(change.change)),
         approveLabel: `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})`,
         apply: async () => {
           try {
@@ -140,7 +137,6 @@ export async function connectAzure(params: {
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, subscriptionId: display.subscriptionId, subscriptionName: display.subscriptionName, location: display.region, signedInAs: display.signedInAs,
     changes: display.changes,
-    ...(plan.orgPolicyFindings?.length ? { orgPolicyFindings: plan.orgPolicyFindings } : {}),
     message: (params.approved ? 'Please review the current setup before approving it. ' : '') + `Signed in to Azure as ${display.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${display.subscriptionName} to set up Hypervibe's access (they cost nothing).`,
   };
 }

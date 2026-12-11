@@ -10,7 +10,6 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import {
   GcpBootstrapClient,
   GcpBootstrapKeyCleanupRequiredError,
-  probeGcpOrgPolicies,
   type GcpBillingAccount,
   type GcpBootstrapOrganization,
   type GcpBootstrapProject,
@@ -18,7 +17,6 @@ import {
   type GcpServiceAccount,
   type GcpServiceState,
 } from '../../adapters/providers/gcp/gcp-bootstrap.client.js';
-import type { OrgPolicyFinding } from '../ports/org-policy.port.js';
 import {
   GCP_BOOTSTRAP_ACCOUNT_ID,
   GCP_BOOTSTRAP_RUNTIME_ACCOUNT_ID,
@@ -30,7 +28,6 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import type { Project } from '../entities/project.entity.js';
 import { providerRegistry } from '../registry/provider.registry.js';
-import { SpecStore } from '../spec/spec.store.js';
 import {
   getDefaultAdminAccessToken,
   isMissingDefaultCredentialsError,
@@ -92,7 +89,6 @@ export interface GcpBootstrapDependencies {
     provider: BootstrapProvider,
     credentials: Record<string, unknown>
   ) => Promise<GcpBootstrapProviderVerification>;
-  probeOrgPolicies?: typeof probeGcpOrgPolicies;
 }
 
 export interface GcpBootstrapProgress {
@@ -371,26 +367,6 @@ export async function runGcpBootstrap(
     }
 
     if (mode === 'preview') {
-      let orgPolicyFindings: OrgPolicyFinding[] = [];
-      const orgProbe = dependencies.probeOrgPolicies
-        ?? (!dependencyOverrides.createClient ? probeGcpOrgPolicies : undefined);
-      if (orgProbe && (parent.orgId || observation.project)) {
-        try {
-          const spec = new SpecStore().getForInspection(params.project)?.spec;
-          const probe = await orgProbe({
-            accessToken,
-            orgId: parent.orgId,
-            projectId: observation.project ? projectId.value : undefined,
-            spec,
-            environmentName: params.environment,
-            region: params.region,
-            useKeylessImpersonation,
-          });
-          orgPolicyFindings = probe.findings;
-        } catch {
-          // Fail soft: pre-flight org policy probe never blocks preview generation.
-        }
-      }
       let confirmCall: GcpBootstrapResult['confirmCall'];
       if (infrastructure?.requiresPlanId) {
         if (!infrastructure.planId || !params.billingAccountName) throw new Error('The setup preview did not return the plan ID required for confirmation.');
@@ -412,7 +388,6 @@ export async function runGcpBootstrap(
         ...(observation.organizations.length > 0 ? { activeOrganizations: observation.organizations } : {}),
         ...(parent.needsOrganizationSelection ? { needsOrganizationSelection: true } : {}),
         plannedSteps: plannedBootstrapSteps(observation, useKeylessImpersonation),
-        ...(orgPolicyFindings.length > 0 ? { orgPolicyFindings } : {}),
         ...(confirmCall ? { requiresPlanId: true, confirmCall } : {}),
         ...(infrastructure ? { planId: infrastructure.planId, htmlPath: infrastructure.htmlPath, actions: infrastructure.actions } : { needsBillingSelection: true }),
         requiresConfirmation: true,
