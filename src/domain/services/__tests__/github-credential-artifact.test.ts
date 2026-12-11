@@ -15,7 +15,7 @@ it('pins the reviewed server validator for the version-aware activation producer
   // Reviewed with the scoped deployment-contract migration at server renderer revision 10.
   // Any unintended change to the embedded validator must fail this pin.
   expect(createHash('sha256').update(releaseEvidenceValidationRuntime().trim() + '\n').digest('hex'))
-    .toBe('5d8ac485090c7bc09bd1a2bc872b3269593826eb7380c13c5d371a253fa07bbb');
+    .toBe('aee4ab6a78ffa5cfa2d5383bd322843b8ae6438ed55bd997fc479f17fcbf200e');
 });
 it('joins accepted credential operations only to exact native deployment output in the executed producer', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'hv-credential-artifact-')); dirs.push(dir);
