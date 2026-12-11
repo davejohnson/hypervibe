@@ -62,7 +62,7 @@ import { requiredConnectionChecklist } from '../application/spec-connections.js'
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope, noSpec, invalidCall, continueWith } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope, noSpec, invalidCall, continueWith, replanAfterFailure } from '../application/results.js';
 import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application/moved-domain-record.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
@@ -2130,6 +2130,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                   : 'Apply complete. Check hv_status to verify convergence.'
               : 'Apply failed; compensations ran where registered. Inspect receipts and re-run hv_plan.',
           warnings: combinedWarnings.length > 0 ? combinedWarnings : undefined,
+          // Skipped, blocked and pending actions each wait on someone; a plain failure does not.
+          ...(!result.success && skipped.length + blockedReceipts.length + pending.length === 0 && { agentInstruction: replanAfterFailure(reviewAgain) }),
           next: [appliedScope === 'repository' || hasWorkflowPublicationPr ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
         }
       );

@@ -10,6 +10,7 @@ import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import * as engineWorkspace from '../../adapters/engine/opentofu/workspace.js';
+import * as applyPlan from '../../application/apply-plan.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
@@ -151,6 +152,22 @@ describe('replies the agent can act on without the user', () => {
       const result = await client.call('hv_apply', { project: project.name, planId: 'missing-plan' });
       expect(result).toMatchObject({ ok: false, next: ['hv_plan'],
         agentInstruction: { action: 'continue', message: expect.stringContaining('run hv_plan again with the same inputs as before') } });
+    } finally { await client.close(); }
+  });
+
+  it.each([
+    ['failed', 'continue'], ['blocked', 'stop_and_report'], ['pending', 'stop_and_report'],
+  ] as const)('after an apply whose action %s, tells the agent to %s', async (status, action) => {
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const project = new ProjectRepository().create({ name: `apply-${status}`, defaultPlatform: 'railway' });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    vi.spyOn(applyPlan, 'executePlanApply').mockResolvedValue({ kind: 'executed', envName: 'staging', actionScopedWarnings: [],
+      result: { success: false, applyRunId: 'run-1', receipts: [{ actionId: 'service:web', status, message: 'synthetic' }] } } as never);
+    const client = await makeFullClient();
+    try {
+      const result = await client.call('hv_apply', { project: project.name, planId: 'plan-1' });
+      expect(result).toMatchObject({ ok: true, data: { applied: false }, agentInstruction: { action } });
+      if (action === 'continue') expect(result.agentInstruction.message).toMatch(/Do not retry this apply.*hv_plan again with the same inputs.*what you recommend/s);
     } finally { await client.close(); }
   });
 
