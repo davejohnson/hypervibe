@@ -576,7 +576,12 @@ describe that gap rather than claiming a proven live path.
 - Decide routine choices (region, sizes, names) and state them; ask only for what
   only the person can do.
 - Follow each result's `agentInstruction` for that operation and any work that
-  depends on it. Continue independent, authorized steps through their own
+  depends on it. `continue`: tell the person in one sentence what you are doing
+  and run the `suggestedCall` without asking. `ask_user`: ask one plain
+  question. `stop_and_report`: say in two or three plain sentences what is
+  live and what did not happen, then recommend the next step and offer to
+  take it. Leave out resource names, tool names and internals the person does
+  not need to act on. Continue independent, authorized steps through their own
   reviewed plans. When action from the owner is necessary, name the affected
   resource, the consequence and the decision or manual step they can take.
   Reuse an existing decision within its scope. Resume the blocked operation

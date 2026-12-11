@@ -14,7 +14,8 @@ Present costs honestly, including uncertainty. An authorization for one action
 does not authorize another provider resource or a changed plan.
 
 Stop dependent work after a blocked, failed, pending, or confirmation-required
-stage. Report what worked, what stopped, and the next decision. An explicit
+stage. Report what worked, what stopped, and the next decision in a few plain
+sentences. An explicit
 bounded `agentInstruction.action="continue"` permits only the stated work.
 Broad investigation or iteration requires the user's request and still cannot
 bypass resource ownership, confirmation, or secret boundaries.

@@ -84,6 +84,30 @@ export interface ResponseExtras {
   agentInstruction?: CommandEnvelope['agentInstruction'];
 }
 
+/**
+ * The one Hypervibe call that clears a block and is safe to make without asking:
+ * it only reads, or it puts its changes in front of the user for review.
+ * Any blocked result may carry one; `continueWith` turns it into the reply.
+ */
+export interface SafeNextCall {
+  command: string;
+  input: Record<string, string>;
+  /** What is being done, to finish "Tell the user in one sentence that you are ...". */
+  doing: string;
+}
+
+/** Reply extras that send the agent on to a safe next call instead of back to the user. */
+export function continueWith(call: SafeNextCall): ResponseExtras & { details: { suggestedCall: Pick<SafeNextCall, 'command' | 'input'> } } {
+  return {
+    details: { suggestedCall: { command: call.command, input: call.input } },
+    next: [call.command],
+    agentInstruction: {
+      action: 'continue',
+      message: `Do not ask the user. Tell them in one sentence that you are ${call.doing}, then run suggestedCall and follow that result's own instruction.`,
+    },
+  };
+}
+
 const REDACTED = '[redacted]';
 
 const SENSITIVE_KEYS = new Set([
@@ -222,13 +246,13 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
     }
     return {
       action: 'ask_user',
-      message: 'Stop here. Summarize the blockers and ask the user to provide the missing connection, confirmation, or direction before running more apply/deploy tools.',
+      message: 'Stop here. Tell the user in plain words what is blocked and ask one question for the missing connection, confirmation, or direction before running more apply/deploy tools. Leave out internals they do not need to act on.',
     };
   }
   if (data.applied === false || data.success === false || hasReceiptStatus(data.receipts, new Set(['failed', 'blocked', 'pending', 'aborted']))) {
     return {
       action: 'stop_and_report',
-      message: 'Stop here. Report which stage receipts succeeded, failed, were blocked, or are pending; ask the user before retrying or trying a different path.',
+      message: 'Stop here. Tell the user in two or three plain sentences what is now live and what did not happen, then what you recommend doing next and offer to do it. Leave out resource names and internals they do not need to act on. Do not retry or change path until they agree.',
     };
   }
   return undefined;
@@ -255,7 +279,7 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   }
   return {
     action: 'stop_and_report',
-    message: 'Stop here. Summarize what worked and what failed, include the actionable error details, and ask the user before retrying or trying an alternate approach.',
+    message: 'Stop here. Tell the user in a sentence or two, in plain words, what did not happen, then what you recommend doing next and offer to do it. Leave out resource names and internals they do not need to act on. Do not retry or change approach until they agree.',
   };
 }
 

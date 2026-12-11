@@ -1,3 +1,4 @@
+import type { SafeNextCall } from './results.js';
 import { retainedAliasConflict, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 import { recaptchaInputGuidance } from '../domain/spec/recaptcha.js';
@@ -29,7 +30,7 @@ import { requestingAgent } from './requesting-agent.js';
 export interface EngineSecretStore {
   /** "Google Secret Manager", "AWS Parameter Store", "Azure Key Vault" */
   name: string;
-  observe(key: string): Promise<'present' | 'absent' | { unknown: string }>;
+  observe(key: string): Promise<'present' | 'absent' | { unknown: string; nextCall?: SafeNextCall }>;
   /** Saves a value; returns a displayable error on failure. */
   write(key: string, value: string): Promise<string | undefined>;
   /**
@@ -56,7 +57,9 @@ export function withRuntimeInspection<T extends EngineSecretStore>(store: T, nat
   } };
 }
 
-export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
+export type SecretStoreBlocked = { blocked: string; nextCall?: SafeNextCall };
+
+export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked> {
   const { cloudEngineFor, gcpEngine } = await import('./cloud-engines.js');
   const store = await (cloudEngineFor(spec, environmentName) ?? gcpEngine).secretStore(ctx, project, spec, environmentName);
   if ('blocked' in store) return store;
@@ -123,11 +126,11 @@ export async function presentBuildTokenKey(spec: ProjectSpec, environmentName: s
 }
 
 /** The outside keys with no value yet; unknown stops everything rather than guessing absence. */
-export async function missingOutsideKeys(store: EngineSecretStore, keys: string[]): Promise<{ missing: string[] } | { blocked: string }> {
+export async function missingOutsideKeys(store: EngineSecretStore, keys: string[]): Promise<{ missing: string[] } | SecretStoreBlocked> {
   const missing: string[] = [];
   for (const key of keys) {
     const observed = await store.observe(key);
-    if (typeof observed === 'object') return { blocked: observed.unknown };
+    if (typeof observed === 'object') return { blocked: observed.unknown, ...(observed.nextCall && { nextCall: observed.nextCall }) };
     if (observed === 'absent') missing.push(key);
   }
   return { missing };
@@ -158,7 +161,7 @@ export function localKeyValues(directory: string | undefined, environmentName: s
 export type CollectResult =
   | { status: 'collected'; keys: string[] }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
-  | { status: 'blocked'; message: string };
+  | { status: 'blocked'; message: string; nextCall?: SafeNextCall };
 
 /**
  * Collects outside keys on one local page: each with a link to the issuing
@@ -177,7 +180,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   missingOnly?: boolean;
 }): Promise<CollectResult> {
   const store = params.store ?? await engineSecretStore(ctx, params.project, params.spec, params.environmentName);
-  if ('blocked' in store) return { status: 'blocked', message: store.blocked };
+  if ('blocked' in store) return { status: 'blocked', message: store.blocked, ...(store.nextCall && { nextCall: store.nextCall }) };
   const outside = engineOutsideKeys(params.spec, params.environmentName, params.importedSecrets);
   const unknown = (params.keys ?? []).filter((key) => !outside.includes(key));
   if (unknown.length) {
@@ -190,7 +193,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   const missingOnly = !named || params.missingOnly === true;
   if (missingOnly) {
     const missing = await missingOutsideKeys(store, keys);
-    if ('blocked' in missing) return { status: 'blocked', message: missing.blocked };
+    if ('blocked' in missing) return { status: 'blocked', message: missing.blocked, ...(missing.nextCall && { nextCall: missing.nextCall }) };
     keys = missing.missing;
   }
   if (!keys.length) return { status: 'collected', keys: [] };

@@ -16,7 +16,7 @@ import { isEngineManaged } from '../domain/services/infrastructure-engine-select
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import type { EngineSecretStore } from './engine-secrets.js';
+import type { EngineSecretStore, SecretStoreBlocked } from './engine-secrets.js';
 import type { EngineReleaseResult, InfrastructurePlanResult } from './infrastructure-engine.js';
 
 export interface EnginePlanParams { project: Project; spec: ProjectSpec; specRevision: number; environmentName: string }
@@ -139,7 +139,7 @@ export interface CloudEngine {
   release(ctx: CommandContext, params: EngineReleaseParams): Promise<EngineReleaseOutcome>;
   /** Generates a repository workflow only after the exact applied CI binding exists. */
   ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<ReturnType<typeof writeEngineCiWorkflow>>;
-  secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }>;
+  secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked>;
   /** True when a saved plan document was produced by this engine. */
   ownsPlan(document: { engine?: Record<string, unknown> }): boolean;
 }
