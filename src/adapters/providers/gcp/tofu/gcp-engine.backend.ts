@@ -102,8 +102,14 @@ export interface GcpCloudRunServiceInput {
   queueOnDemand?: boolean;
   minInstances?: number;
   maxInstances?: number;
+  /** Maximum concurrent requests handled by a single Cloud Run instance. */
+  concurrency?: number;
   /** A positive existing revision minimum needs an explicit zero to clear it. */
   observedMinInstances?: number;
+  /** A non-default existing revision maximum needs an explicit default (100) to clear it. */
+  observedMaxInstances?: number;
+  /** A non-default existing request concurrency needs an explicit default (80) to clear it. */
+  observedConcurrency?: number;
   /** web: keep one instance running with CPU available between requests. */
   alwaysOn?: boolean;
   /** Non-secret runtime configuration only. */
@@ -146,6 +152,8 @@ export interface GcpCloudRunEngineInput {
   database?: GcpCloudSqlInput;
   /** A database this environment previously created that is no longer desired. */
   retiredDatabase?: boolean | 'with-setup-login';
+  /** Read replicas previously provisioned in engine state that are being removed. */
+  retiredReplicas?: string[];
   /** A database this configuration does not create: workloads are simply connected to it. Never given together with `database`. */
   databaseConnection?: GcpDatabaseConnection;
   /**
@@ -332,32 +340,68 @@ export function gcpWorkloadLabel(logicalName: string): string {
 type CloudRunPlanRow = {
   address: string;
   deposed?: string;
-  change: { actions: string[]; before: { template: Array<{ scaling: Array<{ min_instance_count: number | null }> }> } | null };
+  change: {
+    actions: string[];
+    before: {
+      template: Array<{
+        max_instance_request_concurrency?: number | null;
+        scaling: Array<{ min_instance_count: number | null; max_instance_count?: number | null }>;
+      }>;
+    } | null;
+  };
 };
 
-/** Only a refreshed plan knows whether omitting revision scaling would retain a paid minimum. */
+const GCP_DEFAULT_MAX_INSTANCES = 100;
+const GCP_DEFAULT_CONCURRENCY = 80;
+
+/** Only a refreshed plan knows whether omitting revision scaling or concurrency would retain a prior override. */
 export async function planWithCloudRunRevisionMinimums<T>(services: GcpCloudRunServiceInput[],
   plan: (verify: (shownPlan: unknown) => boolean) => Promise<T>): Promise<T> {
-  const defaults = services.filter(service => service.workload === 'web'
-    && (service.minInstances ?? (service.alwaysOn ? 1 : 0)) === 0 && service.maxInstances === undefined);
+  const candidates = services.filter(service => service.workload === 'web' && (
+    ((service.minInstances ?? (service.alwaysOn ? 1 : 0)) === 0 && service.maxInstances === undefined)
+    || service.maxInstances === undefined
+    || service.concurrency === undefined
+  ));
   let replan = false;
   const verify = (shown: unknown) => {
     const { resource_changes } = shown as { resource_changes?: CloudRunPlanRow[] };
     let changed = false;
-    for (const service of defaults) {
+    for (const service of candidates) {
       const address = `google_cloud_run_v2_service.${engineKey(service.logicalName)}`;
       const row = resource_changes?.find(change => change.address === address && !change.deposed);
       const before = row?.change.before;
       const creating = before === null && row?.change.actions.includes('create');
-      const scaling = creating ? [] : before?.template?.[0]?.scaling;
-      if (!Array.isArray(scaling) || scaling.length > 1) throw new Error('Missing prior Cloud Run revision scaling.');
-      const minimum = scaling.length === 0 ? 0 : scaling[0]?.min_instance_count;
-      if (minimum !== null && (typeof minimum !== 'number' || !Number.isInteger(minimum) || minimum < 0)) {
-        throw new Error('Invalid prior Cloud Run revision minimum.');
+      const template = creating ? undefined : before?.template?.[0];
+      const scaling = creating ? [] : template?.scaling;
+      const wantsDefaultMin = (service.minInstances ?? (service.alwaysOn ? 1 : 0)) === 0 && service.maxInstances === undefined;
+      if (wantsDefaultMin) {
+        if (!Array.isArray(scaling) || scaling.length > 1) throw new Error('Missing prior Cloud Run revision scaling.');
+        const minimum = scaling.length === 0 ? 0 : scaling[0]?.min_instance_count;
+        if (minimum !== null && (typeof minimum !== 'number' || !Number.isInteger(minimum) || minimum < 0)) {
+          throw new Error('Invalid prior Cloud Run revision minimum.');
+        }
+        if (((minimum ?? 0) > 0) !== ((service.observedMinInstances ?? 0) > 0)) {
+          service.observedMinInstances = minimum ?? 0;
+          changed = true;
+        }
       }
-      if (((minimum ?? 0) > 0) !== ((service.observedMinInstances ?? 0) > 0)) {
-        service.observedMinInstances = minimum ?? 0;
-        changed = true;
+      if (service.maxInstances === undefined && Array.isArray(scaling)) {
+        const observedMax = scaling.length === 0 ? undefined : scaling[0]?.max_instance_count ?? undefined;
+        const needsReset = observedMax !== undefined && observedMax > 0 && observedMax !== GCP_DEFAULT_MAX_INSTANCES;
+        const hadReset = service.observedMaxInstances !== undefined && service.observedMaxInstances > 0 && service.observedMaxInstances !== GCP_DEFAULT_MAX_INSTANCES;
+        if (needsReset !== hadReset) {
+          service.observedMaxInstances = needsReset ? observedMax : undefined;
+          changed = true;
+        }
+      }
+      if (service.concurrency === undefined) {
+        const observedConcurrency = template?.max_instance_request_concurrency ?? undefined;
+        const needsReset = observedConcurrency !== undefined && observedConcurrency > 0 && observedConcurrency !== GCP_DEFAULT_CONCURRENCY;
+        const hadReset = service.observedConcurrency !== undefined && service.observedConcurrency > 0 && service.observedConcurrency !== GCP_DEFAULT_CONCURRENCY;
+        if (needsReset !== hadReset) {
+          service.observedConcurrency = needsReset ? observedConcurrency : undefined;
+          changed = true;
+        }
       }
     }
     replan = changed;
@@ -399,7 +443,10 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
   const isQueueWorker = service.workload === 'worker' && service.queueOnDemand === true;
   const isWorker = service.workload === 'worker' && !isQueueWorker;
   const minInstances = isQueueWorker ? 0 : service.minInstances ?? (isWorker || service.alwaysOn ? 1 : 0);
-  const maxInstances = isQueueWorker ? service.maxInstances ?? 1 : service.maxInstances;
+  const resetMaxInstances = !isQueueWorker && service.maxInstances === undefined && service.observedMaxInstances !== undefined && service.observedMaxInstances > 0 && service.observedMaxInstances !== GCP_DEFAULT_MAX_INSTANCES;
+  const maxInstances = isQueueWorker ? service.maxInstances ?? 1 : service.maxInstances ?? (resetMaxInstances ? GCP_DEFAULT_MAX_INSTANCES : undefined);
+  const resetConcurrency = !isQueueWorker && service.concurrency === undefined && service.observedConcurrency !== undefined && service.observedConcurrency > 0 && service.observedConcurrency !== GCP_DEFAULT_CONCURRENCY;
+  const effectiveConcurrency = service.concurrency ?? (resetConcurrency ? GCP_DEFAULT_CONCURRENCY : undefined);
   // The provider retains an existing minimum when the optional/computed block is omitted.
   // Cloud Run omits the block after clearing it, so emit zero only while it is needed.
   const configureScaling = minInstances !== 0 || maxInstances !== undefined || (service.observedMinInstances ?? 0) > 0;
@@ -464,7 +511,8 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
       ...((input.spendWarning || input.labelForBillingExport) && input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
     template: [{
       service_account: service.runtimeServiceAccountEmail,
-      ...(isQueueWorker ? { timeout: WORKER_DRAIN_TIMEOUT, max_instance_request_concurrency: 1 } : {}),
+      ...(isQueueWorker ? { timeout: WORKER_DRAIN_TIMEOUT, max_instance_request_concurrency: 1 }
+        : effectiveConcurrency !== undefined ? { max_instance_request_concurrency: effectiveConcurrency } : {}),
       ...(configureScaling ? { scaling: [{
         min_instance_count: minInstances,
         ...(maxInstances !== undefined ? { max_instance_count: maxInstances } : {}),
@@ -782,7 +830,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
   }
   // The database's own resources come from its module; this generator only places them.
   const database = dedicatedDatabase({ projectId: input.projectId, region: input.region, environmentId: input.environmentId, database: input.database, adoptInstance: input.adopt?.databaseInstance,
-    retired: input.retiredDatabase, workerLoginEmail: onDemand ? input.runtimeServiceAccountEmail ?? '' : undefined });
+    retired: input.retiredDatabase, retiredReplicas: input.retiredReplicas, workerLoginEmail: onDemand ? input.runtimeServiceAccountEmail ?? '' : undefined });
   Object.assign(resources, database.mappings);
   if (input.releaseJob) {
     addScheduledJob(input, { ...input.releaseJob, workload: 'worker' }, RELEASE_JOB_KEY, jobs, schedules, jobIam, connection);
@@ -1029,7 +1077,10 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
           },
         },
       } : {}),
-      'cloudsql.tf.json': Object.keys(database.resource).length ? { resource: database.resource } : {},
+      'cloudsql.tf.json': Object.keys(database.resource).length ? {
+        resource: database.resource,
+        ...(Object.keys(database.outputs).length ? { output: database.outputs } : {}),
+      } : {},
       'memorystore.tf.json': Object.keys(redis).length ? { resource: { google_redis_instance: redis } } : {},
       'pubsub.tf.json': Object.keys(topics).length ? { resource: { google_pubsub_topic: topics, google_pubsub_subscription: subscriptions } } : {},
       'storage.tf.json': Object.keys(buckets).length ? {

@@ -81,6 +81,8 @@ export interface AwsTaskInput {
 
 export interface AwsWorkerInput extends AwsTaskInput {
   paused?: boolean;
+  /** Minimum/fixed Fargate task count for continuous workers (defaults to 1). */
+  minInstances?: number;
   /** Run only while this read-only count of pending work is above zero (uses the Aurora Data API). */
   pendingWorkQuery?: string;
   /** Earliest time future work is due; the waker sets a one-time wake for it so a paused database can stay paused. */
@@ -130,6 +132,8 @@ export interface AwsWebServiceInput extends AwsTaskInput {
   /** A public service gets an HTTPS address; a private one runs with no route from the internet. */
   public: boolean;
   healthCheckPath?: string;
+  /** Minimum running containers (defaults to 1; AWS Fargate requires >= 1). */
+  minInstances?: number;
   /** Most containers the service may scale out to under load (it always keeps one running). */
   maxInstances?: number;
 }
@@ -165,6 +169,12 @@ export interface AwsClusterInput {
   tlsRequiredByDefault?: boolean;
   /** Seconds idle before pausing when minCapacity is 0. */
   pauseAfterSeconds?: number;
+  /** Zonal uses one writer instance; regional adds a standby reader in a second Availability Zone. */
+  availability?: 'zonal' | 'regional';
+  /** Same-region Aurora Serverless v2 reader replica names. */
+  replicas?: string[];
+  /** Reader replicas previously provisioned in engine state that are being removed. */
+  retiredReplicas?: string[];
 }
 
 export const awsKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
@@ -444,6 +454,49 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
   for (const address of ['aws_rds_cluster.postgres', 'aws_rds_cluster_instance.postgres', 'aws_rds_cluster_parameter_group.postgres', 'aws_db_subnet_group.postgres', 'aws_security_group.postgres']) {
     resources[address] = mapping;
   }
+  if (input.placement === 'dedicated') {
+    // Always map the standby address on dedicated clusters so downgrading regional -> zonal plans a confirmed delete.
+    resources['aws_rds_cluster_instance.postgres_standby'] = mapping;
+  }
+  const clusterInstances: Record<string, unknown> = {
+    postgres: {
+      identifier: `${input.prefix}-postgres-1`, cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
+      engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
+      publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
+    },
+  };
+  if (input.database.availability === 'regional') {
+    clusterInstances.postgres_standby = {
+      identifier: `${input.prefix}-postgres-2`, cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
+      engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
+      publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
+      depends_on: ['aws_rds_cluster_instance.postgres'],
+    };
+    resources['aws_rds_cluster_instance.postgres_standby'] = mapping;
+  }
+  const replicaOutputs: Record<string, unknown> = {};
+  const replicaMapping = (name: string, retiring = false): EngineResourceMapping => ({
+    actionId: `database:replica:${name}`, kind: 'database', name: `postgres replica ${name}`, dataBearing: false, billable: true,
+    ...(retiring ? { requiresConfirm: true } : {}),
+    costAttributes: ['instance_class'],
+  });
+  for (const replicaName of input.database.replicas ?? []) {
+    const replicaKey = `replica_${awsKey(replicaName)}`;
+    clusterInstances[replicaKey] = {
+      identifier: `${input.prefix}-postgres-replica-${replicaName}`.slice(0, 63).replace(/-+$/, ''),
+      cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
+      engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
+      publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
+      depends_on: ['aws_rds_cluster_instance.postgres'],
+    };
+    resources[`aws_rds_cluster_instance.${replicaKey}`] = replicaMapping(replicaName);
+    replicaOutputs[`${replicaKey}_endpoint`] = { value: `\${aws_rds_cluster_instance.${replicaKey}.endpoint}` };
+  }
+  for (const retiredName of input.database.retiredReplicas ?? []) {
+    const replicaKey = `replica_${awsKey(retiredName)}`;
+    const address = `aws_rds_cluster_instance.${replicaKey}`;
+    if (!(address in resources)) resources[address] = replicaMapping(retiredName, true);
+  }
   files['database.tf.json'] = {
     data: { aws_vpc: { default: { default: true } }, aws_subnets: { default: { filter: [{ name: 'vpc-id', values: ['${data.aws_vpc.default.id}'] }] } } },
     resource: {
@@ -471,15 +524,12 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
         // Native backup retention is managed only by separately reviewed backup work.
         lifecycle: [{ ignore_changes: ['engine_version', 'backup_retention_period'] }],
       } },
-      aws_rds_cluster_instance: { postgres: {
-        identifier: `${input.prefix}-postgres-1`, cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
-        engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
-        publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
-      } },
+      aws_rds_cluster_instance: clusterInstances,
     },
     output: {
       database_endpoint: { value: '${aws_rds_cluster.postgres.endpoint}' },
       database_cluster_arn: { value: '${aws_rds_cluster.postgres.arn}' },
+      ...replicaOutputs,
     },
   };
   return { files, resources };

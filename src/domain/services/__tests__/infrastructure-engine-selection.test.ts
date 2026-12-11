@@ -34,7 +34,7 @@ describe('engine selection', () => {
     environment.email = { enabled: true } as never;
     environment.domainRegistration = { provider: 'cloudflare', register: true };
     environment.services.web!.volume = { mountPath: '/data' } as never;
-    environment.database = { engine: 'postgres', provider: provider === 'cloudrun' ? 'cloudsql' : provider === 'aws' ? 'rds' : 'azure-postgres', resilience: {} } as never;
+    environment.database = { engine: 'postgres', provider: provider === 'cloudrun' ? 'cloudsql' : provider === 'aws' ? 'rds' : 'azure-postgres', resilience: { backups: { retainedBackups: 14, pitrRetentionDays: 7 } } } as never;
     const problems = engineEnvironmentProblems(spec, 'staging').join('\n');
     for (const field of ['backups', 'email', 'domainRegistration', 'filesystem volumes', 'database.resilience']) expect(problems).toContain(field);
   });

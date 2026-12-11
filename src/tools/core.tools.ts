@@ -41,6 +41,7 @@ import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan
 import { planIos } from '../domain/services/appstore-plan.service.js';
 import { planCache } from '../domain/services/cache-plan.service.js';
 import { planDatabaseResilience } from '../domain/services/database-resilience-plan.service.js';
+import { summarizeScalingAndAvailability } from '../domain/services/scaling-availability.service.js';
 import { planQueues } from '../domain/services/queue-plan.service.js';
 import { planStorage } from '../domain/services/storage-plan.service.js';
 import { planServiceVolumes } from '../domain/services/service-volume.service.js';
@@ -1009,6 +1010,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
+        const boundEnvForPlan = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
+        const boundAwsRegion = boundEnvForPlan?.platformBindings.provider === 'aws' && typeof boundEnvForPlan.platformBindings.environmentId === 'string'
+          ? boundEnvForPlan.platformBindings.environmentId
+          : undefined;
+        const resolvedPlanRegion = desired?.hosting.region
+          ?? boundAwsRegion
+          ?? (boundEnvForPlan?.platformBindings as { engine?: { region?: string }; azure?: { location?: string } } | undefined)?.engine?.region
+          ?? (boundEnvForPlan?.platformBindings as { azure?: { location?: string } } | undefined)?.azure?.location;
+        const scalingAndAvailability = scope !== 'teardown' && desired ? summarizeScalingAndAvailability(desired, resolvedPlanRegion) : undefined;
         const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
         const engineWarnings = [
           ...(specResult.warnings ?? []),
@@ -1034,6 +1044,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...ctx.repos.runs.planReport(planned.planRunId),
           ...(scope === 'teardown' ? { afterRemoval: { monthlyTotal: 'unknown', possibleContinuingCharges: costs?.continuing ?? [],
             reviewedConsequences: planned.warnings } } : costs ? { costReview: costs } : {}),
+          ...(scalingAndAvailability ? { scalingAndAvailability } : {}),
           scope,
           environment: planned.environmentName,
           specRevision: planned.specRevision,
@@ -1482,7 +1493,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               }
             } catch { /* Ignore unreadable or currently ineligible engineCi bindings here. */ }
           }
-          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}), ...(nativeBackups && { nativeBackups }) }, {
+          const boundAwsStatusRegion = retainedEnvironment?.platformBindings.provider === 'aws' && typeof retainedEnvironment.platformBindings.environmentId === 'string'
+            ? retainedEnvironment.platformBindings.environmentId
+            : undefined;
+          const resolvedStatusRegion = envSpec.hosting.region
+            ?? boundAwsStatusRegion
+            ?? (retainedEnvironment?.platformBindings as { azure?: { location?: string } } | undefined)?.azure?.location;
+          const scalingAndAvailability = summarizeScalingAndAvailability(envSpec, resolvedStatusRegion);
+          return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...(scalingAndAvailability ? { scalingAndAvailability } : {}), ...retained, ...(database ? { database } : {}), ...(nativeBackups && { nativeBackups }) }, {
             warnings: engineWarnings,
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
             next: ['hv_health', 'hv_plan'],
@@ -1506,7 +1524,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           // A failed read is not "fresh": say the age is unknown instead of staying silent.
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
-        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
+        const resolvedGcpRegion = envSpec.hosting.region
+          ?? (retainedEnvironment?.platformBindings as { engine?: { region?: string } } | undefined)?.engine?.region;
+        const scalingAndAvailability = summarizeScalingAndAvailability(envSpec, resolvedGcpRegion);
+        return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...(scalingAndAvailability ? { scalingAndAvailability } : {}), ...retained, ...observations }, {
           warnings: [...(specResult.warnings ?? []), ...engine.warnings],
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],

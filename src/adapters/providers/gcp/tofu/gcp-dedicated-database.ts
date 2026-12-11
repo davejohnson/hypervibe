@@ -31,6 +31,10 @@ export interface GcpCloudSqlInput {
   workerQueryFlags?: Array<{ name: string; value: string }>;
   /** PostgreSQL major version (default 16). */
   majorVersion?: number;
+  /** Zonal uses one zone; regional provisions a synchronous standby in a second zone. */
+  availability?: 'zonal' | 'regional';
+  /** Asynchronous Cloud SQL read replicas (same-region or cross-region). */
+  replicas?: Array<{ name: string; region?: string; tier?: string }>;
   /**
    * Wire services to the database (socket volume + CLOUD_SQL_CONNECTION_NAME).
    * False until Hypervibe's credential exists, so a first deployment never
@@ -73,12 +77,15 @@ export function dedicatedDatabase(params: {
   adoptInstance?: string;
   /** A database this environment previously created that is no longer desired. */
   retired?: boolean | 'with-setup-login';
+  /** Read replicas previously provisioned in engine state that are being removed. */
+  retiredReplicas?: string[];
   /** Set when an on-demand worker counts pending work: the runtime identity that gets a read-only login ('' when unknown). */
   workerLoginEmail?: string;
-}): { resource: Record<string, Record<string, unknown>>; mappings: Record<string, EngineResourceMapping> } {
+}): { resource: Record<string, Record<string, unknown>>; mappings: Record<string, EngineResourceMapping>; outputs: Record<string, unknown> } {
   const onDemand = params.workerLoginEmail !== undefined;
   const sql: Record<string, Record<string, unknown>> = {};
   const automatedBackups = params.database?.automatedBackups === true;
+  const explicitAvailability = params.database?.availability;
   // The public import action confirms ownership only. No setting may change on that same import.
   const adoptOnly = automatedBackups && params.adoptInstance === params.database?.instanceName;
   const databaseMapping: EngineResourceMapping = { actionId: 'database:postgres', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
@@ -101,7 +108,7 @@ export function dedicatedDatabase(params: {
         ignore_changes: adoptOnly ? 'all' : [...(params.database.preserveTier ? ['settings[0].tier'] : []),
           ...(params.database.preserveProtection ? ['deletion_protection', 'settings[0].deletion_protection_enabled'] : []),
           ...(automatedBackups ? [...preserveBackupSettings, 'settings[0].retain_backups_on_delete',
-          'settings[0].final_backup_config', 'settings[0].availability_type'] : [backupBlock]), 'settings[0].edition'],
+          'settings[0].final_backup_config', ...(explicitAvailability === undefined ? ['settings[0].availability_type'] : [])] : [backupBlock]), 'settings[0].edition'],
         // Enterprise-only defaults cannot resize a retained Plus instance.
         // Evaluate the effective plan values, after ignore_changes preserves its
         // edition, instead of hiding all tier drift (which would disable sizing).
@@ -116,7 +123,7 @@ export function dedicatedDatabase(params: {
         // Shared-core tiers require the Enterprise edition.
         edition: 'ENTERPRISE',
         tier: params.database.tier ?? 'db-f1-micro',
-        availability_type: 'ZONAL',
+        availability_type: explicitAvailability === 'regional' ? 'REGIONAL' : 'ZONAL',
         ip_configuration: [{ ipv4_enabled: true }],
         // On-demand workers count pending work through the Data API as an IAM database user.
         ...(onDemand || params.database.workerQueryFlags ? {
@@ -163,11 +170,58 @@ export function dedicatedDatabase(params: {
     }
   }
   const mappings: Record<string, EngineResourceMapping> = {};
+  const outputs: Record<string, unknown> = {};
   if (params.database || params.retired) {
     for (const address of DATABASE_ENGINE_ADDRESSES) mappings[address] = databaseMapping;
   }
   if (params.database?.setupLogin || params.retired === 'with-setup-login') mappings[GCP_DATABASE_SETUP_ADDRESS] = databaseMapping;
-  return { resource: sql, mappings };
+  const replicaMapping = (name: string, retiring = false): EngineResourceMapping => ({
+    actionId: `database:replica:${name}`,
+    kind: 'database',
+    name: `postgres replica ${name}`,
+    dataBearing: false,
+    billable: true,
+    ...(retiring ? { requiresConfirm: true } : {}),
+    costAttributes: ['settings.*.tier', 'region'],
+  });
+  if (params.database?.replicas?.length) {
+    const instances = sql.google_sql_database_instance as Record<string, Record<string, unknown>>;
+    for (const replica of params.database.replicas) {
+      if (!/^[a-z][a-z0-9-]{0,30}$/.test(replica.name)) throw new Error(`Cloud SQL replica name "${replica.name}" is invalid.`);
+      const replicaRegion = replica.region ?? params.region;
+      if (!/^[a-z]+-[a-z]+[0-9]$/.test(replicaRegion)) throw new Error(`Cloud SQL replica "${replica.name}" region "${replicaRegion}" is invalid.`);
+      const replicaTier = replica.tier ?? params.database.tier ?? 'db-f1-micro';
+      if (!/^(db-f1-micro|db-g1-small|db-(?:perf-)?(?:custom|n1-standard|n1-highmem|c4a?-[a-z]+)-[a-z0-9-]+)$/.test(replicaTier)) {
+        throw new Error(`Cloud SQL replica "${replica.name}" tier "${replicaTier}" is invalid.`);
+      }
+      const key = `replica_${replica.name.replace(/-/g, '_')}`;
+      const replicaInstanceName = `${params.database.instanceName}-${replica.name}`.slice(0, 98).replace(/-+$/, '');
+      instances[key] = {
+        name: replicaInstanceName,
+        project: params.projectId,
+        region: replicaRegion,
+        master_instance_name: '${google_sql_database_instance.db.name}',
+        database_version: `POSTGRES_${params.database.majorVersion ?? unrecordedCloudSqlMajor}`,
+        deletion_protection: false,
+        lifecycle: [{ ignore_changes: ['settings[0].edition'] }],
+        settings: [{
+          edition: 'ENTERPRISE',
+          tier: replicaTier,
+          availability_type: 'ZONAL',
+          ip_configuration: [{ ipv4_enabled: true }],
+          user_labels: { 'managed-by': 'hypervibe', ...(params.environmentId ? { 'hv-environment': params.environmentId.toLowerCase() } : {}) },
+        }],
+      };
+      mappings[`google_sql_database_instance.${key}`] = replicaMapping(replica.name);
+      outputs[`${key}_connection_name`] = { value: `\${google_sql_database_instance.${key}.connection_name}` };
+    }
+  }
+  for (const retiredName of params.retiredReplicas ?? []) {
+    if (!/^[a-z][a-z0-9-]{0,30}$/.test(retiredName)) continue;
+    const address = `google_sql_database_instance.replica_${retiredName.replace(/-/g, '_')}`;
+    if (!(address in mappings)) mappings[address] = replicaMapping(retiredName, true);
+  }
+  return { resource: sql, mappings, outputs };
 }
 
 /** Takes over an instance Hypervibe itself attempted to create that engine state does not track yet. */
