@@ -349,15 +349,21 @@ export function gcpUnboundStateConflict(environment: Environment | null, selecte
  * declared resource maps them. Only a resource's own address names it; companions (IAM members, schedules)
  * are covered once their owner is retired. Underscores come back as hyphens, which maps to the same address.
  */
-export function strayStateResources(unmanagedDeletes: string[]): { queues: string[]; services: string[]; storage: string[]; replicas: string[] } {
+export function strayStateResources(unmanagedDeletes: string[]): { queues: string[]; services: string[]; storage: string[] } {
   const names = (pattern: RegExp) => [...new Set(unmanagedDeletes.map((address) => pattern.exec(address)?.[1]).filter((key): key is string => Boolean(key)))]
     .map((key) => key.replace(/_/g, '-'));
   return {
     queues: names(/^google_pubsub_(?:topic|subscription|topic_iam_member|subscription_iam_member)\.queue_([a-z0-9_]+?)(?:_publisher|_subscriber)?$/),
     services: names(/^google_cloud_run_v2_(?:service|worker_pool|job)\.([a-z0-9_]+)$/),
     storage: names(/^google_storage_bucket\.storage_([a-z0-9_]+)$/),
-    replicas: names(/^google_sql_database_instance\.replica_([a-z0-9_]+)$/),
   };
+}
+
+export function strayReplicaResources(unmanagedDeletes: string[]): string[] {
+  return [...new Set(unmanagedDeletes
+    .map((address) => /^google_sql_database_instance\.replica_([a-z0-9_]+)$/.exec(address)?.[1])
+    .filter((key): key is string => Boolean(key))
+    .map((key) => key.replace(/_/g, '-')))];
 }
 
 export async function resolveEngineContext(
@@ -1806,7 +1812,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const strayQueues = stray.queues.filter((name) => !environmentSpec!.queues?.[name]);
   const strayServices = stray.services.filter((name) => !environmentSpec!.services[name] && !boundServices.includes(name));
   const strayStorage = stray.storage.filter((name) => !environmentSpec!.storage?.[name]);
-  const strayReplicas = stray.replicas.filter((name) => (options.teardown || !databaseSpec?.resilience?.replicas?.[name]) && !retiredReplicas.includes(name));
+  const strayReplicas = strayReplicaResources(planned.unmanagedDeletes).filter((name) => (options.teardown || !databaseSpec?.resilience?.replicas?.[name]) && !retiredReplicas.includes(name));
   if (strayQueues.length || strayServices.length || strayStorage.length || strayReplicas.length) {
     engineBinding.queues = [...new Set([...(engineBinding.queues ?? []), ...strayQueues])];
     engineBinding.storage = [...new Set([...(engineBinding.storage ?? []), ...strayStorage])];

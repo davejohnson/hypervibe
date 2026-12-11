@@ -687,7 +687,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     if ('blocked' in sharedInput) return sharedInput;
     sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId, destroy: true });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
-    const strayReplicas = [...new Set(sharedPlanned.unmanagedDeletes
+    const strayReplicas = [...new Set((sharedPlanned.unmanagedDeletes ?? [])
       .map((address) => /^aws_rds_cluster_instance\.replica_([a-z0-9_]+)$/.exec(address)?.[1])
       .filter((key): key is string => Boolean(key))
       .map((key) => key.replace(/_/g, '-')))];
@@ -863,7 +863,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     if ('blocked' in sharedInput) return sharedInput;
     let sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
-    const strayReplicas = [...new Set(sharedPlanned.unmanagedDeletes
+    const strayReplicas = [...new Set((sharedPlanned.unmanagedDeletes ?? [])
       .map((address) => /^aws_rds_cluster_instance\.replica_([a-z0-9_]+)$/.exec(address)?.[1])
       .filter((key): key is string => Boolean(key))
       .map((key) => key.replace(/_/g, '-')))];

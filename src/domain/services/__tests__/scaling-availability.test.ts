@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
 import { engineEnvironmentProblems } from '../infrastructure-engine-selection.js';
 import { summarizeScalingAndAvailability } from '../scaling-availability.service.js';
-import { buildEngineInput, strayStateResources } from '../../../application/infrastructure-engine.js';
+import { buildEngineInput, strayReplicaResources } from '../../../application/infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { dedicatedDatabase } from '../../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { awsEngineProblems, buildAwsEngineInput } from '../../../application/infrastructure-engine-aws.js';
@@ -315,7 +315,7 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
     expect(db.mappings['google_sql_database_instance.replica_dr']).toMatchObject({ actionId: 'database:replica:dr', billable: true });
 
     // Retiring a Cloud SQL replica stays mapped so teardown/removal never blocks on unmapped delete
-    expect(strayStateResources(['google_sql_database_instance.replica_dr_west']).replicas).toEqual(['dr-west']);
+    expect(strayReplicaResources(['google_sql_database_instance.replica_dr_west'])).toEqual(['dr-west']);
     const retiringDb = dedicatedDatabase({
       projectId: 'demo-proj',
       region: 'northamerica-northeast1',
