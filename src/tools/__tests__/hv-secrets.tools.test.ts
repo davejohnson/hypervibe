@@ -10,10 +10,15 @@ import { EnvironmentRepository } from '../../adapters/db/repositories/environmen
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
+import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import type { ISecretManagerAdapter } from '../../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../../domain/registry/secretmanager.registry.js';
+import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import * as hostingEnv from '../../domain/services/hosting-env.service.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
 import { createToolContext } from '../../application/context.js';
 import { registerHvSecretsTools } from '../hv-secrets.tools.js';
@@ -179,6 +184,69 @@ describe('secret reads', () => {
       project: project.name,
       scope: 'davejohnson/hosting-setup-app',
     });
+    await client.close();
+  });
+
+  it('defaults masked reads to a deployed service in the requested environment and respects explicit services', async () => {
+    const project = new ProjectRepository().create({ name: 'split-app', defaultPlatform: 'cloudrun' });
+    const environments = new EnvironmentRepository();
+    const services = new ServiceRepository();
+    for (const name of ['staging-web', 'web', 'worker']) services.create({ projectId: project.id, name });
+    environments.create({
+      projectId: project.id, name: 'staging-gcp',
+      platformBindings: { provider: 'cloudrun', services: { 'staging-web': { serviceId: 'staging-web-id' } } },
+    });
+    environments.create({
+      projectId: project.id, name: 'production-gcp',
+      platformBindings: { provider: 'cloudrun', services: { worker: { serviceId: 'worker-id' }, web: { serviceId: 'web-id' } } },
+    });
+    const adapter = new CloudRunAdapter();
+    const read = vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: {} });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const client = await makeClient();
+    const production = { project: project.name, env: 'production-gcp' };
+
+    expect(await client.call('hv_secrets', { project: project.name, env: 'staging-gcp' }))
+      .toMatchObject({ ok: true, data: { environment: 'staging-gcp', service: 'staging-web' } });
+    expect(await client.call('hv_secrets', production))
+      .toMatchObject({ ok: true, data: { environment: 'production-gcp', service: 'web' } });
+    expect(await client.call('hv_secrets', { ...production, service: 'worker' }))
+      .toMatchObject({ ok: true, data: { service: 'worker' } });
+    expect(await client.call('hv_secrets', { ...production, service: 'staging-web' })).toMatchObject({ ok: false });
+    expect(read.mock.calls.map(([{ environment, service }]) => [environment.name, service.name])).toEqual([
+      ['staging-gcp', 'staging-web'], ['production-gcp', 'web'], ['production-gcp', 'worker'],
+    ]);
+    await client.close();
+  });
+
+  it('skips undeployed services when only the spec has service definitions', async () => {
+    const project = new ProjectRepository().create({ name: 'spec-app', defaultPlatform: 'railway' });
+    new EnvironmentRepository().create({
+      projectId: project.id, name: 'production',
+      platformBindings: { provider: 'railway', services: { api: {}, web: { serviceId: 'web-id' } } },
+    });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1, project: project.name,
+      environments: { production: { hosting: { provider: 'railway' }, services: { api: {}, web: {} } } },
+    }));
+    const adapter = new RailwayAdapter();
+    vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: {} });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const client = await makeClient();
+    const result = await client.call('hv_secrets', { project: project.name, env: 'production' });
+    expect(result).toMatchObject({ ok: true, data: { environment: 'production', service: 'web' } });
+    await client.close();
+  });
+
+  it('does not borrow a project service when the environment has no deployments', async () => {
+    const project = new ProjectRepository().create({ name: 'empty-app', defaultPlatform: 'cloudrun' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'production' });
+    new ServiceRepository().create({ projectId: project.id, name: 'staging-web' });
+    const getAdapter = vi.spyOn(adapterFactory, 'getProviderAdapter');
+    const client = await makeClient();
+    const result = await client.call('hv_secrets', { project: project.name, env: 'production' });
+    expect(result.error).toMatchObject({ code: 'NOT_FOUND', message: 'No deployed service found in production.' });
+    expect(getAdapter).not.toHaveBeenCalled();
     await client.close();
   });
 

@@ -6,6 +6,7 @@ import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { commandError, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
 import {
@@ -14,7 +15,7 @@ import {
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { readHostingEnvVars } from '../domain/services/hosting-env.service.js';
+import { readHostingEnvVars, serviceHasHostingBinding } from '../domain/services/hosting-env.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
@@ -54,19 +55,20 @@ function githubRepoForProject(project: Project | null, repoArg?: string): { owne
 function resolveHostingService(
   ctx: CommandContext,
   project: Project,
-  environmentName: string,
+  environment: Environment,
   requestedService?: string
 ): Service {
   const requested = requestedService?.trim();
+  const matches = (name: string) => requested ? name === requested : serviceHasHostingBinding(environment, name);
   const stored = ctx.repos.services.findByProjectId(project.id)
-    .find((candidate, index) => requested ? candidate.name === requested : index === 0);
+    .find(candidate => matches(candidate.name));
   if (stored) return stored;
 
-  const environmentSpec = new SpecStore().get(project)?.spec.environments[environmentName];
-  const serviceName = requested || Object.keys(environmentSpec?.services ?? {})[0];
+  const environmentSpec = new SpecStore().get(project)?.spec.environments[environment.name];
+  const serviceName = requested || Object.keys(environmentSpec?.services ?? {}).find(matches);
   const serviceSpec = serviceName ? environmentSpec?.services[serviceName] : undefined;
   if (!serviceName || !serviceSpec) {
-    throw new HvError('NOT_FOUND', requested ? `Service not found: ${requested}` : 'No services found.');
+    throw new HvError('NOT_FOUND', requested ? `Service not found: ${requested}` : `No deployed service found in ${environment.name}.`);
   }
 
   const timestamp = new Date(0);
@@ -217,7 +219,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
 
       const project = selectedProject ?? ctx.resolveProjectOrThrow();
       const environment = ctx.resolveEnvironmentOrThrow(project, env);
-      const targetService = resolveHostingService(ctx, project, environment.name, service);
+      const targetService = resolveHostingService(ctx, project, environment, service);
       const result = await readHostingEnvVars({ project, environment, service: targetService });
       if (!result.success) {
         if (result.connectionUnavailable) {
