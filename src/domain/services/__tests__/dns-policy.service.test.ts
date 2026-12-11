@@ -59,7 +59,7 @@ describe('DNS authority and security policy', () => {
   it('keeps public hostname intent independent from hosting and requires HTTPS readiness separately', () => {
     expect(resolveDnsPolicy({ environmentSpec: environment({ dns }) })).toMatchObject({
       state: 'ready', source: 'explicit', identity: verified.identity,
-      policy: { exposure: 'public', tls: 'required', dnssec: 'preserve', caa: 'preserve', proxy: 'off', wildcard: 'deny' },
+      policy: { exposure: 'public', tls: 'required', dnssec: 'preserve', caa: 'preserve', proxy: 'on', wildcard: 'deny' },
       checks: { tls: 'pending', dnssec: 'unknown', caa: 'unknown' },
     });
   });

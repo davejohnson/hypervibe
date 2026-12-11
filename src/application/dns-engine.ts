@@ -467,7 +467,6 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
       const present = await read(record.name, record.type);
       if (identity.provider === 'cloudflare' && record.purpose !== 'verification') {
         for (const entry of present) if (entry.proxied !== undefined) proxyValues.add(entry.proxied);
-        if (record.purpose === 'traffic' && !present.length) proxyValues.add(false);
       }
       const recordAddress = dnsRecordAddress(identity, { ...record, authority: { kind: 'absent' } });
       if (record.purpose === 'traffic') {
@@ -557,13 +556,18 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         ?? (authoritativeCaa && certificateIssuerProblem(authoritativeCaa, input.requiredCertificateIssuer));
       if (problem) return blocked(problem);
     }
+    const proxySupported = (effective.hosting.provider !== 'cloudrun' || input.handoff?.stage === 'restore-worker' && input.owner === 'edge-domain')
+      && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner))
+      && identity.provider === 'cloudflare';
+    const hasExistingTrafficRecord = previous.some(entry => entry.intent.purpose === 'traffic') || Object.keys(trafficBefore).length > 0;
     const policy = resolveDnsPolicy({ environmentSpec: suggestedDns ? { ...effective, dns: suggestedDns } : effective, existingIdentity: saved?.zone,
       securityObservation: { dnssec: zone.value.dnssec, dnssecValidation: publicSecurity?.dnssec,
         caa: publicSecurity?.caa.status === 'unrestricted' ? { state: 'known', issuers: [] }
           : publicSecurity?.caa.status === 'restricted' && publicSecurity.caa.issuers ? { state: 'known', issuers: publicSecurity.caa.issuers } : { state: 'unknown' },
         ...(proxyValues.size === 1 ? { proxy: [...proxyValues][0] }
-          : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false } : {}) },
-      capabilities: { proxy: (effective.hosting.provider !== 'cloudrun' || input.handoff?.stage === 'restore-worker' && input.owner === 'edge-domain') && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner)) && identity.provider === 'cloudflare' },
+          : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false }
+          : identity.provider === 'cloudflare' && !hasExistingTrafficRecord ? { proxy: proxySupported } : {}) },
+      capabilities: { proxy: proxySupported },
     });
     if (!input.remove && policy.state !== 'ready') return blocked(policy.blockers.map(item => item.reason).join(' '));
     if (!input.remove && publicSecurity?.caa.status === 'issuance_denied') return blocked('Effective CAA policy denies certificate issuance. Preserve it and review the issuer policy before attaching the domain.');

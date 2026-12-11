@@ -67,6 +67,7 @@ import { engineBackupStatus } from '../application/engine-backup-status.js';
 import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
 import { hostedDomainAdoptionStatus, planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
+import { observeCloudflareWebDomainDrift } from '../application/cloudflare-domain-drift.js';
 import { planEmailDns } from '../application/dns-integrations.js';
 import { statusWithSpend } from '../application/environment-spend.js';
 import { awsEngine, cloudEngineFor, planSharedDatabaseRemoval } from '../application/cloud-engines.js';
@@ -1010,11 +1011,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const desired = specResult.spec.environments[environmentName];
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
         const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
+        const cloudflareDrift = scope !== 'teardown' && selected
+          ? await observeCloudflareWebDomainDrift({
+            environmentSpec: selected,
+            environment: ctx.repos.environments.findByProjectAndName(project.id, environmentName),
+          })
+          : { warnings: [] as string[], checks: [] };
         const engineWarnings = [
           ...(specResult.warnings ?? []),
           ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
             ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
             : planned.warnings),
+          ...cloudflareDrift.warnings,
           ...(scope !== 'teardown' && selected?.email.forwarding
             ? ['Review Cloudflare Email Routing with hv_plan scope="email-routing".']
             : []),
@@ -1358,6 +1366,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : undefined
         : undefined;
 
+      const cloudflarePlanDrift = plannedEnvironmentSpec && scope !== 'retained-cleanup' && scope !== 'secrets'
+        ? await observeCloudflareWebDomainDrift({
+          environmentSpec: plannedEnvironmentSpec,
+          environment: ctx.repos.environments.findByProjectAndName(project.id, result.environmentName),
+        })
+        : { warnings: [] as string[], checks: [] };
       return commandSuccess(
         {
           planId: result.planRunId,
@@ -1393,6 +1407,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           warnings: [
             ...result.warnings,
             ...actionScopedWarnings,
+            ...cloudflarePlanDrift.warnings,
             ...(currentSpec && scope !== 'retained-cleanup' && scope !== 'secrets' ? environmentResourceWarnings(currentSpec, result.environmentName) : []),
           ],
           next,
@@ -1482,6 +1497,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               }
             } catch { /* Ignore unreadable or currently ineligible engineCi bindings here. */ }
           }
+          const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
+            environmentSpec: envSpec,
+            environment: retainedEnvironment,
+          });
+          engineWarnings.push(...cloudflareStatusDrift.warnings);
           return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}), ...(nativeBackups && { nativeBackups }) }, {
             warnings: engineWarnings,
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
@@ -1506,6 +1526,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           // A failed read is not "fresh": say the age is unknown instead of staying silent.
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
+        const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
+          environmentSpec: envSpec,
+          environment: retainedEnvironment,
+        });
+        engine.warnings.push(...cloudflareStatusDrift.warnings);
         return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
           warnings: [...(specResult.warnings ?? []), ...engine.warnings],
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
@@ -1825,6 +1850,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         else if (switches.length && switches.every(enabled => enabled === false)) nativePushToDeploy = false;
       }
 
+      const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
+        environmentSpec: envSpec,
+        environment,
+      });
       return commandSuccess(
         {
           environment: envName,
@@ -1914,7 +1943,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           },
         },
         {
-          warnings: [...(specResult.warnings ?? []), ...warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
+          warnings: [...(specResult.warnings ?? []), ...warnings, ...cloudflareStatusDrift.warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
           hint: blocked.length > 0
             ? connectionRecoveryHint(blocked, {
               project: project.name,

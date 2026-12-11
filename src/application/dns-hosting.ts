@@ -227,11 +227,17 @@ export async function planHostedDns(ctx: CommandContext, params: {
     if (!record || !['A', 'AAAA', 'CNAME', 'TXT', 'CAA', 'MX'].includes(record.type)) return { blocked: ['The hosting provider returned an unsupported or incomplete DNS requirement.'] };
     const key = `${record.name}\0${record.type}`;
     const existing = groups.get(key);
-    const proxied = providerDnsRecordShouldBeProxied(record, spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);
+    const defaultTrafficProxied = spec.dns?.provider === 'cloudflare'
+      ? (spec.dns.policy?.proxy !== 'off' && spec.domainProxy !== false)
+      : (spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);
+    const proxied = providerDnsRecordShouldBeProxied(record, defaultTrafficProxied);
+    const purpose = record.purpose?.trim().toUpperCase() ?? '';
+    const isVerification = purpose.includes('VERIFICATION') || (purpose !== '' && !purpose.includes('TRAFFIC'));
     if (existing && existing.proxied !== proxied) return { blocked: ['The hosting provider returned conflicting proxy requirements for one DNS record.'] };
     if (existing) existing.values = [...new Set([...existing.values, record.value])];
     else groups.set(key, { key: `hosting_${createHash('sha256').update(key).digest('hex').slice(0, 20)}`,
-      name: record.name, type: record.type as DnsRecordType, values: [record.value], ttl: spec.dns?.ttl ?? 300, proxied });
+      name: record.name, type: record.type as DnsRecordType, values: [record.value], ttl: spec.dns?.ttl ?? 300, proxied,
+      ...(isVerification ? { purpose: 'verification' as const } : {}) });
   }
   const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: spec,
     owner: HOSTING_DNS_OWNER, domain, records: [...groups.values()], remove,

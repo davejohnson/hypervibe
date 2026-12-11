@@ -129,7 +129,7 @@ export function providerDnsRecordShouldBeProxied(
 ): boolean {
   const purpose = record.purpose?.trim().toUpperCase() ?? '';
   return trafficProxied
-    && record.type === 'CNAME'
+    && ['A', 'AAAA', 'CNAME'].includes(record.type)
     && purpose.includes('TRAFFIC')
     && !purpose.includes('VERIFICATION');
 }

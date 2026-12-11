@@ -400,6 +400,80 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     return { name, source, contentHash };
   }
 
+  async inspectWebDomainProxyAndSsl(
+    hostname: string,
+    zoneScope?: { zoneId: string; zoneName?: string; accountId?: string }
+  ): Promise<{
+    hostname: string;
+    zoneId: string;
+    zoneName: string;
+    accountId: string;
+    dnsUrl: string;
+    sslUrl: string;
+    trafficRecords: Array<{ id: string; name: string; type: string; content: string; proxied: boolean }>;
+    proxied: boolean | null;
+    sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown';
+  }> {
+    const normalizedHost = normalizedEdgeHostname(hostname);
+    const scope = zoneScope?.zoneId
+      ? {
+          zoneId: zoneScope.zoneId,
+          zoneName: zoneScope.zoneName ?? normalizedHost,
+          accountId: zoneScope.accountId ?? 'dash',
+        }
+      : await this.resolveZoneScope(normalizedHost);
+    const zoneName = scope.zoneName ?? normalizedHost;
+    const dnsUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/dns/records`;
+    const sslUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/ssl-tls`;
+    const parentHost = normalizedHost.includes('.') ? normalizedHost.slice(normalizedHost.indexOf('.') + 1) : undefined;
+    const wildcardHost = parentHost ? `*.${parentHost}` : undefined;
+
+    const records = await this.listRecords(scope.zoneId);
+    const exactTraffic = records.filter((record) =>
+      ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
+      && normalizedEdgeHostname(record.name) === normalizedHost
+    );
+    const wildcardTraffic = exactTraffic.length === 0 && wildcardHost
+      ? records.filter((record) =>
+        ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
+        && normalizedEdgeHostname(record.name) === wildcardHost
+      )
+      : [];
+    const trafficRecords = (exactTraffic.length > 0 ? exactTraffic : wildcardTraffic).map((record) => ({
+      id: record.id,
+      name: record.name,
+      type: record.type,
+      content: record.content,
+      proxied: Boolean(record.proxied),
+    }));
+    const proxied = trafficRecords.length === 0
+      ? null
+      : trafficRecords.some((record) => record.proxied === true);
+
+    let sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown' = 'unknown';
+    try {
+      const sslSetting = await this.request<{ id?: string; value?: string }>('GET', `/zones/${scope.zoneId}/settings/ssl`);
+      const value = sslSetting.result?.value?.toLowerCase();
+      if (value === 'off' || value === 'flexible' || value === 'full' || value === 'strict') {
+        sslMode = value;
+      }
+    } catch {
+      // Zone Settings:Read is optional on older custom tokens; keep unknown without failing.
+    }
+
+    return {
+      hostname: normalizedHost,
+      zoneId: scope.zoneId,
+      zoneName,
+      accountId: scope.accountId,
+      dnsUrl,
+      sslUrl,
+      trafficRecords,
+      proxied,
+      sslMode,
+    };
+  }
+
   /**
    * Read-only pre-flight check before starting a maintenance window or migration cutover:
    * verifies Workers Routes & Scripts read access, confirms live DNS for the hostname
@@ -460,27 +534,18 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       }
     }
 
-    const dnsUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/dns/records`;
-    const sslUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/ssl-tls`;
-    const parentHost = hostname.includes('.') ? hostname.slice(hostname.indexOf('.') + 1) : undefined;
-    const wildcardHost = parentHost ? `*.${parentHost}` : undefined;
     try {
-      const records = await this.listRecords(scope.zoneId);
-      const exactTraffic = records.filter((record) =>
-        ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
-        && normalizedEdgeHostname(record.name) === hostname
-      );
-      const wildcardTraffic = exactTraffic.length === 0 && wildcardHost
-        ? records.filter((record) =>
-          ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
-          && normalizedEdgeHostname(record.name) === wildcardHost
-        )
-        : [];
-      const trafficRecords = exactTraffic.length > 0 ? exactTraffic : wildcardTraffic;
-      if (trafficRecords.length === 0 || !trafficRecords.some((record) => record.proxied === true)) {
+      const inspection = await this.inspectWebDomainProxyAndSsl(hostname);
+      if (inspection.proxied !== true) {
         return {
           ready: false,
-          reason: `Cloudflare DNS for ${hostname} is not proxied through Cloudflare (currently DNS only / gray cloud or no proxied A/AAAA/CNAME record found), so traffic bypasses Cloudflare and cannot use Hypervibe's maintenance page or cutover forwarding. For Hypervibe-managed DNS, set dns.policy.proxy="on" and apply a fresh plan; otherwise inspect and toggle ${hostname} to "Proxied" (orange cloud) at ${dnsUrl} and confirm SSL/TLS encryption mode is "Full" or "Full (strict)" at ${sslUrl} before starting the cutover.`,
+          reason: `Cloudflare DNS for ${hostname} is not proxied through Cloudflare (currently DNS only / gray cloud or no proxied A/AAAA/CNAME record found), so traffic bypasses Cloudflare and cannot use Hypervibe's maintenance page or cutover forwarding. For Hypervibe-managed DNS, set dns.policy.proxy="on" and apply a fresh plan; otherwise inspect and toggle ${hostname} to "Proxied" (orange cloud) at ${inspection.dnsUrl} and confirm SSL/TLS encryption mode is "Full" or "Full (strict)" at ${inspection.sslUrl} before starting the cutover.`,
+        };
+      }
+      if (inspection.sslMode === 'flexible' || inspection.sslMode === 'off') {
+        return {
+          ready: false,
+          reason: `Cloudflare SSL/TLS encryption mode for ${inspection.zoneName} is "${inspection.sslMode}", which breaks HTTPS cutover forwarding. Change SSL/TLS encryption mode to "Full" or "Full (strict)" at ${inspection.sslUrl} before starting the cutover.`,
         };
       }
     } catch (error) {
@@ -488,19 +553,6 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
         ready: false,
         reason: `Could not verify Cloudflare DNS proxy status for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
       };
-    }
-
-    try {
-      const sslSetting = await this.request<{ id?: string; value?: string }>('GET', `/zones/${scope.zoneId}/settings/ssl`);
-      const sslMode = sslSetting.result?.value?.toLowerCase();
-      if (sslMode === 'flexible' || sslMode === 'off') {
-        return {
-          ready: false,
-          reason: `Cloudflare SSL/TLS encryption mode for ${zoneName} is "${sslMode}", which breaks HTTPS cutover forwarding. Change SSL/TLS encryption mode to "Full" or "Full (strict)" at ${sslUrl} before starting the cutover.`,
-        };
-      }
-    } catch {
-      // Zone Settings:Read is optional on older custom tokens; do not block if unreachable.
     }
 
     return { ready: true };
