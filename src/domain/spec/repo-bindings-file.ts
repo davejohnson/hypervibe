@@ -49,6 +49,16 @@ const LOCAL_ONLY_BINDING_KEYS = new Set([
   'repositoryVariableOwnership',
   'serviceInstanceCreateHistory',
 ]);
+// Retired local-only keys that older Hypervibe databases may still hold. Keep
+// them omitted permanently: `.hypervibe/bindings.json` never exported them, so
+// dropping a retired key here turns it into a phantom public diff and triggers
+// false "Repository bindings conflict" errors on upgrade.
+const RETIRED_LOCAL_ONLY_BINDING_KEYS = new Set([
+  'testInboundEmail',
+  'testInboundRetirement',
+  'dnsEngine_test-inbound-email',
+  'hostMoveWake',
+]);
 
 function bindingsPath(root: string): string {
   return path.join(root, HYPERVIBE_DIR, BINDINGS_FILE);
@@ -60,6 +70,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function repoOmittedBindingKey(key: string): boolean {
   return LOCAL_ONLY_BINDING_KEYS.has(key)
+    || RETIRED_LOCAL_ONLY_BINDING_KEYS.has(key)
     || SENSITIVE_KEY_PATTERN.test(key.replace(/[^a-z0-9]/gi, ''));
 }
 

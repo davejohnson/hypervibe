@@ -63,7 +63,13 @@ blocked step, reassess before retrying. [Evidence rules](docs/development/workfl
 
 Generated output, recovery instructions, billable calls, release pipeline and trust
 changes require [upgrade checks](docs/development/workflow.md#dg-137) and a
-[separate reviewed PR](docs/development/workflow.md#dg-138). Before chat closure,
+[separate reviewed PR](docs/development/workflow.md#dg-138). When retiring a spec
+field or local-only binding key, keep unchanged repos and local databases working
+without warning or making the user edit files: silently strip non-destructive
+retired spec fields on read in `src/domain/spec/retired-spec-fields.ts` (so the
+next `hv_spec` write removes them cleanly while new writes still reject them) and
+move retired local-only binding keys to `RETIRED_LOCAL_ONLY_BINDING_KEYS` in
+`src/domain/spec/repo-bindings-file.ts` instead of deleting them. Before chat closure,
 push task commits, link the PR and verify clean task worktrees. Preserve unrelated
 work. Never restart the user's MCP or client processes. Accept a reported merge
 and stop after an authorized merge. [Merge handoff](docs/development/workflow.md#dg-136)

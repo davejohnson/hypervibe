@@ -194,8 +194,6 @@ export interface SpecResult {
    * should surface this so out-of-band edits are visible, not silent.
    */
   adopted?: boolean;
-  /** Non-blocking warnings for retired spec declarations ignored during read. */
-  warnings?: string[];
 }
 
 function sameSpec(a: unknown, b: unknown): boolean {
@@ -215,18 +213,18 @@ function isRetiredSchemaRejection(issues: readonly { message: string }[]): boole
   return issues.length > 0 && issues.every(issue => /\b(?:was|has been) removed\b/i.test(issue.message));
 }
 
-function parseStoredSpecWithWarnings(
+function parseStoredSpec(
   row: Pick<ProjectSpecRow, 'document' | 'revision' | 'writer'>,
   projectId: string
-): { spec: ProjectSpec; warnings: string[] } {
+): ProjectSpec {
   const { document, revision, writer } = row;
   const reader = currentSpecWriter();
   const order = writer ? compareReleaseVersions(writer.version, reader.version) : null;
   const strictlyNewerWriter = Boolean(writer && writer.schema !== reader.schema && order !== null && order > 0);
-  const stripped = strictlyNewerWriter ? { document, warnings: [] as string[] } : stripRetiredSpecFields(document);
+  const stripped = strictlyNewerWriter ? { document } : stripRetiredSpecFields(document);
   const parsed = projectSpecSchema.safeParse(stripped.document);
   if (parsed.success) {
-    return { spec: parsed.data, warnings: stripped.warnings };
+    return parsed.data;
   }
   const issue = parsed.error.issues[0];
   const path = issue?.path.join('.') || '(root)';
@@ -289,10 +287,6 @@ function parseStoredSpecWithWarnings(
   );
 }
 
-function parseStoredSpec(row: Pick<ProjectSpecRow, 'document' | 'revision' | 'writer'>, projectId: string): ProjectSpec {
-  return parseStoredSpecWithWarnings(row, projectId).spec;
-}
-
 /**
  * Revisioned storage for project specs. Every write creates a new revision —
  * hv_plan records the revision it planned against, and hv_apply rejects
@@ -340,28 +334,25 @@ export class SpecStore {
   getForInspection(project: Project): SpecResult | null {
     const latest = this.repo.findLatest(project.id);
     if (!latest) return null;
-    const stored = parseStoredSpecWithWarnings(latest, project.id);
+    const stored = parseStoredSpec(latest, project.id);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
-      if (!sameSpec(stored.spec, repoSpec.spec)) {
+      if (!sameSpec(stored, repoSpec.spec)) {
         throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.', {
           hint: `Review ${repoSpec.path}. To record the checkout setup on this device, run hv_spec project=${JSON.stringify(project.name)} spec={} and repeat the preview.`,
           next: ['hv_spec'],
         });
       }
-      const warnings = repoSpec.warnings?.length ? repoSpec.warnings : stored.warnings;
       return {
-        spec: this.withRepositoryOwner(project.id, stored.spec),
+        spec: this.withRepositoryOwner(project.id, stored),
         revision: latest.revision,
         source: { kind: 'repo', path: repoSpec.path },
-        ...(warnings.length > 0 ? { warnings } : {}),
       };
     }
     return {
-      spec: this.withRepositoryOwner(project.id, stored.spec),
+      spec: this.withRepositoryOwner(project.id, stored),
       revision: latest.revision,
       source: { kind: 'local' },
-      ...(stored.warnings.length > 0 ? { warnings: stored.warnings } : {}),
     };
   }
 
@@ -389,7 +380,6 @@ export class SpecStore {
           spec: effective,
           revision: latest.revision,
           source: { kind: 'repo', path: repoSpec.path },
-          ...(repoSpec.warnings?.length ? { warnings: repoSpec.warnings } : {}),
         };
       }
       const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, repoSpec.spec);
@@ -398,18 +388,16 @@ export class SpecStore {
         revision: row.revision,
         source: { kind: 'repo', path: repoSpec.path },
         adopted: true,
-        ...(repoSpec.warnings?.length ? { warnings: repoSpec.warnings } : {}),
       };
     }
 
     const latest = this.repo.findLatest(project.id);
     if (latest) {
-      const stored = parseStoredSpecWithWarnings(latest, project.id);
+      const stored = parseStoredSpec(latest, project.id);
       return {
-        spec: this.withRepositoryOwner(project.id, stored.spec),
+        spec: this.withRepositoryOwner(project.id, stored),
         revision: latest.revision,
         source: { kind: 'local' },
-        ...(stored.warnings.length > 0 ? { warnings: stored.warnings } : {}),
       };
     }
 

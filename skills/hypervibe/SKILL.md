@@ -575,13 +575,17 @@ describe that gap rather than claiming a proven live path.
   asks for approval again, show the current preview before continuing.
 - Decide routine choices (region, sizes, names) and state them; ask only for what
   only the person can do.
-- Follow each result's `agentInstruction` for that operation and any work that
-  depends on it. `continue`: tell the person in one sentence what you are doing
-  and run the `suggestedCall` without asking. `ask_user`: ask one plain
-  question. `stop_and_report`: say in two or three plain sentences what is
-  live and what did not happen, then recommend the next step and offer to
-  take it. Leave out resource names, tool names and internals the person does
-  not need to act on. Continue independent, authorized steps through their own
+- Read each result's `agentInstruction` as facts and limits, then decide. It
+  says what is safe without the person (`continue`: the next call only reads,
+  or its changes get their own review) and what is not (`ask_user`,
+  `stop_and_report`: a retry, a different path or a missing input needs them).
+  Within those limits, use the conversation, the project's rules and your own
+  engineering judgement: carry on when that serves what the person asked for,
+  check first when something in the conversation says to. When you do report,
+  say in two or three plain sentences what is live, what did not happen and
+  what you recommend, and offer to do it. Leave out resource names, tool names
+  and internals the person does not need to act on. Continue independent,
+  authorized steps through their own
   reviewed plans. When action from the owner is necessary, name the affected
   resource, the consequence and the decision or manual step they can take.
   Reuse an existing decision within its scope. Resume the blocked operation

@@ -5,7 +5,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
-import { commandError, commandSuccess, continueWith, HvError, wrapCommandHandler } from '../application/results.js';
+import { commandError, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
 import {
@@ -104,11 +104,11 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
     },
     wrapCommandHandler(async ({ project: projectRef, env, key, provider, path, version, service, pathPrefix, include, repo, action, purpose, keys, confirmActions, generateInternal }) => {
       if (action === 'rotate' || action === 'ages') {
-        if (!env) throw new HvError('VALIDATION', `action="${action}" requires env.`);
+        if (!env) throw new HvError('VALIDATION', `action="${action}" requires env.`, { agentInstruction: CORRECT_CALL });
         const project = ctx.resolveProjectOrThrow({ project: projectRef });
         if (action === 'ages') {
           const specResult = new SpecStore().get(project);
-          if (!specResult) throw new HvError('NOT_FOUND', `Project "${project.name}" has no spec.`);
+          if (!specResult) throw noSpec(project.name);
           const ages = await secretAges(ctx, project, specResult.spec, env);
           if ('blocked' in ages) return commandError('VALIDATION', ages.blocked);
           return commandSuccess(ages, { hint: secretAgeNotes(ages).summary });
@@ -125,12 +125,12 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         return commandSuccess(rotated, { hint: 'The rollout stopped for a decision; show it to the user, then call action="rotate" again with what they approved.', next: ['hv_secrets'] });
       }
       if (action === 'reveal') {
-        if (!env) throw new HvError('VALIDATION', 'action="reveal" requires env.');
+        if (!env) throw new HvError('VALIDATION', 'action="reveal" requires env.', { agentInstruction: CORRECT_CALL });
         const requested = [...(key ? [key] : []), ...(keys ?? [])];
-        if (requested.length !== 1) throw new HvError('VALIDATION', 'action="reveal" shows one secret at a time: pass exactly one key.');
+        if (requested.length !== 1) throw new HvError('VALIDATION', 'action="reveal" shows one secret at a time: pass exactly one key.', { agentInstruction: CORRECT_CALL });
         const project = ctx.resolveProjectOrThrow({ project: projectRef });
         const specResult = new SpecStore().get(project);
-        if (!specResult) throw new HvError('NOT_FOUND', `Project "${project.name}" has no spec.`);
+        if (!specResult) throw noSpec(project.name);
         if (!isEngineManaged(specResult.spec.environments[env])) throw new HvError('VALIDATION', `${env} is not an OpenTofu-managed environment.`);
         const revealed = await revealGeneratedSecret(ctx, { project, spec: specResult.spec, environmentName: env, key: requested[0]! });
         if (revealed.status === 'blocked') return commandError('VALIDATION', revealed.message);
@@ -141,10 +141,10 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         });
       }
       if (action === 'collect') {
-        if (!env) throw new HvError('VALIDATION', 'action="collect" requires env.');
+        if (!env) throw new HvError('VALIDATION', 'action="collect" requires env.', { agentInstruction: CORRECT_CALL });
         const project = ctx.resolveProjectOrThrow({ project: projectRef });
         const specResult = new SpecStore().get(project);
-        if (!specResult) throw new HvError('NOT_FOUND', `Project "${project.name}" has no spec.`);
+        if (!specResult) throw noSpec(project.name);
         if (!isEngineManaged(specResult.spec.environments[env])) throw new HvError('VALIDATION', `${env} is not an OpenTofu-managed environment.`);
         const environment = ctx.repos.environments.findByProjectAndName(project.id, env);
         const imported = (environment?.platformBindings as { engine?: { importedSecrets?: string[] } } | undefined)?.engine?.importedSecrets;
@@ -168,9 +168,9 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       if (managerLookup) {
         const incompatible = suppliedOptionNames({ env, service, pathPrefix, include, repo });
         if (incompatible.length > 0) {
-          throw new HvError('VALIDATION', `Manager value lookup received options for another secret mode: ${incompatible.join(', ')}.`);
+          throw new HvError('VALIDATION', `Manager value lookup received options for another secret mode: ${incompatible.join(', ')}.`, { agentInstruction: CORRECT_CALL });
         }
-        if (!provider || !path) throw new HvError('VALIDATION', 'provider and path must be passed together.');
+        if (!provider || !path) throw new HvError('VALIDATION', 'provider and path must be passed together.', { agentInstruction: CORRECT_CALL });
         const secret = await (await managerAdapter(ctx, provider, selectedProject?.name)).getSecret(path, key, version);
         return commandSuccess({
           secretRef: `${provider}://${path}${key ? `#${key}` : ''}${version ? `@${version}` : ''}`,

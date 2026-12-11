@@ -346,7 +346,7 @@ describe('outside keys under the engine container boundary', () => {
     const registry = new CommandRegistry();
     registerHvSecretsTools(registry, createToolContext());
     const result = await registry.execute('hv_secrets', { project: f.project.name, env: 'staging', action: 'collect' });
-    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue', message: expect.stringContaining('Do not ask the user') }, next: ['hv_plan'],
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue', message: expect.stringContaining('No decision from the user is needed') }, next: ['hv_plan'],
       error: { details: { suggestedCall: { command: 'hv_plan', input: { project: f.project.name, env: 'staging', scope: 'infrastructure' } } } } });
     expect(JSON.stringify(result)).not.toMatch(/secret container|OpenTofu/i);
     expect(JSON.stringify(result)).toContain('API_KEY');
