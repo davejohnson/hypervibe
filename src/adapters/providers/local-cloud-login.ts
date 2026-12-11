@@ -16,15 +16,16 @@ export type LocalCloudLogin =
   | { status: 'unknown'; reason: string };
 
 export interface LocalCloudLoginSources {
-  googleLogin(): Promise<{ token: string; serviceAccount?: string }>;
+  googleLogin(projectId: string): Promise<{ token: string; serviceAccount?: string }>;
   awsCaller(region: string): Promise<{ Arn?: string; Account?: string }>;
   azureToken(): Promise<string>;
   fetch: typeof fetch;
 }
 
 const machineLogins: LocalCloudLoginSources = {
-  async googleLogin() {
-    const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
+  async googleLogin(projectId) {
+    // Without a project the library spends seconds detecting one (a gcloud subprocess and a metadata-server probe).
+    const auth = new GoogleAuth({ projectId, scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
     const [client, credentials] = await Promise.all([auth.getClient(), auth.getCredentials()]);
     const { token } = await client.getAccessToken();
     if (!token) throw new Error('Google Application Default Credentials did not supply an access token.');
@@ -48,7 +49,7 @@ async function namedTarget(response: Response, user: string, cloud: string): Pro
 
 async function google(projectId: string, sources: LocalCloudLoginSources): Promise<LocalCloudLogin> {
   let login;
-  try { login = await sources.googleLogin(); } catch { return { status: 'not_signed_in' }; }
+  try { login = await sources.googleLogin(projectId); } catch { return { status: 'not_signed_in' }; }
   const headers = { Authorization: `Bearer ${login.token}`, Accept: 'application/json' };
   const named = async () => {
     const response = await sources.fetch('https://www.googleapis.com/oauth2/v2/userinfo', { headers });
