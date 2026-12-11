@@ -63,9 +63,10 @@ function fixture(importedSecrets: string[], generatedSecrets: string[] = [], gen
   new ProjectSpecRepository().insert(project.id, 1, spec);
   const adapter = new CloudRunAdapter();
   vi.spyOn(adapter, 'engineAccessToken').mockResolvedValue('synthetic-control-plane-token');
-  vi.spyOn(infrastructure, 'resolveEngineContext').mockImplementation(async () => ({
+  vi.spyOn(infrastructure, 'resolveEngineContext').mockImplementation(async (_ctx, _project, selected, name) => ({
     adapter, environment: ctx.repos.environments.findById(environment.id)!,
-    gcpProjectId: 'rotation-fixture', region: 'us-central1',
+    gcpProjectId: selected.environments[name]!.hosting.gcpProjectId ?? 'rotation-fixture',
+    region: selected.environments[name]!.hosting.region ?? 'us-central1',
     runtimeServiceAccountEmail: 'runtime@rotation-fixture.iam.gserviceaccount.com',
     auth: { env: {}, redact: [] },
     state: { provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' },
@@ -114,12 +115,67 @@ function fixture(importedSecrets: string[], generatedSecrets: string[] = [], gen
     } });
   };
   const binding = () => (ctx.repos.environments.findById(environment.id)!.platformBindings as { engine: infrastructure.EngineBinding }).engine;
-  return { command, protect, environment, binding, observePinnedWorkload, rotate, rotation, page, write, latest, enabledVersions, accepted, failedWrites, launchSpy };
+  return { command, project, protect, environment, binding, observePinnedWorkload, rotate, rotation, page, write, latest, enabledVersions, accepted, failedWrites, launchSpy };
 }
 
 const waiting = { status: 'waiting' as const, provider: 'secret', scope: 'staging', message: 'Waiting for private input' };
 const connected = { ...waiting, status: 'connected' as const };
 const fieldIds = (page: Page) => page.spec.fields.map((field) => field.id);
+
+describe('secret operations on a selected cloud', () => {
+  it('stops a Google rotation when the environment changes cloud during the age read', async () => {
+    const f = fixture([], ['APP_KEY']);
+    f.latest.mockImplementationOnce(async () => {
+      new SpecStore().merge(f.project, { environments: { staging: { hosting: { provider: 'aws' } } } });
+      return Response.json({ createTime: oldCreatedAt });
+    });
+    const result = await f.command('rotate');
+    expect(infrastructure.resolveEngineContext).toHaveBeenCalledOnce();
+    expect(f.write).not.toHaveBeenCalled();
+    expect(f.launchSpy).not.toHaveBeenCalled();
+    expect(f.rotation()).toBeUndefined();
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/chang/i) } });
+  });
+
+  it.each([{ gcpProjectId: 'pinned-project' }, { region: 'europe-west1' }])(
+    'stops before writing when the explicit Google target %j is cleared during inventory', async pin => {
+      const f = fixture([], ['APP_KEY']);
+      const store = new SpecStore();
+      store.merge(f.project, { environments: { staging: { hosting: { provider: 'cloudrun', ...pin } } } });
+      f.latest.mockImplementationOnce(async () => {
+        const current = store.get(f.project)!.spec;
+        store.replace(f.project, { ...current, environments: { ...current.environments,
+          staging: { ...current.environments.staging, hosting: { provider: 'cloudrun' } } } });
+        return Response.json({ createTime: oldCreatedAt });
+      });
+      const result = await f.command('rotate');
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.launchSpy).not.toHaveBeenCalled();
+      expect(f.rotation()).toBeUndefined();
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/chang/i) } });
+    });
+
+  it.each(['aws', 'azure'] as const)('stops age checks and rotation on %s before opening Google credentials', async provider => {
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'secret-routing', defaultPlatform: 'cloudrun' });
+    const bindings = { engine: { kind: 'opentofu', rotation: { startedAt: '2026-01-01T00:00:00Z', keys: ['APP_KEY'] } } };
+    const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging', platformBindings: bindings });
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({
+      version: 1, project: project.name, environments: { staging: { hosting: { provider }, services: { web: {} } } },
+    }));
+    const registry = new CommandRegistry();
+    registerHvSecretsTools(registry, ctx);
+    const google = vi.spyOn(infrastructure, 'resolveEngineContext');
+    for (const action of ['ages', 'rotate']) {
+      const result = await registry.execute('hv_secrets', { project: project.name, env: 'staging', action });
+      expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(new RegExp(provider, 'i')) } });
+      expect(result.error?.message).toMatch(/unavailable|not supported/i);
+    }
+    expect(google).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(ctx.repos.environments.findById(environment.id)?.platformBindings).toEqual(bindings);
+  });
+});
 
 describe('rotation generation requires declared ownership', () => {
   // The architecture distinguishes app-owned generation from externally issued

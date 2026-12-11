@@ -6,10 +6,11 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import { databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { cloudEngineFor, type CloudEngine } from './cloud-engines.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import type { CommandContext } from './context.js';
 import {
-  ENGINE_CACHE_URL_KEY, ENGINE_DATABASE_URL_KEY, type EngineBinding, engineSecretId, engineSecretKeys, isEngineManaged,
+  ENGINE_CACHE_URL_KEY, ENGINE_DATABASE_URL_KEY, type EngineBinding, engineSecretId, engineSecretKeys,
   resolveEngineContext, retainDatabaseAliasImports, writeSecretVersion,
 } from './infrastructure-engine.js';
 import { launchEnvironment, type LaunchResult } from './launch.js';
@@ -98,13 +99,28 @@ function immutableInEnvironment(spec: ProjectSpec, environment: string, key: str
   return secret?.ownership === 'hypervibe' && secret.replacementPolicy === 'immutable' && secret.environments.includes(environment);
 }
 
-/** Every runtime secret of the environment with its kind and age (read-only). */
-export async function secretAges(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<{ secrets: SecretAge[]; everyDays: number } | { blocked: string }> {
-  const environmentSpec = spec.environments[environmentName];
-  if (!environmentSpec || !isEngineManaged(environmentSpec)) return { blocked: `${environmentName} is not an OpenTofu-managed environment.` };
+function unsupported(cloud: CloudEngine | undefined, environmentName: string, operation: string): string {
+  return cloud ? `${operation} is unavailable for ${environmentName} on ${cloud.hostingProvider}.`
+    : `${environmentName} is not an OpenTofu-managed environment.`;
+}
+
+type SecretAgeResult = { secrets: SecretAge[]; everyDays: number } | { blocked: string };
+
+/** Every runtime secret of the selected environment with its kind and age (read-only). */
+export async function secretAges(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<SecretAgeResult> {
+  const cloud = cloudEngineFor(spec, environmentName);
+  if (!cloud?.readSecretAges) return { blocked: unsupported(cloud, environmentName, 'Checking secret ages') };
+  return cloud.readSecretAges(ctx, project, spec, environmentName);
+}
+
+export async function readGcpSecretAges(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<SecretAgeResult> {
   const engine = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in engine) return { blocked: engine.blocked };
-  const token = await engine.adapter.engineAccessToken();
+  return readGcpAgeInventory(spec, environmentName, engine, await engine.adapter.engineAccessToken());
+}
+
+async function readGcpAgeInventory(spec: ProjectSpec, environmentName: string, engine: Engine, token: string) {
+  const environmentSpec = spec.environments[environmentName]!;
   const everyDays = (environmentSpec as { secretRotation?: { everyDays: number } }).secretRotation?.everyDays ?? DEFAULT_ROTATION_DAYS;
   const generatedKeys = new Set(engineSecretKeys(spec, environmentName));
   const imports = retainDatabaseAliasImports(binding(engine), databaseEnvAliasKeys(environmentSpec));
@@ -133,14 +149,7 @@ export type RotationResult =
   | { status: 'rotated'; rotated: string[]; disabledVersions: number; revokeAtProvider: Array<{ key: string; service: string; url: string }>; message: string }
   | Exclude<LaunchResult, { status: 'ready' } | { status: 'live' }>;
 
-/**
- * Rotates an environment's secrets (all rotatable ones by default). Safe to
- * call again after any stop: it resumes from what is already replaced.
- * 1. New values: generated ones written, the database login moved, and one
- *    local page for every third-party key. 2. Services move onto them.
- * 3. Superseded versions are disabled once no workload uses them.
- */
-export async function rotateSecrets(ctx: CommandContext, params: {
+interface RotationParams {
   project: Project;
   environmentName: string;
   keys?: string[];
@@ -150,15 +159,29 @@ export async function rotateSecrets(ctx: CommandContext, params: {
   approveAccess?: string[];
   waitMs?: number;
   openBrowser?: (url: string) => void;
-}): Promise<RotationResult> {
-  const store = new SpecStore();
-  let specResult = store.get(params.project);
+}
+
+export async function rotateSecrets(ctx: CommandContext, params: RotationParams): Promise<RotationResult> {
+  const specResult = new SpecStore().get(params.project);
   if (!specResult) return { status: 'blocked', message: `Project "${params.project.name}" has no spec.` };
-  const ages = await secretAges(ctx, params.project, specResult.spec, params.environmentName);
-  if ('blocked' in ages) return { status: 'blocked', message: ages.blocked };
-  const engine = await resolveEngineContext(ctx, params.project, specResult.spec, params.environmentName);
+  const cloud = cloudEngineFor(specResult.spec, params.environmentName);
+  if (!cloud?.rotateSecrets) return { status: 'blocked', message: unsupported(cloud, params.environmentName, 'Rotating secrets') };
+  return cloud.rotateSecrets(ctx, params, specResult.spec);
+}
+
+/**
+ * Rotates an environment's secrets (all rotatable ones by default). Safe to
+ * call again after any stop: it resumes from what is already replaced.
+ * 1. New values: generated ones written, the database login moved, and one
+ *    local page for every third-party key. 2. Services move onto them.
+ * 3. Superseded versions are disabled once no workload uses them.
+ */
+export async function rotateGcpSecrets(ctx: CommandContext, params: RotationParams, spec: ProjectSpec): Promise<RotationResult> {
+  const store = new SpecStore();
+  const engine = await resolveEngineContext(ctx, params.project, spec, params.environmentName);
   if ('blocked' in engine) return { status: 'blocked', message: engine.blocked };
   const token = await engine.adapter.engineAccessToken();
+  const ages = await readGcpAgeInventory(spec, params.environmentName, engine, token);
   const environment = () => ctx.repos.environments.findById(engine.environment.id) ?? engine.environment;
   const current = () => (environment().platformBindings as { engine?: EngineBinding }).engine ?? {};
   const save = (rotation: EngineBinding['rotation']) => ctx.repos.environments.updatePlatformBindings(engine.environment.id, { engine: { ...current(), kind: 'opentofu', rotation } });
@@ -182,8 +205,18 @@ export async function rotateSecrets(ctx: CommandContext, params: {
   });
   // Inventory and access checks may have waited on the provider. Use the current
   // declaration before recording any new rotation.
-  specResult = store.get(params.project);
+  let specResult = store.get(params.project);
   if (!specResult) return { status: 'blocked', message: `Project "${params.project.name}" has no spec.` };
+  const initialHosting = spec.environments[params.environmentName]!.hosting;
+  const targetChanged = (current: ProjectSpec) => {
+    const hosting = current.environments[params.environmentName]?.hosting;
+    if (!hosting || hosting.provider !== initialHosting.provider || hosting.gcpProjectId !== initialHosting.gcpProjectId
+      || hosting.region !== initialHosting.region) {
+      return { status: 'blocked' as const, message: `The cloud target for ${params.environmentName} changed during secret rotation. Review the environment before continuing.` };
+    }
+  };
+  const changed = targetChanged(specResult.spec);
+  if (changed) return changed;
   const selectionSpec = specResult.spec;
   const requested = (params.keys ?? []).map((key) => parentOf(key) ?? key);
   let rotation = current().rotation;
@@ -203,6 +236,8 @@ export async function rotateSecrets(ctx: CommandContext, params: {
   const policyBlocker = () => {
     const latest = store.get(params.project);
     if (!latest) return { status: 'blocked' as const, message: `Project "${params.project.name}" has no spec.` };
+    const changed = targetChanged(latest.spec);
+    if (changed) return changed;
     const protectedNow = protectedKeys(latest.spec, keys);
     return protectedNow.length ? blockedByPolicy(protectedNow) : undefined;
   };

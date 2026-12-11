@@ -367,7 +367,7 @@ To save a delegated runtime key to a Google Cloud, AWS or Azure environment,
 run `hv_secrets action="collect" project="..." env="..."`. The private page
 offers each missing key (and lets you use a matching value from your local
 `.env` files or paste a new one). To replace an existing key, include its name
-with `key="API_KEY"`. To rotate rotatable secrets (including generated keys,
+with `key="API_KEY"`. On Google Cloud, to rotate secrets (including generated keys,
 database passwords, and third-party keys), run `hv_secrets action="rotate"`.
 To inspect secret ages without writing, run `hv_secrets action="ages"`.
 

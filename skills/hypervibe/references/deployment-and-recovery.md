@@ -495,10 +495,12 @@ or administrative SQL login does not verify application credentials, deployment
 provenance or operation. This exception authorizes no SQL mutations, credential
 rotation, deployment or other infrastructure changes.
 
-For OpenTofu-managed environments (GCP, AWS, Azure), rotate database passwords
-by incrementing `database.passwordGeneration` in `hv_spec` or running
-`hv_secrets action="rotate"`. Updating an initialization variable alone does not
-change an existing database password. Production diagnosis does not authorize
+For Google Cloud, rotate database passwords by incrementing
+`database.passwordGeneration` in `hv_spec` and reviewing the plan, or use
+`hv_secrets action="rotate"`. Secret age checks also support Google Cloud.
+On AWS and Azure, these controls leave existing database passwords in place.
+Changing an initialization variable alone also leaves an existing password in place.
+Production diagnosis does not authorize
 rotation, deployment, new access paths, session termination or data changes.
 
 ## Operational tasks and recovery
