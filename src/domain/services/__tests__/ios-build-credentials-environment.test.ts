@@ -5,7 +5,7 @@ import { iosSpecSchema, type IosSpec } from '../../spec/spec.schema.js';
 import { environmentDeploymentContractHash } from '../deployment-contract.service.js';
 import { iosBuildContractFingerprint } from '../ios-release-evidence.js';
 import * as renderer from '../ios-release-workflow.service.js';
-import { GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, githubActionsWorkflowInputHash } from '../github-ops.service.js';
+import { githubActionsWorkflowInputHash } from '../github-ops.service.js';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 
 // GitHub's documented environment.deployment:false retains environment secrets
@@ -72,7 +72,7 @@ describe('build-only credential environment rendering', () => {
   it('requires a reviewed iOS workflow update without migrating server-only workflows', () => {
     const target = { environmentName: 'staging', kind: 'staging' as const, branch: 'main', autoDeployOnPush: true, serviceNames: ['web'], providerServiceIds: ['web-id'] };
     const input = { provider: 'railway', target, migration: { includeStep: false } };
-    const previousContract = { version: 1, rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, ...input };
+    const previousContract = { version: 1, rendererRevision: 10, ...input };
     const config = ios();
     expect(githubActionsWorkflowInputHash(input)).toBe(canonicalJsonSha256(previousContract));
     // Revision 8 could skip a rename with an unknown previous path.

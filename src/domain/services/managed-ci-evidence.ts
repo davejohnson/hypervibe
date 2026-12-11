@@ -23,19 +23,22 @@ function canonicalizeEvidence(value) {
   );
 }
 
-function projectSecretForEnvironment(value, environmentName) {
+function projectSecretForEnvironment(value, environmentName, relevantGitHubEnvironments) {
   const secret = asEvidenceRecord(value);
   if (!secret) return value;
   const projected = { ...secret, environments: [environmentName] };
   const githubActions = asEvidenceRecord(secret.githubActions);
   if (githubActions) {
     const repository = githubActions.repository === true;
-    const environmentTargeted = Array.isArray(githubActions.environments)
-      && githubActions.environments.includes(environmentName);
-    if (repository || environmentTargeted) {
+    const matchedEnvironments = Array.isArray(githubActions.environments)
+      ? githubActions.environments
+          .filter((entry) => typeof entry === 'string' && relevantGitHubEnvironments.has(entry.toLowerCase()))
+          .sort((left, right) => left < right ? -1 : left > right ? 1 : 0)
+      : [];
+    if (repository || matchedEnvironments.length > 0) {
       projected.githubActions = {
         ...(repository ? { repository: true } : {}),
-        ...(environmentTargeted ? { environments: [environmentName] } : {}),
+        ...(matchedEnvironments.length > 0 ? { environments: matchedEnvironments } : {}),
       };
     } else {
       delete projected.githubActions;
@@ -47,8 +50,14 @@ function projectSecretForEnvironment(value, environmentName) {
 function buildDeploymentContractFingerprint(spec, environmentName, projectSecrets) {
   const document = asEvidenceRecord(spec);
   const environment = asEvidenceRecord(document && document.environments)?.[environmentName];
-  if (!document || !asEvidenceRecord(environment)) {
+  const environmentRecord = asEvidenceRecord(environment);
+  if (!document || !environmentRecord) {
     throw new Error('Hypervibe spec has no environment "' + environmentName + '".');
+  }
+  const relevantGitHubEnvironments = new Set([environmentName.toLowerCase()]);
+  const iosSigningEnv = asEvidenceRecord(environmentRecord.ios)?.signingEnvironment;
+  if (typeof iosSigningEnv === 'string' && iosSigningEnv.trim()) {
+    relevantGitHubEnvironments.add(iosSigningEnv.trim().toLowerCase());
   }
   const secrets = Object.fromEntries(
     Object.entries(asEvidenceRecord(document.secrets) || {})
@@ -57,7 +66,7 @@ function buildDeploymentContractFingerprint(spec, environmentName, projectSecret
         return Array.isArray(environments) && environments.includes(environmentName);
       })
       .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0)
-      .map(([key, value]) => [key, projectSecrets ? projectSecretForEnvironment(value, environmentName) : value])
+      .map(([key, value]) => [key, projectSecrets ? projectSecretForEnvironment(value, environmentName, relevantGitHubEnvironments) : value])
   );
   return createHash('sha256').update(JSON.stringify(canonicalizeEvidence({
     version: document.version,

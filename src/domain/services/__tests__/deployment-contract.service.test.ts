@@ -128,4 +128,44 @@ describe('environment deployment contract', () => {
     expect(() => environmentDeploymentContractHash(SPEC, 'preview'))
       .toThrow('Spec has no environment "preview"');
   });
+
+  it('tracks case-insensitive GitHub environment names and iOS signingEnvironment changes in the scoped hash', () => {
+    const baseSpec = {
+      ...SPEC,
+      environments: {
+        ...SPEC.environments,
+        production: {
+          ...SPEC.environments.production,
+          ios: { signingEnvironment: 'apple-signing' },
+        },
+      },
+      secrets: {
+        SHARED_KEY: { ownership: 'delegated', principal: 'app-owner', environments: ['staging', 'production'] },
+      },
+    };
+    const withCaseInsensitiveGhEnv = {
+      ...baseSpec,
+      secrets: {
+        SHARED_KEY: {
+          ...baseSpec.secrets.SHARED_KEY,
+          githubActions: { environments: ['Production'] },
+        },
+      },
+    };
+    const withIosSigningGhEnv = {
+      ...baseSpec,
+      secrets: {
+        SHARED_KEY: {
+          ...baseSpec.secrets.SHARED_KEY,
+          githubActions: { environments: ['apple-signing'] },
+        },
+      },
+    };
+    expect(environmentDeploymentContractHash(withCaseInsensitiveGhEnv, 'production'))
+      .not.toBe(environmentDeploymentContractHash(baseSpec, 'production'));
+    expect(environmentDeploymentContractHash(withIosSigningGhEnv, 'production'))
+      .not.toBe(environmentDeploymentContractHash(baseSpec, 'production'));
+    expect(environmentDeploymentContractHash(withCaseInsensitiveGhEnv, 'staging'))
+      .toBe(environmentDeploymentContractHash(baseSpec, 'staging'));
+  });
 });

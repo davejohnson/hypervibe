@@ -6,7 +6,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import '../../../adapters/providers/railway/railway.adapter.js';
 import type { BranchDeployTarget } from '../../ports/ci-deploy.port.js';
 import {
-  GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
   buildBranchDeployWorkflow,
   githubActionsWorkflowInputHash,
 } from '../github-ops.service.js';
@@ -745,7 +744,7 @@ describe('generated managed-CI promotion evidence gate', () => {
     const migration = { includeStep: false };
     // Keep the production branch check in both contracts to isolate the promotion revision.
     const previousHash = (inputTarget: BranchDeployTarget) => canonicalJsonSha256({
-      version: 1, rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, productionSourceRevision: 1,
+      version: 1, rendererRevision: 10, productionSourceRevision: 1,
       ...(inputTarget.promoteFromEnvironment ? { promotionRendererRevision: 1 } : {}),
       provider: 'railway', target: inputTarget, migration,
     });

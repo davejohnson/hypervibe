@@ -490,7 +490,7 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
     // checks the corresponding installed files before using the result for release or rollback.
     const rendererRevisions = intent === 'publish'
       ? [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION]
-      : [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION - 1];
+      : [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, 9];
     const roles = params.environmentSpec.production;
     const kinds = roles === true ? ['production'] as const : roles === false
       ? ['custom', 'development', 'test', 'staging'] as const
@@ -1377,6 +1377,8 @@ export async function planGitHubActionsAppliedSpecHash(params: {
         }
       } catch (error) {
         verified = false;
+        // Preserve a working legacy marker rather than overwriting it during a transient workflow-read error.
+        if (current?.value === legacyHash) desiredHash = legacyHash;
         warnings.push(
           `Cannot verify whether workflow ${workflowPath} supports scoped deployment contract hashes: `
           + (error instanceof Error ? error.message : String(error))
@@ -1384,13 +1386,16 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       }
     }
     const matches = verified && current?.value === desiredHash;
+    const preserveWorkingLegacyOnReadError = !verified && current?.value === legacyHash;
     return {
       action: action(
-        matches ? 'noop' : 'update',
+        matches || preserveWorkingLegacyOnReadError ? 'noop' : 'update',
         verified,
         matches
           ? 'GitHub Actions deployment contract is reconciled'
-          : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+          : preserveWorkingLegacyOnReadError
+            ? 'Preserving existing legacy deployment contract marker while workflow version cannot be verified'
+            : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
         desiredHash
       ),
       warnings,

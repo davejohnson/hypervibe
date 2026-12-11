@@ -701,7 +701,10 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
         : { ...binding, appliedContractHash: scopedHash };
       const workflow = await engine.ciWorkflow(params.sourceDirectory, updatedBinding);
       if (environment && updatedBinding.appliedContractHash !== binding.appliedContractHash) {
-        ctx.repos.environments.updatePlatformBindings(environment.id, { engineCi: updatedBinding });
+        const latest = ctx.repos.environments.findById(environment.id);
+        if (latest?.platformBindings.engineCi && JSON.stringify(latest.platformBindings.engineCi) === JSON.stringify(binding)) {
+          ctx.repos.environments.updatePlatformBindings(environment.id, { engineCi: updatedBinding });
+        }
       }
       return workflow;
     }

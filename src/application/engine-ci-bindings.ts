@@ -26,7 +26,6 @@ import {
 } from '../domain/services/deployment-contract.service.js';
 import { readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { releaseWorkflowPath } from './infrastructure-engine-ci.js';
-import { HYPERVIBE_VERSION } from '../version.js';
 import { engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys } from './engine-secrets.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 
@@ -189,28 +188,35 @@ function azureBuild(state: unknown, params: Extract<Params, { provider: 'azure' 
   return { registryId, registryLoginServer, buildTaskId };
 }
 
+const FIRST_SCOPED_CONTRACT_HASH_VERSION: readonly [number, number, number] = [0, 1, 54];
+
 function parseSemverTuple(version: string): [number, number, number] | null {
   const matchVersion = /^(\d+)\.(\d+)\.(\d+)/.exec(version.trim());
   if (!matchVersion) return null;
   return [Number(matchVersion[1]), Number(matchVersion[2]), Number(matchVersion[3])];
 }
 
-function pinnedWorkflowPredatesCurrentRunner(environmentName: string): boolean {
-  const repoRoot = readRepoSpecFile()?.root ?? process.cwd();
+export function pinnedWorkflowPredatesScopedHash(
+  environmentName: string,
+  options?: { repoRoot?: string; previousAppliedHash?: string; legacyHash?: string }
+): boolean {
+  const repoRoot = options?.repoRoot ?? readRepoSpecFile()?.root ?? process.cwd();
   const workflowPath = releaseWorkflowPath(repoRoot, environmentName);
   let workflow: string;
   try {
     workflow = fs.readFileSync(workflowPath, 'utf8');
   } catch {
-    return false;
+    // On a sparse checkout where the workflow file is absent, preserve a previously recorded legacy binding.
+    return Boolean(options?.previousAppliedHash && options?.legacyHash && options.previousAppliedHash === options.legacyHash);
   }
   const pinned = /@hypervibe\/hypervibe@(\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?)/.exec(workflow)?.[1];
   if (!pinned) return false;
   const pinnedTuple = parseSemverTuple(pinned);
-  const currentTuple = parseSemverTuple(HYPERVIBE_VERSION);
-  if (!pinnedTuple || !currentTuple) return false;
+  if (!pinnedTuple) return false;
   for (let i = 0; i < 3; i++) {
-    if (pinnedTuple[i]! !== currentTuple[i]!) return pinnedTuple[i]! < currentTuple[i]!;
+    if (pinnedTuple[i]! !== FIRST_SCOPED_CONTRACT_HASH_VERSION[i]!) {
+      return pinnedTuple[i]! < FIRST_SCOPED_CONTRACT_HASH_VERSION[i]!;
+    }
   }
   return false;
 }
@@ -218,13 +224,18 @@ function pinnedWorkflowPredatesCurrentRunner(environmentName: string): boolean {
 /** A complete reviewed apply (including noop) grants CI readiness only from exact private-state evidence. */
 export async function recordEngineCiBindings(ctx: CommandContext, engine: Pick<OpenTofuEngine, 'inspectState'>, params: Params): Promise<{ ready: boolean }> {
   const { context, spec, environmentName } = params;
+  const previousAppliedHash = (context.environment.platformBindings.engineCi as { appliedContractHash?: unknown } | undefined)?.appliedContractHash;
   clearEngineCiBinding(ctx, context.environment);
   if (!params.succeeded) return { ready: false };
   try {
     const intent = engineCiIntent(spec, environmentName); if (!intent) return { ready: false };
     const env = spec.environments[environmentName]!;
-    const appliedContractHash = pinnedWorkflowPredatesCurrentRunner(environmentName)
-      ? legacyEnvironmentDeploymentContractHashForApply(spec, environmentName)
+    const legacyHash = legacyEnvironmentDeploymentContractHashForApply(spec, environmentName);
+    const appliedContractHash = pinnedWorkflowPredatesScopedHash(environmentName, {
+      ...(typeof previousAppliedHash === 'string' ? { previousAppliedHash } : {}),
+      legacyHash,
+    })
+      ? legacyHash
       : environmentDeploymentContractHashForApply(spec, environmentName);
     const common = { version: 1, provider: params.provider, repository: intent.repository, branch: intent.branch, environmentName,
       ...(env.production !== undefined && { production: env.production }),

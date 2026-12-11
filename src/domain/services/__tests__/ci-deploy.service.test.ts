@@ -2406,8 +2406,9 @@ describe('ci-deploy.service', () => {
         environment: envRepo.findById(environmentId),
       });
       expect(unreadableResult.action).toMatchObject({
-        type: 'update',
+        type: 'noop',
         verified: false,
+        metadata: { desiredHash: legacyHash },
       });
       expect(unreadableResult.warnings.some((w) => w.includes('Cannot verify whether workflow'))).toBe(true);
     });
