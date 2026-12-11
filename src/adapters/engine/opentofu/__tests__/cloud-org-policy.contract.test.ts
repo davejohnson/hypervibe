@@ -139,9 +139,9 @@ describe('cross-cloud organization policy diagnostics and pre-flight probes (#12
 
     const codes = result.findings.map((f) => f.code);
     expect(codes).toEqual(expect.arrayContaining([
-      'aws_scp_deny_iam_key_creation',
-      'aws_scp_deny_region',
-      'aws_scp_deny_s3_bucket_policy',
+      'scp/deny-iam-key-creation',
+      'scp/deny-region',
+      'scp/deny-s3-bucket-policy',
     ]));
   });
 

@@ -86,7 +86,7 @@ export async function probeAwsOrgPolicies(params: {
     if (result.EvalActionName === 'iam:CreateAccessKey') {
       findings.push({
         cloud: 'aws',
-        code: 'aws_scp_deny_iam_key_creation',
+        code: 'scp/deny-iam-key-creation',
         constraint: 'AWS Organizations SCP (iam:CreateAccessKey)',
         severity: 'blocker',
         message: 'An AWS Organizations Service Control Policy (SCP) or explicit IAM deny blocks iam:CreateAccessKey, which Hypervibe needs to issue the encrypted local deployment key for hypervibe-local. Ask your AWS Organizations administrator for an exception or permission before setup.',
@@ -94,7 +94,7 @@ export async function probeAwsOrgPolicies(params: {
     } else if (result.EvalActionName === 'ecs:CreateService') {
       findings.push({
         cloud: 'aws',
-        code: 'aws_scp_deny_region',
+        code: 'scp/deny-region',
         constraint: `AWS Organizations SCP (aws:RequestedRegion=${params.region})`,
         severity: 'blocker',
         message: `An AWS Organizations Service Control Policy (SCP) or explicit IAM deny blocks creating ECS services in region "${params.region}". Choose an org-approved hosting.region in .hypervibe/spec.json or ask your AWS Organizations administrator to allow "${params.region}".`,
@@ -102,7 +102,7 @@ export async function probeAwsOrgPolicies(params: {
     } else if (result.EvalActionName === 's3:PutBucketPolicy') {
       findings.push({
         cloud: 'aws',
-        code: 'aws_scp_deny_s3_bucket_policy',
+        code: 'scp/deny-s3-bucket-policy',
         constraint: 'AWS Organizations SCP (s3:PutBucketPolicy)',
         severity: 'warning',
         message: 'An AWS Organizations Service Control Policy (SCP) or explicit IAM deny restricts s3:PutBucketPolicy. Verify that your org policy permits bucket policies needed for declared S3 storage.',
