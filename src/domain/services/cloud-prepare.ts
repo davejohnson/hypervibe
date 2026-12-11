@@ -282,6 +282,42 @@ export function queuePreparationBlocker(
   return 'Hypervibe could not verify Pub/Sub access for this environment. Run hv_launch to review queue access, or preview it with hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle".';
 }
 
+export const VERTEX_AI_PREPARE_ADDON = {
+  requiredApis: ['aiplatform.googleapis.com'],
+  requiredRoles: [],
+} as const;
+
+export const CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES = ['roles/aiplatform.user'] as const;
+
+export type VertexAiPrepareAccess = 'user';
+
+export function vertexAiPreparationBlocker(
+  project: Pick<Project, 'policies'> | null | undefined,
+  environmentProjectId?: string,
+): string | undefined {
+  if (!isCloudPrepared(project, 'cloudrun', environmentProjectId)) {
+    return 'Hypervibe could not verify the Google Cloud project setup for this environment. Run hv_launch to review that setup.';
+  }
+  if (!project) return;
+  const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  if (
+    record
+    && record.runtimeServiceAccountEmail
+    && VERTEX_AI_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
+    && CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role))
+  ) {
+    return;
+  }
+  return 'Hypervibe could not verify Vertex AI access for keyless Gemini in this environment. Run hv_launch to enable aiplatform.googleapis.com and grant roles/aiplatform.user to the runtime identity, or preview it with hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user".';
+}
+
+export function isCloudPreparedForVertexAi(
+  project: Pick<Project, 'policies'> | null | undefined,
+  environmentProjectId?: string,
+): boolean {
+  return !vertexAiPreparationBlocker(project, environmentProjectId);
+}
+
 export function isCloudPreparedForQueues(project: Pick<Project, 'policies'> | null | undefined, provider: string, environmentProjectId?: string): boolean {
   return !queuePreparationBlocker(project, provider, environmentProjectId);
 }

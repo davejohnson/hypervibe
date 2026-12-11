@@ -148,13 +148,17 @@ export function delegatedGitHubSecretsForEnvironment(
     .sort(([left], [right]) => left.localeCompare(right));
 }
 
+export type GitHubFederatedSecretSpec = Extract<FederatedSecretSpec, { provider: 'openai' | 'anthropic' }>;
+
 export function federatedGitHubCredentialsForEnvironment(
   spec: ProjectSpec,
   environmentName: string
-): Array<[string, FederatedSecretSpec]> {
+): Array<[string, GitHubFederatedSecretSpec]> {
   if (githubActionsCanonicalEnvironment(spec) !== environmentName) return [];
   return Object.entries(spec.secrets)
-    .filter((entry): entry is [string, FederatedSecretSpec] => entry[1].ownership === 'federated')
+    .filter((entry): entry is [string, GitHubFederatedSecretSpec] =>
+      entry[1].ownership === 'federated' && entry[1].provider !== 'gemini'
+    )
     .filter(([, secret]) => Boolean(secret.githubActions?.repository || secret.githubActions?.environments.length))
     .sort(([left], [right]) => left.localeCompare(right));
 }

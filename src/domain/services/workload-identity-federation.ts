@@ -1,18 +1,21 @@
 /**
- * Keyless Workload Identity Federation (OIDC) definitions for OpenAI and Anthropic
- * in GitHub Actions.
+ * Keyless Workload Identity Federation (OIDC) definitions for OpenAI, Anthropic,
+ * and Gemini (Vertex AI) in GitHub Actions and cloud runtimes.
  *
- * Primary-source references verified 2026-12-07:
+ * Primary-source references verified 2026-12-07 / 2026-12-10:
  * - OpenAI: https://developers.openai.com/api/docs/guides/workload-identity-federation/github-actions
  *           https://developers.openai.com/api/reference/workload-identity-federation
  * - Anthropic: https://platform.claude.com/docs/en/manage-claude/workload-identity-federation
  *              https://platform.claude.com/docs/en/manage-claude/wif-reference
+ * - Gemini (Vertex AI): https://cloud.google.com/iam/docs/workload-identity-federation
+ *                       https://ai.google.dev/gemini-api/docs/migrate-to-vertex
  */
 
 export const GITHUB_ACTIONS_OIDC_ISSUER = 'https://token.actions.githubusercontent.com';
 export const GCP_OIDC_ISSUER = 'https://accounts.google.com';
 export const OPENAI_WIF_DEFAULT_AUDIENCE = 'https://api.openai.com/v1';
 export const ANTHROPIC_WIF_DEFAULT_AUDIENCE = 'https://api.anthropic.com';
+export const GEMINI_VERTEX_DEFAULT_LOCATION = 'global';
 export const OPENAI_WIF_TOKEN_ENDPOINT = 'https://auth.openai.com/oauth/token';
 export const ANTHROPIC_WIF_TOKEN_ENDPOINT = 'https://api.anthropic.com/v1/oauth/token';
 
@@ -20,8 +23,9 @@ export const OPENAI_WIF_SETUP_URL = 'https://platform.openai.com/settings/organi
 export const OPENAI_WIF_DOCS_URL = 'https://developers.openai.com/api/docs/guides/workload-identity-federation/github-actions';
 export const ANTHROPIC_WIF_SETUP_URL = 'https://platform.claude.com/keys/workload-identity';
 export const ANTHROPIC_WIF_DOCS_URL = 'https://platform.claude.com/docs/en/manage-claude/workload-identity-federation';
+export const GEMINI_VERTEX_DOCS_URL = 'https://ai.google.dev/gemini-api/docs/migrate-to-vertex';
 
-export type WorkloadIdentityProvider = 'openai' | 'anthropic';
+export type WorkloadIdentityProvider = 'openai' | 'anthropic' | 'gemini';
 export type CloudRuntimeHostingProvider = 'cloudrun' | 'aws' | 'azure';
 
 export interface OpenAIFederationConfig {
@@ -36,6 +40,11 @@ export interface AnthropicFederationConfig {
   serviceAccountId?: string;
   workspaceId?: string;
   audience?: string;
+}
+
+export interface GeminiFederationConfig {
+  projectId?: string;
+  location: string;
 }
 
 export interface FederatedVariableState {
@@ -96,19 +105,39 @@ export const WORKLOAD_IDENTITY_PROVIDERS: Record<WorkloadIdentityProvider, {
       'ANTHROPIC_WIF_AUDIENCE',
     ],
   },
+  gemini: {
+    serviceName: 'Gemini (Vertex AI)',
+    defaultKeyName: 'GEMINI_API_KEY',
+    setupUrl: GEMINI_VERTEX_DOCS_URL,
+    docsUrl: GEMINI_VERTEX_DOCS_URL,
+    tokenEndpoint: '',
+    conflictingSecrets: ['GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+    allVariables: [
+      'GOOGLE_GENAI_USE_VERTEXAI',
+      'GOOGLE_CLOUD_PROJECT',
+      'GOOGLE_CLOUD_LOCATION',
+    ],
+  },
 };
 
 export function workloadIdentityProviderForKey(key: string): WorkloadIdentityProvider | undefined {
   if (key === 'OPENAI_API_KEY') return 'openai';
   if (key === 'ANTHROPIC_API_KEY' || key === 'ANTHROPIC_AUTH_TOKEN') return 'anthropic';
+  if (key === 'GEMINI_API_KEY' || key === 'GOOGLE_API_KEY') return 'gemini';
   return undefined;
 }
 
 /** Reject static API key values from non-secret federation identifier fields. */
 export function looksLikeStaticAiApiKey(value: string): boolean {
   const trimmed = value.trim();
-  return /^sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{8,}$/i.test(trimmed);
+  return /^sk-(?:ant-|proj-|svcacct-)?[A-Za-z0-9_-]{8,}$/i.test(trimmed)
+    || /^AIza[0-9A-Za-z_-]{20,}$/.test(trimmed);
 }
+
+export type FederatedCredentialDescriptor =
+  | { provider: 'openai'; federation: OpenAIFederationConfig }
+  | { provider: 'anthropic'; federation: AnthropicFederationConfig }
+  | { provider: 'gemini'; federation: GeminiFederationConfig };
 
 /** Resolve exact GitHub Actions variables to set and optional ones to unset. */
 export function desiredFederatedVariables(
@@ -156,22 +185,37 @@ type FederatedRuntimeSpecLike = {
     environments: string[];
     services?: string[];
     provider?: WorkloadIdentityProvider;
-    federation?: OpenAIFederationConfig | AnthropicFederationConfig;
+    federation?: OpenAIFederationConfig | AnthropicFederationConfig | GeminiFederationConfig;
   } | undefined>;
 };
 
-/** Non-secret runtime env vars injected into cloud workloads for a federated OpenAI/Anthropic credential. */
-export function desiredFederatedRuntimeEnvVars(
-  spec:
-    | { provider: 'openai'; federation: OpenAIFederationConfig }
-    | { provider: 'anthropic'; federation: AnthropicFederationConfig },
+export function supportsCloudRuntimeKeylessProvider(
+  provider: WorkloadIdentityProvider,
   hostingProvider: CloudRuntimeHostingProvider
+): boolean {
+  return provider !== 'gemini' || hostingProvider === 'cloudrun';
+}
+
+/** Non-secret runtime env vars injected into cloud workloads for a federated OpenAI, Anthropic, or Gemini (Vertex AI) credential. */
+export function desiredFederatedRuntimeEnvVars(
+  spec: FederatedCredentialDescriptor,
+  hostingProvider: CloudRuntimeHostingProvider,
+  options?: { gcpProjectId?: string }
 ): Record<string, string> {
   if (spec.provider === 'openai') {
     return {
       OPENAI_IDENTITY_PROVIDER_ID: spec.federation.identityProviderId,
       OPENAI_SERVICE_ACCOUNT_ID: spec.federation.serviceAccountId,
       OPENAI_WIF_AUDIENCE: spec.federation.audience,
+    };
+  }
+  if (spec.provider === 'gemini') {
+    if (hostingProvider !== 'cloudrun') return {};
+    const projectId = spec.federation.projectId ?? options?.gcpProjectId;
+    return {
+      GOOGLE_GENAI_USE_VERTEXAI: 'true',
+      ...(projectId ? { GOOGLE_CLOUD_PROJECT: projectId } : {}),
+      GOOGLE_CLOUD_LOCATION: spec.federation.location,
     };
   }
   const audience = spec.federation.audience
@@ -185,11 +229,40 @@ export function desiredFederatedRuntimeEnvVars(
   };
 }
 
+/** Env var keys reserved by a federated runtime credential (including GOOGLE_CLOUD_PROJECT on Cloud Run when defaulted). */
+export function reservedFederatedRuntimeEnvKeys(
+  spec: FederatedCredentialDescriptor,
+  hostingProvider: CloudRuntimeHostingProvider
+): string[] {
+  const keys = Object.keys(desiredFederatedRuntimeEnvVars(spec, hostingProvider));
+  if (spec.provider === 'gemini' && hostingProvider === 'cloudrun' && !keys.includes('GOOGLE_CLOUD_PROJECT')) {
+    keys.push('GOOGLE_CLOUD_PROJECT');
+  }
+  return keys;
+}
+
+/** Whether a Cloud Run environment uses keyless Gemini (Vertex AI) targeting its own GCP project. */
+export function hasGcpNativeFederatedGemini(
+  spec: FederatedRuntimeSpecLike,
+  environmentName: string,
+  environmentGcpProjectId?: string
+): boolean {
+  const env = spec.environments[environmentName];
+  if (!env || env.hosting.provider !== 'cloudrun') return false;
+  return Object.values(spec.secrets ?? {}).some((secret) => {
+    if (!secret || secret.ownership !== 'federated' || secret.provider !== 'gemini') return false;
+    if (!secret.environments.includes(environmentName)) return false;
+    const targetProject = (secret.federation as GeminiFederationConfig | undefined)?.projectId;
+    return !targetProject || (Boolean(environmentGcpProjectId) && targetProject === environmentGcpProjectId);
+  });
+}
+
 /** Collect all non-secret federated AI env vars that target one service in one cloud environment. */
 export function federatedRuntimeEnvVarsForService(
   spec: FederatedRuntimeSpecLike,
   environmentName: string,
-  serviceName: string
+  serviceName: string,
+  options?: { gcpProjectId?: string }
 ): Record<string, string> {
   const env = spec.environments[environmentName];
   if (!env || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider)) return {};
@@ -199,9 +272,11 @@ export function federatedRuntimeEnvVarsForService(
     if (!secret || secret.ownership !== 'federated' || !secret.provider || !secret.federation) continue;
     if (!secret.environments.includes(environmentName)) continue;
     if (secret.services && !secret.services.includes(serviceName)) continue;
-    const vars = secret.provider === 'openai'
-      ? desiredFederatedRuntimeEnvVars({ provider: 'openai', federation: secret.federation as OpenAIFederationConfig }, hostingProvider)
-      : desiredFederatedRuntimeEnvVars({ provider: 'anthropic', federation: secret.federation as AnthropicFederationConfig }, hostingProvider);
+    const vars = desiredFederatedRuntimeEnvVars(
+      { provider: secret.provider, federation: secret.federation } as FederatedCredentialDescriptor,
+      hostingProvider,
+      options
+    );
     for (const [k, v] of Object.entries(vars)) {
       if (k in result && result[k] !== v) {
         throw new Error(`Federated runtime variable ${k} has conflicting values in ${environmentName}/${serviceName}.`);
@@ -229,7 +304,9 @@ export function federatedAwsOutboundAudiences(
     if (!secret.environments.includes(environmentName)) continue;
     const audience = secret.provider === 'openai'
       ? (secret.federation as OpenAIFederationConfig).audience
-      : ((secret.federation as AnthropicFederationConfig).audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE);
+      : secret.provider === 'anthropic'
+        ? ((secret.federation as AnthropicFederationConfig).audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE)
+        : undefined;
     if (!audience) continue;
     if (secret.services?.length) {
       for (const service of secret.services) {
@@ -269,8 +346,8 @@ export function federatedConflictingRuntimeSecretKeys(
 }
 
 /**
- * Cloud-specific keyless OIDC setup instructions for Google Cloud (Cloud Run),
- * AWS (ECS), and Azure (Container Apps) workloads calling OpenAI or Anthropic.
+ * Cloud-specific keyless OIDC/IAM setup instructions for Google Cloud (Cloud Run),
+ * AWS (ECS), and Azure (Container Apps) workloads calling OpenAI, Anthropic, or Gemini (Vertex AI).
  */
 export function buildCloudKeylessCredentialGuidance(params: {
   provider: WorkloadIdentityProvider;
@@ -282,6 +359,35 @@ export function buildCloudKeylessCredentialGuidance(params: {
   azureIssuer?: string;
 }): KeylessCredentialGuidance {
   const meta = WORKLOAD_IDENTITY_PROVIDERS[params.provider];
+  if (params.provider === 'gemini') {
+    if (params.hostingProvider !== 'cloudrun') {
+      throw new Error(`Keyless Gemini (Vertex AI) runtime guidance is only supported on Google Cloud (Cloud Run), not ${params.hostingProvider}.`);
+    }
+    const sa = params.gcpServiceAccountEmail ?? '<runtime-service-account-email>';
+    const collectFields = [
+      { name: 'location', variable: 'GOOGLE_CLOUD_LOCATION', required: false, hint: `Vertex AI location (defaults to "${GEMINI_VERTEX_DEFAULT_LOCATION}", or a region like "us-central1")` },
+      { name: 'projectId', variable: 'GOOGLE_CLOUD_PROJECT', required: false, hint: 'Defaults to this Cloud Run environment GCP project ID' },
+    ];
+    const summary = [
+      `Keyless option (recommended for ${params.environmentName}): call Gemini through Vertex AI using Cloud Run's native GCP service account (${sa}) instead of storing a static ${meta.defaultKeyName}.`,
+      'No external OIDC provider is needed: declare secrets.GEMINI_API_KEY with ownership="federated", provider="gemini", environments=["' + params.environmentName + '"], and federation={ location: "global" }.',
+      'Hypervibe enables aiplatform.googleapis.com, grants roles/aiplatform.user to the Cloud Run runtime identity during hv_launch (or hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"), and injects GOOGLE_GENAI_USE_VERTEXAI=true, GOOGLE_CLOUD_PROJECT, and GOOGLE_CLOUD_LOCATION automatically.',
+      'Remove any existing static GEMINI_API_KEY or GOOGLE_API_KEY secret because static keys conflict with Vertex AI ADC.',
+    ].join(' ');
+    return {
+      provider: 'gemini',
+      serviceName: meta.serviceName,
+      keyName: meta.defaultKeyName,
+      setupUrl: meta.setupUrl,
+      docsUrl: meta.docsUrl,
+      issuer: GCP_OIDC_ISSUER,
+      claimsToTrust: [`serviceAccount:${sa} -> roles/aiplatform.user`],
+      collectFields,
+      conflictingSecrets: meta.conflictingSecrets,
+      summary,
+    };
+  }
+
   const defaultAudience = params.provider === 'openai'
     ? OPENAI_WIF_DEFAULT_AUDIENCE
     : ANTHROPIC_WIF_DEFAULT_AUDIENCE;
@@ -363,7 +469,7 @@ export function buildCloudKeylessCredentialGuidance(params: {
  * for this repository, and the non-secret IDs to record in hv_spec.
  */
 export function buildKeylessCredentialGuidance(params: {
-  provider: WorkloadIdentityProvider;
+  provider: 'openai' | 'anthropic';
   repository: string;
   targetBranch?: string;
   environments?: readonly string[];
@@ -435,7 +541,7 @@ export function buildKeylessCredentialGuidance(params: {
  * workflow failures explain what to fix without exposing tokens.
  */
 export function explainWorkloadIdentityError(
-  provider: WorkloadIdentityProvider,
+  provider: 'openai' | 'anthropic',
   status: number,
   body: unknown
 ): string {

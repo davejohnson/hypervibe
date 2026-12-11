@@ -8,9 +8,10 @@ import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import {
-  desiredFederatedRuntimeEnvVars,
+  GEMINI_VERTEX_DEFAULT_LOCATION,
   looksLikeStaticAiApiKey,
   OPENAI_WIF_DEFAULT_AUDIENCE,
+  reservedFederatedRuntimeEnvKeys,
   WORKLOAD_IDENTITY_PROVIDERS,
   type CloudRuntimeHostingProvider,
 } from '../services/workload-identity-federation.js';
@@ -1011,6 +1012,17 @@ const anthropicFederationConfigSchema = z.object({
   audience: nonSecretFederationIdSchema.optional(),
 }).strict();
 
+const geminiFederationConfigSchema = z.object({
+  projectId: nonSecretFederationIdSchema.refine(
+    (value) => GCP_PROJECT_ID_PATTERN.test(value),
+    'Gemini (Vertex AI) projectId must be a valid Google Cloud project ID (6-30 lowercase letters, digits, or hyphens)'
+  ).optional(),
+  location: nonSecretFederationIdSchema.refine(
+    (value) => /^(?:global|[a-z]+-[a-z]+[0-9]+)$/.test(value),
+    'Gemini (Vertex AI) location must be "global" or a Google Cloud region such as "us-central1"'
+  ).default(GEMINI_VERTEX_DEFAULT_LOCATION),
+}).strict();
+
 const federatedCommonFields = {
   /** Non-secret OIDC federation identifiers; injected as non-secret env vars (cloud runtime) or Actions variables (GitHub). */
   ownership: z.literal('federated'),
@@ -1036,16 +1048,27 @@ export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
     provider: z.literal('anthropic'),
     federation: anthropicFederationConfigSchema,
   }).strict(),
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('gemini'),
+    federation: geminiFederationConfigSchema.default({ location: GEMINI_VERTEX_DEFAULT_LOCATION }),
+  }).strict(),
 ]).superRefine((secret, ctx) => {
-  if (
-    secret.environments.length === 0
-    && !secret.githubActions?.repository
-    && (secret.githubActions?.environments.length ?? 0) === 0
-  ) {
+  const hasGitHubTarget = Boolean(
+    secret.githubActions?.repository || (secret.githubActions?.environments.length ?? 0) > 0
+  );
+  if (secret.environments.length === 0 && !hasGitHubTarget) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'federated credentials require at least one cloud runtime environment or GitHub Actions destination',
       path: ['environments'],
+    });
+  }
+  if (secret.provider === 'gemini' && hasGitHubTarget) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Keyless Gemini (Vertex AI) currently supports Google Cloud (Cloud Run) runtime environments only, not GitHub Actions.',
+      path: ['githubActions'],
     });
   }
   if (secret.services && secret.environments.length === 0) {
@@ -2887,8 +2910,36 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       path: spec.devops ? ['devops', 'ci'] : ['github'],
     });
   }
+  const federatedGitHubOwners = new Map<string, string>();
+  const federatedRuntimeOwners = new Map<string, Array<{ key: string; services?: string[] }>>();
   for (const [key, secret] of Object.entries(spec.secrets)) {
     if (secret.ownership === 'federated') {
+      if (secret.githubActions?.repository) {
+        const ghKey = `${secret.provider}:repository`;
+        const prior = federatedGitHubOwners.get(ghKey);
+        if (prior) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'githubActions', 'repository'],
+            message: `Only one federated ${secret.provider} credential can target GitHub Actions repository scope (already declared by "${prior}").`,
+          });
+        } else {
+          federatedGitHubOwners.set(ghKey, key);
+        }
+      }
+      for (const ghEnv of secret.githubActions?.environments ?? []) {
+        const ghKey = `${secret.provider}:env:${ghEnv}`;
+        const prior = federatedGitHubOwners.get(ghKey);
+        if (prior) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'githubActions', 'environments'],
+            message: `Only one federated ${secret.provider} credential can target GitHub Actions environment "${ghEnv}" (already declared by "${prior}").`,
+          });
+        } else {
+          federatedGitHubOwners.set(ghKey, key);
+        }
+      }
       const seenEnv = new Set<string>();
       for (const environmentName of secret.environments) {
         if (seenEnv.has(environmentName)) continue;
@@ -2902,6 +2953,14 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           });
           continue;
         }
+        if (secret.provider === 'gemini' && environment.hosting.provider !== 'cloudrun') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Keyless Gemini (Vertex AI) credential "${key}" supports Google Cloud (Cloud Run) runtime environments only; "${environmentName}" uses hosting provider "${environment.hosting.provider}". Use ownership="delegated" instead.`,
+          });
+          continue;
+        }
         if (!SECRET_SERVICE_SCOPE_PROVIDERS.includes(environment.hosting.provider)) {
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
@@ -2911,6 +2970,20 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           continue;
         }
         const hostingProvider = environment.hosting.provider as CloudRuntimeHostingProvider;
+        const runtimeOwnerKey = `${secret.provider}:${environmentName}`;
+        const priorOwners = federatedRuntimeOwners.get(runtimeOwnerKey) ?? [];
+        const overlapping = priorOwners.find((prior) =>
+          !prior.services || !secret.services || prior.services.some((svc) => secret.services!.includes(svc))
+        );
+        if (overlapping) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Only one federated ${secret.provider} credential can target the same service in "${environmentName}" (conflicts with "${overlapping.key}").`,
+          });
+        }
+        priorOwners.push({ key, ...(secret.services ? { services: secret.services } : {}) });
+        federatedRuntimeOwners.set(runtimeOwnerKey, priorOwners);
         if (hostingProvider === 'azure') {
           if (secret.provider === 'anthropic' && !secret.federation.audience) {
             ctx.addIssue({
@@ -2928,6 +3001,13 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           }
         }
         if (secret.services) {
+          if (secret.provider === 'gemini' && environment.hosting.provider === 'cloudrun') {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'services'],
+              message: `Gemini (Vertex AI) on Cloud Run ("${environmentName}") uses project-level roles/aiplatform.user on the environment runtime identity, so Hypervibe cannot isolate it to named services yet. Remove "services" or run that service in its own environment.`,
+            });
+          }
           for (const serviceName of secret.services) {
             if (!Object.hasOwn(environment.services, serviceName)) {
               ctx.addIssue({
@@ -2957,8 +3037,8 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
             }
           }
         }
-        const injectedVars = desiredFederatedRuntimeEnvVars(secret, hostingProvider);
-        for (const varName of Object.keys(injectedVars)) {
+        const injectedVars = reservedFederatedRuntimeEnvKeys(secret, hostingProvider);
+        for (const varName of injectedVars) {
           if (Object.hasOwn(environment.envVars, varName)) {
             ctx.addIssue({
               code: z.ZodIssueCode.custom,

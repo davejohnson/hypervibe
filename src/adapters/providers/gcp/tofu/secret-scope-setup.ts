@@ -6,7 +6,7 @@ import { gcpProjectResourceKey, projectIamAddress } from './gcp-setup.backend.js
 
 export const SECRET_ACCESSOR_ROLE = 'roles/secretmanager.secretAccessor';
 /** Project roles a service identity receives when the shared runtime identity holds them. Storage is granted per bucket by the environment. */
-export const SERVICE_IDENTITY_MIRRORED_ROLES = ['roles/cloudsql.client', 'roles/pubsub.publisher', 'roles/pubsub.subscriber'] as const;
+export const SERVICE_IDENTITY_MIRRORED_ROLES = ['roles/cloudsql.client', 'roles/pubsub.publisher', 'roles/pubsub.subscriber', 'roles/aiplatform.user'] as const;
 const ACT_AS_ROLE = 'roles/iam.serviceAccountUser';
 const DESCRIPTOR_FILE = `${GCP_SECRET_SCOPE_CONTRIBUTION}.tf.json`;
 const DESCRIPTOR_LOCAL = 'hv_secret_scope';
