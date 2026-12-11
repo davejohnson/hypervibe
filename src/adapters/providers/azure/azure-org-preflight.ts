@@ -41,45 +41,73 @@ export async function probeAzureOrgPolicies(params: AzureOrgPreflightParams): Pr
   const subScope = `/subscriptions/${params.subscriptionId}`.toLowerCase();
 
   const checkPolicyAssignments = async (): Promise<void> => {
+    const MAX_PAGES = 10;
+    const allAssignments: AzurePolicyAssignment[] = [];
+    let nextUrl: string | undefined = `https://management.azure.com/subscriptions/${encodeURIComponent(params.subscriptionId)}/providers/Microsoft.Authorization/policyAssignments?api-version=2022-06-01&%24filter=atScope()`;
+    let complete = false;
+
     try {
-      const url = `https://management.azure.com/subscriptions/${encodeURIComponent(params.subscriptionId)}/providers/Microsoft.Authorization/policyAssignments?api-version=2022-06-01&%24filter=atScope()`;
-      const response = await fetchImpl(url, {
-        method: 'GET',
-        headers: { Authorization: `Bearer ${params.armToken}` },
-      });
-      if (!response.ok) {
-        unchecked.push('azure-policy-assignments');
-        return;
-      }
-      checked.push('azure-policy-assignments');
-      const body = (await response.json()) as { value?: AzurePolicyAssignment[] };
-      const targetLocation = normalizeAzureLocation(params.location);
-
-      for (const assignment of body.value ?? []) {
-        const props = assignment.properties;
-        if (!props || props.enforcementMode === 'DoNotEnforce') continue;
-        const excluded = (props.notScopes ?? []).some((scope) => scope.trim().toLowerCase() === subScope);
-        if (excluded) continue;
-
-        const allowedParam = props.parameters?.listOfAllowedLocations?.value;
-        if (Array.isArray(allowedParam) && allowedParam.length > 0) {
-          const allowedRaw = allowedParam.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-          const allowedNormalized = allowedRaw.map(normalizeAzureLocation);
-          if (allowedNormalized.length > 0 && !allowedNormalized.includes(targetLocation)) {
-            findings.push({
-              code: 'azure_policy_location_restricted',
-              provider: 'azure',
-              policy: props.displayName ?? assignment.name ?? 'Allowed locations',
-              severity: 'warning',
-              summary: `Azure Policy "${props.displayName ?? assignment.name ?? 'Allowed locations'}" blocks location "${params.location}". Allowed locations: ${allowedRaw.join(', ')}.`,
-              remediation: `Change hosting.region in .hypervibe/spec.json to one of the permitted Azure locations (${allowedRaw.join(', ')}) or request a policy exemption in Azure Portal.`,
-              allowedLocations: allowedRaw,
-              consoleUrl: 'https://portal.azure.com/#view/Microsoft_Azure_Policy/PolicyMenuBlade/~/Assignments',
-            });
-          }
+      for (let page = 0; page < MAX_PAGES && nextUrl; page += 1) {
+        if (!nextUrl.startsWith('https://management.azure.com/')) {
+          unchecked.push('azure-policy-assignments');
+          return;
+        }
+        const response = await fetchImpl(nextUrl, {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${params.armToken}` },
+        });
+        if (!response.ok) {
+          unchecked.push('azure-policy-assignments');
+          return;
+        }
+        const body = (await response.json()) as { value?: AzurePolicyAssignment[]; nextLink?: string };
+        allAssignments.push(...(body.value ?? []));
+        nextUrl = typeof body.nextLink === 'string' && body.nextLink.trim() ? body.nextLink.trim() : undefined;
+        if (!nextUrl) {
+          complete = true;
+          break;
         }
       }
     } catch {
+      unchecked.push('azure-policy-assignments');
+      return;
+    }
+
+    const targetLocation = normalizeAzureLocation(params.location);
+    for (const assignment of allAssignments) {
+      const props = assignment.properties;
+      if (!props || props.enforcementMode === 'DoNotEnforce') continue;
+      const excluded = (props.notScopes ?? []).some((scope) => scope.trim().toLowerCase() === subScope);
+      if (excluded) continue;
+      // Skip audit-only or disabled policy assignments so they are never reported as deployment blockers.
+      const effectValue = props.parameters?.effect?.value;
+      if (typeof effectValue === 'string' && /^(?:audit|auditifnotexists|disabled)$/i.test(effectValue.trim())) {
+        continue;
+      }
+
+      const allowedParam = props.parameters?.listOfAllowedLocations?.value;
+      if (Array.isArray(allowedParam) && allowedParam.length > 0) {
+        const allowedRaw = allowedParam.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
+        const allowedNormalized = allowedRaw.map(normalizeAzureLocation);
+        if (allowedNormalized.length > 0 && !allowedNormalized.includes(targetLocation)) {
+          findings.push({
+            code: 'azure_policy_location_restricted',
+            provider: 'azure',
+            policy: props.displayName ?? assignment.name ?? 'Allowed locations',
+            severity: 'warning',
+            summary: `Azure Policy "${props.displayName ?? assignment.name ?? 'Allowed locations'}" blocks location "${params.location}". Allowed locations: ${allowedRaw.join(', ')}.`,
+            remediation: `Change hosting.region in .hypervibe/spec.json to one of the permitted Azure locations (${allowedRaw.join(', ')}) or request a policy exemption in Azure Portal.`,
+            allowedLocations: allowedRaw,
+            consoleUrl: 'https://portal.azure.com/#view/Microsoft_Azure_Policy/PolicyMenuBlade/~/Assignments',
+          });
+        }
+      }
+    }
+
+    if (complete) {
+      checked.push('azure-policy-assignments');
+    } else {
+      // Truncated pagination: keep any findings already discovered, and mark incomplete as unchecked.
       unchecked.push('azure-policy-assignments');
     }
   };

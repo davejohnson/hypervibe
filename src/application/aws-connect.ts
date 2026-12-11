@@ -163,7 +163,9 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   }
   const plan = await planFor(signedIn.session);
   const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
-  const approval = reviewChatSetup(params.project, 'aws', plan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
+  // Exclude advisory pre-flight state from the approval fingerprint so transient API/order shifts never block confirmation.
+  const { orgPolicyPreflight: _preflight, ...approvalPlan } = plan;
+  const approval = reviewChatSetup(params.project, 'aws', approvalPlan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan, repo));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: display.accountId, region: display.region, signedInAs: display.signedInAs,

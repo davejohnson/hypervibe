@@ -322,8 +322,18 @@ export async function runGcpBootstrap(
 
     // Only bundle spec-declared add-ons on brand-new project bootstrap so reconnects and
     // billing/state recoveries never alter previously approved contributions.
-    const inspectedSpec = params.spec ?? new SpecStore().getForInspection(params.project)?.spec;
     const isInitialBootstrap = !observation.project && !params.recoverProjectState;
+    const loadSpecForPreflight = (): ProjectSpec | undefined => {
+      if (params.spec) return params.spec;
+      if (isInitialBootstrap) return new SpecStore().getForInspection(params.project)?.spec;
+      try {
+        return new SpecStore().getForInspection(params.project)?.spec;
+      } catch {
+        // Existing-project billing previews must not fail on an unrecorded checkout spec edit.
+        return undefined;
+      }
+    };
+    const inspectedSpec = loadSpecForPreflight();
     const resolvedAddons: readonly GcpBootstrapAddon[] = !isInitialBootstrap
       ? []
       : params.addons ?? declaredGcpBootstrapAddons(
@@ -336,6 +346,7 @@ export async function runGcpBootstrap(
       ? await client.probeOrgPolicies({
           ...(parent.orgId ? { orgId: parent.orgId } : {}),
           ...(parent.orgId || observation.project ? { projectId: projectId.value } : {}),
+          projectExists: Boolean(observation.project),
           operatorEmail: observation.operatorEmail,
           ...(inspectedSpec ? { spec: inspectedSpec } : {}),
           ...(params.environment ?? params.preflightEnvironment ? { environmentName: params.environment ?? params.preflightEnvironment } : {}),

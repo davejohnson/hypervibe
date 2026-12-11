@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { projectSpecSchema } from '../../../../domain/spec/spec.schema.js';
 import { evaluateOrgPolicyPreflight } from '../../../../domain/ports/org-policy.port.js';
 import { probeGcpOrgPolicies } from '../../../providers/gcp/gcp-org-preflight.js';
-import { probeAwsOrgPolicies } from '../../../providers/aws/aws-org-preflight.js';
+import { probeAwsOrgPolicies, simulatablePrincipalArn } from '../../../providers/aws/aws-org-preflight.js';
 import { probeAzureOrgPolicies } from '../../../providers/azure/azure-org-preflight.js';
 
 describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
@@ -173,6 +173,64 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
       'gcp_missing_org_deny_admin',
       'gcp_resource_locations_restricted',
     ]));
+
+    // Existing project under an org reads effective policy at project scope (clearing org warning after project override!)
+    const projectOverrideFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('projects/hls-staging-1/policies/iam.allowedPolicyMemberDomains:getEffectivePolicy')) {
+        return Response.json({ spec: { rules: [{ allowAll: true }] } });
+      }
+      if (url.includes('projects/hls-staging-1/policies/gcp.resourceLocations:getEffectivePolicy')) {
+        return Response.json({ spec: { rules: [{ values: { allowedValues: ['in:canada-locations', 'is:europe-north2'] } }] } });
+      }
+      if (url.includes('organizations/123456:testIamPermissions')) {
+        return Response.json({ permissions: ['iam.denypolicies.create'] });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    const caBucketSpec = projectSpecSchema.parse({
+      version: 1,
+      project: 'hls',
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', region: 'europe-north2', managementState: 'project' },
+          services: { web: { workloadKind: 'web', public: true } },
+          storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'CA', injectInto: ['web'] } },
+        },
+      },
+    });
+    const overriddenResult = await probeGcpOrgPolicies({
+      accessToken: 'test-token',
+      orgId: '123456',
+      projectId: 'hls-staging-1',
+      projectExists: true,
+      spec: caBucketSpec,
+      environmentName: 'staging',
+      useKeylessImpersonation: true,
+      fetchImpl: projectOverrideFetch as unknown as typeof fetch,
+    });
+    expect(overriddenResult.status).toBe('clear');
+    expect(overriddenResult.findings).toEqual([]);
+
+    // Unknown in:<group> allowlist fails soft to unchecked instead of false-positive blocking
+    const unknownGroupFetch = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('gcp.resourceLocations:getEffectivePolicy')) {
+        return Response.json({ spec: { rules: [{ values: { allowedValues: ['in:custom-enterprise-zones'] } }] } });
+      }
+      return new Response('not found', { status: 404 });
+    });
+    const unknownGroupRes = await probeGcpOrgPolicies({
+      accessToken: 'test-token',
+      orgId: '123456',
+      spec: cleanCanadaSpec,
+      environmentName: 'staging',
+      useKeylessImpersonation: true,
+      fetchImpl: unknownGroupFetch as unknown as typeof fetch,
+    });
+    expect(unknownGroupRes.status).toBe('partial');
+    expect(unknownGroupRes.findings).toEqual([]);
+    expect(unknownGroupRes.unchecked).toContain('constraints/gcp.resourceLocations');
   });
 
   it('probes AWS Organizations SCPs in us-east-1 (global IAM) and target region, ignoring non-SCP IAM denies', async () => {
@@ -204,9 +262,12 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
       simulateActions: simulate,
     });
 
+    expect(simulatablePrincipalArn('arn:aws:sts::123456789012:assumed-role/AdminRole/alice')).toBe('arn:aws:iam::123456789012:role/AdminRole');
+    expect(simulatablePrincipalArn('arn:aws:iam::123456789012:root')).toBeUndefined();
+
     expect(result.status).toBe('action_required');
     expect(simulate).toHaveBeenCalledWith(['iam:CreateAccessKey'], 'us-east-1');
-    expect(simulate).toHaveBeenCalledWith(['ecs:CreateService', 's3:PutBucketPolicy'], 'ca-central-1');
+    expect(simulate).toHaveBeenCalledWith(['ecs:CreateExpressGatewayService', 'ecs:CreateService', 's3:PutBucketPolicy'], 'ca-central-1');
     expect(result.findings.map((f) => f.code)).toEqual([
       'scp/deny-iam-key-creation',
       'scp/deny-region',
@@ -232,8 +293,7 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
   it('probes Azure subscription policyAssignments ($filter=atScope, honoring notScopes) and Entra app creation policy', async () => {
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
-      if (url.includes('/providers/Microsoft.Authorization/policyAssignments')) {
-        expect(url).toContain('%24filter=atScope()');
+      if (url.includes('page=2')) {
         return Response.json({
           value: [
             {
@@ -242,7 +302,26 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
                 displayName: 'Allowed locations',
                 enforcementMode: 'Default',
                 parameters: {
+                  effect: { value: 'Deny' },
                   listOfAllowedLocations: { value: ['eastus', 'westus2'] },
+                },
+              },
+            },
+          ],
+        });
+      }
+      if (url.includes('/providers/Microsoft.Authorization/policyAssignments')) {
+        expect(url).toContain('%24filter=atScope()');
+        return Response.json({
+          value: [
+            {
+              name: 'audit-only-locations',
+              properties: {
+                displayName: 'Audit locations',
+                enforcementMode: 'Default',
+                parameters: {
+                  effect: { value: 'Audit' },
+                  listOfAllowedLocations: { value: ['northeurope'] },
                 },
               },
             },
@@ -258,6 +337,7 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
               },
             },
           ],
+          nextLink: 'https://management.azure.com/subscriptions/00000000-0000-0000-0000-000000000001/providers/Microsoft.Authorization/policyAssignments?api-version=2022-06-01&page=2',
         });
       }
       if (url.includes('/policies/authorizationPolicy')) {
@@ -278,10 +358,10 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
 
     expect(result.status).toBe('action_required');
     expect(result.findings.map((f) => f.code)).toEqual([
-      'azure_policy_location_restricted',
       'azure_entra_app_creation_restricted',
+      'azure_policy_location_restricted',
     ]);
-    expect(result.findings[0].allowedLocations).toEqual(['eastus', 'westus2']);
+    expect(result.findings.find((f) => f.code === 'azure_policy_location_restricted')?.allowedLocations).toEqual(['eastus', 'westus2']);
   });
 
   it('fails soft to partial/unchecked (never false-positive blockers) when org-policy APIs are unpermitted across all three clouds', async () => {
@@ -326,6 +406,6 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
     });
     expect(azureRes.status).toBe('partial');
     expect(azureRes.findings).toEqual([]);
-    expect(azureRes.unchecked).toEqual(['azure-policy-assignments', 'azure-entra-authorization-policy']);
+    expect(azureRes.unchecked).toEqual(['azure-entra-authorization-policy', 'azure-policy-assignments']);
   });
 });

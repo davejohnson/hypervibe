@@ -17,6 +17,19 @@ export interface AwsOrgPreflightParams {
 }
 
 /**
+ * IAM SimulatePrincipalPolicy accepts IAM user or role ARNs, not STS assumed-role session ARNs.
+ * Map `arn:aws*:sts::<account>:assumed-role/<roleName>/<sessionName>` to `arn:aws*:iam::<account>:role/<roleName>`.
+ */
+export function simulatablePrincipalArn(identityArn: string): string | undefined {
+  if (!identityArn || identityArn.endsWith(':root')) return undefined;
+  const assumedRole = identityArn.match(/^arn:(aws[^:]*):sts::(\d{12}):assumed-role\/([^/]+)\/.+$/);
+  if (assumedRole) {
+    return `arn:${assumedRole[1]}:iam::${assumedRole[2]}:role/${assumedRole[3]}`;
+  }
+  return identityArn;
+}
+
+/**
  * Read-only AWS Organizations Service Control Policy (SCP) pre-flight scanner.
  * Simulates global IAM key creation in us-east-1 and regional compute/storage actions
  * in params.region, reporting findings ONLY on confirmed Organizations SCP explicit denies.
@@ -26,8 +39,8 @@ export async function probeAwsOrgPolicies(params: AwsOrgPreflightParams): Promis
   const checked: string[] = [];
   const unchecked: string[] = [];
 
-  // AWS IAM policy simulation requires an IAM user or role ARN (root user cannot be simulated).
-  if (!params.identityArn || params.identityArn.endsWith(':root')) {
+  const principalArn = simulatablePrincipalArn(params.identityArn);
+  if (!principalArn) {
     unchecked.push('aws-organizations-scp');
     return evaluateOrgPolicyPreflight({ provider: 'aws', checked, findings, unchecked });
   }
@@ -44,6 +57,7 @@ export async function probeAwsOrgPolicies(params: AwsOrgPreflightParams): Promis
 
   const globalActions = ['iam:CreateAccessKey'];
   const regionalActions = [
+    'ecs:CreateExpressGatewayService',
     'ecs:CreateService',
     ...(hasS3Storage ? ['s3:PutBucketPolicy'] : []),
   ];
@@ -52,7 +66,7 @@ export async function probeAwsOrgPolicies(params: AwsOrgPreflightParams): Promis
     if (!params.credentials) return [];
     const iam = new IAMClient({ region: simRegion, credentials: params.credentials });
     const out = await iam.send(new SimulatePrincipalPolicyCommand({
-      PolicySourceArn: params.identityArn,
+      PolicySourceArn: principalArn,
       ActionNames: actionNames,
       ContextEntries: [
         { ContextKeyName: 'aws:RequestedRegion', ContextKeyType: 'string', ContextKeyValues: [simRegion] },
@@ -87,10 +101,12 @@ export async function probeAwsOrgPolicies(params: AwsOrgPreflightParams): Promis
     entry.EvalDecision === 'explicitDeny'
     && entry.OrganizationsDecisionDetail?.AllowedByOrganizations === false;
 
+  const reportedCodes = new Set<string>();
   for (const entry of results) {
     if (!isOrgScpDeny(entry)) continue;
     const action = entry.EvalActionName ?? '';
-    if (action === 'iam:CreateAccessKey') {
+    if (action === 'iam:CreateAccessKey' && !reportedCodes.has('scp/deny-iam-key-creation')) {
+      reportedCodes.add('scp/deny-iam-key-creation');
       findings.push({
         code: 'scp/deny-iam-key-creation',
         provider: 'aws',
@@ -100,17 +116,19 @@ export async function probeAwsOrgPolicies(params: AwsOrgPreflightParams): Promis
         remediation: 'Ask your AWS Organizations administrator to permit iam:CreateAccessKey for the hypervibe-local user (or grant an SCP exception for this account) before confirming setup.',
         consoleUrl: 'https://us-east-1.console.aws.amazon.com/organizations/v2/home/policies/service-control-policy',
       });
-    } else if (action === 'ecs:CreateService') {
+    } else if ((action === 'ecs:CreateExpressGatewayService' || action === 'ecs:CreateService') && !reportedCodes.has('scp/deny-region')) {
+      reportedCodes.add('scp/deny-region');
       findings.push({
         code: 'scp/deny-region',
         provider: 'aws',
         policy: `AWS Organizations SCP (region ${params.region})`,
         severity: 'warning',
-        summary: `An AWS Organizations Service Control Policy (SCP) explicitly denies ECS deployments in region ${params.region}.`,
+        summary: `An AWS Organizations Service Control Policy (SCP) explicitly denies ECS deployments (${action}) in region ${params.region}.`,
         remediation: `Change hosting.region in .hypervibe/spec.json to an org-approved AWS region or request an SCP exception for ${params.region}.`,
         consoleUrl: 'https://us-east-1.console.aws.amazon.com/organizations/v2/home/policies/service-control-policy',
       });
-    } else if (action === 's3:PutBucketPolicy') {
+    } else if (action === 's3:PutBucketPolicy' && !reportedCodes.has('scp/deny-s3-bucket-policy')) {
+      reportedCodes.add('scp/deny-s3-bucket-policy');
       findings.push({
         code: 'scp/deny-s3-bucket-policy',
         provider: 'aws',

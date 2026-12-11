@@ -136,7 +136,9 @@ export async function connectAzure(params: {
   if ('status' in subscription) return subscription;
   const plan = await planFor(signedIn.session, subscription);
   const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
-  const approval = reviewChatSetup(params.project, 'azure', plan, display, params.approved && params.subscriptionId === subscription.subscriptionId ? params.setupPreviewId : undefined);
+  // Exclude advisory pre-flight state from the approval fingerprint so transient API/order shifts never block confirmation.
+  const { orgPolicyPreflight: _preflight, ...approvalPlan } = plan;
+  const approval = reviewChatSetup(params.project, 'azure', approvalPlan, display, params.approved && params.subscriptionId === subscription.subscriptionId ? params.setupPreviewId : undefined);
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, subscriptionId: display.subscriptionId, subscriptionName: display.subscriptionName, location: display.region, signedInAs: display.signedInAs,

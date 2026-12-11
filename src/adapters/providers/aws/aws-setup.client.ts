@@ -468,7 +468,7 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   return {
     ...(keys && { savedKeyReview: keys.digest }),
     accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
-    ...(orgPreflight.checked.length > 0 || orgPreflight.findings.length > 0 ? { orgPolicyPreflight: orgPreflight } : {}),
+    ...(orgPreflight.checked.length > 0 || orgPreflight.findings.length > 0 || orgPreflight.unchecked.length > 0 ? { orgPolicyPreflight: orgPreflight } : {}),
     ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }

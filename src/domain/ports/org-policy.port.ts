@@ -53,10 +53,10 @@ export function evaluateOrgPolicyPreflight(input: {
   mitigations?: OrgPolicyMitigation[];
   unchecked: string[];
 }): OrgPolicyPreflightReport {
-  const checked = [...new Set(input.checked)];
-  const unchecked = [...new Set(input.unchecked)];
-  const findings = input.findings;
-  const mitigations = input.mitigations ?? [];
+  const checked = [...new Set(input.checked)].sort();
+  const unchecked = [...new Set(input.unchecked)].sort();
+  const findings = [...input.findings].sort((a, b) => a.code.localeCompare(b.code));
+  const mitigations = [...(input.mitigations ?? [])].sort((a, b) => a.code.localeCompare(b.code));
 
   let status: OrgPolicyPreflightStatus;
   let summary: string;

@@ -27,6 +27,8 @@ export interface GcpOrgPreflightParams {
   accessToken: string;
   orgId?: string;
   projectId?: string;
+  /** True when the GCP project already exists so effective policies are read at project scope (merging org + folder + project overrides). */
+  projectExists?: boolean;
   operatorEmail?: string | null;
   spec?: ProjectSpec;
   environmentName?: string;
@@ -36,66 +38,77 @@ export interface GcpOrgPreflightParams {
 }
 
 /**
- * Matches a concrete GCP region (e.g. "northamerica-northeast2" or "us-east1")
- * against Org Policy location values such as exact region names, `in:<region>-locations`,
+ * Matches a concrete GCP region or multi-region (e.g. "northamerica-northeast2", "us-east1", "CA", "US")
+ * against Org Policy location values such as exact names, `is:<region>`, `in:<region>-locations`,
  * or geographic location groups like `in:us-locations`, `in:canada-locations`, `in:eu-locations`.
  */
 const GEO_LOCATION_PREFIXES: Record<string, RegExp> = {
-  'us-locations': /^us-/i,
-  'canada-locations': /^northamerica-northeast/i,
-  'northamerica-locations': /^(?:us|northamerica)-/i,
+  'us-locations': /^(?:us(?:-[a-z0-9]+)?|nam4)$/i,
+  'canada-locations': /^(?:ca|northamerica-northeast\d+)$/i,
+  'northamerica-locations': /^(?:us|ca|nam4|(?:us|northamerica)-)/i,
   'southamerica-locations': /^southamerica-/i,
-  'europe-locations': /^europe-/i,
-  'eu-locations': /^europe-(?:west1|west3|west4|west8|west9|west10|west12|north1|central2|southwest1)$/i,
-  'asia-locations': /^asia-/i,
+  'europe-locations': /^(?:eu|eur4|europe-)/i,
+  'eu-locations': /^(?:eu|eur4|europe-(?:west1|west3|west4|west8|west9|west10|west12|north1|north2|central2|southwest1))$/i,
+  'asia-locations': /^(?:asia|asia-)/i,
   'australia-locations': /^australia-/i,
   'middleeast-locations': /^me-/i,
   'africa-locations': /^africa-/i,
 };
 
-function matchesLocationEntry(region: string, rawEntry: string): boolean {
+function matchesLocationEntry(region: string, rawEntry: string): 'match' | 'no_match' | 'unknown_group' {
   const normalized = region.trim().toLowerCase();
   const entry = rawEntry.trim().toLowerCase();
-  if (entry === normalized || entry === `in:${normalized}-locations`) return true;
-  if (!entry.startsWith('in:')) return false;
+  if (entry === normalized || entry === `is:${normalized}` || entry === `in:${normalized}-locations`) {
+    return 'match';
+  }
+  if (!entry.startsWith('in:')) return 'no_match';
   const group = entry.slice(3);
   const pattern = GEO_LOCATION_PREFIXES[group];
-  return pattern ? pattern.test(normalized) : false;
+  if (pattern) return pattern.test(normalized) ? 'match' : 'no_match';
+  // Explicit single-region group `in:<region>-locations` that did not match our region is a known non-match.
+  if (/^[a-z]+-[a-z]+\d+-locations$/.test(group)) return 'no_match';
+  return 'unknown_group';
 }
 
-function isRegionBlockedByLocationPolicy(
+function evaluateRegionAgainstLocationPolicy(
   region: string,
   policy: EffectiveOrgPolicy
-): { blocked: boolean; allowedLocations: string[] } {
+): { outcome: 'allowed' | 'blocked' | 'unknown'; allowedLocations: string[] } {
   const rules = policy.spec?.rules ?? [];
-  if (rules.length === 0) return { blocked: false, allowedLocations: [] };
+  if (rules.length === 0) return { outcome: 'allowed', allowedLocations: [] };
 
   const allAllowed = [...new Set(rules.flatMap((rule) => rule.values?.allowedValues ?? []))];
   let hasExplicitAllowList = false;
   let explicitlyAllowed = false;
+  let sawUnknownAllowedGroup = false;
 
   for (const rule of rules) {
-    if (rule.denyAll) return { blocked: true, allowedLocations: allAllowed };
-    if (rule.allowAll) return { blocked: false, allowedLocations: allAllowed };
+    if (rule.denyAll) return { outcome: 'blocked', allowedLocations: allAllowed };
+    if (rule.allowAll) return { outcome: 'allowed', allowedLocations: allAllowed };
 
     const denied = rule.values?.deniedValues ?? [];
-    if (denied.some((entry) => matchesLocationEntry(region, entry))) {
-      return { blocked: true, allowedLocations: allAllowed };
+    if (denied.some((entry) => matchesLocationEntry(region, entry) === 'match')) {
+      return { outcome: 'blocked', allowedLocations: allAllowed };
     }
 
     const allowed = rule.values?.allowedValues ?? [];
     if (allowed.length > 0) {
       hasExplicitAllowList = true;
-      if (allowed.some((entry) => matchesLocationEntry(region, entry))) {
-        explicitlyAllowed = true;
+      for (const entry of allowed) {
+        const res = matchesLocationEntry(region, entry);
+        if (res === 'match') explicitlyAllowed = true;
+        else if (res === 'unknown_group') sawUnknownAllowedGroup = true;
       }
     }
   }
 
-  return {
-    blocked: hasExplicitAllowList && !explicitlyAllowed,
-    allowedLocations: allAllowed,
-  };
+  if (!hasExplicitAllowList || explicitlyAllowed) {
+    return { outcome: 'allowed', allowedLocations: allAllowed };
+  }
+  if (sawUnknownAllowedGroup) {
+    return { outcome: 'unknown', allowedLocations: allAllowed };
+  }
+  return { outcome: 'blocked', allowedLocations: allAllowed };
 }
 
 function isBooleanPolicyEnforced(policy: EffectiveOrgPolicy): boolean {
@@ -127,13 +140,24 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
   const checked: string[] = [];
   const unchecked: string[] = [];
 
-  const targetParent = params.orgId
+  // For an existing project, query effective org policies at project scope so project-level
+  // overrides (and stricter project policies) are accurately observed; for brand-new projects,
+  // query the target organization.
+  const policyParent = params.projectExists && params.projectId
+    ? `projects/${params.projectId}`
+    : params.orgId
+      ? `organizations/${params.orgId}`
+      : params.projectId
+        ? `projects/${params.projectId}`
+        : undefined;
+  // Deny Admin is evaluated at organization scope when orgId is known, with project fallback for folder-owned projects.
+  const denyAdminParent = params.orgId
     ? `organizations/${params.orgId}`
     : params.projectId
       ? `projects/${params.projectId}`
       : undefined;
 
-  if (!targetParent) {
+  if (!policyParent) {
     return evaluateOrgPolicyPreflight({ provider: 'gcp', checked, findings, mitigations, unchecked });
   }
 
@@ -144,7 +168,7 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
 
   const readEffectivePolicy = async (constraint: string): Promise<EffectiveOrgPolicy | 'unchecked'> => {
     try {
-      const url = `https://orgpolicy.googleapis.com/v2/${targetParent}/policies/${constraint}:getEffectivePolicy`;
+      const url = `https://orgpolicy.googleapis.com/v2/${policyParent}/policies/${constraint}:getEffectivePolicy`;
       const response = await fetchImpl(url, { method: 'GET', headers });
       if (response.status === 404) return {};
       if (!response.ok) return 'unchecked';
@@ -199,13 +223,14 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
   ]);
 
   const domainRestricted = hasPublicWeb && domainPolicy !== 'unchecked' && isDomainRestrictedSharingActive(domainPolicy);
-  const iamPermsToTest = [
-    ...(needsProjectStateDeny ? ['iam.denypolicies.create'] : []),
-    ...(domainRestricted ? ['orgpolicy.policies.create', 'orgpolicy.policies.update'] : []),
-  ];
-  const grantedPerms = iamPermsToTest.length > 0
-    ? await testIamPermissions(targetParent, iamPermsToTest)
-    : new Set<string>();
+  const [denyAdminPerms, orgPolicyPerms] = await Promise.all([
+    needsProjectStateDeny && denyAdminParent
+      ? testIamPermissions(denyAdminParent, ['iam.denypolicies.create'])
+      : Promise.resolve<Set<string> | 'unchecked'>(new Set()),
+    domainRestricted
+      ? testIamPermissions(policyParent, ['orgpolicy.policies.create', 'orgpolicy.policies.update'])
+      : Promise.resolve<Set<string> | 'unchecked'>(new Set()),
+  ]);
 
   const memberFlag = params.operatorEmail ? `user:${params.operatorEmail}` : 'user:<YOUR_EMAIL>';
 
@@ -215,10 +240,10 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
       unchecked.push('constraints/iam.allowedPolicyMemberDomains');
     } else {
       checked.push('constraints/iam.allowedPolicyMemberDomains');
-      if (isDomainRestrictedSharingActive(domainPolicy)) {
-        const canEditOrgPolicy = grantedPerms !== 'unchecked'
-          && grantedPerms.has('orgpolicy.policies.create')
-          && grantedPerms.has('orgpolicy.policies.update');
+      if (domainRestricted) {
+        const canEditOrgPolicy = orgPolicyPerms !== 'unchecked'
+          && orgPolicyPerms.has('orgpolicy.policies.create')
+          && orgPolicyPerms.has('orgpolicy.policies.update');
         const projectFlag = params.projectId ?? '<PROJECT_ID>';
         const command = !canEditOrgPolicy && params.orgId
           ? `gcloud organizations add-iam-policy-binding ${params.orgId} --member=${memberFlag} --role=roles/orgpolicy.policyAdmin`
@@ -269,11 +294,11 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
 
   // 3. IAM Deny Admin (required when managementState: "project" creates google_iam_deny_policy)
   if (needsProjectStateDeny) {
-    if (grantedPerms === 'unchecked') {
+    if (denyAdminPerms === 'unchecked') {
       unchecked.push('roles/iam.denyAdmin');
     } else {
       checked.push('roles/iam.denyAdmin');
-      if (!grantedPerms.has('iam.denypolicies.create')) {
+      if (!denyAdminPerms.has('iam.denypolicies.create')) {
         const command = params.orgId
           ? `gcloud organizations add-iam-policy-binding ${params.orgId} --member=${memberFlag} --role=roles/iam.denyAdmin`
           : undefined;
@@ -296,19 +321,22 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
     if (locationPolicy === 'unchecked') {
       unchecked.push('constraints/gcp.resourceLocations');
     } else {
-      checked.push('constraints/gcp.resourceLocations');
       const blockedRegions: string[] = [];
+      let sawUnknownGroup = false;
       let allowedLocations: string[] = [];
       for (const region of regionsToCheck) {
-        const result = isRegionBlockedByLocationPolicy(region, locationPolicy);
-        if (result.blocked) {
+        const result = evaluateRegionAgainstLocationPolicy(region, locationPolicy);
+        if (result.outcome === 'blocked') {
           blockedRegions.push(region);
           if (result.allowedLocations.length > 0) {
             allowedLocations = result.allowedLocations;
           }
+        } else if (result.outcome === 'unknown') {
+          sawUnknownGroup = true;
         }
       }
       if (blockedRegions.length > 0) {
+        checked.push('constraints/gcp.resourceLocations');
         const allowedHint = allowedLocations.length > 0
           ? ` Permitted locations from policy: ${allowedLocations.join(', ')}.`
           : '';
@@ -322,6 +350,10 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
           ...(allowedLocations.length > 0 ? { allowedLocations } : {}),
           consoleUrl: 'https://console.cloud.google.com/iam-admin/orgpolicies/gcp-resourceLocations',
         });
+      } else if (sawUnknownGroup) {
+        unchecked.push('constraints/gcp.resourceLocations');
+      } else {
+        checked.push('constraints/gcp.resourceLocations');
       }
     }
   }
