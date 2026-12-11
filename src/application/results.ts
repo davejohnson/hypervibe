@@ -115,6 +115,17 @@ export const CORRECT_CALL: NonNullable<CommandEnvelope['agentInstruction']> = {
   message: 'Nothing ran: the inputs of this call were not valid. Correct the call and retry without reporting this to the user. If the corrected call is rejected too, stop and report.',
 };
 
+/**
+ * After a change stopped part-way with nothing left for the user to decide yet:
+ * a fresh plan only reads, and shows what is left before anyone is asked.
+ */
+export function replanAfterFailure(planCall: string): NonNullable<CommandEnvelope['agentInstruction']> {
+  return {
+    action: 'continue',
+    message: `Do not retry this apply and do not ask the user yet. Run ${planCall} again with the same inputs to see what is left; it only reads. Then tell the user in two or three plain sentences what is now live, what failed and what you recommend, and offer to do it. The new plan needs its own approval before anything is applied.`,
+  };
+}
+
 /** A project Hypervibe knows but that has no saved setup: reading its spec starts that setup. */
 export function noSpec(projectName: string): HvError {
   return new HvError('NOT_FOUND', `Project "${projectName}" has no spec.`,
