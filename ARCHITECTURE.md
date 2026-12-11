@@ -131,6 +131,20 @@ Engine and API operations share exact scope, redaction, approvals and result sta
 Generic orchestration routes by capability, not provider-name branches. New plugins
 must declare supported work and fail explicitly for unsupported work.
 
+For a new cloud operation, choose the capability for the thing the user selected.
+Hosting uses the environment's cloud engine. DNS uses the selected zone. A
+saved operation uses its reviewed owner and native target. When the selected
+implementation lacks the capability, stop before sign-in, secret collection or
+mutation. A conflicting target requires a fresh review before execution. A
+documented default for a new destination applies only while it is unspecified.
+
+Define the user-visible result once. Put native identity, configuration and
+completion checks in the implementation that owns them. For changes to shared
+routing, exercise the same command on AWS, GCP and Azure in the boundary
+tests. For an unsupported destination, check the blocker and zero calls to
+setup or execution. Link dated live evidence from the
+[support matrix](docs/development/support-matrix.md).
+
 DNS selection is independent of hosting. The four existing-zone DNS backends
 have ordinary CI configuration checks with their actual pinned providers; their
 installed live lifecycle remains unverified. See the
@@ -430,10 +444,12 @@ which may only shrink:
 - Cloud SDKs are imported, and cloud API hosts are called, only under `src/adapters`.
 - Tools and interfaces do not import provider adapters or per-cloud modules.
 - Nothing new depends on the Railway adapter.
-- Generic code does not add `isAwsEngineEnvironment` / `isAzureEngineEnvironment`
-  branches. It selects a `CloudEngine` from `src/application/cloud-engines.ts`;
-  new per-cloud behavior is a method on that interface (plan, apply, release,
-  secrets, teardown, guided connection, migration).
+- The source check counts calls to `isAwsEngineEnvironment` and
+  `isAzureEngineEnvironment`. Direct provider comparisons and fallback paths
+  need review at the command boundary. For managed hosting, reuse the selected
+  [cloud engine](src/application/cloud-engines.ts). Extend it when a shared
+  caller needs a new operation. Native details of an existing capability stay
+  with its implementation.
 - Copied code stays under the ceiling in `.jscpd.json` (`npm run check:duplication`
   lists the clones). Lower the ceiling as duplication is removed; never raise it.
 - An exported function is not defined in two files. Shared engine helpers live in
