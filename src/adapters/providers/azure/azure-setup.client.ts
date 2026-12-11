@@ -152,7 +152,7 @@ export async function listAzureSubscriptions(session: AzureSignInSession, fetchI
   return { subscriptions, unreachable };
 }
 
-export interface AzureSetupChange { id: string; change: string; state: 'create' | 'update' | 'ok'; capability?: string }
+export interface AzureSetupChange { id: string; change: string; state: 'create' | 'update' | 'ok' }
 export interface AzureSetupPlan {
   stateOperator?: StateOperatorPlan;
   workloadIdentity?: { clientId: string; principalId: string };
@@ -161,7 +161,6 @@ export interface AzureSetupPlan {
   monitoringResourceProviders?: true;
   bucketBackupReader?: true;
   runtimeObservation?: true;
-  capabilityBreakdown?: string[];
   tenantId: string;
   subscriptionId: string;
   subscriptionName: string;
@@ -280,19 +279,14 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
     const provider = ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}/subscriptions/${subscriptionId}/providers/${namespace}?api-version=2021-04-01`), `Reading ${namespace}`, [200]);
     if (provider.body.registrationState !== 'Registered') unregistered.push(namespace);
   }
-  const providerAddons = [
-    ...(target.monitoringResourceProviders ? ['monitoring'] : []),
-    ...(target.runtimeObservation ? ['runtime-observation'] : []),
-  ];
   changes.push({ id: 'resource-providers', state: unregistered.length ? 'create' : 'ok',
-    capability: providerAddons.length ? `base + ${providerAddons.join(', ')}` : 'base',
     change: `Turn on the Azure services your app uses${unregistered.length ? ` (${unregistered.join(', ')})` : ''}` });
 
   const existingGroup = ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${groupScope(subscriptionId, group)}?api-version=2021-04-01`), `Reading resource group ${group}`, [200, 404]);
   if (existingGroup.status === 200 && (existingGroup.body.tags as Record<string, string> | undefined)?.['managed-by'] !== 'hypervibe') {
     throw new Error(`A resource group named ${group} already exists and was not created by Hypervibe. Rename or remove it, then run setup again.`);
   }
-  changes.push({ id: 'resource-group', state: existingGroup.status === 200 ? 'ok' : 'create', capability: 'base',
+  changes.push({ id: 'resource-group', state: existingGroup.status === 200 ? 'ok' : 'create',
     change: `Resource group ${group} in ${target.location}: holds everything Hypervibe builds for ${target.project}` });
 
   // The project's Key Vault exists before any plan, so outside keys can be collected first (like Parameter Store on AWS).
@@ -300,13 +294,13 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   const vault = existingGroup.status === 200
     ? ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${groupScope(subscriptionId, group)}/providers/Microsoft.KeyVault/vaults/${vaultName}?api-version=2023-07-01`), `Reading Key Vault ${vaultName}`, [200, 404])
     : undefined;
-  changes.push({ id: 'key-vault', state: vault?.status === 200 ? 'ok' : 'create', capability: 'base',
+  changes.push({ id: 'key-vault', state: vault?.status === 200 ? 'ok' : 'create',
     change: `Key Vault ${vaultName}: your app's secrets, one name prefix per environment (free; a few cents per 10,000 reads)` });
 
   const app = ensure(await rest(fetchImpl, tokens.graph, 'GET', `${appUrl(appName)}?$select=id,appId`), `Reading app ${appName}`, [200, 404]);
   const appId = app.status === 200 ? String(app.body.appId) : undefined;
   const principal = appId ? ensure(await rest(fetchImpl, tokens.graph, 'GET', `${GRAPH}/servicePrincipals(appId='${appId}')?$select=id`), 'Reading the deploy identity', [200, 404]) : undefined;
-  changes.push({ id: 'deploy-identity', state: principal?.status === 200 ? 'ok' : 'create', capability: 'base',
+  changes.push({ id: 'deploy-identity', state: principal?.status === 200 ? 'ok' : 'create',
     change: `App ${appName}: what Hypervibe deploys with, from this computer${target.repository ? ` and ${target.repository}'s GitHub Actions` : ''}` });
 
   if (target.repository && target.environments.length) {
@@ -315,7 +309,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
       ? ((ensure(await rest(fetchImpl, tokens.graph, 'GET', `${GRAPH}/applications/${String(app.body.id)}/federatedIdentityCredentials`), 'Reading GitHub sign-in', [200]).body.value ?? []) as Array<{ subject?: string }>).map((entry) => entry.subject)
       : [];
     const missing = wanted.filter((entry) => !existing.includes(entry.subject));
-    changes.push({ id: 'github-oidc', state: missing.length ? 'create' : 'ok', capability: 'github-ci',
+    changes.push({ id: 'github-oidc', state: missing.length ? 'create' : 'ok',
       change: `GitHub sign-in for ${wanted.map((entry) => entry.subject.split(':environment:')[1]).join(', ')}, so CI deploys without stored keys` });
   }
 
@@ -327,7 +321,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
     if (!observed || observed.status === 404) ciRolesState = 'create';
     else if (!sameCiRole(observed.body.properties, role.properties)) throw new Error('A fixed CI role has unexpected permissions or ownership. Preserve it and review Azure setup before continuing.');
   }
-  if (ciRoles.length) changes.push({ id: 'ci-roles', state: ciRolesState, capability: 'github-ci',
+  if (ciRoles.length) changes.push({ id: 'ci-roles', state: ciRolesState,
     change: 'Two fixed CI roles: read and update existing apps/jobs; upload and run builds in the assigned registry. The deploy identity may assign these roles but cannot change their permissions.' });
   const ciRoleIds = ciRoles.map(role => role.guid);
   let withReader = target.bucketBackupReader === true;
@@ -354,15 +348,9 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
       && (entry.properties.condition ?? undefined) === grant.condition));
     rolesState = matches ? 'ok' : 'update';
   }
-  const roleAddons = [
-    ...(ciRoleIds.length ? ['github-ci'] : []),
-    ...(withReader ? ['bucket-backups'] : []),
-    ...(withObserver ? ['runtime-observation'] : []),
-  ];
   changes.push({ id: 'roles', state: rolesState,
-    capability: roleAddons.length ? `base + ${roleAddons.join(', ')}` : 'base',
     change: `Roles on ${group} only (none on the subscription): ${grants.map((grant) => grant.label).join('; ')}` });
-  changes.push({ id: 'local-secret', state: 'create', capability: 'base',
+  changes.push({ id: 'local-secret', state: 'create',
     change: `A client secret for ${appName}, valid ${AZURE_LOCAL_SECRET_DAYS} days: lets this computer deploy; stored encrypted here and never shown` });
   const stateOperator = target.projectState && target.repository ? await readStateOperator(fetchImpl, tokens, {
     subscriptionId, tenantId, location: target.location,
@@ -370,25 +358,17 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   }) : undefined;
   const recordMonitoring = stateOperator?.groupExists && base.monitoringResourceProviders && !stateOperator.monitoringVerified;
   if (stateOperator) changes.push(
-    { id: 'state-resource-group', state: recordMonitoring ? 'update' : stateOperator.groupExists ? 'ok' : 'create', capability: 'project-state', change: `Resource group ${stateOperator.group} in ${target.location} for private infrastructure state.${base.monitoringResourceProviders ? ' Record the verified Azure monitoring provider registrations here.' : ''}` },
-    { id: 'state-operator', state: stateOperator.principalId ? 'ok' : 'create', capability: 'project-state', change: `Operator application ${stateOperator.appName} for this project's infrastructure records. GitHub workflows cannot sign in as this application.` },
-    { id: 'state-roles', state: stateOperator.missingRoles.length ? 'create' : 'ok', capability: 'project-state', change: `Contributor and Storage Blob Data Contributor for the operator on ${stateOperator.group} only.` },
-    { id: 'state-local-secret', state: 'update', capability: 'project-state', change: `Verify this computer's private operator credential or issue a ${AZURE_LOCAL_SECRET_DAYS}-day credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
+    { id: 'state-resource-group', state: recordMonitoring ? 'update' : stateOperator.groupExists ? 'ok' : 'create', change: `Resource group ${stateOperator.group} in ${target.location} for private infrastructure state.${base.monitoringResourceProviders ? ' Record the verified Azure monitoring provider registrations here.' : ''}` },
+    { id: 'state-operator', state: stateOperator.principalId ? 'ok' : 'create', change: `Operator application ${stateOperator.appName} for this project's infrastructure records. GitHub workflows cannot sign in as this application.` },
+    { id: 'state-roles', state: stateOperator.missingRoles.length ? 'create' : 'ok', change: `Contributor and Storage Blob Data Contributor for the operator on ${stateOperator.group} only.` },
+    { id: 'state-local-secret', state: 'update', change: `Verify this computer's private operator credential or issue a ${AZURE_LOCAL_SECRET_DAYS}-day credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
   );
-  const capabilityBreakdown = [
-    'Base setup: resource group, Key Vault, deploy app identity, and resource-group-scoped data/deployment roles',
-    ...(target.monitoringResourceProviders ? ['Declared capability — Monitoring & spend warnings: Microsoft.Portal and Microsoft.Insights resource providers'] : []),
-    ...(withReader ? [`${target.bucketBackupReader ? 'Declared' : 'Retained'} capability — Scheduled bucket backups: Storage Blob Data Reader in ABAC role condition`] : []),
-    ...(ciRoleIds.length ? ['Repository CI — GitHub Actions: federated OIDC credentials and two fixed CI roles'] : []),
-    ...(stateOperator ? ['Declared capability — Shared project state: private state resource group and operator identity'] : []),
-    ...(withObserver ? [`${target.runtimeObservation ? 'Declared' : 'Retained'} capability — Runtime observation: Reader and Log Analytics Data Reader in ABAC condition`] : []),
-  ];
   return {
     ...(stateOperator && { stateOperator }),
     ...(guid(appId) && guid(principal?.body.id) && { workloadIdentity: { clientId: appId, principalId: principal.body.id } }),
     tenantId, subscriptionId, subscriptionName: target.subscription.displayName, location: target.location, signedInAs: session.username,
     resourceGroup: group, appName, vaultName, ...(target.monitoringResourceProviders || target.runtimeObservation ? { monitoringResourceProviders: true as const } : {}), ...(withReader ? { bucketBackupReader: true as const } : {}), ...(withObserver ? { runtimeObservation: true as const } : {}), ...(target.repository ? { repository: target.repository } : {}), environments: target.environments,
-    capabilityBreakdown, changes, ready: changes.every((change) => change.state === 'ok'),
+    changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }
 
