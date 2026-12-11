@@ -46,7 +46,10 @@ import {
   workflowFiles,
   workflowFilesContentHash,
 } from '../ci-deploy.service.js';
-import { environmentDeploymentContractHash } from '../deployment-contract.service.js';
+import {
+  environmentDeploymentContractHash,
+  legacyEnvironmentDeploymentContractHash,
+} from '../deployment-contract.service.js';
 import {
   IOS_RELEASE_REQUIRED_SECRETS,
   MATCH_SIGNING_REQUIRED_SECRETS,
@@ -2321,6 +2324,93 @@ describe('ci-deploy.service', () => {
         reason: 'GitHub Actions deployment contract is reconciled',
       });
       expect(result.action?.dependsOn).toBeUndefined();
+    });
+
+    it('preserves a pinned legacy v1 workflow on upgrade instead of writing an incompatible v2 hash (#1226)', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const baseSpec = new SpecStore().get(project)!.spec;
+      const productionEnvSpec = baseSpec.environments.production!;
+      const specWithSharedSecret = {
+        ...baseSpec,
+        secrets: {
+          ...baseSpec.secrets,
+          SHARED_KEY: {
+            ownership: 'delegated' as const,
+            principal: 'owner',
+            environments: ['staging', 'production'],
+            required: true,
+            driftPolicy: 'preserve' as const,
+          },
+        },
+        environments: {
+          ...baseSpec.environments,
+          staging: productionEnvSpec,
+        },
+      };
+      const legacyHash = legacyEnvironmentDeploymentContractHash(specWithSharedSecret, 'production');
+      const scopedHash = environmentDeploymentContractHash(specWithSharedSecret, 'production');
+      expect(legacyHash).not.toBe(scopedHash);
+
+      const pinnedV1Workflow = 'env:\n  HYPERVIBE_APPLIED_SPEC_HASH: ${{ vars.HYPERVIBE_APPLIED_SPEC_HASH }}\nconst desiredHash = deploymentContractFingerprint(spec, environmentName);\n';
+      vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(pinnedV1Workflow);
+      vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+        name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+        value: legacyHash,
+      });
+
+      const noopResult = await planGitHubActionsAppliedSpecHash({
+        project,
+        spec: specWithSharedSecret,
+        environmentName: 'production',
+        environmentSpec: productionEnvSpec,
+        environment: envRepo.findById(environmentId),
+      });
+      expect(noopResult.action).toMatchObject({
+        type: 'noop',
+        verified: true,
+        metadata: { desiredHash: legacyHash },
+      });
+      expect(noopResult.warnings).toEqual([]);
+
+      // When the legacy hash actually differs while still pinned on v1, write the matching legacy hash rather than bricking the v1 workflow.
+      vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+        name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+        value: '0'.repeat(64),
+      });
+      const updateResult = await planGitHubActionsAppliedSpecHash({
+        project,
+        spec: specWithSharedSecret,
+        environmentName: 'production',
+        environmentSpec: productionEnvSpec,
+        environment: envRepo.findById(environmentId),
+      });
+      expect(updateResult.action).toMatchObject({
+        type: 'update',
+        verified: true,
+        metadata: { desiredHash: legacyHash },
+      });
+      expect(updateResult.warnings.some((w) => w.includes('previous deployment contract check'))).toBe(true);
+
+      // When reading the live workflow fails, mark verified: false with a warning rather than silently overwriting a pinned v1 hash.
+      vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockRejectedValue(new Error('HTTP 503'));
+      vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue({
+        name: 'HYPERVIBE_APPLIED_SPEC_HASH',
+        value: legacyHash,
+      });
+      const unreadableResult = await planGitHubActionsAppliedSpecHash({
+        project,
+        spec: specWithSharedSecret,
+        environmentName: 'production',
+        environmentSpec: productionEnvSpec,
+        environment: envRepo.findById(environmentId),
+      });
+      expect(unreadableResult.action).toMatchObject({
+        type: 'noop',
+        verified: false,
+        metadata: { desiredHash: legacyHash },
+      });
+      expect(unreadableResult.warnings.some((w) => w.includes('Cannot verify whether workflow'))).toBe(true);
     });
 
     it('sets the environment variable and records only non-secret hash metadata', async () => {

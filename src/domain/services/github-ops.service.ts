@@ -74,8 +74,8 @@ export type {
   BranchDeployWorkflow,
 };
 
-// Rollback dispatches pin the latest and source workflow attempts.
-export const GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION = 9;
+// Rollback dispatches pin the latest and source workflow attempts; rev 10 scopes deployment contract hashes per environment.
+export const GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION = 10;
 const GITHUB_ACTIONS_PROMOTION_RENDERER_REVISION = 2;
 export const GITHUB_ACTIONS_SERVER_PROGRAM_REVISION = 1;
 
@@ -92,7 +92,7 @@ export function githubActionsWorkflowInputHash(params: {
   target: BranchDeployTarget;
   migration: { includeStep: boolean; command?: string };
   ios?: IosSpec;
-}, productionSourceRevision: 0 | 1 = 1): string {
+}, productionSourceRevision: 0 | 1 = 1, rendererRevision = GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION): string {
   const target = { ...params.target };
   delete target.providerImageUris;
   delete target.programFingerprint;
@@ -108,7 +108,7 @@ export function githubActionsWorkflowInputHash(params: {
     : undefined;
   return canonicalJsonSha256({
     version: 1,
-    rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
+    rendererRevision,
     ...(target.kind === 'production' && productionSourceRevision === 1 ? { productionSourceRevision } : {}),
     ...(providerRendererRevision !== undefined ? { providerRendererRevision } : {}),
     provider: params.provider,
@@ -290,7 +290,7 @@ function buildDeploymentContractStep(environmentName: string): string {
         with:
           script: |
 ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
-            const { deploymentContractFingerprint } = validatorModule.exports;
+            const { deploymentContractFingerprint, legacyDeploymentContractFingerprint } = validatorModule.exports;
             const environmentName = process.env.HYPERVIBE_ENVIRONMENT;
             const appliedHash = (process.env.HYPERVIBE_APPLIED_SPEC_HASH || '').trim();
             const deploySha = (process.env.HYPERVIBE_DEPLOY_SHA || '').trim();
@@ -304,14 +304,16 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               }
               const spec = JSON.parse(Buffer.from(source.data.content, 'base64').toString('utf8'));
               core.setOutput('fingerprint', deploymentContractFingerprint(spec, environmentName));
+              core.setOutput('legacy_fingerprint', legacyDeploymentContractFingerprint(spec, environmentName));
               return;
             }
             const { readFileSync } = require('fs');
             const spec = JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8'));
             const desiredHash = deploymentContractFingerprint(spec, environmentName);
+            const legacyHash = legacyDeploymentContractFingerprint(spec, environmentName);
             core.info('Desired Hypervibe contract hash: ' + desiredHash);
             core.info('Applied Hypervibe contract hash: ' + (appliedHash || '(missing)'));
-            if (!appliedHash || appliedHash !== desiredHash) {
+            if (!appliedHash || (appliedHash !== desiredHash && appliedHash !== legacyHash)) {
               const annotationTitle = 'Deployment blocked — Hypervibe reconciliation required';
               const cause = !appliedHash
                 ? 'applied hash missing'
@@ -519,14 +521,18 @@ function validateReleaseEvidence(evidence, expected) {
     throw new Error(expected.label + ' release evidence does not match the exact reviewed provider, environment, repository, SHA, scope, bindings fingerprint, resources, program, deployment contract provenance, and immutable image');
   };
   try {
+    const acceptedFingerprints = Array.isArray(expected.acceptedDeploymentContractFingerprints)
+      && expected.acceptedDeploymentContractFingerprints.length > 0
+      ? expected.acceptedDeploymentContractFingerprints
+      : [expected.deploymentContractFingerprint];
     if (!exactEvidenceKeys(evidence, ['deploymentContractFingerprint', 'environment', 'programFingerprint', 'provider', 'source', 'target', 'verifiedAt', 'version', ...(evidence && evidence.credentialActivation !== undefined ? ['credentialActivation'] : [])])
         || evidence.version !== ${MANAGED_CI_RELEASE_EVIDENCE_VERSION}
         || evidence.provider !== expected.provider
         || evidence.environment !== expected.environment
         || evidence.programFingerprint !== expected.programFingerprint
-        || !/^[0-9a-f]{64}$/.test(expected.deploymentContractFingerprint || '')
+        || acceptedFingerprints.some((value) => !/^[0-9a-f]{64}$/.test(value || ''))
         || !/^[0-9a-f]{64}$/.test(evidence.deploymentContractFingerprint || '')
-        || evidence.deploymentContractFingerprint !== expected.deploymentContractFingerprint
+        || !acceptedFingerprints.includes(evidence.deploymentContractFingerprint)
         || typeof evidence.verifiedAt !== 'string'
         || Number.isNaN(Date.parse(evidence.verifiedAt))
         || !exactEvidenceKeys(evidence.source, ['repository', 'sha'])
@@ -555,6 +561,7 @@ function validateReleaseEvidence(evidence, expected) {
 
 module.exports = {
   deploymentContractFingerprint,
+  legacyDeploymentContractFingerprint,
   expectedReleaseTarget,
   validateReleaseEvidence,
   credentialActivationForRelease,
@@ -668,6 +675,7 @@ function buildImmutableRollbackEvidenceSteps(
           HYPERVIBE_ROLLBACK_BINDINGS_FINGERPRINT: ${releaseTarget.bindingsFingerprint}
           HYPERVIBE_ROLLBACK_PROGRAM_FINGERPRINT: ${programFingerprint}
           HYPERVIBE_ROLLBACK_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.deployment_contract.outputs.fingerprint }}
+          HYPERVIBE_ROLLBACK_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.deployment_contract.outputs.legacy_fingerprint }}
         with:
           script: |
 ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
@@ -696,6 +704,14 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               target: expectedTarget,
               programFingerprint: process.env.HYPERVIBE_ROLLBACK_PROGRAM_FINGERPRINT,
               deploymentContractFingerprint: process.env.HYPERVIBE_ROLLBACK_DEPLOYMENT_CONTRACT_FINGERPRINT,
+              ...(process.env.HYPERVIBE_ROLLBACK_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT
+                ? {
+                    acceptedDeploymentContractFingerprints: [
+                      process.env.HYPERVIBE_ROLLBACK_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                      process.env.HYPERVIBE_ROLLBACK_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                    ],
+                  }
+                : {}),
               requireImmutableImage: true,
             });
             core.setOutput('image_uri', validated.imageUri);
@@ -834,10 +850,14 @@ function buildPromotionEvidenceStep(
         with:
           script: |
 ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
-            const { deploymentContractFingerprint } = validatorModule.exports;
+            const { deploymentContractFingerprint, legacyDeploymentContractFingerprint } = validatorModule.exports;
             const { readFileSync } = require('fs');
+            const parsedSpec = JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8'));
             core.setOutput('fingerprint', deploymentContractFingerprint(
-              JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8')), process.env.HYPERVIBE_PROMOTE_FROM_ENVIRONMENT
+              parsedSpec, process.env.HYPERVIBE_PROMOTE_FROM_ENVIRONMENT
+            ));
+            core.setOutput('legacy_fingerprint', legacyDeploymentContractFingerprint(
+              parsedSpec, process.env.HYPERVIBE_PROMOTE_FROM_ENVIRONMENT
             ));
       - name: Validate promotion release evidence
         id: promotion_release
@@ -853,6 +873,7 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
           HYPERVIBE_PROMOTION_SERVICES: ${JSON.stringify(JSON.stringify(target.promoteFromServiceNames))}
           HYPERVIBE_PROMOTION_PROGRAM_FINGERPRINT: ${target.promoteFromProgramFingerprint}
           HYPERVIBE_PROMOTION_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.promotion_contract.outputs.fingerprint }}
+          HYPERVIBE_PROMOTION_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.promotion_contract.outputs.legacy_fingerprint }}
           HYPERVIBE_PROMOTION_TARGET_SCOPE: ${JSON.stringify(JSON.stringify(sourceReleaseTarget.scope))}
           HYPERVIBE_PROMOTION_RESOURCES: ${JSON.stringify(JSON.stringify(sourceReleaseTarget.resources))}
           HYPERVIBE_PROMOTION_BINDINGS_FINGERPRINT: ${sourceReleaseTarget.bindingsFingerprint}
@@ -884,6 +905,14 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               target: expectedTarget,
               programFingerprint: process.env.HYPERVIBE_PROMOTION_PROGRAM_FINGERPRINT,
               deploymentContractFingerprint: process.env.HYPERVIBE_PROMOTION_DEPLOYMENT_CONTRACT_FINGERPRINT,
+              ...(process.env.HYPERVIBE_PROMOTION_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT
+                ? {
+                    acceptedDeploymentContractFingerprints: [
+                      process.env.HYPERVIBE_PROMOTION_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                      process.env.HYPERVIBE_PROMOTION_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                    ],
+                  }
+                : {}),
               requireImmutableImage: true,
             });
             core.setOutput('image_uri', validated.imageUri);

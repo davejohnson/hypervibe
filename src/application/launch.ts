@@ -53,7 +53,10 @@ import { cloudDomainProblem } from './cloud-domain.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
-import { environmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
+import {
+  environmentDeploymentContractHashForApply,
+  matchesEnvironmentDeploymentContractHashForApply,
+} from '../domain/services/deployment-contract.service.js';
 import { generatedContainerDockerfile } from '../domain/services/generated-container.js';
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -699,8 +702,19 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     try {
       const binding = parseEngineCiBinding(environment?.platformBindings.engineCi);
       if (binding.provider !== engine.id || binding.environmentName !== params.environmentName || binding.repository !== repository
-        || binding.appliedContractHash !== environmentDeploymentContractHashForApply(params.spec, params.environmentName)) throw new Error('Applied CI binding is stale.');
-      return await engine.ciWorkflow(params.sourceDirectory, binding);
+        || !matchesEnvironmentDeploymentContractHashForApply(binding.appliedContractHash, params.spec, params.environmentName)) throw new Error('Applied CI binding is stale.');
+      const scopedHash = environmentDeploymentContractHashForApply(params.spec, params.environmentName);
+      const updatedBinding = binding.appliedContractHash === scopedHash
+        ? binding
+        : { ...binding, appliedContractHash: scopedHash };
+      const workflow = await engine.ciWorkflow(params.sourceDirectory, updatedBinding);
+      if (environment && updatedBinding.appliedContractHash !== binding.appliedContractHash) {
+        const latest = ctx.repos.environments.findById(environment.id);
+        if (latest?.platformBindings.engineCi && JSON.stringify(latest.platformBindings.engineCi) === JSON.stringify(binding)) {
+          ctx.repos.environments.updatePlatformBindings(environment.id, { engineCi: updatedBinding });
+        }
+      }
+      return workflow;
     }
     catch { return { status: 'blocked', message: 'CI needs complete applied resource and access bindings. Run hv_plan and hv_apply, then hv_launch again to generate the workflow.' }; }
   }

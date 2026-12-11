@@ -16,6 +16,7 @@ import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import {
+  GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
   branchDeployWorkflowPath,
   buildBranchDeployWorkflow,
   getGitHubAdapter,
@@ -41,6 +42,9 @@ import {
   APPLIED_SPEC_HASH_VARIABLE,
   environmentDeploymentContractHash,
   environmentDeploymentContractHashForApply,
+  isLegacyContractHashWorkflow,
+  legacyEnvironmentDeploymentContractHash,
+  legacyEnvironmentDeploymentContractHashForApply,
 } from './deployment-contract.service.js';
 import { managedCiReleaseArtifactName } from './managed-ci-evidence.js';
 
@@ -478,24 +482,32 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
     return { ok: true, target: candidate, workflow, inputHash, binding, environment,
       renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)), ...(pinned && { useRecordedContent: true }) };
   };
-  const hash = (candidate: NonNullable<typeof target>, revision: 0 | 1 = 1) =>
-    githubActionsWorkflowInputHash({ provider, target: candidate, migration, ios }, revision);
+  const hash = (candidate: NonNullable<typeof target>, revision: 0 | 1 = 1, rendererRevision = GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION) =>
+    githubActionsWorkflowInputHash({ provider, target: candidate, migration, ios }, revision, rendererRevision);
   const desiredHash = hash(target);
   if (binding?.inputHash && binding.contentHash && binding.inputHash !== desiredHash) {
-    // Historical kind and trigger values are authenticated by the accepted input hash. The caller
+    // Historical kind, trigger and renderer values are authenticated by the accepted input hash. The caller
     // checks the corresponding installed files before using the result for release or rollback.
+    const rendererRevisions = intent === 'publish'
+      ? [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION]
+      : [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, 9];
     const roles = params.environmentSpec.production;
     const kinds = roles === true ? ['production'] as const : roles === false
       ? ['custom', 'development', 'test', 'staging'] as const
       : ['production', 'custom', 'development', 'test', 'staging'] as const;
     function accepted(candidate: NonNullable<typeof target>): WorkflowResolution | undefined {
-      for (const kind of kinds) {
-        const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
-        const previous = { ...candidate, kind, autoDeployOnPush };
-        const previousHash = hash(previous);
-        if (previousHash === binding?.inputHash) return compile(previous, previousHash, intent !== 'publish');
-        if (intent === 'rollback' && kind === 'production' && hash(previous, 0) === binding?.inputHash) {
-          return compile(previous, binding.inputHash, true);
+      for (const rendererRev of rendererRevisions) {
+        if (hash(candidate, 1, rendererRev) === binding?.inputHash) {
+          return compile(candidate, binding.inputHash, true);
+        }
+        for (const kind of kinds) {
+          const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
+          const previous = { ...candidate, kind, autoDeployOnPush };
+          const previousHash = hash(previous, 1, rendererRev);
+          if (previousHash === binding?.inputHash) return compile(previous, previousHash, intent !== 'publish' || rendererRev !== GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION);
+          if (intent === 'rollback' && kind === 'production' && hash(previous, 0, rendererRev) === binding?.inputHash) {
+            return compile(previous, binding.inputHash, true);
+          }
         }
       }
     }
@@ -1309,8 +1321,9 @@ export async function planGitHubActionsAppliedSpecHash(params: {
     return { warnings };
   }
 
-  const desiredHash = environmentDeploymentContractHashForApply(spec, environmentName);
-  const action = (type: 'update' | 'noop', verified: boolean, reason: string): PlanAction => ({
+  const scopedHash = environmentDeploymentContractHashForApply(spec, environmentName);
+  const legacyHash = legacyEnvironmentDeploymentContractHashForApply(spec, environmentName);
+  const action = (type: 'update' | 'noop', verified: boolean, reason: string, desiredHash: string): PlanAction => ({
     id: `ci:github-actions:${environmentName}:applied-spec-hash`,
     type,
     resource: { kind: 'ci', name: `applied-spec-hash:${environmentName}`, provider: 'github' },
@@ -1333,7 +1346,8 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       action: action(
         'update',
         false,
-        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`
+        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+        scopedHash
       ),
       warnings,
     };
@@ -1346,14 +1360,43 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       environmentName,
       APPLIED_SPEC_HASH_VARIABLE
     );
-    const matches = current?.value === desiredHash;
+    let desiredHash = scopedHash;
+    let verified = true;
+    if (scopedHash !== legacyHash) {
+      const workflowPath = branchDeployWorkflowPath(environmentSpec.hosting.provider, environmentName);
+      const branch = environmentSpec.deploy?.branch ?? 'main';
+      try {
+        const liveWorkflow = await adapterResult.adapter.getFileContent(owner, repoName, workflowPath, branch);
+        if (typeof liveWorkflow === 'string' && isLegacyContractHashWorkflow(liveWorkflow)) {
+          desiredHash = legacyHash;
+          if (current?.value !== legacyHash) {
+            warnings.push(
+              `Workflow ${workflowPath} is pinned to a previous deployment contract check that includes sibling environments; recording the matching legacy hash so deploys stay unblocked.`
+            );
+          }
+        }
+      } catch (error) {
+        verified = false;
+        // Preserve a working legacy marker rather than overwriting it during a transient workflow-read error.
+        if (current?.value === legacyHash) desiredHash = legacyHash;
+        warnings.push(
+          `Cannot verify whether workflow ${workflowPath} supports scoped deployment contract hashes: `
+          + (error instanceof Error ? error.message : String(error))
+        );
+      }
+    }
+    const matches = verified && current?.value === desiredHash;
+    const preserveWorkingLegacyOnReadError = !verified && current?.value === legacyHash;
     return {
       action: action(
-        matches ? 'noop' : 'update',
-        true,
+        matches || preserveWorkingLegacyOnReadError ? 'noop' : 'update',
+        verified,
         matches
           ? 'GitHub Actions deployment contract is reconciled'
-          : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`
+          : preserveWorkingLegacyOnReadError
+            ? 'Preserving existing legacy deployment contract marker while workflow version cannot be verified'
+            : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+        desiredHash
       ),
       warnings,
     };
@@ -1366,7 +1409,8 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       action: action(
         'update',
         false,
-        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`
+        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+        scopedHash
       ),
       warnings,
     };
@@ -1463,14 +1507,19 @@ export async function checkManagedCiAppliedContractBeforeTrigger(params: {
     ]);
     if (!rawSpec) return null;
     const remoteSpec = JSON.parse(rawSpec) as Record<string, unknown>;
-    const desiredHash = environmentDeploymentContractHash(remoteSpec, envName);
+    const scopedHash = environmentDeploymentContractHash(remoteSpec, envName);
+    const legacyHash = legacyEnvironmentDeploymentContractHash(remoteSpec, envName);
     const appliedHash = appliedVar?.value?.trim() || null;
-    if (appliedHash === desiredHash) return null;
+    if (appliedHash === scopedHash && scopedHash === legacyHash) return null;
     const workflowContent = await params.adapter.getFileContent(params.owner, params.repo, workflowPath, params.ref);
     if (!workflowContent || !workflowContent.includes(APPLIED_SPEC_HASH_VARIABLE)) {
       return null;
     }
-    return { environment: envName, targetRef, appliedHash, desiredHash };
+    const legacyOnly = isLegacyContractHashWorkflow(workflowContent);
+    if (legacyOnly ? appliedHash === legacyHash : (appliedHash === scopedHash || appliedHash === legacyHash)) {
+      return null;
+    }
+    return { environment: envName, targetRef, appliedHash, desiredHash: legacyOnly ? legacyHash : scopedHash };
   } catch {
     return null;
   }

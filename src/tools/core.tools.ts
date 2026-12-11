@@ -51,7 +51,7 @@ import { runtimeRolloutRequirements } from '../domain/services/runtime-rollout.s
 import { databaseConsumerReadiness, databaseConsumerRolloutRequirements, databaseConsumersUnknown } from '../domain/services/database-consumer-readiness.service.js';
 import { planManagedCiAppliedSpecHash, planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
 import { environmentUsesGitHubActionsDeploy } from '../domain/services/ci-deploy.service.js';
-import { environmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
+import { matchesEnvironmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
@@ -1476,7 +1476,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             try {
               if (engineCiIntent(specResult.spec, envName)) {
                 const binding = parseEngineCiBinding(retainedEnvironment.platformBindings.engineCi);
-                if (binding.appliedContractHash !== environmentDeploymentContractHashForApply(specResult.spec, envName)) {
+                if (!matchesEnvironmentDeploymentContractHashForApply(binding.appliedContractHash, specResult.spec, envName)) {
                   engineWarnings.push(`The recorded CI deployment contract for ${envName} is out of date. Run hv_plan and hv_apply for ${envName} so managed releases accept the current spec.`);
                 }
               }
@@ -2063,8 +2063,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const recordedHash = stringField(asRecord(ciBinding?.appliedSpecHash), 'hash');
           if (!recordedHash) continue;
           try {
-            const desiredOtherHash = environmentDeploymentContractHashForApply(specResult.spec, otherName);
-            if (recordedHash !== desiredOtherHash) {
+            if (!matchesEnvironmentDeploymentContractHashForApply(recordedHash, specResult.spec, otherName)) {
               staleOtherEnvWarnings.push(
                 `Other environment "${otherName}" still has an older recorded deployment contract; run hv_plan and hv_apply for "${otherName}" before deploying it.`
               );

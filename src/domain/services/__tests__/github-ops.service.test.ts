@@ -1124,11 +1124,14 @@ describe('github tools', () => {
         serviceNames: ['web'], providerServiceIds: ['web-1']};
       const input = {provider: 'railway', target, migration};
       const previous = canonicalJsonSha256({version: 1, rendererRevision: 9, ...input});
+      const rev9Current = githubActionsWorkflowInputHash(input, 1, 9);
       const current = githubActionsWorkflowInputHash(input);
       if (kind === 'production') {
         expect(previous).toBe('f50b21fad0504ec65d5d41f6d5eba650a12c883c8c7c8afe78c6765a28575666');
-        expect(current).not.toBe(previous);
-      } else expect(current).toBe(previous);
+        expect(rev9Current).not.toBe(previous);
+      } else expect(rev9Current).toBe(previous);
+      // Renderer revision 10 (scoped deployment contract hashes) requires reviewed workflow publication.
+      expect(current).not.toBe(rev9Current);
     }
   });
 
