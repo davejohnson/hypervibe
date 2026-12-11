@@ -68,29 +68,9 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
     if (resilience.availability === 'regional' && isSharedDb) {
       problems.push('database.resilience.availability="regional" requires a dedicated database (set database.placement="dedicated" on AWS/Azure, or remove placement="app"/hostEnvironment on Google Cloud) so regional HA does not affect shared tenants.');
     }
-    const replicaEntries = Object.entries(resilience.replicas ?? {});
-    if (replicaEntries.length) {
-      if (isSharedDb) {
-        problems.push('database.resilience.replicas requires a dedicated database server rather than a shared database server.');
-      } else if (environment.hosting.provider === 'azure') {
-        problems.push('database.resilience.replicas is not yet automated on Azure (private PostgreSQL Flexible Server replicas require cross-VNet private DNS setup).');
-      } else if (environment.hosting.provider === 'aws') {
-        for (const [replicaName, replica] of replicaEntries) {
-          if (replica.region && environment.hosting.region && replica.region !== environment.hosting.region) {
-            problems.push(`Database replica ${replicaName} requests cross-region placement (${replica.region} vs ${environment.hosting.region}), which requires an AWS Aurora Global Database and is not yet automated by Hypervibe. Omit region for a same-region reader replica.`);
-          }
-          if (replica.tier) {
-            problems.push(`Database replica ${replicaName}: custom replica tier is not applicable to Aurora Serverless v2 readers (they inherit cluster serverless scaling).`);
-          }
-        }
-      }
+    if (Object.keys(resilience.replicas ?? {}).length) {
+      problems.push('database.resilience.replicas is not yet supported by the OpenTofu engine (managed read-replica connection wiring and promoted-replica protection are not yet implemented).');
     }
-  }
-  if (environment.availability && environment.availability.mode !== 'single-region') {
-    problems.push(
-      `availability.mode="${environment.availability.mode}" is not yet automated by the OpenTofu engine (multi-region compute failover and global load balancing are not provisioned automatically). `
-      + 'Use availability.mode="single-region" with database.resilience.availability="regional" (and cross-region database.resilience.replicas on Google Cloud), or deploy a separate standby environment in your standby region.',
-    );
   }
   problems.push(...residencyRegionProblems(environment));
   for (const [name, service] of Object.entries(environment.services)) {
@@ -217,6 +197,9 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
     }
     if (service.workloadKind === 'worker' && !isQueueOnDemandWorker(service) && service.maxInstances !== undefined) {
       problems.push(`Service ${name}: Cloud Run worker pools use fixed manual instance counts and do not support maxInstances. Use minInstances for a continuous worker pool or mode="on-demand" for autoscaling.`);
+    }
+    if ((service.workloadKind ?? 'web') === 'web' && service.concurrency !== undefined && service.concurrency > 1 && service.cpu !== undefined && Number(service.cpu) < 1) {
+      problems.push(`Service ${name}: Cloud Run requires at least 1 vCPU for concurrency > 1 (cpu "${service.cpu}", concurrency ${service.concurrency}).`);
     }
   }
   return problems;

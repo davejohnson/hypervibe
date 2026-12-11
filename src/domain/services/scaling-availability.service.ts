@@ -15,15 +15,9 @@ export interface ServiceScalingSummary {
 
 export interface DatabaseAvailabilitySummary {
   placement: 'dedicated' | 'app' | 'hostEnvironment';
-  availability: 'zonal' | 'regional';
+  availability: 'zonal' | 'regional' | 'preserved';
   source: 'spec' | 'default';
   failover: string;
-  replicas: Array<{
-    name: string;
-    region: string;
-    crossRegion: boolean;
-    tier?: string;
-  }>;
 }
 
 export interface ScalingAndAvailabilitySummary {
@@ -31,11 +25,7 @@ export interface ScalingAndAvailabilitySummary {
   region: string;
   allowedRegions?: string[];
   compute: {
-    topology: 'single-region-multi-zone';
-    mode: 'single-region' | 'multi-region-active-passive' | 'multi-region-active-active';
-    standbyRegions?: string[];
-    rpoMinutes?: number;
-    rtoMinutes?: number;
+    topology: 'single-region-multi-zone' | 'single-region';
     services: ServiceScalingSummary[];
   };
   database?: DatabaseAvailabilitySummary;
@@ -64,11 +54,6 @@ export function residencyRegionProblems(environment: EnvironmentSpec, resolvedRe
     const replicaRegion = replica.region ?? effectiveRegion;
     if (replicaRegion && !allowedSet.has(replicaRegion)) {
       problems.push(`Database replica ${name} region "${replicaRegion}" is outside hosting.allowedRegions (${allowed.join(', ')}).`);
-    }
-  }
-  for (const standby of environment.availability?.standbyRegions ?? []) {
-    if (!allowedSet.has(standby)) {
-      problems.push(`Standby region "${standby}" is outside hosting.allowedRegions (${allowed.join(', ')}).`);
     }
   }
   return problems;
@@ -213,7 +198,7 @@ export function summarizeScalingAndAvailability(
   if (provider !== 'cloudrun' && provider !== 'aws' && provider !== 'azure') return undefined;
 
   const serviceEntries = Object.entries(environment.services).sort(([a], [b]) => a.localeCompare(b));
-  if (!serviceEntries.length && !environment.database && !environment.hosting.allowedRegions && !environment.availability) {
+  if (!serviceEntries.length && !environment.database && !environment.hosting.allowedRegions) {
     return undefined;
   }
 
@@ -231,7 +216,8 @@ export function summarizeScalingAndAvailability(
           ? 'dedicated'
           : 'app';
     const explicitAvailability = environment.database.resilience?.availability;
-    const availability: 'zonal' | 'regional' = explicitAvailability ?? 'zonal';
+    const preservedNativeHa = provider === 'cloudrun' && placement === 'dedicated' && environment.database.automatedBackups === true && !explicitAvailability;
+    const availability: DatabaseAvailabilitySummary['availability'] = explicitAvailability ?? (preservedNativeHa ? 'preserved' : 'zonal');
     const failover = availability === 'regional'
       ? provider === 'cloudrun'
         ? 'Regional Cloud SQL HA: synchronous standby in a second zone within the region with automatic failover.'
@@ -240,32 +226,20 @@ export function summarizeScalingAndAvailability(
           : 'Zone-redundant Azure PostgreSQL Flexible Server: synchronous standby in a second Availability Zone with automatic failover.'
       : placement === 'app' || placement === 'hostEnvironment'
         ? 'Single-zone shared database server (no automatic zone failover; switch to dedicated placement for regional HA).'
-        : provider === 'cloudrun' && environment.database.automatedBackups && !explicitAvailability
+        : preservedNativeHa
           ? 'Existing native Cloud SQL availability_type is preserved while automatedBackups is on (set database.resilience.availability explicitly to "zonal" or "regional" to manage it).'
           : 'Single-zone database instance (no automatic zone failover; set database.resilience.availability="regional" for multi-zone standby).';
-    const replicas = Object.entries(environment.database.resilience?.replicas ?? {})
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([name, replica]) => {
-        const region = replica.region ?? effectiveRegion;
-        return {
-          name,
-          region,
-          crossRegion: Boolean(effectiveRegion !== 'connection default' && region !== effectiveRegion),
-          ...(replica.tier ? { tier: replica.tier } : {}),
-        };
-      });
     database = {
       placement,
       availability,
       source: explicitAvailability ? 'spec' : 'default',
       failover,
-      replicas,
     };
   }
 
   const productionRecommendations: string[] = [];
   if (environment.production === true) {
-    if (database && database.availability !== 'regional') {
+    if (database && database.availability === 'zonal') {
       productionRecommendations.push(
         database.placement === 'dedicated'
           ? 'Production database is zonal (single zone). Set database.resilience.availability="regional" for automatic multi-zone failover (adds standby compute cost).'
@@ -285,11 +259,7 @@ export function summarizeScalingAndAvailability(
     region: effectiveRegion,
     ...(environment.hosting.allowedRegions ? { allowedRegions: environment.hosting.allowedRegions } : {}),
     compute: {
-      topology: 'single-region-multi-zone',
-      mode: environment.availability?.mode ?? 'single-region',
-      ...(environment.availability?.standbyRegions?.length ? { standbyRegions: environment.availability.standbyRegions } : {}),
-      ...(environment.availability?.rpoMinutes !== undefined ? { rpoMinutes: environment.availability.rpoMinutes } : {}),
-      ...(environment.availability?.rtoMinutes !== undefined ? { rtoMinutes: environment.availability.rtoMinutes } : {}),
+      topology: provider === 'azure' ? 'single-region' : 'single-region-multi-zone',
       services,
     },
     ...(database ? { database } : {}),

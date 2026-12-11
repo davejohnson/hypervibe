@@ -359,13 +359,6 @@ export function strayStateResources(unmanagedDeletes: string[]): { queues: strin
   };
 }
 
-export function strayReplicaResources(unmanagedDeletes: string[]): string[] {
-  return [...new Set(unmanagedDeletes
-    .map((address) => /^google_sql_database_instance\.replica_([a-z0-9_]+)$/.exec(address)?.[1])
-    .filter((key): key is string => Boolean(key))
-    .map((key) => key.replace(/_/g, '-')))];
-}
-
 export async function resolveEngineContext(
   ctx: CommandContext,
   project: Project,
@@ -1677,7 +1670,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: ['A workload references a build-only package token. Its runtime identity cannot receive a grant on that token.'] };
   }
   const retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(project.id, environmentName, 'cloudrun');
-  const retiredReplicas: string[] = [];
   const configure = (adopt?: { databaseInstance?: string; buckets?: string[] }) => buildCloudRunConfiguration({ retireSpendWarning,
     adopt: { ...adopt, secrets: adoptSecrets },
     ...(restorePoint && recoverySource ? { recoveryCopy: { source: `${context.gcpProjectId}:${context.region}:${recoverySource.instanceName}`,
@@ -1702,15 +1694,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ...(dedicatedAutomatedBackups ? { automatedBackups: true } : {}),
       ...(databaseSpec.version ? { majorVersion: databaseSpec.version } : {}),
       ...(databaseSpec.resilience?.availability ? { availability: databaseSpec.resilience.availability } : {}),
-      ...(databaseSpec.resilience?.replicas && Object.keys(databaseSpec.resilience.replicas).length
-        ? {
-            replicas: Object.entries(databaseSpec.resilience.replicas)
-              .sort(([a], [b]) => a.localeCompare(b))
-              .map(([name, replica]) => ({ name, ...(replica.region ? { region: replica.region } : {}), ...(replica.tier ? { tier: replica.tier } : {}) })),
-          }
-        : {}) } } : {}),
+      ...(environmentSpec!.hosting.allowedRegions?.length ? { backupLocation: context.region } : {}) } } : {}),
     ...(retiringDatabase ? { retiredDatabase: retireSetupLogin ? 'with-setup-login' : true } as const : {}),
-    ...(retiredReplicas.length ? { retiredReplicas: [...retiredReplicas] } : {}),
     ...(cacheSpec ? { cache: {
       instanceName: cacheInstanceName, tier: (cacheSpec.tier === 'STANDARD_HA' ? 'STANDARD_HA' : 'BASIC') as 'BASIC' | 'STANDARD_HA',
       memorySizeGb: Math.max(1, parseInt(cacheSpec.size ?? '1', 10) || 1),
@@ -1812,12 +1797,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const strayQueues = stray.queues.filter((name) => !environmentSpec!.queues?.[name]);
   const strayServices = stray.services.filter((name) => !environmentSpec!.services[name] && !boundServices.includes(name));
   const strayStorage = stray.storage.filter((name) => !environmentSpec!.storage?.[name]);
-  const strayReplicas = strayReplicaResources(planned.unmanagedDeletes).filter((name) => (options.teardown || !databaseSpec?.resilience?.replicas?.[name]) && !retiredReplicas.includes(name));
-  if (strayQueues.length || strayServices.length || strayStorage.length || strayReplicas.length) {
+  if (strayQueues.length || strayServices.length || strayStorage.length) {
     engineBinding.queues = [...new Set([...(engineBinding.queues ?? []), ...strayQueues])];
     engineBinding.storage = [...new Set([...(engineBinding.storage ?? []), ...strayStorage])];
     boundServices.push(...strayServices);
-    retiredReplicas.push(...strayReplicas);
     planId = crypto.randomUUID();
     planned = await planEnvironment(leftovers);
     if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };

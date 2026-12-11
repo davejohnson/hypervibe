@@ -171,10 +171,6 @@ export interface AwsClusterInput {
   pauseAfterSeconds?: number;
   /** Zonal uses one writer instance; regional adds a standby reader in a second Availability Zone. */
   availability?: 'zonal' | 'regional';
-  /** Same-region Aurora Serverless v2 reader replica names. */
-  replicas?: string[];
-  /** Reader replicas previously provisioned in engine state that are being removed. */
-  retiredReplicas?: string[];
 }
 
 export const awsKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
@@ -474,29 +470,6 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
     };
     resources['aws_rds_cluster_instance.postgres_standby'] = mapping;
   }
-  const replicaOutputs: Record<string, unknown> = {};
-  const replicaMapping = (name: string, retiring = false): EngineResourceMapping => ({
-    actionId: `database:replica:${name}`, kind: 'database', name: `postgres replica ${name}`, dataBearing: false, billable: true,
-    ...(retiring ? { requiresConfirm: true } : {}),
-    costAttributes: ['instance_class'],
-  });
-  for (const replicaName of input.database.replicas ?? []) {
-    const replicaKey = `replica_${awsKey(replicaName)}`;
-    clusterInstances[replicaKey] = {
-      identifier: `${input.prefix}-postgres-replica-${replicaName}`.slice(0, 63).replace(/-+$/, ''),
-      cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
-      engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
-      publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
-      depends_on: ['aws_rds_cluster_instance.postgres'],
-    };
-    resources[`aws_rds_cluster_instance.${replicaKey}`] = replicaMapping(replicaName);
-    replicaOutputs[`${replicaKey}_endpoint`] = { value: `\${aws_rds_cluster_instance.${replicaKey}.endpoint}` };
-  }
-  for (const retiredName of input.database.retiredReplicas ?? []) {
-    const replicaKey = `replica_${awsKey(retiredName)}`;
-    const address = `aws_rds_cluster_instance.${replicaKey}`;
-    if (!(address in resources)) resources[address] = replicaMapping(retiredName, true);
-  }
   files['database.tf.json'] = {
     data: { aws_vpc: { default: { default: true } }, aws_subnets: { default: { filter: [{ name: 'vpc-id', values: ['${data.aws_vpc.default.id}'] }] } } },
     resource: {
@@ -529,7 +502,6 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
     output: {
       database_endpoint: { value: '${aws_rds_cluster.postgres.endpoint}' },
       database_cluster_arn: { value: '${aws_rds_cluster.postgres.arn}' },
-      ...replicaOutputs,
     },
   };
   return { files, resources };

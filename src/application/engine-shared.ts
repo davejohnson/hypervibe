@@ -109,7 +109,12 @@ export function describeFixedWorkerCountChanges(actions: PlanAction[], environme
     const worker = environment.services[action.resource.name];
     if (action.type === 'update' && worker?.workloadKind === 'worker' && !worker.onDemand
       && action.diff?.some(change => change.field === countField)) {
-      const effect = worker.workerPaused ? 'pause this worker by setting its instance count to zero' : 'run one instance of this worker';
+      const count = worker.minInstances ?? 1;
+      const effect = worker.workerPaused
+        ? 'pause this worker by setting its instance count to zero'
+        : count === 1
+          ? 'run one instance of this worker'
+          : `run ${count} instances of this worker`;
       action.reason = `Hypervibe will ${effect}. ${action.reason}`;
     }
   }

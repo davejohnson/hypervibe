@@ -11,8 +11,8 @@ const monthlySeconds = 730 * 3600;
 /** Cloud Run Services Tier 1 list prices (us-central1, instance-based and idle warm-instance rates). */
 const gcpServiceCpuPerSecondUsd = 0.000018;
 const gcpServiceMemoryGiBPerSecondUsd = 0.000002;
-const gcpServiceIdleCpuPerSecondUsd = 0.0000024;
-const gcpServiceIdleMemoryGiBPerSecondUsd = 0.00000025;
+const gcpServiceIdleCpuPerSecondUsd = 0.0000025;
+const gcpServiceIdleMemoryGiBPerSecondUsd = 0.0000025;
 /** Cloud Run Worker Pools Tier 1 list prices (us-central1): ~$31.17/mo for 1 vCPU, 512 MiB over 730 hours. */
 const gcpWorkerPoolCpuPerSecondUsd = 0.000011244;
 const gcpWorkerPoolMemoryGiBPerSecondUsd = 0.000001235;
@@ -114,15 +114,6 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
       estimate: minCapacity === 0
         ? (regionalHa ? '$0 compute while paused. Active compute bills both writer and multi-AZ standby reader instances; storage and I/O are billed separately.' : '$0 compute while paused. Active compute, storage and I/O are billed separately.')
         : (regionalHa ? `Compute is billed for at least ${minCapacity} capacity units on both writer and multi-AZ standby reader instances even when idle (~2× single-instance compute). Storage and I/O are billed separately.` : `Compute is billed for at least ${minCapacity} capacity units even when idle. Storage and I/O are billed separately.`) });
-    const replicaNames = dedicatedAwsDb
-      ? Object.keys(environment.database?.resilience?.replicas ?? {}).sort()
-      : [];
-    for (const replicaName of replicaNames) {
-      lines.push({
-        item: `Aurora Serverless Postgres read replica ${replicaName}`,
-        estimate: `Billed at the cluster's ${minCapacity}–${maxCapacity} ACU serverless rate while active.`,
-      });
-    }
   }
   const buckets = Object.keys(environment.storage ?? {}).length;
   if (buckets) lines.push({ item: `${buckets} S3 bucket(s)`, estimate: 'about $0.023 per GB stored per month' });
@@ -275,19 +266,6 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
       estimate: `about $${computeUsd} per month for compute${regionalHa ? ' (primary + standby)' : ''}, plus storage and backups`,
       fixedMonthlyUsd: computeUsd,
     });
-    const knownTierMonthly: Record<string, number> = { 'db-f1-micro': 10, 'db-custom-1-3840': 50, 'db-custom-2-7680': 100, 'db-custom-4-15360': 200 };
-    for (const [replicaName, replica] of Object.entries(environment.database.resilience?.replicas ?? {}).sort(([a], [b]) => a.localeCompare(b))) {
-      const tier = replica.tier ?? shape.tier;
-      const replicaUsd = replica.tier ? knownTierMonthly[replica.tier] : shape.monthlyUsd;
-      const regionNote = replica.region ? ` in ${replica.region}` : '';
-      lines.push({
-        item: `Cloud SQL Postgres read replica ${replicaName} (${tier}${regionNote})`,
-        estimate: replicaUsd !== undefined
-          ? `about $${replicaUsd} per month for compute, plus storage and cross-region replication egress`
-          : `Monthly price depends on the Cloud SQL tier (${tier}) and region, plus storage and replication egress.`,
-        ...(replicaUsd !== undefined ? { fixedMonthlyUsd: replicaUsd } : {}),
-      });
-    }
   }
   if (environment.cache) lines.push({ item: `Memorystore Redis (${environment.cache.tier ?? 'BASIC'}, ${environment.cache.size ?? '1gb'})`, estimate: 'Provisioned memory is billed while idle. The total depends on the region, capacity and service tier.' });
   const queues = Object.keys(environment.queues ?? {}).length;

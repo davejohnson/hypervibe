@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
 import { engineEnvironmentProblems } from '../infrastructure-engine-selection.js';
-import { summarizeScalingAndAvailability } from '../scaling-availability.service.js';
-import { buildEngineInput, strayReplicaResources } from '../../../application/infrastructure-engine.js';
+import { residencyRegionProblems, summarizeScalingAndAvailability } from '../scaling-availability.service.js';
+import { buildEngineInput } from '../../../application/infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { dedicatedDatabase } from '../../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { awsEngineProblems, buildAwsEngineInput } from '../../../application/infrastructure-engine-aws.js';
@@ -10,6 +10,7 @@ import { buildAwsConfiguration, buildAwsSharedConfiguration } from '../../../ada
 import { azureEngineProblems, buildAzureEngineInput } from '../../../application/infrastructure-engine-azure.js';
 import { buildAzureBuildConfiguration, buildAzureEnvironmentConfiguration } from '../../../adapters/providers/azure/tofu/azure-engine.config.js';
 import { awsCostReview, azureCostReview, gcpCostReview } from '../../../application/environment-costs.js';
+import { describeFixedWorkerCountChanges } from '../../../application/engine-shared.js';
 
 function gcpSpec(envOverrides: Record<string, unknown> = {}): ProjectSpec {
   return projectSpecSchema.parse({
@@ -56,15 +57,14 @@ function azureSpec(envOverrides: Record<string, unknown> = {}): ProjectSpec {
   });
 }
 
-describe('spec schema validation for scaling, residency, and availability', () => {
-  it('accepts valid minInstances, maxInstances, concurrency, allowedRegions, and availability', () => {
+describe('spec schema validation for scaling and residency', () => {
+  it('accepts valid minInstances, maxInstances, concurrency, allowedRegions, and regional DB availability', () => {
     const parsed = gcpSpec({
       hosting: {
         provider: 'cloudrun',
         region: 'northamerica-northeast1',
         allowedRegions: ['northamerica-northeast1', 'northamerica-northeast2'],
       },
-      availability: { mode: 'single-region', rpoMinutes: 5, rtoMinutes: 15 },
       services: {
         web: { minInstances: 2, maxInstances: 20, concurrency: 50 },
         worker: { workloadKind: 'worker', mode: 'continuous', minInstances: 2 },
@@ -73,12 +73,7 @@ describe('spec schema validation for scaling, residency, and availability', () =
         provider: 'cloudsql',
         version: 16,
         size: 'small',
-        resilience: {
-          availability: 'regional',
-          replicas: {
-            dr: { region: 'northamerica-northeast2', tier: 'db-custom-1-3840' },
-          },
-        },
+        resilience: { availability: 'regional' },
       },
     });
     expect(parsed.environments.production!.services.web).toMatchObject({ minInstances: 2, maxInstances: 20, concurrency: 50 });
@@ -96,7 +91,7 @@ describe('spec schema validation for scaling, residency, and availability', () =
     expect(() => gcpSpec({ services: { nightly: { workloadKind: 'cron', cronSchedule: '0 0 * * *', startCommand: 'npm run job', maxInstances: 2 } } })).toThrow(/cron/i);
   });
 
-  it('rejects scaling, residency, and availability controls on Railway and only reserves DATABASE_READ_URL when replicas exist', () => {
+  it('rejects scaling and residency controls on Railway and only reserves DATABASE_READ_URL when replicas exist', () => {
     expect(() => projectSpecSchema.parse({
       version: 1,
       project: 'rail',
@@ -107,32 +102,20 @@ describe('spec schema validation for scaling, residency, and availability', () =
       project: 'rail',
       environments: { prod: { hosting: { provider: 'railway', allowedRegions: ['us-west1'] }, services: { web: {} } } },
     })).toThrow(/Google Cloud, AWS or Azure/i);
-    expect(() => projectSpecSchema.parse({
-      version: 1,
-      project: 'rail',
-      environments: { prod: { hosting: { provider: 'railway' }, availability: { mode: 'single-region' }, services: { web: {} } } },
-    })).toThrow(/Google Cloud, AWS or Azure/i);
 
-    // availability: 'regional' alone does not reserve DATABASE_READ_URL
     expect(() => gcpSpec({
       envVars: { DATABASE_READ_URL: 'postgres://readonly.example/app' },
       database: { provider: 'cloudsql', resilience: { availability: 'regional' } },
     })).not.toThrow();
-    // declaring replicas reserves DATABASE_READ_URL
     expect(() => gcpSpec({
       envVars: { DATABASE_READ_URL: 'postgres://readonly.example/app' },
       database: { provider: 'cloudsql', resilience: { replicas: { dr: { region: 'northamerica-northeast2' } } } },
     })).toThrow(/DATABASE_READ_URL/i);
   });
 
-  it('enforces hosting.allowedRegions on primary region, storage, replicas, and standbyRegions', () => {
+  it('enforces hosting.allowedRegions on primary region, storage, and resolved connection-default region', () => {
     expect(() => gcpSpec({
       hosting: { provider: 'cloudrun', region: 'us-central1', allowedRegions: ['northamerica-northeast1', 'northamerica-northeast2'] },
-    })).toThrow(/allowedRegions/i);
-
-    expect(() => gcpSpec({
-      hosting: { provider: 'cloudrun', region: 'northamerica-northeast1', allowedRegions: ['northamerica-northeast1', 'northamerica-northeast2'] },
-      database: { provider: 'cloudsql', resilience: { replicas: { dr: { region: 'us-east1' } } } },
     })).toThrow(/allowedRegions/i);
 
     expect(() => gcpSpec({
@@ -140,66 +123,38 @@ describe('spec schema validation for scaling, residency, and availability', () =
       storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: ['web'] } },
     })).toThrow(/allowedRegions/i);
 
-    expect(() => gcpSpec({
-      hosting: { provider: 'cloudrun', region: 'northamerica-northeast1', allowedRegions: ['northamerica-northeast1'] },
-      availability: { mode: 'multi-region-active-passive', standbyRegions: ['us-east1'] },
-    })).toThrow(/allowedRegions/i);
-  });
-
-  it('validates availability.standbyRegions against mode and primary region', () => {
-    expect(() => gcpSpec({
-      availability: { mode: 'multi-region-active-passive' },
-    })).toThrow(/standbyRegions/i);
-
-    expect(() => gcpSpec({
-      availability: { mode: 'multi-region-active-passive', standbyRegions: ['northamerica-northeast1'] },
-    })).toThrow(/standbyRegions/i);
-
-    expect(() => gcpSpec({
-      availability: { mode: 'single-region', standbyRegions: ['northamerica-northeast2'] },
-    })).toThrow(/single-region/i);
+    const omittedRegion = awsSpec({ hosting: { provider: 'aws', allowedRegions: ['ca-central-1'] } });
+    expect(residencyRegionProblems(omittedRegion.environments.production!, 'us-east-1').join(' ')).toMatch(/us-east-1.*allowedRegions/i);
+    expect(residencyRegionProblems(omittedRegion.environments.production!, 'ca-central-1')).toEqual([]);
   });
 });
 
-describe('cross-cloud engine validation for scaling and availability', () => {
-  it('allows regional database HA on dedicated GCP, AWS, and Azure (GP/MO) databases and refuses unsupported combinations', () => {
+describe('cross-cloud engine validation for scaling and regional DB HA', () => {
+  it('allows regional DB HA on dedicated GCP, AWS, and Azure (GP/MO) databases and refuses unsupported combinations', () => {
     const gcp = gcpSpec({
-      database: {
-        provider: 'cloudsql',
-        version: 16,
-        size: 'small',
-        resilience: {
-          availability: 'regional',
-          replicas: { dr: { region: 'northamerica-northeast2' } },
-        },
-      },
+      database: { provider: 'cloudsql', version: 16, size: 'small', resilience: { availability: 'regional' } },
     });
     expect(engineEnvironmentProblems(gcp, 'production')).toEqual([]);
+
+    const gcpReplicas = gcpSpec({
+      database: { provider: 'cloudsql', version: 16, size: 'small', resilience: { replicas: { dr: { region: 'northamerica-northeast2' } } } },
+    });
+    expect(engineEnvironmentProblems(gcpReplicas, 'production').join(' ')).toMatch(/replicas/i);
 
     const gcpShared = gcpSpec({
       database: { provider: 'cloudsql', placement: 'app', resilience: { availability: 'regional' } },
     });
     expect(engineEnvironmentProblems(gcpShared, 'production').join(' ')).toMatch(/shared/i);
 
+    const gcpFractionalConcurrency = gcpSpec({
+      services: { web: { cpu: '0.5', concurrency: 10 } },
+    });
+    expect(engineEnvironmentProblems(gcpFractionalConcurrency, 'production').join(' ')).toMatch(/1 vCPU/i);
+
     const awsDedicated = awsSpec({
-      database: {
-        provider: 'rds',
-        placement: 'dedicated',
-        version: 16,
-        resilience: { availability: 'regional', replicas: { reader: {} } },
-      },
+      database: { provider: 'rds', placement: 'dedicated', version: 16, resilience: { availability: 'regional' } },
     });
     expect(awsEngineProblems(awsDedicated, 'production')).toEqual([]);
-
-    const awsCrossRegionReplica = awsSpec({
-      database: {
-        provider: 'rds',
-        placement: 'dedicated',
-        version: 16,
-        resilience: { replicas: { dr: { region: 'ca-west-1' } } },
-      },
-    });
-    expect(awsEngineProblems(awsCrossRegionReplica, 'production').join(' ')).toMatch(/cross-region|global/i);
 
     const awsScaleToZero = awsSpec({ services: { web: { minInstances: 0, concurrency: 20 } } });
     const awsIssues = awsEngineProblems(awsScaleToZero, 'production').join(' ');
@@ -232,32 +187,22 @@ describe('cross-cloud engine validation for scaling and availability', () => {
     expect(azureScalingIssues).toMatch(/300 replicas/i);
     expect(azureScalingIssues).toMatch(/continuous Azure Container Apps workers/i);
   });
-
-  it('honestly refuses automated multi-region compute modes until global routing exists', () => {
-    const multiPassive = gcpSpec({
-      hosting: { provider: 'cloudrun', region: 'northamerica-northeast1', allowedRegions: ['northamerica-northeast1', 'northamerica-northeast2'] },
-      availability: { mode: 'multi-region-active-passive', standbyRegions: ['northamerica-northeast2'] },
-    });
-    expect(engineEnvironmentProblems(multiPassive, 'production').join(' ')).toMatch(/multi-region/i);
-  });
 });
 
 describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
-  it('wires GCP Cloud Run scaling, concurrency, regional Cloud SQL HA, and cross-region read replicas', () => {
+  it('wires GCP Cloud Run scaling, concurrency, queue worker parallelism, regional Cloud SQL HA, and backup location', () => {
     const spec = gcpSpec({
       services: {
         web: { minInstances: 2, maxInstances: 12, concurrency: 40 },
         worker: { workloadKind: 'worker', mode: 'continuous', minInstances: 3 },
+        qworker: { workloadKind: 'worker', mode: 'on-demand', maxInstances: 4 },
       },
       database: {
         provider: 'cloudsql',
         version: 16,
         size: 'small',
         automatedBackups: true,
-        resilience: {
-          availability: 'regional',
-          replicas: { dr: { region: 'northamerica-northeast2', tier: 'db-custom-1-3840' } },
-        },
+        resilience: { availability: 'regional' },
       },
     });
     const input = buildEngineInput(spec, 'production', {
@@ -281,13 +226,15 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
       };
     };
     const workerpools = config.files['workerpools.tf.json'] as {
-      resource: {
-        google_cloud_run_v2_worker_pool: Record<string, { scaling: [{ manual_instance_count: number }] }>;
-      };
+      resource: { google_cloud_run_v2_worker_pool: Record<string, { scaling: [{ manual_instance_count: number }] }> };
+    };
+    const cloudtasks = config.files['cloudtasks.tf.json'] as {
+      resource: { google_cloud_tasks_queue: Record<string, { rate_limits: [{ max_concurrent_dispatches: number }] }> };
     };
     expect(cloudrun.resource.google_cloud_run_v2_service.web.template[0].max_instance_request_concurrency).toBe(40);
     expect(cloudrun.resource.google_cloud_run_v2_service.web.template[0].scaling).toEqual([{ min_instance_count: 2, max_instance_count: 12 }]);
     expect(workerpools.resource.google_cloud_run_v2_worker_pool.worker.scaling[0].manual_instance_count).toBe(3);
+    expect(cloudtasks.resource.google_cloud_tasks_queue.qworker_wake.rate_limits[0].max_concurrent_dispatches).toBe(4);
 
     const db = dedicatedDatabase({
       projectId: 'demo-proj',
@@ -299,37 +246,19 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
         tier: 'db-custom-1-3840',
         automatedBackups: true,
         availability: 'regional',
-        replicas: [{ name: 'dr', region: 'northamerica-northeast2', tier: 'db-custom-1-3840' }],
+        backupLocation: 'northamerica-northeast1',
         wireServices: true,
       },
     });
     const instances = db.resource.google_sql_database_instance as Record<string, Record<string, unknown>>;
-    expect((instances.db.settings as Array<{ availability_type: string }>)[0].availability_type).toBe('REGIONAL');
+    expect((instances.db.settings as Array<{ availability_type: string; backup_configuration: Array<{ location?: string }> }>)[0]).toMatchObject({
+      availability_type: 'REGIONAL',
+      backup_configuration: [expect.objectContaining({ location: 'northamerica-northeast1' })],
+    });
     expect((instances.db.lifecycle as Array<{ ignore_changes: string[] }>)[0].ignore_changes).not.toContain('settings[0].availability_type');
-    expect(instances.replica_dr).toMatchObject({
-      region: 'northamerica-northeast2',
-      master_instance_name: '${google_sql_database_instance.db.name}',
-    });
-    expect(instances.replica_dr).not.toHaveProperty('replica_configuration');
-    expect(db.outputs).toMatchObject({ replica_dr_connection_name: { value: '${google_sql_database_instance.replica_dr.connection_name}' } });
-    expect(db.mappings['google_sql_database_instance.replica_dr']).toMatchObject({ actionId: 'database:replica:dr', billable: true });
-
-    // Retiring a Cloud SQL replica stays mapped so teardown/removal never blocks on unmapped delete
-    expect(strayReplicaResources(['google_sql_database_instance.replica_dr_west'])).toEqual(['dr-west']);
-    const retiringDb = dedicatedDatabase({
-      projectId: 'demo-proj',
-      region: 'northamerica-northeast1',
-      environmentId: 'env-1',
-      database: { instanceName: 'hv-prod-db-123456', databaseName: 'app', wireServices: true },
-      retiredReplicas: ['dr-west'],
-    });
-    expect(retiringDb.mappings['google_sql_database_instance.replica_dr_west']).toMatchObject({
-      actionId: 'database:replica:dr-west',
-      requiresConfirm: true,
-    });
   });
 
-  it('wires AWS ECS scaling bounds, Aurora regional multi-AZ standby, and same-region read replicas', () => {
+  it('wires AWS ECS scaling bounds and Aurora regional multi-AZ standby (including regional -> zonal downgrade mapping)', () => {
     const spec = awsSpec({
       services: {
         web: { minInstances: 2, maxInstances: 8 },
@@ -339,7 +268,7 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
         provider: 'rds',
         placement: 'dedicated',
         version: 16,
-        resilience: { availability: 'regional', replicas: { reporting: {} } },
+        resilience: { availability: 'regional' },
       },
     });
     const engineInput = buildAwsEngineInput(spec, 'production', {
@@ -366,30 +295,21 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
       region: 'ca-central-1',
       prefix: 'hv-db-env1',
       environmentId: 'env-1',
-      database: { engineVersion: '16.6', minCapacity: 0.5, maxCapacity: 4, availability: 'regional', replicas: ['reporting'] },
+      database: { engineVersion: '16.6', minCapacity: 0.5, maxCapacity: 4, availability: 'regional' },
     });
     const dbFile = sharedDb.files['database.tf.json'] as { resource: { aws_rds_cluster_instance: Record<string, { identifier: string }> } };
     expect(dbFile.resource.aws_rds_cluster_instance.postgres_standby.identifier).toBe('hv-db-env1-postgres-2');
-    expect(dbFile.resource.aws_rds_cluster_instance.replica_reporting.identifier).toBe('hv-db-env1-postgres-replica-reporting');
     expect(sharedDb.resources['aws_rds_cluster_instance.postgres_standby']).toMatchObject({ actionId: 'database:cluster', billable: true });
-    expect((sharedDb.files['database.tf.json'] as { output: Record<string, unknown> }).output).toMatchObject({
-      replica_reporting_endpoint: { value: '${aws_rds_cluster_instance.replica_reporting.endpoint}' },
-    });
 
-    // Downgrading dedicated Aurora regional -> zonal and retiring a replica keeps both addresses mapped
     const downgradedDb = buildAwsSharedConfiguration({
       placement: 'dedicated',
       accountId: '123456789012',
       region: 'ca-central-1',
       prefix: 'hv-db-env1',
       environmentId: 'env-1',
-      database: { engineVersion: '16.6', minCapacity: 0.5, maxCapacity: 4, availability: 'zonal', retiredReplicas: ['reporting'] },
+      database: { engineVersion: '16.6', minCapacity: 0.5, maxCapacity: 4, availability: 'zonal' },
     });
     expect(downgradedDb.resources['aws_rds_cluster_instance.postgres_standby']).toMatchObject({ actionId: 'database:cluster' });
-    expect(downgradedDb.resources['aws_rds_cluster_instance.replica_reporting']).toMatchObject({
-      actionId: 'database:replica:reporting',
-      requiresConfirm: true,
-    });
   });
 
   it('wires Azure Container Apps scaling/concurrency and ZoneRedundant dedicated PostgreSQL HA', () => {
@@ -453,33 +373,28 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
     expect(db.resource.azurerm_postgresql_flexible_server.postgres.lifecycle[0].ignore_changes).toContain('high_availability[0].standby_availability_zone');
     expect(azBuildConfig.resources['azurerm_postgresql_flexible_server.postgres'].costAttributes).toContain('high_availability.*.mode');
 
-    // Disabling regional HA keeps high_availability.*.mode in costAttributes so downgrading still requires confirmation
     const azZonalBuild = buildAzureBuildConfiguration({ ...azInput, dedicatedDatabase: { ...azInput.dedicatedDatabase!, availability: 'zonal' } });
     expect(azZonalBuild.resources['azurerm_postgresql_flexible_server.postgres'].costAttributes).toContain('high_availability.*.mode');
   });
 });
 
-describe('cost review and scaling/availability defaults summary', () => {
-  it('reflects warm minInstances, regional database standby, and replicas in cost reviews', () => {
+describe('cost review, worker approval text, and scaling/availability defaults summary', () => {
+  it('reflects warm minInstances (published idle memory rate) and regional DB standby in cost reviews', () => {
     const gcp = gcpSpec({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
       services: {
-        web: { minInstances: 2, maxInstances: 10 },
+        web: { minInstances: 1, cpu: '1', memory: '4Gi' },
         api: { alwaysOn: true, minInstances: 2 },
       },
-      database: { provider: 'cloudsql', size: 'small', resilience: { availability: 'regional', replicas: { dr: { region: 'us-east1' } } } },
+      database: { provider: 'cloudsql', size: 'small', resilience: { availability: 'regional' } },
     });
     const gcpCosts = gcpCostReview(gcp.environments.production!);
     const warmWebLine = gcpCosts.items.find((line) => line.item.includes('Web service web'));
     const alwaysOnApiLine = gcpCosts.items.find((line) => line.item.includes('Web service api'));
     const dbLine = gcpCosts.items.find((line) => line.item.includes('Cloud SQL Postgres'));
-    const replicaLine = gcpCosts.items.find((line) => line.item.includes('read replica dr'));
-    expect(warmWebLine?.item).toMatch(/warm min 2/i);
-    expect(warmWebLine?.fixedMonthlyUsd).toBeGreaterThan(0);
-    expect(warmWebLine?.fixedMonthlyUsd).toBeLessThan(30);
+    expect(warmWebLine?.fixedMonthlyUsd).toBe(33); // 1 vCPU + 4 GiB idle = $32.85/mo rounded
     expect(alwaysOnApiLine?.fixedMonthlyUsd).toBeGreaterThan(80);
-    expect(dbLine?.fixedMonthlyUsd).toBe(100); // 2x $50 small regional standby
-    expect(replicaLine?.fixedMonthlyUsd).toBe(50);
+    expect(dbLine?.fixedMonthlyUsd).toBe(100);
 
     const aws = awsSpec({
       hosting: { provider: 'aws', region: 'us-east-1' },
@@ -500,21 +415,29 @@ describe('cost review and scaling/availability defaults summary', () => {
     expect(azCosts.items.find((line) => line.item.includes('Private Postgres'))?.item).toMatch(/ZoneRedundant HA/i);
   });
 
-  it('summarizes explicit and default scaling/availability posture and returns undefined for empty environments', () => {
+  it('reports accurate worker count in approval text and accurate topologies/preserved HA in summary', () => {
+    const spec = gcpSpec({
+      services: { worker: { workloadKind: 'worker', mode: 'continuous', minInstances: 5 } },
+      database: { provider: 'cloudsql', size: 'small', automatedBackups: true },
+    });
+    const actions = [{
+      id: 'service:worker',
+      type: 'update' as const,
+      verified: true,
+      resource: { kind: 'service' as const, name: 'worker', provider: 'cloudrun' },
+      reason: 'OpenTofu will update google_cloud_run_v2_worker_pool.worker.',
+      diff: [{ field: 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count' }],
+    }];
+    describeFixedWorkerCountChanges(actions, spec.environments.production!, 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count');
+    expect(actions[0].reason).toContain('run 5 instances of this worker');
+
+    const gcpSummary = summarizeScalingAndAvailability(spec.environments.production!);
+    expect(gcpSummary?.database?.availability).toBe('preserved');
+
+    const azSummary = summarizeScalingAndAvailability(azureSpec().environments.production!);
+    expect(azSummary?.compute.topology).toBe('single-region');
+
     const empty = projectSpecSchema.parse({ version: 1, project: 'empty', environments: { testing: { hosting: { provider: 'cloudrun' }, services: {} } } });
     expect(summarizeScalingAndAvailability(empty.environments.testing!)).toBeUndefined();
-
-    const gcpDefault = gcpSpec({ database: { provider: 'cloudsql', size: 'small' } });
-    const summary = summarizeScalingAndAvailability(gcpDefault.environments.production!);
-    expect(summary).toMatchObject({
-      region: 'northamerica-northeast1',
-      compute: {
-        topology: 'single-region-multi-zone',
-        mode: 'single-region',
-        services: [expect.objectContaining({ name: 'web', minInstances: 0, maxInstances: 100, concurrency: 80, source: 'default' })],
-      },
-      database: expect.objectContaining({ availability: 'zonal', source: 'default' }),
-    });
-    expect(summary!.productionRecommendations.length).toBeGreaterThan(0);
   });
 });

@@ -1851,16 +1851,6 @@ export const environmentWebhookSchema = z.object({
 export const environmentSpecSchema = z.preprocess((environment) => withDefaultDatabaseProvider(withoutEngineFlag(environment)), z.object({
   /** This environment serves the real app. Hypervibe sets the role during setup. */
   production: z.boolean().optional(),
-  /** Optional regional / cross-region availability and recovery intent. */
-  availability: z.object({
-    mode: z.enum(['single-region', 'multi-region-active-passive', 'multi-region-active-active']).default('single-region'),
-    standbyRegions: z.array(z.string().trim().min(1)).max(5).refine(
-      (regions) => new Set(regions).size === regions.length,
-      'standbyRegions entries must be unique',
-    ).optional(),
-    rpoMinutes: z.number().int().min(0).max(10080).optional(),
-    rtoMinutes: z.number().int().min(0).max(10080).optional(),
-  }).strict().optional(),
   recaptcha: recaptchaSpecSchema.optional(),
   turnstile: turnstileSpecSchema.optional(),
   hosting: z.object({
@@ -2017,58 +2007,6 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
           path: ['database', 'resilience', 'replicas', replicaName, 'region'],
           message: `Database replica ${replicaName} region "${replica.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
         });
-      }
-    }
-  }
-  if (environment.availability) {
-    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['availability'],
-        message: 'availability requires Google Cloud, AWS or Azure hosting.',
-      });
-    }
-    const { mode, standbyRegions } = environment.availability;
-    if (mode === 'single-region' && standbyRegions && standbyRegions.length > 0) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['availability', 'standbyRegions'],
-        message: 'availability.mode "single-region" cannot declare standbyRegions. Use database.resilience.replicas for cross-region read replicas or choose a multi-region mode.',
-      });
-    }
-    if (mode !== 'single-region') {
-      if (!environment.hosting.region) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['hosting', 'region'],
-          message: `availability.mode "${mode}" requires an explicit primary hosting.region.`,
-        });
-      }
-      if (!standbyRegions?.length) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['availability', 'standbyRegions'],
-          message: `availability.mode "${mode}" requires at least one entry in availability.standbyRegions.`,
-        });
-      }
-      if (environment.hosting.region && standbyRegions?.includes(environment.hosting.region)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['availability', 'standbyRegions'],
-          message: `availability.standbyRegions must not include the primary hosting.region "${environment.hosting.region}".`,
-        });
-      }
-    }
-    if (allowedRegions && standbyRegions?.length) {
-      const allowedSet = new Set(allowedRegions);
-      for (const [idx, region] of standbyRegions.entries()) {
-        if (!allowedSet.has(region)) {
-          ctx.addIssue({
-            code: 'custom',
-            path: ['availability', 'standbyRegions', idx],
-            message: `Standby region "${region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
-          });
-        }
       }
     }
   }

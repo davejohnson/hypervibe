@@ -1016,7 +1016,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           : undefined;
         const resolvedPlanRegion = desired?.hosting.region
           ?? boundAwsRegion
-          ?? (boundEnvForPlan?.platformBindings as { engine?: { region?: string }; azure?: { location?: string } } | undefined)?.engine?.region
+          ?? (typeof boundEnvForPlan?.platformBindings.region === 'string' ? boundEnvForPlan.platformBindings.region : undefined)
           ?? (boundEnvForPlan?.platformBindings as { azure?: { location?: string } } | undefined)?.azure?.location;
         const scalingAndAvailability = scope !== 'teardown' && desired ? summarizeScalingAndAvailability(desired, resolvedPlanRegion) : undefined;
         const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
@@ -1525,7 +1525,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           if (notes.unreadable) engine.warnings.push(notes.unreadable);
         }
         const resolvedGcpRegion = envSpec.hosting.region
-          ?? (retainedEnvironment?.platformBindings as { engine?: { region?: string } } | undefined)?.engine?.region;
+          ?? (typeof retainedEnvironment?.platformBindings.region === 'string' ? retainedEnvironment.platformBindings.region : undefined);
         const scalingAndAvailability = summarizeScalingAndAvailability(envSpec, resolvedGcpRegion);
         return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...(scalingAndAvailability ? { scalingAndAvailability } : {}), ...retained, ...observations }, {
           warnings: [...(specResult.warnings ?? []), ...engine.warnings],

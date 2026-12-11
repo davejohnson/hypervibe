@@ -230,11 +230,6 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   if (desired && !options.teardown) {
     const residency = residencyRegionProblems(desired, region);
     if (residency.length) return conflict(residency.join(' '));
-    for (const [replicaName, replica] of Object.entries(desired.database?.resilience?.replicas ?? {})) {
-      if (replica.region && replica.region !== region) {
-        return conflict(`Database replica ${replicaName} requests cross-region placement (${replica.region} vs ${region}), which requires an AWS Aurora Global Database and is not yet automated by Hypervibe.`);
-      }
-    }
   }
   if (spec && desired?.database && effectiveDatabasePlacement(desired, native) === 'app') {
     for (const name of awsAppDatabaseEnvironments(ctx, project, spec)) {
@@ -509,7 +504,7 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
 
 /** AWS Parameter Store as an environment's secret store. */
 export async function awsSecretStore(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec): Promise<EngineSecretStore | { blocked: string }> {
-  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, { teardown: true });
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return context;
   const access = awsAccess(context);
   return withRuntimeInspection({
@@ -554,13 +549,11 @@ async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, e
   const resilience = context.shared.placement === 'dedicated'
     ? spec.environments[context.environment.name]?.database?.resilience
     : undefined;
-  const replicas = resilience?.replicas ? Object.keys(resilience.replicas).sort() : [];
   return { accountId: context.connection.accountId, region: context.connection.region, prefix: context.shared.prefix, environmentId: context.shared.state.environmentId,
     placement: context.shared.placement, database: {
       ...sharedDatabaseServerDefaults.aws, ...settings, engineVersion,
       ...(tlsDefault ? { tlsRequiredByDefault: true } : {}),
       ...(resilience?.availability ? { availability: resilience.availability } : {}),
-      ...(replicas.length ? { replicas } : {}),
     } };
 }
 
@@ -687,15 +680,6 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     if ('blocked' in sharedInput) return sharedInput;
     sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId, destroy: true });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
-    const strayReplicas = [...new Set((sharedPlanned.unmanagedDeletes ?? [])
-      .map((address) => /^aws_rds_cluster_instance\.replica_([a-z0-9_]+)$/.exec(address)?.[1])
-      .filter((key): key is string => Boolean(key))
-      .map((key) => key.replace(/_/g, '-')))];
-    if (strayReplicas.length) {
-      sharedInput.database.retiredReplicas = strayReplicas;
-      sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId, destroy: true });
-      if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
-    }
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
   }
 
@@ -774,7 +758,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const prefix = awsPrefix(project.name, environmentName, Boolean(legacy));
   const problems = [...awsEngineProblems(spec, environmentName, existing ? awsBinding(existing) : undefined, prefix), ...placement.blocked];
   if (problems.length) return { blocked: problems };
-  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, { teardown: true });
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };
   const setup = await awsAccessCurrent(
     context.credentials,
@@ -861,17 +845,8 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     const tenants = context.shared.placement === 'dedicated' ? [environmentName] : awsAppDatabaseEnvironments(ctx, project, spec);
     const sharedInput = await awsSharedInputFor(context, spec, tenants);
     if ('blocked' in sharedInput) return sharedInput;
-    let sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
+    const sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
-    const strayReplicas = [...new Set((sharedPlanned.unmanagedDeletes ?? [])
-      .map((address) => /^aws_rds_cluster_instance\.replica_([a-z0-9_]+)$/.exec(address)?.[1])
-      .filter((key): key is string => Boolean(key))
-      .map((key) => key.replace(/_/g, '-')))];
-    if (strayReplicas.length) {
-      sharedInput.database.retiredReplicas = strayReplicas;
-      sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
-      if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
-    }
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
     // No default version: a cluster AWS would really create needs one recorded by every environment that will use it.
     if (sharedPlanned.actions.some((action) => actionCreates(action, 'aws_rds_cluster.postgres'))) {
@@ -1014,7 +989,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
   const snapshotOnly = teardown && !params.spec.environments[environmentName];
   if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
-  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec);
+  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec, undefined, { teardown });
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
     || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
