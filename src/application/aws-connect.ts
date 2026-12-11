@@ -35,14 +35,14 @@ export function chooseAwsRegion(spec?: ProjectSpec): string {
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state' | 'capability'>>; capabilityBreakdown?: string[]; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; capabilityBreakdown?: string[]; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
 function accessDisplay(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, visible: AwsSetupChange[]) {
   const display = redactExactValues({
     project: project.name, accountId: plan.accountId, region: plan.region, signedInAs: plan.signedInAs,
     note: awsCertificateAccessReview(plan.customDomains),
-    changes: visible.map(({ id, change, state, capability }) => ({ id, change, state, ...(capability ? { capability } : {}) })),
+    changes: visible.map(({ id, change, state }) => ({ id, change, state })),
     ...(plan.capabilityBreakdown?.length ? { capabilityBreakdown: plan.capabilityBreakdown } : {}),
   }, [session.accessKeyId, session.secretAccessKey, session.sessionToken].filter(Boolean));
   return { ...display, target: 'AWS account ' + display.accountId };
@@ -140,8 +140,9 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in ${escapeHtml(display.target)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(display.note)} `
           + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
-        items: display.changes.map((change) => {
-          const badge = change.capability ? `<strong>[${escapeHtml(change.capability === 'base' ? 'Base setup' : change.capability)}]</strong> ` : '';
+        items: display.changes.map((change, index) => {
+          const capability = visible[index]?.capability;
+          const badge = capability ? `<strong>[${escapeHtml(capability === 'base' ? 'Base setup' : capability)}]</strong> ` : '';
           return `${badge}${escapeHtml(change.change)}`;
         }),
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
