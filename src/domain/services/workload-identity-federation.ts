@@ -488,7 +488,8 @@ export function buildKeylessCredentialGuidance(params: {
     ];
     const summary = [
       `Keyless option (recommended): set up OpenAI Workload Identity Federation instead of storing a static ${meta.defaultKeyName}.`,
-      `Open ${meta.setupUrl} and create an OIDC Workload Identity Provider with issuer "${GITHUB_ACTIONS_OIDC_ISSUER}" and audience "${OPENAI_WIF_DEFAULT_AUDIENCE}", then add a service account mapping trusting ${claimsToTrust.join('; ')}.`,
+      `Fastest setup: run hv_connections provider="openai" action="connect" to create the OpenAI OIDC provider, keyless service account, and claim rule automatically from a one-time local page.`,
+      `Manual option: open ${meta.setupUrl} and create an OIDC Workload Identity Provider with issuer "${GITHUB_ACTIONS_OIDC_ISSUER}" and audience "${OPENAI_WIF_DEFAULT_AUDIENCE}", then add a service account mapping trusting ${claimsToTrust.join('; ')}.`,
       `Record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in secrets.OPENAI_API_KEY with ownership="federated", provider="openai", and githubActions.repository=true.`,
       `Fallback: declare secrets.OPENAI_API_KEY with ownership="delegated" and githubActions.repository=true, then supply a static API key via secretRefs.`,
     ].join(' ');
@@ -515,7 +516,8 @@ export function buildKeylessCredentialGuidance(params: {
   ];
   const summary = [
     `Keyless option (recommended): set up Anthropic Workload Identity Federation instead of storing a static ${meta.defaultKeyName}.`,
-    `Open ${meta.setupUrl}, choose Connect workload -> GitHub Actions (issuer "${GITHUB_ACTIONS_OIDC_ISSUER}", audience "${ANTHROPIC_WIF_DEFAULT_AUDIENCE}"), and trust ${claimsToTrust.join('; ')}.`,
+    `Fastest setup (with ant CLI): run hv_connections provider="anthropic" action="connect" to create the issuer, service account, and rule automatically using a short-lived org:admin OAuth token.`,
+    `Console option: open ${meta.setupUrl}, choose Connect workload -> GitHub Actions (issuer "${GITHUB_ACTIONS_OIDC_ISSUER}", audience "${ANTHROPIC_WIF_DEFAULT_AUDIENCE}"), and trust ${claimsToTrust.join('; ')}.`,
     `If the Anthropic wizard adds a default event_name == "push" condition, remove it so manual workflow_dispatch verification and non-push workflows can match.`,
     `Record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in secrets.ANTHROPIC_API_KEY with ownership="federated", provider="anthropic", and your githubActions target.`,
     `Note: remove any existing ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN secret in GitHub Actions because static keys override federation. Fallback: keep ownership="delegated" and supply a static API key via secretRefs.`,

@@ -146,7 +146,19 @@ Do not assume they should be invited to the provider or granted wider access.
 
 For OpenAI and Anthropic OIDC:
 
-1. Give the user the direct vendor setup page and the exact issuer, audience,
+0. **One-click automatic setup (GitHub Actions and Google Cloud Run):**
+   - Run `hv_connections provider="openai" action="connect" project="<name>"`
+     (pass `environment="<env>"` for a bootstrapped Cloud Run environment) to
+     open a one-time local `127.0.0.1` page that takes a temporary OpenAI
+     Organization Admin key in memory (never saved to disk), creates the OIDC
+     provider, keyless project service account (immediately deleting its initial
+     static API key), and federation rule, and returns the exact non-secret
+     `specPatch` ready for `hv_spec`.
+   - Run `hv_connections provider="anthropic" action="connect" project="<name>"`
+     for the same automatic setup on Anthropic using a short-lived `org:admin`
+     OAuth token (`ant auth login --profile admin --admin && ant auth print-credentials --profile admin --access-token`; Anthropic rejects Admin API keys on federation endpoints), or fall back to the Console wizard below.
+
+1. Or, for manual setup (including AWS and Azure), give the user the direct vendor setup page and the exact issuer, audience,
    and identity claims returned by the plan:
    - OpenAI: `https://platform.openai.com/settings/organization/security/workload-identity-provider`
    - Anthropic: `https://platform.claude.com/keys/workload-identity`
