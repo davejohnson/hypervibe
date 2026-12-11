@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Run } from '../../domain/entities/run.entity.js';
-import { makePlanReport, reportSiteHostname, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
+import { displayCloudTarget, makePlanReport, reportSiteHostname, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
 import { getDb } from '../db/sqlite.adapter.js';
 import { ProjectRepository } from '../db/repositories/project.repository.js';
 import { savedWorkflowReviewActions } from './saved-workflow-review.js';
@@ -51,6 +51,12 @@ function savedTarget(engine: Record<string, unknown> | undefined): { target?: st
       resourceGroup: optionalString(azure?.resourceGroup ?? engine?.resourceGroup), tenantId: optionalString(azure?.tenantId) } };
   }
   return { target };
+}
+
+/** The cloud account a saved plan changes, named exactly as its review page names it. */
+export function savedPlanCloudTarget(run: Pick<Run, 'plan'>): ReportCloudTarget | undefined {
+  const target = savedTarget((run.plan as Record<string, unknown>).engine as Record<string, unknown> | undefined).cloudTarget;
+  return target && displayCloudTarget(target);
 }
 
 function reviewedEnvironment(db: Database.Database, projectId: string, revision: unknown, environment: unknown):

@@ -1002,11 +1002,27 @@ function formatWarningForDisplay(warning: string): string {
     .replace(/^DNS changes use the saved OpenTofu (plans?)\./, 'DNS changes use the saved $1.');
 }
 
+/** Names the cloud account a plan or apply changes, so it is visible in the harness before approval. */
+function cloudTargetLine(value: unknown): string | undefined {
+  const target = record(value);
+  const named = (label: string, id: unknown, extra?: unknown) => stringValue(id)
+    && [`Target: ${label} ${stringValue(id)}`, stringValue(extra)].filter(Boolean).join(' · ');
+  switch (target?.provider) {
+    case 'gcp': return named('Google Cloud project', target.projectId) || undefined;
+    case 'aws': return named('AWS account', target.accountId, target.region) || undefined;
+    case 'azure': return named('Azure subscription', target.subscriptionId,
+      stringValue(target.resourceGroup) && `resource group ${stringValue(target.resourceGroup)}`) || undefined;
+    default: return undefined;
+  }
+}
+
 function renderPresentation(presentation: CommandPresentation, envelope: CommandEnvelope): string {
   const lines = [formatHypervibeHeader(presentation.icon, presentation.title)];
   if (presentation.context) lines.push(presentation.context);
-  if (presentation.summary) lines.push('', presentation.summary);
   const review = record(envelope.data) ?? record(envelope.error?.details);
+  const target = cloudTargetLine(review?.cloudTarget);
+  if (target) lines.push(target);
+  if (presentation.summary) lines.push('', presentation.summary);
   const reviewUrl = stringValue(review?.reviewUrl);
   const reportPath = stringValue(review?.htmlPath) ?? stringValue(record(review?.grants)?.htmlPath);
   if (reviewUrl) lines.push('', stringValue(review?.reviewStatus) ?? 'Open review', reviewUrl);
@@ -1040,6 +1056,12 @@ export function formatCommandResult(commandId: string, envelope: CommandEnvelope
       publicFields.grants = rest;
     }
     envelope = envelope.ok ? { ...envelope, data: publicFields } : { ...envelope, error: { ...envelope.error!, details: publicFields } };
+  }
+  // The target has its own line above the summary; keep it out of the generic detail rows.
+  const shown = record(envelope.data);
+  if (envelope.ok && shown?.cloudTarget) {
+    const { cloudTarget: _target, ...rest } = shown;
+    envelope = { ...envelope, data: rest };
   }
   if (!envelope.ok) {
     const text = renderPresentation(errorPresentation(commandId, envelope), original);

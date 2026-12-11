@@ -11,6 +11,20 @@ describe('command presentation', () => {
     expect(text.indexOf(htmlPath)).toBeLessThan(text.indexOf('database:shared'));
     expect(text.split(htmlPath)).toHaveLength(2);
   });
+  it('names the cloud account a plan or apply changes, once, above the summary', () => {
+    const plan = (cloudTarget?: object) => formatCommandResult('hv_plan', commandSuccess({ environment: 'production', cloudTarget,
+      actions: [{ id: 'database:shared', type: 'create', resource: { provider: 'aws' } }] }));
+    const gcp = plan({ provider: 'gcp', projectId: 'hv-example-prod' });
+    expect(gcp).toContain('Target: Google Cloud project hv-example-prod');
+    expect(gcp.indexOf('hv-example-prod')).toBeLessThan(gcp.indexOf('database:shared'));
+    expect(gcp.split('hv-example-prod')).toHaveLength(2);
+    expect(plan({ provider: 'aws', accountId: '123456789012', region: 'us-west-2' })).toContain('Target: AWS account 123456789012 · us-west-2');
+    expect(plan({ provider: 'azure', subscriptionId: '11111111-2222-3333-4444-555555555555', resourceGroup: 'rg-example' }))
+      .toContain('Target: Azure subscription 11111111-2222-3333-4444-555555555555 · resource group rg-example');
+    expect(plan()).not.toContain('Target:');
+    expect(formatCommandResult('hv_apply', commandSuccess({ applied: true, environment: 'production', receipts: [],
+      cloudTarget: { provider: 'gcp', projectId: 'hv-example-prod' } }))).toContain('Target: Google Cloud project hv-example-prod');
+  });
   it('keeps complete release failures and their log links readable', () => {
     const message = 'The selected private repository could not be read with the connected GitHub account. Connect repository read access before retrying the deployment.';
     const logsUrl = 'https://console.cloud.google.com/cloud-build/builds/long-build-identifier?project=example';
