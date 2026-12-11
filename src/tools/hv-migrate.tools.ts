@@ -46,9 +46,8 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         if (Object.values(options).some(value => value !== undefined)) return commandError('VALIDATION', 'Read retirement status separately from migration options and approvals.');
         return commandSuccess(await retirementStatus(ctx, ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true }), from, to));
       }
-      const { backupReviewId, ...migration } = options;
-      const { cutover, confirmCutover, refreshData, verifyOnly, browserAccess, gcpSetupPlanId, approveAccess, billingAccountName } = migration;
-      if (cutover && backupReviewId && (confirmCutover || migration.planId || migration.confirmActions)) {
+      const { backupReviewId, cutover, confirmCutover, refreshData, verifyOnly, browserAccess, gcpSetupPlanId, approveAccess, billingAccountName } = options;
+      if (cutover && backupReviewId && (confirmCutover || options.planId || options.confirmActions)) {
         return commandError('VALIDATION', 'The earlier approval required backup coverage. Review the current cutover with cutover=true alone, then confirm the displayed steps.');
       }
       if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
@@ -60,7 +59,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       const specResult = store.getForInspection(project);
       if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
       const { warnings = [], ...result } = await migrateEnvironment(ctx, {
-        ...migration, project, from, to, sourceDirectory: localRepositoryFor(project, specResult.source),
+        ...options, project, from, to, sourceDirectory: localRepositoryFor(project, specResult.source),
       });
       let resultRunId: string | undefined;
       if (verifyOnly && (result.status === 'verified' || result.status === 'differs' || result.status === 'blocked')) {
@@ -73,7 +72,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       switch (result.status) {
         case 'needs_setup_approval':
           return commandSuccess(result, ask(`${result.message} After approval, call hv_migrate with ${JSON.stringify({
-            project: project.name, from, to, region: migration.region, domain: migration.domain, gcpProjectId: migration.gcpProjectId,
+            project: project.name, from, to, region: options.region, domain: options.domain, gcpProjectId: options.gcpProjectId,
             refreshData, confirmSetup: result.confirmSetup,
           })}.`));
         case 'needs_release_approval':

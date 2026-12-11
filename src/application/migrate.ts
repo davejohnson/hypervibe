@@ -242,7 +242,7 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
  * read them on the next infrastructure apply.
  */
 async function migrateSettingsOnly(ctx: CommandContext, params: {
-  project: Project; from: string; to: string; importSecrets?: boolean; copyData?: boolean; cutover?: boolean;
+  project: Project; from: string; to: string; importSecrets?: boolean;
   spec: ProjectSpec; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment;
 }): Promise<MigrateResult> {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
@@ -282,6 +282,7 @@ interface MigrateParams {
   project: Project;
   from: string;
   to: string;
+  backupReviewId?: string;
   gcpProjectId?: string;
   region?: string;
   domain?: string;
@@ -379,6 +380,7 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
 }
 
 type MigrationRunParams = MigrateParams & { warnings: string[] };
+const settingsOnlyInputs = new Set(['project', 'from', 'to', 'sourceDirectory', 'warnings', 'importSecrets']);
 
 async function runMigration(ctx: CommandContext, params: MigrationRunParams, lease: MigrationTargetLease,
   suppliedPlan = params.planId ? new ConvergeExecutor().loadPlan(params.planId) : undefined,
@@ -398,10 +400,8 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if (declaredTarget && !migrationMode) {
     return { status: 'blocked', message: `Migration into ${params.to} is unavailable for its hosting provider (${declaredTarget.hosting.provider}).` };
   }
-  if (migrationMode === 'settings' && (params.copyData || params.refreshData || params.cutover || params.confirmCutover
-    || params.planId || params.confirmActions || params.confirmSetup || params.confirmRelease
-    || params.approveAccess?.length || params.browserAccess || params.billingAccountName || params.gcpSetupPlanId
-    || params.gcpProjectId || params.region || params.domain)) {
+  if (migrationMode === 'settings' && Object.entries(params).some(([key, value]) =>
+    !settingsOnlyInputs.has(key) && value !== undefined && value !== false)) {
     return { status: 'blocked', message: `Migration into ${params.to} supports runtime settings only. Review the settings transfer separately.` };
   }
   // Reading a source, the direct copy and the comparison identify a database by its server; two databases on one server look the same to them.

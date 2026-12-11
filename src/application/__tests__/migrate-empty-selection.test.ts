@@ -84,7 +84,8 @@ describe('hv_migrate empty selections', () => {
   });
 
   it.each([{ copyData: true }, { refreshData: true }, { cutover: true }, { confirmCutover: true },
-    { approveAccess: ['gcp-setup'] }, { confirmActions: ['reviewed-change'] }])(
+    { approveAccess: ['gcp-setup'] }, { approveAccess: [] }, { confirmActions: ['reviewed-change'] },
+    { backupReviewId: 'earlier-review' }])(
     'refuses %j on a settings-only destination before importing secrets', async options => {
       const f = fixture('aws');
       const checkRoute = vi.spyOn(cutover, 'protectForwardingTarget');
