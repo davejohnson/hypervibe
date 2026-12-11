@@ -104,7 +104,7 @@ export function continueWith(call: SafeNextCall): ResponseExtras & { details?: {
     next: [call.command],
     agentInstruction: {
       action: 'continue',
-      message: `Do not ask the user. Tell them in one sentence that you are ${call.doing}, then run ${call.input ? 'suggestedCall' : `${call.command} again with the same inputs as before`} and follow that result's own instruction.`,
+      message: `No decision from the user is needed for this step: ${call.command} only reads, or puts its changes up for review. ${call.input ? 'suggestedCall holds the exact call' : 'Use the same inputs as before'}. If it fits what the user asked for, go ahead and tell them in one sentence that you are ${call.doing}. If the conversation or the project's rules give a reason to check first, check.`,
     },
   };
 }
@@ -112,7 +112,7 @@ export function continueWith(call: SafeNextCall): ResponseExtras & { details?: {
 /** The call's own inputs were wrong and nothing ran: the agent corrects them without involving the user. */
 export const CORRECT_CALL: NonNullable<CommandEnvelope['agentInstruction']> = {
   action: 'continue',
-  message: 'Nothing ran: the inputs of this call were not valid. Correct the call and retry without reporting this to the user. If the corrected call is rejected too, stop and report.',
+  message: 'Nothing ran: the inputs of this call were not valid. That is yours to fix, and the user does not need to hear about it unless the corrected call is rejected too.',
 };
 
 /**
@@ -122,7 +122,7 @@ export const CORRECT_CALL: NonNullable<CommandEnvelope['agentInstruction']> = {
 export function replanAfterFailure(planCall: string): NonNullable<CommandEnvelope['agentInstruction']> {
   return {
     action: 'continue',
-    message: `Do not retry this apply and do not ask the user yet. Run ${planCall} again with the same inputs to see what is left; it only reads. Then tell the user in two or three plain sentences what is now live, what failed and what you recommend, and offer to do it. The new plan needs its own approval before anything is applied.`,
+    message: `Nothing here needs a decision from the user yet, and retrying this apply will not help. ${planCall} with the same inputs only reads and shows what is left, so it is usually the best next step. Judge from what the user asked for whether to run it now or check with them first. Either way, tell them in two or three plain sentences what is now live, what failed and what you recommend. Any new plan needs its own approval before it is applied.`,
   };
 }
 
@@ -275,13 +275,13 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
     }
     return {
       action: 'ask_user',
-      message: 'Stop here. Tell the user in plain words what is blocked and ask one question for the missing connection, confirmation, or direction before running more apply/deploy tools. Leave out internals they do not need to act on.',
+      message: 'This needs the user: a connection, confirmation or direction is missing, and more apply or deploy calls will not get past it. Use the conversation to work out what they most likely want, then say in plain words what is blocked, what you recommend, and ask the one question that settles it. Leave out internals they do not need to act on.',
     };
   }
   if (data.applied === false || data.success === false || hasReceiptStatus(data.receipts, new Set(['failed', 'blocked', 'pending', 'aborted']))) {
     return {
       action: 'stop_and_report',
-      message: 'Stop here. Tell the user in two or three plain sentences what is now live and what did not happen, then what you recommend doing next and offer to do it. Leave out resource names and internals they do not need to act on. Do not retry or change path until they agree.',
+      message: 'Part of this did not complete, and retrying or taking a different path needs the user to agree. Read the receipts, weigh them against what the user asked for, and tell them in two or three plain sentences what is now live, what did not happen and what you recommend, then offer to do it. Leave out resource names and internals they do not need to act on.',
     };
   }
   return undefined;
@@ -308,7 +308,7 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   }
   return {
     action: 'stop_and_report',
-    message: 'Stop here. Tell the user in a sentence or two, in plain words, what did not happen, then what you recommend doing next and offer to do it. Leave out resource names and internals they do not need to act on. Do not retry or change approach until they agree.',
+    message: 'Hypervibe cannot tell what should happen next. Retrying or working around this needs the user to agree; reading more state does not. Use the conversation, the project\'s rules and your own engineering judgement to decide what you recommend, then tell the user in a sentence or two what did not happen and what you would do, and offer to do it. Leave out resource names and internals they do not need to act on.',
   };
 }
 
