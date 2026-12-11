@@ -49,6 +49,7 @@ describe('environment maintenance spec', () => {
 
   it.each([
     { provider: 'cloudflare', zone: { id: 'cf-zone', name: 'example.com', accountId: 'cf-account' }, policy: { proxy: 'off' } },
+    { provider: 'cloudflare', zone: { id: 'cf-zone', name: 'example.com', accountId: 'cf-account' } },
     { provider: 'aws', zone: { id: 'Z123456', name: 'example.com', accountId: '123456789012' }, policy: { proxy: 'on' } },
   ])('rejects traffic switching through an explicit DNS policy without supported Cloudflare proxying', dns => {
     const input = project({ enabled: true, mode: 'application', page: 'off' });
@@ -58,10 +59,9 @@ describe('environment maintenance spec', () => {
   });
 
   it.each([
-    { dns: { provider: 'cloudflare', zone: { id: 'cf-zone', name: 'example.com', accountId: 'cf-account' } } },
     { dns: { provider: 'cloudflare', zone: { id: 'cf-zone', name: 'example.com', accountId: 'cf-account' }, policy: { proxy: 'on' } } },
     { dns: { provider: 'cloudflare', zone: { id: 'cf-zone', name: 'example.com', accountId: 'cf-account' } }, domainProxy: true },
-  ])('accepts traffic switching with default or explicit Cloudflare proxy intent', desired => {
+  ])('accepts traffic switching with explicit Cloudflare proxy intent', desired => {
     const input = project({ enabled: true, mode: 'application', page: 'off' });
     Object.assign(input.environments.production, { domainTarget: { environment: 'next', service: 'web' }, ...desired });
     Object.assign(input.environments, { next: { hosting: { provider: 'cloudrun' }, services: { web: {} } } });

@@ -154,5 +154,25 @@ describe('Cloudflare managed web domain proxy defaults and drift checks (#1222)'
     });
     const noDrift = await observeCloudflareWebDomainDrift({ environmentSpec: optedOut, environment: boundEnv });
     expect(noDrift.warnings).toEqual([]);
+
+    // Healthy DNS-only AWS/Azure domain without explicit proxy-on or recorded proxied: true does NOT warn.
+    const dnsOnlyAws = environmentSpecSchema.parse({
+      hosting: { provider: 'aws', region: 'us-east-1' },
+      domain: 'app.example.com',
+      dns: cloudflareDns,
+    });
+    expect((await observeCloudflareWebDomainDrift({ environmentSpec: dnsOnlyAws })).warnings).toEqual([]);
+
+    // Honors dns.connectionScope and dns.zone scope, and never throws when credential decryption fails.
+    const scopedSpec = environmentSpecSchema.parse({
+      hosting: { provider: 'aws', region: 'us-east-1' },
+      domain: 'app.example.com',
+      dns: { ...cloudflareDns, connectionScope: 'org/repo', policy: { proxy: 'on' } },
+    });
+    const getAdapterSpy = vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockImplementation(() => {
+      throw new Error('corrupt key');
+    });
+    expect((await observeCloudflareWebDomainDrift({ environmentSpec: scopedSpec })).warnings).toEqual([]);
+    expect(getAdapterSpy).toHaveBeenCalledWith('org/repo');
   });
 });

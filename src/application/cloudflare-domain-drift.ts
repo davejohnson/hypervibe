@@ -43,66 +43,82 @@ function hasCloudflareDnsBinding(environment: Environment | null | undefined): b
   return false;
 }
 
-function managedCloudflareProxyHostnames(
+interface CloudflareDriftTarget {
+  hostname: string;
+  connectionScope?: string;
+  zoneScope?: { zoneId: string; zoneName?: string; accountId?: string };
+}
+
+function managedCloudflareProxyTargets(
   envSpec: EnvironmentSpec,
   environment?: Environment | null
-): string[] {
-  const hostnames = new Set<string>();
-  const add = (host: string) => hostnames.add(host.trim().toLowerCase().replace(/\.$/, ''));
+): CloudflareDriftTarget[] {
+  const targets = new Map<string, CloudflareDriftTarget>();
+  const add = (host: string, dns?: EnvironmentSpec['dns']) => {
+    const normalized = host.trim().toLowerCase().replace(/\.$/, '');
+    targets.set(normalized, {
+      hostname: normalized,
+      ...(dns?.connectionScope ? { connectionScope: dns.connectionScope } : {}),
+      ...(dns?.provider === 'cloudflare' && dns.zone?.id
+        ? { zoneScope: { zoneId: dns.zone.id, zoneName: dns.zone.name, accountId: dns.zone.accountId } }
+        : {}),
+    });
+  };
 
   if (envSpec.edgeDomain?.hostname) {
-    add(envSpec.edgeDomain.hostname);
+    add(envSpec.edgeDomain.hostname, envSpec.dns);
   }
 
   if (envSpec.domain) {
     const explicitlyOff = envSpec.dns?.policy?.proxy === 'off' || envSpec.domainProxy === false;
+    const explicitlyOn = envSpec.dns?.policy?.proxy === 'on' || envSpec.domainProxy === true;
     const recordedProxied = recordedProxiedForDomain(environment, envSpec.domain);
     const usesCloudflare = envSpec.dns?.provider === 'cloudflare' || hasCloudflareDnsBinding(environment);
-    const isDirectGoogleOrigin = envSpec.hosting.provider === 'cloudrun'
-      && !envSpec.edgeDomain
-      && envSpec.dns?.policy?.proxy !== 'on'
-      && envSpec.domainProxy !== true
-      && recordedProxied !== true;
+    // Only warn when proxying is explicitly enabled, recorded as proxied in bindings,
+    // or a new Railway domain using Cloudflare's default proxy posture. Never warn on
+    // healthy DNS-only AWS/Azure/Cloud Run routes or existing gray-cloud domains.
+    const expectsProxied = explicitlyOn
+      || recordedProxied === true
+      || (envSpec.hosting.provider === 'railway' && recordedProxied !== false);
 
-    if (usesCloudflare && !explicitlyOff && !isDirectGoogleOrigin) {
-      add(envSpec.domain);
+    if (usesCloudflare && !explicitlyOff && expectsProxied) {
+      add(envSpec.domain, envSpec.dns);
     }
   }
 
   for (const extra of envSpec.domains ?? []) {
-    const explicitlyOff = extra.dns?.policy?.proxy === 'off';
-    const isDirectGoogleOrigin = envSpec.hosting.provider === 'cloudrun' && extra.dns?.policy?.proxy !== 'on';
-    if (extra.dns?.provider === 'cloudflare' && !explicitlyOff && !isDirectGoogleOrigin) {
-      add(extra.domain);
+    const recordedProxied = recordedProxiedForDomain(environment, extra.domain);
+    if (extra.dns?.provider === 'cloudflare' && (extra.dns.policy?.proxy === 'on' || recordedProxied === true)) {
+      add(extra.domain, extra.dns);
     }
   }
 
-  return [...hostnames];
+  return [...targets.values()];
 }
 
 /**
  * Read-only Cloudflare proxy and SSL/TLS drift check for hv_status and hv_plan (#1222).
- * Surfaces actionable warnings when a managed Cloudflare web domain is live as DNS-only
- * (proxied: false) or its zone SSL/TLS encryption mode is "flexible" or "off".
+ * Surfaces actionable warnings when a managed Cloudflare web domain expecting proxy
+ * is live as DNS-only (proxied: false) or its zone SSL/TLS encryption mode is "flexible" or "off".
  */
 export async function observeCloudflareWebDomainDrift(params: {
   environmentSpec: EnvironmentSpec;
   environment?: Environment | null;
 }): Promise<CloudflareDomainDriftResult> {
-  const hostnames = managedCloudflareProxyHostnames(params.environmentSpec, params.environment);
-  if (hostnames.length === 0) return { warnings: [], checks: [] };
+  const targets = managedCloudflareProxyTargets(params.environmentSpec, params.environment);
+  if (targets.length === 0) return { warnings: [], checks: [] };
 
   const warnings: string[] = [];
   const checks: CloudflareDomainDriftCheck[] = [];
   const warnedSslZones = new Set<string>();
 
-  for (const hostname of hostnames) {
-    const cloudflare = getCloudflareAdapter(hostname);
-    if ('error' in cloudflare || typeof cloudflare.adapter.inspectWebDomainProxyAndSsl !== 'function') {
-      continue;
-    }
+  for (const target of targets) {
     try {
-      const observed = await cloudflare.adapter.inspectWebDomainProxyAndSsl(hostname);
+      const cloudflare = getCloudflareAdapter(target.connectionScope ?? target.hostname);
+      if ('error' in cloudflare || typeof cloudflare.adapter.inspectWebDomainProxyAndSsl !== 'function') {
+        continue;
+      }
+      const observed = await cloudflare.adapter.inspectWebDomainProxyAndSsl(target.hostname, target.zoneScope);
       checks.push({
         hostname: observed.hostname,
         zoneName: observed.zoneName,
@@ -113,7 +129,7 @@ export async function observeCloudflareWebDomainDrift(params: {
       });
 
       if (observed.proxied === false) {
-        const recordedProxied = recordedProxiedForDomain(params.environment, hostname);
+        const recordedProxied = recordedProxiedForDomain(params.environment, target.hostname);
         const mismatchNote = recordedProxied === true
           ? ' (even though local bindings record proxied: true)'
           : '';
@@ -129,7 +145,7 @@ export async function observeCloudflareWebDomainDrift(params: {
         );
       }
     } catch {
-      // Read-only drift check must not crash hv_status or hv_plan when Cloudflare API is unreachable.
+      // Read-only drift check must not crash hv_status or hv_plan when Cloudflare credentials are unreadable or API is unreachable.
     }
   }
 

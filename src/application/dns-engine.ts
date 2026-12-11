@@ -556,22 +556,24 @@ export async function prepareDnsEnginePlan(input: DnsPlanInput, deps: DnsEngineD
         ?? (authoritativeCaa && certificateIssuerProblem(authoritativeCaa, input.requiredCertificateIssuer));
       if (problem) return blocked(problem);
     }
+    const proxySupported = (effective.hosting.provider !== 'cloudrun' || input.handoff?.stage === 'restore-worker' && input.owner === 'edge-domain')
+      && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner))
+      && identity.provider === 'cloudflare';
+    const hasExistingTrafficRecord = previous.some(entry => entry.intent.purpose === 'traffic') || Object.keys(trafficBefore).length > 0;
     const policy = resolveDnsPolicy({ environmentSpec: suggestedDns ? { ...effective, dns: suggestedDns } : effective, existingIdentity: saved?.zone,
       securityObservation: { dnssec: zone.value.dnssec, dnssecValidation: publicSecurity?.dnssec,
         caa: publicSecurity?.caa.status === 'unrestricted' ? { state: 'known', issuers: [] }
           : publicSecurity?.caa.status === 'restricted' && publicSecurity.caa.issuers ? { state: 'known', issuers: publicSecurity.caa.issuers } : { state: 'unknown' },
         ...(proxyValues.size === 1 ? { proxy: [...proxyValues][0] }
-          : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false } : {}) },
-      capabilities: { proxy: (effective.hosting.provider !== 'cloudrun' || input.handoff?.stage === 'restore-worker' && input.owner === 'edge-domain') && !(['aws', 'azure'].includes(effective.hosting.provider) && extraOwner(input.owner)) && identity.provider === 'cloudflare' },
+          : desired.length && desired.every(record => record.purpose === 'verification') ? { proxy: false }
+          : identity.provider === 'cloudflare' && !hasExistingTrafficRecord ? { proxy: proxySupported } : {}) },
+      capabilities: { proxy: proxySupported },
     });
     if (!input.remove && policy.state !== 'ready') return blocked(policy.blockers.map(item => item.reason).join(' '));
     if (!input.remove && publicSecurity?.caa.status === 'issuance_denied') return blocked('Effective CAA policy denies certificate issuance. Preserve it and review the issuer policy before attaching the domain.');
     for (const record of records) if (identity.provider === 'cloudflare' && trafficTypes.includes(record.type)) {
       if (unchangedAddresses.has(dnsRecordAddress(identity, record))) continue;
-      const nonHttpRecord = record.purpose === 'verification'
-        || record.key.includes(':integration_')
-        || record.key.startsWith('sendgrid-');
-      record.proxied = !nonHttpRecord && policy.policy?.proxy === 'on';
+      record.proxied = record.purpose !== 'verification' && policy.policy?.proxy === 'on';
       if (record.proxied) record.ttl = 1;
     }
     const retired: DnsRecordIntent[] = [];

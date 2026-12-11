@@ -401,7 +401,8 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
   }
 
   async inspectWebDomainProxyAndSsl(
-    hostname: string
+    hostname: string,
+    zoneScope?: { zoneId: string; zoneName?: string; accountId?: string }
   ): Promise<{
     hostname: string;
     zoneId: string;
@@ -414,7 +415,13 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown';
   }> {
     const normalizedHost = normalizedEdgeHostname(hostname);
-    const scope = await this.resolveZoneScope(normalizedHost);
+    const scope = zoneScope?.zoneId
+      ? {
+          zoneId: zoneScope.zoneId,
+          zoneName: zoneScope.zoneName ?? normalizedHost,
+          accountId: zoneScope.accountId ?? 'dash',
+        }
+      : await this.resolveZoneScope(normalizedHost);
     const zoneName = scope.zoneName ?? normalizedHost;
     const dnsUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/dns/records`;
     const sslUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/ssl-tls`;
