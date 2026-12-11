@@ -151,7 +151,7 @@ describe('replies the agent can act on without the user', () => {
     try {
       const result = await client.call('hv_apply', { project: project.name, planId: 'missing-plan' });
       expect(result).toMatchObject({ ok: false, next: ['hv_plan'],
-        agentInstruction: { action: 'continue', message: expect.stringContaining('run hv_plan again with the same inputs as before') } });
+        agentInstruction: { action: 'continue', message: expect.stringContaining('hv_plan only reads') } });
     } finally { await client.close(); }
   });
 
@@ -167,7 +167,7 @@ describe('replies the agent can act on without the user', () => {
     try {
       const result = await client.call('hv_apply', { project: project.name, planId: 'plan-1' });
       expect(result).toMatchObject({ ok: true, data: { applied: false }, agentInstruction: { action } });
-      if (action === 'continue') expect(result.agentInstruction.message).toMatch(/Do not retry this apply.*hv_plan again with the same inputs.*what you recommend/s);
+      if (action === 'continue') expect(result.agentInstruction.message).toMatch(/retrying this apply will not help.*hv_plan with the same inputs only reads.*Judge from what the user asked.*what you recommend/s);
     } finally { await client.close(); }
   });
 

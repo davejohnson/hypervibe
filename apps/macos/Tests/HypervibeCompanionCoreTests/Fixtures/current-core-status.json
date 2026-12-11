@@ -306,7 +306,7 @@
     },
     "agentInstruction": {
       "action": "stop_and_report",
-      "message": "Stop here. Tell the user in a sentence or two, in plain words, what did not happen, then what you recommend doing next and offer to do it. Leave out resource names and internals they do not need to act on. Do not retry or change approach until they agree."
+      "message": "Hypervibe cannot tell what should happen next. Retrying or working around this needs the user to agree; reading more state does not. Use the conversation, the project's rules and your own engineering judgement to decide what you recommend, then tell the user in a sentence or two what did not happen and what you would do, and offer to do it. Leave out resource names and internals they do not need to act on."
     },
     "hint": "Synthetic planned provider for interface compatibility. Ready lifecycle providers: railway. You may still connect the provider and use hv_inspect for read-only forensics."
   }
