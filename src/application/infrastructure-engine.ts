@@ -88,7 +88,7 @@ const execFileAsync = promisify(execFile);
 import { applyDatabaseAliasImports, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
-import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore } from './engine-secrets.js';
+import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore, type SecretStoreBlocked } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
 import { ConvergeExecutor, type ActionResult, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
@@ -614,7 +614,7 @@ export function recordSecretVersionMetadata(gcpProjectId: string, secretId: stri
 }
 
 /** Google Secret Manager as an environment's secret store. */
-export async function gcpSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
+export async function gcpSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked> {
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return context;
   const labels = { 'managed-by': 'hypervibe', 'hv-environment': labelValue(context.environment.id), 'hv-imported': 'true' };
@@ -622,7 +622,8 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
     const secretId = engineSecretId(environmentName, key);
     const observed = await observeSecret(await context.adapter.engineAccessToken(), context.gcpProjectId, secretId);
     if (observed.state === 'unknown') return { unknown: observed.reason };
-    if (observed.state === 'absent') return { unknown: `Secret container ${secretId} is absent. Run hv_plan and apply its OpenTofu container action first, or continue with hv_launch.` };
+    if (observed.state === 'absent') return { unknown: `${environmentName} has nowhere to save ${key} yet. A plan creates it.`,
+      nextCall: { command: 'hv_plan', input: { project: project.name, env: environmentName, scope: 'infrastructure' }, doing: `preparing ${environmentName} to hold these values` } };
     const ownership = observed.value.containerLabels ?? observed.value.labels;
     if (ownership['managed-by'] !== 'hypervibe' || ownership['hv-environment'] !== labels['hv-environment']) {
       return { unknown: `Secret ${secretId} is not owned by this Hypervibe environment.` };
@@ -639,7 +640,7 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
   if (conflict) return { blocked: conflict };
   for (const key of outside) {
     const observed = await observe(key);
-    if (typeof observed === 'object') return { blocked: observed.unknown };
+    if (typeof observed === 'object') return { blocked: observed.unknown, ...(observed.nextCall && { nextCall: observed.nextCall }) };
   }
   return {
     name: 'Google Secret Manager', observe,

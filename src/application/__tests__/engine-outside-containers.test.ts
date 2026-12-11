@@ -18,6 +18,10 @@ import { launchEnvironment } from '../launch.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
+import { CommandRegistry } from '../commands.js';
+import { createToolContext } from '../context.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { registerHvSecretsTools } from '../../tools/hv-secrets.tools.js';
 vi.mock('../../adapters/providers/gcp/gcp-image-repository.js', async (original) => ({ ...await original<typeof import('../../adapters/providers/gcp/gcp-image-repository.js')>(),
   observeImageRepository: async () => ({ state: 'present' as const }) }));
 
@@ -333,6 +337,29 @@ describe('outside keys under the engine container boundary', () => {
     const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
     expect(store).toHaveProperty('blocked');
     expect(f.fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
+  });
+
+  it('sends the agent straight to a plan, in plain words, when the keys have nowhere to be saved yet', async () => {
+    const f = fixture(); f.setState('absent');
+    f.ctx.repos.projects.update(f.project.id, { gitRemoteUrl: f.project.gitRemoteUrl });
+    new SpecStore().replace(f.project, f.spec);
+    const registry = new CommandRegistry();
+    registerHvSecretsTools(registry, createToolContext());
+    const result = await registry.execute('hv_secrets', { project: f.project.name, env: 'staging', action: 'collect' });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue', message: expect.stringContaining('Do not ask the user') }, next: ['hv_plan'],
+      error: { details: { suggestedCall: { command: 'hv_plan', input: { project: f.project.name, env: 'staging', scope: 'infrastructure' } } } } });
+    expect(JSON.stringify(result)).not.toMatch(/secret container|OpenTofu/i);
+    expect(JSON.stringify(result)).toContain('API_KEY');
+  });
+
+  it.each(['unknown', 'foreign'] as const)('still stops for the user when the secret store is %s', async (state) => {
+    const f = fixture(); f.setState(state);
+    f.ctx.repos.projects.update(f.project.id, { gitRemoteUrl: f.project.gitRemoteUrl });
+    new SpecStore().replace(f.project, f.spec);
+    const registry = new CommandRegistry();
+    registerHvSecretsTools(registry, createToolContext());
+    expect(await registry.execute('hv_secrets', { project: f.project.name, env: 'staging', action: 'collect' }))
+      .toMatchObject({ ok: false, agentInstruction: { action: 'stop_and_report' } });
   });
 
   it('collects only after ownership is verified and rechecks that boundary on observe', async () => {

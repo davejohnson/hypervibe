@@ -5,7 +5,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
-import { commandError, commandSuccess, HvError, wrapCommandHandler } from '../application/results.js';
+import { commandError, commandSuccess, continueWith, HvError, wrapCommandHandler } from '../application/results.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
 import {
@@ -152,7 +152,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         const result = await collectOutsideKeys(ctx, { project, spec: specResult.spec, environmentName: env, ...(imported ? { importedSecrets: imported } : {}),
           ...(requested.length ? { keys: requested } : {}), ...(purpose ? { purpose } : {}),
           ...(localRepositoryFor(project, specResult.source) ? { sourceDirectory: localRepositoryFor(project, specResult.source)! } : {}) });
-        if (result.status === 'blocked') return commandError('VALIDATION', result.message);
+        if (result.status === 'blocked') return commandError('VALIDATION', result.message, result.nextCall && continueWith(result.nextCall));
         if (result.status === 'collected') {
           return commandSuccess(result, { hint: result.keys.length
             ? `Saved ${result.keys.join(', ')}. Run hv_launch env="${env}" (or hv_plan scope="infrastructure" and hv_apply) to move its services onto them.`
