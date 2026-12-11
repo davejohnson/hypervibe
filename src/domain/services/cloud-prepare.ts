@@ -360,6 +360,7 @@ export type GcpBootstrapAddonId =
 
 export interface GcpBootstrapAddon {
   id: GcpBootstrapAddonId;
+  contributionId: string;
   label: string;
   apis: string[];
   deployRoles: string[];
@@ -370,7 +371,7 @@ export interface GcpBootstrapAddon {
 
 /**
  * Derive only the least-privilege GCP add-on APIs and IAM grants explicitly
- * declared in the project spec for the target GCP project (#1211).
+ * declared in the project spec for the target GCP environment/project (#1211).
  * Undeclared capabilities are strictly withheld.
  */
 export function declaredGcpBootstrapAddons(
@@ -379,31 +380,26 @@ export function declaredGcpBootstrapAddons(
   environmentProjectId?: string
 ): GcpBootstrapAddon[] {
   if (!spec) return [];
+  let envs: ProjectSpec['environments'][string][];
   if (environmentName !== undefined) {
     const targetEnv = spec.environments[environmentName];
     if (!targetEnv || targetEnv.hosting.provider !== 'cloudrun') return [];
+    envs = [targetEnv];
+  } else {
+    envs = Object.values(spec.environments).filter((env) => {
+      if (env.hosting.provider !== 'cloudrun') return false;
+      return environmentProjectId !== undefined
+        ? env.hosting.gcpProjectId === environmentProjectId
+        : !env.hosting.gcpProjectId;
+    });
   }
-  const entries = Object.entries(spec.environments).filter(([, env]) => {
-    if (env.hosting.provider !== 'cloudrun') return false;
-    if (environmentProjectId !== undefined) {
-      return env.hosting.gcpProjectId === environmentProjectId;
-    }
-    if (environmentName !== undefined) {
-      const targetEnv = spec.environments[environmentName]!;
-      if (targetEnv.hosting.gcpProjectId) {
-        return env.hosting.gcpProjectId === targetEnv.hosting.gcpProjectId;
-      }
-      return !env.hosting.gcpProjectId;
-    }
-    return !env.hosting.gcpProjectId;
-  });
-  const envs = entries.map(([, env]) => env);
   if (envs.length === 0) return [];
 
   const addons: GcpBootstrapAddon[] = [];
   if (envs.some((env) => Object.values(env.storage ?? {}).some((s) => s.provider === 'gcs'))) {
     addons.push({
       id: 'storage',
+      contributionId: 'prepare-gcs-lifecycle',
       label: 'Cloud Storage buckets (storage)',
       apis: [...GCS_PREPARE_ADDONS.lifecycle.requiredApis],
       deployRoles: [...GCS_PREPARE_ADDONS.lifecycle.requiredRoles],
@@ -414,6 +410,7 @@ export function declaredGcpBootstrapAddons(
   if (envs.some((env) => Object.values(env.storage ?? {}).some((s) => s.provider === 'gcs' && s.access === 's3'))) {
     addons.push({
       id: 'storage-s3',
+      contributionId: 'prepare-gcs-s3',
       label: 'S3-compatible storage credentials (storage-s3)',
       apis: [...GCS_PREPARE_ADDONS.s3.requiredApis],
       deployRoles: [...GCS_PREPARE_ADDONS.s3.requiredRoles],
@@ -424,6 +421,7 @@ export function declaredGcpBootstrapAddons(
   if (envs.some((env) => env.cache?.provider === 'memorystore')) {
     addons.push({
       id: 'cache',
+      contributionId: 'prepare-memorystore-lifecycle',
       label: 'Memorystore Redis cache (cache)',
       apis: [...MEMORYSTORE_PREPARE_ADDONS.lifecycle.requiredApis],
       deployRoles: [...MEMORYSTORE_PREPARE_ADDONS.lifecycle.requiredRoles],
@@ -434,6 +432,7 @@ export function declaredGcpBootstrapAddons(
   if (envs.some((env) => Object.keys(env.queues ?? {}).length > 0)) {
     addons.push({
       id: 'queues',
+      contributionId: 'prepare-queues',
       label: 'Pub/Sub queues (queues)',
       apis: [...QUEUE_PREPARE_ADDON.requiredApis],
       deployRoles: [...QUEUE_PREPARE_ADDON.requiredRoles],
@@ -444,6 +443,7 @@ export function declaredGcpBootstrapAddons(
   if (envs.some((env) => Object.values(env.services).some((s) => isQueueOnDemandWorker(s)))) {
     addons.push({
       id: 'worker-queue',
+      contributionId: 'prepare-worker-queue',
       label: 'On-demand worker wake queues (worker-queue)',
       apis: [...WORKER_QUEUE_PREPARE_ADDON.requiredApis],
       deployRoles: [...WORKER_QUEUE_PREPARE_ADDON.requiredRoles],
@@ -454,6 +454,7 @@ export function declaredGcpBootstrapAddons(
   if (envs.some((env) => Object.values(env.services).some((s) => Boolean(s.onDemand)))) {
     addons.push({
       id: 'workers',
+      contributionId: 'prepare-workers',
       label: 'On-demand scheduled workers (workers)',
       apis: [...WORKER_WAKE_PREPARE_ADDON.requiredApis],
       deployRoles: [...WORKER_WAKE_PREPARE_ADDON.requiredRoles],
@@ -464,6 +465,7 @@ export function declaredGcpBootstrapAddons(
   if (envs.some((env) => Boolean(env.spendWarning))) {
     addons.push({
       id: 'budgets',
+      contributionId: 'prepare-budgets',
       label: 'Spend warnings and budget alerts (budgets)',
       apis: [...BUDGET_APIS],
       deployRoles: [],
@@ -478,15 +480,24 @@ export function declaredGcpBootstrapAddons(
 /** Human-readable permission breakdown distinguishing base setup from each declared capability. */
 export function gcpBootstrapCapabilitySummaryLines(
   projectId: string,
-  addons: readonly GcpBootstrapAddon[]
+  addons: readonly GcpBootstrapAddon[],
+  options?: { useKeylessImpersonation?: boolean }
 ): string[] {
   if (addons.length === 0) return [];
   const profile = getCloudPrepareProfile('cloudrun')!;
   const excluded = new Set<string>([...CLOUD_RUN_RUNTIME_BASE_ROLES, ...CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES]);
-  const baseApis = [...new Set([...profile.requiredApis, 'storage.googleapis.com', 'iam.googleapis.com'])];
+  const baseApis = [
+    ...new Set([
+      ...profile.requiredApis,
+      'storage.googleapis.com',
+      'iam.googleapis.com',
+      ...(options?.useKeylessImpersonation ? ['iamcredentials.googleapis.com'] : []),
+    ]),
+  ];
   const baseDeployRoles = [...new Set([...profile.requiredRoles.filter((r) => !excluded.has(r)), ...CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES])];
+  const impersonationNote = options?.useKeylessImpersonation ? '; operator impersonation roles/iam.serviceAccountTokenCreator' : '';
   const lines = [
-    `Base setup (Cloud Run + Cloud SQL): APIs ${baseApis.join(', ')}; deploy roles ${baseDeployRoles.join(', ')}; runtime roles ${CLOUD_RUN_RUNTIME_BASE_ROLES.join(', ')}`,
+    `Base setup (Cloud Run + Cloud SQL): APIs ${baseApis.join(', ')}; deploy roles ${baseDeployRoles.join(', ')}; runtime roles ${CLOUD_RUN_RUNTIME_BASE_ROLES.join(', ')}${impersonationNote}`,
   ];
   for (const addon of addons) {
     const deployRoles = addon.budgetAccess

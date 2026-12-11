@@ -464,14 +464,14 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
     change: `Replace the revoked deployment key for ${LOCAL_USER} in AWS account ${account} and update its saved connections on this computer.` });
   const capabilityBreakdown = [
     'Base setup: ECS Fargate, Aurora/RDS, S3, SQS, CodeBuild, app permissions boundary (including outbound OIDC token ceiling), and local deploy identity',
-    ...(spendWarnings ? ['Declared capability — Spend warnings: AWS Organizations read and hv-budget-* budget alerts'] : []),
-    ...(customDomains ? ['Declared capability — Custom domains: CloudFront distributions and ACM certificates in us-east-1'] : []),
-    ...(params.repository ? ['Declared capability — GitHub Actions CI: keyless GitHub OIDC provider and deploy-role trust'] : []),
-    ...(runtimeObservation ? ['Declared capability — Runtime observation: CloudWatch logs and ECS task read ceiling'] : []),
+    ...(spendWarnings ? [`${params.spendWarnings ? 'Declared' : 'Retained'} capability — Spend warnings: AWS Organizations read and hv-budget-* budget alerts`] : []),
+    ...(customDomains ? [`${params.customDomains ? 'Declared' : 'Retained'} capability — Custom domains: CloudFront distributions and ACM certificates in us-east-1`] : []),
+    ...(params.repository ? ['Repository CI — GitHub Actions: keyless GitHub OIDC provider and deploy-role trust'] : []),
+    ...(runtimeObservation ? [`${params.runtimeObservation ? 'Declared' : 'Retained'} capability — Runtime observation: CloudWatch logs and ECS task read ceiling`] : []),
   ];
   return {
     ...(keys && { savedKeyReview: keys.digest }),
-    accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), ...(params.outboundWebIdentity ? { outboundWebIdentity: true } : {}), capabilityBreakdown, retiringRoles,
+    accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), capabilityBreakdown, retiringRoles,
     ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }

@@ -494,14 +494,19 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       status: 'blocked', message: String(setup.error ?? 'GCP setup failed.'), details: setup,
       next: setup.projectRecovery ? ['hv_connections'] : undefined,
     };
-    if (!setupApproved) return {
-      status: 'needs_access', accessId: 'gcp-setup',
-      access: 'Create the Google Cloud project prerequisites and attach the selected billing account through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.',
-      grants: setup,
-      ...(setup.requiresPlanId === true && typeof setup.planId === 'string' ? {
-        confirmationHint: `Review the remaining setup. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
-      } : {}),
-    };
+    if (!setupApproved) {
+      const addonSummary = bootstrapAddons.length > 0
+        ? ` plus initial permissions for declared capabilities (${bootstrapAddons.map((addon) => addon.label).join(', ')})`
+        : '';
+      return {
+        status: 'needs_access', accessId: 'gcp-setup',
+        access: `Create the Google Cloud project prerequisites, attach the selected billing account${addonSummary} through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.`,
+        grants: setup,
+        ...((setup.requiresPlanId === true || bootstrapAddons.length > 0) && typeof setup.planId === 'string' ? {
+          confirmationHint: `Review the setup plan. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
+        } : {}),
+      };
+    }
   }
 
   // A connected project can host several environments in different regions.

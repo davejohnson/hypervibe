@@ -378,10 +378,10 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   const capabilityBreakdown = [
     'Base setup: resource group, Key Vault, deploy app identity, and resource-group-scoped data/deployment roles',
     ...(target.monitoringResourceProviders ? ['Declared capability — Monitoring & spend warnings: Microsoft.Portal and Microsoft.Insights resource providers'] : []),
-    ...(withReader ? ['Declared capability — Scheduled bucket backups: Storage Blob Data Reader in ABAC role condition'] : []),
-    ...(ciRoleIds.length ? ['Declared capability — GitHub Actions CI: federated OIDC credentials and two fixed CI roles'] : []),
+    ...(withReader ? [`${target.bucketBackupReader ? 'Declared' : 'Retained'} capability — Scheduled bucket backups: Storage Blob Data Reader in ABAC role condition`] : []),
+    ...(ciRoleIds.length ? ['Repository CI — GitHub Actions: federated OIDC credentials and two fixed CI roles'] : []),
     ...(stateOperator ? ['Declared capability — Shared project state: private state resource group and operator identity'] : []),
-    ...(withObserver ? ['Declared capability — Runtime observation: Reader and Log Analytics Data Reader in ABAC condition'] : []),
+    ...(withObserver ? [`${target.runtimeObservation ? 'Declared' : 'Retained'} capability — Runtime observation: Reader and Log Analytics Data Reader in ABAC condition`] : []),
   ];
   return {
     ...(stateOperator && { stateOperator }),

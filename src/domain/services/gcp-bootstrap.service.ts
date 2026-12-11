@@ -2,7 +2,7 @@ import { invalidGoogleSignature } from '../errors/rejected-cloud-credential.js';
 import { isImpersonationDeniedError, parseImpersonationCredential } from './gcp-impersonation.js';
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
-import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
+import { buildGcpAddonContribution, buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
@@ -314,15 +314,17 @@ export async function runGcpBootstrap(
     const useKeylessImpersonation = Boolean(observation.operatorEmail)
       && observation.reusableCredential?.authMode !== 'key';
 
-    const resolvedAddons: readonly GcpBootstrapAddon[] = params.addons ?? (() => {
-      try {
-        const stored = new SpecStore().getForInspection(params.project);
-        return declaredGcpBootstrapAddons(stored?.spec, params.environment, params.environmentProjectId);
-      } catch {
-        return [];
-      }
-    })();
-    const capabilityBreakdown = gcpBootstrapCapabilitySummaryLines(projectId.value, resolvedAddons);
+    // Only bundle spec-declared add-ons on brand-new project bootstrap so reconnects and
+    // billing/state recoveries never alter previously approved contributions.
+    const isInitialBootstrap = !observation.project && !params.recoverProjectState;
+    const resolvedAddons: readonly GcpBootstrapAddon[] = !isInitialBootstrap
+      ? []
+      : params.addons ?? declaredGcpBootstrapAddons(
+          new SpecStore().getForInspection(params.project)?.spec,
+          params.environment,
+          params.environmentProjectId
+        );
+    const capabilityBreakdown = gcpBootstrapCapabilitySummaryLines(projectId.value, resolvedAddons, { useKeylessImpersonation });
 
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
@@ -341,10 +343,14 @@ export async function runGcpBootstrap(
       const configuration = buildGcpBootstrapConfiguration({ projectId: projectId.value, displayName,
         billingAccountName: params.billingAccountName.trim(), deployServiceAccountEmail: serviceAccountEmail,
         runtimeServiceAccountEmail, region: params.region,
-        ...(resolvedAddons.length > 0 ? { addons: resolvedAddons } : {}),
         ...(parent.orgId ? { orgId: parent.orgId } : {}),
         ...(parent.folderId ? { folderId: parent.folderId } : {}),
         ...(useKeylessImpersonation && observation.operatorEmail ? { operatorMember: `user:${observation.operatorEmail}` } : {}) });
+      const extraContributions = resolvedAddons.map((addon) => buildGcpAddonContribution(addon, {
+        projectId: projectId.value,
+        deployServiceAccountEmail: serviceAccountEmail,
+        runtimeServiceAccountEmail,
+      }));
       const projectNumber = observation.project?.name.match(/^projects\/([1-9][0-9]*)$/)?.[1];
       const observedProject = projectNumber && observation.project?.state === 'ACTIVE'
         && observation.billing?.name === `projects/${projectId.value}/billingInfo`
@@ -366,7 +372,9 @@ export async function runGcpBootstrap(
         ...(observedLinkedProject ? { observedLinkedProject } : {}),
         ...(params.recoverProjectState ? { recoverProjectState: params.recoverProjectState } : {}),
         ...(params.gcpSetupPlanId ? { gcpSetupPlanId: params.gcpSetupPlanId } : {}),
-        contribution: { id: 'bootstrap', configuration }, confirm: mode === 'confirm' });
+        contribution: { id: 'bootstrap', configuration },
+        ...(extraContributions.length > 0 ? { extraContributions } : {}),
+        confirm: mode === 'confirm' });
       setupReview = infrastructure;
       if (!infrastructure.success) {
         const recovery = infrastructure.projectRecovery;

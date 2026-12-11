@@ -20,7 +20,11 @@ an explicit blocker; they never select the removed handwritten lifecycle.
 - Project-shared state owns setup prerequisites: project/billing, APIs,
   service accounts, IAM, private build storage, image repositories and CI trust.
   Named contributions retain previously approved setup when another environment
-  adds access. One environment's teardown cannot remove shared resources.
+  adds access. Initial project bootstrap may bundle spec-declared add-ons (such
+  as storage, cache, queues, workers, or budgets) alongside base setup for one
+  reviewed approval, recording each bundled add-on under its own canonical
+  contribution ID so it remains independently inspectable and removable. One
+  environment's teardown cannot remove shared resources.
 - Hypervibe owns sign-in, short-lived tokens and credential values, image builds
   and releases, logs, health, SQL and object transfers. These operations verify
   existing infrastructure; they cannot create missing prerequisites.
