@@ -23,6 +23,7 @@ import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/servi
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { connectCloudflareInBrowser, connectProviderKeyInBrowser, keyPageProviders, pastedKeyRole } from '../application/local-connect-page.js';
+import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { parseSecretRef } from '../domain/ports/secretmanager.port.js';
@@ -532,9 +533,34 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandSuccess(result, { ...(access?.state === 'unknown' ? { warnings: [`GitHub is connected, but access to ${access.repository} could not be checked just now.`] } : {}),
           next: ['hv_launch', 'hv_plan'] });
       }
+      if (requestedAction === 'connect' && (provider === 'openai' || provider === 'anthropic')) {
+        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const outcome = await connectAiOidcForProject({
+          provider,
+          ...(contextProject ? { project: contextProject } : {}),
+          ...(environment ? { environment } : {}),
+          ...(scope ? { scope } : {}),
+          ...(purpose ? { purpose } : {}),
+        });
+        if (!outcome.ok) return commandError('VALIDATION', outcome.error, { next: ['hv_connections'] });
+        const result = outcome.result;
+        if (result.status === 'failed') return commandError('PROVIDER_ERROR', result.message, { next: ['hv_connections'] });
+        if (result.status === 'connected') {
+          return commandSuccess(result, {
+            hint: `Save specPatch.value under secrets.${result.specPatch.secretKey} with hv_spec, then run hv_plan and hv_apply to sync the non-secret OIDC variables.`,
+            next: ['hv_spec', 'hv_plan'],
+          });
+        }
+        const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
+        return commandSuccess(result, {
+          hint: `Tell the user a ${label} keyless OIDC setup page is open in their browser and give them the link in case it did not open. They paste their temporary credential there, never in chat or a file. Call action="connect" provider="${provider}" again after they finish.`,
+          agentInstruction: { action: 'ask_user', message: `Ask the user to finish the keyless ${label} OIDC setup in the browser tab that opened, then continue.` },
+          next: ['hv_connections'],
+        });
+      }
       if (requestedAction === 'connect') {
         if (provider !== 'cloudflare' || !scope?.trim()) {
-          return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
+          return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, provider="openai" or provider="anthropic" (one-click keyless OIDC setup), and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
         }
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
