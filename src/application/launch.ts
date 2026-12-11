@@ -61,7 +61,7 @@ import { generatedContainerDockerfile } from '../domain/services/generated-conta
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForVertexAi, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { declaredGcpBootstrapAddons, isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForVertexAi, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import {
@@ -465,7 +465,8 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
-    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project });
+    const bootstrapAddons = declaredGcpBootstrapAddons(params.spec, params.environmentName, environmentProjectId);
+    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, addons: bootstrapAddons });
     if (!preview.success) return { status: 'blocked', message: String(preview.error ?? 'GCP setup preview failed.'), details: preview };
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
@@ -476,10 +477,12 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       if (accounts.length === 0) {
         return { status: 'blocked', message: 'Your Google login cannot see any open billing account. Open https://console.cloud.google.com/billing to create one or get access, then run hv_launch again.' };
       }
+      const bundledIds = new Set(bootstrapAddons.map((addon) => addon.id === 'cache' ? 'memorystore' : addon.id));
+      const remainingResourceAccess = resourceAccess.filter((entry) => !bundledIds.has(entry.id as never));
       return {
         status: 'needs_billing_choice', gcpProjectId: target, openBillingAccounts: accounts,
         plannedSteps: [...((preview as { plannedSteps?: string[] }).plannedSteps ?? []),
-          ...(resourceAccess.length ? [`Grant the access the app's resources need: ${resourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
+          ...(remainingResourceAccess.length ? [`Grant the access the app's resources need: ${remainingResourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
         includedAccess: resourceAccess.map((entry) => entry.id),
       };
     }
@@ -487,6 +490,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     const browserSetup = Boolean(setupPlanId) && !approvedAccess.has('gcp-setup');
     const setupApproved = approvedAccess.has('gcp-setup') || browserSetup;
     const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
+      addons: bootstrapAddons,
       ...(setupPlanId ? { gcpSetupPlanId: setupPlanId } : {}),
       ...(browserSetup && { requireBrowserApproval: true }),
     });
@@ -494,14 +498,19 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       status: 'blocked', message: String(setup.error ?? 'GCP setup failed.'), details: setup,
       next: setup.projectRecovery ? ['hv_connections'] : undefined,
     };
-    if (!setupApproved) return {
-      status: 'needs_access', accessId: 'gcp-setup',
-      access: 'Create the Google Cloud project prerequisites and attach the selected billing account through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.',
-      grants: setup,
-      ...(setup.requiresPlanId === true && typeof setup.planId === 'string' ? {
-        confirmationHint: `Review the remaining setup. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
-      } : {}),
-    };
+    if (!setupApproved) {
+      const addonSummary = bootstrapAddons.length > 0
+        ? ` plus initial permissions for declared capabilities (${bootstrapAddons.map((addon) => addon.label).join(', ')})`
+        : '';
+      return {
+        status: 'needs_access', accessId: 'gcp-setup',
+        access: `Create the Google Cloud project prerequisites, attach the selected billing account${addonSummary} through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.`,
+        grants: setup,
+        ...((setup.requiresPlanId === true || bootstrapAddons.length > 0) && typeof setup.planId === 'string' ? {
+          confirmationHint: `Review the setup plan. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
+        } : {}),
+      };
+    }
   }
 
   // A connected project can host several environments in different regions.

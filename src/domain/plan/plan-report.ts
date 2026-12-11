@@ -51,6 +51,7 @@ export interface PlanReport {
   setupPurpose?: 'google-project-rename' | 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
   bucketCopy?: { storageName: string; sourceBucket: string; targetBucket: string; copyAccount: string };
   bootstrapConnection?: { scope: string; deploymentAccount: string };
+  bootstrapCapabilityAccess?: string[];
   ciReleaseAccess?: string[];
   runtimeObservationAccess?: string[];
   target?: string;
@@ -252,6 +253,7 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
       ? { setupPurpose: input.setupPurpose } : {}),
     ...(bucketCopy && { bucketCopy }),
     ...(input.bootstrapConnection && { bootstrapConnection: { scope: display(input.bootstrapConnection.scope), deploymentAccount: display(input.bootstrapConnection.deploymentAccount) } }),
+    ...(Array.isArray(input.bootstrapCapabilityAccess) && { bootstrapCapabilityAccess: strings(input.bootstrapCapabilityAccess) }),
     ...(Array.isArray(input.runtimeObservationAccess) && { runtimeObservationAccess: strings(input.runtimeObservationAccess) }),
     ...(Array.isArray(input.ciReleaseAccess) && { ciReleaseAccess: strings(input.ciReleaseAccess) }),
     actions, blocked: [...blocked], warnings,

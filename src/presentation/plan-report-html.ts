@@ -138,7 +138,7 @@ function attentionBadges(actions: PlanReportAction[], oneListedAction: boolean):
 
 export function lightToneFor(report: PlanReport): boolean {
   return !report.blocked.length && !report.warnings.length && !report.setupPurpose && !report.approval
-    && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
+    && !report.bootstrapCapabilityAccess?.length && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
     && routinePlanActions(report.actions);
 }
 
@@ -413,6 +413,7 @@ export function renderPlanNotices(report: PlanReport) {
   // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
   notes.push(...warnings.filter(warning => !needsAttention(warning)));
   const notices = notice('Blockers', report.blocked, 'blocked') + decisionWarnings(report, warnings.filter(needsAttention))
+    + notice('Permissions by capability', report.bootstrapCapabilityAccess ?? [], 'info')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
     + notice('Database cost and protection', costs, 'info');

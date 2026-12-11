@@ -48,6 +48,8 @@ export interface GcpProjectSetupParams {
   /** Stable, non-secret identity of the account granting this access. */
   authenticationScope?: string;
   contribution: GcpProjectSetupContribution;
+  /** Additional named add-on contributions bundled alongside initial bootstrap, each saved under its own ID. */
+  extraContributions?: GcpProjectSetupContribution[];
   confirm?: boolean;
   /** Current Google metadata and the exact transfer pair selected for empty-slot setup. */
   transferSlotReview?: TransferSlotReview;
@@ -80,6 +82,7 @@ export interface GcpProjectSetupParams {
   observeRecaptchaApiEnabled?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
+  bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   ciReleaseAdoptionDigest?: string;
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
@@ -110,6 +113,7 @@ export interface SetupPreview {
   manifest: SetupManifest; configuration: EngineConfiguration;
   createdAt?: string; projectName?: string;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
+  bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
   requiresPlanId?: true;
@@ -400,6 +404,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const rename = params.projectRename;
     const intentFor = (jobReview?: TransferBucketJobReview, configuration = params.contribution.configuration) => digest({
       gcpProjectId: params.gcpProjectId, contribution: { ...params.contribution, configuration },
+      ...(params.extraContributions?.length ? { extraContributions: params.extraContributions } : {}),
       ...(params.ciReleaseAdoptionDigest && { ciReleaseAdoptionDigest: params.ciReleaseAdoptionDigest }),
       ...(rename && { projectRename: rename }),
       ...(review ? { transferSlotReview: review } : {}),
@@ -421,7 +426,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       params = { ...params, contribution: { ...params.contribution, configuration } };
     }
     const ciRelease = params.contribution.id === 'ci-release';
-    const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration },
+    const extraContributionMap = Object.fromEntries((params.extraContributions ?? []).map(item => [item.id, item.configuration]));
+    const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration, ...extraContributionMap },
       ...(!ciRelease && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }) };
     const scopes = retainedIsolations(manifest.contributions, params.gcpProjectId);
     for (const scope of scopes) assertOriginalIsolationOwners(manifest.contributions, scope);
@@ -445,6 +451,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     // Retain deleted address mappings, so a specifically approved removal is representable.
     const previous = existing.contributions[params.contribution.id];
     Object.assign(configuration.resources, previous?.resources, params.contribution.configuration.resources);
+    for (const extra of params.extraContributions ?? []) {
+      Object.assign(configuration.resources, existing.contributions[extra.id]?.resources, extra.configuration.resources);
+    }
     if (isolation) {
       for (const grant of isolationGrants(isolation.scope)) {
         configuration.resources[grant.address] = { ...configuration.resources[grant.address]!, name: grant.name, requiresConfirm: true };
@@ -492,7 +501,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         }
         if (preview.planId !== params.gcpSetupPlanId || !readReviewApproval(dataDir, preview.planId, originalReviewDigest)
           || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
-            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)))) {
+            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)
+            || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])))) {
           return { ...fail('This exact setup and its connection scope still need approval. Open the saved review before continuing.'),
             ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
         }
@@ -500,6 +510,13 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (!preview.requiresPlanId && (binding || preview.observedUnlinkedProject || preview.observedLinkedProject
         || (params.contribution.id === 'bootstrap' && params.observedUnlinkedProject && isInPlaceBillingUpdate(preview.planned.actions)))) {
         return fail('Preview the current project and billing account again to obtain a plan-bound Google Cloud setup confirmation.');
+      }
+      if (bootstrap && (params.extraContributions?.length || preview.bootstrapCapabilityAccess?.length)) {
+        if (!params.gcpSetupPlanId || params.gcpSetupPlanId !== preview.planId
+          || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])) {
+          return { ...fail('Preview and confirm this exact Google Cloud setup and its bundled capabilities using the saved gcpSetupPlanId.'),
+            ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
+        }
       }
       if ((preview.requiresPlanId || params.gcpSetupPlanId !== undefined) && params.gcpSetupPlanId !== preview.planId) {
         if (isolation) return fail('Confirm with the exact saved application permission plan ID.');
@@ -530,6 +547,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     } else {
       saved = { planId: `setup-${randomUUID()}`, reviewContributionId: params.contribution.id, createdAt: new Date().toISOString(), projectName: params.projectName,
         ...(bootstrap && params.bootstrapConnection && { bootstrapConnection: params.bootstrapConnection }),
+        ...(bootstrap && params.bootstrapCapabilityAccess?.length && { bootstrapCapabilityAccess: params.bootstrapCapabilityAccess }),
         ...(params.contribution.id.startsWith('observer_') && params.runtimeObservationAccess && { runtimeObservationAccess: params.runtimeObservationAccess }),
         ...(params.contribution.id === 'ci-release' && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
         intent, baseline: digest(existing), manifest, configuration, planned: undefined as unknown as EnginePlanResult };

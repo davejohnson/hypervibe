@@ -4,7 +4,7 @@ import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBa
 import { gcpEngineBackend } from './gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from './gcp-project.backend.js';
 import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
-  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, getCloudPrepareProfile } from '../../../../domain/services/cloud-prepare.js';
+  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, environmentBudgetRole, getCloudPrepareProfile, type GcpBootstrapAddon } from '../../../../domain/services/cloud-prepare.js';
 
 export {
   composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
@@ -156,6 +156,28 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
     Object.assign(configuration.resources, registry.resources);
   }
   return configuration;
+}
+
+/** Build an independent canonical setup contribution for a spec-declared add-on bundled into initial bootstrap. */
+export function buildGcpAddonContribution(
+  addon: GcpBootstrapAddon,
+  input: { projectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string }
+): { id: string; configuration: EngineConfiguration } {
+  const configuration = buildGcpPreparationConfiguration({
+    gcpProjectId: input.projectId,
+    deployServiceAccountEmail: input.deployServiceAccountEmail,
+    runtimeServiceAccountEmail: input.runtimeServiceAccountEmail,
+    enableApis: [...addon.apis],
+    grantRoles: [
+      ...addon.deployRoles,
+      ...(addon.budgetAccess ? [environmentBudgetRole(input.projectId)] : []),
+    ],
+    runtimeGrantRoles: [...addon.runtimeRoles],
+    runtimeServiceAccountGrantRoles: [],
+    ...(addon.runtimeSelfRoles.length ? { runtimeSelfGrantRoles: [...addon.runtimeSelfRoles] } : {}),
+    ...(addon.budgetAccess ? { budgetAccess: true as const } : {}),
+  }, true);
+  return { id: addon.contributionId, configuration };
 }
 
 export function buildGcpBootstrapConfiguration(input: {
