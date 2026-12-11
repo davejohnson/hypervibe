@@ -28,6 +28,19 @@ export interface HostReceipt {
   clientAccounts: string[];
   onDemand: boolean;
 }
+
+/**
+ * Earlier Hypervibe versions recorded a retired `moveSource` block on saved
+ * `databaseHost` receipts after a live Cloud SQL move. Strip only that
+ * retired key when comparing against the current receipt so pre-upgrade
+ * tenants keep planning and releasing while real identity, worker, or
+ * unknown-field mismatches still fail closed.
+ */
+export function normalizeHostReceipt(saved: HostReceipt): HostReceipt {
+  if (!Object.hasOwn(saved, 'moveSource')) return saved;
+  const { moveSource: _retired, ...rest } = saved as HostReceipt & { moveSource?: unknown };
+  return rest;
+}
 /** A confirmed removal holds both projects out of new attachments. After deletion only a verified restoration can use the project. */
 export async function claimDatabaseHostReceipt(ctx: CommandContext, environmentId: string, receipt: HostReceipt, tokens: { consumerToken: string; hostToken: string }): Promise<boolean> {
   const asRecord = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -49,7 +62,7 @@ export async function claimDatabaseHostReceipt(ctx: CommandContext, environmentI
     const environment = ctx.repos.environments.findById(environmentId);
     if (!environment || environment.platformBindings.projectId !== receipt.consumerProjectId) return false;
     const engine = environment.platformBindings.engine as EngineBinding | undefined;
-    if (engine?.databaseHost) return isDeepStrictEqual(engine.databaseHost, receipt);
+    if (engine?.databaseHost) return isDeepStrictEqual(normalizeHostReceipt(engine.databaseHost), receipt);
     return ctx.repos.environments.replacePlatformBindingsIfUnchanged(environment, {
       ...environment.platformBindings, engine: { ...engine, kind: 'opentofu', databaseHost: receipt },
     });
@@ -193,7 +206,7 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
     identity, consumerProjectId: child.gcpProjectId, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail,
     clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand,
   };
-  if (saved && !isDeepStrictEqual(receipt, saved)) return { blocked: 'The hosted database has a different set of runtime identities or on-demand workers. Keep its recorded identities until the tenant is released.' };
+  if (saved && !isDeepStrictEqual(receipt, normalizeHostReceipt(saved))) return { blocked: 'The hosted database has a different set of runtime identities or on-demand workers. Keep its recorded identities until the tenant is released.' };
   const accessTarget = {
     projectId: project.id, environmentId: child.environment.id, consumerProjectId: child.gcpProjectId, region: child.region,
     hostEnvironment: identity, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail, clientAccounts: receipt.clientAccounts, onDemand: receipt.onDemand
