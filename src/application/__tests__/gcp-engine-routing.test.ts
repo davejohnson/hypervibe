@@ -35,7 +35,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'railway' | 'cloudrun', engineChoice?: 'opentofu') {
+function fixture(provider: 'railway' | 'cloudrun' | 'aws' | 'azure', engineChoice?: 'opentofu') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'routing-investigation', defaultPlatform: provider });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
@@ -230,17 +230,18 @@ describe('GCP engine public routing', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
-  it('blocks applying a legacy GCP plan before its executor can mutate', async () => {
-    const f = fixture('cloudrun');
-    const environment = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
-    const run = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: environment.id, type: 'plan',
-      plan: { kind: 'hv_plan', scope: 'full', environmentName: 'staging', specRevision: 1,
-        observedFingerprint: null, actions: [{ id: 'service:web', type: 'create', resource: { kind: 'service', name: 'web', provider: 'cloudrun' }, verified: true, reason: 'Old provider plan' }] } });
-    const execute = vi.spyOn(ConvergeExecutor.prototype, 'execute').mockRejectedValue(new Error('LEGACY_EXECUTOR_REACHED'));
-    const result = await executePlanApply(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: run.id, confirmActions: ['service:web'] });
-    expect(result).toMatchObject({ kind: 'blocked', applyBlocked: [{ reason: expect.stringContaining('requires an OpenTofu plan') }] });
-    expect(execute).not.toHaveBeenCalled();
-  });
+  it.each([['cloudrun', 'gcp'], ['aws', 'aws'], ['azure', 'azure']] as const)(
+    'identifies the %s environment when blocking a legacy plan before its executor can mutate', async (provider, engineId) => {
+      const f = fixture(provider);
+      const environment = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+      const run = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: environment.id, type: 'plan',
+        plan: { kind: 'hv_plan', scope: 'full', environmentName: 'staging', specRevision: 1,
+          observedFingerprint: null, actions: [{ id: 'service:web', type: 'create', resource: { kind: 'service', name: 'web', provider }, verified: true, reason: 'Old provider plan' }] } });
+      const execute = vi.spyOn(ConvergeExecutor.prototype, 'execute').mockRejectedValue(new Error('LEGACY_EXECUTOR_REACHED'));
+      const result = await executePlanApply(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: run.id, confirmActions: ['service:web'] });
+      expect(result).toMatchObject({ kind: 'blocked', applyBlocked: [{ provider: engineId, reason: expect.stringContaining('requires an OpenTofu plan') }] });
+      expect(execute).not.toHaveBeenCalled();
+    });
 
   it('launches a saved GCP spec without an engine flag', async () => {
     const f = fixture('cloudrun');

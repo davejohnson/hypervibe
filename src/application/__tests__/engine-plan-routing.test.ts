@@ -65,6 +65,17 @@ describe('engine hv_plan command boundaries', () => {
     ] } } });
   });
 
+  it('keeps another project’s cloud out of a blocked apply result', async () => {
+    const f = fixture('aws');
+    const other = f.ctx.repos.projects.create({ name: 'other-project', defaultPlatform: 'azure' });
+    const env = f.ctx.repos.environments.create({ projectId: other.id, name: 'staging' });
+    const plan = recordEnginePlan({ projectId: other.id, environmentId: env.id, environmentName: env.name,
+      specRevision: 1, actions: [], warnings: [], engine: { planId: 'other-plan', azure: { subscriptionId: 'other' } } });
+    vi.spyOn(engine, 'applyInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'This plan belongs to another project.' });
+    const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: plan.planRunId });
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ category: 'prerequisite', provider: 'hypervibe' }] } } });
+  });
+
   it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {
     const f = fixture('aws');
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });
