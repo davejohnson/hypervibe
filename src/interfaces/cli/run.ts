@@ -1,5 +1,6 @@
 import { initializeDatabase } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../../application/context.js';
+import { readLocalCloudLogin } from '../../adapters/providers/local-cloud-login.js';
 import { createCommandRegistry, type CommandRegistry } from '../../application/commands.js';
 import { commandError, type CommandEnvelope } from '../../application/results.js';
 import { formatCommandResult } from '../../application/presentation.js';
@@ -32,7 +33,7 @@ export async function runCli(
     const { runReviews } = await import('./reviews.js');
     return runReviews(argv.slice(1), io);
   }
-  const registry = options.registry ?? createCommandRegistry(createCommandContext());
+  const registry = options.registry ?? createCommandRegistry(createCommandContext(), readLocalCloudLogin);
 
   let invocation;
   try {

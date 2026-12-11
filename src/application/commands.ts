@@ -2,6 +2,7 @@ import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
+import { withCloudLogin, type CloudLoginReader } from './cloud-login.js';
 import { z } from 'zod';
 import './providers.js';
 import type { CommandContext } from './context.js';
@@ -132,7 +133,8 @@ export function cliPathForCommand(id: string): string[] {
 
 export class CommandRegistry implements CommandRegistrar {
   private readonly definitions = new Map<string, CommandDefinition>();
-  constructor(private readonly context?: CommandContext) {}
+  /** The interfaces a person uses pass readCloudLogin; registries built to run a command internally do not. */
+  constructor(private readonly context?: CommandContext, private readonly readCloudLogin?: CloudLoginReader) {}
 
   register<Args extends CommandInputShape>(
     name: string,
@@ -203,15 +205,16 @@ export class CommandRegistry implements CommandRegistrar {
     }
 
     try {
-      return await withCommandReview(id, parsed.data, await definition.execute(parsed.data));
+      const envelope = await withCommandReview(id, parsed.data, await definition.execute(parsed.data));
+      return this.readCloudLogin ? await withCloudLogin(envelope, this.readCloudLogin) : envelope;
     } catch (error) {
       return commandErrorFromUnknown(error);
     }
   }
 }
 
-export function createCommandRegistry(ctx: CommandContext): CommandRegistry {
-  const registry = new CommandRegistry(ctx);
+export function createCommandRegistry(ctx: CommandContext, readCloudLogin?: CloudLoginReader): CommandRegistry {
+  const registry = new CommandRegistry(ctx, readCloudLogin);
 
   registerCoreTools(registry, ctx);
   registerLifecycleTools(registry, ctx);
