@@ -939,7 +939,7 @@ const secretServicesSchema = z.array(z.string().min(1)).min(1, 'services must na
   .refine(names => new Set(names).size === names.length, 'services cannot contain duplicates');
 
 const REMOVED_CREDENTIAL_TRACKING_MESSAGE =
-  'Legacy secrets.*.credential role tracking (hv_plan scope="credentials" / hv_secrets view="inventory") was removed. Remove credential from secrets.* in hv_spec; use hv_secrets action="collect"|"rotate"|"ages" (or database.passwordGeneration for OpenTofu database passwords) instead.';
+  'Legacy secrets.*.credential role tracking (hv_plan scope="credentials" / hv_secrets view="inventory") was removed. Remove credential from secrets.* in hv_spec. Use hv_secrets action="collect" for outside keys. Google Cloud also supports action="rotate", action="ages" and database.passwordGeneration.';
 
 export const delegatedSecretSpecSchema = z.object({
   /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
@@ -2114,7 +2114,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.database?.credentialAliases !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
-      message: 'database.credentialAliases has been removed along with legacy non-engine database-password rotation. Remove database.credentialAliases from hv_spec; on GCP, AWS, and Azure, increment database.passwordGeneration to rotate passwords via OpenTofu.' });
+      message: 'database.credentialAliases has been removed along with legacy non-engine database-password rotation. Remove database.credentialAliases from hv_spec. On Google Cloud, increment database.passwordGeneration to rotate database passwords.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });

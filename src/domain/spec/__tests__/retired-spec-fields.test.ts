@@ -7,6 +7,7 @@ import { SqliteAdapter, getDb } from '../../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
 import { readRepoSpecFile } from '../repo-spec-file.js';
 import { SpecStore } from '../spec.store.js';
+import { projectSpecSchema } from '../spec.schema.js';
 import { environmentDeploymentContractHash } from '../../services/deployment-contract.service.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -111,6 +112,18 @@ function rawInsertSpec(
 }
 
 describe('curated retired spec field tolerance', () => {
+  it('scopes legacy rotation advice to Google Cloud', () => {
+    const result = projectSpecSchema.safeParse({
+      version: 1, project: 'legacy-rotation', secrets: { APP_KEY: { principal: 'owner', environments: ['staging'], credential: {} } },
+      environments: { staging: { hosting: { provider: 'aws' }, services: { web: {} },
+        database: { provider: 'rds', engine: 'postgres', credentialAliases: ['OLD_KEY'] } } },
+    });
+    const messages = result.error?.issues.map(issue => issue.message) ?? [];
+    for (const field of ['secrets.*.credential', 'database.credentialAliases']) {
+      expect(messages.find(message => message.includes(field))).toMatch(/Google Cloud.{0,100}(rotate|rotation|passwordGeneration)/);
+    }
+  });
+
   it('readRepoSpecFile tolerates curated retired fields, emits warnings, and keeps the raw document for contract hashing', () => {
     const rawDoc = legacySpecDocument('hls-legacy');
     const repoDir = createGitRepo('hls-legacy', rawDoc);
