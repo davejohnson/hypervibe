@@ -2191,7 +2191,7 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: {
   }
   const name = document.environmentName;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, name);
-  const sharedServer = reviewed?.serverRemoval === true;
+  const sharedServer = document.scope === ENGINE_PLAN_SCOPE && reviewed?.serverRemoval === true;
   if (!sharedServer && (!environment || environment.id !== loaded.run.environmentId)) {
     return { kind: 'blocked', reason: 'The environment that owns this plan has changed. Run hv_plan again for the intended environment.' };
   }

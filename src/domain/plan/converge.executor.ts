@@ -577,7 +577,8 @@ export const planRunDocumentSchema = z.object({
       && (review.step !== 'setup' ? action.id === 'project-state:' + review.step && action.type === 'update' && !segment
         : review.setupPlanId && (action.id === 'project-state:bind' && action.type === 'update' && !segment
           || action.id === 'project-state:setup' && action.type === 'create' && action.billable === true && segment?.id === 'opentofu:' + review.setupPlanId));
-    if (!exact || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
+    const includesServerRemoval = (document.engine as { serverRemoval?: unknown } | undefined)?.serverRemoval !== undefined;
+    if (!exact || includesServerRemoval || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
       ctx.addIssue({ code: 'custom', message: 'Project state requires its exact reviewed setup or transfer action.' });
     return;
   }

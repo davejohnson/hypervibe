@@ -5,7 +5,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
-import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
 import { awsEngine, cloudEngines } from '../cloud-engines.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
@@ -35,7 +34,7 @@ const snapshot = { id: 'database-snapshot:final', type: 'destroy', verified: tru
 
 function fixture(initial: string, review: Record<string, unknown>, current: string | null = initial, options: {
   scope?: string; actions?: Array<Record<string, unknown>>; foreign?: boolean; hosting?: Record<string, string>;
-  initialHosting?: Record<string, string>; currentAtReview?: boolean;
+  initialHosting?: Record<string, string>; currentAtReview?: boolean; previousEnvironment?: boolean;
 } = {}) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'cloud-owner', defaultPlatform: 'railway' });
@@ -53,11 +52,11 @@ function fixture(initial: string, review: Record<string, unknown>, current: stri
   const actions = options.actions ?? [];
   const state = !review.serverRemoval && (review.gcpProjectId || review.aws || review.azure)
     ? { provider: initial === 'cloudrun' ? 'gcp' : initial, projectId: owner.id, environmentId: env.id, partition: 'environment' } : undefined;
-  const plan = ctx.repos.runs.create({ projectId: owner.id, environmentId: env.id, type: 'plan', plan: {
+  const filedUnder = options.previousEnvironment ? ctx.repos.environments.create({ projectId: owner.id, name: 'previous' }) : env;
+  const plan = ctx.repos.runs.create({ projectId: owner.id, environmentId: filedUnder.id, type: 'plan', plan: {
     kind: 'hv_plan', scope: options.scope ?? 'infrastructure-engine', environmentName: env.name, specRevision: 1,
     observedFingerprint: null, actions, warnings: [], engine: { planId: 'reviewed-plan', ...(state && { state }), ...review },
   } });
-  expect(planRunDocumentSchema.safeParse(plan.plan).error?.issues).toBeUndefined();
   ctx.repos.runs.updateStatus(plan.id, 'succeeded');
   if (!options.currentAtReview && (current !== initial || options.hosting)) specs.insert(project.id, 2, spec(current, options.hosting));
   const reached: string[] = [];
@@ -93,10 +92,10 @@ describe('the cloud that owns a saved apply', () => {
     ['removed Azure environment', 'azure', azure, null],
     ['environment replaced by Railway', 'cloudrun', gcp, 'railway'],
   ] as const)('stops before dispatch for %s', async (_scenario, initial, review, current) => {
-    const f = fixture(initial, review, current);
+    const f = fixture(initial, review, current, { currentAtReview: true });
     const result = await f.apply();
     expect(f.reached).toEqual([]);
-    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/hv_plan/i) }] } } });
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/cloud target|reviewed infrastructure state/) }] } } });
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -122,10 +121,14 @@ describe('the cloud that owns a saved apply', () => {
     expect(f.reached).toEqual(['aws']);
   });
 
-  it('stops an explicit change of Google project before accessing its connection', async () => {
-    const f = fixture('cloudrun', gcp, 'cloudrun', { hosting: { gcpProjectId: 'replacement-project' } });
-    await f.apply();
+  it.each([
+    ['cloudrun', gcp, { gcpProjectId: 'replacement-project' }], ['cloudrun', gcp, { region: 'europe-west1' }],
+    ['aws', aws, { region: 'eu-west-1' }],
+  ] as const)('checks the native project or region on a current %s review', async (provider, native, hosting) => {
+    const f = fixture(provider, native, provider, { currentAtReview: true, hosting });
+    const result = await f.apply();
     expect(f.reached).toEqual([]);
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringContaining('cloud target') }] } } });
   });
 
   it('stops before requesting credentials if the reviewed Google project selection was cleared', async () => {
@@ -165,12 +168,22 @@ describe('the cloud that owns a saved apply', () => {
     expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/deploy|release/i) }] } } });
   });
 
+  const stateAction = { id: 'project-state:reuse', type: 'update', requiresConfirm: true, verified: true, reason: 'Reuse the reviewed project store.',
+    resource: { kind: 'storage', provider: 'gcp', name: 'reviewed-project' } };
+  const stateReview = { step: 'reuse', configuration: 'reviewed', repository: 'example/project', sources: [],
+    bindingDigest: 'binding', existingStore: 'a'.repeat(64), label: 'reviewed-project' };
+
+  it('keeps a project-state review bound to its own environment when it also carries a shared-server flag', async () => {
+    const f = fixture('cloudrun', { projectManagement: stateReview, serverRemoval: true }, 'cloudrun',
+      { scope: 'project-engine-state', actions: [stateAction], previousEnvironment: true });
+    const prepare = vi.spyOn(projectState, 'applyProjectManagement').mockResolvedValue({ kind: 'blocked', reason: 'Reached state manager.' });
+    const result = await f.apply();
+    expect(prepare).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/hv_plan/i) } });
+  });
+
   it('checks the owner recorded on a project-state action before opening the current cloud', async () => {
-    const action = { id: 'project-state:reuse', type: 'update', requiresConfirm: true, verified: true, reason: 'Reuse the reviewed project store.',
-      resource: { kind: 'storage', provider: 'gcp', name: 'reviewed-project' } };
-    const review = { step: 'reuse', configuration: 'reviewed', repository: 'example/project', sources: [],
-      bindingDigest: 'binding', existingStore: 'a'.repeat(64), label: 'reviewed-project' };
-    const f = fixture('cloudrun', { projectManagement: review }, 'aws', { scope: 'project-engine-state', actions: [action], currentAtReview: true });
+    const f = fixture('cloudrun', { projectManagement: stateReview }, 'aws', { scope: 'project-engine-state', actions: [stateAction], currentAtReview: true });
     const prepare = vi.spyOn(projectState, 'applyProjectManagement').mockResolvedValue({ kind: 'blocked', reason: 'Reached state manager.' });
     const result = await f.apply();
     expect(prepare).not.toHaveBeenCalled();
