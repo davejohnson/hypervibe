@@ -12,6 +12,8 @@ import type { StatelessRestoreInput } from './stateless-rollback.js';
 import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
+import { savedEngineTarget } from '../domain/plan/saved-engine-target.js';
+import type { PlanAction } from '../domain/plan/plan.types.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -140,8 +142,6 @@ export interface CloudEngine {
   /** Generates a repository workflow only after the exact applied CI binding exists. */
   ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<ReturnType<typeof writeEngineCiWorkflow>>;
   secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked>;
-  /** True when a saved plan document was produced by this engine. */
-  ownsPlan(document: { engine?: Record<string, unknown> }): boolean;
 }
 
 // Engine modules load on first use: they import shared code from each other's
@@ -175,7 +175,6 @@ const gcp: CloudEngine = {
   apply: async (ctx, params) => (await import('./infrastructure-engine.js')).applyGcpInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine.js')).releaseGcpEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine.js')).gcpSecretStore(ctx, project, spec, environmentName),
-  ownsPlan: (document) => typeof document.engine?.gcpProjectId === 'string',
 };
 
 const aws: CloudEngine = {
@@ -219,7 +218,6 @@ const aws: CloudEngine = {
   release: async (ctx, params) => (await import('./infrastructure-engine-aws-release.js')).releaseAwsEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine-aws.js')).awsSecretStore(ctx, project, environmentName, spec),
   connect: async (params) => (await import('./aws-connect.js')).connectAwsStep(params),
-  ownsPlan: (document) => Boolean(document.engine?.aws),
 };
 
 const azure: CloudEngine = {
@@ -251,7 +249,6 @@ const azure: CloudEngine = {
     usage: 'action="remove-project" with provider="azure" takes project only; to confirm, add the preview\'s subscriptionId as azureSubscriptionId, its previewId and confirm=true.',
     ask: (_id, name) => `Show the user this preview for ${name}: everything in willDelete, everything in willPurge (permanent), what is left behind and every warning. Ask whether to remove Hypervibe's Azure setup. Confirm only after they say yes to exactly this list.`,
   },
-  ownsPlan: (document) => Boolean(document.engine?.azure),
 };
 
 export const cloudEngines: readonly CloudEngine[] = [gcp, aws, azure];
@@ -265,12 +262,30 @@ export function cloudEngineFor(spec: ProjectSpec, environmentName: string): Clou
   return cloudEngines.find((engine) => engine.hostingProvider === environment!.hosting.provider);
 }
 
-/**
- * The engine that must apply a saved plan. A plan names its own cloud, so a
- * teardown still resolves after its environment has left the spec.
- */
-export function cloudEngineForPlan(document: { environmentName: string; engine?: Record<string, unknown> }, spec: ProjectSpec): CloudEngine {
-  return [azure, aws].find((engine) => engine.ownsPlan(document)) ?? cloudEngineFor(spec, document.environmentName) ?? gcp;
+/** Resolve the reviewed native target before an engine can request cloud access. */
+export function cloudEngineForPlan(document: {
+  environmentName: string; engine?: Record<string, unknown>; actions?: PlanAction[];
+}, spec: ProjectSpec): CloudEngine | undefined {
+  const { engine, environmentName, actions } = document;
+  const target = savedEngineTarget(engine).cloudTarget;
+  if (!target) return undefined;
+  // The shared server belongs to the app. The environment is only where its review is filed.
+  if (engine?.serverRemoval === true) return target.provider === 'gcp' ? gcp : undefined;
+  const environment = spec.environments[environmentName];
+  if (!environment) {
+    // After AWS teardown the final snapshot can outlive the environment declaration.
+    const snapshot = actions?.length === 1 ? actions[0] : undefined;
+    if (target.provider === 'aws' && engine?.teardown === true && snapshot?.type === 'destroy' && snapshot.resource.provider === 'aws'
+      && snapshot.metadata?.operation === 'awsSnapshotDelete' && snapshot.metadata.accountId === target.accountId
+      && snapshot.metadata.identifier === snapshot.resource.name) return aws;
+    return undefined;
+  }
+  const current = cloudEngineFor(spec, environmentName);
+  if (current?.id !== target.provider) return undefined;
+  const { gcpProjectId, region } = environment.hosting;
+  if (target.provider === 'gcp' && (gcpProjectId && gcpProjectId !== target.projectId || region && region !== engine?.region)) return undefined;
+  if (target.provider === 'aws' && region && region !== target.region) return undefined;
+  return current;
 }
 
 /** Plans removing the app's shared database server on the cloud that has one. */

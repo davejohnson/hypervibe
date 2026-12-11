@@ -17,11 +17,11 @@ describe('cloud engine registry', () => {
       .toEqual(['gcp', 'aws', 'azure', 'aws', undefined, undefined]);
   });
 
-  it('applies a saved plan with the engine that produced it, even after its environment left the spec', () => {
-    expect(cloudEngineForPlan({ environmentName: 'removed', engine: { aws: { accountId: '1' } } }, spec).id).toBe('aws');
-    expect(cloudEngineForPlan({ environmentName: 'removed', engine: { azure: {} } }, spec).id).toBe('azure');
-    expect(cloudEngineForPlan({ environmentName: 'gcp', engine: { gcpProjectId: 'p' } }, spec).id).toBe('gcp');
-    expect(cloudEngineForPlan({ environmentName: 'aws' }, spec).id).toBe('aws');
+  it('requires a reviewed native target for an ordinary infrastructure plan', () => {
+    expect(cloudEngineForPlan({ environmentName: 'aws', engine: { aws: { accountId: '1' } } }, spec)?.id).toBe('aws');
+    expect(cloudEngineForPlan({ environmentName: 'gcp', engine: { gcpProjectId: 'p' } }, spec)?.id).toBe('gcp');
+    expect(cloudEngineForPlan({ environmentName: 'removed', engine: { azure: {} } }, spec)).toBeUndefined();
+    expect(cloudEngineForPlan({ environmentName: 'aws' }, spec)).toBeUndefined();
   });
 
   it('offers teardown only where an engine implements it', () => {
