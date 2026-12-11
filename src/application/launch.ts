@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
+import type { OrgPolicyPreflightReport } from '../domain/ports/org-policy.port.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 /** True for a step whose engine apply ended without a known result for at least one of its resources. */
 export function unknownEngineOutcome(receipt: { status: string; data?: unknown }): boolean {
@@ -90,7 +91,7 @@ type LaunchWorkflow = ReturnType<typeof writeReleaseWorkflow> & { branch: string
  * certificate checks) runs without further input.
  */
 export type LaunchResult =
-  | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[] }
+  | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[]; orgPolicyPreflight?: OrgPolicyPreflightReport }
   | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
   | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string }
@@ -466,7 +467,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   }
   if (!adapter) {
     const bootstrapAddons = declaredGcpBootstrapAddons(params.spec, params.environmentName, environmentProjectId);
-    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, addons: bootstrapAddons });
+    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, spec: params.spec, preflightEnvironment: params.environmentName, addons: bootstrapAddons });
     if (!preview.success) return { status: 'blocked', message: String(preview.error ?? 'GCP setup preview failed.'), details: preview };
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
@@ -484,12 +485,13 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
         plannedSteps: [...((preview as { plannedSteps?: string[] }).plannedSteps ?? []),
           ...(remainingResourceAccess.length ? [`Grant the access the app's resources need: ${remainingResourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
         includedAccess: resourceAccess.map((entry) => entry.id),
+        ...(preview.orgPolicyPreflight ? { orgPolicyPreflight: preview.orgPolicyPreflight } : {}),
       };
     }
     const setupPlanId = !params.browserAccess || params.browserAccess === 'gcp-setup' ? params.gcpSetupPlanId : undefined;
     const browserSetup = Boolean(setupPlanId) && !approvedAccess.has('gcp-setup');
     const setupApproved = approvedAccess.has('gcp-setup') || browserSetup;
-    const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
+    const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, spec: params.spec, preflightEnvironment: params.environmentName, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
       addons: bootstrapAddons,
       ...(setupPlanId ? { gcpSetupPlanId: setupPlanId } : {}),
       ...(browserSetup && { requireBrowserApproval: true }),
@@ -617,7 +619,8 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes,
+          ...(connected.orgPolicyPreflight ? { orgPolicyPreflight: connected.orgPolicyPreflight } : {}) } };
   }
 }
 
@@ -651,7 +654,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes,
+          ...(connected.orgPolicyPreflight ? { orgPolicyPreflight: connected.orgPolicyPreflight } : {}) } };
   }
 }
 

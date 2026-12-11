@@ -10,6 +10,7 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { type Connection, normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import type { OrgPolicyPreflightReport } from '../domain/ports/org-policy.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -35,7 +36,7 @@ export function chooseAwsRegion(spec?: ProjectSpec): string {
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
 function accessDisplay(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, visible: AwsSetupChange[]) {
@@ -115,6 +116,7 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
     const plan = await planAwsSetup(session, { project: params.project.name, region, savedKeys: saved.keys,
       ...(saved.unreadable && { recoverUnreadableConnection: true }),
       ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }),
+      ...(params.spec && { spec: params.spec }),
       ...(repo && { repository: repo }) });
     if (!saved.unreadable) return plan;
     plan.changes.push({ id: 'recover-local-connection', state: 'update',
@@ -137,7 +139,10 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in ${escapeHtml(display.target)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(display.note)} `
           + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
-        items: display.changes.map((change) => escapeHtml(change.change)),
+        items: [
+          ...(plan.orgPolicyPreflight?.findings ?? []).map((f) => escapeHtml(`Pre-flight warning (${f.policy}): ${f.summary} ${f.remediation}`)),
+          ...display.changes.map((change) => escapeHtml(change.change)),
+        ],
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
           try {
@@ -158,11 +163,14 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   }
   const plan = await planFor(signedIn.session);
   const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
-  const approval = reviewChatSetup(params.project, 'aws', plan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
+  // Exclude advisory pre-flight state from the approval fingerprint so transient API/order shifts never block confirmation.
+  const { orgPolicyPreflight: _preflight, ...approvalPlan } = plan;
+  const approval = reviewChatSetup(params.project, 'aws', approvalPlan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan, repo));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: display.accountId, region: display.region, signedInAs: display.signedInAs,
     changes: display.changes,
+    ...(plan.orgPolicyPreflight ? { orgPolicyPreflight: plan.orgPolicyPreflight } : {}),
     message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to ${display.target}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${display.note}`,
   };
 }

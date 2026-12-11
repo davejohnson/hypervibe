@@ -1,3 +1,5 @@
+import { probeGcpOrgPolicies, type GcpOrgPreflightParams } from './gcp-org-preflight.js';
+import type { OrgPolicyPreflightReport } from '../../../domain/ports/org-policy.port.js';
 import { observeWorkerAccess, type WorkerAccessTarget, type WorkerAccessPins } from './gcp-worker-access.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
 
@@ -299,6 +301,16 @@ export class GcpBootstrapClient {
       pageToken = payload.nextPageToken;
     }
     throw new Error('GCP organization search pagination exceeded the page limit.');
+  }
+
+  async probeOrgPolicies(
+    params: Omit<GcpOrgPreflightParams, 'accessToken' | 'fetchImpl'>
+  ): Promise<OrgPolicyPreflightReport> {
+    return probeGcpOrgPolicies({
+      ...params,
+      accessToken: this.accessToken,
+      fetchImpl: this.fetchImpl,
+    });
   }
 
   async getAuthenticatedUserEmail(): Promise<string | null> {
