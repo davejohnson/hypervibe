@@ -3,6 +3,46 @@ import '../../../application/providers.js';
 import { applyProjectCareDefaults } from '../project-care.js';
 import { currentProjectSpecSchema, projectSpecSchema } from '../spec.schema.js';
 
+it('retains separate www DNS evidence through a repeated patch but honors deliberate removal on replacement', async () => {
+  const root = { hosting: { provider: 'cloudrun' }, services: { web: {} }, domain: 'example.org' };
+  const pair = { domain: 'www.example.org', redirectToApex: true,
+    dns: { provider: 'cloudflare', zone: { id: 'zone', name: 'example.org', accountId: 'acct' },
+      adoptRecords: [{ name: 'www.example.org', id: 'www', type: 'CNAME', values: ['target.example.net'] }] } };
+  const previous = projectSpecSchema.parse({ version: 1, project: 'paired', environments: { live: { ...root, domains: [pair] } } });
+  const patch = projectSpecSchema.parse({ ...previous, environments: { live: root } });
+  const replacement = structuredClone(patch);
+  await applyProjectCareDefaults(patch, previous, vi.fn());
+  expect(patch).toEqual(previous);
+  await applyProjectCareDefaults(replacement, previous, vi.fn(), { replace: true });
+  expect(replacement.environments.live?.domains).toBeUndefined();
+});
+
+it('does not infer public www routes for private DNS', async () => {
+  const zone = (name: string) => ({ provider: 'cloudflare', zone: { id: 'zone', name, accountId: 'acct' }, policy: { exposure: 'private' } });
+  const spec = projectSpecSchema.parse({ version: 1, project: 'private', environments: {
+    live: { hosting: { provider: 'cloudrun' }, services: { web: {} }, domain: 'example.org', dns: zone('example.org'),
+      domains: [{ domain: 'example.net', dns: zone('example.net') }] },
+  } });
+  const unchanged = structuredClone(spec);
+  await applyProjectCareDefaults(spec, null, vi.fn());
+  expect(spec).toEqual(unchanged);
+});
+
+it('leaves existing deployments, shared hosting suffixes and www belonging to another environment alone', async () => {
+  const site = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const previous = projectSpecSchema.parse({ version: 1, project: 'legacy', environments: {
+    live: { ...site, domain: 'example.org' }, old: { ...site, domain: 'www.example.net' },
+  } });
+  const spec = projectSpecSchema.parse({ ...previous, environments: {
+    ...previous.environments, separate: { ...site, domain: 'example.net' },
+    shared: { ...site, domain: 'someone.github.io' }, provider: { ...site, domain: 'tenant.run.app' },
+    nested: { ...site, domain: 'example.co.uk', domains: [{ domain: 'www.example.co.uk' }] },
+  } });
+  const unchanged = structuredClone(spec);
+  await applyProjectCareDefaults(spec, previous, vi.fn());
+  expect(spec).toEqual(unchanged);
+});
+
 const projectCare = { alarms: true, backups: true };
 const remote = 'https://github.com/shop/invoices.git';
 const setup = (provider: string, storage: string, extra = {}) => projectSpecSchema.parse({

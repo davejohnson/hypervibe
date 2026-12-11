@@ -6,6 +6,36 @@ const environment = { hosting: { provider: 'aws-ecs' }, domain: 'app.example.com
 const cloudflare = { provider: 'cloudflare', zone: { id: 'cf-zone-123', name: 'example.com', accountId: 'cf-account-123' } };
 
 describe('DNS desired state at the environment boundary', () => {
+  it('routes www to the root service in the same zone without inheriting permission to import records', () => {
+    const site = environmentSpecSchema.parse({
+      hosting: { provider: 'cloudrun' }, services: { store: {}, api: {} },
+      domains: [
+        { domain: 'example.com', service: 'store', dns: { ...cloudflare, connectionScope: 'dns-site',
+          adoptRecords: [{ name: 'example.com', id: 'root', type: 'A', values: ['192.0.2.5'] }] } },
+        { domain: 'www.example.com', redirectToApex: true },
+      ],
+    });
+    expect(environmentDomains(site)[1]).toEqual({
+      domain: 'www.example.com', service: 'store', redirectTo: 'example.com', dns: { ...cloudflare, connectionScope: 'dns-site' },
+    });
+    expect(routeEnvironment(site, 'www.example.com').domainService).toBe('store');
+  });
+
+  it('refuses redirects to unrelated, absent or cross-environment sites', () => {
+    const site = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+    const redirect = { domain: 'www.example.com', redirectToApex: true };
+    for (const [live, preview] of [
+      [{ domains: [redirect] }, {}], [{ domain: 'example.net', domains: [redirect] }, {}],
+      [{ domain: 'example.com', domains: [{ ...redirect, service: 'web' }] }, {}],
+      [{ domain: 'example.com', domains: [{ ...redirect, domain: 'api.example.com' }] }, {}],
+      [{ domain: 'example.com', domains: [redirect] }, { domain: 'www.example.com' }],
+    ]) {
+      expect(projectSpecSchema.safeParse({ version: 1, project: 'pairs', environments: {
+        live: { ...site, ...live }, preview: { ...site, ...preview },
+      } }).success).toBe(false);
+    }
+  });
+
   it.each([
     cloudflare,
     { provider: 'gcp', zone: { id: '123456', name: 'example.com', projectId: 'dns-project' } },

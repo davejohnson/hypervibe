@@ -18,7 +18,7 @@ import {
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
 import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
-import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
+import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema, wwwForApex } from './dns.schema.js';
 import { HEALTH_CHECK_PATH_ERROR, HEALTH_CHECK_PATH_PATTERN } from './health-check-path.js';
 export { dnsSpecSchema, dnsSecurityPolicySchema } from './dns.schema.js';
 export type { DnsSpec, DnsSecurityPolicy } from './dns.schema.js';
@@ -1936,7 +1936,10 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   domainService: z.string().trim().min(1).optional(),
   /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
   googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
-  domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
+  domains: z.array(z.object({
+    domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional(),
+    redirectToApex: z.literal(true).optional(),
+  }).strict()).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
   /** Whether Cloudflare proxies the custom-domain traffic record. Disable temporarily when origin certificate validation is stuck. */
@@ -2733,6 +2736,18 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
+    }
+    for (const [index, route] of (environment.domains ?? []).entries()) {
+      if (!route.redirectToApex) continue;
+      const root = route.domain.slice(4);
+      const paired = dnsHostnameSchema.safeParse(environment.domain).data === root
+        || environment.domains?.some(other => other.domain === root);
+      const conflict = Object.entries(spec.environments).some(([name, other]) => name !== environmentName
+        && (dnsHostnameSchema.safeParse(other.domain).data === route.domain || other.domains?.some(alias => alias.domain === route.domain)));
+      if (!paired || wwwForApex(root) !== route.domain || route.service || conflict) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domains', index],
+          message: 'A www redirect needs its root domain in this environment and uses the same service. Keep any separate www site on its existing route.' });
+      }
     }
     if (environment.googleHttpsLoadBalancer) {
       const { hostname, service, dns } = environment.googleHttpsLoadBalancer;

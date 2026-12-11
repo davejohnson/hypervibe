@@ -75,6 +75,7 @@ what would actually break or waste money:
 | SQLite or embedded file DB | Lost on restart; cannot share across copies | Use managed PostgreSQL. |
 | Background threads, `setInterval`, or in-process cron inside web server | Killed when web scales to zero; duplicated across instances | Move to `workloadKind: "worker"` (`mode: "on-demand"`) or `workloadKind: "cron"`. |
 | File locks or in-memory sessions/rate-limits/caches | Break across multiple instances or restarts | Store sessions, locks, and job state in PostgreSQL first. |
+| A new root domain serves duplicate pages at www | Links, cookies and search indexing can split across two hosts | Keep the root canonical. Hypervibe plans both HTTPS names for new roots on Google Cloud, AWS and Azure. Configure the app to redirect the exact www host to the fixed HTTPS root with HTTP 308, preserving the path and query. Respect an existing separate www site. |
 | Polling loop hitting DB every second | Prevents scale-to-zero / DB auto-pause and burns money | Use the Postgres-first `mode: "on-demand"` wake doorbell (see [workers.md](references/workers.md)). |
 
 **Pragmatic simplicity guardrails:**

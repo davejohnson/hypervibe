@@ -1,6 +1,7 @@
 import { commandEnvironment } from '../application/command-environment.js';
 import { z } from 'zod';
 import { LocalReviewCatalog } from '../adapters/storage/local-review-catalog.js';
+import { pendingDomainHint } from '../application/cloud-domain.js';
 import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
@@ -88,7 +89,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           }
           const waiting = result.customDomains?.filter(item => item.status === 'pending').map(item => item.name) ?? [];
           return commandSuccess(result, waiting.length
-            ? { hint: `The infrastructure phase is complete. HTTPS is still pending for ${waiting.join(', ')}.`, next: ['hv_launch', 'hv_plan'] }
+            ? { hint: `The infrastructure phase is complete. ${pendingDomainHint(specResult.spec.environments[environmentName], waiting)}`, next: ['hv_launch', 'hv_plan'] }
             : { hint: 'The requested infrastructure phase is complete.' });
         }
         case 'needs_dns':
@@ -160,7 +161,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
               ...(result.ciWorkflow.deployNotice ? [result.ciWorkflow.deployNotice] : []),
               `Commit and push ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch} so teammates can use this release workflow for rollback.`,
             ] } : {}),
-            hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : live,
+            hint: waiting.length ? `${live} ${pendingDomainHint(specResult.spec.environments[environmentName], waiting.map(item => item.name))} Check hv_plan for the next domain step.` : live,
             next: waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs'],
           });
         }

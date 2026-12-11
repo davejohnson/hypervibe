@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { parse } from 'tldts';
 
 /** DNS hostnames are canonicalized before comparing zone boundaries or engine keys. */
 export const dnsHostnameSchema = z.string().trim().toLowerCase().transform(value => value.replace(/\.$/, ''))
@@ -6,6 +7,14 @@ export const dnsHostnameSchema = z.string().trim().toLowerCase().transform(value
     /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/,
     'Use a complete DNS hostname without a URL, port or wildcard.',
   ));
+
+/** Only pair a registrable public root, never a tenant on a shared hosting suffix. */
+export function wwwForApex(hostname: string): string | undefined {
+  const root = dnsHostnameSchema.safeParse(hostname).data;
+  if (!root || root.length > 249) return;
+  const parsed = parse(root, { allowPrivateDomains: true });
+  if (parsed.isIcann && !parsed.isPrivate && parsed.domain === root) return `www.${root}`;
+}
 
 export const dnsSecurityPolicySchema = z.object({
   /** Private DNS is distinct intent; unsupported private-zone workflows block. */

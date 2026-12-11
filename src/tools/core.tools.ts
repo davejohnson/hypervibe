@@ -4,6 +4,7 @@ import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/s
 import path from 'node:path';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
+import { pendingDomainHint } from '../application/cloud-domain.js';
 import { recordNewCacheVersion, recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
@@ -656,6 +657,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec ?? existingRepositorySpec?.spec ?? null,
           repository => projectDefaultBranch(repository, careRoot), {
+            replace,
             recordedRemote: project?.gitRemoteUrl ?? undefined,
             installedEnvironments: new Set(retained.map(env => env.name)),
             clearedDeploy: name => asRecord(patches?.[name])?.deploy === null,
@@ -1056,7 +1058,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           warnings: engineWarnings,
           ...(engineResolutions ? { resolutions: engineResolutions } : {}),
           hint: waiting.length && !pending.length
-            ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
+            ? `${pendingDomainHint(desired, waiting)} Use hv_launch to release the app, or hv_plan to check an existing release.`
             : pending.length === 0 ? 'No infrastructure changes are needed.'
             : planned.confirmActions.length
               ? `Review the changes with the user, then hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}.`

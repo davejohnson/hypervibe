@@ -1541,7 +1541,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const proofOwners = new Map<string, string>();
   const pendingDesiredDns: PreparedDnsEntry[] = [];
-  for (const { domain, dns, service } of desiredDomains) {
+  for (const { domain, dns, service, redirectTo } of desiredDomains) {
     if (!dns || !service) return { blocked: [`Select the DNS provider, exact zone and public web service for ${domain}.`] };
     nativeDomains.push({ domain, service });
     const serviceName = serviceResourceName(context, environmentName, service);
@@ -1552,7 +1552,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (replacing?.review?.hostname === domain && (domain.length > 64 || !['asia-east1','asia-northeast1','asia-southeast1','europe-north1','europe-west1',
       'europe-west4','us-central1','us-east1','us-east4','us-west1'].includes(context.region))) return { blocked: ['This hostname or region is outside the Cloud Run domain-mapping limits. The forwarding Worker stays in service.'] };
     const forwardedHostname = replacing?.review?.hostname === domain;
-    const actions = await planDomain({ ...domainContext, serviceName }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name, forwardedHostname ? undefined : dns);
+    const actions = await planDomain({ ...domainContext, serviceName, redirectTo }, domain, environmentSpec!.services[service]!.healthCheckPath ?? '/', dns.zone.name, forwardedHostname ? undefined : dns);
     if (actions.blocked) return { blocked: [actions.blocked] };
     domainPlans.set(domain, actions);
     const readiness: DomainReadiness = { name: domain, status: 'pending' };
@@ -1596,7 +1596,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
         });
         continue;
       }
-      if (actions.serving) readiness.status = 'serving';
+      if (actions.serving && (!redirectTo || customDomains.some(site => site.name === redirectTo && site.status === 'serving'))) readiness.status = 'serving';
     }
   }
   if (pendingDesiredDns.length) {
@@ -2128,7 +2128,7 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
   if (fingerprint !== source.sourceFingerprint) return fail('The Google domain mapping changed after DNS planning. Run hv_plan again.');
   if (source.retainedAlias) {
     const { existingGoogleAlias, domainHttpsReady } = await import('./infrastructure-engine-domain.js');
-    const healthy = await domainHttpsReady(source.domain, route?.service ? environmentSpec.services[route.service]!.healthCheckPath ?? '/' : '/');
+    const healthy = await domainHttpsReady(source.domain, route?.service ? environmentSpec.services[route.service]!.healthCheckPath ?? '/' : '/', undefined, route?.redirectTo);
     const retained = await existingGoogleAlias(source.domain, route?.dns, observed, healthy);
     if (!retained?.alias || !isDeepStrictEqual(retained.alias, source.retainedAlias)) return fail('The adopted Google alias or its public HTTPS proof changed after DNS planning.');
   }
@@ -2431,7 +2431,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
           return { success: false, status: 'blocked', message: 'The reviewed hostname or its public service changed. Run hv_plan again.' };
         }
         const execute = () => executeDomainAction({ adapter: context.adapter, gcpProjectId: context.gcpProjectId, region: context.region,
-          ...(route?.service && { serviceName: serviceResourceName(context, environmentName, route.service) }) }, action);
+          ...(route?.service && { serviceName: serviceResourceName(context, environmentName, route.service), redirectTo: route.redirectTo }) }, action);
         const result = await (operation === DOMAIN_VERIFY_OPERATION ? applyToTarget(execute) : execute());
         if (operation === DOMAIN_DNS_REMOVE_OPERATION && result.success) {
           const current = ctx.repos.environments.findById(context.environment.id) ?? context.environment;

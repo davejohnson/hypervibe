@@ -439,22 +439,41 @@ consumer workflow. Hypervibe manages OpenTofu privately; no separate installatio
 or direct record-writing workaround is needed.
 
 On Google Cloud, AWS and Azure, use `environment.domain` for the canonical
-hostname and list additional names under `environment.domains`. Infer the
-destination services from the app and its routes. For a website and a separate
-API in the same environment the agent can record:
+hostname and list additional names under `environment.domains`. When you add
+a root like `example.com`, `hv_spec` also records `www.example.com` with
+`redirectToApex: true`. This applies to additional roots too. Preserve existing
+www routes and subdomains. For a website and a separate API, write
 
 ```json
 {
   "domain": "example.com",
   "domainService": "website",
   "domains": [
-    { "domain": "www.example.com" },
     { "domain": "api.example.com", "service": "backend" }
   ]
 }
 ```
 
-Use the actual service names from the project. Additional hostnames inherit
+Use the actual service names from the project. For an existing root without
+www, include `{ "domain": "www.example.com", "redirectToApex": true }` in
+`domains` when setting up the pair. Preserve the other entries. Check existing
+traffic before adopting anything.
+
+**Set up the redirect in the app as part of the domain task.** Hypervibe plans
+both HTTPS routes to the same service and checks the response. DNS alone
+cannot redirect a browser. Inspect the app first. Where authorized, add the
+framework's permanent redirect before authentication and static routes, test
+it and include it in the normal release. For Express, copy the
+[www middleware](assets/www-redirect.mjs) into the app and register
+`app.use(wwwRedirect('example.com'))`. Use the exact configured source host
+and fixed HTTPS root. Preserve path and query with HTTP 308. Only use a
+forwarded host from a trusted proxy that overwrites it. For managed AWS
+CloudFront pass `{ cloudFrontOrigin: 'actual-ecs-origin-hostname' }` as the
+second argument using the exact origin hostname from the distribution.
+Verify the root and a www deep link with `hv_plan`
+after release. Report any missing redirect or pending certificate.
+
+Other additional hostnames inherit
 the primary service unless they specify their own. When the environment has
 one public web service, the hostname needs only its name. Each name has its
 own DNS selection and HTTPS status. For an existing user-owned domain, start

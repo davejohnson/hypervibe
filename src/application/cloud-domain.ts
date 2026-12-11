@@ -17,6 +17,14 @@ import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 export type CloudDomainObservation = { blocked: string } | { identity: string; records: DesiredDnsRecord[]; serving: boolean; needsCertificateIssuance?: boolean; responseHeader?: string };
 type Observer = NonNullable<CloudEngine['observeDomain']>;
 type Cloud = 'aws' | 'azure';
+export function pendingDomainHint(env: EnvironmentSpec | undefined, waiting: string[]): string {
+  const redirects = env?.domains?.filter(item => item.redirectToApex && waiting.includes(item.domain)) ?? [];
+  const hint = `HTTPS is still pending for ${waiting.join(', ')}.`;
+  if (!redirects.length) return hint;
+  const pairs = redirects.map(({ domain }) => `${domain} to https://${domain.slice(4)}`);
+  return `${hint} Once certificates are active, verify the app’s permanent redirect from ${pairs.join(', ')} with the original path and query.`;
+}
+
 export function cloudDomainProblem(env: EnvironmentSpec): string | undefined {
   const cloud = env.hosting.provider;
   if (cloud !== 'aws' && cloud !== 'azure') return;
@@ -90,7 +98,7 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
   const pending: PreparedDnsEntry[] = [];
   const suggested: Array<{ hostname: string; dns: DnsSpec }> = [];
   let suggestedBlocked: string[] | undefined;
-  for (const { domain, service } of routes) {
+  for (const { domain, service, redirectTo } of routes) {
     const observation = domainObservations?.[domain] ?? await observe(ctx, params, domain);
     if ('blocked' in observation) return { blocked: [observation.blocked] };
     const traffic = observation.records.some(record => record.purpose === 'traffic' && record.name === domain);
@@ -121,7 +129,9 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
       customDomains.push({ name: domain, status: 'pending' });
       continue;
     }
-    const ready = traffic && observation.serving && !!service && await domainHttpsReady(domain, env.services[service]!.healthCheckPath ?? '/', observation.responseHeader);
+    const targetReady = !redirectTo || customDomains.some(site => site.name === redirectTo && site.status === 'serving');
+    const ready = traffic && observation.serving && !!service && targetReady
+      && await domainHttpsReady(domain, env.services[service]!.healthCheckPath ?? '/', observation.responseHeader, redirectTo);
     customDomains.push({ name: domain, status: ready ? 'serving' : 'pending' });
   }
   if (suggested.length) {

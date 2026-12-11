@@ -215,7 +215,7 @@ async function runLaunch(ctx: CommandContext, params: {
 
   const routes = environmentDomains(environmentSpec);
   const registrationDomain = environmentSpec.domainRegistration?.register && routes[0]?.domain;
-  const missingDns = routes.filter(route => !route.dns && route.domain !== registrationDomain);
+  const missingDns = routes.filter(route => !route.dns && !route.redirectTo && route.domain !== registrationDomain);
   if (missingDns.length) {
     const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
     const discovered: Array<{ hostname: string; dns: DnsSpec }> = [];
@@ -404,7 +404,8 @@ async function runLaunch(ctx: CommandContext, params: {
     ciWorkflow = ci;
   }
   const domains = readiness.map(({ name, status }) => ({ name, status: status === 'serving' ? 'serving' as const : 'certificate_pending' as const }));
-  const primary = environmentSpec.domain ? domains[0] : undefined;
+  const sites = routes.filter(route => !route.redirectTo);
+  const primary = environmentSpec.domain || (sites.length === 1 && routes.length > 1) ? domains[0] : undefined;
   const publicService = desiredDomainServiceName(environmentSpec);
   const serviceUrl = publicService && urls[publicService];
   if (primary?.status === 'serving' && !Object.hasOwn(environmentSpec.services, 'custom')) urls.custom = `https://${primary.name}`;

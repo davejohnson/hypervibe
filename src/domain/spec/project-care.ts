@@ -3,7 +3,8 @@ import { detectGitRemoteUrl, parseGitHubRepoFromRemote } from '../../lib/git-rem
 import { resolveDevOpsSelection } from './devops-selection.js';
 import { assertEngineCiIntent, engineCiWorkloadLimit, engineCiWorkloadProblem } from './engine-ci.js';
 import { nativeDatabaseProvider } from './database-defaults.js';
-import type { ProjectSpec } from './spec.schema.js';
+import { dnsHostnameSchema, wwwForApex } from './dns.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from './spec.schema.js';
 
 const storageProvider: Record<string, string> = { aws: 's3', azure: 'azureblob', cloudrun: 'gcs' };
 
@@ -18,10 +19,42 @@ export function checkoutDefaultBranch(root: string | null, repository: string): 
   } catch { /* A new checkout may not have fetched the remote HEAD. */ }
 }
 
+function sites(env: EnvironmentSpec) {
+  const primary = dnsHostnameSchema.safeParse(env.domain).data;
+  return [...(primary ? [{ domain: primary, dns: env.dns }] : []), ...(env.domains ?? []).filter(item => !item.redirectToApex)];
+}
+
+function recordWwwRoutes(spec: ProjectSpec, env: EnvironmentSpec, prior: EnvironmentSpec | undefined, replace: boolean, warnings: string[]) {
+  const current = sites(env);
+  const previous = new Set(prior && sites(prior).map(site => site.domain));
+  // A patch that removes the root also retires its generated companion. Leave independent routes alone.
+  if (env.domains && prior) {
+    const retired = new Set([...previous].filter(host => !current.some(site => site.domain === host)).map(wwwForApex));
+    env.domains = env.domains.filter(item => !item.redirectToApex || !retired.has(item.domain));
+  }
+  for (const { domain: root, dns } of current) {
+    const www = wwwForApex(root);
+    if (!www || dns?.policy?.exposure === 'private' || dns?.policy?.tls === 'disabled') continue;
+    const claimed = Object.values(spec.environments).some(other =>
+      dnsHostnameSchema.safeParse(other.domain).data === www || other.domains?.some(item => item.domain === www)
+      || other.edgeDomain?.hostname === www || other.googleHttpsLoadBalancer?.hostname === www);
+    if (claimed) continue;
+    if (previous.has(root)) {
+      // Arrays replace on merge. Replaying the original domain patch must retain the paired route and its DNS evidence.
+      const pair = prior?.domains?.find(item => item.domain === www && item.redirectToApex);
+      if (pair && !replace) (env.domains ??= []).push(pair);
+      continue;
+    }
+    (env.domains ??= []).push({ domain: www, redirectToApex: true });
+    warnings.push(`Hypervibe will plan DNS and HTTPS for ${www}. In the app, redirect ${www} to https://${root} with HTTP 308, keeping the path and query. Verify both names after release.`);
+  }
+}
+
 /** Fill defaults for newly managed resources. Persist explicit policy so legacy projects keep their own choices. */
 export async function applyProjectCareDefaults(
   spec: ProjectSpec, previous: ProjectSpec | null, defaultBranch: (repository: string) => Promise<string | undefined>,
   options: {
+    replace?: boolean;
     recordedRemote?: string;
     installedEnvironments?: ReadonlySet<string>;
     clearedDeploy?: (name: string) => boolean;
@@ -41,6 +74,7 @@ export async function applyProjectCareDefaults(
     const provider = env.hosting.provider;
     if (!storageProvider[provider]) continue;
     const prior = previous?.environments[name];
+    recordWwwRoutes(spec, env, prior, options.replace === true, warnings);
     const newEnvironment = !prior && !options.installedEnvironments?.has(name);
     if (githubActions && newEnvironment && env.production === false && !env.deploy
       && !options.clearedDeploy?.(name) && Object.keys(env.services).length) {

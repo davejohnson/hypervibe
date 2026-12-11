@@ -16,7 +16,7 @@ export const DOMAIN_VERIFY_OPERATION = 'gcpDomainVerify';
 export const DOMAIN_DNS_OPERATION = 'gcpDomainDns';
 export const DOMAIN_READY_OPERATION = 'gcpDomainReady';
 export const DOMAIN_DNS_REMOVE_OPERATION = 'gcpDomainDnsRemove';
-export interface DomainContext { adapter: CloudRunAdapter; gcpProjectId: string; region: string; serviceName?: string }
+export interface DomainContext { adapter: CloudRunAdapter; gcpProjectId: string; region: string; serviceName?: string; redirectTo?: string }
 type Ownership = 'present' | 'absent' | 'api-disabled' | { unknown: string };
 export type DomainMappingObservation = { state: 'absent' } | { state: 'unknown'; reason: string } | {
   state: 'present'; uid: string; namespace: string; domain: string; serviceName: string;
@@ -123,17 +123,25 @@ function healthUrl(domain: string, path: string): URL | undefined {
   } catch { return undefined; }
 }
 
-async function successfulHttps(url: URL, responseHeader?: string): Promise<boolean> {
+async function successfulHttps(url: URL, responseHeader?: string, redirectTo?: string): Promise<boolean> {
   try {
+    if (redirectTo) {
+      if (url.hostname !== `www.${redirectTo}`) return false;
+      // Exercise a deep link even when the app's ordinary health check is the homepage.
+      url = new URL('/.well-known/hypervibe/www?check=1&path=a%2Fb', url);
+    }
     const response = await fetchWithRetry(url, { redirect: 'manual', signal: AbortSignal.timeout(20_000) }, 1);
     await response.body?.cancel();
-    return response.status >= 200 && response.status < 300 && (!responseHeader || Boolean(response.headers.get(responseHeader)));
+    if (responseHeader && !response.headers.get(responseHeader)) return false;
+    if (redirectTo) return (response.status === 301 || response.status === 308)
+      && response.headers.get('location') === `https://${redirectTo}${url.pathname}${url.search}`;
+    return response.status >= 200 && response.status < 300;
   } catch { return false; }
 }
 
-export async function domainHttpsReady(domain: string, path: string, responseHeader?: string): Promise<boolean> {
+export async function domainHttpsReady(domain: string, path: string, responseHeader?: string, redirectTo?: string): Promise<boolean> {
   const url = healthUrl(domain, path);
-  return !!url && await successfulHttps(url, responseHeader);
+  return !!url && await successfulHttps(url, responseHeader, redirectTo);
 }
 
 /** A known Google alias can keep serving an already-issued subdomain mapping even when its current instructions use IPs. */
@@ -190,7 +198,7 @@ export async function planDomain(context: DomainContext, requestedDomain: string
   }
   const metadata = { gcpProjectId: context.gcpProjectId, region: context.region, domain, verificationDomain,
     ...(context.serviceName ? { serviceName: context.serviceName } : {}) };
-  const ready = mapping.state === 'present' && mapping.ready && await successfulHttps(url);
+  const ready = mapping.state === 'present' && mapping.ready && await successfulHttps(url, undefined, context.redirectTo);
   const retained = ownership === 'present' ? await existingGoogleAlias(domain, dns, mapping, ready) : undefined;
   if (retained?.blocked) return block(retained.blocked);
   if (retained?.alias) dnsRecords.splice(0, dnsRecords.length, { key: 'gcp_domain_cname', name: domain, type: 'CNAME',
@@ -202,7 +210,9 @@ export async function planDomain(context: DomainContext, requestedDomain: string
       reason: ownership === 'present' ? `Google verified the deployment identity for ${verificationDomain}.` : `Ask Google to verify the reviewed DNS proof for ${verificationDomain}.`,
       metadata: { ...metadata, operation: DOMAIN_VERIFY_OPERATION } }],
     after: [{ id: `domain-ready:${domain}`, type: ready ? 'noop' : 'update', resource: { kind: 'domain', name: `${domain} certificate`, provider: 'gcp' },
-      verified: true, reason: 'Verify the exact mapping, issued certificate and successful HTTPS response.',
+      verified: true, reason: context.redirectTo
+        ? `Verify that ${domain} permanently redirects to https://${context.redirectTo} with the original path and query.`
+        : 'Verify the exact mapping, issued certificate and successful HTTPS response.',
       metadata: { ...metadata, operation: DOMAIN_READY_OPERATION, healthPath,
         ...(mapping.state === 'present' && { sourceFingerprint: mapping.sourceFingerprint }) } }],
     dnsRecords, ownershipPresent: ownership === 'present', mappingPresent: mapping.state === 'present', verificationDomain,
@@ -257,7 +267,8 @@ export async function executeDomainAction(context: DomainContext, action: PlanAc
     const healthPath = typeof metadata.healthPath === 'string' ? metadata.healthPath : '/';
     const url = healthUrl(domain, healthPath);
     if (!url) return { success: false, status: 'blocked', message: 'The health check must stay on the reviewed HTTPS hostname.' };
-    if (await successfulHttps(url)) return { success: true, message: 'The issued custom-domain certificate and HTTPS response are verified.', data: { url: `https://${domain}` } };
+    if (await successfulHttps(url, undefined, context.redirectTo)) return { success: true, message: 'The issued custom-domain certificate and HTTPS response are verified.', data: { url: `https://${domain}` } };
+    if (context.redirectTo) return { success: false, status: 'pending', message: `Check the app’s permanent redirect from ${domain} to https://${context.redirectTo}. Keep the path and query, then check again with hv_plan.` };
     return { success: false, status: 'pending', message: 'The custom domain did not return a successful HTTPS response. Run hv_plan again after the application is ready.' };
   }
   return { success: false, status: 'blocked', message: 'No domain authority exists for this action.' };

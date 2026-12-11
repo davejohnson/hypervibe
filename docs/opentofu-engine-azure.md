@@ -504,7 +504,7 @@ preview warns that all of them go with it.
 
 ## Custom HTTPS for a testing environment
 
-Set the primary hostname in `domain` and its public DNS zone in `dns`. When an environment has multiple public web services, select the primary service with `domainService`. Add aliases or independently routed hostnames to `domains`. Each entry has a `domain`, its own `dns` selection and an optional `service` that defaults to the primary service. For example, the apex and `www` can share the site while `api` targets a separate public Container App. The launch workflow can discover an accessible zone for each hostname.
+Set the primary hostname in `domain` and its public DNS zone in `dns`. When an environment has multiple public web services, select the primary service with `domainService`. Add aliases or independently routed hostnames to `domains`. Independent entries have a `domain`, their own `dns` selection and an optional `service` that defaults to the primary service. Hypervibe adds [www for a new root](domain-security-readiness.md#root-domains-and-www) on the same service. Redirect it in the app. An API can target a separate public Container App. The launch workflow can discover an accessible zone for each hostname.
 
 Azure requires an ASUID TXT proof and a DNS-only traffic record for each hostname. A subdomain points directly to its app through a CNAME. A zone apex points to the Container Apps environment's public IPv4 address through an A record. Existing CAA restrictions must allow DigiCert. [Azure DNS and certificate requirements](https://learn.microsoft.com/en-us/azure/container-apps/custom-domains-managed-certificates)
 

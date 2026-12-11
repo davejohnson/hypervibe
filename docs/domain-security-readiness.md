@@ -41,6 +41,34 @@ change certificates, or block infrastructure apply. Signing and delegation must
 be reviewed together before changes; this feature does not yet compare DS/DNSKEY
 records or propose corrective lifecycle actions.
 
+## Root domains and www
+
+For a new public root domain on Google Cloud, AWS or Azure, `hv_spec` adds a
+second hostname to the same web service. For example, adding `example.com`
+also records `{ "domain": "www.example.com", "redirectToApex": true }` in
+`domains`. The same default applies to a root in `domains`. It leaves existing
+specs, subdomains, private hosting suffixes and separately configured www sites
+alone. To pair a previously saved root, add that entry explicitly. To keep
+only the root, omit the paired entry in a complete `hv_spec` replacement
+with `replace: true`. Ordinary patches preserve the pair. Removing the root
+also drops its paired redirect from the desired routes.
+
+The www route inherits the root's zone and connection unless it has its own
+`dns` selection. Existing records still require their own evidence and approval.
+Each hostname has a separate certificate check and can generate its own DNS,
+certificate or hosting changes. Review both names and any charges before apply.
+
+The application sends the redirect. Configure a permanent redirect before
+other routes from the exact www host to the fixed HTTPS root, preserving the
+path and query. The [Node middleware](../skills/hypervibe/assets/www-redirect.mjs)
+works with Express when the public host reaches the application in Host. Behind
+CloudFront set the middleware's `cloudFrontOrigin` option to the exact ECS
+origin hostname. Only that origin checks the public host supplied by the
+managed distribution in `X-Forwarded-Host`. Hypervibe
+checks the root's normal health path and separately sends a request to a deep
+link on www. Only a 301 or 308 to the exact HTTPS root with the same path and
+query passes. The check never follows the redirect.
+
 ## Explicit DNS intent
 
 An environment can declare `dns` separately from `hosting`. The selected DNS

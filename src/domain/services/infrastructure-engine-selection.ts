@@ -211,11 +211,20 @@ export { domainServiceFor };
 export function environmentDomains(environment: EnvironmentSpec) {
   const primary = environment.domain?.trim().toLowerCase().replace(/\.$/, '');
   const defaultService = domainServiceFor(environment);
-  return [
+  const sites: Array<{ domain: string; dns: EnvironmentSpec['dns']; service: string | undefined; redirectTo?: string }> = [
     ...(primary ? [{ domain: primary, dns: environment.dns, service: defaultService }] : []),
-    ...(environment.domains ?? []).map(({ domain, dns, service }) => ({ domain, dns,
+    ...(environment.domains ?? []).filter(item => !item.redirectToApex).map(({ domain, dns, service }) => ({ domain, dns,
       service: service === undefined ? defaultService : domainServiceFor(environment, service) })),
   ];
+  const redirects = (environment.domains ?? []).filter(item => item.redirectToApex).map(({ domain, dns }) => {
+    const root = sites.find(site => site.domain === domain.slice(4));
+    if (!root) throw new Error(`No root domain for ${domain}.`);
+    // A zone can serve both names. Permission to import an existing record is hostname-specific.
+    const inherited = root.dns && { ...root.dns };
+    if (inherited) delete inherited.adoptRecords;
+    return { domain, dns: dns ?? inherited, service: root.service, redirectTo: root.domain };
+  });
+  return [...sites, ...redirects];
 }
 
 /** Project one declared hostname for native APIs and DNS planners that operate on a single route. */

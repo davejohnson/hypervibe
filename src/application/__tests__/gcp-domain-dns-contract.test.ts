@@ -14,6 +14,29 @@ const mapping = { metadata: { name: 'app.example.com', namespace: '123456789', u
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 
 describe('Cloud Run domain source contract', () => {
+  it('rechecks the permanent www redirect against the selected root at apply', async () => {
+    const www = 'www.example.com';
+    const selected = { ...context, redirectTo: 'example.com' };
+    let destination = 'example.com';
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = new URL(input);
+      if (url.pathname.endsWith('/webResource')) return json(owned);
+      if (url.pathname.includes('/domainmappings/')) return json({ ...mapping, metadata: { ...mapping.metadata, name: www },
+        status: { ...mapping.status, resourceRecords: [{ name: 'www', type: 'CNAME', rrdata: 'provider-observed.example.net.' }] } });
+      if (url.hostname !== www) throw new Error('Unexpected redirect target');
+      return new Response(null, { status: 308, headers: { location: `https://${destination}${url.pathname}${url.search}` } });
+    }));
+    const plan = await planDomain(selected, www, '/health', 'example.com');
+    expect(plan.serving).toBe(true);
+    const action = plan.after[0];
+    if (!action) throw new Error('Missing HTTPS readiness action');
+    destination = 'other.example.com';
+    expect(await executeDomainAction(selected, action)).toMatchObject({ success: false, status: 'pending' });
+    destination = 'example.com';
+    expect(await executeDomainAction(selected, action)).toMatchObject({ success: true });
+    expect((await planDomain(context, www, '/health', 'example.com')).serving).toBe(false);
+  });
+
   it('recognises an observed certificate delay while rejecting stale, failed or unrelated conditions', async () => {
     const wait = { type: 'Ready', status: 'Unknown', reason: 'CertificatePending' };
     const observation = async (conditions: Array<{ type: string; status: string; reason?: string }>, observedGeneration = 1) => {

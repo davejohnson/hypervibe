@@ -251,6 +251,45 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
+  it.each(['cloudrun', 'aws', 'azure'])('pairs new root domains with www on %s and preserves explicit routes', async provider => {
+    const t = await makeClient();
+    const project = 'paired-hosts';
+    const dns = { provider: 'cloudflare', zone: { name: 'example.co.uk', id: 'zone', accountId: 'account' },
+      adoptRecords: [{ id: 'root-id', name: 'example.co.uk', type: 'A', values: ['192.0.2.1'] }] };
+    const site = { hosting: { provider }, services: { web: {}, shop: {} } };
+    const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
+    try {
+      new ProjectRepository().create({ name: project, defaultPlatform: provider });
+      const result = await t.call('hv_spec', { project, spec: { environments: {
+        live: { ...site, domain: 'Example.CO.UK.', dns, domainService: 'web',
+          domains: [{ domain: 'shop.example.org', service: 'shop' }, { domain: 'example.net', service: 'shop' }] },
+        custom: { ...site, domain: 'example.com', domainService: 'web', domains: [{ domain: 'www.example.com', service: 'shop' }] },
+        preview: { ...site, domain: 'staging.example.org', domainService: 'web' },
+      } } });
+      expect(result.ok).toBe(true);
+      const saved = await read();
+      expect(saved.live.domains).toEqual([
+        { domain: 'shop.example.org', service: 'shop' }, { domain: 'example.net', service: 'shop' },
+        { domain: 'www.example.co.uk', redirectToApex: true },
+        { domain: 'www.example.net', redirectToApex: true },
+      ]);
+      expect(saved.custom.domains).toEqual([{ domain: 'www.example.com', service: 'shop' }]);
+      expect(saved.preview.domains).toBeUndefined();
+      expect((await t.call('hv_spec', { project, spec: {} })).ok).toBe(true);
+      expect(await read()).toEqual(saved);
+      const replay = { live: { domains: [{ domain: 'shop.example.org', service: 'shop' }, { domain: 'example.net', service: 'shop' }] } };
+      expect((await t.call('hv_spec', { project, spec: { environments: replay } })).ok).toBe(true);
+      expect(await read()).toEqual(saved);
+      expect((await t.call('hv_spec', { project, spec: { environments: {
+        live: { domain: null, dns: null, domainService: null },
+      } } })).ok).toBe(true);
+      expect((await read()).live.domains).toEqual([
+        { domain: 'shop.example.org', service: 'shop' }, { domain: 'example.net', service: 'shop' },
+        { domain: 'www.example.net', redirectToApex: true },
+      ]);
+    } finally { await t.close(); }
+  });
+
   it('records new managed database defaults and leaves existing database declarations alone', async () => {
     const t = await makeClient();
     const name = 'database-settings';

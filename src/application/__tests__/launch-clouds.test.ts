@@ -176,6 +176,17 @@ describe('hv_launch on AWS and Azure', () => {
   const domain = 'shop.example.org';
   const dns = { provider: 'aws' as const, zone: { id: 'Z42', accountId: '123456789012', name: 'example.org' } };
 
+  it('discovers the root zone only once for the default www redirect', async () => {
+    const discovery = vi.spyOn(discover, 'discoverDnsZone').mockResolvedValue({ dns });
+    try {
+      const result = await launch('cloudrun', 'shop', { domains: [
+        { domain: 'example.org' }, { domain: 'www.example.org', redirectToApex: true },
+      ] });
+      expect(result).toMatchObject({ status: 'needs_dns', hostname: 'example.org', dns });
+      expect(discovery).toHaveBeenCalledTimes(1);
+    } finally { discovery.mockRestore(); }
+  });
+
   it.each(['aws', 'azure', 'cloudrun'] as const)('discovers DNS for the selected hostname before %s hosting access', async provider => {
     const discovery = vi.spyOn(discover, 'discoverDnsZone').mockResolvedValue({ dns });
     try {
@@ -229,6 +240,12 @@ describe('hv_launch on AWS and Azure', () => {
         expect(result).toMatchObject({ status: 'live', domain: { name: domain, status: status === 'serving' ? 'serving' : 'certificate_pending' } });
         if (result.status === 'live') expect(result.urls.custom).toBe(status === 'serving' ? 'https://shop.example.org' : undefined);
       }
+      planner.mockResolvedValueOnce({ ...saved, customDomains: [
+        { name: 'example.org', status: 'serving' }, { name: 'www.example.org', status: 'serving' },
+      ] });
+      expect(await launch(provider, 'shop', { domains: [
+        { domain: 'example.org', dns }, { domain: 'www.example.org', redirectToApex: true },
+      ] })).toMatchObject({ status: 'live', primaryUrl: 'https://example.org' });
     } finally { access.mockRestore(); dnsAccessCheck.mockRestore(); planner.mockRestore(); release.mockRestore(); }
   });
 

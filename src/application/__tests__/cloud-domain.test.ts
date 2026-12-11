@@ -187,6 +187,32 @@ it('keeps a former site returning 200 from being reported as the deployed CloudF
   expect(await planCloudDomain(ctx, input, saved, observe)).toMatchObject({ customDomain: { status: 'serving' } });
 });
 
+it.each(['aws', 'azure'] as const)('verifies the exact permanent www redirect on %s without following it', async provider => {
+  const input = params(provider);
+  const root = 'example.org', www = 'www.example.org';
+  Object.assign(input.spec.environments.site, { domain: root, domains: [{ domain: www, redirectToApex: true }] });
+  const observations = Object.fromEntries([root, www].map(name => [name, {
+    identity: name, serving: true, records: [{ ...records[0], name }], responseHeader: 'x-origin',
+  }]));
+  vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ ready: true, actions: [] });
+  const get = vi.spyOn(network, 'fetchWithRetry');
+  const path = '/.well-known/hypervibe/www?check=1&path=a%2Fb';
+  for (const [status, location, expected] of [
+    [308, 'https://example.org' + path, 'serving'], [301, 'https://example.org' + path, 'serving'],
+    [200, '', 'pending'], [302, 'https://example.org' + path, 'pending'],
+    [308, 'https://elsewhere.example.org' + path, 'pending'], [308, 'https://example.org/.well-known/hypervibe/www', 'pending'],
+  ] as const) {
+    get.mockResolvedValueOnce(new Response(null, { headers: { 'x-origin': 'yes' } }))
+      .mockResolvedValueOnce(new Response(null, { status, headers: { location, 'x-origin': 'yes' } }));
+    expect(await planCloudDomain(ctx, input, { ...saved, domainObservations: observations }, vi.fn())).toMatchObject({
+      customDomains: [{ name: root, status: 'serving' }, { name: www, status: expected }],
+    });
+    expect(get.mock.calls.map(([url]) => String(url))).toEqual(['https://example.org/health', 'https://www.example.org' + path]);
+    expect(get.mock.calls[1]?.[1]?.redirect).toBe('manual');
+    get.mockClear();
+  }
+});
+
 it('uses each native observation once per plan and checks the health path of the selected service', async () => {
   const input = params('aws');
   const env = input.spec.environments.site!;
