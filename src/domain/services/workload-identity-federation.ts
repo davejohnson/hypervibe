@@ -22,6 +22,7 @@ export const ANTHROPIC_WIF_TOKEN_ENDPOINT = 'https://api.anthropic.com/v1/oauth/
 export const OPENAI_WIF_SETUP_URL = 'https://platform.openai.com/settings/organization/security/workload-identity-provider';
 export const OPENAI_WIF_DOCS_URL = 'https://developers.openai.com/api/docs/guides/workload-identity-federation/github-actions';
 export const ANTHROPIC_WIF_SETUP_URL = 'https://platform.claude.com/keys/workload-identity';
+export const ANTHROPIC_WIF_HISTORY_URL = 'https://platform.claude.com/keys/workload-identity?tab=history';
 export const ANTHROPIC_WIF_DOCS_URL = 'https://platform.claude.com/docs/en/manage-claude/workload-identity-federation';
 export const GEMINI_VERTEX_DOCS_URL = 'https://ai.google.dev/gemini-api/docs/migrate-to-vertex';
 
@@ -158,6 +159,7 @@ export function desiredFederatedVariables(
   const set: Record<string, string> = {
     ANTHROPIC_FEDERATION_RULE_ID: spec.federation.federationRuleId,
     ANTHROPIC_ORGANIZATION_ID: spec.federation.organizationId,
+    ANTHROPIC_WIF_AUDIENCE: spec.federation.audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE,
   };
   const unset: string[] = [];
   if (spec.federation.serviceAccountId) {
@@ -169,11 +171,6 @@ export function desiredFederatedVariables(
     set.ANTHROPIC_WORKSPACE_ID = spec.federation.workspaceId;
   } else {
     unset.push('ANTHROPIC_WORKSPACE_ID');
-  }
-  if (spec.federation.audience) {
-    set.ANTHROPIC_WIF_AUDIENCE = spec.federation.audience;
-  } else {
-    unset.push('ANTHROPIC_WIF_AUDIENCE');
   }
   return { set, unset };
 }
@@ -518,7 +515,8 @@ export function buildKeylessCredentialGuidance(params: {
   ];
   const summary = [
     `Keyless option (recommended): set up Anthropic Workload Identity Federation instead of storing a static ${meta.defaultKeyName}.`,
-    `Open ${meta.setupUrl}, choose Connect workload -> GitHub Actions (issuer "${GITHUB_ACTIONS_OIDC_ISSUER}"), and trust ${claimsToTrust.join('; ')}.`,
+    `Open ${meta.setupUrl}, choose Connect workload -> GitHub Actions (issuer "${GITHUB_ACTIONS_OIDC_ISSUER}", audience "${ANTHROPIC_WIF_DEFAULT_AUDIENCE}"), and trust ${claimsToTrust.join('; ')}.`,
+    `If the Anthropic wizard adds a default event_name == "push" condition, remove it so manual workflow_dispatch verification and non-push workflows can match.`,
     `Record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in secrets.ANTHROPIC_API_KEY with ownership="federated", provider="anthropic", and your githubActions target.`,
     `Note: remove any existing ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN secret in GitHub Actions because static keys override federation. Fallback: keep ownership="delegated" and supply a static API key via secretRefs.`,
   ].join(' ');
@@ -529,6 +527,7 @@ export function buildKeylessCredentialGuidance(params: {
     setupUrl: meta.setupUrl,
     docsUrl: meta.docsUrl,
     issuer: GITHUB_ACTIONS_OIDC_ISSUER,
+    audience: ANTHROPIC_WIF_DEFAULT_AUDIENCE,
     claimsToTrust,
     collectFields,
     conflictingSecrets: meta.conflictingSecrets,
@@ -576,10 +575,13 @@ export function explainWorkloadIdentityError(
   if (combined.includes('workspace')) {
     return `Anthropic rejected the token exchange because a workspace is required or unauthorized (HTTP ${status}: ${detail || code}). Set ANTHROPIC_WORKSPACE_ID (wrkspc_...) if the rule covers more than one workspace and ensure the service account is a member of that workspace.`;
   }
-  if (combined.includes('invalid_grant') || combined.includes('claim') || combined.includes('match')) {
-    return `Anthropic did not match the federation rule for this workflow (HTTP ${status}: ${detail || code}). Check ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, and the repository/branch/environment match conditions at ${ANTHROPIC_WIF_SETUP_URL}.`;
+  if (status === 401 || combined.includes('authentication_error')) {
+    return `Anthropic rejected the GitHub OIDC token exchange (HTTP ${status}: ${detail || code}). Check the exact failure reason on the Anthropic History tab at ${ANTHROPIC_WIF_HISTORY_URL} — common causes are an audience mismatch (default is "${ANTHROPIC_WIF_DEFAULT_AUDIENCE}") or a rule condition like event_name == "push" rejecting a manual workflow_dispatch run.`;
   }
-  return `Anthropic token exchange failed (HTTP ${status}${code ? ` ${code}` : ''})${detail ? `: ${detail}` : ''}. Verify your federation issuer, rule, and service account at ${ANTHROPIC_WIF_SETUP_URL}.`;
+  if (combined.includes('invalid_grant') || combined.includes('claim') || combined.includes('match')) {
+    return `Anthropic did not match the federation rule for this workflow (HTTP ${status}: ${detail || code}). Check ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, and your match conditions (including event_name) at ${ANTHROPIC_WIF_HISTORY_URL}.`;
+  }
+  return `Anthropic token exchange failed (HTTP ${status}${code ? ` ${code}` : ''})${detail ? `: ${detail}` : ''}. Verify your federation issuer, rule, and recent failures at ${ANTHROPIC_WIF_HISTORY_URL}.`;
 }
 
 function buildOidcExchangeRunner(params: {
@@ -693,7 +695,7 @@ export function buildAnthropicOidcExchangeScript(): string {
       '  const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID;',
       '  if (!ruleId || !orgId) throw new Error("Missing Anthropic workload identity variables. Set ANTHROPIC_FEDERATION_RULE_ID and ANTHROPIC_ORGANIZATION_ID as GitHub Actions variables.");',
     ],
-    audienceExpr: 'process.env.ANTHROPIC_WIF_AUDIENCE',
+    audienceExpr: `process.env.ANTHROPIC_WIF_AUDIENCE || ${JSON.stringify(ANTHROPIC_WIF_DEFAULT_AUDIENCE)}`,
     payloadLines: [
       '  const payload = {',
       '    grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",',
@@ -708,8 +710,11 @@ export function buildAnthropicOidcExchangeScript(): string {
       '    if (combined.includes("workspace")) {',
       '      throw new Error("Anthropic rejected the token exchange because a workspace is required or unauthorized (HTTP " + exchangeRes.status + ": " + (detail || code) + "). Set ANTHROPIC_WORKSPACE_ID (wrkspc_...) when the rule covers multiple workspaces and confirm the service account belongs to that workspace.");',
       '    }',
+      '    if (exchangeRes.status === 401 || combined.includes("authentication_error")) {',
+      `      throw new Error("Anthropic rejected the GitHub OIDC token exchange (HTTP " + exchangeRes.status + ": " + (detail || code) + "). Check the exact failure reason on the Anthropic History tab at ${ANTHROPIC_WIF_HISTORY_URL} — common causes are an audience mismatch (default is ${ANTHROPIC_WIF_DEFAULT_AUDIENCE}) or a rule condition like event_name == \\"push\\" rejecting a manual workflow_dispatch run.");`,
+      '    }',
       '    if (combined.includes("invalid_grant") || combined.includes("claim") || combined.includes("match")) {',
-      `      throw new Error("Anthropic did not match the federation rule for this workflow (HTTP " + exchangeRes.status + ": " + (detail || code) + "). Check ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, and your match conditions at ${ANTHROPIC_WIF_SETUP_URL}.");`,
+      `      throw new Error("Anthropic did not match the federation rule for this workflow (HTTP " + exchangeRes.status + ": " + (detail || code) + "). Check ANTHROPIC_FEDERATION_RULE_ID, ANTHROPIC_ORGANIZATION_ID, and your match conditions (including event_name) at ${ANTHROPIC_WIF_HISTORY_URL}.");`,
       '    }',
     ],
   });

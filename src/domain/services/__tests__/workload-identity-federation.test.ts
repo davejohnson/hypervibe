@@ -20,9 +20,12 @@ import {
   planGitHubInfrastructure,
 } from '../github-infrastructure.service.js';
 import {
+  ANTHROPIC_WIF_DEFAULT_AUDIENCE,
+  ANTHROPIC_WIF_HISTORY_URL,
   ANTHROPIC_WIF_SETUP_URL,
   ANTHROPIC_WIF_TOKEN_ENDPOINT,
   buildKeylessCredentialGuidance,
+  explainWorkloadIdentityError,
   GITHUB_ACTIONS_OIDC_ISSUER,
   OPENAI_WIF_DEFAULT_AUDIENCE,
   OPENAI_WIF_SETUP_URL,
@@ -442,7 +445,8 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       expect(vendorCalled).toBe(false);
       expect(conflict.stderr).toContain('overrides Anthropic workload identity federation');
 
-      // Success path with workspace_id & service_account_id
+      // Success path with workspace_id & service_account_id and omitted ANTHROPIC_WIF_AUDIENCE (empty string as emitted by GitHub Actions)
+      let seenAudience = '';
       let seenPayload: Record<string, unknown> = {};
       const ok = await runEmbeddedScript({
         script,
@@ -452,8 +456,11 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
           ANTHROPIC_ORGANIZATION_ID: '00000000-0000-0000-0000-000000000000',
           ANTHROPIC_SERVICE_ACCOUNT_ID: 'svac_01xyz',
           ANTHROPIC_WORKSPACE_ID: 'wrkspc_01main',
+          ANTHROPIC_WIF_AUDIENCE: '',
         },
-        oidcHandler: (_req, res) => {
+        oidcHandler: (req, res) => {
+          const u = new URL(req.url!, 'http://127.0.0.1');
+          seenAudience = u.searchParams.get('audience') ?? '';
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ value: 'gh.jwt.anthropic_subject' }));
         },
@@ -464,6 +471,7 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
         },
       });
       expect(ok.exitCode).toBe(0);
+      expect(seenAudience).toBe(ANTHROPIC_WIF_DEFAULT_AUDIENCE);
       expect(seenPayload).toEqual({
         grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
         assertion: 'gh.jwt.anthropic_subject',
@@ -474,6 +482,57 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       });
       expect(ok.stdout).toContain('::add-mask::sk-ant-oat01-shortlived');
       expect(ok.githubOutput).toContain('sk-ant-oat01-shortlived');
+
+      // Explicit custom ANTHROPIC_WIF_AUDIENCE overrides the default
+      let customAudience = '';
+      const customAudOk = await runEmbeddedScript({
+        script,
+        vendorHost: ANTHROPIC_WIF_TOKEN_ENDPOINT,
+        env: {
+          ANTHROPIC_FEDERATION_RULE_ID: 'fdrl_01abc',
+          ANTHROPIC_ORGANIZATION_ID: '00000000-0000-0000-0000-000000000000',
+          ANTHROPIC_WIF_AUDIENCE: 'https://custom.anthropic.example',
+        },
+        oidcHandler: (req, res) => {
+          const u = new URL(req.url!, 'http://127.0.0.1');
+          customAudience = u.searchParams.get('audience') ?? '';
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ value: 'gh.jwt.anthropic_subject' }));
+        },
+        vendorHandler: (_body, _req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ access_token: 'sk-ant-oat01-shortlived', token_type: 'Bearer', expires_in: 600 }));
+        },
+      });
+      expect(customAudOk.exitCode).toBe(0);
+      expect(customAudience).toBe('https://custom.anthropic.example');
+
+      // Real Anthropic HTTP 401 generic authentication_error points directly to the History tab and event_name/audience hints
+      const auth401Payload = {
+        type: 'error',
+        error: { type: 'authentication_error', message: 'Authentication failed' },
+      };
+      const auth401 = await runEmbeddedScript({
+        script,
+        vendorHost: ANTHROPIC_WIF_TOKEN_ENDPOINT,
+        env: {
+          ANTHROPIC_FEDERATION_RULE_ID: 'fdrl_01abc',
+          ANTHROPIC_ORGANIZATION_ID: '00000000-0000-0000-0000-000000000000',
+        },
+        oidcHandler: (_req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ value: 'gh.jwt.anthropic_subject' }));
+        },
+        vendorHandler: (_body, _req, res) => {
+          res.writeHead(401, { 'content-type': 'application/json' });
+          res.end(JSON.stringify(auth401Payload));
+        },
+      });
+      expect(auth401.exitCode).not.toBe(0);
+      expect(auth401.stderr).toContain(ANTHROPIC_WIF_HISTORY_URL);
+      expect(auth401.stderr).toContain('event_name');
+      expect(explainWorkloadIdentityError('anthropic', 401, auth401Payload)).toContain(ANTHROPIC_WIF_HISTORY_URL);
+      expect(explainWorkloadIdentityError('anthropic', 401, auth401Payload)).toContain('event_name');
 
       // Missing workspace_id error path
       const workspaceErr = await runEmbeddedScript({
@@ -633,6 +692,8 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       });
       expect(anthropicGuidance.setupUrl).toBe(ANTHROPIC_WIF_SETUP_URL);
       expect(anthropicGuidance.issuer).toBe(GITHUB_ACTIONS_OIDC_ISSUER);
+      expect(anthropicGuidance.audience).toBe(ANTHROPIC_WIF_DEFAULT_AUDIENCE);
+      expect(anthropicGuidance.summary).toContain('event_name');
       expect(anthropicGuidance.claimsToTrust.join(' ')).toContain('repository == "acme/demo"');
       expect(anthropicGuidance.claimsToTrust.join(' ')).toContain('environment in ["production"]');
     });
@@ -710,6 +771,7 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       expect(vars.get('OPENAI_WIF_AUDIENCE')?.value).toBe('https://api.openai.com/v1');
       expect(vars.get('ANTHROPIC_FEDERATION_RULE_ID')?.value).toBe('fdrl_live_1');
       expect(vars.get('ANTHROPIC_ORGANIZATION_ID')?.value).toBe('11111111-1111-1111-1111-111111111111');
+      expect(vars.get('ANTHROPIC_WIF_AUDIENCE')?.value).toBe(ANTHROPIC_WIF_DEFAULT_AUDIENCE);
       expect(vars.has('ANTHROPIC_WORKSPACE_ID')).toBe(false);
       expect(adapter.deleteRepositoryVariable).toHaveBeenCalledWith('acme', 'demo', 'ANTHROPIC_WORKSPACE_ID');
 
