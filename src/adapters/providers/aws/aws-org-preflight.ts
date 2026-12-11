@@ -43,8 +43,7 @@ export async function probeAwsOrgPolicies(params: {
   const needsS3Storage = targetEnvs.some((env) =>
     Object.values(env.storage ?? {}).some((s) => s.provider === 's3')
   );
-  const actionsToCheck = [
-    'iam:CreateAccessKey',
+  const regionalActions = [
     'ecs:CreateService',
     ...(needsS3Storage ? ['s3:PutBucketPolicy'] : []),
   ];
@@ -52,7 +51,11 @@ export async function probeAwsOrgPolicies(params: {
   let results: AwsSimulatedActionResult[];
   try {
     if (params.simulateActions) {
-      results = await params.simulateActions(actionsToCheck, params.region);
+      const [iamResults, regionalResults] = await Promise.all([
+        params.simulateActions(['iam:CreateAccessKey'], 'us-east-1'),
+        params.simulateActions(regionalActions, params.region),
+      ]);
+      results = [...iamResults, ...regionalResults];
     } else if (params.session) {
       const iam = new IAMClient({
         region: 'us-east-1',
@@ -62,14 +65,24 @@ export async function probeAwsOrgPolicies(params: {
           sessionToken: params.session.sessionToken,
         },
       });
-      const response = await iam.send(new SimulatePrincipalPolicyCommand({
-        PolicySourceArn: identityArn,
-        ActionNames: actionsToCheck,
-        ContextEntries: [
-          { ContextKeyName: 'aws:RequestedRegion', ContextKeyValues: [params.region], ContextKeyType: 'string' },
-        ],
-      }));
-      results = response.EvaluationResults ?? [];
+      // IAM is a global service evaluated in us-east-1; regional workloads are evaluated in params.region.
+      const [iamResp, regionalResp] = await Promise.all([
+        iam.send(new SimulatePrincipalPolicyCommand({
+          PolicySourceArn: identityArn,
+          ActionNames: ['iam:CreateAccessKey'],
+          ContextEntries: [
+            { ContextKeyName: 'aws:RequestedRegion', ContextKeyValues: ['us-east-1'], ContextKeyType: 'string' },
+          ],
+        })),
+        iam.send(new SimulatePrincipalPolicyCommand({
+          PolicySourceArn: identityArn,
+          ActionNames: regionalActions,
+          ContextEntries: [
+            { ContextKeyName: 'aws:RequestedRegion', ContextKeyValues: [params.region], ContextKeyType: 'string' },
+          ],
+        })),
+      ]);
+      results = [...(iamResp.EvaluationResults ?? []), ...(regionalResp.EvaluationResults ?? [])];
     } else {
       return { findings, unchecked: ['iam:SimulatePrincipalPolicy'] };
     }
@@ -77,9 +90,9 @@ export async function probeAwsOrgPolicies(params: {
     return { findings, unchecked: ['iam:SimulatePrincipalPolicy'] };
   }
 
+  // Only flag Organizations SCP blocks (not unrelated IAM policy denies on the operator).
   const isOrgDenied = (result: AwsSimulatedActionResult) =>
-    result.OrganizationsDecisionDetail?.AllowedByOrganizations === false
-    || result.EvalDecision === 'explicitDeny';
+    result.OrganizationsDecisionDetail?.AllowedByOrganizations === false;
 
   for (const result of results) {
     if (!isOrgDenied(result)) continue;
@@ -88,16 +101,16 @@ export async function probeAwsOrgPolicies(params: {
         cloud: 'aws',
         code: 'scp/deny-iam-key-creation',
         constraint: 'AWS Organizations SCP (iam:CreateAccessKey)',
-        severity: 'blocker',
-        message: 'An AWS Organizations Service Control Policy (SCP) or explicit IAM deny blocks iam:CreateAccessKey, which Hypervibe needs to issue the encrypted local deployment key for hypervibe-local. Ask your AWS Organizations administrator for an exception or permission before setup.',
+        severity: 'warning',
+        message: 'An AWS Organizations Service Control Policy (SCP) blocks iam:CreateAccessKey, which Hypervibe needs to issue the encrypted local deployment key for hypervibe-local. Ask your AWS Organizations administrator for an exception before setup.',
       });
     } else if (result.EvalActionName === 'ecs:CreateService') {
       findings.push({
         cloud: 'aws',
         code: 'scp/deny-region',
         constraint: `AWS Organizations SCP (aws:RequestedRegion=${params.region})`,
-        severity: 'blocker',
-        message: `An AWS Organizations Service Control Policy (SCP) or explicit IAM deny blocks creating ECS services in region "${params.region}". Choose an org-approved hosting.region in .hypervibe/spec.json or ask your AWS Organizations administrator to allow "${params.region}".`,
+        severity: 'warning',
+        message: `An AWS Organizations Service Control Policy (SCP) blocks creating ECS services in region "${params.region}" for the signed-in principal. Choose an org-approved hosting.region in .hypervibe/spec.json or ask your AWS Organizations administrator to allow "${params.region}".`,
       });
     } else if (result.EvalActionName === 's3:PutBucketPolicy') {
       findings.push({
@@ -105,7 +118,7 @@ export async function probeAwsOrgPolicies(params: {
         code: 'scp/deny-s3-bucket-policy',
         constraint: 'AWS Organizations SCP (s3:PutBucketPolicy)',
         severity: 'warning',
-        message: 'An AWS Organizations Service Control Policy (SCP) or explicit IAM deny restricts s3:PutBucketPolicy. Verify that your org policy permits bucket policies needed for declared S3 storage.',
+        message: 'An AWS Organizations Service Control Policy (SCP) restricts s3:PutBucketPolicy. Verify that your org policy permits bucket policies needed for declared S3 storage.',
       });
     }
   }

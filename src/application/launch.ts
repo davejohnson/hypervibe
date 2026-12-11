@@ -597,7 +597,8 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes,
+          ...(connected.orgPolicyFindings?.length ? { orgPolicyFindings: connected.orgPolicyFindings } : {}) } };
   }
 }
 
@@ -631,7 +632,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes,
+          ...(connected.orgPolicyFindings?.length ? { orgPolicyFindings: connected.orgPolicyFindings } : {}) } };
   }
 }
 

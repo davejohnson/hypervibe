@@ -12,6 +12,7 @@ interface PolicyAssignment {
   properties?: {
     displayName?: string;
     enforcementMode?: string;
+    notScopes?: string[];
     parameters?: Record<string, { value?: unknown }>;
   };
 }
@@ -33,10 +34,11 @@ export async function probeAzureOrgPolicies(params: {
   const unchecked: string[] = [];
   const normalizedTarget = normalizeAzureLocation(params.location);
 
-  // 1. Check subscription-level Azure Policy assignments for location restrictions.
+  // 1. Check subscription-level (and inherited management-group) Azure Policy assignments via atScope().
   try {
+    const subscriptionScope = `/subscriptions/${params.subscriptionId.toLowerCase()}`;
     const response = await fetchImpl(
-      `${ARM}/subscriptions/${encodeURIComponent(params.subscriptionId)}/providers/Microsoft.Authorization/policyAssignments?api-version=2022-06-01`,
+      `${ARM}/subscriptions/${encodeURIComponent(params.subscriptionId)}/providers/Microsoft.Authorization/policyAssignments?api-version=2022-06-01&%24filter=atScope()`,
       {
         method: 'GET',
         headers: { Authorization: `Bearer ${params.armToken}` },
@@ -50,6 +52,7 @@ export async function probeAzureOrgPolicies(params: {
       for (const assignment of body.value ?? []) {
         const props = assignment.properties;
         if (!props || props.enforcementMode === 'DoNotEnforce') continue;
+        if ((props.notScopes ?? []).some((scope) => scope.toLowerCase() === subscriptionScope)) continue;
         const allowed = props.parameters?.listOfAllowedLocations?.value;
         if (Array.isArray(allowed) && allowed.length > 0) {
           const allowedNormalized = allowed
@@ -61,7 +64,7 @@ export async function probeAzureOrgPolicies(params: {
               cloud: 'azure',
               code: 'azure_policy_location_restricted',
               constraint: `Azure Policy (${label})`,
-              severity: 'blocker',
+              severity: 'warning',
               message: `Azure Policy "${label}" restricts this subscription to [${allowed.join(', ')}], which excludes "${params.location}". Choose an allowed hosting.region in .hypervibe/spec.json or request a policy exemption at https://portal.azure.com/#view/Microsoft_Azure_Policy/PolicyMenuBlade/~/Assignments.`,
             });
           }

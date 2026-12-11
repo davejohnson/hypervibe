@@ -59,7 +59,7 @@ export function enrichCloudOrgPolicyDiagnostics(diagnostics: string[]): string[]
         'An AWS Organizations Service Control Policy (SCP) explicitly denied iam:CreateAccessKey. Ask your AWS Organizations administrator to permit iam:CreateAccessKey for the hypervibe-local user (or grant an SCP exception for this account), then retry.'
       );
     }
-    if (diagnostics.some((entry) => /\bin region\b|aws:RequestedRegion|not authorized to perform:.*(?:ecs:|rds:|ec2:|ecr:|s3:)/i.test(entry) && !/iam:CreateAccessKey|s3:PutBucketPolicy/i.test(entry))) {
+    if (diagnostics.some((entry) => /\bin region\b|aws:RequestedRegion|\bregion\s+[a-z]{2}(?:-gov)?-[a-z]+-\d\b/i.test(entry) && !/iam:CreateAccessKey|s3:PutBucketPolicy/i.test(entry))) {
       guidance.push(
         'An AWS Organizations Service Control Policy (SCP) explicitly denied creating resources in the selected AWS region. Choose an org-approved hosting.region in .hypervibe/spec.json or ask your AWS Organizations administrator to allow this region, then re-plan.'
       );
