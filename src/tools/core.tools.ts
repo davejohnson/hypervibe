@@ -38,6 +38,8 @@ import {
 import { PlanService } from '../domain/plan/plan.service.js';
 import { diffEnvironment } from '../domain/plan/diff.engine.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
+/** Nothing was applied and the saved plan can no longer be used: planning again is read-only and gets its own review. */
+const FRESH_PLAN = continueWith({ command: 'hv_plan', doing: 'making a fresh plan because the saved one can no longer be applied' });
 import { planIos } from '../domain/services/appstore-plan.service.js';
 import { planCache } from '../domain/services/cache-plan.service.js';
 import { planDatabaseResilience } from '../domain/services/database-resilience-plan.service.js';
@@ -60,7 +62,7 @@ import { requiredConnectionChecklist } from '../application/spec-connections.js'
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope, noSpec, invalidCall, continueWith } from '../application/results.js';
 import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application/moved-domain-record.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
@@ -788,12 +790,12 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
-      if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return commandError('VALIDATION', 'allowPendingCertificate applies to scope="domain-handoff" only.');
+      if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return invalidCall('allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
-        return commandError('VALIDATION', 'sharedRecord applies to scope="domain-handoff" only.', { next: ['hv_plan'] });
+        return invalidCall('sharedRecord applies to scope="domain-handoff" only.', { next: ['hv_plan'] });
       }
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
-        return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
+        return invalidCall('deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }
       if ((scope === 'shared-database') !== (intent === 'remove')) {
         return commandError('VALIDATION', 'To remove the app\'s shared database server use scope="shared-database" together with intent="remove".', { next: ['hv_plan'] });
@@ -801,10 +803,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (scope === 'shared-database') {
         // The server belongs to the app, not to an environment: this plan takes no deploy inputs and no environment's spec.
         if ([services, envVars, envFile, includeEnvFile, secretRefs].some((value) => value !== undefined)) {
-          return commandError('VALIDATION', 'Removing the shared database server takes only project, scope and intent (and env when the app spans several Google projects or regions).', { next: ['hv_plan'] });
+          return invalidCall('Removing the shared database server takes only project, scope and intent (and env when the app spans several Google projects or regions).', { next: ['hv_plan'] });
         }
         const saved = specStore.get(project);
-        if (!saved) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
+        if (!saved) throw noSpec(project.name);
         const planned = await planSharedDatabaseRemoval(ctx, { project, specRevision: saved.revision, ...(env?.trim() ? { environmentName: env.trim() } : {}) });
         if ('blocked' in planned) {
           return commandError('VALIDATION', 'Removing the shared database server is blocked.', {
@@ -826,7 +828,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (routingSpec) versions(routingSpec.spec);
       const repositoryOnly = scope === 'repository';
       if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
-        return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
+        return invalidCall('Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
       const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || ctx.resolveEnvironmentOrThrow(project).name;
       // A moved address is decided from the copy teammates share. Agree the two copies before any plan reads the record.
@@ -843,7 +845,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const selected = routingSpec?.spec.environments[routingEnvironment];
       if (scope === 'pause-autodeploy') {
         if ([services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'Pausing automatic releases takes only project, env and scope.');
+          return invalidCall('Pausing automatic releases takes only project, env and scope.');
         }
         const native = selected && providerRegistry.getMetadata(selected.hosting.provider)?.orchestration?.nativeBranchDeploy;
         if (!native?.environmentAutoDeploy || selected?.deploy?.strategy !== 'branch' || selected.deploy.trigger !== 'native') {
@@ -853,7 +855,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (scope === 'recaptcha' || scope === 'recaptcha-install') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
           intent, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A Google reCAPTCHA review takes only project, environment and scope.');
+          return invalidCall('A Google reCAPTCHA review takes only project, environment and scope.');
         }
         const { planRecaptcha } = await import('../application/recaptcha.js');
         const planned = await planRecaptcha(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
@@ -866,7 +868,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (scope === 'turnstile' || scope === 'turnstile-install') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
           intent, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A Cloudflare Turnstile review takes only project, environment and scope.');
+          return invalidCall('A Cloudflare Turnstile review takes only project, environment and scope.');
         }
         const { planTurnstile } = await import('../application/turnstile.js');
         const planned = await planTurnstile(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
@@ -879,7 +881,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if (scope === 'email-routing') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
           intent, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A Cloudflare Email Routing review takes only project, environment and scope.');
+          return invalidCall('A Cloudflare Email Routing review takes only project, environment and scope.');
         }
         const { planEmailRouting } = await import('../application/email-routing.js');
         const planned = await planEmailRouting(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
@@ -891,7 +893,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if (scope === 'spend') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, intent, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A billing report takes only project, env and scope="spend".');
+          return invalidCall('A billing report takes only project, env and scope="spend".');
         }
         const cloud = cloudEngineFor(routingSpec.spec, routingEnvironment);
         if (!cloud?.planSpend) return commandError('VALIDATION', 'This environment has no paid spending report. Use hv_status for available spending data.');
@@ -902,7 +904,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if (scope === 'backups' && selected && (isEngineManaged(selected) || firstProviderSpecValidationFailure(routingSpec!.spec, routingEnvironment))) {
         if ([services, envVars, envFile, secretRefs, intent].some(value => value !== undefined) || includeEnvFile) {
-          return commandError('VALIDATION', 'A backup plan takes only project, env and scope. Remove deploy inputs.');
+          return invalidCall('A backup plan takes only project, env and scope. Remove deploy inputs.');
         }
         const cloud = cloudEngineFor(routingSpec!.spec, routingEnvironment);
         const buckets = dailyBucketNames(selected);
@@ -940,7 +942,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if (scope === 'domain-handoff') {
         if ([services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A hostname handoff takes only project, target env and scope.');
+          return invalidCall('A hostname handoff takes only project, target env and scope.');
         }
         if (!routingSpec) return commandError('NOT_FOUND', 'Declare the target edgeDomain in the project spec first.');
         const plan = await planDomainHandoff(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, allowPendingCertificate, retireForwarder);
@@ -955,7 +957,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if (scope === 'domain-adoption') {
         if ([services, envVars, envFile, secretRefs, intent].some(value => value !== undefined) || includeEnvFile) {
-          return commandError('VALIDATION', 'Domain adoption takes only project, env and scope.');
+          return invalidCall('Domain adoption takes only project, env and scope.');
         }
         if (!routingSpec) return commandError('VALIDATION', 'Declare the existing source domain and DNS zone first.', { next: ['hv_spec'] });
         const plan = await planHostedDomainAdoption(ctx, { project, spec: routingSpec.spec, environmentName: routingEnvironment, specRevision: routingSpec.revision });
@@ -967,18 +969,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           next: pending.length ? ['hv_apply'] : [] });
       }
       if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown') {
-        return commandError('VALIDATION', `scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
+        return invalidCall(`scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
       }
       // AWS and Azure plan through the engine by default too; their other scopes keep their own planners.
       const otherEngineDefault = !cloudRunEnvironment && isEngineManaged(routingSpec?.spec.environments[routingEnvironment])
         && (scope === undefined || scope === 'full');
       if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly)) {
         const supplied = [services, envVars, envFile, includeEnvFile, secretRefs, intent].some((value) => value !== undefined);
-        if (supplied) return commandError('VALIDATION', scope === 'teardown'
+        if (supplied) return invalidCall(scope === 'teardown'
           ? 'OpenTofu teardown planning takes only project, env, scope and deleteFinalSnapshot.'
-          : 'OpenTofu infrastructure planning takes only project, env and scope.', { next: ['hv_plan'] });
+          : 'OpenTofu infrastructure planning takes only project, env and scope. Save settings with hv_spec envVars or secretRefs first, then plan.', { next: ['hv_spec', 'hv_plan'] });
         const specResult = routingSpec;
-        if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
+        if (!specResult) throw noSpec(project.name);
         const environmentName = routingEnvironment;
         // AWS keeps final-snapshot cleanup reachable after its environment has left the spec.
         const engine = cloudEngineFor(specResult.spec, environmentName);
@@ -1085,7 +1087,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
       }
       if (acceptLiveSecrets?.length && scope !== undefined && scope !== 'full') {
-        return commandError('VALIDATION', 'acceptLiveSecrets is taken only by a full environment plan; remove scope and re-run hv_plan.', { next: ['hv_plan'] });
+        return invalidCall('acceptLiveSecrets is taken only by a full environment plan; remove scope and re-run hv_plan.', { next: ['hv_plan'] });
       }
       const currentSpecResult = specStore.get(project);
       const currentSpec = currentSpecResult?.spec;
@@ -1441,7 +1443,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
-        return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'Define one with hv_spec.' });
+        throw noSpec(project.name);
       }
       versions(specResult.spec);
       const envName = commandEnvironment(specResult.spec, env);
@@ -2004,7 +2006,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = specStore.get(project);
       if (!specResult) {
-        return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'hv_spec, then hv_plan.' });
+        throw noSpec(project.name);
       }
       const outcome = await executePlanApply(ctx, {
         project,
@@ -2023,7 +2025,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       if (outcome.kind === 'plan_not_found') {
-        return commandError('NOT_FOUND', outcome.error, { next: ['hv_plan'] });
+        return commandError('NOT_FOUND', outcome.error, FRESH_PLAN);
       }
       if (outcome.kind === 'env_missing') {
         return commandError('VALIDATION', `Spec no longer has environment "${outcome.envName}".`, { next: ['hv_plan'] });
@@ -2071,7 +2073,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           });
         }
         // Rejected before execution (stale plan, superseded spec, etc.)
-        return commandError('VALIDATION', result.error ?? 'Apply rejected', { next: ['hv_plan'] });
+        return commandError('VALIDATION', result.error ?? 'Apply rejected', FRESH_PLAN);
       }
 
       if (typeof appliedScope === 'string' && ['recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing'].includes(appliedScope)) {

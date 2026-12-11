@@ -36,7 +36,7 @@ import {
 import type { ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, confirmField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
@@ -353,14 +353,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (migrationAccess !== undefined) {
         if (action !== 'prepare' || !transferAccess) {
-          return commandError('VALIDATION', 'Use migrationAccess only with action="prepare" and provider="cloudrun".');
+          return invalidCall('Use migrationAccess only with action="prepare" and provider="cloudrun".');
         }
         if (!projectRef?.trim() || !environment?.trim() || !migrationSourceEnvironment?.trim()) {
-          return commandError('VALIDATION', 'Migration access preparation requires project, migrationSourceEnvironment and destination environment.');
+          return invalidCall('Migration access preparation requires project, migrationSourceEnvironment and destination environment.');
         }
         const extra = suppliedOptionNames(input).filter(name => !MIGRATION_ACCESS_OPTIONS.has(name));
         if (extra.length) {
-          return commandError('VALIDATION', `Migration access preparation does not accept ${extra.join(', ')}.`);
+          return invalidCall(`Migration access preparation does not accept ${extra.join(', ')}.`);
         }
         if (confirm && !gcpSetupPlanId?.trim()) {
           return commandError('VALIDATION', 'Confirm this migration access change with the exact gcpSetupPlanId from its preview.');
@@ -386,7 +386,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'Use role with a registered credential field and action="describe" or action="connect".');
       }
       if (repositoryContext && projectRef !== undefined) {
-        return commandError('VALIDATION', 'Choose project or repositoryContext, not both.');
+        return invalidCall('Choose project or repositoryContext, not both.');
       }
       if (repositoryContext !== undefined && provider && action !== 'describe') {
         return commandError('VALIDATION', 'repositoryContext is accepted only for discovery or describe.');
@@ -587,7 +587,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcpProjectId, region, billingAccountName, deployServiceAccountEmail,
           gcsAccess, memorystoreAccess, frontendAccess, queueAccess, vertexAiAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
-        if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
+        if (incompatible.length) return invalidCall(`describe does not accept: ${incompatible.join(', ')}.`);
         const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
         const { context: repositoryGuidance, project } = await resolveGuidanceContext(requestedImageKey);
         const spec = requestedImageKey && project ? new SpecStore().preview(project) : undefined;
@@ -653,13 +653,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'credentialsKey and credentialsMap require credentialsRef for action="add".');
       }
       if (requestedAction === 'add' && credentialsKey !== undefined && credentialsMap !== undefined) {
-        return commandError('VALIDATION', 'Pass either credentialsKey or credentialsMap for action="add", not both.');
+        return invalidCall('Pass either credentialsKey or credentialsMap for action="add", not both.');
       }
       if (requestedAction === 'prepare' && adminCredentialsJson && adminCredentialsJsonRef) {
-        return commandError('VALIDATION', 'Pass either adminCredentialsJson or adminCredentialsJsonRef, not both.');
+        return invalidCall('Pass either adminCredentialsJson or adminCredentialsJsonRef, not both.');
       }
       if (requestedAction === 'prepare' && adminAccessToken && adminAccessTokenRef) {
-        return commandError('VALIDATION', 'Pass either adminAccessToken or adminAccessTokenRef, not both.');
+        return invalidCall('Pass either adminAccessToken or adminAccessTokenRef, not both.');
       }
       if (requestedAction === 'prepare' && region && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'region is supported only when preparing the shared cloudrun connection.');
@@ -720,7 +720,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         });
       }
       if (requestedAction === 'bootstrap' && provider !== 'cloudrun') {
-        return commandError('VALIDATION', 'action="bootstrap" is supported only with provider="cloudrun". It creates both Cloud Run and Cloud SQL connections.');
+        return invalidCall('action="bootstrap" is supported only with provider="cloudrun". It creates both Cloud Run and Cloud SQL connections.');
       }
       if (requestedAction === 'bootstrap' && confirm && !gcpProjectId?.trim()) {
         return commandError('VALIDATION', 'Confirmed bootstrap requires the exact gcpProjectId returned by the preview.');
@@ -968,7 +968,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
       if (requestedAction === 'add') {
         if (credentials && credentialsRef) {
-          return commandError('VALIDATION', 'Pass either credentials or credentialsRef, not both.');
+          return invalidCall('Pass either credentials or credentialsRef, not both.');
         }
         const nativeCliAuth = providerRegistry.getMetadata(provider)?.credentials?.supportsNativeCliAuth === true
           || secretManagerRegistry.getMetadata(provider)?.credentials?.supportsNativeCliAuth === true;
