@@ -87,7 +87,7 @@ function display(value: string): string {
 }
 
 // Keep only identifiers used for display and navigation. Native connection objects may carry credentials.
-function displayCloudTarget(target: ReportCloudTarget): ReportCloudTarget {
+export function displayCloudTarget(target: ReportCloudTarget): ReportCloudTarget {
   switch (target.provider) {
     case 'gcp': return { provider: 'gcp', projectId: display(target.projectId) };
     case 'aws': return { provider: 'aws', accountId: display(target.accountId),

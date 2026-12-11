@@ -2052,6 +2052,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const { result, envName } = outcome;
       const appliedPlan = asRecord(ctx.repos.runs.findById(planId)?.plan);
       const appliedScope = appliedPlan?.scope;
+      const appliedTarget = ctx.repos.runs.planCloudTarget(planId);
+      const cloudTarget = appliedTarget && { cloudTarget: appliedTarget };
       const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"' : 'hv_plan';
       const secretOnly = appliedScope === 'secrets';
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
@@ -2077,7 +2079,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const destination = asRecord(receipt?.data)?.destinationPlanId;
         const hint = result.success && receipt?.message ? receipt.message :
           `Review hv_plan scope="${appliedScope}" for ${envName} again, then approve the exact action before applying.`;
-        return commandSuccess({ applied: result.success, applyRunId: result.applyRunId, environment: envName, receipts: result.receipts,
+        return commandSuccess({ applied: result.success, applyRunId: result.applyRunId, environment: envName, ...cloudTarget, receipts: result.receipts,
           ...(result.error && { error: result.error }) }, { hint, next: [typeof destination === 'string' ? 'hv_runs' : 'hv_plan'] });
       }
 
@@ -2107,6 +2109,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           applied: result.success,
           applyRunId: result.applyRunId,
           environment: envName,
+          ...cloudTarget,
           receipts: result.receipts,
           ...(outcome.bootstrapSummary ? { bootstrapSummary: outcome.bootstrapSummary } : {}),
           ...(result.error ? { error: result.error } : {}),
