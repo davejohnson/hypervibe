@@ -141,6 +141,30 @@ async function makeFullClient() {
   };
 }
 
+describe('replies the agent can act on without the user', () => {
+  it('sends an apply of a plan that no longer exists back to planning', async () => {
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const project = new ProjectRepository().create({ name: 'gone-plan', defaultPlatform: 'railway' });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    const client = await makeFullClient();
+    try {
+      const result = await client.call('hv_apply', { project: project.name, planId: 'missing-plan' });
+      expect(result).toMatchObject({ ok: false, next: ['hv_plan'],
+        agentInstruction: { action: 'continue', message: expect.stringContaining('run hv_plan again with the same inputs as before') } });
+    } finally { await client.close(); }
+  });
+
+  it('sends work on a project without a saved setup to hv_spec', async () => {
+    const project = new ProjectRepository().create({ name: 'no-setup', defaultPlatform: 'railway' });
+    const client = await makeFullClient();
+    try {
+      const result = await client.call('hv_apply', { project: project.name, planId: 'any-plan' });
+      expect(result).toMatchObject({ ok: false, next: ['hv_spec'], agentInstruction: { action: 'continue' },
+        error: { code: 'NOT_FOUND', details: { suggestedCall: { command: 'hv_spec', input: { project: project.name } } } } });
+    } finally { await client.close(); }
+  });
+});
+
 describe('hv_destroy', () => {
   it('reports retained volume drift in status even after volume intent is omitted', async () => {
     const { SpecStore } = await import('../../domain/spec/spec.store.js');

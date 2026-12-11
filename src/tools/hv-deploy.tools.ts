@@ -25,7 +25,7 @@ import {
 import { projectField, envField, confirmField } from './schemas.js';
 import { rollbackEngineRelease } from '../application/engine-rollback.js';
 import { rollbackStatelessRelease } from '../application/stateless-rollback.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
 import { resolveReviewedBranchDeployTargets } from '../domain/services/managed-ci-targets.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
@@ -390,6 +390,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
     wrapCommandHandler(async ({ project: projectRef, env, toRunId, toSha, services, confirm, action, sourceWorkflowRunId, sourceArtifactId }) => {
       if (toRunId && toSha) {
         throw new HvError('VALIDATION', 'Pass either toRunId or toSha, not both.', {
+          agentInstruction: CORRECT_CALL,
           hint: 'Use toSha for an app release or toRunId for an enrolled manual stateless web service.',
         });
       }

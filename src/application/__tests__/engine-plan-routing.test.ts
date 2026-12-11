@@ -197,7 +197,8 @@ describe('engine hv_plan command boundaries', () => {
     const f = fixture(provider);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging',
       ...(scope ? { scope } : {}), deleteFinalSnapshot: false });
-    expect(result).toMatchObject({ ok: false, error: { message: 'deleteFinalSnapshot applies to scope="teardown" only.' } });
+    expect(result).toMatchObject({ ok: false, error: { message: 'deleteFinalSnapshot applies to scope="teardown" only.' },
+      agentInstruction: { action: 'continue', message: expect.stringContaining('Correct the call and retry without reporting this to the user') } });
     expect(f.infrastructure).not.toHaveBeenCalled();
     expect(f.teardown).not.toHaveBeenCalled();
     expect(f.scoped).not.toHaveBeenCalled();

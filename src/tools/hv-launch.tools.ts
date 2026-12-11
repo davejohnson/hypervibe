@@ -5,7 +5,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { GCP_REVIEWED_ACCESS, LAUNCH_ACCESS_IDS, launchEnvironment } from '../application/launch.js';
-import { commandError, commandSuccess, wrapCommandHandler } from '../application/results.js';
+import { commandError, commandSuccess, wrapCommandHandler, noSpec } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectField, envField } from './schemas.js';
 
@@ -47,7 +47,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
       }
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = new SpecStore().get(project);
-      if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
+      if (!specResult) throw noSpec(project.name);
       const environmentName = commandEnvironment(specResult.spec, env);
       // Consuming the saved CI approval never restarts the launch's deployment phase.
       const phase = browserAccess === 'ci-release' ? 'ci-workflow' : stopAfter;

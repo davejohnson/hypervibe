@@ -91,21 +91,39 @@ export interface ResponseExtras {
  */
 export interface SafeNextCall {
   command: string;
-  input: Record<string, string>;
+  /** Omit when the agent must repeat its own earlier inputs, which Hypervibe does not hold. */
+  input?: Record<string, string>;
   /** What is being done, to finish "Tell the user in one sentence that you are ...". */
   doing: string;
 }
 
 /** Reply extras that send the agent on to a safe next call instead of back to the user. */
-export function continueWith(call: SafeNextCall): ResponseExtras & { details: { suggestedCall: Pick<SafeNextCall, 'command' | 'input'> } } {
+export function continueWith(call: SafeNextCall): ResponseExtras & { details?: { suggestedCall: Pick<SafeNextCall, 'command' | 'input'> } } {
   return {
-    details: { suggestedCall: { command: call.command, input: call.input } },
+    ...(call.input && { details: { suggestedCall: { command: call.command, input: call.input } } }),
     next: [call.command],
     agentInstruction: {
       action: 'continue',
-      message: `Do not ask the user. Tell them in one sentence that you are ${call.doing}, then run suggestedCall and follow that result's own instruction.`,
+      message: `Do not ask the user. Tell them in one sentence that you are ${call.doing}, then run ${call.input ? 'suggestedCall' : `${call.command} again with the same inputs as before`} and follow that result's own instruction.`,
     },
   };
+}
+
+/** The call's own inputs were wrong and nothing ran: the agent corrects them without involving the user. */
+export const CORRECT_CALL: NonNullable<CommandEnvelope['agentInstruction']> = {
+  action: 'continue',
+  message: 'Nothing ran: the inputs of this call were not valid. Correct the call and retry without reporting this to the user. If the corrected call is rejected too, stop and report.',
+};
+
+/** A project Hypervibe knows but that has no saved setup: reading its spec starts that setup. */
+export function noSpec(projectName: string): HvError {
+  return new HvError('NOT_FOUND', `Project "${projectName}" has no spec.`,
+    continueWith({ command: 'hv_spec', input: { project: projectName }, doing: 'setting this project up in Hypervibe first' }));
+}
+
+/** A rejected call the agent can correct on its own. */
+export function invalidCall(message: string, extras?: Omit<ResponseExtras, 'agentInstruction'> & { details?: unknown }): CommandEnvelope {
+  return commandError('VALIDATION', message, { ...extras, agentInstruction: CORRECT_CALL });
 }
 
 const REDACTED = '[redacted]';
