@@ -5,6 +5,7 @@ import { tmpdir } from 'os';
 import path from 'path';
 import { SqliteAdapter, getDb } from '../../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
+import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { readRepoSpecFile } from '../repo-spec-file.js';
 import { SpecStore } from '../spec.store.js';
 import { environmentDeploymentContractHash } from '../../services/deployment-contract.service.js';
@@ -443,5 +444,144 @@ describe('curated retired spec field tolerance', () => {
       expect(res?.adopted).toBe(true);
       expect(res?.revision).toBe(2);
     });
+  });
+
+  it('tolerates retired secrets.*.credential and retired local-only bindings without deadlocking hv_status or hv_spec', async () => {
+    const project = makeProject('billforge-legacy-upgrade');
+    const rawDoc = {
+      version: 1,
+      project: project.name,
+      gitRemoteUrl: `https://github.com/acme/${project.name}.git`,
+      secrets: {
+        STAGING_AUTH_TEST_INBOX_TOKEN: {
+          credential: {
+            role: 'staging-auth-test-inbox',
+            label: 'Staging login test inbox token',
+            purpose: 'Reads temporary verification email.',
+            source: 'dotenv:.env.staging#STAGING_AUTH_TEST_INBOX_TOKEN',
+            kind: 'opaque',
+          },
+          ownership: 'delegated',
+          principal: 'Staging auth tests',
+          environments: ['gcp'],
+          required: true,
+          driftPolicy: 'preserve',
+        },
+        SESSION_SECRET: {
+          credential: { role: 'session', label: 'Session secret', purpose: 'Signs sessions', kind: 'opaque' },
+          ownership: 'hypervibe',
+          generator: 'random-base64url-32-v1',
+          generation: 1,
+          environments: ['gcp'],
+        },
+      },
+      environments: {
+        gcp: {
+          production: false,
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
+          inboundTestEmail: {
+            hostname: 'signup-checks.staging.example.com',
+            service: 'web',
+          },
+          services: { web: {} },
+        },
+      },
+    };
+    const repoDir = createGitRepo(project.name, rawDoc);
+    const exportedBindings = {
+      provider: 'cloudrun',
+      projectId: 'hv-app-012345',
+      region: 'us-central1',
+      services: { web: { serviceId: 'web-123' } },
+      engine: {
+        kind: 'opentofu',
+        domains: ['staging.example.com'],
+      },
+    };
+    writeFileSync(
+      path.join(repoDir, '.hypervibe', 'bindings.json'),
+      JSON.stringify({
+        version: 1,
+        project: project.name,
+        environments: {
+          gcp: { platformBindings: exportedBindings },
+        },
+      }, null, 2) + '\n'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'add exported bindings'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repoDir, stdio: 'pipe' });
+
+    // Simulate pre-upgrade local SQLite state containing both the legacy spec revision
+    // and previously local-only binding keys that were never exported to bindings.json.
+    rawInsertSpec(project.id, 1, rawDoc);
+    new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'gcp',
+      platformBindings: {
+        ...exportedBindings,
+        testInboundEmail: { state: 'submitted', hostname: 'signup-checks.staging.example.com' },
+        testInboundRetirement: { state: 'completed' },
+        'dnsEngine_test-inbound-email': { version: 1, domain: 'signup-checks.staging.example.com' },
+        engine: {
+          ...exportedBindings.engine,
+          hostMoveWake: { phase: 'resumed', workers: [] },
+        },
+      },
+    });
+
+    const server = createServer();
+    const client = new Client({ name: 'retired-upgrade-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await client.callTool({ name, arguments: args });
+      return parseToolEnvelope(res);
+    };
+    try {
+      await runWithWorkspaceDirectories([repoDir], async () => {
+        const readRes = await call('hv_spec', { project: project.name });
+        expect(readRes.ok).toBe(true);
+        expect(readRes.warnings?.some(w => w.includes('secrets.STAGING_AUTH_TEST_INBOX_TOKEN.credential'))).toBe(true);
+        expect(readRes.warnings?.some(w => w.includes('secrets.SESSION_SECRET.credential'))).toBe(true);
+
+        const runsRes = await call('hv_runs', { project: project.name });
+        expect(runsRes.ok).toBe(true);
+
+        const statusRes = await call('hv_status', { project: project.name, env: 'gcp' });
+        // Reaches the live Cloud Run connection check instead of failing on retired spec fields or bindings conflicts.
+        expect(statusRes.error?.message).toMatch(/Google Cloud connection/i);
+        expect(statusRes.error?.message).not.toMatch(/credential|bindings conflict/i);
+
+        // Updating an unrelated field via hv_spec must not deadlock on retired bindings or retired credential metadata.
+        const updateRes = await call('hv_spec', {
+          project: project.name,
+          spec: {
+            environments: {
+              gcp: {
+                services: { web: { healthCheckPath: '/health' } },
+              },
+            },
+          },
+        });
+        expect(updateRes.ok).toBe(true);
+
+        // Introducing secrets.*.credential in a new write stays strictly rejected.
+        const writeCredentialRes = await call('hv_spec', {
+          project: project.name,
+          spec: {
+            secrets: {
+              STAGING_AUTH_TEST_INBOX_TOKEN: {
+                credential: { role: 'legacy', label: 'Legacy', purpose: 'Blocked', kind: 'opaque' },
+              },
+            },
+          },
+        });
+        expect(writeCredentialRes.ok).toBe(false);
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });

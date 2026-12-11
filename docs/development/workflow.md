@@ -127,6 +127,15 @@ generated workflows, build configuration and deployed infrastructure.
   output. Testing new code against new output only does not cover an upgrade.
   The unchanged app must keep working, or Hypervibe must detect the old output
   and say what to do before any paid or irreversible step.
+- When retiring a spec field or local-only binding key, keep existing projects
+  and local SQLite databases readable without manual surgery:
+  - Add non-destructive retired spec declarations to `stripRetiredSpecFields` in
+    `src/domain/spec/retired-spec-fields.ts` so reads, status, and plans emit a
+    warning and continue while new `hv_spec` writes still reject them.
+  - Never delete a retired key from `LOCAL_ONLY_BINDING_KEYS` in
+    `src/domain/spec/repo-bindings-file.ts`; move it to
+    `RETIRED_LOCAL_ONLY_BINDING_KEYS` so pre-upgrade local databases do not
+    surface phantom public diffs against `.hypervibe/bindings.json`.
 - Clients decode command answers in a fixed shape: the macOS companion,
   hypercloud and installed agents. Every answer a client decodes has a captured
   contract that its own decoder reads in CI

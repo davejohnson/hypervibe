@@ -86,5 +86,19 @@ export function stripRetiredSpecFields(raw: unknown): RetiredSpecStripResult {
     }
   }
 
+  const secrets = asRecord(root.secrets);
+  if (secrets) {
+    for (const [secretName, secretValue] of Object.entries(secrets)) {
+      const secret = asRecord(secretValue);
+      if (secret && secret.credential !== undefined) {
+        const targetSecret = asRecord(asRecord(ensureClone().secrets)?.[secretName]);
+        if (targetSecret) delete targetSecret.credential;
+        warnings.push(
+          `Ignored retired spec field secrets.${secretName}.credential (legacy credential role tracking was removed; use hv_secrets action="collect"|"rotate"|"ages"). Remove it from .hypervibe/spec.json when convenient.`
+        );
+      }
+    }
+  }
+
   return { document: clone ?? raw, warnings };
 }
