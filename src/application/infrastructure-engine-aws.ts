@@ -18,6 +18,7 @@ import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
+import { residencyRegionProblems } from '../domain/services/scaling-availability.service.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
@@ -176,7 +177,7 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
-export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
+export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, options: { teardown?: boolean } = {}):
   (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials; onCredentialRejected: () => boolean } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
   const remote = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined);
   const repository = remote?.toLowerCase();
@@ -226,6 +227,10 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   for (const [name, storage] of Object.entries(desired?.storage ?? {})) {
     if (storage.region !== region) return conflict(`Storage ${name} requests ${storage.region}, but this AWS environment builds its buckets in ${region}. Choose one region before planning.`);
   }
+  if (desired && !options.teardown) {
+    const residency = residencyRegionProblems(desired, region);
+    if (residency.length) return conflict(residency.join(' '));
+  }
   if (spec && desired?.database && effectiveDatabasePlacement(desired, native) === 'app') {
     for (const name of awsAppDatabaseEnvironments(ctx, project, spec)) {
       const sibling = ctx.repos.environments.findByProjectAndName(project.id, name);
@@ -265,8 +270,8 @@ function awsTenantName(ctx: CommandContext, environment: Environment, placement:
 }
 
 export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal,
-  options: { recoverImageRecord?: boolean } = {}): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
-  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
+  options: { recoverImageRecord?: boolean; teardown?: boolean } = {}): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
+  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec, { teardown: options.teardown });
   if ('blocked' in target) return target;
   const { connection, environment } = target;
   let auth: EngineAuthentication;
@@ -370,6 +375,15 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     if (environment.database && service.onDemand && !service.onDemand.nextWorkAtQuery) {
       problems.push(`Add onDemand.nextWorkAtQuery to ${name} so AWS can wake the worker when its next job is due. Use one SELECT returning the earliest time queued work becomes due.`);
     }
+    if ((service.workloadKind ?? 'web') === 'web' && service.minInstances === 0) {
+      problems.push(`Service ${name}: AWS ECS Fargate web services run at least 1 task (minInstances must be >= 1; AWS Fargate web services do not scale to zero).`);
+    }
+    if (service.concurrency !== undefined) {
+      problems.push(`Service ${name}: AWS ECS Express scales on average CPU (60% target) rather than per-instance request concurrency. Remove concurrency and tune minInstances/maxInstances instead.`);
+    }
+    if ((((service.workloadKind ?? 'web') === 'web' && service.public === false) || service.workloadKind === 'worker') && service.maxInstances !== undefined) {
+      problems.push(`Service ${name}: fixed AWS ECS Fargate services and workers do not support maxInstances. Use minInstances to set the continuous task count.`);
+    }
   }
   for (const [name, storage] of Object.entries(environment.storage ?? {})) {
     if (storage.provider !== 's3') problems.push(`Storage ${name}: the AWS engine manages buckets only with provider "s3".`);
@@ -446,11 +460,14 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
       logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? (service.startCommand && webImageUri ? webImageUri : imageUri!), public: service.public ?? true,
       ...(webImageUri && service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
       ...workloadEnv(logicalName), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
+      ...(service.minInstances !== undefined ? { minInstances: service.minInstances } : {}),
+      ...(service.maxInstances !== undefined ? { maxInstances: service.maxInstances } : {}),
     })),
     workers: withImage.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => {
       const queueOnDemand = isQueueOnDemandWorker(service);
       return {
         ...(service.workerPaused ? { paused: true } : {}),
+        ...(service.minInstances !== undefined && !service.workerPaused && !service.onDemand && !queueOnDemand ? { minInstances: service.minInstances } : {}),
         logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
         ...(queueOnDemand ? { queueOnDemand: true, ...(service.startCommand ? { startCommand: service.startCommand } : {}) }
           : service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
@@ -529,8 +546,15 @@ async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, e
   const tlsDefault = await tlsRequiredByDefault(awsAccess(context), engineVersion.split('.')[0]!).catch(() => undefined);
   const settings = context.shared.placement === 'dedicated'
     ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(spec.environments[context.environment.name]!) } : spec.databaseServers?.aws;
+  const resilience = context.shared.placement === 'dedicated'
+    ? spec.environments[context.environment.name]?.database?.resilience
+    : undefined;
   return { accountId: context.connection.accountId, region: context.connection.region, prefix: context.shared.prefix, environmentId: context.shared.state.environmentId,
-    placement: context.shared.placement, database: { ...sharedDatabaseServerDefaults.aws, ...settings, engineVersion, ...(tlsDefault ? { tlsRequiredByDefault: true } : {}) } };
+    placement: context.shared.placement, database: {
+      ...sharedDatabaseServerDefaults.aws, ...settings, engineVersion,
+      ...(tlsDefault ? { tlsRequiredByDefault: true } : {}),
+      ...(resilience?.availability ? { availability: resilience.availability } : {}),
+    } };
 }
 
 /** The engine configuration for an environment as it stands: what plans compare against and teardown destroys. */
@@ -610,7 +634,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
       (tornDown.databasePlacement || tornDown.database || tornDown.databaseLoginAt || tornDown.sharedDatabase)) {
     return { blocked: ['Restore the recorded Aurora database declaration before planning teardown so the plan includes its data and final snapshot policy.'] };
   }
-  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, { teardown: true });
   if ('blocked' in context) return { blocked: [context.blocked] };
   const access = await awsAccessCurrent(context.credentials, context.connection.accountId, false, false, Boolean(spec.environments[environmentName] && environmentDomains(spec.environments[environmentName]!).length || tornDown.customDomain || tornDown.customDomains?.length));
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
@@ -965,7 +989,7 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
   const snapshotOnly = teardown && !params.spec.environments[environmentName];
   if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
-  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec);
+  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec, undefined, { teardown });
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
     || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))

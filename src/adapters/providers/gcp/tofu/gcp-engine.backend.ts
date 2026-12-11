@@ -102,6 +102,8 @@ export interface GcpCloudRunServiceInput {
   queueOnDemand?: boolean;
   minInstances?: number;
   maxInstances?: number;
+  /** Maximum concurrent requests handled by a single Cloud Run instance. */
+  concurrency?: number;
   /** A positive existing revision minimum needs an explicit zero to clear it. */
   observedMinInstances?: number;
   /** web: keep one instance running with CPU available between requests. */
@@ -468,7 +470,8 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
       ...((input.spendWarning || input.labelForBillingExport) && input.environmentId ? { 'hv-environment': input.environmentId.toLowerCase() } : {}) },
     template: [{
       service_account: service.runtimeServiceAccountEmail,
-      ...(isQueueWorker ? { timeout: WORKER_DRAIN_TIMEOUT, max_instance_request_concurrency: 1 } : {}),
+      ...(isQueueWorker ? { timeout: WORKER_DRAIN_TIMEOUT, max_instance_request_concurrency: 1 }
+        : service.concurrency !== undefined ? { max_instance_request_concurrency: service.concurrency } : {}),
       ...(configureScaling ? { scaling: [{
         min_instance_count: minInstances,
         ...(maxInstances !== undefined ? { max_instance_count: maxInstances } : {}),
@@ -670,7 +673,7 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
           name: workerWakeQueueName(service.resourceName),
           project: input.projectId,
           location: input.region,
-          rate_limits: [{ max_concurrent_dispatches: 1, max_dispatches_per_second: 1 }],
+          rate_limits: [{ max_concurrent_dispatches: service.maxInstances ?? 1, max_dispatches_per_second: Math.max(1, service.maxInstances ?? 1) }],
           retry_config: [{ max_attempts: 3, min_backoff: '10s', max_backoff: '60s' }],
           http_target: [{
             http_method: 'POST',

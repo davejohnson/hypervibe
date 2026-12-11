@@ -31,6 +31,10 @@ export interface GcpCloudSqlInput {
   workerQueryFlags?: Array<{ name: string; value: string }>;
   /** PostgreSQL major version (default 16). */
   majorVersion?: number;
+  /** Zonal uses one zone; regional provisions a synchronous standby in a second zone. */
+  availability?: 'zonal' | 'regional';
+  /** Pin automated backup location to this region when data residency allowlists are configured. */
+  backupLocation?: string;
   /**
    * Wire services to the database (socket volume + CLOUD_SQL_CONNECTION_NAME).
    * False until Hypervibe's credential exists, so a first deployment never
@@ -79,6 +83,7 @@ export function dedicatedDatabase(params: {
   const onDemand = params.workerLoginEmail !== undefined;
   const sql: Record<string, Record<string, unknown>> = {};
   const automatedBackups = params.database?.automatedBackups === true;
+  const explicitAvailability = params.database?.availability;
   // The public import action confirms ownership only. No setting may change on that same import.
   const adoptOnly = automatedBackups && params.adoptInstance === params.database?.instanceName;
   const databaseMapping: EngineResourceMapping = { actionId: 'database:postgres', kind: 'database', name: 'postgres', dataBearing: true, billable: true,
@@ -101,7 +106,7 @@ export function dedicatedDatabase(params: {
         ignore_changes: adoptOnly ? 'all' : [...(params.database.preserveTier ? ['settings[0].tier'] : []),
           ...(params.database.preserveProtection ? ['deletion_protection', 'settings[0].deletion_protection_enabled'] : []),
           ...(automatedBackups ? [...preserveBackupSettings, 'settings[0].retain_backups_on_delete',
-          'settings[0].final_backup_config', 'settings[0].availability_type'] : [backupBlock]), 'settings[0].edition'],
+          'settings[0].final_backup_config', ...(explicitAvailability === undefined ? ['settings[0].availability_type'] : [])] : [backupBlock]), 'settings[0].edition'],
         // Enterprise-only defaults cannot resize a retained Plus instance.
         // Evaluate the effective plan values, after ignore_changes preserves its
         // edition, instead of hiding all tier drift (which would disable sizing).
@@ -116,7 +121,7 @@ export function dedicatedDatabase(params: {
         // Shared-core tiers require the Enterprise edition.
         edition: 'ENTERPRISE',
         tier: params.database.tier ?? 'db-f1-micro',
-        availability_type: 'ZONAL',
+        availability_type: explicitAvailability === 'regional' ? 'REGIONAL' : 'ZONAL',
         ip_configuration: [{ ipv4_enabled: true }],
         // On-demand workers count pending work through the Data API as an IAM database user.
         ...(onDemand || params.database.workerQueryFlags ? {
@@ -125,6 +130,7 @@ export function dedicatedDatabase(params: {
         } : {}),
         backup_configuration: [{
           enabled: true, point_in_time_recovery_enabled: true,
+          ...(params.database.backupLocation ? { location: params.database.backupLocation } : {}),
           ...(params.database.transactionLogDays ? { transaction_log_retention_days: params.database.transactionLogDays } : {}),
           ...(params.database.retainedBackups ? { backup_retention_settings: [{ retained_backups: params.database.retainedBackups, retention_unit: 'COUNT' }] } : {}),
         }],

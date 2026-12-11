@@ -45,6 +45,7 @@ import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD } from './gcp
 import { recordAppliedWorkloads } from '../adapters/providers/gcp/secret-scope-state.js';
 import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js';
 import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.js';
+import { residencyRegionProblems } from '../domain/services/scaling-availability.service.js';
 export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { createCommandContext } from './context.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
@@ -505,7 +506,9 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         ...(service.cpu ? { cpu: service.cpu } : {}),
         ...(service.memory ? { memory: service.memory } : {}),
         ...(workload === 'web' && service.alwaysOn ? { alwaysOn: true } : {}),
-        ...(service.workerPaused ? { minInstances: 0 } : {}),
+        ...(service.workerPaused ? { minInstances: 0 } : service.minInstances !== undefined ? { minInstances: service.minInstances } : {}),
+        ...(service.maxInstances !== undefined ? { maxInstances: service.maxInstances } : {}),
+        ...(workload === 'web' && service.concurrency !== undefined ? { concurrency: service.concurrency } : {}),
         ...(workload === 'worker' && service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
         ...(workload === 'worker' && isQueueOnDemandWorker(service) ? { queueOnDemand: true } : {}),
         ...(workload === 'job' ? { schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand } : {}),
@@ -1394,6 +1397,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ?? `hv-${environmentName}-db-${crypto.randomBytes(3).toString('hex')}`.toLowerCase().replace(/[^a-z0-9-]/g, '-') } })!;
   const instanceName = database.instanceName;
   const databaseShape = databaseSpec ? gcpDatabaseShape(databaseSpec) : undefined;
+  const residencyIssues = environmentSpec && !options.teardown ? residencyRegionProblems(environmentSpec, context.region) : [];
+  if (residencyIssues.length) return { blocked: residencyIssues };
   // A server about to be created needs its version chosen; one that exists keeps what it runs.
   if (databaseSpec && !placed && !boundDatabase && !databaseSpec.version && !options.teardown && !lastAttemptedDatabaseInstance(context.environment.id)) return { blocked: [chooseCloudSqlVersion(environmentName)] };
   const dedicatedAutomatedBackups = databaseSpec?.automatedBackups && !placed;
@@ -1694,7 +1699,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       tier: databaseShape.tier, deletionProtection: databaseShape.deletionProtection,
       retainedBackups: databaseShape.retainedBackups, transactionLogDays: databaseShape.transactionLogDays,
       ...(dedicatedAutomatedBackups ? { automatedBackups: true } : {}),
-      ...(databaseSpec.version ? { majorVersion: databaseSpec.version } : {}) } } : {}),
+      ...(databaseSpec.version ? { majorVersion: databaseSpec.version } : {}),
+      ...(databaseSpec.resilience?.availability ? { availability: databaseSpec.resilience.availability } : {}),
+      ...(environmentSpec!.hosting.allowedRegions?.length ? { backupLocation: context.region } : {}) } } : {}),
     ...(retiringDatabase ? { retiredDatabase: retireSetupLogin ? 'with-setup-login' : true } as const : {}),
     ...(cacheSpec ? { cache: {
       instanceName: cacheInstanceName, tier: (cacheSpec.tier === 'STANDARD_HA' ? 'STANDARD_HA' : 'BASIC') as 'BASIC' | 'STANDARD_HA',

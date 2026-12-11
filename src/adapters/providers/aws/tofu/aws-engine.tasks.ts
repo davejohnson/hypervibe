@@ -118,11 +118,13 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
     if (!service.public) {
       definitions[key] = taskDefinition({ ...service, env });
       services[key] = { name: service.resourceName, cluster: '${aws_ecs_cluster.main.id}', task_definition: `\${aws_ecs_task_definition.${key}.arn}`, launch_type: 'FARGATE',
-        desired_count: 1, network_configuration: network, deployment_circuit_breaker: [{ enable: true, rollback: true }] };
+        desired_count: service.minInstances ?? 1, network_configuration: network, deployment_circuit_breaker: [{ enable: true, rollback: true }] };
       resources[`aws_ecs_task_definition.${key}`] = mapping;
       resources[`aws_ecs_service.${key}`] = mapping;
       continue;
     }
+    const minTasks = service.minInstances ?? 1;
+    const maxTasks = service.maxInstances ?? Math.max(3, minTasks);
     express[key] = {
       service_name: service.resourceName, cluster: '${aws_ecs_cluster.main.name}',
       execution_role_arn: roleArn(service), task_role_arn: roleArn(service),
@@ -139,7 +141,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
       // public addresses instead of one per zone. The security group admits the web port only from inside the network,
       // where the load balancer is, so nothing on the internet reaches a container directly.
       network_configuration: [{ subnets: '${slice(sort(data.aws_subnets.default.ids), 0, 2)}', security_groups: ['${aws_security_group.tasks.id}'] }],
-      scaling_target: [{ min_task_count: 1, max_task_count: service.maxInstances ?? 3, auto_scaling_metric: 'AVERAGE_CPU', auto_scaling_target_value: 60 }],
+      scaling_target: [{ min_task_count: minTasks, max_task_count: maxTasks, auto_scaling_metric: 'AVERAGE_CPU', auto_scaling_target_value: 60 }],
       wait_for_steady_state: true,
       depends_on: ['aws_ecs_cluster_capacity_providers.main', `aws_iam_role_policy.${identity.roleKey(service)}`],
       // The release path (CI or hv_deploy) owns the image after creation.
@@ -183,7 +185,7 @@ export function addTasks(input: AwsEngineInput, files: Record<string, unknown>, 
     definitions[key] = taskDefinition(worker);
     services[key] = {
       name: worker.resourceName, cluster: '${aws_ecs_cluster.main.id}', task_definition: `\${aws_ecs_task_definition.${key}.arn}`, launch_type: 'FARGATE',
-      desired_count: worker.paused || worker.pendingWorkQuery ? 0 : 1, network_configuration: network,
+      desired_count: worker.paused || worker.pendingWorkQuery ? 0 : (worker.minInstances ?? 1), network_configuration: network,
       // The waker owns the task count of on-demand workers.
       ...(worker.pendingWorkQuery ? { lifecycle: [{ ignore_changes: ['desired_count'] }] } : {}),
     };

@@ -109,6 +109,15 @@ export const serviceSpecSchema = z.object({
    */
   alwaysOn: z.boolean().optional(),
   /**
+   * Minimum warm instances to keep running (0 = scale to zero where supported).
+   * Warm instances incur continuous compute charges; omit to use the cloud default.
+   */
+  minInstances: z.number().int().min(0).max(100).optional(),
+  /** Upper autoscaling ceiling for instances/tasks/replicas. */
+  maxInstances: z.number().int().min(1).max(1000).optional(),
+  /** Maximum concurrent requests handled by a single web instance. */
+  concurrency: z.number().int().min(1).max(1000).optional(),
+  /**
    * Background workers on Google Cloud, AWS and Azure: "on-demand" scales to
    * zero when idle; "continuous" keeps one worker running around the clock.
    * Omitting mode preserves existing behavior (continuous unless onDemand is set).
@@ -181,6 +190,62 @@ export const serviceSpecSchema = z.object({
       code: z.ZodIssueCode.custom,
       message: 'cron services require an explicit startCommand; Hypervibe never guesses which application task to run',
       path: ['startCommand'],
+    });
+  }
+  if (service.workloadKind === 'cron' && (service.minInstances !== undefined || service.maxInstances !== undefined || service.concurrency !== undefined)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'cron services do not accept minInstances, maxInstances, or concurrency',
+      path: [service.minInstances !== undefined ? 'minInstances' : service.maxInstances !== undefined ? 'maxInstances' : 'concurrency'],
+    });
+  }
+  if (service.concurrency !== undefined && service.workloadKind !== 'web') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'concurrency applies only to web services',
+      path: ['concurrency'],
+    });
+  }
+  if (service.minInstances !== undefined && service.maxInstances !== undefined && service.minInstances > service.maxInstances) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances cannot be greater than maxInstances',
+      path: ['minInstances'],
+    });
+  }
+  if (service.alwaysOn === false && service.minInstances !== undefined && service.minInstances > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances > 0 conflicts with alwaysOn: false; omit alwaysOn or set alwaysOn: true',
+      path: ['minInstances'],
+    });
+  }
+  if (service.alwaysOn === true && service.minInstances === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances: 0 conflicts with alwaysOn: true; set alwaysOn: false or omit alwaysOn to scale to zero',
+      path: ['minInstances'],
+    });
+  }
+  if (service.workerPaused === true && service.minInstances !== undefined && service.minInstances > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances > 0 conflicts with workerPaused: true',
+      path: ['minInstances'],
+    });
+  }
+  if ((service.onDemand || service.mode === 'on-demand') && service.minInstances !== undefined && service.minInstances > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'on-demand workers scale to zero and cannot set minInstances > 0',
+      path: ['minInstances'],
+    });
+  }
+  if (service.workloadKind === 'worker' && !service.workerPaused && !service.onDemand && service.mode !== 'on-demand' && service.minInstances === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'continuous workers require minInstances >= 1; use mode "on-demand" to scale to zero or workerPaused: true to pause',
+      path: ['minInstances'],
     });
   }
 });
@@ -1816,6 +1881,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     provider: z.string().min(1),
     /** Optional desired placement. Omit to use the provider's sensible default. */
     region: z.string().trim().min(1).optional(),
+    /** Optional data residency allowlist of permitted cloud regions for this environment's compute, storage, and replicas. */
+    allowedRegions: z.array(z.string().trim().min(1)).min(1).max(20).refine(
+      (regions) => new Set(regions).size === regions.length,
+      'allowedRegions entries must be unique',
+    ).optional(),
     /** Keep reviewed infrastructure state in the project's cloud so authorized teammates can operate from a clone. */
     managementState: z.enum(['project', 'local']).optional(),
     /** A dedicated Google Cloud project for this environment. Omit to use the repository connection. */
@@ -1926,6 +1996,42 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
     ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
+  }
+  const allowedRegions = environment.hosting.allowedRegions;
+  if (allowedRegions && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
+    ctx.addIssue({
+      code: 'custom',
+      path: ['hosting', 'allowedRegions'],
+      message: 'hosting.allowedRegions requires Google Cloud, AWS or Azure hosting.',
+    });
+  }
+  if (allowedRegions) {
+    const allowedSet = new Set(allowedRegions);
+    if (environment.hosting.region && !allowedSet.has(environment.hosting.region)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['hosting', 'region'],
+        message: `hosting.region "${environment.hosting.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
+      });
+    }
+    for (const [storageName, storage] of Object.entries(environment.storage ?? {})) {
+      if (!allowedSet.has(storage.region)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['storage', storageName, 'region'],
+          message: `Storage ${storageName} region "${storage.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
+        });
+      }
+    }
+    for (const [replicaName, replica] of Object.entries(environment.database?.resilience?.replicas ?? {})) {
+      if (replica.region && !allowedSet.has(replica.region)) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['database', 'resilience', 'replicas', replicaName, 'region'],
+          message: `Database replica ${replicaName} region "${replica.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
+        });
+      }
+    }
   }
   const restore = environment.database?.restoreCopy;
   if (environment.database?.appAccess && (environment.hosting.provider !== 'cloudrun'
@@ -2210,10 +2316,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     }
   }
   const databaseAliasKeys = new Set<string>();
-  const replicaRuntimeKeys = new Set(environment.database?.resilience
+  const replicaNames = Object.keys(environment.database?.resilience?.replicas ?? {});
+  const replicaRuntimeKeys = new Set(replicaNames.length > 0
     ? [
       'DATABASE_READ_URL',
-      ...Object.keys(environment.database.resilience.replicas ?? {}).map((name) =>
+      ...replicaNames.map((name) =>
         `DATABASE_READ_URL_${name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`
       ),
     ]
@@ -2245,6 +2352,14 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
   }
   for (const [serviceName, service] of Object.entries(environment.services)) {
+    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)
+      && (service.minInstances !== undefined || service.maxInstances !== undefined || service.concurrency !== undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['services', serviceName, service.minInstances !== undefined ? 'minInstances' : service.maxInstances !== undefined ? 'maxInstances' : 'concurrency'],
+        message: 'minInstances, maxInstances and concurrency are supported only on Google Cloud, AWS and Azure.',
+      });
+    }
     if (service.mode !== undefined && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'mode'],
         message: 'worker mode is supported only on Google Cloud, AWS and Azure.' });

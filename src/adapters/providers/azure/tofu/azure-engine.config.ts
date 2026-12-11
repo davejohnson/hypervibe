@@ -47,7 +47,7 @@ export interface AzureSharedInput extends AzurePlacement {
   databaseDns?: boolean;
 }
 
-interface AzureServerSettings { version: number; skuName?: string; storageMb?: number; monitorStorage?: true }
+interface AzureServerSettings { version: number; skuName?: string; storageMb?: number; monitorStorage?: true; availability?: 'zonal' | 'regional' }
 interface AzurePrivateServer extends AzureServerSettings {
   name: string;
   subnetId: string;
@@ -125,7 +125,9 @@ export interface AzureWebServiceInput extends AzureWorkloadInput {
   targetPort: number;
   healthCheckPath?: string;
   alwaysOn?: boolean;
+  minInstances?: number;
   maxReplicas?: number;
+  concurrency?: number;
 }
 
 export interface AzureWorkerInput extends AzureWorkloadInput {
@@ -138,6 +140,10 @@ export interface AzureWorkerInput extends AzureWorkloadInput {
   queueOnDemand?: boolean;
   /** Container port listening for POST /_hypervibe/drain when queueOnDemand is true (defaults to 8080). */
   targetPort?: number;
+  /** Minimum/fixed replicas for continuous workers (defaults to 1). */
+  minInstances?: number;
+  /** Maximum replicas for workers (defaults to 1 or minInstances). */
+  maxReplicas?: number;
 }
 
 export const AZURE_WORKER_DRAIN_PATH = '/_hypervibe/drain';
@@ -322,7 +328,10 @@ const sharedDatabaseMapping: EngineResourceMapping = {
 function addAzurePostgresServer(configuration: EngineConfiguration, input: AzurePlacement, server: AzurePrivateServer, tags: Record<string, string>, dnsResources: Record<string, unknown> = {}) {
   if (!Number.isInteger(server.version) || server.version < 13 || server.version > 18) throw new Error(`PostgreSQL ${server.version} is not supported.`);
   const dedicated = Boolean(tags['hv-environment']);
-  const mapping = dedicated ? { ...sharedDatabaseMapping, actionId: 'database:postgres', name: 'dedicated database server' } : sharedDatabaseMapping;
+  const regionalHa = server.availability === 'regional';
+  const mapping = dedicated
+    ? { ...sharedDatabaseMapping, actionId: 'database:postgres', name: 'dedicated database server', costAttributes: [...(sharedDatabaseMapping.costAttributes ?? []), 'high_availability.*.mode'] }
+    : sharedDatabaseMapping;
   for (const address of ['azurerm_postgresql_flexible_server.postgres', 'azurerm_postgresql_flexible_server_active_directory_administrator.deploy', 'azurerm_private_endpoint.postgres']) {
     configuration.resources[address] = mapping;
   }
@@ -337,12 +346,13 @@ function addAzurePostgresServer(configuration: EngineConfiguration, input: Azure
         sku_name: server.skuName ?? sharedDatabaseServerDefaults.azure.skuName,
         storage_mb: server.storageMb ?? sharedDatabaseServerDefaults.azure.storageMb, auto_grow_enabled: true,
         backup_retention_days: 7, geo_redundant_backup_enabled: false,
+        ...(regionalHa ? { high_availability: [{ mode: 'ZoneRedundant' }] } : {}),
         // Never reachable from the internet. Hypervibe creates logins from a job inside the network (runAzureSetupSql).
         public_network_access_enabled: false,
         administrator_login: 'hvadmin', administrator_password_wo: '${ephemeral.random_password.postgres_admin.result}', administrator_password_wo_version: 1,
         authentication: [{ active_directory_auth_enabled: true, password_auth_enabled: true, tenant_id: input.tenantId }],
         // Azure picks the zone; ordinary infrastructure also preserves native backup policy.
-        lifecycle: [{ ignore_changes: ['zone', 'backup_retention_days', 'geo_redundant_backup_enabled'] }],
+        lifecycle: [{ ignore_changes: ['zone', ...(regionalHa ? ['high_availability[0].standby_availability_zone'] : []), 'backup_retention_days', 'geo_redundant_backup_enabled'] }],
       } },
       azurerm_postgresql_flexible_server_active_directory_administrator: { deploy: {
         server_name: '${azurerm_postgresql_flexible_server.postgres.name}', resource_group_name: input.resourceGroup, tenant_id: input.tenantId,
@@ -551,12 +561,15 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     resources[`azurerm_container_app.${key}`] = { actionId: `service:${service.logicalName}`, kind: 'service', name: service.logicalName, billable: true,
       costAttributes: ['template.*.container.*.cpu', 'template.*.container.*.memory', 'template.*.min_replicas', 'template.*.max_replicas'] };
     const probe = service.healthCheckPath ? { path: service.healthCheckPath, port: service.targetPort, transport: 'HTTP' } : undefined;
+    const minReplicas = service.minInstances ?? (service.alwaysOn ? 1 : 0);
+    const maxReplicas = service.maxReplicas ?? Math.max(2, minReplicas);
     apps[key] = {
       name: service.resourceName, revision_mode: 'Single', ...platform(service),
       ingress: [{ external_enabled: service.public, target_port: service.targetPort, transport: 'auto', allow_insecure_connections: false,
         traffic_weight: [{ latest_revision: true, percentage: 100 }] }],
       template: [{
-        min_replicas: service.alwaysOn ? 1 : 0, max_replicas: service.maxReplicas ?? 2,
+        min_replicas: minReplicas, max_replicas: maxReplicas,
+        ...(service.concurrency !== undefined ? { http_scale_rule: [{ name: 'http-concurrency', concurrent_requests: String(service.concurrency) }] } : {}),
         container: [container(service, probe ? { readiness_probe: [probe], startup_probe: [probe] } : {})],
       }],
       // The release path (CI or hv_deploy) owns the image after creation.
@@ -580,7 +593,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
         ingress: [{ external_enabled: false, target_port: worker.targetPort ?? 8080, transport: 'auto', allow_insecure_connections: true,
           traffic_weight: [{ latest_revision: true, percentage: 100 }] }],
         template: [{
-          min_replicas: 0, max_replicas: 1,
+          min_replicas: 0, max_replicas: worker.maxReplicas ?? 1,
           http_scale_rule: [{ name: 'wake', concurrent_requests: '1' }],
           container: [container(worker)],
         }],
@@ -609,7 +622,8 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
       template: [{
         // On demand: KEDA counts pending work once a minute and starts one replica while it is above zero.
         // The server never pauses on Azure, so counting keeps nothing awake that would otherwise sleep.
-        min_replicas: worker.pendingWorkQuery ? 0 : 1, max_replicas: 1,
+        min_replicas: worker.pendingWorkQuery ? 0 : (worker.minInstances ?? 1),
+        max_replicas: worker.pendingWorkQuery ? (worker.maxReplicas ?? 1) : (worker.maxReplicas ?? Math.max(1, worker.minInstances ?? 1)),
         ...(worker.pendingWorkQuery ? {
           polling_interval_in_seconds: 60, cooldown_period_in_seconds: 300,
           custom_scale_rule: [{ name: 'pending-work', custom_rule_type: 'postgresql',

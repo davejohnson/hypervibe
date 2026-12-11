@@ -19,6 +19,7 @@ import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
 import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
+import { residencyRegionProblems } from '../domain/services/scaling-availability.service.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
@@ -243,6 +244,12 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
   const environment = spec.environments[environmentName]!;
   const problems: string[] = [...azureOwnershipProblems(spec, environmentName, bindings), ...commonEngineProblems(environment), ...secretServiceScopeProblems(spec, environmentName), ...azureSecretScopeProblems(spec, environmentName)];
   if (environment.database && environment.database.provider !== 'azure-postgres') problems.push('The Azure engine manages databases only with provider "azure-postgres".');
+  if (effectiveDatabasePlacement(environment, bindings[environmentName]) === 'dedicated' && environment.database?.resilience?.availability === 'regional') {
+    const skuName = azureDatabaseServerSettings(environment)?.skuName ?? 'B_Standard_B1ms';
+    if (skuName.startsWith('B_')) {
+      problems.push(`Azure PostgreSQL Flexible Server regional (ZoneRedundant) high availability requires a General Purpose (GP_*) or Memory Optimized (MO_*) SKU; Burstable SKU "${skuName}" does not support ZoneRedundant HA. Set database.server.skuName (for example "GP_Standard_D2ds_v4").`);
+    }
+  }
   const tenantVersions = azureSharedTenants(spec, azureProjectEnvironments(spec), bindings).map((name): [string, number | undefined] => [name, spec.environments[name]!.database!.version]);
   const versions = new Set(tenantVersions.map(([, version]) => version ?? unrecordedAwsAzureMajor));
   if (versions.size > 1) {
@@ -270,6 +277,12 @@ export function azureEngineProblems(spec: ProjectSpec, environmentName: string, 
     if (service.onDemand && !environment.database) problems.push(`${name} starts on demand, which counts pending work in the database; add a database.`);
     if (service.workloadKind === 'cron' && service.timeZone && service.timeZone !== 'UTC') {
       problems.push(`${name}: Container Apps Jobs run schedules in UTC; write the schedule in UTC and remove timeZone.`);
+    }
+    if (service.maxInstances !== undefined && service.maxInstances > 300) {
+      problems.push(`Service ${name}: Azure Container Apps Consumption supports at most 300 replicas (maxInstances: ${service.maxInstances}).`);
+    }
+    if (service.workloadKind === 'worker' && !service.onDemand && !isQueueOnDemandWorker(service) && service.maxInstances !== undefined) {
+      problems.push(`Service ${name}: continuous Azure Container Apps workers have no autoscaling trigger and do not support maxInstances. Use minInstances for fixed continuous replica count or mode="on-demand" for autoscaling.`);
     }
   }
   for (const setting of ['versioning', 'browserUploads'] as const) {
@@ -494,7 +507,8 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
   }
   return {
     ...(database && target.placement === 'dedicated' ? { dedicatedDatabase: { ...azureDatabaseServerSettings(environmentSpec), version: database.version ?? unrecordedAwsAzureMajor, name: target.serverName,
-      subnetId: target.subnetId, dnsZoneId: target.dnsZoneId, deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(spec.project) } } : {}),
+      subnetId: target.subnetId, dnsZoneId: target.dnsZoneId, deployPrincipalId: context.connection.deployPrincipalId, deployPrincipalName: azureDeployAppName(spec.project),
+      ...(database.resilience?.availability ? { availability: database.resilience.availability } : {}) } } : {}),
     ...(point && saved ? { recoveryCopy: { point, source: saved.serverId, database: saved.name, sharedLabel: context.shared.label,
       ...(target.placement === 'dedicated' ? { ownerEnvironmentId: context.environment.id.toLowerCase() } : {}),
       privateSubnetId: target.subnetId, dnsZoneId: target.dnsZoneId,
@@ -515,7 +529,11 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
       const port = Number(settings.env.PORT);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`Service ${logicalName}: PORT must be a port number.`);
       return { ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, public: service.public ?? true, targetPort: port, ...settings,
-        ...(service.alwaysOn ? { alwaysOn: true } : {}), ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
+        ...(service.alwaysOn ? { alwaysOn: true } : {}),
+        ...(service.minInstances !== undefined ? { minInstances: service.minInstances } : {}),
+        ...(service.maxInstances !== undefined ? { maxReplicas: service.maxInstances } : {}),
+        ...(service.concurrency !== undefined ? { concurrency: service.concurrency } : {}),
+        ...command(service.startCommand), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}) };
     }),
     workers: services.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => {
       const settings = workloadEnv(logicalName);
@@ -528,6 +546,8 @@ export function buildAzureEngineInput(spec: ProjectSpec, environmentName: string
         ...azureWorkloadSize(service), logicalName, resourceName: azureResourceName(context.prefix, logicalName, context.legacyNames), initialImage: extra.images?.[logicalName] ?? extra.image!, ...settings, ...command(service.startCommand),
         ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
         ...(queueOnDemand ? { queueOnDemand: true, targetPort: port } : {}),
+        ...(service.minInstances !== undefined && !service.onDemand && !queueOnDemand ? { minInstances: service.minInstances } : {}),
+        ...(service.maxInstances !== undefined ? { maxReplicas: service.maxInstances } : {}),
       };
     }),
     ...(() => {
@@ -848,6 +868,15 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const sharedPlanId = crypto.randomUUID();
   const sharedLocation = azureSharedLocation(spec, members, context.connection);
   if (typeof sharedLocation === 'object') return { blocked: [sharedLocation.blocked] };
+  const residencyIssues = residencyRegionProblems(environmentSpec, sharedLocation);
+  if (environmentSpec.hosting.allowedRegions?.length) {
+    for (const [storageName, storage] of Object.entries(environmentSpec.storage ?? {})) {
+      if (storage.region !== sharedLocation) {
+        residencyIssues.push(`Storage ${storageName} requests region "${storage.region}", but Azure places this environment's storage account in "${sharedLocation}". Match storage.region to the environment region.`);
+      }
+    }
+  }
+  if (residencyIssues.length) return { blocked: residencyIssues };
   const sharedInput = buildAzureSharedInput(spec, context, members, bindings);
   const sharedPlanned = await engine.plan({ backend: azureEngineBackend, ...reviewAzureSharedMonitoring(buildAzureSharedConfiguration(sharedInput), sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
   if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };

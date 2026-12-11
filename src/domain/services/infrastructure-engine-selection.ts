@@ -1,10 +1,11 @@
-import { sharedServerOldestMajor } from '../spec/database-defaults.js';
+import { requestedDatabasePlacement, sharedServerOldestMajor } from '../spec/database-defaults.js';
 import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
 import { secretServiceScopeProblems } from './secret-service-scope.js';
 import { gcpSecretScopeProblems } from './gcp-secret-scope.js';
 import { gcpDatabaseAliasProblems } from './gcp-runtime-env.js';
+import { residencyRegionProblems } from './scaling-availability.service.js';
 
 /** Hosting providers the managed OpenTofu engine builds. Everything else is Railway, which the engine never touches. */
 export const ENGINE_HOSTING_PROVIDERS: readonly string[] = ['cloudrun', 'aws', 'azure'];
@@ -52,13 +53,26 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
     problems.push('migrations.mode="tool" is not yet supported by the OpenTofu engine'
       + (environment.hosting.provider === 'cloudrun' ? '; use "releaseCommand".' : '.'));
   }
-  for (const field of ['seedCommand', 'resilience'] as const) {
-    if (environment.database?.[field] !== undefined) {
-      problems.push(field === 'seedCommand'
-        ? 'database.seedCommand is not yet supported by the OpenTofu engine: remove it from the spec and have the app seed an empty database when it starts (for example in its migrations).'
-        : `database.${field} is not yet supported by the OpenTofu engine.`);
+  if (environment.database?.seedCommand !== undefined) {
+    problems.push('database.seedCommand is not yet supported by the OpenTofu engine: remove it from the spec and have the app seed an empty database when it starts (for example in its migrations).');
+  }
+  const resilience = environment.database?.resilience;
+  if (resilience) {
+    if (resilience.backups !== undefined) {
+      problems.push('database.resilience.backups is not yet supported by the OpenTofu engine; use database.automatedBackups: true for provider-managed backups and point-in-time recovery.');
+    }
+    const requestedPlacement = requestedDatabasePlacement(environment.database);
+    const isSharedDb = requestedPlacement === 'app'
+      || Boolean(environment.database?.hostEnvironment)
+      || ((environment.hosting.provider === 'aws' || environment.hosting.provider === 'azure') && requestedPlacement !== 'dedicated');
+    if (resilience.availability === 'regional' && isSharedDb) {
+      problems.push('database.resilience.availability="regional" requires a dedicated database (set database.placement="dedicated" on AWS/Azure, or remove placement="app"/hostEnvironment on Google Cloud) so regional HA does not affect shared tenants.');
+    }
+    if (Object.keys(resilience.replicas ?? {}).length) {
+      problems.push('database.resilience.replicas is not yet supported by the OpenTofu engine (managed read-replica connection wiring and promoted-replica protection are not yet implemented).');
     }
   }
+  problems.push(...residencyRegionProblems(environment));
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.volume) problems.push(`Service ${name}: filesystem volumes are not yet managed by the OpenTofu engine.`);
     if (service.releaseCommand) problems.push(`Service ${name}: release commands are not yet supported by the OpenTofu engine.`);
@@ -156,6 +170,12 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   if (database) {
     if (database.engine !== 'postgres') problems.push('The OpenTofu engine manages Cloud SQL only with engine "postgres".');
     if (database.provider !== 'cloudsql') problems.push('The OpenTofu engine manages databases only with provider "cloudsql".');
+    if (database.hostEnvironment && environment.hosting.allowedRegions?.length) {
+      const hostRegion = spec.environments[database.hostEnvironment]?.hosting.region;
+      if (hostRegion && !environment.hosting.allowedRegions.includes(hostRegion)) {
+        problems.push(`Database hostEnvironment "${database.hostEnvironment}" runs in "${hostRegion}", which is outside hosting.allowedRegions (${environment.hosting.allowedRegions.join(', ')}).`);
+      }
+    }
   }
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind === 'cron' && (!service.cronSchedule || !service.startCommand)) {
@@ -174,6 +194,12 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
     }
     if (service.onDemand && !environment.database) {
       problems.push(`Service ${name}: an on-demand worker counts pending work in the app database, so the environment needs a database.`);
+    }
+    if (service.workloadKind === 'worker' && !isQueueOnDemandWorker(service) && service.maxInstances !== undefined) {
+      problems.push(`Service ${name}: Cloud Run worker pools use fixed manual instance counts and do not support maxInstances. Use minInstances for a continuous worker pool or mode="on-demand" for autoscaling.`);
+    }
+    if ((service.workloadKind ?? 'web') === 'web' && service.concurrency !== undefined && service.concurrency > 1 && service.cpu !== undefined && Number(service.cpu) < 1) {
+      problems.push(`Service ${name}: Cloud Run requires at least 1 vCPU for concurrency > 1 (cpu "${service.cpu}", concurrency ${service.concurrency}).`);
     }
   }
   return problems;
