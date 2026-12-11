@@ -28,6 +28,8 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import type { Project } from '../entities/project.entity.js';
 import { providerRegistry } from '../registry/provider.registry.js';
+import type { OrgPolicyPreflightReport } from '../ports/org-policy.port.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
 import { SpecStore } from '../spec/spec.store.js';
 import {
   declaredGcpBootstrapAddons,
@@ -75,6 +77,7 @@ export type GcpBootstrapClientPort = Pick<GcpBootstrapClient,
 > & {
   listActiveOrganizations?: GcpBootstrapClient['listActiveOrganizations'];
   getAuthenticatedUserEmail?: GcpBootstrapClient['getAuthenticatedUserEmail'];
+  probeOrgPolicies?: GcpBootstrapClient['probeOrgPolicies'];
 };
 
 export interface GcpBootstrapProviderVerification {
@@ -117,6 +120,7 @@ export interface GcpBootstrapResult extends Record<string, unknown> {
   partialProgress?: GcpBootstrapProgress;
   requiresPlanId?: true;
   confirmCall?: Record<string, string | boolean> & { confirm: true; gcpSetupPlanId: string };
+  orgPolicyPreflight?: OrgPolicyPreflightReport;
   projectRecovery?: {
     projectId: string;
     projectNumber: string;
@@ -188,6 +192,8 @@ export async function runGcpBootstrap(
     gcpSetupPlanId?: string;
     requireBrowserApproval?: boolean;
     region?: string;
+    spec?: ProjectSpec;
+    preflightEnvironment?: string;
     addons?: readonly GcpBootstrapAddon[];
     confirm?: boolean;
   },
@@ -316,15 +322,31 @@ export async function runGcpBootstrap(
 
     // Only bundle spec-declared add-ons on brand-new project bootstrap so reconnects and
     // billing/state recoveries never alter previously approved contributions.
+    const inspectedSpec = params.spec ?? new SpecStore().getForInspection(params.project)?.spec;
     const isInitialBootstrap = !observation.project && !params.recoverProjectState;
     const resolvedAddons: readonly GcpBootstrapAddon[] = !isInitialBootstrap
       ? []
       : params.addons ?? declaredGcpBootstrapAddons(
-          new SpecStore().getForInspection(params.project)?.spec,
-          params.environment,
+          inspectedSpec,
+          params.environment ?? params.preflightEnvironment,
           params.environmentProjectId
         );
     const capabilityBreakdown = gcpBootstrapCapabilitySummaryLines(projectId.value, resolvedAddons, { useKeylessImpersonation });
+    const rawOrgPreflight = mode === 'preview' && typeof client.probeOrgPolicies === 'function'
+      ? await client.probeOrgPolicies({
+          ...(parent.orgId ? { orgId: parent.orgId } : {}),
+          ...(parent.orgId || observation.project ? { projectId: projectId.value } : {}),
+          operatorEmail: observation.operatorEmail,
+          ...(inspectedSpec ? { spec: inspectedSpec } : {}),
+          ...(params.environment ?? params.preflightEnvironment ? { environmentName: params.environment ?? params.preflightEnvironment } : {}),
+          ...(params.region ? { region: params.region } : {}),
+          useKeylessImpersonation,
+        })
+      : undefined;
+    const orgPolicyPreflight = rawOrgPreflight
+      && (rawOrgPreflight.checked.length > 0 || rawOrgPreflight.findings.length > 0 || rawOrgPreflight.mitigations.length > 0 || rawOrgPreflight.unchecked.length > 0)
+      ? rawOrgPreflight
+      : undefined;
 
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
@@ -416,6 +438,7 @@ export async function runGcpBootstrap(
         ...(parent.needsOrganizationSelection ? { needsOrganizationSelection: true } : {}),
         plannedSteps: plannedBootstrapSteps(observation, useKeylessImpersonation, resolvedAddons),
         ...(capabilityBreakdown.length > 0 ? { capabilityBreakdown, bundledAddons: resolvedAddons.map((addon) => addon.id) } : {}),
+        ...(orgPolicyPreflight ? { orgPolicyPreflight } : {}),
         ...(confirmCall ? { requiresPlanId: true, confirmCall } : {}),
         ...(infrastructure ? { planId: infrastructure.planId, htmlPath: infrastructure.htmlPath, actions: infrastructure.actions } : { needsBillingSelection: true }),
         requiresConfirmation: true,
