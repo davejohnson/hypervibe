@@ -47,6 +47,24 @@ function fixture(provider: 'aws' | 'cloudrun' | 'railway') {
 // (docs/opentofu-engine-aws.md). Terminal planners are replaced to forbid writes;
 // the public command validation, persisted spec selection and dispatch stay real.
 describe('engine hv_plan command boundaries', () => {
+  it.each([
+    ['gcp', { gcpProjectId: 'reviewed-project' }],
+    ['aws', { aws: { accountId: '123456789012' } }],
+    ['azure', { azure: { subscriptionId: '12345678-1234-4234-8234-123456789012' } }],
+    ['hypervibe', {}],
+    ['hypervibe', { gcpProjectId: 'reviewed-project', aws: { accountId: '123456789012' } }],
+  ] as const)('attributes a blocked apply to %s using the saved review', async (provider, target) => {
+    const f = fixture('aws');
+    const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+    const plan = recordEnginePlan({ projectId: f.project.id, environmentId: env.id, environmentName: env.name,
+      specRevision: 1, actions: [], warnings: [], engine: { planId: 'reviewed-plan', ...target } });
+    vi.spyOn(engine, 'applyInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'Target changed.' });
+    const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: plan.planRunId });
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [
+      { category: 'prerequisite', provider, reason: 'Target changed.' },
+    ] } } });
+  });
+
   it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {
     const f = fixture('aws');
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });

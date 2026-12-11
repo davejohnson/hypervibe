@@ -945,7 +945,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions });
     return engineOutcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'gcp', reason: engineOutcome.reason }] }
+      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: ctx.repos.runs.planCloudTarget(planId)?.provider ?? 'hypervibe', reason: engineOutcome.reason }] }
       : { kind: engineOutcome.kind, envName: engineOutcome.envName, result: engineOutcome.result, actionScopedWarnings: engineOutcome.warnings ?? [] };
   }
   const secretsOnly = planScope === 'secrets';
