@@ -5,7 +5,7 @@ import { withClientInstructions } from './interfaces/mcp/client-instructions.js'
 import { createCommandContext } from './application/context.js';
 import { createCommandRegistry } from './application/commands.js';
 import { registerCommandRegistry } from './interfaces/mcp/adapter.js';
-import { readLocalCloudLogin } from './adapters/providers/local-cloud-login.js';
+import { readLocalCloudLogin } from './application/cloud-login.js';
 import { HYPERVIBE_VERSION } from './version.js';
 
 export const HYPERVIBE_SERVER_INSTRUCTIONS = [

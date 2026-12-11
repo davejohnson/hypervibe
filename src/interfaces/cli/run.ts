@@ -1,6 +1,6 @@
 import { initializeDatabase } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../../application/context.js';
-import { readLocalCloudLogin } from '../../adapters/providers/local-cloud-login.js';
+import { readLocalCloudLogin } from '../../application/cloud-login.js';
 import { createCommandRegistry, type CommandRegistry } from '../../application/commands.js';
 import { commandError, type CommandEnvelope } from '../../application/results.js';
 import { formatCommandResult } from '../../application/presentation.js';
