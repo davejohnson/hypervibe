@@ -1021,15 +1021,6 @@ const geminiFederationConfigSchema = z.object({
     (value) => /^(?:global|[a-z]+-[a-z]+[0-9]+)$/.test(value),
     'Gemini (Vertex AI) location must be "global" or a Google Cloud region such as "us-central1"'
   ).default(GEMINI_VERTEX_DEFAULT_LOCATION),
-  workloadIdentityProvider: nonSecretFederationIdSchema.refine(
-    (value) => /^projects\/[1-9][0-9]*\/locations\/[a-z0-9-]+\/workloadIdentityPools\/[a-z0-9-]{4,32}\/providers\/[a-z0-9-]{4,32}$/.test(value),
-    'Gemini workloadIdentityProvider must be a full GCP provider resource name (projects/<project-number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>)'
-  ).optional(),
-  serviceAccountEmail: nonSecretFederationIdSchema.refine(
-    (value) => /^[^\s@]+@[^\s@]+\.iam\.gserviceaccount\.com$/.test(value),
-    'Gemini serviceAccountEmail must be a Google Cloud service account email (*@<project>.iam.gserviceaccount.com)'
-  ).optional(),
-  audience: nonSecretFederationIdSchema.optional(),
 }).strict();
 
 const federatedCommonFields = {
@@ -1074,20 +1065,11 @@ export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
     });
   }
   if (secret.provider === 'gemini' && hasGitHubTarget) {
-    if (!secret.federation.projectId) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Gemini (Vertex AI) federation in GitHub Actions requires federation.projectId (your Google Cloud project ID).',
-        path: ['federation', 'projectId'],
-      });
-    }
-    if (!secret.federation.workloadIdentityProvider) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: 'Gemini (Vertex AI) federation in GitHub Actions requires federation.workloadIdentityProvider.',
-        path: ['federation', 'workloadIdentityProvider'],
-      });
-    }
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Keyless Gemini (Vertex AI) currently supports Google Cloud (Cloud Run) runtime environments only, not GitHub Actions.',
+      path: ['githubActions'],
+    });
   }
   if (secret.services && secret.environments.length === 0) {
     ctx.addIssue({
@@ -2975,7 +2957,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           ctx.addIssue({
             code: z.ZodIssueCode.custom,
             path: ['secrets', key, 'environments'],
-            message: `Keyless Gemini (Vertex AI) credential "${key}" supports Google Cloud (Cloud Run) and GitHub Actions only; "${environmentName}" uses hosting provider "${environment.hosting.provider}", which does not supply Google Application Default Credentials automatically. Use ownership="delegated" instead.`,
+            message: `Keyless Gemini (Vertex AI) credential "${key}" supports Google Cloud (Cloud Run) runtime environments only; "${environmentName}" uses hosting provider "${environment.hosting.provider}". Use ownership="delegated" instead.`,
           });
           continue;
         }

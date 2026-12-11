@@ -23,15 +23,11 @@ import {
   ANTHROPIC_WIF_SETUP_URL,
   ANTHROPIC_WIF_TOKEN_ENDPOINT,
   buildKeylessCredentialGuidance,
-  desiredFederatedVariables,
-  explainWorkloadIdentityError,
-  GEMINI_WIF_SETUP_URL,
   GITHUB_ACTIONS_OIDC_ISSUER,
   OPENAI_WIF_DEFAULT_AUDIENCE,
   OPENAI_WIF_SETUP_URL,
   OPENAI_WIF_TOKEN_ENDPOINT,
 } from '../workload-identity-federation.js';
-import { PINNED_ACTIONS } from '../pinned-actions.js';
 import * as githubOps from '../github-ops.service.js';
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import type { Project } from '../../entities/project.entity.js';
@@ -41,7 +37,7 @@ const execFileAsync = promisify(execFile);
 function extractNodeHeredoc(workflow: string, stepName: string): string {
   const stepStart = workflow.indexOf(`      - name: ${stepName}\n`);
   expect(stepStart).toBeGreaterThan(-1);
-  const startMarker = "node <<'EOF'\n";
+  const startMarker = "          node <<'EOF'\n";
   const scriptStart = workflow.indexOf(startMarker, stepStart);
   expect(scriptStart).toBeGreaterThan(-1);
   const bodyStart = scriptStart + startMarker.length;
@@ -936,207 +932,6 @@ describe('workload identity federation (keyless OpenAI & Anthropic)', () => {
       });
       expect(applied.success).toBe(false);
       expect(applied.status).toBe('blocked');
-    });
-  });
-
-  describe('keyless Gemini (Vertex AI) in GitHub Actions', () => {
-    const providerResource = 'projects/123456789012/locations/global/workloadIdentityPools/hypervibe-github/providers/github';
-
-    it('validates GitHub Actions Gemini federation schema, rejects AIza static keys, and syncs/unsets non-secret variables', () => {
-      const spec = baseProjectSpec({
-        secrets: {
-          GEMINI_API_KEY: {
-            ownership: 'federated',
-            provider: 'gemini',
-            githubActions: { repository: true },
-            federation: {
-              projectId: 'demo-vertex-proj',
-              location: 'us-central1',
-              workloadIdentityProvider: providerResource,
-              serviceAccountEmail: 'gemini-ci@demo-vertex-proj.iam.gserviceaccount.com',
-            },
-          },
-        },
-      });
-      const slot = spec.secrets.GEMINI_API_KEY!;
-      expect(slot.ownership).toBe('federated');
-      if (slot.ownership === 'federated' && slot.provider === 'gemini') {
-        expect(desiredFederatedVariables(slot)).toEqual({
-          set: {
-            GOOGLE_GENAI_USE_VERTEXAI: 'true',
-            GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
-            GOOGLE_CLOUD_LOCATION: 'us-central1',
-            GCP_WORKLOAD_IDENTITY_PROVIDER: providerResource,
-            GCP_SERVICE_ACCOUNT_EMAIL: 'gemini-ci@demo-vertex-proj.iam.gserviceaccount.com',
-          },
-          unset: ['GCP_WIF_AUDIENCE'],
-        });
-      }
-
-      // GitHub Actions requires both projectId and workloadIdentityProvider
-      expect(() => baseProjectSpec({
-        secrets: {
-          GEMINI_API_KEY: {
-            ownership: 'federated',
-            provider: 'gemini',
-            githubActions: { repository: true },
-            federation: { location: 'global' },
-          },
-        },
-      })).toThrow(/requires federation\.projectId/i);
-
-      // Static Google AI Studio API keys (AIza...) are refused in federation fields
-      expect(() => baseProjectSpec({
-        secrets: {
-          GEMINI_API_KEY: {
-            ownership: 'federated',
-            provider: 'gemini',
-            githubActions: { repository: true },
-            federation: {
-              projectId: 'demo-vertex-proj',
-              workloadIdentityProvider: providerResource,
-              audience: 'AIzaSyD1234567890abcdefghijkLMNOPQRSTU',
-            },
-          },
-        },
-      })).toThrow(/Static API keys cannot be stored/i);
-
-      // Duplicate federated credentials for the same provider at the same GitHub scope are rejected
-      expect(() => baseProjectSpec({
-        secrets: {
-          GEMINI_API_KEY: {
-            ownership: 'federated',
-            provider: 'gemini',
-            githubActions: { repository: true },
-            federation: {
-              projectId: 'demo-vertex-proj',
-              workloadIdentityProvider: providerResource,
-            },
-          },
-          GOOGLE_API_KEY: {
-            ownership: 'federated',
-            provider: 'gemini',
-            githubActions: { repository: true },
-            federation: {
-              projectId: 'demo-vertex-proj',
-              workloadIdentityProvider: providerResource,
-            },
-          },
-        },
-      })).toThrow(/Only one federated gemini credential can target GitHub Actions repository scope/i);
-    });
-
-    it('offers keyless Vertex AI WIF guidance and translates Google Cloud errors in plain language', () => {
-      const guidance = buildKeylessCredentialGuidance({
-        provider: 'gemini',
-        repository: 'acme/demo',
-        targetBranch: 'main',
-      });
-      expect(guidance.setupUrl).toBe(GEMINI_WIF_SETUP_URL);
-      expect(guidance.issuer).toBe(GITHUB_ACTIONS_OIDC_ISSUER);
-      expect(guidance.conflictingSecrets).toEqual(['GEMINI_API_KEY', 'GOOGLE_API_KEY']);
-      expect(guidance.summary).toContain('roles/aiplatform.user');
-      expect(guidance.summary).toContain('GEMINI_API_KEY or GOOGLE_API_KEY');
-
-      expect(explainWorkloadIdentityError('gemini', 403, { error: { message: 'PERMISSION_DENIED on aiplatform' } }))
-        .toContain('roles/aiplatform.user');
-      expect(explainWorkloadIdentityError('gemini', 400, { error: 'invalid_grant', error_description: 'audience mismatch' }))
-        .toContain('GCP_WORKLOAD_IDENTITY_PROVIDER');
-    });
-
-    it('emits pinned google-github-actions/auth + setup-gcloud + countTokens verifier with custom audience, deduplicates jobs, and executes the verifier script', async () => {
-      const spec = baseProjectSpec();
-      const files = compileManagedGitHubFiles(spec.github!, spec.runtime, [], 'acme/demo', {
-        federatedVerifyTargets: {
-          gemini: [
-            { scope: 'repository', serviceAccount: true, hasAudience: true },
-            { scope: 'repository', serviceAccount: true, hasAudience: true },
-            { scope: 'environment', environment: 'staging' },
-          ],
-        },
-      });
-      const verify = files.find((file) => file.path === GITHUB_AI_OIDC_VERIFY_WORKFLOW)!.content;
-      expect(verify.match(/^  verify_gemini_repository:$/gm)).toHaveLength(1);
-      expect(verify).toContain(`uses: ${PINNED_ACTIONS.googleAuth}`);
-      expect(verify).toContain(`uses: ${PINNED_ACTIONS.setupGcloud}`);
-      expect(verify).toContain('workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}');
-      expect(verify).toContain('service_account: ${{ vars.GCP_SERVICE_ACCOUNT_EMAIL }}');
-      expect(verify).toContain('audience: ${{ vars.GCP_WIF_AUDIENCE }}');
-      expect(verify).toContain('Verify Vertex AI Gemini access (countTokens)');
-      expect(verify).toContain('gcloud auth print-access-token');
-      expect(verify).not.toContain('secrets.GEMINI_API_KEY');
-      expect(verify).not.toContain('secrets.GOOGLE_API_KEY');
-
-      const preflight = extractNodeHeredoc(verify, 'Verify Gemini (Vertex AI) federation variables');
-      const runNode = async (script: string, env: Record<string, string>) => {
-        try {
-          const { stdout, stderr } = await execFileAsync(process.execPath, ['-e', script], { env: { PATH: process.env.PATH ?? '', ...env } });
-          return { exitCode: 0, stdout, stderr };
-        } catch (err) {
-          const e = err as { code?: number; stdout?: string; stderr?: string };
-          return { exitCode: e.code ?? 1, stdout: e.stdout ?? '', stderr: e.stderr ?? '' };
-        }
-      };
-
-      const ok = await runNode(preflight, {
-        GOOGLE_GENAI_USE_VERTEXAI: 'true',
-        GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
-        GOOGLE_CLOUD_LOCATION: 'us-central1',
-        GCP_WORKLOAD_IDENTITY_PROVIDER: providerResource,
-      });
-      expect(ok.exitCode).toBe(0);
-
-      const conflict = await runNode(preflight, {
-        GEMINI_API_KEY: 'AIzaSyFakeConflictKey1234567890abcdef',
-        GOOGLE_GENAI_USE_VERTEXAI: 'true',
-        GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
-        GOOGLE_CLOUD_LOCATION: 'us-central1',
-        GCP_WORKLOAD_IDENTITY_PROVIDER: providerResource,
-      });
-      expect(conflict.exitCode).not.toBe(0);
-      expect(conflict.stderr).toContain('Static GEMINI_API_KEY or GOOGLE_API_KEY');
-
-      // Execute the extracted Vertex AI countTokens verifier script against a local HTTP server
-      const countTokensScript = extractNodeHeredoc(verify, 'Verify Vertex AI Gemini access (countTokens)');
-      const seenRequests: Array<{ url: string; auth: string }> = [];
-      let respondStatus = 200;
-      let respondBody: unknown = { totalTokens: 2 };
-      const server = http.createServer((req, res) => {
-        seenRequests.push({ url: req.url ?? '', auth: String(req.headers.authorization ?? '') });
-        res.writeHead(respondStatus, { 'content-type': 'application/json' });
-        res.end(JSON.stringify(respondBody));
-      });
-      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
-      const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-      const rewrittenScript = countTokensScript
-        .replace('https://${host}', baseUrl);
-      try {
-        const passGlobal = await runNode(rewrittenScript, {
-          GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
-          GOOGLE_CLOUD_LOCATION: 'global',
-          VERTEX_ACCESS_TOKEN: 'ya29.test_access_token',
-        });
-        expect(passGlobal.exitCode).toBe(0);
-        expect(passGlobal.stdout).toContain('countTokens=2');
-        expect(seenRequests[0]).toEqual({
-          url: '/v1/projects/demo-vertex-proj/locations/global/publishers/google/models/gemini-2.5-flash:countTokens',
-          auth: 'Bearer ya29.test_access_token',
-        });
-
-        // Permission denied blocks verification so static key deletion is never unlocked
-        respondStatus = 403;
-        respondBody = { error: { status: 'PERMISSION_DENIED', message: 'Permission aiplatform.endpoints.predict denied' } };
-        const denied = await runNode(rewrittenScript, {
-          GOOGLE_CLOUD_PROJECT: 'demo-vertex-proj',
-          GOOGLE_CLOUD_LOCATION: 'us-central1',
-          VERTEX_ACCESS_TOKEN: 'ya29.test_access_token',
-        });
-        expect(denied.exitCode).not.toBe(0);
-        expect(denied.stderr).toContain('roles/aiplatform.user');
-        expect(denied.stderr).toContain('aiplatform.googleapis.com');
-      } finally {
-        await new Promise<void>((resolve) => server.close(() => resolve()));
-      }
     });
   });
 });

@@ -128,80 +128,59 @@ If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
 
-## Keyless OpenAI, Anthropic, and Gemini (Vertex AI) access (GitHub Actions and cloud runtimes)
+## Keyless OpenAI, Anthropic, and Gemini (Vertex AI) access
 
-When a plan needs OpenAI, Anthropic, or Gemini credentials for **GitHub Actions**
-or supported cloud runtimes, offer **keyless Workload Identity Federation
-(OIDC / IAM)** before asking for a static API key:
+- **OpenAI & Anthropic (GitHub Actions, Cloud Run, AWS ECS, Azure Container Apps):**
+  offer **keyless Workload Identity Federation (OIDC)** before asking for a static
+  API key (Railway has no workload identity and still uses static secrets).
+- **Gemini on Google Cloud Run (Vertex AI):** no external OIDC setup is needed.
+  Declare `secrets.GEMINI_API_KEY` with `ownership: "federated"`,
+  `provider: "gemini"`, and `federation: { location: "global" }` (or a region
+  like `"us-central1"`). Hypervibe enables `aiplatform.googleapis.com` and grants
+  `roles/aiplatform.user` to the Cloud Run runtime identity during `hv_launch`
+  (or `hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"`),
+  injects `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and
+  `GOOGLE_CLOUD_LOCATION`, and blocks conflicting static `GEMINI_API_KEY` or
+  `GOOGLE_API_KEY` secrets. (AWS, Azure, Railway, and GitHub Actions use static
+  delegated keys for Gemini.)
 
-- **OpenAI & Anthropic:** supported in GitHub Actions, Google Cloud (Cloud Run),
-  AWS (ECS), and Azure (Container Apps). Railway has no workload identity and
-  still uses static secrets.
-- **Gemini (Vertex AI):** supported in **Google Cloud (Cloud Run)** and
-  **GitHub Actions**. Google AI Studio (`generativelanguage.googleapis.com`) is
-  static API-key only, and AWS ECS / Azure Container Apps do not supply Google
-  Application Default Credentials automatically yet (use `ownership: "delegated"`
-  on AWS, Azure, and Railway).
+For OpenAI and Anthropic OIDC:
 
 1. Give the user the direct vendor setup page and the exact issuer, audience,
    and identity claims returned by the plan:
    - OpenAI: `https://platform.openai.com/settings/organization/security/workload-identity-provider`
    - Anthropic: `https://platform.claude.com/keys/workload-identity`
-   - Gemini (Vertex AI) in GitHub Actions: `https://console.cloud.google.com/iam-admin/workload-identity-pools`
-     (not needed at all on GCP Cloud Run — Cloud Run authenticates natively with
-     its own GCP service account).
    - **GitHub Actions:** issuer `https://token.actions.githubusercontent.com`,
-     trust `repository` (and branch or environment). For Gemini (Vertex AI),
-     grant `roles/aiplatform.user` to the federated principal or impersonated
-     GCP service account and enable `aiplatform.googleapis.com`.
-   - **Google Cloud (Cloud Run):**
-     - For OpenAI / Anthropic: issuer `https://accounts.google.com`, trust the
-       runtime service account `email` and numeric `sub` (`uniqueId`).
-     - For Gemini (Vertex AI): **no external OIDC provider is needed**.
-       Hypervibe enables `aiplatform.googleapis.com`, grants
-       `roles/aiplatform.user` to the Cloud Run runtime identity during
-       `hv_launch` (or `hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"`),
-       and injects `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and
-       `GOOGLE_CLOUD_LOCATION` automatically for the environment (Cloud Run
-       Vertex AI is environment-wide; `services` scoping is not supported on
-       Cloud Run Gemini).
-   - **AWS (ECS) — OpenAI & Anthropic:** enable account-level IAM Outbound web
-     identity federation (`https://<uuid>.tokens.sts.global.api.aws`) and trust
-     the ECS task role ARN in `sub`. Hypervibe automatically grants
-     `sts:GetWebIdentityToken` on the task role for the declared audience.
-   - **Azure (Container Apps) — OpenAI & Anthropic:** issuer
+     trust `repository` (and branch or environment).
+   - **Google Cloud (Cloud Run):** issuer `https://accounts.google.com`, trust
+     the runtime service account `email` and numeric `sub` (`uniqueId`).
+   - **AWS (ECS):** enable account-level IAM Outbound web identity federation
+     (`https://<uuid>.tokens.sts.global.api.aws`) and trust the ECS task role
+     ARN in `sub`. Hypervibe automatically grants `sts:GetWebIdentityToken` on
+     the task role for the declared audience.
+   - **Azure (Container Apps):** issuer
      `https://login.microsoftonline.com/<tenant-id>/v2.0`, register one Entra
      app registration + service principal for the audience (`api://<app-id>` for
      OpenAI or `<app-id>` for Anthropic), and trust the managed identity's
      `oid`/`sub` and `tid`. Container Apps uses `IDENTITY_ENDPOINT` +
      `IDENTITY_HEADER`, and Hypervibe sets `AZURE_CLIENT_ID` automatically.
 2. Collect back only the **non-secret** identifiers the vendor returns (never an
-   `sk-...` or `AIza...` API key):
+   `sk-...` API key):
    - OpenAI: `identityProviderId`, `serviceAccountId`, and `audience`.
    - Anthropic: `federationRuleId` (`fdrl_...`), `organizationId`, optional
      `serviceAccountId` (`svac_...`), optional `workspaceId` (`wrkspc_...`,
      required when the rule covers multiple workspaces), and `audience`
      (required on Azure; defaults to `https://api.anthropic.com` on GCP/AWS).
-   - Gemini (Vertex AI): `location` (defaults to `"global"`, or a region like
-     `"us-central1"`), optional `projectId` (auto-defaults on Cloud Run;
-     required on GitHub Actions), `workloadIdentityProvider` (required on GitHub
-     Actions; omitted on Cloud Run), optional `serviceAccountEmail`, and
-     optional custom `audience` (GitHub Actions).
-3. Record them in `hv_spec` under `secrets.OPENAI_API_KEY`,
-   `secrets.ANTHROPIC_API_KEY`, or `secrets.GEMINI_API_KEY` with
-   `ownership: "federated"`, `provider: "openai" | "anthropic" | "gemini"`, and
-   `githubActions` and/or supported cloud `environments` (with optional
-   `services` scoping for OpenAI/Anthropic). Hypervibe injects them as
-   non-secret runtime environment variables or GitHub Actions variables, adds
-   `id-token: write` to generated workflows, and blocks or schedules confirmed
-   removal of any conflicting static secret (`OPENAI_API_KEY`,
-   `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `GEMINI_API_KEY`,
-   `GOOGLE_API_KEY`) because static keys override or conflict with federation.
+3. Record them in `hv_spec` under `secrets.OPENAI_API_KEY` or
+   `secrets.ANTHROPIC_API_KEY` with `ownership: "federated"`, `provider: "openai"`
+   or `"anthropic"`, and `githubActions` and/or cloud `environments` (with
+   optional `services` scoping). Hypervibe injects them as non-secret runtime
+   environment variables or GitHub Actions variables, adds `id-token: write` to
+   generated workflows, and blocks or schedules confirmed removal of any
+   conflicting static secret (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`) because static Anthropic keys override federation.
 4. Confirm GitHub Actions federation by running the generated
    `Hypervibe: Verify AI OIDC federation` manual workflow (`workflow_dispatch`).
-   For Gemini (Vertex AI), the workflow mints a live token via `gcloud` and
-   calls Vertex AI's free `countTokens` endpoint to prove `roles/aiplatform.user`
-   and API enablement before offering confirmed static-key deletion.
 
 ## Google reCAPTCHA for a website
 
