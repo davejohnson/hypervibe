@@ -128,12 +128,23 @@ If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
 
-## Keyless OpenAI and Anthropic access (GitHub Actions and cloud runtimes)
+## Keyless OpenAI, Anthropic, and Gemini (Vertex AI) access
 
-When a plan needs OpenAI or Anthropic credentials for **GitHub Actions** or for
-**Google Cloud (Cloud Run), AWS (ECS), or Azure (Container Apps)** workloads,
-offer **keyless Workload Identity Federation (OIDC)** before asking for a static
-API key (Railway has no workload identity and still uses static secrets):
+- **OpenAI & Anthropic (GitHub Actions, Cloud Run, AWS ECS, Azure Container Apps):**
+  offer **keyless Workload Identity Federation (OIDC)** before asking for a static
+  API key (Railway has no workload identity and still uses static secrets).
+- **Gemini on Google Cloud Run (Vertex AI):** no external OIDC setup is needed.
+  Declare `secrets.GEMINI_API_KEY` with `ownership: "federated"`,
+  `provider: "gemini"`, and `federation: { location: "global" }` (or a region
+  like `"us-central1"`). Hypervibe enables `aiplatform.googleapis.com` and grants
+  `roles/aiplatform.user` to the Cloud Run runtime identity during `hv_launch`
+  (or `hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"`),
+  injects `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and
+  `GOOGLE_CLOUD_LOCATION`, and blocks conflicting static `GEMINI_API_KEY` or
+  `GOOGLE_API_KEY` secrets. (AWS, Azure, Railway, and GitHub Actions use static
+  delegated keys for Gemini.)
+
+For OpenAI and Anthropic OIDC:
 
 1. Give the user the direct vendor setup page and the exact issuer, audience,
    and identity claims returned by the plan:

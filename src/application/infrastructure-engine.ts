@@ -58,7 +58,7 @@ import {
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment } from './engine-shared.js';
-import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
+import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevocation } from './gcp-runtime-observer.js';
@@ -80,7 +80,7 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, vertexAiPreparationBlocker, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
@@ -485,7 +485,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
           secretEnv[alias] = reference;
         }
       }
-      const federatedEnv = federatedRuntimeEnvVarsForService(spec, environmentName, name);
+      const federatedEnv = federatedRuntimeEnvVarsForService(spec, environmentName, name, { gcpProjectId: context.gcpProjectId });
       for (const key of Object.keys(federatedEnv)) {
         if (Object.hasOwn(environmentSpec.envVars, key) || Object.hasOwn(secretEnv, key)) {
           throw new Error(`Service ${name}'s federated variable ${key} conflicts with an existing environment variable or secret.`);
@@ -1254,9 +1254,13 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const queueBlocker = Object.keys(environmentSpec!.queues ?? {}).length ? queuePreparationBlocker(preparation, 'cloudrun', environmentProjectId) : undefined;
   const checkQueues = Boolean(queueBlocker);
   const checkWorkerQueue = Object.values(environmentSpec!.services).some(isQueueOnDemandWorker) && !isCloudPreparedForQueueWorker(preparation, environmentProjectId);
-  const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues || checkWorkerQueue)
+  const vertexAiBlocker = hasGcpNativeFederatedGemini(spec, environmentName, context.gcpProjectId)
+    ? vertexAiPreparationBlocker(preparation, environmentProjectId)
+    : undefined;
+  const checkVertexAi = Boolean(vertexAiBlocker);
+  const sharedAccess = context.environment.platformBindings.projectState && (checkStorage || checkQueues || checkWorkerQueue || checkVertexAi)
     ? await readGoogleProjectManagementAccess({ project: context.gcpProjectId, deployment: JSON.parse(context.adapter.engineConnection().credentials).client_email,
-      runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues, workerQueue: checkWorkerQueue }) : undefined;
+      runtime: context.runtimeServiceAccountEmail, token: await context.adapter.engineAccessToken(), storage: checkStorage, queues: checkQueues, workerQueue: checkWorkerQueue, ...(checkVertexAi ? { vertexAi: true } : {}) }) : undefined;
   if (checkStorage && !sharedAccess?.storage) {
     return { blocked: [ENGINE_STORAGE_ACCESS_BLOCKER] };
   }
@@ -1271,6 +1275,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   if (queueBlocker && !sharedAccess?.queues) {
     return { blocked: [queueBlocker] };
+  }
+  if (vertexAiBlocker && !sharedAccess?.vertexAi) {
+    return { blocked: [vertexAiBlocker] };
   }
 
   // Secrets limited to named services: each named service needs its own verified identity, or nothing is planned.

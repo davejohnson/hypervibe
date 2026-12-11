@@ -730,4 +730,37 @@ describe('runCloudPrepare', () => {
     expect(setup).not.toHaveBeenCalled();
   });
 
+  it('refuses combining vertexAiAccess with queueAccess and previews vertexAiAccess under prepare-vertex-ai', async () => {
+    const withRuntime = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    const combined = await runCloudPrepare({
+      project: withRuntime,
+      provider: 'cloudrun',
+      queueAccess: 'lifecycle',
+      vertexAiAccess: 'user',
+    });
+    expect(combined).toMatchObject({ success: false, error: expect.stringContaining('separate setup operation') });
+    expect(setup).not.toHaveBeenCalled();
+
+    const okPreview = await runCloudPrepare({
+      project: withRuntime,
+      provider: 'cloudrun',
+      vertexAiAccess: 'user',
+    });
+    expect(okPreview.success).toBe(true);
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({
+      contribution: expect.objectContaining({ id: 'prepare-vertex-ai' }),
+    }));
+  });
+
+  it('refuses vertexAiAccess when the GCP connection has no separate runtime identity', async () => {
+    const withoutRuntime = seedProject(undefined);
+    const missingRuntime = await runCloudPrepare({
+      project: withoutRuntime,
+      provider: 'cloudrun',
+      vertexAiAccess: 'user',
+    });
+    expect(missingRuntime).toMatchObject({ success: false, error: expect.stringContaining('separate Cloud Run runtime identity') });
+    expect(setup).not.toHaveBeenCalled();
+  });
+
 });

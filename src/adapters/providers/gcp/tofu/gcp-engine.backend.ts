@@ -429,7 +429,11 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
       AWS_REQUEST_CHECKSUM_CALCULATION: 'WHEN_REQUIRED', AWS_RESPONSE_CHECKSUM_VALIDATION: 'WHEN_REQUIRED',
     } satisfies GcpS3StorageEnv : {};
     for (const [name, value] of Object.entries({ ...nativeEnv, ...s3Env })) {
-      if (env.some((entry) => entry.name === name)) throw new Error(`Environment variable ${name} conflicts with storage ${bucket.name}.`);
+      const existing = env.find((entry) => entry.name === name);
+      if (existing) {
+        if (name === 'GOOGLE_CLOUD_PROJECT' && 'value' in existing && existing.value === value) continue;
+        throw new Error(`Environment variable ${name} conflicts with storage ${bucket.name}.`);
+      }
       env.push({ name, value });
     }
   }

@@ -3,6 +3,7 @@ import { turnstileInputGuidance, type TurnstileSpec } from '../domain/spec/turns
 import {
   buildCloudKeylessCredentialGuidance,
   federatedConflictingRuntimeSecretKeys,
+  supportsCloudRuntimeKeylessProvider,
   WORKLOAD_IDENTITY_PROVIDERS,
   workloadIdentityProviderForKey,
   type CloudRuntimeHostingProvider,
@@ -210,7 +211,7 @@ export function missingOutsideKeysMessage(
     const seenProviders = new Set<string>();
     for (const key of keys) {
       const provider = workloadIdentityProviderForKey(key);
-      if (!provider || seenProviders.has(provider)) continue;
+      if (!provider || seenProviders.has(provider) || !supportsCloudRuntimeKeylessProvider(provider, cloudContext.hostingProvider)) continue;
       seenProviders.add(provider);
       keylessHints.push(buildCloudKeylessCredentialGuidance({
         provider,
@@ -250,7 +251,7 @@ export async function checkFederatedSecretConflicts(params: {
     if (imported.has(conflict.secretKey)) {
       blockers.push(
         `Conflicting static secret ${conflict.secretKey} is still imported for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
-        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation. ' : ''}`
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation. ' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC. ' : ''}`
         + `Remove ${conflict.secretKey} from ${params.storeName} and clear the old import before using keyless federation.`
       );
       continue;
@@ -262,7 +263,7 @@ export async function checkFederatedSecretConflicts(params: {
     if (observed === 'present') {
       blockers.push(
         `Conflicting static secret ${conflict.secretKey} is still present in ${params.storeName} for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
-        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation and must be removed first.' : 'Remove the old static key from the secret store before running keyless.'}`
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation and must be removed first.' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC and must be removed first.' : 'Remove the old static key from the secret store before running keyless.'}`
       );
     }
   }

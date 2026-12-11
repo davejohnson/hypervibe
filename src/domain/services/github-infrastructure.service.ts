@@ -1909,7 +1909,7 @@ async function planGitHubDelegatedSecrets(params: {
             ? `GitHub Actions secret ${name} exists but has not been accepted for ${slot.principal}`
             : `GitHub Actions secret ${name} has not been supplied by ${slot.principal}`;
         const keylessProvider = workloadIdentityProviderForKey(name);
-        const keylessHint = keylessProvider
+        const keylessHint = keylessProvider && keylessProvider !== 'gemini'
           ? ` ${buildKeylessCredentialGuidance({
             provider: keylessProvider,
             repository: `${params.owner}/${params.repo}`,
