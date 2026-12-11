@@ -170,7 +170,7 @@ For OpenAI and Anthropic OIDC:
    - Anthropic: `federationRuleId` (`fdrl_...`), `organizationId`, optional
      `serviceAccountId` (`svac_...`), optional `workspaceId` (`wrkspc_...`,
      required when the rule covers multiple workspaces), and `audience`
-     (required on Azure; defaults to `https://api.anthropic.com` on GCP/AWS).
+     (required on Azure; defaults to `https://api.anthropic.com` on GitHub Actions, GCP, and AWS).
 3. Record them in `hv_spec` under `secrets.OPENAI_API_KEY` or
    `secrets.ANTHROPIC_API_KEY` with `ownership: "federated"`, `provider: "openai"`
    or `"anthropic"`, and `githubActions` and/or cloud `environments` (with
@@ -181,6 +181,9 @@ For OpenAI and Anthropic OIDC:
    `ANTHROPIC_AUTH_TOKEN`) because static Anthropic keys override federation.
 4. Confirm GitHub Actions federation by running the generated
    `Hypervibe: Verify AI OIDC federation` manual workflow (`workflow_dispatch`).
+   For Anthropic, remove the wizard's default `event_name == "push"` match
+   condition if present so `workflow_dispatch` runs match, and check the
+   Anthropic History tab (`?tab=history`) if an HTTP 401 occurs.
 
 ## Google reCAPTCHA for a website
 
