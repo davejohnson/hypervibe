@@ -860,7 +860,8 @@ export const DEFAULT_MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Stable fingerprint of observed state, ignoring volatile fields
- * (observedAt, warnings) so two observations of an unchanged world match.
+ * (observedAt, warnings, live storage usage counts) so two observations of an
+ * unchanged control-plane world match.
  */
 export function fingerprintObservedState(observed: ObservedState): string {
   const essence = {
@@ -949,8 +950,6 @@ export function fingerprintObservedState(observed: ObservedState): string {
         name: item.name,
         region: item.region ?? null,
         status: item.status,
-        objectCount: item.objectCount ?? null,
-        sizeBytes: item.sizeBytes ?? null,
       })),
     completeness: observed.completeness
       ? {
