@@ -12,7 +12,7 @@ import type { StatelessRestoreInput } from './stateless-rollback.js';
 import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
-import { AWS_FINAL_SNAPSHOT_ACTION_ID, AWS_SNAPSHOT_DELETE_OPERATION, isReviewedAwsFinalSnapshot, savedEngineTarget } from '../domain/plan/saved-engine-target.js';
+import { AWS_FINAL_SNAPSHOT_ACTION_ID, AWS_SNAPSHOT_DELETE_OPERATION, isAwsSnapshotActionId, isReviewedAwsSnapshotDeletion, savedEngineTarget } from '../domain/plan/saved-engine-target.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { DEFAULT_GCP_REGION } from '../domain/services/gcp-environment-target.js';
 import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
@@ -270,16 +270,18 @@ export function cloudEngineForPlan(document: {
   const { engine, environmentName, actions } = document;
   const target = savedEngineTarget(engine).cloudTarget;
   if (!target) return undefined;
-  const snapshots = actions?.filter(action => action.id === AWS_FINAL_SNAPSHOT_ACTION_ID || action.metadata?.operation === AWS_SNAPSHOT_DELETE_OPERATION) ?? [];
-  const [snapshot] = snapshots;
-  if (snapshot && (snapshots.length !== 1 || target.provider !== 'aws' || engine?.teardown !== true
-    || !isReviewedAwsFinalSnapshot(snapshot, target.accountId))) return undefined;
+  const snapshots = actions?.filter(action => action.metadata?.operation === AWS_SNAPSHOT_DELETE_OPERATION
+    || action.resource.provider === 'aws' && isAwsSnapshotActionId(action.id)) ?? [];
+  if (snapshots.length && (target.provider !== 'aws' || engine?.teardown !== true
+    || new Set(snapshots.map(action => action.id)).size !== snapshots.length
+    || snapshots.some(action => !isReviewedAwsSnapshotDeletion(action, target.accountId)))) return undefined;
   // The shared server belongs to the app. The environment is only where its review is filed.
   if (engine?.serverRemoval === true) return target.provider === 'gcp' ? gcp : undefined;
   const environment = spec.environments[environmentName];
   if (!environment) {
     // After AWS teardown the final snapshot can outlive the environment declaration.
-    return snapshot && actions?.length === 1 && !snapshot.dependsOn?.length ? aws : undefined;
+    const [snapshot] = snapshots;
+    return actions?.length === 1 && snapshot?.id === AWS_FINAL_SNAPSHOT_ACTION_ID && !snapshot.dependsOn?.length ? aws : undefined;
   }
   const current = cloudEngineFor(spec, environmentName);
   if (current?.id !== target.provider) return undefined;

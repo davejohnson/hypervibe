@@ -151,6 +151,29 @@ describe('the cloud that owns a saved apply', () => {
     expect(f.reached, JSON.stringify(result)).toEqual(['aws']);
   });
 
+  const previousSnapshot = { ...snapshot, id: 'database-snapshot:previous' };
+  it.each([
+    ['the earlier snapshot', [previousSnapshot]],
+    ['the earlier and final snapshots', [previousSnapshot, snapshot]],
+  ] as const)('allows a declared AWS teardown to review %s', async (_scenario, actions) => {
+    const f = fixture('aws', { ...aws, teardown: true }, 'aws', { actions: [...actions], currentAtReview: true });
+    await f.apply();
+    expect(f.reached).toEqual(['aws']);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['removed', null, [previousSnapshot]],
+    ['removed', null, [previousSnapshot, snapshot]],
+    ['declared', 'aws', [previousSnapshot, previousSnapshot]],
+    ['declared', 'aws', [snapshot, snapshot]],
+  ] as const)('refuses inapplicable or repeated snapshot approvals on a %s environment', async (_scenario, current, actions) => {
+    const f = fixture('aws', { ...aws, teardown: true }, current, { actions: [...actions], currentAtReview: true });
+    await f.apply();
+    expect(f.reached).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each([{ accountId: '999999999999' }, { identifier: 'different-snapshot' }])(
     'refuses contradictory ownership on the retained snapshot action %j', async changed => {
       const action = { ...snapshot, metadata: { ...snapshot.metadata, ...changed } };

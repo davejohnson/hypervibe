@@ -55,7 +55,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
-import { AWS_FINAL_SNAPSHOT_ACTION_ID, AWS_SNAPSHOT_DELETE_OPERATION } from '../domain/plan/saved-engine-target.js';
+import { AWS_FINAL_SNAPSHOT_ACTION_ID, AWS_PREVIOUS_SNAPSHOT_ACTION_ID, AWS_SNAPSHOT_DELETE_OPERATION } from '../domain/plan/saved-engine-target.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
@@ -715,10 +715,10 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     if (existing.state === 'unknown') return { blocked: [`Hypervibe could not check whether an earlier final snapshot ${finalSnapshotName} exists: ${redactEngineOutput(existing.error, context.auth.redact)}. Plan the teardown again.`] };
     if (existing.state === 'present') {
       previousSnapshot.push({
-        ...snapshotAction(finalSnapshotName, environmentActions.map((action) => action.id)), id: 'database-snapshot:previous',
+        ...snapshotAction(finalSnapshotName, environmentActions.map((action) => action.id)), id: AWS_PREVIOUS_SNAPSHOT_ACTION_ID,
         reason: `An earlier teardown's final snapshot ${finalSnapshotName}${existing.createdAt ? ` (taken ${existing.createdAt.slice(0, 10)})` : ''} holds the name this teardown's snapshot needs, and AWS cannot rename snapshots. Hypervibe will permanently delete it first; its data can no longer be restored.`,
       });
-      for (let i = 0; i < sharedActions.length; i += 1) sharedActions[i] = { ...sharedActions[i]!, dependsOn: [...new Set([...(sharedActions[i]!.dependsOn ?? []), 'database-snapshot:previous'])] };
+      for (let i = 0; i < sharedActions.length; i += 1) sharedActions[i] = { ...sharedActions[i]!, dependsOn: [...new Set([...(sharedActions[i]!.dependsOn ?? []), AWS_PREVIOUS_SNAPSHOT_ACTION_ID])] };
     }
   }
   const engineActions = [...environmentActions, ...buildActions, ...dropActions, ...sharedActions];
