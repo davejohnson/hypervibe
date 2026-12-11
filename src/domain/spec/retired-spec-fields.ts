@@ -1,12 +1,13 @@
 /**
- * Curated compatibility layer for retired Hypervibe spec fields.
+ * Compatibility layer for retired Hypervibe spec fields.
  *
  * Existing repositories committed under earlier Hypervibe releases may still
- * declare fields or automation kinds that Hypervibe later retired. Tolerate
- * those specific declarations when reading/planning an existing spec (emitting
- * clear removal warnings while preserving the raw JSON for deployment-contract
- * hashing), while keeping strict validation on new writes (`hv_spec`) and on
- * unknown/malformed fields.
+ * declare fields or automation kinds that Hypervibe later retired. Silently
+ * remove those declarations when reading or planning an existing spec (while
+ * preserving the raw JSON for deployment-contract hashing) so vibe coders
+ * never see errors or nagging warnings and the next `hv_spec` write cleans
+ * `.hypervibe/spec.json` automatically. New writes (`hv_spec`) and unknown or
+ * malformed fields remain strictly validated.
  */
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -15,23 +16,37 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-const RETIRED_ENVIRONMENT_FIELDS: Record<string, string> = {
-  runtimeObservation: 'use alarms: true for on-demand cloud alarms instead',
-  inboundTestEmail: 'disposable staging test inboxes are no longer managed by Hypervibe',
-  messaging: 'declare Twilio keys under secrets and callback routes under webhooks instead',
-  autofix: 'use github.actions.<id> with kind "autofix" instead',
-};
+const RETIRED_ENVIRONMENT_FIELDS = [
+  'runtimeObservation',
+  'inboundTestEmail',
+  'messaging',
+  'autofix',
+] as const;
+
+const RETIRED_DATABASE_FIELDS = [
+  'credentialAliases',
+  'freshInitialization',
+] as const;
+
+const RETIRED_DATABASE_RESILIENCE_FIELDS = [
+  'checkpoint',
+  'restoreDrill',
+] as const;
+
+const RETIRED_BACKUP_RUNNER_FIELDS = [
+  'destination',
+  'runnerImage',
+  'fileReferenceQueries',
+] as const;
 
 export interface RetiredSpecStripResult {
   document: unknown;
-  warnings: string[];
 }
 
 export function stripRetiredSpecFields(raw: unknown): RetiredSpecStripResult {
   const root = asRecord(raw);
-  if (!root) return { document: raw, warnings: [] };
+  if (!root) return { document: raw };
 
-  const warnings: string[] = [];
   let clone: Record<string, unknown> | null = null;
   const ensureClone = (): Record<string, unknown> => {
     if (!clone) clone = structuredClone(root);
@@ -43,24 +58,58 @@ export function stripRetiredSpecFields(raw: unknown): RetiredSpecStripResult {
     for (const [envName, envValue] of Object.entries(environments)) {
       const env = asRecord(envValue);
       if (!env) continue;
-      for (const [field, guidance] of Object.entries(RETIRED_ENVIRONMENT_FIELDS)) {
+      for (const field of RETIRED_ENVIRONMENT_FIELDS) {
         if (env[field] !== undefined) {
           const targetEnv = asRecord(asRecord(ensureClone().environments)?.[envName]);
           if (targetEnv) delete targetEnv[field];
-          warnings.push(
-            `Ignored retired spec field environments.${envName}.${field} (${guidance}). Remove it from .hypervibe/spec.json when convenient.`
-          );
         }
       }
       const database = asRecord(env.database);
-      if (database && database.credentialAliases !== undefined) {
-        const targetDb = asRecord(asRecord(asRecord(ensureClone().environments)?.[envName])?.database);
-        if (targetDb) delete targetDb.credentialAliases;
-        warnings.push(
-          `Ignored retired spec field environments.${envName}.database.credentialAliases (legacy Railway password-rotation aliases were removed). Remove it from .hypervibe/spec.json when convenient.`
-        );
+      if (database) {
+        for (const field of RETIRED_DATABASE_FIELDS) {
+          if (database[field] !== undefined) {
+            const targetDb = asRecord(asRecord(asRecord(ensureClone().environments)?.[envName])?.database);
+            if (targetDb) delete targetDb[field];
+          }
+        }
+        const resilience = asRecord(database.resilience);
+        if (resilience) {
+          let removedResilienceField = false;
+          for (const field of RETIRED_DATABASE_RESILIENCE_FIELDS) {
+            if (resilience[field] !== undefined) {
+              const targetResilience = asRecord(asRecord(asRecord(asRecord(ensureClone().environments)?.[envName])?.database)?.resilience);
+              if (targetResilience) {
+                delete targetResilience[field];
+                removedResilienceField = true;
+              }
+            }
+          }
+          if (removedResilienceField) {
+            const targetDb = asRecord(asRecord(asRecord(ensureClone().environments)?.[envName])?.database);
+            const targetResilience = asRecord(targetDb?.resilience);
+            if (targetDb && targetResilience && Object.keys(targetResilience).length === 0) {
+              delete targetDb.resilience;
+            }
+          }
+        }
+      }
+      const backups = asRecord(env.backups);
+      if (backups) {
+        for (const field of RETIRED_BACKUP_RUNNER_FIELDS) {
+          if (backups[field] !== undefined) {
+            const targetBackups = asRecord(asRecord(asRecord(ensureClone().environments)?.[envName])?.backups);
+            if (targetBackups) delete targetBackups[field];
+          }
+        }
       }
     }
+  }
+
+  const devops = asRecord(root.devops);
+  const devopsCi = asRecord(devops?.ci);
+  if (devopsCi && devopsCi.repositoryVariables !== undefined) {
+    const targetCi = asRecord(asRecord(ensureClone().devops)?.ci);
+    if (targetCi) delete targetCi.repositoryVariables;
   }
 
   const github = asRecord(root.github);
@@ -79,12 +128,20 @@ export function stripRetiredSpecFields(raw: unknown): RetiredSpecStripResult {
       if (hasValidLegacyTaskShape) {
         const targetActions = asRecord(asRecord(ensureClone().github)?.actions);
         if (targetActions) delete targetActions[actionName];
-        warnings.push(
-          `Ignored retired github.actions.${actionName} (kind "environment-task" was removed). Remove it from .hypervibe/spec.json when convenient.`
-        );
       }
     }
   }
 
-  return { document: clone ?? raw, warnings };
+  const secrets = asRecord(root.secrets);
+  if (secrets) {
+    for (const [secretName, secretValue] of Object.entries(secrets)) {
+      const secret = asRecord(secretValue);
+      if (secret && secret.credential !== undefined) {
+        const targetSecret = asRecord(asRecord(ensureClone().secrets)?.[secretName]);
+        if (targetSecret) delete targetSecret.credential;
+      }
+    }
+  }
+
+  return { document: clone ?? raw };
 }
