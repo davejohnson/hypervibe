@@ -1845,7 +1845,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   // Releases push to the repository in this environment's region; project setup made only one.
-  const repository = await observeImageRepository(token, context.gcpProjectId, context.region);
+  const repository = await observeImageRepository(token, context.gcpProjectId, context.region, fetch, !options.teardown && !engineBinding.kind);
   if (repository.state === 'unknown') return { blocked: [repository.reason] };
   let imageRepository: { planId: string; state: EngineStateIdentity } | undefined;
   let imageRepositoryActions: PlanAction[] = [];
