@@ -1018,7 +1018,8 @@ describe('ci-deploy.service', () => {
       } });
       const spec = store.get(project)!.spec;
       expect(legacyEnvironmentDeploymentContractHash(spec, 'staging')).not.toBe(environmentDeploymentContractHash(spec, 'staging'));
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets } = resolveBranchDeployTargets(project);
+      const migration = { includeStep: false };
       const target = targets.find(t => t.environmentName === 'production')!;
       const workflow = buildBranchDeployWorkflow('railway', target, migration);
       const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target, migration }, 1, 9);
@@ -1034,7 +1035,8 @@ describe('ci-deploy.service', () => {
     it('keeps a reviewed revision 9 workflow with current production source protection', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       seedVerifiedConnections();
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets } = resolveBranchDeployTargets(project);
+      const migration = { includeStep: false };
       const workflow = expectedWorkflow(project);
       const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration }, 1, 9);
       const acceptedContent = workflow.content + '\n# previously reviewed bytes\n';
