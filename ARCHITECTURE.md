@@ -132,8 +132,10 @@ Generic orchestration routes by capability, not provider-name branches. New plug
 must declare supported work and fail explicitly for unsupported work.
 
 For a new cloud operation, choose the capability for the thing the user selected.
-Hosting uses the environment's cloud engine. DNS uses the selected zone. A
-saved operation uses its reviewed owner and native target. When the selected
+Hosting uses the environment's cloud engine. DNS uses the selected zone.
+A saved plan applies to the app spec revision it was reviewed against. After
+a spec edit, including a change of cloud, run `hv_plan` again. Execute a
+current review against its recorded owner and native target. When the selected
 implementation lacks the capability, stop before sign-in, secret collection or
 mutation. A conflicting target requires a fresh review before execution. A
 documented default for a new destination applies only while it is unspecified.
