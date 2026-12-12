@@ -3,7 +3,6 @@ import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
-import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
 import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
@@ -1015,9 +1014,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
       reason: 'The shared project binding changed after the environment was reviewed. Run hv_plan again.' }] };
   }
   if (invalidSpec && planScope !== 'repository') return invalidSpec;
-  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository') {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudrun',
-      reason: 'Cloud Run infrastructure requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
+  const engine = cloudEngineFor(spec, envName);
+  if (engine && planScope !== 'repository') {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engine.id,
+      reason: 'This environment requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
   }
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };
