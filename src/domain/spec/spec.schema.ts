@@ -938,7 +938,7 @@ const secretServicesSchema = z.array(z.string().min(1)).min(1, 'services must na
   .refine(names => new Set(names).size === names.length, 'services cannot contain duplicates');
 
 const REMOVED_CREDENTIAL_TRACKING_MESSAGE =
-  'Legacy secrets.*.credential was removed. Remove credential from the secret declaration. Use hv_secrets action="collect" to supply an outside key.';
+  'Legacy secrets.*.credential role tracking was removed. Remove credential from the secret declaration. Use hv_secrets action="collect" to supply an outside key.';
 
 export const delegatedSecretSpecSchema = z.object({
   /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
@@ -2113,7 +2113,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.database?.credentialAliases !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
-      message: 'database.credentialAliases was removed. Remove it from the database declaration.' });
+      message: 'database.credentialAliases has been removed. Remove it from the database declaration.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
