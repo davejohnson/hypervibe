@@ -1005,6 +1005,46 @@ describe('ci-deploy.service', () => {
       if (scenario === 'live-drift') expect(liveContent).not.toBe(acceptedContent);
     });
 
+    it('requires review for a revision 9 promotion gate that cannot verify newer shared-secret evidence', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const production = { ...CI_ENVIRONMENT_SPEC, deploy: { ...CI_ENVIRONMENT_SPEC.deploy, promoteFrom: 'staging' } };
+      const store = new SpecStore();
+      store.replace(project, { version: 1, project: project.name,
+        secrets: { SHARED: { ownership: 'delegated', principal: 'owner', environments: ['production', 'staging'] } },
+        environments: { production, staging: CI_ENVIRONMENT_SPEC } });
+      envRepo.create({ projectId: project.id, name: 'staging', platformBindings: {
+        provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+      } });
+      const spec = store.get(project)!.spec;
+      expect(legacyEnvironmentDeploymentContractHash(spec, 'staging')).not.toBe(environmentDeploymentContractHash(spec, 'staging'));
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const target = targets.find(t => t.environmentName === 'production')!;
+      const workflow = buildBranchDeployWorkflow('railway', target, migration);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target, migration }, 1, 9);
+      const acceptedContent = gunzipSync(fs.readFileSync(new URL('./fixtures/published-staging-promotion.yml.gz', import.meta.url))).toString();
+      expect(acceptedContent).not.toContain('legacyDeploymentContractFingerprint');
+      acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
+        binding: { ...syncedBinding(project, acceptedContent), inputHash } });
+      const result = await planGitHubActionsDeploy({ project, environmentName: 'production', environmentSpec: spec.environments.production!,
+        environment: envRepo.findById(environmentId) });
+      expect(result.action?.metadata?.workflowPublicationRequired).toBe(true);
+    });
+
+    it('keeps a reviewed revision 9 workflow with current production source protection', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const { targets, migration } = resolveBranchDeployTargets(project);
+      const workflow = expectedWorkflow(project);
+      const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: targets[0]!, migration }, 1, 9);
+      const acceptedContent = workflow.content + '\n# previously reviewed bytes\n';
+      acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
+        binding: { ...syncedBinding(project, acceptedContent), inputHash } });
+      const result = await planGitHubActionsDeploy({ project, environmentName: 'production', environmentSpec,
+        environment: envRepo.findById(environmentId) });
+      expect(result.action).toMatchObject({ type: 'noop', verified: true });
+    });
+
     it.each(historicalBackupGates.fixtures)(
       'requires reviewed gate removal from a revision-$rendererRevision workflow', async ({ rendererRevision, step }) => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
@@ -2326,6 +2366,38 @@ describe('ci-deploy.service', () => {
       expect(result.action?.dependsOn).toBeUndefined();
     });
 
+    it('does not rewrite the applied marker for a DNS TTL change under a compatible gate', async () => {
+      const { project, envRepo, environmentId } = seedProjectWithSpec();
+      seedVerifiedConnections();
+      const spec = new SpecStore().get(project)!.spec;
+      const environmentSpec = spec.environments.production!;
+      environmentSpec.dns = { provider: 'cloudflare', zone: { id: 'zone', name: 'example.org', accountId: 'account' }, ttl: 300 };
+      const live = expectedWorkflow(project).content;
+      const content = vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(live);
+      const variable = vi.spyOn(GitHubAdapter.prototype, 'getEnvironmentVariable').mockResolvedValue(null);
+      const plan = () => planGitHubActionsAppliedSpecHash({ project, spec, environmentSpec, environmentName: 'production',
+        environment: envRepo.findById(environmentId) });
+      const first = (await plan()).action!;
+      const marker = first.metadata!.desiredHash as string;
+      mockVerifiedGitHub();
+      const set = vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentVariable').mockResolvedValue();
+      const apply = () => applyGitHubActionsAppliedSpecHash({ project, spec, environmentName: 'production',
+        desiredHash: marker, gateReview: first.metadata!.gateReview });
+      content.mockResolvedValueOnce(live + '# concurrent edit');
+      expect((await apply()).success).toBe(false);
+      variable.mockResolvedValueOnce({ name: 'HYPERVIBE_APPLIED_SPEC_HASH', value: 'a'.repeat(64) });
+      expect((await apply()).success).toBe(false);
+      expect(set).not.toHaveBeenCalled();
+      expect((await apply()).success).toBe(true);
+      expect(set).toHaveBeenCalledTimes(1);
+      variable.mockResolvedValue({ name: 'HYPERVIBE_APPLIED_SPEC_HASH', value: marker });
+      environmentSpec.dns.ttl = 600;
+      expect((await plan()).action).toMatchObject({ type: 'noop', verified: true, metadata: { desiredHash: marker } });
+      const old = 'const desiredHash = deploymentContractFingerprint(spec, environmentName); const old = legacyDeploymentContractFingerprint(spec, environmentName);';
+      content.mockResolvedValue(old);
+      expect((await plan()).action).toMatchObject({ type: 'update', metadata: { desiredHash: environmentDeploymentContractHash(spec, 'production') } });
+    });
+
     it('preserves a pinned legacy v1 workflow on upgrade instead of writing an incompatible v2 hash (#1226)', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       seedVerifiedConnections();
@@ -2422,7 +2494,7 @@ describe('ci-deploy.service', () => {
       const setVariable = vi.spyOn(GitHubAdapter.prototype, 'setEnvironmentVariable').mockResolvedValue();
 
       const result = await applyGitHubActionsAppliedSpecHash({
-        project,
+        project, spec,
         environmentName: 'production',
         desiredHash,
       });

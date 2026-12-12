@@ -65,6 +65,7 @@ devOpsProviderRegistry.registerCiProvider({
         };
       }
       return applyGitHubActionsAppliedSpecHash({
+        spec: params.spec, gateReview: params.action.metadata?.gateReview,
         project: params.project,
         environmentName: params.environmentName,
         desiredHash,

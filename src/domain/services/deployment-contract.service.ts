@@ -1,3 +1,4 @@
+import { deploymentAdmissionSpec } from '../../../templates/managed-ci/deployment-admission.mjs';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { readRepoSpecFile } from '../spec/repo-spec-file.js';
 import type { ProjectSpec } from '../spec/spec.schema.js';
@@ -157,6 +158,20 @@ export function matchesEnvironmentDeploymentContractHashForApply(
   environmentName: string
 ): boolean {
   return matchesEnvironmentDeploymentContractHash(hash, sourceSpecForApply(spec), environmentName);
+}
+
+/** Only for forward GitHub releases. Historical evidence and rollback still hash the exact source. */
+export function deploymentAdmissionHash(spec: DeploymentContractSpec, environmentName: string): string {
+  return environmentDeploymentContractHash(deploymentAdmissionSpec(spec, environmentName), environmentName);
+}
+
+export function deploymentAdmissionHashForApply(spec: ProjectSpec, environmentName: string): string {
+  return deploymentAdmissionHash(sourceSpecForApply(spec), environmentName);
+}
+
+export function matchesGitHubAppliedHash(hash: string | null | undefined, spec: ProjectSpec, environmentName: string): boolean {
+  const source = sourceSpecForApply(spec);
+  return matchesEnvironmentDeploymentContractHash(hash, source, environmentName) || hash === deploymentAdmissionHash(source, environmentName);
 }
 
 export function workflowSupportsScopedContractHash(workflowContent: string): boolean {
