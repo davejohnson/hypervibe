@@ -94,7 +94,10 @@ export async function publishManagedWorkflow(params: {
     const recorded = receipt && receipt.head === refs.get(branch) && receipt.intent === intent
       && (!open || !receipt.pullNumber || receipt.pullNumber === open.number);
     if (open && recorded) return pending(open);
-    if (active && !recorded && !branch.startsWith(stem)) {
+    // The v2 and -after publishers built the same deterministic Git object.
+    // Only an exact open review can identify their proposal without a receipt.
+    const recoverable = branch.startsWith(stem) || (open && branch !== legacyBranch && open.base.sha === baseSha);
+    if (active && !recorded && !recoverable) {
       return blocked('Review or finish the existing publication on ' + branch + ' before applying another publication.');
     }
     const changes: Change[] = [];

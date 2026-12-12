@@ -768,6 +768,28 @@ describe('GitHub infrastructure plan/apply', () => {
     expect(refs.size).toBe(2);
   });
 
+  it.each(['-v2', '-after-123'])('recovers a previous publisher’s exact open %s commit on a new machine', async suffix => {
+    const { pulls, refs, createPull, write } = mockManagedPublication(18);
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    const branch = 'hypervibe/managed-ci-production';
+    const repo = {full_name: REPOSITORY};
+    const name = branch + suffix;
+    refs.set('heads/' + name, 'b'.repeat(40));
+    pulls.push(infrastructurePull({ number: 17, state: 'open', merged_at: null,
+      head: {ref: name, sha: 'b'.repeat(40), repo}, base: {ref: 'main', sha: 'a'.repeat(40), repo} }));
+    const proposal = {repository: REPOSITORY, targetBranch: 'main', proposalBranch: branch, requireDefaultTarget: true,
+      publicationAudit: new AuditRepository(), desiredFiles: [{path: '.github/workflows/deploy.yml', content: 'reviewed', hash: 'a'.repeat(64)}]};
+    write.mockResolvedValueOnce('c'.repeat(40));
+    expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({ status: 'blocked' });
+    for (let retry = 0; retry < 2; retry++) {
+      expect(await proposeGitHubInfrastructureFiles(proposal)).toMatchObject({ status: 'pending', data: { branch: name, pullRequestNumber: 17 } });
+    }
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(GitHubAdapter.prototype.createRef).not.toHaveBeenCalled();
+    expect(createPull).not.toHaveBeenCalled();
+  });
+
   it('resumes the recorded unfinished head after unrelated work advances main', async () => {
     const { refs, createPull, write } = mockManagedPublication(18);
     vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
