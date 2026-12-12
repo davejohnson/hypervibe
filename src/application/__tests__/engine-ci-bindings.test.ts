@@ -114,6 +114,13 @@ async function fixture(provider: 'aws' | 'azure') {
     environmentState, buildState,
   };
 }
+it('stops before executing an AWS plan reviewed for a different default region', async () => {
+  const f = await fixture('aws');
+  Object.assign(f.document.engine.aws!, { region: 'ca-central-1' });
+  expect(await f.apply()).toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/region.*hv_plan/) });
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
 it('requires a fresh AWS plan when an older build action covered only the ordinary image', async () => {
   const f = await fixture('aws');
   f.spec.environments.test!.services.web!.startCommand = 'node web.js';

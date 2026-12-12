@@ -73,8 +73,76 @@ describe('guided connection through the engine registry', () => {
     const run = (input: Record<string, unknown> = {}) => commands.execute('hv_connections', { action: 'connect', provider, project: project.name, ...input });
     const target = provider === 'aws' ? { awsAccountId: accountId } : { azureSubscriptionId: subscriptionId, azureApproved: true };
     const apply = provider === 'aws' ? awsApply : azureApply;
-    return { run, change, target, apply, awsSignIn, azureSignIn, awsPlan, azurePlan, accountId, subscriptionId, tenantId };
+    return { run, project, change, target, apply, awsSignIn, azureSignIn, awsPlan, azurePlan, accountId, subscriptionId, tenantId };
   }
+
+  it.each([['azure', 'swedencentral'], ['aws', 'ca-central-1']] as const)(
+    'uses the declared %s region in setup regardless of the other cloud', async (provider, region) => {
+      const { project, run } = accessFixture(provider);
+      const other = { hosting: { provider: 'cloudrun', region: 'us-west1' }, services: { web: {} } };
+      const app = { hosting: { provider, region, allowedRegions: [region] }, services: { web: {} } };
+      for (const [index, environments] of [{ other, app }, { app, other }].entries()) {
+        new ProjectSpecRepository().insert(project.id, index + 1, projectSpecSchema.parse({ version: 1, project: project.name, environments }));
+        await run();
+        const plan = provider === 'aws' ? awsSetup.planAwsSetup : azureSetup.planAzureSetup;
+        expect(vi.mocked(plan).mock.calls.at(-1)?.[1]).toMatchObject(provider === 'aws' ? { region } : { location: region });
+      }
+    });
+
+  it.each(['aws', 'azure'] as const)('checks the selected %s region before sign-in', async provider => {
+    const { project, run, awsSignIn, azureSignIn } = accessFixture(provider);
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { test: { hosting: { provider, region: 'invalid region' }, services: { web: {} } } } }));
+    const result = await run();
+    expect(provider === 'aws' ? awsSignIn : azureSignIn).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).toContain('hosting.region');
+  });
+
+  it('stops before Azure sign-in when environments sharing the network require different regions', async () => {
+    const { project, run, azureSignIn } = accessFixture('azure');
+    const app = (region: string) => ({ hosting: { provider: 'azure', region }, services: { web: {} } });
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { test: app('eastus2'), live: app('swedencentral') } }));
+    const result = await run();
+    expect(azureSignIn).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).toContain('one region');
+  });
+
+  it('keeps an existing Azure setup but stops a new vault outside the allowed regions', async () => {
+    const { project, run, change, apply } = accessFixture('azure');
+    const hosting = { provider: 'azure', allowedRegions: ['swedencentral'] };
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { app: { hosting, services: { web: {} } } } }));
+    Object.assign(change, { id: 'key-vault', state: 'create' });
+    expect(JSON.stringify(await run())).toContain('allowedRegions');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it('lets Azure verify an existing group when the default is outside several permitted regions', async () => {
+    const { project, run, azurePlan } = accessFixture('azure');
+    azurePlan.location = 'eastus2';
+    const hosting = { provider: 'azure', allowedRegions: ['eastus2', 'centralus'] };
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { app: { hosting, services: { web: {} } } } }));
+    const result = await run();
+    expect(azureSetup.planAzureSetup).toHaveBeenCalledOnce();
+    expect(JSON.stringify(result)).toContain('eastus2');
+  });
+
+  it('shows the distinct app and setup locations before anyone approves Azure access', async () => {
+    const { project, run, azureSignIn, apply } = accessFixture('azure');
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { live: { hosting: { provider: 'azure', region: 'swedencentral' }, services: { web: {} } } } }));
+    let review: BrowserSignInReview | undefined;
+    azureSignIn.mockImplementationOnce(async params => {
+      review = await params.review!({ tenantId: 'synthetic' } as never);
+      return { status: 'waiting', url: 'http://127.0.0.1', message: 'Review' };
+    });
+    await run();
+    expect(review?.leadHtml).toMatch(/westus2.*swedencentral/);
+    expect(JSON.stringify(await run())).toMatch(/westus2.*swedencentral/);
+    expect(apply).not.toHaveBeenCalled();
+  });
 
   describe.each(['aws', 'azure'] as const)('%s access review history', provider => {
     it.each(['browser', 'chat'] as const)('keeps echoed sign-in credentials out of the %s review', async flow => {

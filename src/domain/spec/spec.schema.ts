@@ -1,3 +1,4 @@
+import { allowedRegionIssues, googleHostingRegion } from '../services/scaling-availability.service.js';
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { turnstileSpecSchema } from './turnstile.js';
 import { domainRedirectSpecSchema, resolveDomainRedirectDns, servesHostname } from './domain-redirects.js';
@@ -1996,42 +1997,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
     ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
   }
-  const allowedRegions = environment.hosting.allowedRegions;
-  if (allowedRegions && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
-    ctx.addIssue({
-      code: 'custom',
-      path: ['hosting', 'allowedRegions'],
-      message: 'hosting.allowedRegions requires Google Cloud, AWS or Azure hosting.',
-    });
-  }
-  if (allowedRegions) {
-    const allowedSet = new Set(allowedRegions);
-    if (environment.hosting.region && !allowedSet.has(environment.hosting.region)) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['hosting', 'region'],
-        message: `hosting.region "${environment.hosting.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
-      });
-    }
-    for (const [storageName, storage] of Object.entries(environment.storage ?? {})) {
-      if (!allowedSet.has(storage.region)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['storage', storageName, 'region'],
-          message: `Storage ${storageName} region "${storage.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
-        });
-      }
-    }
-    for (const [replicaName, replica] of Object.entries(environment.database?.resilience?.replicas ?? {})) {
-      if (replica.region && !allowedSet.has(replica.region)) {
-        ctx.addIssue({
-          code: 'custom',
-          path: ['database', 'resilience', 'replicas', replicaName, 'region'],
-          message: `Database replica ${replicaName} region "${replica.region}" is outside hosting.allowedRegions (${allowedRegions.join(', ')}).`,
-        });
-      }
-    }
-  }
+  for (const issue of allowedRegionIssues(environment)) ctx.addIssue({ code: 'custom', ...issue });
   const restore = environment.database?.restoreCopy;
   if (environment.database?.appAccess && (environment.hosting.provider !== 'cloudrun'
     || environment.database.provider !== 'cloudsql' || environment.database.placement === 'app')) {
@@ -2688,7 +2654,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       // One server per Google project and region; every environment on it counts, at its own setting or the default.
       const sharing = Object.entries(spec.environments).filter(([, other]) => other.hosting.provider === 'cloudrun' && other.database?.provider === 'cloudsql'
         && other.database.placement === 'app' && !other.database.hostEnvironment && (other.hosting.gcpProjectId ?? '') === (env.hosting.gcpProjectId ?? '')
-        && (other.hosting.region ?? 'us-central1') === (env.hosting.region ?? 'us-central1'));
+        && googleHostingRegion(other) === googleHostingRegion(env));
       const total = sharing.reduce((sum, [, other]) => sum + (other.database!.connections ?? sharedCloudSqlConnections.perEnvironment), 0);
       if (total > sharedCloudSqlConnections.serverBudget) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'connections'],
@@ -2706,7 +2672,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       if (name === environmentName || env.hosting.provider !== 'cloudrun' || database.provider !== 'cloudsql'
         || owner?.hosting.provider !== 'cloudrun' || owner.database?.provider !== 'cloudsql' || owner.database.hostEnvironment
         || owner.database.placement === 'app' || owner.database.appAccess !== 'database-only'
-        || (owner.hosting.region ?? 'us-central1') !== (env.hosting.region ?? 'us-central1')
+        || googleHostingRegion(owner) !== googleHostingRegion(env)
         || database.placement === 'dedicated' || database.appAccess || database.size || database.server || database.deletionProtection !== undefined || database.restoreCopy) {
         ctx.addIssue({
           code: 'custom', path: ['environments', environmentName, 'database', 'hostEnvironment'],

@@ -153,6 +153,13 @@ describe('engine hv_plan command boundaries', () => {
     expect(apply).toHaveBeenCalledOnce();
   });
 
+  it('rejects a cache outside the default Google region before looking for a connection', async () => {
+    const { ctx, spec, project } = fixture('cloudrun');
+    spec.environments.staging!.cache = { provider: 'memorystore', engine: 'redis', region: 'europe-west2' };
+    expect(await engine.planGcpInfrastructureEngine(ctx, { project, spec, specRevision: 1, environmentName: 'staging' }))
+      .toEqual({ blocked: [expect.stringMatching(/cache.*europe-west2.*us-central1/i)] });
+  });
+
   it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {
     const f = fixture('aws');
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });

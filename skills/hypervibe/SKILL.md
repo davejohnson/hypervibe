@@ -590,8 +590,11 @@ describe that gap rather than claiming a proven live path.
   subscription, proposed access and cost. When the person approves, return the
   `setupPreviewId` and target from that preview as instructed. If the command
   asks for approval again, show the current preview before continuing.
-- Decide routine choices (region, sizes, names) and state them; ask only for what
-  only the person can do.
+- Choose routine settings and state them. For a new app, set `hosting.region`
+  near the intended users when known, otherwise near the builder. If neither is
+  known, let `hv_spec` use its local time zone hint or the cloud default.
+  Keep existing placements. Only set `hosting.allowedRegions` for an actual
+  restriction. Never ask the person to pick a region code.
 - Read each result's `agentInstruction` as facts and limits, then decide. It
   says what is safe without the person (`continue`: the next call only reads,
   or its changes get their own review) and what is not (`ask_user`,

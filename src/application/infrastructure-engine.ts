@@ -45,7 +45,7 @@ import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD } from './gcp
 import { recordAppliedWorkloads } from '../adapters/providers/gcp/secret-scope-state.js';
 import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js';
 import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.js';
-import { residencyRegionProblems } from '../domain/services/scaling-availability.service.js';
+import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
 export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
 import { createCommandContext } from './context.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
@@ -157,8 +157,6 @@ import { ENGINE_DATABASE_URL_KEY, engineSecretId } from '../domain/services/engi
 export { ENGINE_DATABASE_URL_KEY, engineSecretId };
 /** Google's public sample container, pinned by digest; serves until the first release. */
 export const ENGINE_HOLDING_IMAGE = 'us-docker.pkg.dev/cloudrun/container/hello@sha256:1fde53e0b892bff3072b3cac1c0e37178e9c0b98cf0b01e83956915e02b828c7';
-const DEFAULT_REGION = 'us-central1';
-
 
 // Traffic handoffs (domainTarget) to an engine-managed environment verify its exact live web service.
 registerEngineWebServiceResolver(async ({ project, environment, environmentName, service, requireRetainedOwner }) => {
@@ -365,7 +363,7 @@ export async function resolveEngineContext(
 ): Promise<EngineContext | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName]!;
   const environmentProjectId = environmentSpec.hosting.gcpProjectId;
-  const region = environmentSpec.hosting.region ?? DEFAULT_REGION;
+  const region = googleHostingRegion(environmentSpec);
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   if (environmentProjectId) {
     const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, environmentProjectId, region)
@@ -1229,6 +1227,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const { project, spec, environmentName } = params;
   const environmentSpec = spec.environments[environmentName];
   const problems = engineEnvironmentProblems(spec, environmentName);
+  const regions = environmentSpec && !options.teardown ? reviewRegions(environmentSpec, googleHostingRegion(environmentSpec)) : undefined;
+  if (regions) problems.push(...regions.blocked);
+  if (regions?.warnings.length && !ctx.repos.environments.findByProjectAndName(project.id, environmentName)) problems.push(...regions.warnings);
   if (problems.length) return { blocked: problems };
   const budget = environmentSpec?.googleHttpsLoadBalancer && frontendBudgetProblem(ctx, project, spec);
   if (budget) return { blocked: [budget] };
@@ -1389,8 +1390,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       ?? `hv-${environmentName}-db-${crypto.randomBytes(3).toString('hex')}`.toLowerCase().replace(/[^a-z0-9-]/g, '-') } })!;
   const instanceName = database.instanceName;
   const databaseShape = databaseSpec ? gcpDatabaseShape(databaseSpec) : undefined;
-  const residencyIssues = environmentSpec && !options.teardown ? residencyRegionProblems(environmentSpec, context.region) : [];
-  if (residencyIssues.length) return { blocked: residencyIssues };
   // A server about to be created needs its version chosen; one that exists keeps what it runs.
   if (databaseSpec && !placed && !boundDatabase && !databaseSpec.version && !options.teardown && !lastAttemptedDatabaseInstance(context.environment.id)) return { blocked: [chooseCloudSqlVersion(environmentName)] };
   const dedicatedAutomatedBackups = databaseSpec?.automatedBackups && !placed;
@@ -1943,6 +1942,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     metadata: { operation: ENGINE_WORKER_WAKE_GRANT_OPERATION, gcpProjectId: context.gcpProjectId, instanceName, databaseName: database.databaseName,
       secretId: databaseSecretId, iamUser: wakeUser, ...(workerAppAccess ? { appAccess: workerAppAccess, region: context.region, labels } : {}) },
   }] : [];
+  if (regions && !regions.retainedBy(serviceActions)) return { blocked: regions.warnings };
   const cacheAction = serviceActions.find((action) => action.id === 'cache:redis');
   // No default version: a cache Google would really create needs one recorded. An existing cache is never asked.
   if (cacheSpec && !cacheSpec.version && actionCreates(cacheAction, 'google_redis_instance.cache')) return { blocked: [chooseMemorystoreVersion(environmentName)] };
@@ -1996,7 +1996,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ? ['The hosted database still keeps its legacy SQL-waker login and access grant so you can roll back to onDemand.pendingWorkQuery while verifying the new worker; teardown removes them when the environment is retired.']
     : [];
   const warnings = [
-    ...secretScope.warnings,
+    ...(regions?.warnings ?? []), ...secretScope.warnings,
     gcpInfrastructureNotes.release,
     ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)] : []),
     ...(!anyService ? ['This environment declares no services; any previously created services will be deleted.'] : []),

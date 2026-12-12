@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
 import { engineEnvironmentProblems } from '../infrastructure-engine-selection.js';
-import { residencyRegionProblems } from '../scaling-availability.service.js';
+import { recordNewRegions, reviewRegions, setupRegion } from '../scaling-availability.service.js';
 import { buildEngineInput } from '../../../application/infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { dedicatedDatabase } from '../../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
@@ -12,50 +12,75 @@ import { buildAzureBuildConfiguration, buildAzureEnvironmentConfiguration } from
 import { awsCostReview, azureCostReview, gcpCostReview } from '../../../application/environment-costs.js';
 import { describeFixedWorkerCountChanges } from '../../../application/engine-shared.js';
 
-function gcpSpec(envOverrides: Record<string, unknown> = {}): ProjectSpec {
-  return projectSpecSchema.parse({
-    version: 1,
-    project: 'scale-demo',
-    environments: {
-      production: {
-        production: true,
-        hosting: { provider: 'cloudrun', region: 'northamerica-northeast1' },
-        services: { web: {} },
-        ...envOverrides,
-      },
-    },
+function regionFixture(provider: string, region: string) {
+  return (overrides: Record<string, unknown> = {}): ProjectSpec => projectSpecSchema.parse({
+    version: 1, project: 'scale-demo',
+    environments: { production: { production: true, hosting: { provider, region }, services: { web: {} }, ...overrides } },
   });
 }
 
-function awsSpec(envOverrides: Record<string, unknown> = {}): ProjectSpec {
-  return projectSpecSchema.parse({
-    version: 1,
-    project: 'scale-demo',
-    environments: {
-      production: {
-        production: true,
-        hosting: { provider: 'aws', region: 'ca-central-1' },
-        services: { web: {} },
-        ...envOverrides,
-      },
-    },
-  });
-}
+const gcpSpec = regionFixture('cloudrun', 'northamerica-northeast1');
+const awsSpec = regionFixture('aws', 'ca-central-1');
+const azureSpec = regionFixture('azure', 'canadacentral');
 
-function azureSpec(envOverrides: Record<string, unknown> = {}): ProjectSpec {
-  return projectSpecSchema.parse({
-    version: 1,
-    project: 'scale-demo',
-    environments: {
-      production: {
-        production: true,
-        hosting: { provider: 'azure', region: 'canadacentral' },
-        services: { web: {} },
-        ...envOverrides,
-      },
-    },
+describe('setup regions', () => {
+  it('does not let a new bucket choose a different Azure network for a teammate', () => {
+    const existing = azureSpec({ hosting: { provider: 'azure' } });
+    const spec = structuredClone(existing);
+    spec.environments.staging = azureSpec({ hosting: { provider: 'azure' },
+      storage: { uploads: { type: 'bucket', provider: 'azureblob', region: 'canadaeast', injectInto: ['web'] } } }).environments.production!;
+    recordNewRegions(spec, existing, new Set());
+    expect(spec.environments.staging.hosting.region).toBeUndefined();
   });
-}
+
+  it('honors shared Azure placement in either order and leaves existing apps alone', () => {
+    for (const reversed of [false, true]) {
+      const spec = azureSpec({ hosting: { provider: 'azure' } });
+      const staging = azureSpec({ hosting: { provider: 'azure', allowedRegions: ['swedencentral'] } }).environments.production!;
+      spec.environments = reversed ? { staging, ...spec.environments } : { ...spec.environments, staging };
+      recordNewRegions(spec, undefined, new Set());
+      expect(spec.environments.production!.hosting.region).toBe('swedencentral');
+    }
+    const spec = gcpSpec({ hosting: { provider: 'cloudrun', allowedRegions: ['northamerica-northeast1'] } });
+    recordNewRegions(spec, undefined, new Set(['production']));
+    expect(spec.environments.production!.hosting.region).toBeUndefined();
+    recordNewRegions(spec, structuredClone(spec), new Set());
+    expect(spec.environments.production!.hosting.region).toBeUndefined();
+  });
+
+  it('uses geographic hints only when the destination is unspecified', () => {
+    const europe = gcpSpec({ hosting: { provider: 'cloudrun', region: 'europe-west1' } });
+    expect(setupRegion('aws', europe)).toBe('eu-west-1');
+    expect(setupRegion('azure', europe)).toBe('westeurope');
+    expect(setupRegion('aws', gcpSpec({ hosting: { provider: 'cloudrun', region: 'us-central1' } }))).toBe('us-east-1');
+    expect(setupRegion('aws')).toBe('us-east-1');
+    // East US 2 refused a new subscription the default database size in live attempts.
+    expect(setupRegion('azure')).toBe('westus2');
+    for (const region of ['us-east-1', 'us-west-2']) {
+      expect(setupRegion('azure', awsSpec({ hosting: { provider: 'aws', region } }))).toBe('westus2');
+    }
+  });
+
+  it('keeps the AWS account default for a mix of explicitly regional workloads', () => {
+    const spec = awsSpec({ hosting: { provider: 'aws', region: 'us-east-1' } });
+    spec.environments.europe = awsSpec({ hosting: { provider: 'aws', region: 'eu-west-1' } }).environments.production!;
+    expect(setupRegion('aws', spec)).toBe('us-east-1');
+    spec.environments.production!.hosting.region = 'eu-central-1';
+    expect(['eu-west-1', 'eu-central-1']).toContain(setupRegion('aws', spec));
+    spec.environments.implicit = awsSpec({ hosting: { provider: 'aws' } }).environments.production!;
+    expect(setupRegion('aws', spec)).toMatchObject({ blocked: expect.stringContaining('hosting.region') });
+  });
+
+  it('respects the common allowed default without forcing explicit AWS workloads into it', () => {
+    const spec = awsSpec({ hosting: { provider: 'aws', allowedRegions: ['us-west-1'] } });
+    spec.environments.other = awsSpec().environments.production!;
+    expect(setupRegion('aws', spec)).toBe('us-west-1');
+    const azure = azureSpec({ hosting: { provider: 'azure', allowedRegions: ['swedencentral'] } });
+    expect(setupRegion('azure', azure)).toBe('swedencentral');
+    azure.environments.other = azureSpec().environments.production!;
+    expect(setupRegion('azure', azure)).toMatchObject({ blocked: expect.stringContaining('allowedRegions') });
+  });
+});
 
 describe('spec schema validation for scaling and residency', () => {
   it('accepts valid minInstances, maxInstances, concurrency, allowedRegions, and regional DB availability', () => {
@@ -113,6 +138,15 @@ describe('spec schema validation for scaling and residency', () => {
     })).toThrow(/DATABASE_READ_URL/i);
   });
 
+  it('refuses to silently place a cache in a different region while allowing separately placed Google buckets', () => {
+    const spec = gcpSpec({ cache: { provider: 'memorystore', region: 'northamerica-northeast2', version: '7.2' },
+      storage: { images: { provider: 'gcs', type: 'bucket', region: 'northamerica-northeast2', injectInto: ['web'] } } });
+    const env = spec.environments.production!;
+    expect(reviewRegions(env, env.hosting.region!).warnings).toEqual([expect.stringMatching(/cache.*northamerica-northeast2.*northamerica-northeast1/i)]);
+    env.cache!.region = 'northamerica-northeast1';
+    expect(reviewRegions(env, env.hosting.region!).warnings).toEqual([]);
+  });
+
   it('enforces hosting.allowedRegions on primary region, storage, and resolved connection-default region', () => {
     expect(() => gcpSpec({
       hosting: { provider: 'cloudrun', region: 'us-central1', allowedRegions: ['northamerica-northeast1', 'northamerica-northeast2'] },
@@ -124,8 +158,8 @@ describe('spec schema validation for scaling and residency', () => {
     })).toThrow(/allowedRegions/i);
 
     const omittedRegion = awsSpec({ hosting: { provider: 'aws', allowedRegions: ['ca-central-1'] } });
-    expect(residencyRegionProblems(omittedRegion.environments.production!, 'us-east-1').join(' ')).toMatch(/us-east-1.*allowedRegions/i);
-    expect(residencyRegionProblems(omittedRegion.environments.production!, 'ca-central-1')).toEqual([]);
+    expect(reviewRegions(omittedRegion.environments.production!, 'us-east-1').blocked.join(' ')).toMatch(/us-east-1.*allowedRegions/i);
+    expect(reviewRegions(omittedRegion.environments.production!, 'ca-central-1').blocked).toEqual([]);
   });
 });
 

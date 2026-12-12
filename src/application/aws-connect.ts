@@ -1,3 +1,4 @@
+import { setupRegion } from '../domain/services/scaling-availability.service.js';
 import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { federatedAwsOutboundAudiences } from '../domain/services/workload-identity-federation.js';
 import type { EngineConnectStep } from './cloud-engines.js';
@@ -20,18 +21,6 @@ import { escapeHtml } from './local-paste-page.js';
 import { ACCOUNT_DEPLOY_ROLE, AwsSetupReviewError, applyAwsSetup, awsAccessCurrent, awsDeploymentKeyUserId, awsCertificateAccessReview, planAwsSetup, retireProjectRoles, type AwsSetupChange, type AwsSetupPlan } from '../adapters/providers/aws/aws-setup.client.js';
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
-
-/** Closest AWS region to the app's other environments; us-east-1 otherwise (newest services launch there first). */
-export function chooseAwsRegion(spec?: ProjectSpec): string {
-  const regions = Object.values(spec?.environments ?? {}).map((environment) => (environment as { hosting?: { region?: string } }).hosting?.region ?? '');
-  const near: Array<[RegExp, string]> = [
-    [/^(europe-west[0-9]*|eu-west-)/, 'eu-west-1'], [/^(europe-north|europe-central|eu-central|eu-north)/, 'eu-central-1'],
-    [/^(asia-northeast1|ap-northeast-1)/, 'ap-northeast-1'], [/^(asia-southeast|ap-southeast-1)/, 'ap-southeast-1'], [/^(australia|ap-southeast-2)/, 'ap-southeast-2'],
-    [/^(us-west|northamerica-northeast2)/, 'us-west-2'],
-  ];
-  for (const region of regions) for (const [pattern, aws] of near) if (pattern.test(region)) return aws;
-  return 'us-east-1';
-}
 
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
@@ -103,7 +92,9 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   const access = installed && savedCredentials(installed);
   const regions = installed && !access ? [...new Set(boundAwsTargets(scope, params.project.id).map(target => target.region))] : [];
   const boundRegion = regions.length === 1 ? AwsEngineCredentialsSchema.shape.region.safeParse(regions[0]).data : undefined;
-  const region = access?.region ?? boundRegion ?? chooseAwsRegion(params.spec);
+  const region = access?.region ?? boundRegion ?? setupRegion('aws', params.spec);
+  if (typeof region !== 'string') return { status: 'failed', message: region.blocked };
+  if (!AwsEngineCredentialsSchema.shape.region.safeParse(region).success) return { status: 'failed', message: 'Choose a valid AWS region in hosting.region.' };
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
   const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && environmentDomains(env).length > 0);
@@ -135,10 +126,9 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
       const display = accessDisplay(params.project, session, plan, visible);
       const reviewId = browserAccessPreview('aws', display);
       return {
-        // The person knows their app, not AWS region codes: the app leads, the region is a small aside.
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in ${escapeHtml(display.target)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(display.note)} `
-          + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
+          + `<span class="muted small nowrap" title="The default AWS region for environments without their own region.">Default region: ${escapeHtml(display.region)}</span>`,
         items: [
           ...(plan.orgPolicyPreflight?.findings ?? []).map((f) => escapeHtml(`Pre-flight warning (${f.policy}): ${f.summary} ${f.remediation}`)),
           ...display.changes.map((change) => escapeHtml(change.change)),

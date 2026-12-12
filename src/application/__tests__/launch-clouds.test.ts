@@ -31,6 +31,21 @@ const launch = (provider: 'aws' | 'azure' | 'cloudrun', name = 'dev', extra: Rec
 describe('hv_launch on AWS and Azure', () => {
   beforeEach(() => { for (const mock of [gcpBootstrap, connectAzure, resolveAzureConnection, connectAws, resolveAwsEngineContext]) mock.mockReset(); });
 
+  it('stops a new app before billing or sign-in when the requested locations conflict', async () => {
+    const adapter = vi.spyOn(infrastructure, 'engineGcpAdapter').mockResolvedValue(undefined);
+    gcpBootstrap.mockResolvedValue({ success: true, target: { projectId: 'demo-shop' }, openBillingAccounts: [{ name: 'billingAccounts/example' }] });
+    await expect(launch('cloudrun', 'shop', { hosting: { provider: 'cloudrun', allowedRegions: ['northamerica-northeast1'] } }))
+      .resolves.toMatchObject({ status: 'blocked', message: expect.stringContaining('allowedRegions') });
+    resolveAzureConnection.mockReturnValue({ blocked: 'No access' });
+    connectAzure.mockResolvedValue({ status: 'needs_approval', changes: [] });
+    await expect(launch('azure', 'shop', { hosting: { provider: 'azure', region: 'northeurope' },
+      storage: { photos: { type: 'bucket', provider: 'azureblob', region: 'canadaeast', injectInto: ['web'] } } }))
+      .resolves.toMatchObject({ status: 'blocked', message: expect.stringContaining('photos') });
+    adapter.mockRestore();
+    expect(gcpBootstrap).not.toHaveBeenCalled();
+    expect(connectAzure).not.toHaveBeenCalled();
+  });
+
   it('returns the public app address for a new live site after release', async () => {
     resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
     const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);

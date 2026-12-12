@@ -105,12 +105,15 @@ Databases that use the same server must agree on its PostgreSQL version.
       identity cannot give itself or anyone Owner, Contributor or role administration.
 - **Who can run setup:** an Owner (or Contributor plus User Access Administrator) of
   the subscription, in a directory where they may register apps (the default).
-- **Region** follows the app's other environments, otherwise `westus2`. Hypervibe
-  states the choice; it does not ask. The default was `eastus2` until 2026-11-18:
-  that region refused a new pay-as-you-go subscription the smallest database in
-  all four live attempts (`SkuNotAvailable`), and `westus2` accepted it. List
-  prices for that database are the same in both. An existing connection keeps
-  the region it was set up with.
+- **Region.** Azure environments share one network. New setup uses their declared
+  region and checks their allowed regions. For a new app without a region,
+  `hv_spec` can save a nearby region based on the local time zone. Setup falls
+  back to other deployment hints or `westus2`. In four live attempts before 2026-11-18, `eastus2`
+  refused the smallest database for a new subscription (`SkuNotAvailable`).
+  `westus2` accepted it at the same list price.
+  Reconnecting keeps the verified setup group's location, which can differ from
+  the app's region. Blob storage uses the app's region. New plans record that
+  region and require a fresh review if it changes.
 
 ### Why these choices
 

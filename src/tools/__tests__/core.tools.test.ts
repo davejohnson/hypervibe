@@ -691,6 +691,39 @@ describe('hv_spec', () => {
     } finally { await t.close(); }
   });
 
+  it.each([['cloudrun', 'us-west1'], ['aws', 'us-west-2'], ['azure', 'westus2']])(
+    'records a nearby %s region once and keeps staging with the app when a teammate joins', async (provider, region) => {
+      const t = await makeClient();
+      const project = 'nearby-app';
+      const app = { hosting: { provider }, services: { web: {} } };
+      for (const key of ['CI', 'SSH_CONNECTION', 'CODESPACES']) vi.stubEnv(key, undefined);
+      const options = Intl.DateTimeFormat().resolvedOptions();
+      const zone = vi.spyOn(Intl.DateTimeFormat.prototype, 'resolvedOptions').mockReturnValue({ ...options, timeZone: 'America/Vancouver' });
+      try {
+        await t.call('hv_spec', { project, spec: { environments: { live: app } } });
+        const read = async () => (await t.call('hv_spec', { project })).data.spec.environments;
+        expect((await read()).live.hosting).toMatchObject({ region });
+        zone.mockReturnValue({ ...options, timeZone: 'Asia/Tokyo' });
+        const saved = await t.call('hv_spec', { project, replace: true, spec: { environments: { live: app, staging: app } } });
+        expect(saved.ok, JSON.stringify(saved)).toBe(true);
+        expect(await read()).toMatchObject({ live: { hosting: { region } }, staging: { hosting: { region } } });
+      } finally { zone.mockRestore(); vi.unstubAllEnvs(); await t.close(); }
+    });
+
+  it('honors a chosen audience region and the only permitted region over proximity', async () => {
+    const t = await makeClient();
+    const project = 'audience-app';
+    try {
+      await t.call('hv_spec', { project, spec: { environments: {
+        live: { hosting: { provider: 'aws', region: 'ap-northeast-1' }, services: { web: {} } },
+        preview: { hosting: { provider: 'cloudrun', allowedRegions: ['northamerica-northeast1'] }, services: { web: {} } },
+      } } });
+      expect((await t.call('hv_spec', { project })).data.spec.environments).toMatchObject({
+        live: { hosting: { region: 'ap-northeast-1' } }, preview: { hosting: { region: 'northamerica-northeast1' } },
+      });
+    } finally { await t.close(); }
+  });
+
   it.each(['aws', 'azure'])('records the first %s site as primary and shares its server with a later environment', async cloud => {
     const t = await makeClient();
     const project = 'purpose-defaults';

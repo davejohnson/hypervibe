@@ -36,6 +36,9 @@ unverified steps.
 Let the owner's chosen or already-connected cloud dictate the provider. Do not
 push them to switch clouds unless a required capability is unavailable there;
 once the provider is known, read its reference sheet before finalizing the spec.
+For a new app choose a supported region near its users, otherwise near the
+builder. Record it in `hosting.region`. Preserve existing placements and any
+explicit geographic restrictions. A time zone is only a proximity hint.
 
 ## 1. Assess posture and site lifecycle stage
 
@@ -98,7 +101,7 @@ target cloud sheet:
 | **Database placement** | Shared app server (`placement: "app"`) when economical | AWS/Azure default to `placement: "app"` (shared app server, isolated per-env DBs & credentials). On GCP, `hv_spec` defaults new Cloud SQL to `dedicated`; `placement: "app"` is opt-in and currently omits `deletionProtection`, direct queries, `database.size`, and `dataMigration`, so live client handoffs on GCP needing those use `dedicated` (see [gcp.md](references/gcp.md)). Opt into `dedicated` prod DB on any cloud for compliance, high load/connections, or independent DB upgrades. |
 | **Database backups** | Optional for throwaway prototypes; enable `automatedBackups: true` once real data exists | Enable `automatedBackups: true` (DB) + bucket backups (`automatedBackups: true` on archival/upload buckets) and `projectCare` |
 | **Web compute** | Scale to zero (`alwaysOn: false` where supported) | Scale to zero while production does; when production needs warm instances or scale ceilings, tune `minInstances`, `maxInstances`, and `concurrency` (GCP/Azure) and keep staging production-shaped (or tear staging down between releases) so staging genuinely validates releases |
-| **Database HA & residency** | Single-zone (`zonal`) default | Set `hosting.allowedRegions` when data residency applies (enforced across compute, storage, and GCP Cloud SQL backup location). For automatic multi-zone DB failover on a dedicated DB, set `database.resilience.availability: "regional"` (GCP Cloud SQL `REGIONAL`, AWS Aurora multi-AZ standby, Azure `ZoneRedundant` on `GP_*`/`MO_*` SKUs; roughly 2× DB compute). |
+| **Database HA & residency** | Single-zone (`zonal`) default | Use `hosting.allowedRegions` to constrain primary placement, declared buckets and replicas. Check other copies separately. For automatic multi-zone DB failover on a dedicated DB, set `database.resilience.availability: "regional"` (GCP Cloud SQL `REGIONAL`, AWS Aurora multi-AZ standby, Azure `ZoneRedundant` on `GP_*`/`MO_*` SKUs; roughly 2× DB compute). |
 | **Background work** | `worker` with `mode: "on-demand"` (`$0` idle) or `cron` for fixed schedules | Same default (`mode: "on-demand"` / `cron`); use `mode: "continuous"` only for persistent streams/sub-second latency after showing monthly baseline, keeping staging production-shaped (or torn down when idle) |
 | **Storage** | Managed bucket with 30-day versioning/soft-delete; `autoTiering: true` for write-once/rarely-read archives (GCP/AWS) | Same, plus daily bucket backup archives for user-owned files |
 | **Cache (Redis)** | Omit (stay Postgres-first) | Omit unless observed latency/load proves Postgres cannot absorb hot ephemeral state (and target cloud supports `cache`) |
@@ -145,7 +148,8 @@ reports—rather than guessing up front:
 | Observed signal | Recommended evolution |
 | --- | --- |
 | Users notice cold-start delays, need upper cost ceilings, or traffic keeps web warm continuously | Tune `minInstances` (or `alwaysOn: true`), `maxInstances`, and `concurrency` (GCP/Azure) on production web after reviewing `costReview` in `hv_plan`; keep staging production-shaped (or tear staging down between releases to avoid idle cost; keep preview/testing environments scaled to zero). |
-| Production requires multi-zone DB failover or strict data residency | Set `hosting.allowedRegions` to enforce residency and enable `database.resilience.availability: "regional"` on a dedicated database (roughly 2× DB compute). |
+| Production requires multi-zone DB failover | Enable `database.resilience.availability: "regional"` on a dedicated database (roughly 2× DB compute). |
+| Strict data residency | Verify locations of build artifacts, backups, vaults and project state separately. Google setup currently stores build source in the US. |
 | `"too many connections"` in logs, >20 connections across envs, high DB load, compliance need, or need for independent DB maintenance windows | On GCP shared server, raise `database.connections` (up to 20 total) first; if still constrained or independent prod upgrades/compliance are needed, graduate production to `placement: "dedicated"` (note GCP requires a fresh DB/environment). |
 | Worker drains continuously, or app adds persistent WebSocket/stream consumers | Compare `mode: "continuous"` baseline vs `mode: "on-demand"` active cost; keep staging production-shaped (or tear it down when idle between releases) and keep preview/testing environments `on-demand`. |
 | Hot ephemeral reads, rate limits, or session churn bottlenecking Postgres | Evaluate managed Redis (`cache`, where supported by the target cloud). |

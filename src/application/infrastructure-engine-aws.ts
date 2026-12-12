@@ -18,7 +18,7 @@ import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
-import { residencyRegionProblems } from '../domain/services/scaling-availability.service.js';
+import { reviewRegions } from '../domain/services/scaling-availability.service.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
@@ -220,11 +220,8 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   if (native.imageUri && !native.imageUri.startsWith(`${accountId}.dkr.ecr.${region}.amazonaws.com/`)) {
     return conflict('The saved AWS image belongs to a different account or region. Review the existing placement before continuing.');
   }
-  for (const [name, storage] of Object.entries(desired?.storage ?? {})) {
-    if (storage.region !== region) return conflict(`Storage ${name} requests ${storage.region}, but this AWS environment builds its buckets in ${region}. Choose one region before planning.`);
-  }
   if (desired && !options.teardown) {
-    const residency = residencyRegionProblems(desired, region);
+    const residency = reviewRegions(desired, region).blocked;
     if (residency.length) return conflict(residency.join(' '));
   }
   if (spec && desired?.database && effectiveDatabasePlacement(desired, native) === 'app') {
