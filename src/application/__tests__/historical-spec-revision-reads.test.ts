@@ -392,16 +392,8 @@ describe('historical spec revision reads across retired schema fields', () => {
       environments: {
         production: {
           hosting: { provider: 'aws', engine: 'opentofu' },
-          services: { web: { public: true, healthCheckPath: '/ready' } },
+          services: { web: { workloadKind: 'job', public: true, healthCheckPath: '/ready' } },
           deploy: { strategy: 'manual', statelessRollback: true },
-        },
-      },
-      secrets: {
-        IMAGE_REGISTRY_TOKEN: {
-          ownership: 'delegated',
-          principal: 'owner',
-          environments: ['production'],
-          credential: legacyCredential(),
         },
       },
     }, { version: HYPERVIBE_VERSION, schema: 'efdc98f1bd7fdd99' });

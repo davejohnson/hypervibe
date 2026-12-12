@@ -1,8 +1,6 @@
 import type { Connection } from '../entities/connection.entity.js';
 import { normalizeGitRemoteIdentity } from '../../lib/git-remote.js';
 
-export const DEFAULT_GCP_REGION = 'us-central1';
-
 /** Keep repository-default Google credentials separate from an explicitly selected project. */
 export function gcpConnectionScope(repository: string, gcpProjectId?: string): string {
   return gcpProjectId ? `${repository}#gcp:${gcpProjectId}` : repository;

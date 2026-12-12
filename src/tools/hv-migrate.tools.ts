@@ -7,7 +7,7 @@ import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { retirementStatus } from '../application/retirement-status.js';
 import { migrateEnvironment } from '../application/migrate.js';
-import { commandError, commandSuccess, wrapCommandHandler } from '../application/results.js';
+import { commandError, commandSuccess, wrapCommandHandler, noSpec } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectField } from './schemas.js';
 
@@ -58,7 +58,7 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const store = new SpecStore();
       const specResult = store.getForInspection(project);
-      if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
+      if (!specResult) throw noSpec(project.name);
       const { warnings = [], ...result } = await migrateEnvironment(ctx, {
         ...migration, project, from, to, sourceDirectory: localRepositoryFor(project, specResult.source),
       });

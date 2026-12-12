@@ -47,6 +47,24 @@ function fixture(provider: 'aws' | 'cloudrun' | 'railway') {
 // (docs/opentofu-engine-aws.md). Terminal planners are replaced to forbid writes;
 // the public command validation, persisted spec selection and dispatch stay real.
 describe('engine hv_plan command boundaries', () => {
+  it('asks for a new infrastructure plan after an ordinary spec edit before contacting the cloud', async () => {
+    const f = fixture('aws');
+    const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+    const review = (revision: number) => recordEnginePlan({ projectId: f.project.id, environmentId: env.id,
+      environmentName: env.name, specRevision: revision, actions: [], warnings: [],
+      engine: { planId: 'offline-review', aws: { accountId: '123456789012', region: 'us-east-1' } } });
+    const original = review(1);
+    new ProjectSpecRepository().insert(f.project.id, 2, projectSpecSchema.parse({ ...f.spec, environments: {
+      staging: { ...f.spec.environments.staging, services: { web: { healthCheckPath: '/ready' } } },
+    } }));
+    const apply = vi.spyOn(awsEngine, 'applyAwsInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'Reached AWS.' });
+    const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: original.planRunId });
+    expect(apply).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/hv_plan/) }] } } });
+    await f.commands.execute('hv_apply', { project: f.project.name, planId: review(2).planRunId });
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
   it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {
     const f = fixture('aws');
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });
@@ -197,7 +215,8 @@ describe('engine hv_plan command boundaries', () => {
     const f = fixture(provider);
     const result = await f.commands.execute('hv_plan', { project: f.project.name, env: 'staging',
       ...(scope ? { scope } : {}), deleteFinalSnapshot: false });
-    expect(result).toMatchObject({ ok: false, error: { message: 'deleteFinalSnapshot applies to scope="teardown" only.' } });
+    expect(result).toMatchObject({ ok: false, error: { message: 'deleteFinalSnapshot applies to scope="teardown" only.' },
+      agentInstruction: { action: 'continue', message: expect.stringContaining('That is yours to fix') } });
     expect(f.infrastructure).not.toHaveBeenCalled();
     expect(f.teardown).not.toHaveBeenCalled();
     expect(f.scoped).not.toHaveBeenCalled();

@@ -3,7 +3,7 @@ import { isImpersonationDeniedError, parseImpersonationCredential } from './gcp-
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpAddonContribution, buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
-import { DEFAULT_GCP_REGION, GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
+import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -53,6 +53,7 @@ export {
 // Google Resource Manager and the pinned google_project provider accept the same display-name alphabet.
 const GOOGLE_PROJECT_DISPLAY_NAME = /^[a-zA-Z0-9'" !-]{4,30}$/;
 const GCP_IAM_SERVICE = 'iam.googleapis.com';
+const DEFAULT_GCP_REGION = 'us-central1';
 const GCP_ADC_SETUP_URL =
   'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment';
 const GCP_CLOUD_CLI_INSTALL_URL = 'https://cloud.google.com/sdk/docs/install';

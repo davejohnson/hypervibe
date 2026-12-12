@@ -1,4 +1,6 @@
+import { parse } from 'tldts';
 import { requestedDatabasePlacement, sharedServerOldestMajor } from '../spec/database-defaults.js';
+import { servesHostname, type DomainRedirectSpec } from '../spec/domain-redirects.js';
 import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
@@ -216,6 +218,36 @@ export function environmentDomains(environment: EnvironmentSpec) {
     ...(environment.domains ?? []).map(({ domain, dns, service }) => ({ domain, dns,
       service: service === undefined ? defaultService : domainServiceFor(environment, service) })),
   ];
+}
+
+/** A dedicated Google frontend also reports HTTPS readiness, outside direct hosting attachments. */
+export function environmentHttpsRoutes(env: EnvironmentSpec) {
+  const routes = environmentDomains(env);
+  const frontend = env.googleHttpsLoadBalancer;
+  if (frontend && !routes.some(route => route.domain === frontend.hostname)) {
+    routes.push({ domain: frontend.hostname, service: frontend.service, dns: frontend.dns });
+  }
+  return routes;
+}
+
+/** Derive from the final routes so moving a domain cannot leave a generated redirect behind. */
+export function environmentDomainRedirects(spec: ProjectSpec, name: string): DomainRedirectSpec[] {
+  const env = spec.environments[name];
+  if (!env) return [];
+  if (env.domainRedirects !== undefined) return env.domainRedirects;
+  if (!isEngineManaged(env)) return [];
+  return environmentHttpsRoutes(env).flatMap(({ domain, dns, service }) => {
+    if (!service || dns?.provider !== 'cloudflare' || dns.zone.name !== domain
+      || dns.policy?.exposure === 'private' || dns.policy?.tls === 'disabled') return [];
+    const root = parse(domain, { allowPrivateDomains: true });
+    const from = `www.${domain}`;
+    if (!root.isIcann || root.domain !== domain || from.length > 253) return [];
+    if (Object.values(spec.environments).some(other => servesHostname(other, from)
+      || servesHostname(other, `*.${domain}`) || (other !== env && servesHostname(other, domain))
+      || other.domainRedirects?.some(rule => rule.from === from))) return [];
+    const { provider, zone, connectionScope } = dns;
+    return [{ from, to: domain, statusCode: 301 as const, dns: { provider, zone, ...(connectionScope && { connectionScope }) } }];
+  });
 }
 
 /** Project one declared hostname for native APIs and DNS planners that operate on a single route. */

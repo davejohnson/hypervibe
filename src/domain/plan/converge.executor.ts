@@ -2,6 +2,7 @@ import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { turnstileAction } from './turnstile.contract.js';
 import { emailRoutingAction } from './email-routing.contract.js';
+import { domainRedirectAction } from './domain-redirects.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
@@ -254,6 +255,7 @@ export const planRunDocumentSchema = z.object({
     'turnstile',
     'turnstile-install',
     'email-routing',
+    'domain-redirects',
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
@@ -370,6 +372,21 @@ export const planRunDocumentSchema = z.object({
       ctx.addIssue({ code: 'custom', message: 'An Email Routing plan requires one exact domain operation and its private review.' });
     }
     return;
+  }
+  if (document.scope === 'domain-redirects') {
+    const action = domainRedirectAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'domainRedirectsEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.domainRedirectsEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)) {
+      ctx.addIssue({ code: 'custom', message: 'A Cloudflare hostname redirect plan requires one exact domain operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('domain-redirects:') || action.metadata?.operation === 'cloudflareDomainRedirects') || document.domainRedirectsEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped domain-redirects plan can manage Cloudflare hostname redirects.' });
   }
   if (document.actions.some(action => action.id.startsWith('email-routing:') || action.metadata?.operation === 'cloudflareEmailRouting') || document.emailRoutingEncrypted !== undefined) {
     ctx.addIssue({ code: 'custom', message: 'Only a scoped Email Routing plan can manage Cloudflare Email Routing.' });
@@ -577,8 +594,7 @@ export const planRunDocumentSchema = z.object({
       && (review.step !== 'setup' ? action.id === 'project-state:' + review.step && action.type === 'update' && !segment
         : review.setupPlanId && (action.id === 'project-state:bind' && action.type === 'update' && !segment
           || action.id === 'project-state:setup' && action.type === 'create' && action.billable === true && segment?.id === 'opentofu:' + review.setupPlanId));
-    const includesServerRemoval = (document.engine as { serverRemoval?: unknown } | undefined)?.serverRemoval !== undefined;
-    if (!exact || includesServerRemoval || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
+    if (!exact || document.overrides || document.sourceCommitSha || document.inputRequired?.length || document.integrationFingerprints || document.lockEnvironmentIds?.length)
       ctx.addIssue({ code: 'custom', message: 'Project state requires its exact reviewed setup or transfer action.' });
     return;
   }

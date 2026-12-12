@@ -114,6 +114,36 @@ preservation, unsupported policy blockers, and DNSSEC signing without validation
 These checks establish the local intent and policy boundary; they do not prove
 live cloud access, certificate issuance, DNS propagation, or end-to-end deployment.
 
+## Cloudflare www redirects
+
+For a public root such as `example.co.uk`, Hypervibe proposes a
+[Cloudflare Single Redirect](https://developers.cloudflare.com/rules/url-forwarding/examples/redirect-www-to-root/)
+from `www.example.co.uk` to `https://example.co.uk`. A 301 keeps the path and
+query. Cloudflare handles HTTPS for www through a separate proxied DNS record.
+The root keeps its existing hosting and DNS settings.
+
+The default follows the current primary or additional domain or Google HTTPS
+frontend on Google Cloud, AWS and Azure. It requires the matching public
+Cloudflare zone and a selected public web service. It skips subdomains,
+private suffixes, and www names already assigned to a site or redirect in
+the project. A matching [wildcard DNS record](https://developers.cloudflare.com/dns/manage-dns-records/reference/wildcard-dns-records/)
+can already serve www. Review that traffic before explicitly overriding it.
+
+Existing projects need no spec edit. A normal hosting plan or launch points
+to `hv_plan scope="domain-redirects"` after the destination serves HTTPS.
+Only an approved redirect plan can change Cloudflare. Review the exact
+hostnames, apply, re-plan, then check an HTTPS URL with a path and query.
+Configuration checks alone cannot prove that a browser can reach the site.
+
+An explicit `domainRedirects` array is the entire desired list for the
+environment. Set it to `[]` to suppress the default while keeping the root.
+Removing the field restores the default. To retire an applied redirect, run
+the same redirect review after opting out or removing the root, before
+removing the environment. One environment can manage redirects in one
+Cloudflare zone. Retire its old routes before changing zones. If unrelated
+redirects share its ruleset, Hypervibe preserves them and the environment
+stays tied to that zone. Moving that shared ruleset is unsupported.
+
 ## Evidence and regression record
 
 The independent contracts are [Google's DNS-over-HTTPS JSON API documentation](https://developers.google.com/speed/public-dns/docs/doh/json)

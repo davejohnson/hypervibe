@@ -112,7 +112,7 @@ import type { Service } from '../domain/entities/service.entity.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import { projectSpecSchema, type EnvironmentSpec, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { DEFAULT_GCP_REGION, gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
+import { gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, findPinnedGcpConnection } from '../domain/services/gcp-environment-target.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import {
@@ -157,6 +157,7 @@ import { ENGINE_DATABASE_URL_KEY, engineSecretId } from '../domain/services/engi
 export { ENGINE_DATABASE_URL_KEY, engineSecretId };
 /** Google's public sample container, pinned by digest; serves until the first release. */
 export const ENGINE_HOLDING_IMAGE = 'us-docker.pkg.dev/cloudrun/container/hello@sha256:1fde53e0b892bff3072b3cac1c0e37178e9c0b98cf0b01e83956915e02b828c7';
+const DEFAULT_REGION = 'us-central1';
 
 
 // Traffic handoffs (domainTarget) to an engine-managed environment verify its exact live web service.
@@ -366,7 +367,7 @@ export async function resolveEngineContext(
 ): Promise<EngineContext | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName]!;
   const environmentProjectId = environmentSpec.hosting.gcpProjectId;
-  const region = environmentSpec.hosting.region ?? DEFAULT_GCP_REGION;
+  const region = environmentSpec.hosting.region ?? DEFAULT_REGION;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   if (environmentProjectId) {
     const conflict = gcpEnvironmentBindingConflict(existing?.platformBindings, environmentProjectId, region)
@@ -2178,37 +2179,27 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: {
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  if (loaded.run.projectId !== params.project.id) return { kind: 'blocked', reason: 'The saved plan belongs to another Hypervibe project. Run hv_plan in the intended project.' };
   if (loaded.document.scope === 'domain-registration') {
     return applyRegistrarStage(ctx, executor, loaded, params.project, params.spec.environments[loaded.document.environmentName], params.specRevision, params.confirmActions);
   }
-  const document = loaded.document as PlanRunDocument & { engine?: Record<string, unknown> };
-  const reviewed = document.engine;
-  if (reviewed?.release === true) return { kind: 'blocked', reason: 'This is a deployment receipt. Run hv_plan to review infrastructure before applying.' };
-  if (document.specRevision !== params.specRevision) {
-    return { kind: 'blocked', reason: 'The spec has changed since this plan was reviewed. Run hv_plan again for the intended environment.' };
-  }
-  const name = document.environmentName;
-  const environment = ctx.repos.environments.findByProjectAndName(params.project.id, name);
-  const sharedServer = document.scope === ENGINE_PLAN_SCOPE && reviewed?.serverRemoval === true;
-  if (!sharedServer && (!environment || environment.id !== loaded.run.environmentId)) {
-    return { kind: 'blocked', reason: 'The environment that owns this plan has changed. Run hv_plan again for the intended environment.' };
-  }
-  if (document.scope === 'project-engine-state') {
-    const cloud = cloudEngineFor(params.spec, name);
-    if (!cloud || document.actions[0]?.resource.provider !== cloud.id) {
-      return { kind: 'blocked', reason: 'The cloud that owns this project state review changed. Run hv_plan again.' };
+  const management = (loaded.document as PlanRunDocument & { engine?: { projectManagement?: unknown } }).engine?.projectManagement;
+  if (management) {
+    if (loaded.run.projectId !== params.project.id || loaded.document.scope !== 'project-engine-state') {
+      return { kind: 'blocked', reason: 'The project state review belongs to a different project or operation.' };
     }
-    return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, name, reviewed?.projectManagement, cloud.projectManagement);
+    const cloud = cloudEngineFor(params.spec, loaded.document.environmentName);
+    if (!cloud) return { kind: 'blocked', reason: 'The connected cloud changed after reviewing project state.' };
+    return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, loaded.document.environmentName, management, cloud.projectManagement);
   }
-  const cloud = cloudEngineForPlan(document, params.spec);
-  if (!cloud) return { kind: 'blocked', reason: 'The saved plan has no single matching cloud target. Run hv_plan again for the intended environment.' };
-  if (!sharedServer) {
-    const state = reviewed?.state as EngineStateIdentity | undefined;
-    if (state?.provider !== cloud.id || state.projectId !== params.project.id || state.environmentId !== loaded.run.environmentId || state.partition !== 'environment') {
-      return { kind: 'blocked', reason: 'The reviewed infrastructure state does not match this project and environment. Run hv_plan again.' };
-    }
-    if (cloud.observeDomain && cloudDomainRemovalPending(environment, params.spec.environments[name], reviewed?.teardown === true)) {
+  if (loaded.document.specRevision !== params.specRevision) {
+    return { kind: 'blocked', reason: 'The app spec changed after this plan was reviewed. Run hv_plan again.' };
+  }
+  const cloud = cloudEngineForPlan(loaded.document as PlanRunDocument & { engine?: Record<string, unknown> }, params.spec);
+  if (cloud.observeDomain) {
+    const name = loaded.document.environmentName;
+    const environment = ctx.repos.environments.findByProjectAndName(params.project.id, name);
+    const teardown = (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown === true;
+    if (cloudDomainRemovalPending(environment, params.spec.environments[name], teardown)) {
       return { kind: 'blocked', reason: 'A custom hostname still routes to this environment. Review its DNS removal before changing the hosting resources.' };
     }
   }

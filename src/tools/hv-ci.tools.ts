@@ -18,7 +18,7 @@ import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField } from './schemas.js';
-import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
 import { appliedContractMismatchResolutions } from '../application/resolutions.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -614,7 +614,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const selectedDefinition = definition ?? workflow;
-      if (!selectedDefinition) throw new HvError('VALIDATION', 'definition is required.');
+      if (!selectedDefinition) throw new HvError('VALIDATION', 'definition is required.', { agentInstruction: CORRECT_CALL });
       const spec = new SpecStore().get(project)?.spec;
       const canonical = await canonicalCiContextOrNull(ctx, project, spec ?? null, repoOverride);
       // GitHub also accepts a workflow's numeric ID. Resolve it to the same managed path used by named dispatch.

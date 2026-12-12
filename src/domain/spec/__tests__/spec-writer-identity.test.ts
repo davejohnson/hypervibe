@@ -112,20 +112,17 @@ describe('spec writer identity', () => {
 
   it('reports an older writer or retired-field rejection as a spec upgrade instead of telling the user to upgrade this runtime', () => {
     const project = makeProject();
-    const withRetiredCredential = {
+    const withRetiredWorkloadKind = {
       version: 1,
       project: project.name,
-      environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } },
-      secrets: {
-        IMAGE_REGISTRY_TOKEN: {
-          ownership: 'delegated',
-          principal: 'owner',
-          environments: ['staging'],
-          credential: { role: 'registry', label: 'Registry', purpose: 'Pull', kind: 'github-package-read' },
+      environments: {
+        staging: {
+          hosting: { provider: 'railway' },
+          services: { runner: { workloadKind: 'job' } },
         },
       },
     };
-    rawInsert(project.id, 10, withRetiredCredential, { version: HYPERVIBE_VERSION, schema: 'efdc98f1bd7fdd99' });
+    rawInsert(project.id, 10, withRetiredWorkloadKind, { version: HYPERVIBE_VERSION, schema: 'efdc98f1bd7fdd99' });
     rawInsert(project.id, 11, spec(project, { enabled: true, legacyField: 'x' }), { version: '0.1.0', schema: '2c343f12b0a43904' });
 
     for (const revision of [10, 11]) {

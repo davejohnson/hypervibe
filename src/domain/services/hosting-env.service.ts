@@ -26,10 +26,13 @@ export function providerDisplayName(provider: string): string {
   return providerRegistry.getMetadata(provider.toLowerCase())?.displayName ?? provider;
 }
 
+export function boundHostingServices(environment: Environment) {
+  const services = parseHostingBindings(environment).services ?? {};
+  return new Map(Object.entries(services).filter(([, binding]) => binding.serviceId || binding.jobName));
+}
+
 export function serviceHasHostingBinding(environment: Environment, serviceName: string): boolean {
-  const bindings = parseHostingBindings(environment);
-  const serviceBinding = bindings.services?.[serviceName];
-  return Boolean(serviceBinding?.serviceId || serviceBinding?.jobName);
+  return boundHostingServices(environment).has(serviceName);
 }
 
 export function isHostingEnvRemovalAction(action: {

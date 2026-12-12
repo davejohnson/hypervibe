@@ -55,7 +55,6 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
-import { AWS_FINAL_SNAPSHOT_ACTION_ID, AWS_PREVIOUS_SNAPSHOT_ACTION_ID, AWS_SNAPSHOT_DELETE_OPERATION } from '../domain/plan/saved-engine-target.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
@@ -76,7 +75,7 @@ export const AWS_PARAMETER_OPERATION = 'awsParameterEnsure';
 export const AWS_DATABASE_LOGIN_OPERATION = 'awsDatabaseLoginEnsure';
 export const AWS_BUCKET_EMPTY_OPERATION = 'awsBucketEmpty';
 export const AWS_TEARDOWN_CLEANUP_OPERATION = 'awsTeardownCleanup';
-export { AWS_SNAPSHOT_DELETE_OPERATION };
+export const AWS_SNAPSHOT_DELETE_OPERATION = 'awsSnapshotDelete';
 export const AWS_IMAGE_BUILD_OPERATION = 'awsImageBuild';
 export const AWS_DATABASE_DROP_OPERATION = 'awsDatabaseDrop';
 
@@ -641,7 +640,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   if (typeof access === 'object') return { blocked: [access.unknown] };
   const snapshotAction = (identifier: string, dependsOn: string[]): PlanAction => ({
-    id: AWS_FINAL_SNAPSHOT_ACTION_ID, type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
+    id: 'database-snapshot:final', type: 'destroy', verified: true, dataBearing: true, requiresConfirm: true,
     resource: { kind: 'database', name: identifier, provider: 'aws' },
     reason: `Hypervibe will permanently delete the final database snapshot ${identifier}; the database can no longer be restored.`,
     ...(dependsOn.length ? { dependsOn } : {}),
@@ -715,10 +714,10 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     if (existing.state === 'unknown') return { blocked: [`Hypervibe could not check whether an earlier final snapshot ${finalSnapshotName} exists: ${redactEngineOutput(existing.error, context.auth.redact)}. Plan the teardown again.`] };
     if (existing.state === 'present') {
       previousSnapshot.push({
-        ...snapshotAction(finalSnapshotName, environmentActions.map((action) => action.id)), id: AWS_PREVIOUS_SNAPSHOT_ACTION_ID,
+        ...snapshotAction(finalSnapshotName, environmentActions.map((action) => action.id)), id: 'database-snapshot:previous',
         reason: `An earlier teardown's final snapshot ${finalSnapshotName}${existing.createdAt ? ` (taken ${existing.createdAt.slice(0, 10)})` : ''} holds the name this teardown's snapshot needs, and AWS cannot rename snapshots. Hypervibe will permanently delete it first; its data can no longer be restored.`,
       });
-      for (let i = 0; i < sharedActions.length; i += 1) sharedActions[i] = { ...sharedActions[i]!, dependsOn: [...new Set([...(sharedActions[i]!.dependsOn ?? []), AWS_PREVIOUS_SNAPSHOT_ACTION_ID])] };
+      for (let i = 0; i < sharedActions.length; i += 1) sharedActions[i] = { ...sharedActions[i]!, dependsOn: [...new Set([...(sharedActions[i]!.dependsOn ?? []), 'database-snapshot:previous'])] };
     }
   }
   const engineActions = [...environmentActions, ...buildActions, ...dropActions, ...sharedActions];

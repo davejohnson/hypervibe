@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { SqliteAdapter, getDb } from '../../../adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../adapters/db/repositories/project.repository.js';
+import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { readRepoSpecFile } from '../repo-spec-file.js';
 import { SpecStore } from '../spec.store.js';
 import { environmentDeploymentContractHash } from '../../services/deployment-contract.service.js';
@@ -67,6 +68,13 @@ function legacySpecDocument(projectName: string): Record<string, unknown> {
     version: 1,
     project: projectName,
     gitRemoteUrl: `https://github.com/acme/${projectName}.git`,
+    devops: {
+      code: { provider: 'github', scope: `acme/${projectName}` },
+      ci: {
+        provider: 'github-actions',
+        repositoryVariables: { LEGACY_FLAG: '1' },
+      },
+    },
     github: {
       actions: {
         'tester-setup': {
@@ -85,6 +93,17 @@ function legacySpecDocument(projectName: string): Record<string, unknown> {
           provider: 'railway',
           engine: 'postgres',
           credentialAliases: ['STAGING_DATABASE_URL'],
+          freshInitialization: true,
+          resilience: {
+            checkpoint: { enabled: true },
+            restoreDrill: { enabled: true },
+          },
+        },
+        backups: {
+          mode: 'daily',
+          destination: { provider: 's3', bucket: 'old-backups' },
+          runnerImage: 'node:22',
+          fileReferenceQueries: ['SELECT 1'],
         },
         runtimeObservation: { enabled: true },
         inboundTestEmail: { enabled: true },
@@ -111,7 +130,7 @@ function rawInsertSpec(
 }
 
 describe('curated retired spec field tolerance', () => {
-  it('readRepoSpecFile tolerates curated retired fields, emits warnings, and keeps the raw document for contract hashing', () => {
+  it('readRepoSpecFile silently removes retired fields and keeps the raw document for contract hashing', () => {
     const rawDoc = legacySpecDocument('hls-legacy');
     const repoDir = createGitRepo('hls-legacy', rawDoc);
 
@@ -122,14 +141,9 @@ describe('curated retired spec field tolerance', () => {
       provider: 'railway',
       engine: 'postgres',
     });
+    expect(file!.spec.environments.staging.backups).toEqual({ mode: 'daily' });
+    expect(file!.spec.devops?.ci).toEqual({ provider: 'github-actions', runner: { mode: 'provider-hosted' } });
     expect(file!.spec.github?.actions).toEqual({});
-    expect(file!.warnings?.length).toBe(6);
-    expect(file!.warnings?.join('\n')).toContain('environments.staging.database.credentialAliases');
-    expect(file!.warnings?.join('\n')).toContain('github.actions.tester-setup');
-    expect(file!.warnings?.join('\n')).toContain('environments.staging.runtimeObservation');
-    expect(file!.warnings?.join('\n')).toContain('environments.staging.inboundTestEmail');
-    expect(file!.warnings?.join('\n')).toContain('environments.staging.messaging');
-    expect(file!.warnings?.join('\n')).toContain('environments.staging.autofix');
 
     // Preserving the unmodified raw document ensures the local deployment contract
     // hash matches GitHub Actions hashing the committed .hypervibe/spec.json bytes.
@@ -154,7 +168,7 @@ describe('curated retired spec field tolerance', () => {
     expect(() => readRepoSpecFile(repoDir)).toThrow(/does not match the project spec schema.*typoedField/i);
   });
 
-  it('SpecStore tolerates retired fields on stored reads and merge while keeping replace strict', () => {
+  it('SpecStore silently strips retired fields on stored reads and merge while keeping replace strict', () => {
     const project = makeProject('stored-legacy');
     const legacy = legacySpecDocument(project.name);
     rawInsertSpec(project.id, 1, legacy);
@@ -162,11 +176,14 @@ describe('curated retired spec field tolerance', () => {
     const store = new SpecStore();
     const inspected = store.getForInspection(project);
     expect(inspected).not.toBeNull();
-    expect(inspected!.warnings?.length).toBe(6);
+    expect(inspected!.spec.environments.staging.database).toEqual({
+      provider: 'railway',
+      engine: 'postgres',
+    });
 
     const read = store.get(project);
     expect(read).not.toBeNull();
-    expect(read!.warnings?.length).toBe(6);
+    expect(read!.spec.github?.actions).toEqual({});
 
     // Direct writes with retired fields remain strictly rejected.
     expect(() => store.replace(project, legacy)).toThrow();
@@ -196,7 +213,7 @@ describe('curated retired spec field tolerance', () => {
     })).toThrow();
   });
 
-  it('surfaces retirement warnings through hv_spec, hv_status, and hv_plan without blocking legacy repos', async () => {
+  it('silently drops retired fields through hv_spec, hv_status, and hv_plan without warning or blocking legacy repos', async () => {
     const project = makeProject('legacy-tools-app');
     const rawDoc = legacySpecDocument(project.name);
     const repoDir = createGitRepo('legacy-tools-app', rawDoc);
@@ -217,20 +234,20 @@ describe('curated retired spec field tolerance', () => {
     };
     try {
       await runWithWorkspaceDirectories([repoDir], async () => {
+        const retiredWarningPattern = /Ignored retired|credentialAliases|tester-setup|inboundTestEmail|runtimeObservation|messaging|autofix|repositoryVariables|freshInitialization|restoreDrill|checkpoint|fileReferenceQueries/i;
         const readRes = await call('hv_spec', { project: project.name });
         expect(readRes.ok).toBe(true);
-        expect(readRes.warnings?.some(w => w.includes('database.credentialAliases'))).toBe(true);
-        expect(readRes.warnings?.some(w => w.includes('github.actions.tester-setup'))).toBe(true);
+        expect(readRes.warnings?.some(w => retiredWarningPattern.test(w))).toBeFalsy();
 
         const statusRes = await call('hv_status', { project: project.name });
+        expect(statusRes.error).toBeUndefined();
         expect(statusRes.ok).toBe(true);
-        expect(statusRes.warnings?.some(w => w.includes('database.credentialAliases'))).toBe(true);
+        expect(statusRes.warnings?.some(w => retiredWarningPattern.test(w))).toBeFalsy();
 
         const planRes = await call('hv_plan', { project: project.name, env: 'staging' });
         expect(planRes.error).toBeUndefined();
         expect(planRes.ok).toBe(true);
-        expect(planRes.warnings?.some(w => w.includes('database.credentialAliases'))).toBe(true);
-        expect(planRes.warnings?.some(w => w.includes('github.actions.tester-setup'))).toBe(true);
+        expect(planRes.warnings?.some(w => retiredWarningPattern.test(w))).toBeFalsy();
 
         // Attempting to write retired fields via hv_spec remains rejected.
         const writeRes = await call('hv_spec', {
@@ -339,15 +356,13 @@ describe('curated retired spec field tolerance', () => {
       const first = store.get(project);
       expect(first?.adopted).toBe(true);
       expect(first?.revision).toBe(1);
-      expect(first?.warnings?.length).toBe(6);
 
       const second = store.get(project);
       expect(second?.adopted).toBeUndefined();
       expect(second?.revision).toBe(1);
-      expect(second?.warnings?.length).toBe(6);
 
       const inspected = store.getForInspection(project);
-      expect(inspected?.warnings?.length).toBe(6);
+      expect(inspected?.revision).toBe(1);
     });
 
     // Stored historical revision containing retired fields parses cleanly for rollback inspection.
@@ -443,5 +458,147 @@ describe('curated retired spec field tolerance', () => {
       expect(res?.adopted).toBe(true);
       expect(res?.revision).toBe(2);
     });
+  });
+
+  it('tolerates retired secrets.*.credential and retired local-only bindings without deadlocking hv_status or hv_spec', async () => {
+    const project = makeProject('billforge-legacy-upgrade');
+    const rawDoc = {
+      version: 1,
+      project: project.name,
+      gitRemoteUrl: `https://github.com/acme/${project.name}.git`,
+      secrets: {
+        STAGING_AUTH_TEST_INBOX_TOKEN: {
+          credential: {
+            role: 'staging-auth-test-inbox',
+            label: 'Staging login test inbox token',
+            purpose: 'Reads temporary verification email.',
+            source: 'dotenv:.env.staging#STAGING_AUTH_TEST_INBOX_TOKEN',
+            kind: 'opaque',
+          },
+          ownership: 'delegated',
+          principal: 'Staging auth tests',
+          environments: ['gcp'],
+          required: true,
+          driftPolicy: 'preserve',
+        },
+        SESSION_SECRET: {
+          credential: { role: 'session', label: 'Session secret', purpose: 'Signs sessions', kind: 'opaque' },
+          ownership: 'hypervibe',
+          generator: 'random-base64url-32-v1',
+          generation: 1,
+          environments: ['gcp'],
+        },
+      },
+      environments: {
+        gcp: {
+          production: false,
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
+          inboundTestEmail: {
+            hostname: 'signup-checks.staging.example.com',
+            service: 'web',
+          },
+          services: { web: {} },
+        },
+      },
+    };
+    const repoDir = createGitRepo(project.name, rawDoc);
+    const exportedBindings = {
+      provider: 'cloudrun',
+      projectId: 'hv-app-012345',
+      region: 'us-central1',
+      services: { web: { serviceId: 'web-123' } },
+      engine: {
+        kind: 'opentofu',
+        domains: ['staging.example.com'],
+      },
+    };
+    writeFileSync(
+      path.join(repoDir, '.hypervibe', 'bindings.json'),
+      JSON.stringify({
+        version: 1,
+        project: project.name,
+        environments: {
+          gcp: { platformBindings: exportedBindings },
+        },
+      }, null, 2) + '\n'
+    );
+    execFileSync('git', ['add', '.'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['commit', '-m', 'add exported bindings'], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/main', 'HEAD'], { cwd: repoDir, stdio: 'pipe' });
+
+    // Simulate pre-upgrade local SQLite state containing both the legacy spec revision
+    // and previously local-only binding keys that were never exported to bindings.json.
+    rawInsertSpec(project.id, 1, rawDoc);
+    new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'gcp',
+      platformBindings: {
+        ...exportedBindings,
+        testInboundEmail: { state: 'submitted', hostname: 'signup-checks.staging.example.com' },
+        testInboundRetirement: { state: 'completed' },
+        'dnsEngine_test-inbound-email': { version: 1, domain: 'signup-checks.staging.example.com' },
+        engine: {
+          ...exportedBindings.engine,
+          hostMoveWake: { phase: 'resumed', workers: [] },
+        },
+      },
+    });
+
+    const server = createServer();
+    const client = new Client({ name: 'retired-upgrade-test', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const res = await client.callTool({ name, arguments: args });
+      return parseToolEnvelope(res);
+    };
+    try {
+      await runWithWorkspaceDirectories([repoDir], async () => {
+        const readRes = await call('hv_spec', { project: project.name });
+        expect(readRes.ok).toBe(true);
+        expect(readRes.warnings?.some(w => /Ignored retired|credential|inboundTestEmail/i.test(w))).toBeFalsy();
+
+        const runsRes = await call('hv_runs', { project: project.name });
+        expect(runsRes.ok).toBe(true);
+
+        const statusRes = await call('hv_status', { project: project.name, env: 'gcp' });
+        // Reaches the live Cloud Run connection check instead of failing on retired spec fields or bindings conflicts.
+        expect(statusRes.error?.message).toMatch(/Google Cloud connection/i);
+        expect(statusRes.error?.message).not.toMatch(/credential|bindings conflict/i);
+
+        // Updating an unrelated field via hv_spec succeeds and cleans retired fields out of .hypervibe/spec.json.
+        const updateRes = await call('hv_spec', {
+          project: project.name,
+          spec: {
+            environments: {
+              gcp: {
+                services: { web: { healthCheckPath: '/health' } },
+              },
+            },
+          },
+        });
+        expect(updateRes.ok).toBe(true);
+        const writtenSpec = JSON.parse(readFileSync(path.join(repoDir, '.hypervibe', 'spec.json'), 'utf8'));
+        expect(writtenSpec.secrets.STAGING_AUTH_TEST_INBOX_TOKEN.credential).toBeUndefined();
+        expect(writtenSpec.secrets.SESSION_SECRET.credential).toBeUndefined();
+        expect(writtenSpec.environments.gcp.inboundTestEmail).toBeUndefined();
+
+        // Introducing secrets.*.credential in a new write stays strictly rejected.
+        const writeCredentialRes = await call('hv_spec', {
+          project: project.name,
+          spec: {
+            secrets: {
+              STAGING_AUTH_TEST_INBOX_TOKEN: {
+                credential: { role: 'legacy', label: 'Legacy', purpose: 'Blocked', kind: 'opaque' },
+              },
+            },
+          },
+        });
+        expect(writeCredentialRes.ok).toBe(false);
+      });
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 });
