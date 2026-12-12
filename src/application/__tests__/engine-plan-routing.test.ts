@@ -133,7 +133,9 @@ describe('engine hv_plan command boundaries', () => {
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
     const review = (revision: number) => recordEnginePlan({ projectId: f.project.id, environmentId: env.id,
       environmentName: env.name, specRevision: revision, actions: [], warnings: [],
-      engine: { planId: 'offline-review', aws: { accountId: '123456789012', region: 'us-east-1' } } });
+      engine: { planId: 'offline-review',
+        state: { provider: 'aws', projectId: f.project.id, environmentId: env.id, partition: 'environment' },
+        aws: { accountId: '123456789012', region: 'us-east-1', prefix: 'app' } } });
     const original = review(1);
     new ProjectSpecRepository().insert(f.project.id, 2, projectSpecSchema.parse({ ...f.spec, environments: {
       staging: { ...f.spec.environments.staging, services: { web: { healthCheckPath: '/ready' } } },
