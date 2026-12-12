@@ -690,6 +690,28 @@ describe('GitHub infrastructure plan/apply', () => {
     expect(write).toHaveBeenCalledTimes(1);
   });
 
+  it('publishes again after a reviewer added a commit to a publication that then merged', async () => {
+    const {pulls, refs, createPull} = mockManagedPublication(18);
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({success: true});
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue(null);
+    const branch = 'hypervibe/managed-ci-production';
+    const proposal = (content: string) => ({repository: REPOSITORY, targetBranch: 'main', proposalBranch: branch, requireDefaultTarget: true,
+      publicationAudit: new AuditRepository(), desiredFiles: [{path: '.github/workflows/deploy.yml', content, hash: 'a'.repeat(64)}]});
+    expect(await proposeGitHubInfrastructureFiles(proposal('reviewed'))).toMatchObject({status: 'pending', data: {pullRequestNumber: 18}});
+    const published = pulls[0]!;
+    // The reviewer pushes a test fix onto the proposal. While it is open, that is unreviewed work.
+    published.head.sha = 'c'.repeat(40);
+    refs.set('heads/' + published.head.ref, published.head.sha);
+    expect(await proposeGitHubInfrastructureFiles(proposal('reviewed'))).toMatchObject({status: 'blocked'});
+    // Merging is the owner's review of every commit on it; GitHub then deletes the branch.
+    published.state = 'closed'; published.merged_at = '2026-12-10T05:24:45Z';
+    refs.delete('heads/' + published.head.ref);
+    expect(await proposeGitHubInfrastructureFiles(proposal('next reviewed'))).toMatchObject({status: 'pending', data: {
+      branch: branch + '-after-18', previousPullRequestNumber: 18, pullRequestNumber: 19,
+    }});
+    expect(createPull).toHaveBeenCalledTimes(2);
+  });
+
   describe('ambiguous legacy publication history', () => {
     const branch = 'hypervibe/managed-ci-legacy';
     const repository = {full_name: REPOSITORY};

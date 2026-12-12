@@ -13,12 +13,13 @@ export function mockManagedPublication(number: number) {
   const write = vi.spyOn(GitHubAdapter.prototype, 'createPublicationCommit').mockResolvedValue('b'.repeat(40));
   const createPull = vi.spyOn(GitHubAdapter.prototype, 'createPullRequest').mockImplementation(async (owner, repo, input) => {
     const repository = {full_name: owner + '/' + repo};
-    const pull = {number, html_url: 'https://github.com/' + repository.full_name + '/pull/' + number,
+    const next = Math.max(number, ...pulls.map(pull => pull.number + 1));
+    const pull = {number: next, html_url: 'https://github.com/' + repository.full_name + '/pull/' + next,
       head: {ref: input.head, sha: refs.get('heads/' + input.head)!, repo: repository},
       base: {ref: input.base, sha: refs.get('heads/' + input.base)!, repo: repository},
       title: input.title, body: input.body, state: 'open' as const, merged_at: null};
     pulls.push(pull);
     return pull;
   });
-  return {write, createPull, pulls};
+  return {write, createPull, pulls, refs};
 }
