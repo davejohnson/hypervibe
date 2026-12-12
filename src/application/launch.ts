@@ -344,11 +344,9 @@ async function runLaunch(ctx: CommandContext, params: {
     try {
       const loaded = new ConvergeExecutor().loadPlan(planned.planRunId);
       if ('error' in loaded) return { status: 'blocked', message: loaded.error };
-      const apply = loaded.document.scope === 'dns-engine' ? applyDnsPlan : applyInfrastructureEngine;
-      applied = await apply(ctx, {
-        project: params.project, spec: params.spec, specRevision: params.specRevision,
-        planId: planned.planRunId, confirmActions: planned.confirmActions,
-      });
+      const input = { project: params.project, spec: params.spec, specRevision: params.specRevision,
+        planId: planned.planRunId, confirmActions: planned.confirmActions };
+      applied = loaded.document.scope === 'dns-engine' ? await applyDnsPlan(ctx, input) : await applyInfrastructureEngine(ctx, input, loaded);
     } catch (error) {
       if (!isNetworkError(error)) throw error;
       return { status: 'pending', planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId), confirmActions: tokens,

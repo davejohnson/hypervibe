@@ -156,7 +156,7 @@ const kinds: Record<string, string> = {
 };
 const manyOf = (kind: string) => Object.hasOwn(kinds, kind) ? kinds[kind]! : humanize(kind).toLowerCase() + ' changes';
 function targetProvider(report: PlanReport): string | undefined {
-  const provider = report.hostingProvider ?? report.cloudTarget?.provider;
+  const provider = report.cloudTarget?.provider ?? report.hostingProvider;
   return provider === 'cloudrun' ? 'gcp' : provider;
 }
 /** Beside the approve button an action is told in brief. Its cost has its own place, and a sentence saying there is no more to say stays in its details. */

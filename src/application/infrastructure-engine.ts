@@ -37,7 +37,7 @@ import { projectStateBindingSchema } from '../domain/spec/project-engine-state.j
 import { readGoogleProjectManagementAccess } from '../adapters/providers/gcp/gcp-project-management-access.js';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
-import { environmentDomains, routeEnvironment, engineEnvironmentProblems, isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
+import { environmentDomains, routeEnvironment, engineEnvironmentProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { secretTargetsService } from '../domain/services/secret-service-scope.js';
 import { buildDatabaseAliasEnvVars, databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { gcpReleaseServiceName } from '../domain/services/gcp-runtime-env.js';
@@ -50,7 +50,7 @@ export { engineEnvironmentProblems, isEngineManaged } from '../domain/services/i
 import { createCommandContext } from './context.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionSource } from '../lib/production-source.js';
-import { cloudEngineFor, cloudEngineForPlan, type EnginePlanOutcome, type EngineReleaseParams } from './cloud-engines.js';
+import { cloudEngineFor, cloudEngineForPlan, type EngineApplyOutcome, type EngineApplyParams, type ReviewedEngineApply, type EnginePlanOutcome, type EngineReleaseParams } from './cloud-engines.js';
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
@@ -90,7 +90,7 @@ export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore, type SecretStoreBlocked } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
-import { ConvergeExecutor, type ActionResult, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor, type ActionResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { CloudRunAdapter } from '../adapters/providers/gcp/cloudrun.adapter.js';
@@ -2169,38 +2169,28 @@ async function serviceGenerations(token: string, context: EngineContext, environ
   return { generations };
 }
 
-export async function applyInfrastructureEngine(ctx: CommandContext, params: {
-  project: Project;
-  spec: ProjectSpec;
-  specRevision: number;
-  planId: string;
-  confirmActions: string[];
-}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string }> {
-  const executor = new ConvergeExecutor();
-  const loaded = executor.loadPlan(params.planId);
+export async function applyInfrastructureEngine(ctx: CommandContext, params: EngineApplyParams,
+  loaded = new ConvergeExecutor().loadPlan(params.planId)): Promise<EngineApplyOutcome> {
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  if (loaded.document.scope === 'domain-registration') {
-    return applyRegistrarStage(ctx, executor, loaded, params.project, params.spec.environments[loaded.document.environmentName], params.specRevision, params.confirmActions);
+  const { document, run } = loaded;
+  const name = document.environmentName;
+  const declared = params.spec.environments[name];
+  if (document.scope === 'domain-registration') {
+    return applyRegistrarStage(ctx, new ConvergeExecutor(), loaded, params.project, declared, params.specRevision, params.confirmActions);
   }
-  const management = (loaded.document as PlanRunDocument & { engine?: { projectManagement?: unknown } }).engine?.projectManagement;
-  if (management) {
-    if (loaded.run.projectId !== params.project.id || loaded.document.scope !== 'project-engine-state') {
-      return { kind: 'blocked', reason: 'The project state review belongs to a different project or operation.' };
-    }
-    const cloud = cloudEngineFor(params.spec, loaded.document.environmentName);
-    if (!cloud) return { kind: 'blocked', reason: 'The connected cloud changed after reviewing project state.' };
-    return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, loaded.document.environmentName, management, cloud.projectManagement);
+  const environment = ctx.repos.environments.findByProjectAndName(params.project.id, name);
+  const cloud = environment && run.id === params.planId && run.projectId === params.project.id && run.environmentId === environment.id
+    ? cloudEngineForPlan(document, params.spec, environment) : undefined;
+  if (!cloud) return { kind: 'blocked', reason: 'The saved plan does not identify one matching cloud target for this operation. Run hv_plan again.' };
+  const review = document.engine as { projectManagement?: unknown; teardown?: boolean; serverRemoval?: boolean };
+  if (document.scope === 'project-engine-state') {
+    return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, name, review.projectManagement, cloud.projectManagement);
   }
-  const cloud = cloudEngineForPlan(loaded.document as PlanRunDocument & { engine?: Record<string, unknown> }, params.spec);
-  if (cloud.observeDomain) {
-    const name = loaded.document.environmentName;
-    const environment = ctx.repos.environments.findByProjectAndName(params.project.id, name);
-    const teardown = (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown === true;
-    if (cloudDomainRemovalPending(environment, params.spec.environments[name], teardown)) {
-      return { kind: 'blocked', reason: 'A custom hostname still routes to this environment. Review its DNS removal before changing the hosting resources.' };
-    }
+  if (review.serverRemoval !== true && cloud.observeDomain && cloudDomainRemovalPending(environment, declared, review.teardown === true)) {
+    return { kind: 'blocked', reason: 'A custom hostname still routes to this environment. Review its DNS removal before changing the hosting resources.' };
   }
-  return cloud.apply(ctx, params);
+  const outcome = await cloud.apply(ctx, { ...params, document });
+  return outcome.kind === 'blocked' ? { ...outcome, provider: cloud.id } : outcome;
 }
 
 /** The environment state path survives retries. Pin its cloud target before dispatching its first approved write. */
@@ -2221,30 +2211,18 @@ function claimGcpApplyTarget(ctx: CommandContext, context: EngineContext, select
 }
 
 /** Applies a reviewed Google Cloud plan. */
-export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: {
-  project: Project;
-  spec: ProjectSpec;
-  specRevision: number;
-  planId: string;
-  confirmActions: string[];
-}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string }> {
+export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: ReviewedEngineApply): Promise<EngineApplyOutcome> {
   const executor = new ConvergeExecutor();
-  const loaded = executor.loadPlan(params.planId);
-  if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const document = loaded.document as PlanRunDocument & { engine?: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
+  const document = params.document as PlanRunDocument & { engine: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
     teardown?: boolean; teardownResourceIds?: string[]; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
     frontend?: Pick<FrontendObservation, 'phase' | 'fingerprint'>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
-    sharedDatabase?: unknown;
+    sharedDatabase?: unknown; serverRemoval?: boolean;
     domainClaims?: EngineBinding['domainClaims']; cancelledDomainProofs?: Record<string, { zoneFingerprint: string; connectionId: string }> } };
   const environmentName = document.environmentName;
-  // A plan about the app's shared database server belongs to no environment's lifecycle; it is only filed under one.
-  if ((document.engine as { serverRemoval?: unknown } | undefined)?.serverRemoval === true) return (await import('./gcp-shared-database-removal.js')).applyGcpSharedDatabaseRemoval(ctx, params);
-  if (!document.engine || !isEngineManaged(params.spec.environments[environmentName])) {
-    return { kind: 'blocked', reason: 'This plan is not an OpenTofu engine plan for an engine-managed environment. Re-run hv_plan.' };
-  }
+  if (document.engine.serverRemoval === true) return (await import('./gcp-shared-database-removal.js')).applyGcpSharedDatabaseRemoval(ctx, params);
   const context = await resolveEngineContext(ctx, params.project, params.spec, environmentName);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   const reviewed = document.engine;
@@ -2252,7 +2230,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     return { kind: 'blocked', reason: 'Remove Google monitoring alarms and any legacy observer access with hv_plan and hv_apply before applying this environment teardown.' };
   }
   const reviewedDatabase = gcpDatabaseLocation(reviewed.gcpProjectId, reviewed);
-  if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || reviewed.gcpProjectId !== context.gcpProjectId || reviewed.region !== context.region) {
+  if (reviewed.state.environmentId !== context.environment.id || reviewed.gcpProjectId !== context.gcpProjectId || reviewed.region !== context.region) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different environment, GCP project or region. Re-run hv_plan.' };
   }
   if (!reviewed.teardown && document.actions.some(action => action.type !== 'noop')) {

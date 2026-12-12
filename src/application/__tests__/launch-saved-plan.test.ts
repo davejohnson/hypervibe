@@ -317,10 +317,12 @@ describe('launch exact saved-plan approval', () => {
     expect(browserApprovedRunActions({ ...saved, plan: { ...saved.plan, specRevision: 2 } }, f.project.id)).toBeUndefined();
     expect(f.apply).not.toHaveBeenCalled();
     await f.commands.execute('hv_apply', apply);
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }),
+      expect.objectContaining({ run: expect.objectContaining({ id: saved.id }) }));
     f.apply.mockClear();
     await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', planId: saved.id });
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }),
+      expect.objectContaining({ run: expect.objectContaining({ id: saved.id }) }));
   });
   it('can apply a reopened plan once using the exact actions approved in chat', async () => {
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
@@ -340,7 +342,8 @@ describe('launch exact saved-plan approval', () => {
     f.apply.mockResolvedValue({ kind: 'executed', envName: 'staging', result: { success: true, applyRunId: 'chat-apply', receipts: [] } });
     const applied = await f.commands.execute('hv_apply', { project: f.project.name, planId: plan.planRunId, confirmActions: confirmation });
     expect(applied).toMatchObject({ ok: true, data: { applied: true } });
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: plan.planRunId, confirmActions: confirmation }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: plan.planRunId, confirmActions: confirmation }),
+      expect.objectContaining({ run: expect.objectContaining({ id: plan.planRunId }) }));
     expect(f.apply).toHaveBeenCalledOnce();
   });
   it('shares a read-only wait that observes an exact browser decision while the agent is working', async () => {
@@ -395,7 +398,8 @@ describe('launch exact saved-plan approval', () => {
       expect(await f.commands.execute('hv_review_wait', { ...waitForApproval, planId: other.planRunId, waitSeconds: 0 }))
         .toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
       await f.commands.execute('hv_apply', { planId: id, project: f.project.name, useBrowserApproval: true });
-      expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: id, confirmActions: saved.confirmActions }));
+      expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: id, confirmActions: saved.confirmActions }),
+        expect.objectContaining({ run: expect.objectContaining({ id }) }));
       new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
       expect(await check()).toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
     } finally { await server.close(); }
@@ -557,7 +561,8 @@ describe('launch exact saved-plan approval', () => {
     const f = fixture(); const reviewed = f.saved('reviewed changes'); const different = f.saved('changed cost or dependencies'); f.plan.mockResolvedValue(different);
     const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
     expect(f.plan).not.toHaveBeenCalled();
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }),
+      expect.objectContaining({ run: expect.objectContaining({ id: reviewed.planRunId }) }));
     expect(result, JSON.stringify(result)).toMatchObject({ ok: false, error: { message: 'SAVED_APPLY_REACHED' } });
   });
 

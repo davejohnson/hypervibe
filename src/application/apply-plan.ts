@@ -951,9 +951,9 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
-      planId, confirmActions: params.confirmActions });
+      planId, confirmActions: params.confirmActions }, loaded);
     return engineOutcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'gcp', reason: engineOutcome.reason }] }
+      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engineOutcome.provider ?? 'hypervibe', reason: engineOutcome.reason }] }
       : { kind: engineOutcome.kind, envName: engineOutcome.envName, result: engineOutcome.result, actionScopedWarnings: engineOutcome.warnings ?? [] };
   }
   const secretsOnly = planScope === 'secrets';
