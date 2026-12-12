@@ -172,6 +172,30 @@ export interface RegistrarRegistrationInput {
   years?: number;
 }
 
+export interface CloudflareRedirectRule {
+  id?: string;
+  ref?: string;
+  description?: string;
+  enabled?: boolean;
+  expression: string;
+  action: string;
+  action_parameters?: Record<string, unknown>;
+}
+
+export interface CloudflareRedirectRuleset {
+  id: string;
+  name: string;
+  description?: string;
+  kind: string;
+  phase: string;
+  rules: CloudflareRedirectRule[];
+}
+
+export type DynamicRedirectRulesetObservation =
+  | { status: 'present'; ruleset: CloudflareRedirectRuleset }
+  | { status: 'absent' }
+  | { status: 'forbidden'; message: string };
+
 interface CloudflareResponse<T> {
   success: boolean;
   errors: Array<{ code: number; message: string }>;
@@ -1360,6 +1384,39 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     }
 
     return records;
+  }
+
+  async getDynamicRedirectRuleset(zoneId: string): Promise<DynamicRedirectRulesetObservation> {
+    try {
+      const response = await this.request<{
+        id: string;
+        name: string;
+        description?: string;
+        kind: string;
+        phase: string;
+        rules?: CloudflareRedirectRule[];
+      }>('GET', `/zones/${zoneId}/rulesets/phases/http_request_dynamic_redirect/entrypoint`);
+      const r = response.result;
+      return {
+        status: 'present',
+        ruleset: {
+          id: r.id,
+          name: r.name || 'default',
+          ...(r.description !== undefined ? { description: r.description } : {}),
+          kind: r.kind || 'zone',
+          phase: r.phase || 'http_request_dynamic_redirect',
+          rules: Array.isArray(r.rules) ? r.rules : [],
+        },
+      };
+    } catch (error) {
+      if (error instanceof CloudflareApiError) {
+        if (error.status === 404) return { status: 'absent' };
+        if (error.status === 401 || error.status === 403) {
+          return { status: 'forbidden', message: error.message };
+        }
+      }
+      throw error;
+    }
   }
 
   // IDnsProvider read-only interface method; all DNS record writes go through OpenTofu.

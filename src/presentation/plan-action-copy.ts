@@ -115,6 +115,10 @@ function actionLabel(action: PlanReportAction): string {
   if (title !== name && name.startsWith('serviceAccount:')) {
     return (type === 'create' ? 'Grant' : type === 'destroy' ? 'Remove' : verbs[type]) + ' the “' + title + '” permission';
   }
+  if (action.provider === 'cloudflare-domain-redirects') {
+    const verb = type === 'create' ? 'Configure' : type === 'destroy' ? 'Remove' : type === 'noop' ? 'Keep' : 'Update';
+    return `${verb} Cloudflare hostname redirects for ${name}`;
+  }
   const noun = Object.hasOwn(resourceNames, kind) ? resourceNames[kind] : 'resource';
   const subject = name.toLowerCase().endsWith(' ' + noun) ? 'the ' + name : 'the “' + name + '” ' + noun;
   // One cloud action can cover several components of a named app resource. A deletion inside

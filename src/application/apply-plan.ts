@@ -890,6 +890,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const result = await applyEmailRouting(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
+  if (planScope === 'domain-redirects') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-domain-redirects',
+      reason: 'Use hv_apply to apply the exact Cloudflare hostname redirect review.' }] };
+    const { applyDomainRedirects } = await import('./domain-redirects.js');
+    const result = await applyDomainRedirects(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);
