@@ -282,6 +282,8 @@ describe('production settings on Google Cloud', () => {
     } }).files['cloudsql.tf.json'] as any).resource.google_sql_database_instance.db;
     expect(sql.deletion_protection).toBe(protection);
     expect(sql.settings[0]).toMatchObject({ tier, deletion_protection_enabled: protection });
+    // The address is public, so only Google's connector (an identity with database permission) may connect.
+    expect(sql.settings[0]).toMatchObject({ ip_configuration: [{ ipv4_enabled: true }], connector_enforcement: 'REQUIRED' });
   });
 
   it('plans the deletion of a database only when Google confirms it is unprotected or gone', async () => {

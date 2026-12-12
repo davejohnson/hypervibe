@@ -40,7 +40,10 @@ function containsUnknown(value: unknown): boolean {
   return value === true || (typeof value === 'object' && value !== null && Object.values(value).some(containsUnknown));
 }
 
-/** Approve only the two worker settings on the server. All other planned values must stay known and unchanged. */
+/**
+ * Approve only the two worker settings on the server. All other planned values must stay known and unchanged, except
+ * that a host created before connector enforcement may gain it here: every plan of that host carries the same tightening.
+ */
 export function reviewHostWorkerSettings(shown: unknown, scope: { projectId: string; region: string; instanceName: string; environmentId: string }, desired: Flag[]) {
   if (reviewDedicatedSetupInstance(shown, scope) !== 'present') return false;
   type Change = { before?: WorkerInstance; after?: WorkerInstance; importing?: unknown; after_unknown?: unknown };
@@ -50,6 +53,7 @@ export function reviewHostWorkerSettings(shown: unknown, scope: { projectId: str
   if (change.before.settings?.length !== 1 || change.after.settings?.length !== 1) return false;
   const { database_flags: oldFlags, data_api_access: _oldAccess, ...before } = change.before.settings[0]!;
   const { database_flags: flags, data_api_access: access, ...after } = change.after.settings[0]!;
+  if (after.connector_enforcement === 'REQUIRED') before.connector_enforcement = 'REQUIRED';
   const ordered = (values: Flag[]) => values.map(({ name, value }) => ({ name, value })).sort((a, b) => a.name.localeCompare(b.name));
   const otherFlags = (values: Flag[]) => ordered(values.filter(flag => flag.name !== workerIamFlag));
   if (!Array.isArray(flags) || oldFlags != null && !Array.isArray(oldFlags)) return false;

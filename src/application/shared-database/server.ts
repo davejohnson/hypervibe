@@ -115,6 +115,8 @@ export function sharedServerConfiguration(params: { scope: SharedServerScope; in
               tier: gcpSmallestDatabaseSize().tier,
               availability_type: 'ZONAL',
               ip_configuration: [{ ipv4_enabled: true }],
+              // As for an environment's own instance: the public address accepts Google's connector and nothing else.
+              connector_enforcement: 'REQUIRED',
               backup_configuration: [{ enabled: true, point_in_time_recovery_enabled: true, transaction_log_retention_days: TRANSACTION_LOG_DAYS,
                 backup_retention_settings: [{ retained_backups: RETAINED_BACKUPS, retention_unit: 'COUNT' }] }],
               user_labels: sharedServerLabels(scope),

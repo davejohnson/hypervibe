@@ -27,6 +27,9 @@ describe('Cloud Run engine configuration', () => {
     ['aws_s3_bucket_public_access_block', { block_public_policy: true }, { block_public_policy: false }, 'bucket safeguard enabled', 'bucket safeguard disabled'],
     ['google_sql_database_instance', { settings: [{ ip_configuration: [{ ipv4_enabled: false }] }] },
       { settings: [{ ip_configuration: [{ ipv4_enabled: true }] }] }, 'public IPv4 address disabled', 'public database address enabled'],
+    // What an app created before connector enforcement sees on its first plan after upgrading.
+    ['google_sql_database_instance', { settings: [{ connector_enforcement: 'NOT_REQUIRED' }] },
+      { settings: [{ connector_enforcement: 'REQUIRED' }] }, 'direct database connections permitted', 'direct database connections refused'],
   ] as const)('reports the exact observed and proposed setting for %s', (type, before, after, from, to) => {
     const raw = { address: type + '.resource', type, actions: ['update'], before, after };
     expect(parseEnginePlan(plan([raw])).changes[0]?.access).toEqual([expect.objectContaining({ from, to })]);

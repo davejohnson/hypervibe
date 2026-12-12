@@ -691,6 +691,10 @@ Design notes:
 - Hypervibe never overwrites DNS records it did not create and removes only the exact
   Google targets it wrote.
 
+### Cloud SQL network access
+
+Every Cloud SQL server Hypervibe creates (an environment's own, an app's shared server and a recovery copy) has a public address, because Cloud Run's built-in database socket uses it, and requires Google's connector for every connection (`connector_enforcement = "REQUIRED"`). A connection needs a Google identity with Cloud SQL permission in the project as well as a database login, so an allowed network added by mistake does not open the database to password logins from the internet. A server created by an earlier release gains the setting in place on its next plan, shown in the access review as "direct database connections refused". AWS and Azure databases have no public address; a private-only address on Google Cloud is not built.
+
 ### Dedicated Cloud SQL application permissions
 
 New dedicated Cloud SQL declarations written by `hv_spec` and newly proposed migration destinations record `database.appAccess: "database-only"`. Hypervibe creates the two rotating application logins with the ability to act as `app_owner` for migrations. They cannot administer PostgreSQL roles or create databases. OpenTofu manages a separate setup login on fresh instances. Its credential stays out of the app, the connection secret and OpenTofu state.

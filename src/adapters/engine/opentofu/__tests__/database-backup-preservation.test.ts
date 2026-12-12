@@ -518,6 +518,7 @@ run "ordinary_plan" {
       delete ownerLabels['hv-shared-database'];
       const restored = await planDocument();
       expect(restored.resource_changes.find((r: { address: string }) => r.address === 'google_sql_database_instance.restore_copy')?.change.actions).toEqual(['create']);
+      expect(restored.resource_changes.find((r: { address: string }) => r.address === 'google_sql_database_instance.restore_copy')?.change.after.settings[0].connector_enforcement).toBe('REQUIRED');
       ownerLabels['hv-environment'] = 'other';
       const wrongSource = await runTofu({ kind: 'plan', out: 'foreign.tfplan' }, { ...options, env });
       expect(wrongSource.exitCode).toBe(1);

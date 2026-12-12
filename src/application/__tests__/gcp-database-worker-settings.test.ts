@@ -40,4 +40,14 @@ describe('approval for on-demand queries on an existing Cloud SQL host', () => {
     unknown.resource_changes[0]!.change.after_unknown = { settings: [{ tier: true }] };
     expect(reviewHostWorkerSettings(unknown, scope, desired)).toBe(false);
   });
+  it('lets a host created before connector enforcement gain it in the same update, and refuses turning it off', () => {
+    const upgrade = ownerPlan() as any;
+    upgrade.resource_changes[0].change.before.settings[0].connector_enforcement = 'NOT_REQUIRED';
+    upgrade.resource_changes[0].change.after.settings[0].connector_enforcement = 'REQUIRED';
+    expect(reviewHostWorkerSettings(upgrade, scope, desired)).toBe(true);
+    const loosened = ownerPlan() as any;
+    loosened.resource_changes[0].change.before.settings[0].connector_enforcement = 'REQUIRED';
+    loosened.resource_changes[0].change.after.settings[0].connector_enforcement = 'NOT_REQUIRED';
+    expect(reviewHostWorkerSettings(loosened, scope, desired)).toBe(false);
+  });
 });

@@ -4,7 +4,8 @@ type Choices = Record<string, string>;
 const onOff = (on: string, off: string): Choices => ({ true: on, false: off });
 export const accessFields: Record<string, Record<string, Choices>> = {
   azurerm_container_app: { 'ingress.0.external_enabled': onOff('internet ingress enabled', 'internal ingress only') },
-  google_sql_database_instance: { 'settings.0.ip_configuration.0.ipv4_enabled': onOff('public database address enabled', 'public IPv4 address disabled') },
+  google_sql_database_instance: { 'settings.0.ip_configuration.0.ipv4_enabled': onOff('public database address enabled', 'public IPv4 address disabled'),
+    'settings.0.connector_enforcement': { REQUIRED: 'direct database connections refused', NOT_REQUIRED: 'direct database connections permitted' } },
   google_cloud_run_v2_service_iam_member: {
     member: { allUsers: 'anyone on the internet', allAuthenticatedUsers: 'any authenticated Google identity' },
     role: { 'roles/run.invoker': 'permission to invoke this service' },

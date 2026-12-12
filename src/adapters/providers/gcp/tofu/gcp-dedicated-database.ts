@@ -123,6 +123,9 @@ export function dedicatedDatabase(params: {
         tier: params.database.tier ?? 'db-f1-micro',
         availability_type: explicitAvailability === 'regional' ? 'REGIONAL' : 'ZONAL',
         ip_configuration: [{ ipv4_enabled: true }],
+        // Cloud Run's built-in socket needs the public address. Only Google's connector may use it, so an allowed
+        // network added by mistake still cannot open the database to password logins from the internet.
+        connector_enforcement: 'REQUIRED',
         // On-demand workers count pending work through the Data API as an IAM database user.
         ...(onDemand || params.database.workerQueryFlags ? {
           data_api_access: 'ALLOW_DATA_API',

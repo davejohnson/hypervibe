@@ -25,6 +25,8 @@ export function addGoogleRecoveryCopy(configuration: EngineConfiguration, source
           edition: '${data.google_sql_database_instance.restore_source.settings[0].edition}',
           ip_configuration: [{ ipv4_enabled: '${data.google_sql_database_instance.restore_source.settings[0].ip_configuration[0].ipv4_enabled}',
             private_network: '${try(data.google_sql_database_instance.restore_source.settings[0].ip_configuration[0].private_network, null)}' }],
+          // A copy of real data gets the same posture as the instance it was taken from: Google's connector only.
+          connector_enforcement: 'REQUIRED',
           user_labels: { 'managed-by': 'hypervibe', 'hv-purpose': 'recovery-copy' },
         }],
         lifecycle: [{ create_before_destroy: true, precondition: [{ condition: '${' + data + '.connection_name == "' + recovery.source + '" && startswith(' + data + '.database_version, "POSTGRES_")'
