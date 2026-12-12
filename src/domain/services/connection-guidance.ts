@@ -13,6 +13,8 @@ const CLOUDFLARE_DNS_TOKEN_PERMISSIONS = [
   // Maintenance pages and migration cutovers run as a Cloudflare Worker on the app's hostname.
   { key: 'workers_routes', type: 'edit' },
   { key: 'workers_scripts', type: 'edit' },
+  // Canonical hostname redirects (e.g. www -> apex) use Cloudflare Single Redirects.
+  { key: 'dynamic_redirect', type: 'edit' },
 ];
 const CLOUDFLARE_DNS_PERMISSION_QUERY = encodeURIComponent(JSON.stringify(CLOUDFLARE_DNS_TOKEN_PERMISSIONS));
 
@@ -353,6 +355,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
       `For durable team/service automation that should not be tied to one user, create a Cloudflare Account API Token from the pre-filled Hypervibe template at ${CLOUDFLARE_TOKEN_URLS.account} and map it as apiToken/CLOUDFLARE_API_TOKEN plus accountId/CLOUDFLARE_ACCOUNT_ID.`,
       'For DNS/custom domains with either token type: grant Zone -> Zone -> Read.',
       'For DNS/custom domains with either token type: grant Zone -> DNS -> Edit.',
+      'For canonical hostname redirects (such as www to apex): grant Zone -> Single Redirect -> Edit (included in the pre-filled Hypervibe token template).',
       'For Railway/custom-domain verification and some zone lookups: grant Zone -> Zone Settings -> Read or Edit.',
       'For DNS/custom domains with either token type: Zone Resources must be Include -> Specific zone -> the target domain, for example hlspropertycare.com.',
       'For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. The user-token template initially selects all accounts/zones because Cloudflare template URLs accept ids, not domain names; narrow both selectors before creating the token.',

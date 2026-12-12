@@ -1,0 +1,500 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import {
+  CloudflareAdapter,
+  type CloudflareDnsRecord,
+  type DynamicRedirectRulesetObservation,
+} from '../../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  buildManagedRedirectRule,
+  REDIRECT_ORIGIN_AAAA,
+  redirectDnsAddress,
+  rulesetAddress,
+  type DomainRedirectsManagedState,
+} from '../../adapters/providers/cloudflare/tofu/domain-redirects.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { createToolContext, type CommandContext } from '../context.js';
+import { applyDomainRedirects, planDomainRedirects } from '../domain-redirects.js';
+import * as engineShared from '../engine-shared.js';
+
+const accountId = 'a'.repeat(32);
+const zoneId = 'b'.repeat(32);
+const providerName = 'registry.opentofu.org/cloudflare/cloudflare';
+
+let tempDir: string;
+let ctx: CommandContext;
+
+function makeSpec(domainRedirects?: Array<{ from: string; to: string; statusCode?: 301 | 302 | 307 | 308 }>) {
+  return projectSpecSchema.parse({
+    version: 1,
+    project: 'billforge',
+    environments: {
+      production: {
+        hosting: { provider: 'cloudrun', region: 'us-central1' },
+        services: { web: { workloadKind: 'web' } },
+        domains: [{
+          domain: 'usebillforge.com',
+          service: 'web',
+          dns: {
+            provider: 'cloudflare',
+            zone: { id: zoneId, name: 'usebillforge.com', accountId },
+          },
+        }],
+        ...(domainRedirects ? { domainRedirects } : {}),
+      },
+    },
+  });
+}
+
+function createProjectWithCloudflare() {
+  const project = ctx.repos.projects.create({ name: 'billforge', defaultPlatform: 'cloudrun' });
+  const env = ctx.repos.environments.create({ projectId: project.id, name: 'production' });
+  ctx.repos.connections.upsertVerifiedBatch([{
+    provider: 'cloudflare',
+    scope: 'usebillforge.com',
+    credentialsEncrypted: ctx.secretStore.encryptObject({ apiToken: 'cfut_test_token', accountId }),
+  }]);
+  return { project, env };
+}
+
+function makeDnsRecord(overrides: Partial<CloudflareDnsRecord> & Pick<CloudflareDnsRecord, 'id' | 'type' | 'name' | 'content' | 'proxied'>): CloudflareDnsRecord {
+  return {
+    zone_id: zoneId,
+    proxiable: true,
+    ttl: 1,
+    created_on: '2026-01-01T00:00:00Z',
+    modified_on: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
+function mockCloudflare(options: {
+  dnsRecords?: CloudflareDnsRecord[];
+  ruleset?: DynamicRedirectRulesetObservation;
+} = {}) {
+  vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+    id: zoneId,
+    name: 'usebillforge.com',
+    status: 'active',
+    paused: false,
+    type: 'full',
+    name_servers: ['ns1.cloudflare.com', 'ns2.cloudflare.com'],
+    account: { id: accountId, name: 'Test' },
+  });
+  vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue(options.dnsRecords ?? []);
+  vi.spyOn(CloudflareAdapter.prototype, 'getDynamicRedirectRuleset').mockResolvedValue(
+    options.ruleset ?? { status: 'absent' }
+  );
+}
+
+function mockOpenTofu(options: {
+  state?: DomainRedirectsManagedState;
+  shown?: Record<string, unknown>;
+  applyOk?: boolean;
+}) {
+  const applySpy = vi.fn().mockImplementation(async (params: { approvedAddresses: string[] }) => ({
+    outcomes: Object.fromEntries(
+      params.approvedAddresses.map(address => [address, options.applyOk === false ? 'failed' : 'succeeded'])
+    ),
+    diagnostics: [],
+  }));
+  const planSpy = vi.fn().mockImplementation(async (params: {
+    verifyPlannedChanges?: (shown: unknown) => boolean;
+  }) => {
+    const shown = options.shown ?? { errored: false, resource_changes: [] };
+    const verified = params.verifyPlannedChanges ? params.verifyPlannedChanges(shown) : true;
+    const changes = Array.isArray((shown as { resource_changes?: unknown[] }).resource_changes)
+      ? (shown as { resource_changes: Array<{ address: string; change: { actions: string[] } }> }).resource_changes
+      : [];
+    return {
+      ok: verified,
+      blockers: [],
+      unmanagedDeletes: [],
+      actions: changes.map(row => ({
+        id: `engine:${row.address}`,
+        type: row.change.actions[0] === 'no-op' ? 'noop' : row.change.actions[0] === 'delete' ? 'destroy' : 'create',
+        verified: true,
+        requiresConfirm: row.change.actions[0] !== 'no-op',
+        resource: { kind: 'domain', name: row.address, provider: 'cloudflare-domain-redirects' },
+        reason: 'mock',
+        metadata: { engineSegment: { provider: 'cloudflare-domain-redirects', addresses: [row.address] } },
+      })),
+      segment: { provider: 'cloudflare-domain-redirects', partition: 'domain-redirects', stateDigest: 'digest-1' },
+    };
+  });
+  const inspectSpy = vi.fn().mockImplementation(async (params: { project: (value: unknown) => unknown }) => {
+    const resources: Array<Record<string, unknown>> = [];
+    for (const dns of options.state?.dnsRecords ?? []) {
+      resources.push({
+        address: dns.address,
+        mode: 'managed',
+        type: 'cloudflare_dns_record',
+        provider_name: providerName,
+        values: { id: dns.id, zone_id: zoneId, name: dns.name, type: dns.type, content: dns.content },
+      });
+    }
+    if (options.state?.ruleset) {
+      resources.push({
+        address: rulesetAddress,
+        mode: 'managed',
+        type: 'cloudflare_ruleset',
+        provider_name: providerName,
+        values: { id: options.state.ruleset.id, zone_id: options.state.ruleset.zoneId },
+      });
+    }
+    return {
+      ok: true,
+      present: resources.length > 0,
+      value: params.project({ values: { root_module: { resources } } }),
+    };
+  });
+  vi.spyOn(engineShared, 'openTofuEngine').mockResolvedValue({
+    inspectState: inspectSpy,
+    plan: planSpy,
+    apply: applySpy,
+  } as unknown as Exclude<Awaited<ReturnType<typeof engineShared.openTofuEngine>>, { blocked: string }>);
+  return { inspectSpy, planSpy, applySpy };
+}
+
+beforeEach(() => {
+  SqliteAdapter.resetInstance();
+  tempDir = mkdtempSync(path.join(tmpdir(), 'hv-domain-redirects-app-'));
+  SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
+  ctx = createToolContext();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  SqliteAdapter.resetInstance();
+  rmSync(tempDir, { recursive: true, force: true });
+});
+
+describe('Cloudflare domain redirects plan and apply', () => {
+  it('plans, applies, records platformBindings, and reports verified when converged', async () => {
+    const { project, env } = createProjectWithCloudflare();
+    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 }]);
+    const dnsAddr = redirectDnsAddress('www.usebillforge.com');
+    const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
+
+    mockCloudflare();
+    const { applySpy } = mockOpenTofu({
+      shown: {
+        errored: false,
+        resource_changes: [
+          {
+            address: dnsAddr,
+            mode: 'managed',
+            type: 'cloudflare_dns_record',
+            provider_name: providerName,
+            change: {
+              actions: ['create'],
+              before: null,
+              after: { zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true },
+            },
+          },
+          {
+            address: rulesetAddress,
+            mode: 'managed',
+            type: 'cloudflare_ruleset',
+            provider_name: providerName,
+            change: {
+              actions: ['create'],
+              before: null,
+              after: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [managedRule] },
+            },
+          },
+        ],
+      },
+    });
+
+    const planned = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect('blocked' in planned).toBe(false);
+    if ('blocked' in planned) return;
+    expect(planned.actions[0]!.type).toBe('create');
+    expect(planned.confirmActions).toEqual([planned.actions[0]!.id]);
+
+    const applied = await applyDomainRedirects(
+      ctx,
+      { project, spec, specRevision: 1, environmentName: 'production' },
+      planned.planId,
+      planned.confirmActions
+    );
+    expect(applied.success).toBe(true);
+    expect(applySpy).toHaveBeenCalledTimes(1);
+
+    const updatedEnv = ctx.repos.environments.findById(env.id)!;
+    expect(updatedEnv.platformBindings.domainRedirects).toEqual({
+      zoneId,
+      zoneName: 'usebillforge.com',
+      accountId,
+      routes: [{
+        from: 'www.usebillforge.com',
+        to: 'usebillforge.com',
+        statusCode: 301,
+        dnsAddress: dnsAddr,
+      }],
+    });
+
+    // Once converged, re-planning returns a noop verified action.
+    mockOpenTofu({
+      state: {
+        dnsRecords: [{ address: dnsAddr, id: 'rec-1', name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA }],
+        ruleset: { id: 'c'.repeat(32), zoneId },
+      },
+      shown: {
+        errored: false,
+        resource_changes: [
+          {
+            address: dnsAddr,
+            mode: 'managed',
+            type: 'cloudflare_dns_record',
+            provider_name: providerName,
+            change: {
+              actions: ['no-op'],
+              before: { zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true },
+              after: { zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true },
+            },
+          },
+          {
+            address: rulesetAddress,
+            mode: 'managed',
+            type: 'cloudflare_ruleset',
+            provider_name: providerName,
+            change: {
+              actions: ['no-op'],
+              before: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [managedRule] },
+              after: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [managedRule] },
+            },
+          },
+        ],
+      },
+    });
+    mockCloudflare({
+      dnsRecords: [makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true })],
+      ruleset: {
+        status: 'present',
+        ruleset: {
+          id: 'c'.repeat(32),
+          name: 'default',
+          kind: 'zone',
+          phase: 'http_request_dynamic_redirect',
+          rules: [{
+            ref: String(managedRule.ref),
+            description: String(managedRule.description),
+            enabled: true,
+            expression: String(managedRule.expression),
+            action: 'redirect',
+            action_parameters: managedRule.action_parameters as Record<string, unknown>,
+          }],
+        },
+      },
+    });
+    const verified = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect('blocked' in verified).toBe(false);
+    if ('blocked' in verified) return;
+    expect(verified.actions[0]!.type).toBe('noop');
+    expect(verified.confirmActions).toEqual([]);
+  });
+
+  it('blocks with an actionable pre-filled Cloudflare token URL when Single Redirect permission is missing (403)', async () => {
+    const { project } = createProjectWithCloudflare();
+    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com' }]);
+    mockCloudflare({ ruleset: { status: 'forbidden', message: 'Authentication error' } });
+    mockOpenTofu({});
+
+    const planned = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect('blocked' in planned).toBe(true);
+    if (!('blocked' in planned)) return;
+    expect(planned.blocked).toContain('Single Redirect > Edit');
+    expect(planned.blocked).toContain('dynamic_redirect');
+    expect(planned.blocked).toContain('hv_connections provider="cloudflare" action="connect" scope="usebillforge.com"');
+  });
+
+  it('blocks before mutating when an unmanaged DNS record or unmanaged redirect rule already claims the hostname', async () => {
+    const { project } = createProjectWithCloudflare();
+    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com' }]);
+    mockOpenTofu({});
+
+    mockCloudflare({
+      dnsRecords: [makeDnsRecord({ id: 'existing-dns', type: 'CNAME', name: 'www.usebillforge.com', content: 'old.host.example', proxied: false })],
+    });
+    const dnsBlocked = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect('blocked' in dnsBlocked).toBe(true);
+    if ('blocked' in dnsBlocked) {
+      expect(dnsBlocked.blocked).toContain('unmanaged DNS record for www.usebillforge.com');
+    }
+
+    mockCloudflare({
+      dnsRecords: [],
+      ruleset: {
+        status: 'present',
+        ruleset: {
+          id: 'c'.repeat(32),
+          name: 'default',
+          kind: 'zone',
+          phase: 'http_request_dynamic_redirect',
+          rules: [{
+            ref: 'manual_rule',
+            expression: '(http.host eq "www.usebillforge.com")',
+            action: 'redirect',
+          }],
+        },
+      },
+    });
+    const ruleBlocked = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect('blocked' in ruleBlocked).toBe(true);
+    if ('blocked' in ruleBlocked) {
+      expect(ruleBlocked.blocked).toContain('unmanaged Single Redirect rule matching www.usebillforge.com');
+    }
+  });
+
+  it('rejects apply when live Cloudflare rules change after plan approval (drift check)', async () => {
+    const { project, env } = createProjectWithCloudflare();
+    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com' }]);
+    const dnsAddr = redirectDnsAddress('www.usebillforge.com');
+    const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
+
+    mockCloudflare();
+    const { applySpy } = mockOpenTofu({
+      shown: {
+        errored: false,
+        resource_changes: [
+          {
+            address: dnsAddr,
+            mode: 'managed',
+            type: 'cloudflare_dns_record',
+            provider_name: providerName,
+            change: {
+              actions: ['create'],
+              before: null,
+              after: { zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true },
+            },
+          },
+          {
+            address: rulesetAddress,
+            mode: 'managed',
+            type: 'cloudflare_ruleset',
+            provider_name: providerName,
+            change: {
+              actions: ['create'],
+              before: null,
+              after: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [managedRule] },
+            },
+          },
+        ],
+      },
+    });
+
+    const planned = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect('blocked' in planned).toBe(false);
+    if ('blocked' in planned) return;
+
+    // Someone manually creates a ruleset in Cloudflare before apply runs.
+    mockCloudflare({
+      ruleset: {
+        status: 'present',
+        ruleset: {
+          id: 'e'.repeat(32),
+          name: 'default',
+          kind: 'zone',
+          phase: 'http_request_dynamic_redirect',
+          rules: [{ ref: 'other_rule', expression: '(http.host eq "blog.usebillforge.com")', action: 'redirect' }],
+        },
+      },
+    });
+
+    const applied = await applyDomainRedirects(
+      ctx,
+      { project, spec, specRevision: 1, environmentName: 'production' },
+      planned.planId,
+      planned.confirmActions
+    );
+    expect(applied.success).toBe(false);
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(applied.receipts[0]?.message).toContain('changed since this plan was prepared');
+  });
+
+  it('retires Hypervibe redirects cleanly and clears platformBindings when removed from spec', async () => {
+    const { project, env } = createProjectWithCloudflare();
+    const dnsAddr = redirectDnsAddress('www.usebillforge.com');
+    ctx.repos.environments.updatePlatformBindings(env.id, {
+      domainRedirects: {
+        zoneId,
+        zoneName: 'usebillforge.com',
+        accountId,
+        routes: [{ from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301, dnsAddress: dnsAddr }],
+      },
+    });
+
+    const specWithoutRedirects = makeSpec(undefined);
+    const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
+    mockCloudflare({
+      dnsRecords: [makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true })],
+      ruleset: {
+        status: 'present',
+        ruleset: {
+          id: 'c'.repeat(32),
+          name: 'default',
+          kind: 'zone',
+          phase: 'http_request_dynamic_redirect',
+          rules: [{
+            ref: String(managedRule.ref),
+            expression: String(managedRule.expression),
+            action: 'redirect',
+            action_parameters: managedRule.action_parameters as Record<string, unknown>,
+          }],
+        },
+      },
+    });
+    mockOpenTofu({
+      state: {
+        dnsRecords: [{ address: dnsAddr, id: 'rec-1', name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA }],
+        ruleset: { id: 'c'.repeat(32), zoneId },
+      },
+      shown: {
+        errored: false,
+        resource_changes: [
+          {
+            address: dnsAddr,
+            mode: 'managed',
+            type: 'cloudflare_dns_record',
+            provider_name: providerName,
+            change: {
+              actions: ['delete'],
+              before: { zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true },
+              after: null,
+            },
+          },
+          {
+            address: rulesetAddress,
+            mode: 'managed',
+            type: 'cloudflare_ruleset',
+            provider_name: providerName,
+            change: {
+              actions: ['delete'],
+              before: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [managedRule] },
+              after: null,
+            },
+          },
+        ],
+      },
+    });
+
+    const planned = await planDomainRedirects(ctx, { project, spec: specWithoutRedirects, specRevision: 2, environmentName: 'production' });
+    expect('blocked' in planned).toBe(false);
+    if ('blocked' in planned) return;
+    expect(planned.actions[0]!.type).toBe('destroy');
+
+    const applied = await applyDomainRedirects(
+      ctx,
+      { project, spec: specWithoutRedirects, specRevision: 2, environmentName: 'production' },
+      planned.planId,
+      planned.confirmActions
+    );
+    expect(applied.success).toBe(true);
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings.domainRedirects).toBeUndefined();
+  });
+});
