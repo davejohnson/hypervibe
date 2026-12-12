@@ -693,7 +693,7 @@ Design notes:
 
 ### Cloud SQL network access
 
-Every Cloud SQL server Hypervibe creates (an environment's own, an app's shared server and a recovery copy) has a public address, because Cloud Run's built-in database socket uses it, and requires Google's connector for every connection (`connector_enforcement = "REQUIRED"`). A connection needs a Google identity with Cloud SQL permission in the project as well as a database login, so an allowed network added by mistake does not open the database to password logins from the internet. A server created by an earlier release gains the setting in place on its next plan, shown in the access review as "direct database connections refused". AWS and Azure databases have no public address; a private-only address on Google Cloud is not built.
+Every Cloud SQL server Hypervibe creates (an environment's own, an app's shared server and a recovery copy) has a public address, because Cloud Run's built-in database socket uses it, and requires Google's connector for every connection (`connector_enforcement = "REQUIRED"`). A connection needs a Google identity with Cloud SQL permission in the project as well as a database login, so an allowed network added by mistake does not open the database to password logins from the internet. An environment's own server created by an earlier release gains the setting in place on its next plan, shown in the access review as "direct database connections refused". An app's shared server created by an earlier release keeps the setting it has: its reviewed steps change one thing each, and none of them yet covers this one. AWS and Azure databases have no public address; a private-only address on Google Cloud is not built.
 
 ### Dedicated Cloud SQL application permissions
 

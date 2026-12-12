@@ -40,6 +40,14 @@ function containsUnknown(value: unknown): boolean {
   return value === true || (typeof value === 'object' && value !== null && Object.values(value).some(containsUnknown));
 }
 
+const WORKER_FIELD = /^google_sql_database_instance\.settings\.0\.(data_api_access|database_flags)(\.|$)/;
+const ENFORCEMENT_FIELD = /^google_sql_database_instance\.(db\.)?settings\.0\.connector_enforcement$/;
+
+/** Reads a translated plan's changed fields on the host: whether anything but the worker settings moves, and whether an older host gains connector enforcement with them. */
+export function workerSettingsFields(fields: string[]): { unrelated: boolean; refusesDirectConnections: boolean } {
+  return { unrelated: fields.some(field => !WORKER_FIELD.test(field) && !ENFORCEMENT_FIELD.test(field)), refusesDirectConnections: fields.some(field => ENFORCEMENT_FIELD.test(field)) };
+}
+
 /**
  * Approve only the two worker settings on the server. All other planned values must stay known and unchanged, except
  * that a host created before connector enforcement may gain it here: every plan of that host carries the same tightening.

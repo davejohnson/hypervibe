@@ -92,6 +92,8 @@ describe('the server\'s own configuration', () => {
   it('is one protected PostgreSQL 16 server on the smallest size, with production\'s backups and the dedicated network posture', () => {
     expect(instance.database_version).toBe('POSTGRES_16');
     expect(instance.deletion_protection).toBe(true);
+    // A server from an earlier release keeps its setting: its reviewed protect, upgrade and removal steps change nothing else.
+    expect((instance as unknown as { lifecycle: Array<{ ignore_changes: string[] }> }).lifecycle[0]!.ignore_changes).toContain('settings[0].connector_enforcement');
     expect(instance.settings[0]).toMatchObject({ deletion_protection_enabled: true, tier: 'db-f1-micro', edition: 'ENTERPRISE', ip_configuration: [{ ipv4_enabled: true }], connector_enforcement: 'REQUIRED',
       backup_configuration: [{ enabled: true, point_in_time_recovery_enabled: true, transaction_log_retention_days: 7, backup_retention_settings: [{ retained_backups: 14, retention_unit: 'COUNT' }] }],
       user_labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });

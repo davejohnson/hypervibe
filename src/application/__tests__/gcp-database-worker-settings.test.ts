@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { reviewHostWorkerSettings } from '../gcp-database-worker-settings.js';
+import { reviewHostWorkerSettings, workerSettingsFields } from '../gcp-database-worker-settings.js';
 
 const scope = { projectId: 'owner-project', region: 'us-central1', instanceName: 'owned-instance', environmentId: 'owner-id' };
 const retained = { name: 'log_connections', value: 'on' };
@@ -49,5 +49,14 @@ describe('approval for on-demand queries on an existing Cloud SQL host', () => {
     loosened.resource_changes[0].change.before.settings[0].connector_enforcement = 'REQUIRED';
     loosened.resource_changes[0].change.after.settings[0].connector_enforcement = 'NOT_REQUIRED';
     expect(reviewHostWorkerSettings(loosened, scope, desired)).toBe(false);
+  });
+  it('reads the translated plan of that older host as worker settings plus the tightening, and still sees an unrelated change', () => {
+    const worker = ['google_sql_database_instance.settings.0.data_api_access', 'google_sql_database_instance.settings.0.database_flags.0.value'];
+    // The translator names the setting twice: as a changed field and as an access change on the resource.
+    const enforcement = ['google_sql_database_instance.settings.0.connector_enforcement', 'google_sql_database_instance.db.settings.0.connector_enforcement'];
+    expect(workerSettingsFields(worker)).toEqual({ unrelated: false, refusesDirectConnections: false });
+    expect(workerSettingsFields([...worker, ...enforcement])).toEqual({ unrelated: false, refusesDirectConnections: true });
+    expect(workerSettingsFields([...worker, 'google_sql_database_instance.settings.0.tier']).unrelated).toBe(true);
+    expect(workerSettingsFields([...worker, 'google_sql_database_instance.db.settings.0.ip_configuration.0.ipv4_enabled']).unrelated).toBe(true);
   });
 });

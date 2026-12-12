@@ -4,7 +4,7 @@ import { ABSENT, ADDED, CHANGED, EXISTING, UNREAD, accessClassOf, accessFields }
 export { accessClasses, notResourceTypes, storedAccess, type AccessClass } from '../../../domain/plan/access-review.js';
 
 /** Labels that widen who can reach or read something. Creating a resource in one of these states needs approval. */
-const open = new Set(['internet ingress enabled', 'public database address enabled', 'anyone on the internet', 'any authenticated Google identity',
+const open = new Set(['internet ingress enabled', 'public database address enabled', 'direct database connections permitted', 'anyone on the internet', 'any authenticated Google identity',
   'anonymous blob reads permitted at container level', 'anonymous blob reads and listing permitted at container level',
   'container settings may allow anonymous reads', 'public access prevention inherited', 'bucket safeguard disabled',
   'public database network enabled', 'anyone on the internet may call this address']);

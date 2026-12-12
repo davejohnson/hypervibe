@@ -8,7 +8,7 @@ import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
 import { planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
-import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
+import { hostWorkerSettings, reviewHostWorkerSettings, workerSettingsFields } from './gcp-database-worker-settings.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
 import { applyHostLogins, hostLoginActionId } from './gcp-database-host-logins.js';
 import { applyDatabaseHostAccess, verifyDatabaseHostAccess } from './gcp-database-host-access.js';
@@ -1912,12 +1912,12 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     return { blocked: ['A worker in a dependent environment needs the Data API and IAM authentication. Keep database.allowWorkerQueries enabled on its host.'] };
   }
   if (workerSettings?.changed) {
-    const unrelated = databaseAction?.diff?.some(entry => !/^google_sql_database_instance\.settings\.0\.(data_api_access|database_flags)(\.|$)/.test(entry.field));
+    const { unrelated, refusesDirectConnections } = workerSettingsFields((databaseAction?.diff ?? []).map(entry => entry.field));
     if (!databaseAction || databaseAction.type !== 'update' || unrelated || serviceActions.some(action => action !== databaseAction && action.type !== 'noop')) {
       return { blocked: ['Review the database host worker settings on their own. Resolve other infrastructure differences before enabling the Data API.'] };
     }
     databaseAction.requiresConfirm = true;
-    databaseAction.reason = `Enable the Cloud SQL Data API and IAM database authentication on ${instanceName} for workers in dependent environments. Google may restart the instance, briefly interrupting its applications.`;
+    databaseAction.reason = `Enable the Cloud SQL Data API and IAM database authentication on ${instanceName} for workers in dependent environments.${refusesDirectConnections ? ' The host also starts refusing direct database connections, so only Google\'s connector can reach it.' : ''} Google may restart the instance, briefly interrupting its applications.`;
   }
   const placedActions = placed?.actions ?? [];
   for (const action of placedActions) {

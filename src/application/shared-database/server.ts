@@ -107,8 +107,9 @@ export function sharedServerConfiguration(params: { scope: SharedServerScope; in
             name: instanceName, project: scope.gcpProjectId, region: scope.region,
             database_version: `POSTGRES_${params.majorVersion ?? unrecordedCloudSqlMajor}`,
             deletion_protection: params.protect !== false,
-            // Backup policy and edition are preserved once set, as for an environment's own instance.
-            lifecycle: [{ ignore_changes: ['settings[0].backup_configuration', 'settings[0].edition'] }],
+            // Backup policy and edition are preserved once set, as for an environment's own instance. So is connector
+            // enforcement: the reviewed protect, upgrade and removal steps on an existing server change nothing else.
+            lifecycle: [{ ignore_changes: ['settings[0].backup_configuration', 'settings[0].edition', 'settings[0].connector_enforcement'] }],
             settings: [{
               deletion_protection_enabled: params.protect !== false,
               edition: 'ENTERPRISE',
@@ -116,6 +117,7 @@ export function sharedServerConfiguration(params: { scope: SharedServerScope; in
               availability_type: 'ZONAL',
               ip_configuration: [{ ipv4_enabled: true }],
               // As for an environment's own instance: the public address accepts Google's connector and nothing else.
+              // Set when the server is created; see ignore_changes above for one that already exists.
               connector_enforcement: 'REQUIRED',
               backup_configuration: [{ enabled: true, point_in_time_recovery_enabled: true, transaction_log_retention_days: TRANSACTION_LOG_DAYS,
                 backup_retention_settings: [{ retained_backups: RETAINED_BACKUPS, retention_unit: 'COUNT' }] }],

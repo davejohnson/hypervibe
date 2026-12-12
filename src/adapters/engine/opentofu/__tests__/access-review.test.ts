@@ -39,6 +39,7 @@ describe('the first time something is opened counts as an access change', () => 
     ['azurerm_container_app', { ingress: [{ external_enabled: true }] }, 'internet ingress enabled'],
     ['google_storage_bucket_iam_member', { member: 'allUsers', role: 'roles/storage.objectViewer' }, 'anyone on the internet'],
     ['aws_rds_cluster_instance', { publicly_accessible: true }, 'public database address enabled'],
+    ['google_sql_database_instance', { settings: [{ connector_enforcement: 'NOT_REQUIRED' }] }, 'direct database connections permitted'],
     ['aws_lambda_function_url', { authorization_type: 'NONE' }, 'anyone on the internet may call this address'],
   ] as const)('asks before creating %s in its open form', (type, after, label) => {
     const result = review({ type, actions: ['create'], after });
