@@ -14,6 +14,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
 import { applyProjectCareDefaults } from '../domain/spec/project-care.js';
+import { planDomainRedirects, redirectReviewStep } from '../application/domain-redirects.js';
 import { projectDefaultBranch } from '../application/project-care-defaults.js';
 import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
@@ -895,7 +896,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           intent, deleteFinalSnapshot].some(value => value !== undefined)) {
           return invalidCall('A Cloudflare hostname redirect review takes only project, environment and scope.');
         }
-        const { planDomainRedirects } = await import('../application/domain-redirects.js');
         const planned = await planDomainRedirects(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
           environmentName: routingEnvironment });
         if ('blocked' in planned) return commandError('VALIDATION', planned.blocked!);
@@ -1024,13 +1024,16 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
-        const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
+        const domains = planned.customDomains ?? (planned.customDomain ? [planned.customDomain] : []);
+        const waiting = domains.filter(item => item.status === 'pending').map(item => item.name);
         const cloudflareDrift = scope !== 'teardown' && selected
           ? await observeCloudflareWebDomainDrift({
             environmentSpec: selected,
             environment: ctx.repos.environments.findByProjectAndName(project.id, environmentName),
           })
           : { warnings: [] as string[], checks: [] };
+        const redirects = scope === 'teardown' ? undefined : redirectReviewStep(plannerParams, domains);
+        const review = !pending.length && !waiting.length ? redirects : undefined;
         const engineWarnings = [
           ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
             ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
@@ -1039,9 +1042,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(scope !== 'teardown' && selected?.email.forwarding
             ? ['Review Cloudflare Email Routing with hv_plan scope="email-routing".']
             : []),
-          ...(scope !== 'teardown' && selected?.domainRedirects?.length
-            ? ['Review Cloudflare hostname redirects with hv_plan scope="domain-redirects".']
-            : []),
+          ...(redirects && !review ? [redirects.hint] : []),
         ];
         const engineResolutions = (
           engineWarnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
@@ -1067,17 +1068,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           unchanged: planned.actions.length - pending.length,
           ...(planned.customDomain && { customDomain: planned.customDomain }),
           ...(planned.customDomains && { customDomains: planned.customDomains }),
+          ...review?.details,
           confirmActions: planned.confirmActions,
         }, {
           warnings: engineWarnings,
+          agentInstruction: review?.agentInstruction,
           ...(engineResolutions ? { resolutions: engineResolutions } : {}),
           hint: waiting.length && !pending.length
             ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
-            : pending.length === 0 ? 'No infrastructure changes are needed.'
+            : pending.length === 0 ? review?.hint ?? 'No infrastructure changes are needed.'
             : planned.confirmActions.length
               ? `Review the changes with the user, then hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}.`
               : 'Review the changes, then hv_apply with planId.',
-          next: waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply'],
+          next: review?.next ?? (waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply']),
         });
       }
       if (scope === 'retained-cleanup' || scope === 'backups') {

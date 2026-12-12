@@ -6,6 +6,7 @@ import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { GCP_REVIEWED_ACCESS, LAUNCH_ACCESS_IDS, launchEnvironment } from '../application/launch.js';
 import { commandError, commandSuccess, wrapCommandHandler, noSpec } from '../application/results.js';
+import { redirectReviewStep } from '../application/domain-redirects.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectField, envField } from './schemas.js';
 
@@ -153,15 +154,19 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             next: result.next ?? ['hv_spec', 'hv_launch'],
           });
         case 'live': {
-          const waiting = (result.domains ?? (result.domain ? [result.domain] : [])).filter(item => item.status === 'certificate_pending');
+          const domains = result.domains ?? (result.domain ? [result.domain] : []);
+          const waiting = domains.filter(item => item.status === 'certificate_pending');
           const live = result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.';
-          return commandSuccess(result, {
+          const review = waiting.length ? undefined : redirectReviewStep({ project, spec: specResult.spec, environmentName }, domains);
+          return commandSuccess({ ...result, ...review?.details }, {
             ...(result.ciWorkflow?.filesToCommit?.length ? { warnings: [
               ...(result.ciWorkflow.deployNotice ? [result.ciWorkflow.deployNotice] : []),
               `Commit and push ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch} so teammates can use this release workflow for rollback.`,
             ] } : {}),
-            hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : live,
-            next: waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs'],
+            hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.`
+              : review ? `${live} ${review.hint}` : live,
+            agentInstruction: review?.agentInstruction,
+            next: review?.next ?? (waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs']),
           });
         }
       }
