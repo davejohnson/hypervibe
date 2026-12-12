@@ -224,12 +224,12 @@ describe('Cloudflare domain redirects OpenTofu configuration', () => {
 
     // Tampered preserved rule is rejected.
     const alteredPreserved = structuredClone(validPlan);
-    (alteredPreserved.resource_changes[1]!.change.after.rules[0] as Record<string, unknown>).expression = '(http.host eq "evil.com")';
+    (alteredPreserved.resource_changes[1]!.change.after.rules![0] as Record<string, unknown>).expression = '(http.host eq "evil.com")';
     expect(reviewDomainRedirectsPlan(alteredPreserved, intent).ok).toBe(false);
 
     // Tampered managed rule target is rejected.
     const alteredManaged = structuredClone(validPlan);
-    (alteredManaged.resource_changes[1]!.change.after.rules[1] as { action_parameters: { from_value: { status_code: number } } })
+    (alteredManaged.resource_changes[1]!.change.after.rules![1] as { action_parameters: { from_value: { status_code: number } } })
       .action_parameters.from_value.status_code = 302;
     expect(reviewDomainRedirectsPlan(alteredManaged, intent).ok).toBe(false);
 

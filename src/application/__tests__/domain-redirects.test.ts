@@ -60,13 +60,30 @@ function createProjectWithCloudflare() {
   return { project, env };
 }
 
+function makeDnsRecord(overrides: Partial<CloudflareDnsRecord> & Pick<CloudflareDnsRecord, 'id' | 'type' | 'name' | 'content' | 'proxied'>): CloudflareDnsRecord {
+  return {
+    zone_id: zoneId,
+    proxiable: true,
+    ttl: 1,
+    created_on: '2026-01-01T00:00:00Z',
+    modified_on: '2026-01-01T00:00:00Z',
+    ...overrides,
+  };
+}
+
 function mockCloudflare(options: {
   dnsRecords?: CloudflareDnsRecord[];
   ruleset?: DynamicRedirectRulesetObservation;
 } = {}) {
-  vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue(
-    { id: zoneId, name: 'usebillforge.com', status: 'active', accountId }
-  );
+  vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
+    id: zoneId,
+    name: 'usebillforge.com',
+    status: 'active',
+    paused: false,
+    type: 'full',
+    name_servers: ['ns1.cloudflare.com', 'ns2.cloudflare.com'],
+    account: { id: accountId, name: 'Test' },
+  });
   vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue(options.dnsRecords ?? []);
   vi.spyOn(CloudflareAdapter.prototype, 'getDynamicRedirectRuleset').mockResolvedValue(
     options.ruleset ?? { status: 'absent' }
@@ -256,7 +273,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
       },
     });
     mockCloudflare({
-      dnsRecords: [{ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true, ttl: 1 }],
+      dnsRecords: [makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true })],
       ruleset: {
         status: 'present',
         ruleset: {
@@ -285,7 +302,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
   it('blocks with an actionable pre-filled Cloudflare token URL when Single Redirect permission is missing (403)', async () => {
     const { project } = createProjectWithCloudflare();
     const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com' }]);
-    mockCloudflare({ ruleset: { status: 'forbidden', statusCode: 403, message: 'Authentication error' } });
+    mockCloudflare({ ruleset: { status: 'forbidden', message: 'Authentication error' } });
     mockOpenTofu({});
 
     const planned = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
@@ -302,7 +319,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
     mockOpenTofu({});
 
     mockCloudflare({
-      dnsRecords: [{ id: 'existing-dns', type: 'CNAME', name: 'www.usebillforge.com', content: 'old.host.example', proxied: false, ttl: 1 }],
+      dnsRecords: [makeDnsRecord({ id: 'existing-dns', type: 'CNAME', name: 'www.usebillforge.com', content: 'old.host.example', proxied: false })],
     });
     const dnsBlocked = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
     expect('blocked' in dnsBlocked).toBe(true);
@@ -415,7 +432,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
     const specWithoutRedirects = makeSpec(undefined);
     const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
     mockCloudflare({
-      dnsRecords: [{ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true, ttl: 1 }],
+      dnsRecords: [makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true })],
       ruleset: {
         status: 'present',
         ruleset: {
