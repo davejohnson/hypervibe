@@ -151,13 +151,15 @@ describe('hv_launch on AWS and Azure', () => {
     resolveAwsEngineContext.mockResolvedValue({ blocked: 'no access' });
     connectAws.mockResolvedValueOnce({ status: 'needs_approval', setupPreviewId, accountId: '123456789012', region: 'us-east-1',
       signedInAs: 'operator', changes: [], message: access });
-    const spec = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({ spec: { environments: { dev: environment('aws') } },
+    const dev = environment('aws', { hosting: { provider: 'aws', region: 'us-east-1', allowedRegions: ['us-east-1'] } });
+    const spec = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({ spec: { environments: { dev } },
       revision: 1, source: { kind: 'local' } } as never);
     try {
       const commands = new CommandRegistry();
       registerHvLaunchTools(commands, Object.assign({}, ctx, { resolveProjectOrThrow: () => project }));
       const reply = await commands.execute('hv_launch', { project: 'demo', env: 'dev' });
       expect(reply.data).toMatchObject({ status: 'needs_access', access, grants: { setupPreviewId } });
+      expect(reply.warnings).toContainEqual(expect.stringMatching(/dev.*us-east-1.*Parameter Store/));
       expect(reply.hint).toContain(setupPreviewId);
       for (const instruction of [reply.hint, reply.agentInstruction?.message]) {
         expect(instruction).toContain('data.access');

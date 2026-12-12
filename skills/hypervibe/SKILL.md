@@ -595,6 +595,9 @@ describe that gap rather than claiming a proven live path.
   known, let `hv_spec` use its local time zone hint or the cloud default.
   Keep existing placements. Only set `hosting.allowedRegions` for an actual
   restriction. Never ask the person to pick a region code.
+  If every copy must stay in an area, check the data residency warnings
+  before setup, importing secrets or deploying. Stop and explain any
+  out-of-area or unverified copy. Never widen the allowed list to proceed.
 - Read each result's `agentInstruction` as facts and limits, then decide. It
   says what is safe without the person (`continue`: the next call only reads,
   or its changes get their own review) and what is not (`ask_user`,

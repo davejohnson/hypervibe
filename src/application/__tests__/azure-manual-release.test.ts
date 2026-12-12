@@ -2,7 +2,7 @@ import { declareAppDatabases } from './app-database-default.fixture.js';
 import { retainLocalEngineState, switchedProductionCheckout } from './production-archive.fixture.js';
 import { applyInfrastructureEngine, releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -153,6 +153,17 @@ it.each([true, false])('only retains a legacy Blob region mismatch on an existin
   const issue = expect.stringMatching(/images.*canadaeast.*northeurope/);
   expect((await f.plan('noop', 'create')).result).toMatchObject({ blocked: [issue] });
   expect((await f.plan('noop', 'noop')).result).toMatchObject({ warnings: expect.arrayContaining([issue]) });
+});
+
+it('includes setup placement in the saved Azure review for a restricted app', async () => {
+  const f = fixture();
+  f.spec.environments.testing!.hosting.allowedRegions = ['northeurope'];
+  const { result } = await f.plan();
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  const saved = f.ctx.repos.runs.findById(result.planRunId)?.plan;
+  expect(saved).toMatchObject({ warnings: expect.arrayContaining([expect.stringMatching(/Azure setup.*northeurope.*Key Vault/)]) });
+  const report = f.ctx.repos.runs.planReport(result.planRunId)!;
+  expect(readFileSync(report.htmlPath, 'utf8')).toContain('Azure setup is in northeurope');
 });
 
 it('does not apply a saved Azure plan after the default region changes', async () => {

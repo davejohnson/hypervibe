@@ -270,6 +270,28 @@ describe('engine hv_plan command boundaries', () => {
     expect(f.scoped).not.toHaveBeenCalled();
   });
 
+  it('reports the recorded state store only for the selected environment without exposing its identity or changing the plan', async () => {
+    const f = fixture('cloudrun');
+    const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+    const bucket = 'hv-state-' + 'a'.repeat(24);
+    const binding = { version: 1, repository: 'example/app', stage: 'active', project: f.project.id, environment: env.id,
+      store: { provider: 'gcp', project: 'cloud-project', bucket, region: 'us-east1' },
+      partitions: [{ environmentId: env.id, partition: 'environment' }] };
+    const spec = projectSpecSchema.parse({ ...f.spec, environments: { staging: { ...f.spec.environments.staging,
+      hosting: { provider: 'cloudrun', region: 'europe-west1', allowedRegions: ['europe-west1'] },
+      database: { provider: 'cloudsql', automatedBackups: true } } } });
+    new ProjectSpecRepository().insert(f.project.id, 2, spec);
+    for (const owner of [env.id, f.project.id]) {
+      f.ctx.repos.environments.update(env.id, { platformBindings: { projectState: { ...binding, environment: owner,
+        partitions: [{ environmentId: owner, partition: 'environment' }] } } });
+      const result = await f.commands.execute('hv_plan', { project: f.project.name, env: env.name, scope: 'backups' });
+      expect(result).toMatchObject({ ok: true, data: { mode: 'observation' } });
+      expect(result.warnings).toContainEqual(expect.stringContaining('backup location is unverified'));
+      expect(result.warnings?.some(w => w.includes('state store is in us-east1, outside europe-west1'))).toBe(owner === env.id);
+      expect(JSON.stringify(result.warnings)).not.toContain(bucket);
+    }
+  });
+
   it('rejects legacy backups.mode reviews without creating a mutation plan', async () => {
     const f = fixture('aws');
     const environment = f.spec.environments.staging!;

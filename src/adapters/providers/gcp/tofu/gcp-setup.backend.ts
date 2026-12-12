@@ -4,7 +4,7 @@ import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBa
 import { gcpEngineBackend } from './gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from './gcp-project.backend.js';
 import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
-  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, environmentBudgetRole, getCloudPrepareProfile, type GcpBootstrapAddon } from '../../../../domain/services/cloud-prepare.js';
+  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, GOOGLE_BUILD_SOURCE_LOCATION, environmentBudgetRole, getCloudPrepareProfile, type GcpBootstrapAddon } from '../../../../domain/services/cloud-prepare.js';
 
 export {
   composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
@@ -134,7 +134,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
     }, `${member} ${role} on ${account}`);
   }
   if (input.buildSourceBucket) {
-    add('google_storage_bucket', 'build_source', { project, name: input.buildSourceBucket.name, location: 'US',
+    add('google_storage_bucket', 'build_source', { project, name: input.buildSourceBucket.name, location: GOOGLE_BUILD_SOURCE_LOCATION,
       uniform_bucket_level_access: true, public_access_prevention: 'enforced', force_destroy: false,
       labels: { 'managed-by': 'hypervibe' }, lifecycle: { prevent_destroy: true },
       lifecycle_rule: [{ action: { type: 'Delete' }, condition: { age: input.buildSourceBucket.expiresAfterDays } }],

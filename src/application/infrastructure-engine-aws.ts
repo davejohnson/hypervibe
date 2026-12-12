@@ -19,6 +19,7 @@ import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
 import { reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
@@ -957,6 +958,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const actions = [...aliasReview.actions, ...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...built.forgetDomains, ...laterLoginActions];
   const warnings = [
     `AWS region ${context.connection.region}.`,
+    ...residencyWarnings(spec, environmentName, context.environment),
     ...placement.warnings,
     ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
