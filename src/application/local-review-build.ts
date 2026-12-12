@@ -4,14 +4,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
+let startupBuild: string | undefined;
 
 /**
- * Names the build currently on disk: where it is installed and when each file was last built.
- * Computed fresh so a long-lived MCP process sees an in-place rebuild instead of fighting a
- * newly spawned review daemon running the updated build. Each running daemon freezes its own
- * startup build once in `startLocalReviewServer`.
+ * Computes the build hash currently on disk without caching: where Hypervibe is
+ * installed and when each file was last built.
  */
-export function localReviewBuild(root = defaultRoot): string {
+export function currentDiskReviewBuild(root = defaultRoot): string {
   const hash = createHash('sha256').update(root);
   const walk = (dir: string) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -25,4 +24,13 @@ export function localReviewBuild(root = defaultRoot): string {
   };
   walk(root);
   return hash.digest('hex').slice(0, 32);
+}
+
+/**
+ * Names the code this process loaded when it started. Cached for the process
+ * lifetime so the review daemon and calling process stay on the same build;
+ * compare with `currentDiskReviewBuild()` to detect an in-place rebuild.
+ */
+export function localReviewBuild(): string {
+  return startupBuild ??= currentDiskReviewBuild();
 }
