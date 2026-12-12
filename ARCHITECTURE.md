@@ -206,6 +206,11 @@ engine and provider versions, relevant state revision and exact external actions
 The human summary must cover the complete mutation set, including replacement,
 deletion and costs; a friendly summary cannot authorize hidden engine actions.
 
+Resolve the cloud once per operation. Review and apply read the same saved
+target. Hosting, DNS and an app-wide database can have different owners, even
+when their plans are filed under one environment. Each provider verifies its
+live identity and resource against the selected target.
+
 Apply the reviewed artifact, never silently generate and execute a new plan after
 approval. Reject stale inputs, conflicting state or a different dependency set.
 Do not downgrade an unsupported plan shape to an apparently safe summary.

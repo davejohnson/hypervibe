@@ -53,7 +53,8 @@ import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import type { EngineApplyOutcome, ReviewedEngineApply } from './cloud-engines.js';
+import { ConvergeExecutor, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -137,11 +138,6 @@ export interface AwsEngineContext {
   legacyNames: boolean;
   parameterPath: string;
   credentials: { accessKeyId: string; secretAccessKey: string; sessionToken: string };
-}
-
-export function isAwsEngineEnvironment(spec: ProjectSpec, environmentName: string): boolean {
-  const environment = spec.environments[environmentName];
-  return environment?.hosting.provider === 'aws';
 }
 
 export function awsBinding(environment: Environment): AwsEngineBinding {
@@ -977,21 +973,16 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   return built.domainReviews.length ? { ...result, domainObservations: built.domainObservations } : result;
 }
 
-export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: {
-  project: Project; spec: ProjectSpec; specRevision: number; planId: string; confirmActions: string[];
-}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult } | { kind: 'blocked'; reason: string }> {
+export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: ReviewedEngineApply): Promise<EngineApplyOutcome> {
   const executor = new ConvergeExecutor();
-  const loaded = executor.loadPlan(params.planId);
-  if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const document = loaded.document as PlanRunDocument & { engine?: { databaseAliasImports?: string[]; domainReviews?: AwsDomainReview[]; domainReview?: AwsDomainReview; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
+  const document = params.document as PlanRunDocument & { engine: { teardown?: boolean; databaseAliasImports?: string[]; domainReviews?: AwsDomainReview[]; domainReview?: AwsDomainReview; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws: { accountId: string; region: string; prefix: string } } };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
-  const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
+  const teardown = reviewed.teardown === true;
   const snapshotOnly = teardown && !params.spec.environments[environmentName];
-  if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
   const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec, undefined, { teardown });
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
-  if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
+  if (reviewed.state.environmentId !== context.environment.id || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
     || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
     || reviewed.aws.accountId !== context.connection.accountId
     || reviewed.aws.region !== context.connection.region || reviewed.aws.prefix !== context.prefix) {

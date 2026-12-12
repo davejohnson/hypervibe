@@ -10,6 +10,8 @@ import { registerCoreTools } from '../../tools/core.tools.js';
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
 import { recordEnginePlan } from '../engine-shared.js';
+import { cloudEngines } from '../cloud-engines.js';
+import { engineSecretStore } from '../engine-secrets.js';
 import * as engine from '../infrastructure-engine.js';
 import * as awsEngine from '../infrastructure-engine-aws.js';
 
@@ -27,7 +29,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'aws' | 'cloudrun' | 'railway') {
+function fixture(provider: 'aws' | 'cloudrun' | 'azure' | 'railway') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'engine-plan-routing', defaultPlatform: provider });
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
@@ -41,6 +43,84 @@ function fixture(provider: 'aws' | 'cloudrun' | 'railway') {
   const scoped = vi.spyOn(PlanService.prototype, 'plan').mockResolvedValue({ error: 'SCOPED_PLANNER_REACHED' } as never);
   return { ctx, project, spec, commands, infrastructure, teardown, scoped };
 }
+
+describe('saved cloud ownership at hv_apply', () => {
+  const google = { gcpProjectId: 'reviewed-project', region: 'us-central1' };
+  const aws = { aws: { accountId: '123456789012', region: 'us-east-1', prefix: 'app' } };
+  const azure = { azure: { subscriptionId: 'subscription', resourceGroup: 'app', prefix: 'app' } };
+
+  async function dispatch(hosting: Parameters<typeof fixture>[0], target: Record<string, unknown>) {
+    const { ctx, project, commands } = fixture(hosting);
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    const state = { projectId: project.id, environmentId: env.id, partition: 'environment',
+      provider: target.gcpProjectId ? 'gcp' : target.aws ? 'aws' : 'azure' };
+    const actions = target.serverRemoval ? [{ id: 'shared-database:unprotect-server', type: 'update', requiresConfirm: true,
+      verified: true, reason: 'Review removal protection.', resource: { kind: 'database', name: 'shared', provider: 'gcp' },
+      metadata: { operation: 'gcpSharedDatabase', step: 'unprotect-server' } }]
+      : [{ id: 'dns:site', type: 'noop', verified: true, reason: 'DNS already matches.',
+          resource: { kind: 'domain', name: 'app.example.com', provider: 'cloudflare' } }];
+    const plan = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: env.name, specRevision: 1,
+      observedFingerprint: null, actions, warnings: [], engine: { planId: 'saved', state, ...target },
+    } });
+    ctx.repos.runs.updateStatus(plan.id, 'succeeded');
+    const reached: string[] = [];
+    for (const cloud of cloudEngines) vi.spyOn(cloud, 'apply').mockImplementation(async () => {
+      reached.push(cloud.id);
+      return { kind: 'blocked', reason: 'Stopped before cloud access.' };
+    });
+    const result = await commands.execute('hv_apply', { project: project.name, planId: plan.id, confirmActions: target.serverRemoval ? [actions[0]!.id] : [] });
+    expect(fetch).not.toHaveBeenCalled();
+    return { reached, result, displayed: ctx.repos.runs.planCloudTarget(plan.id)?.provider };
+  }
+
+  it.each([
+    ['cloudrun', google, 'gcp'], ['aws', aws, 'aws'], ['azure', azure, 'azure'],
+    // The environment is just where the app-wide database review is filed.
+    ['aws', { ...google, serverRemoval: true, state: undefined }, 'gcp'],
+  ] as const)('uses the reviewed %s target for %s', async (host, target, provider) => {
+    const { reached, displayed } = await dispatch(host, target);
+    expect({ reached, displayed }).toEqual({ reached: [provider], displayed: provider });
+  });
+
+  it.each([
+    ['aws', {}], ['aws', { ...aws, ...azure }], ['cloudrun', { ...google, aws: {} }],
+    ['aws', { ...aws, state: { provider: 'gcp' } }], ['aws', { accountId: aws.aws.accountId }],
+    ['aws', { accountId: aws.aws.accountId, aws: { region: 'us-east-1', prefix: 'app' } }],
+    ['azure', { subscriptionId: azure.azure.subscriptionId, azure: { resourceGroup: 'app', prefix: 'app' } }],
+    ['azure', { azure: { ...azure.azure, prefix: ' ' } }], ['aws', { aws: { ...aws.aws, region: 5 } }],
+    ['aws', { aws: { accountId: aws.aws.accountId } }], ['cloudrun', { gcpProjectId: google.gcpProjectId }],
+    ['azure', aws], ['aws', google], ['cloudrun', azure], ['aws', { ...aws, state: undefined }],
+    ['azure', { ...azure, state: { provider: 'azure', projectId: 'another', environmentId: 'previous', partition: 'environment' } }],
+  ] as const)('blocks missing or conflicting ownership before calling a cloud for %s %s', async (host, target) => {
+    const { reached, result } = await dispatch(host, target);
+    expect(reached).toEqual([]);
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringContaining('hv_plan') }] } } });
+  });
+
+  it.each([['azure', {}], ['aws', google]] as const)('rejects conflicting project store targets (%s, %s)', async (provider, extra) => {
+    const { ctx, project, commands } = fixture('aws');
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    const plan = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'project-engine-state', environmentName: env.name, specRevision: 1, observedFingerprint: null,
+      actions: [{ id: 'project-state:transfer', type: 'update', verified: true, requiresConfirm: true, reason: 'Transfer storage.',
+        resource: { kind: 'storage', name: 'store', provider } }],
+      engine: { ...extra, projectManagement: { step: 'transfer', configuration: 'config', repository: 'example/site',
+        sources: [], bindingDigest: 'digest', label: 'store' } },
+    } });
+    ctx.repos.runs.updateStatus(plan.id, 'succeeded');
+    expect(ctx.repos.runs.planCloudTarget(plan.id)).toBeUndefined();
+    const result = await commands.execute('hv_apply', { project: project.name, planId: plan.id, confirmActions: ['project-state:transfer'] });
+    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringContaining('cloud target') }] } } });
+  });
+
+  it('does not open a Google secret store for an unmanaged environment', async () => {
+    const { ctx, project, spec } = fixture('railway');
+    const stores = cloudEngines.map(cloud => vi.spyOn(cloud, 'secretStore').mockResolvedValue({ blocked: 'reached' }));
+    expect(await engineSecretStore(ctx, project, spec, 'staging')).toHaveProperty('blocked');
+    for (const store of stores) expect(store).not.toHaveBeenCalled();
+  });
+});
 
 // Contracts: GCP selects its engine automatically (ARCHITECTURE.md); AWS teardown
 // includes optional final-snapshot deletion, including after spec removal

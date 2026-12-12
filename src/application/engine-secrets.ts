@@ -60,8 +60,10 @@ export function withRuntimeInspection<T extends EngineSecretStore>(store: T, nat
 export type SecretStoreBlocked = { blocked: string; nextCall?: SafeNextCall };
 
 export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked> {
-  const { cloudEngineFor, gcpEngine } = await import('./cloud-engines.js');
-  const store = await (cloudEngineFor(spec, environmentName) ?? gcpEngine).secretStore(ctx, project, spec, environmentName);
+  const { cloudEngineFor } = await import('./cloud-engines.js');
+  const engine = cloudEngineFor(spec, environmentName);
+  if (!engine) return { blocked: `No cloud secret store is configured for ${environmentName}. Check its hosting provider with hv_spec.` };
+  const store = await engine.secretStore(ctx, project, spec, environmentName);
   if ('blocked' in store) return store;
   const aliases = databaseEnvAliasKeys(spec.environments[environmentName]!);
   const conflict = (keys: string[]) => {

@@ -44,7 +44,8 @@ import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import { ConvergeExecutor, type ActionResult, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import type { EngineApplyOutcome, ReviewedEngineApply } from './cloud-engines.js';
+import { ConvergeExecutor, type ActionResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
@@ -80,11 +81,6 @@ export const AZURE_DATABASE_DROP_OPERATION = 'azureDatabaseDrop';
 export const AZURE_TEARDOWN_CLEANUP_OPERATION = 'azureTeardownCleanup';
 export const AZURE_SCHEDULED_TEARDOWN_OPERATION = 'azureScheduledTeardown';
 export const AZURE_FAILED_ENVIRONMENT_OPERATION = 'azureFailedAppEnvironment';
-
-export function isAzureEngineEnvironment(spec: ProjectSpec, environmentName: string): boolean {
-  const environment = spec.environments[environmentName];
-  return environment?.hosting.provider === 'azure';
-}
 
 export interface AzureEngineBinding {
   domain?: AzureDomainBinding;
@@ -1276,17 +1272,12 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
   }
 }
 
-export async function applyAzureInfrastructureEngine(ctx: CommandContext, params: {
-  project: Project; spec: ProjectSpec; specRevision: number; planId: string; confirmActions: string[];
-}, deps: AzureApplyDependencies = {}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult } | { kind: 'blocked'; reason: string }> {
+export async function applyAzureInfrastructureEngine(ctx: CommandContext, params: ReviewedEngineApply, deps: AzureApplyDependencies = {}): Promise<EngineApplyOutcome> {
   const executor = new ConvergeExecutor();
-  const loaded = executor.loadPlan(params.planId);
-  if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  type Reviewed = { databaseAliasImports?: string[]; azureDomain?: AzureDomainReview; initialImage?: string | null; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure?: { subscriptionId: string; resourceGroup: string; prefix: string } };
-  const document = loaded.document as PlanRunDocument & { engine?: Reviewed };
+  type Reviewed = { databaseAliasImports?: string[]; azureDomain?: AzureDomainReview; initialImage?: string | null; teardown?: boolean; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; azure: { subscriptionId: string; resourceGroup: string; prefix: string } };
+  const document = params.document as PlanRunDocument & { engine: Reviewed };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
-  if (!reviewed?.azure || !isAzureEngineEnvironment(params.spec, environmentName)) return { kind: 'blocked', reason: 'This plan is not an Azure engine plan. Re-run hv_plan.' };
   const bindings = azureProjectBindings(ctx, params.project.id);
   const blocked = azureOwnershipProblems(params.spec, environmentName, bindings);
   if (blocked.length) return { kind: 'blocked', reason: blocked.join(' ') };
@@ -1297,7 +1288,7 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   }
   const context = await resolveAzureInfrastructureContext(ctx, params.project, environmentName);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
-  if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState)) || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
+  if (reviewed.state.environmentId !== context.environment.id || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState)) || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
     || reviewed.azure.subscriptionId !== context.connection.subscriptionId || reviewed.azure.resourceGroup !== context.connection.resourceGroup || reviewed.azure.prefix !== context.prefix) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different Azure subscription, resource group or environment. Re-run hv_plan.' };
   }

@@ -12,7 +12,7 @@ import { resourceName } from '../../domain/services/resource-names.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
-import { applyGcpInfrastructureEngine, resolveEngineContext } from '../infrastructure-engine.js';
+import { applyInfrastructureEngine, resolveEngineContext } from '../infrastructure-engine.js';
 import { launchEnvironment } from '../launch.js';
 
 let directory: string;
@@ -70,7 +70,7 @@ function fixture(type: 'noop' | 'create' = 'create', options?: { bindings: Recor
     state: engineStatePaths({ provider: 'gcp', projectId: project.id, environmentId: environment.id, partition: 'environment' }),
     context: (selected?: string) => resolveEngineContext(ctx, project, specFor(selected), environment.name),
     launch: () => launchEnvironment(ctx, { project, spec: specFor(production), environmentName: environment.name, specRevision: 1 }),
-    apply: (confirmActions: string[]) => applyGcpInfrastructureEngine(ctx, { project, spec: specFor(production), specRevision: 1, planId: run.id, confirmActions }),
+    apply: (confirmActions: string[]) => applyInfrastructureEngine(ctx, { project, spec: specFor(production), specRevision: 1, planId: run.id, confirmActions }),
     read: () => ctx.repos.environments.findById(environment.id)!.platformBindings,
     retry: () => resolveEngineContext(ctx, project, specFor(staging), environment.name),
     bindElsewhere: () => ctx.repos.environments.updatePlatformBindings(environment.id, { provider: 'cloudrun', projectId: staging, region, environmentId: region }),
