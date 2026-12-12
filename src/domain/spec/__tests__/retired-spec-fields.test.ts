@@ -8,7 +8,6 @@ import { ProjectRepository } from '../../../adapters/db/repositories/project.rep
 import { EnvironmentRepository } from '../../../adapters/db/repositories/environment.repository.js';
 import { readRepoSpecFile } from '../repo-spec-file.js';
 import { SpecStore } from '../spec.store.js';
-import { projectSpecSchema } from '../spec.schema.js';
 import { environmentDeploymentContractHash } from '../../services/deployment-contract.service.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -131,15 +130,19 @@ function rawInsertSpec(
 }
 
 describe('curated retired spec field tolerance', () => {
-  it('scopes legacy rotation advice to Google Cloud', () => {
-    const result = projectSpecSchema.safeParse({
-      version: 1, project: 'legacy-rotation', secrets: { APP_KEY: { principal: 'owner', environments: ['staging'], credential: {} } },
-      environments: { staging: { hosting: { provider: 'aws' }, services: { web: {} },
-        database: { provider: 'rds', engine: 'postgres', credentialAliases: ['OLD_KEY'] } } },
-    });
-    const messages = result.error?.issues.map(issue => issue.message) ?? [];
-    for (const field of ['secrets.*.credential', 'database.credentialAliases']) {
-      expect(messages.find(message => message.includes(field))).toMatch(/Google Cloud.{0,100}(rotate|rotation|passwordGeneration)/);
+  it.each(['cloudrun', 'aws', 'azure'])('keeps an older %s app readable and rejects new rotation settings', provider => {
+    const project = new ProjectRepository().create({ name: 'old-secret-settings', defaultPlatform: 'railway' });
+    rawInsertSpec(project.id, 1, { version: 1, project: project.name, environments: { staging: {
+      hosting: { provider }, services: { web: {} }, secretRotation: { everyDays: 30 }, database: { engine: 'postgres', passwordGeneration: 4 },
+    } } });
+    const store = new SpecStore();
+    const current = store.get(project)!.spec.environments.staging!;
+    expect(current).not.toHaveProperty('secretRotation');
+    expect(current.database).not.toHaveProperty('passwordGeneration');
+    const revised = store.merge(project, { environments: { staging: { services: { web: { healthCheckPath: '/ready' } } } } });
+    expect(revised.spec.environments.staging!.services.web!.healthCheckPath).toBe('/ready');
+    for (const patch of [{ secretRotation: { everyDays: 30 } }, { database: { passwordGeneration: 5 } }]) {
+      expect(() => store.merge(project, { environments: { staging: patch } })).toThrow(/rotation|passwordGeneration/i);
     }
   });
 

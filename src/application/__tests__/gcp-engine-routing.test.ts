@@ -13,7 +13,6 @@ import { PlanService } from '../../domain/plan/plan.service.js';
 import * as engine from '../infrastructure-engine.js';
 import * as bootstrap from '../../domain/services/gcp-bootstrap.service.js';
 import { launchEnvironment } from '../launch.js';
-import { secretAges } from '../secret-rotation.js';
 import { executePlanApply } from '../apply-plan.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
 import { firstProviderSpecValidationFailure } from '../../domain/services/provider-spec-validation.js';
@@ -262,6 +261,15 @@ describe('GCP engine public routing', () => {
     expect(adapter).not.toHaveBeenCalled();
   });
 
+  it('reads Google workload status without opening the engine to inspect secret versions', async () => {
+    const f = fixture('cloudrun');
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
+    const credentials = vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({ blocked: 'No secret access.' });
+    expect(await f.commands.execute('hv_status', { project: f.project.name, env: 'staging' })).toMatchObject({ ok: true });
+    expect(credentials).not.toHaveBeenCalled();
+  });
+
   it('uses engine status for a saved GCP spec without an engine flag', async () => {
     const f = fixture('cloudrun');
     new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
@@ -271,13 +279,5 @@ describe('GCP engine public routing', () => {
     expect(result).toMatchObject({ ok: false, error: { message: 'ENGINE_STATUS_REACHED' } });
   });
 
-  it('uses the engine secret boundary for a saved GCP spec without an engine flag', async () => {
-    const f = fixture('cloudrun');
-    const context = vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({ blocked: 'ENGINE_SECRET_CONTEXT_REACHED' });
-    const result = await secretAges(f.ctx, f.project, f.spec, 'staging');
-    expect(context).toHaveBeenCalledOnce();
-    expect(result).toEqual({ blocked: 'ENGINE_SECRET_CONTEXT_REACHED' });
-    expect(fetch).not.toHaveBeenCalled();
-  });
 
 });

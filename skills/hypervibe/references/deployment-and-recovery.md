@@ -495,13 +495,13 @@ or administrative SQL login does not verify application credentials, deployment
 provenance or operation. This exception authorizes no SQL mutations, credential
 rotation, deployment or other infrastructure changes.
 
-For Google Cloud, rotate database passwords by incrementing
-`database.passwordGeneration` in `hv_spec` and reviewing the plan, or use
-`hv_secrets action="rotate"`. Secret age checks also support Google Cloud.
-On AWS and Azure, these controls leave existing database passwords in place.
-Changing an initialization variable alone also leaves an existing password in place.
-Production diagnosis does not authorize
-rotation, deployment, new access paths, session termination or data changes.
+Hypervibe has paused runtime secret age reports and managed password rotation
+on Google Cloud, AWS and Azure. Earlier specs may contain `secretRotation` or
+`database.passwordGeneration`. Hypervibe ignores those fields on upgrade.
+Existing credentials stay in place. For an interrupted change, keep the old
+credential available and use `hv_plan` to review any pending database or
+workload updates. Verify the app with `hv_health` before retiring a key at
+its issuer. A saved review that starts a password rotation requires a new plan.
 
 ## Operational tasks and recovery
 

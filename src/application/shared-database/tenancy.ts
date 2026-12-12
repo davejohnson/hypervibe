@@ -19,7 +19,7 @@ import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, se
  * file decides when each of its calls is allowed and what gets recorded.
  */
 export const SHARED_DATABASE_OPERATION = 'gcpSharedDatabase';
-export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'rotate' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'upgrade-server';
+export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'upgrade-server';
 export type SharedDatabaseRecord = NonNullable<GcpDatabaseBinding['database']>;
 
 /** Everything a step needs, saved on its reviewed action. None of it is secret. */
@@ -258,6 +258,9 @@ const recordOf = (context: StepContext, identity: TenantIdentity, state: { activ
 
 async function applyTenantStep(context: StepContext): Promise<ActionResult> {
   const { metadata, cloud, scope } = context;
+  if (!['allocate', 'connections', 'retire', 'release'].includes(metadata.step)) {
+    return { success: false, status: 'blocked', message: 'This database step is no longer available. Run hv_plan again.' };
+  }
   const identity = tenantFor(context.environment, context.binding);
   if (metadata.tenantId !== identity.tenantId || metadata.databaseName !== identity.names.database) {
     return { success: false, status: 'blocked', message: 'The database this plan was reviewed for is not this environment\'s. Run hv_plan again.' };
@@ -329,13 +332,6 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
       await ensureTenant(tenants, { ...identity, connectionLimit: limit, allocate: false });
       context.record(recordOf(context, identity, { activeLogin: current.login! }));
       return { success: true, message: `${name}'s database on the app's shared database server now accepts up to ${limit} connections.` };
-    }
-    if (metadata.step === 'rotate') {
-      if (current.retirePending || current.generation >= (metadata.generation ?? 1)) throw blocked(`${name}'s database password was already changed since this plan. Run hv_plan again.`);
-      const next = otherLogin(identity.names, current.login!);
-      await issueCredential(context, server, tenants, identity, next, current.login);
-      context.record(recordOf(context, identity, { activeLogin: next }));
-      return { success: true, message: `A new password for ${name}'s database is published on its second login. The app keeps running on its current login until its services move to the new secret version.` };
     }
     // retire: switch the previous login off, but only if what was reviewed is still true right now.
     if (!current.retirePending || !current.latestVersion) throw blocked(`${name}'s database has no previous login waiting to be switched off. Run hv_plan again.`);

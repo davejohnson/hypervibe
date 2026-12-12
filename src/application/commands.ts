@@ -98,8 +98,7 @@ export interface CommandRegistrar {
 
 // Access metadata (including MCP readOnlyHint) applies to the entire command.
 // hv_runs can write local HTML reports.
-// hv_secrets is write-capable because collect/rotate change secrets; inventory
-// and ages remain read-only operations within that mixed command.
+// hv_secrets can collect outside keys as well as read secret inventory.
 const READ_ONLY_COMMANDS = new Set([
   'hv_review_wait',
   'hv_status',

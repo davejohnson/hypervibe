@@ -88,6 +88,7 @@ describe('server tool surface', () => {
       expect(instructions).toContain('complete query string');
       expect(instructions).toContain('action="describe"');
       expect(instructions).toContain('hypervibe://guidance');
+      expect(instructions).toContain('Always name the service selected');
       const resources = await client.listResources();
       expect(resources.resources).toContainEqual(expect.objectContaining({ uri: 'hypervibe://guidance' }));
       const guidance = await client.readResource({ uri: 'hypervibe://guidance' });
@@ -105,6 +106,7 @@ describe('server tool surface', () => {
     try {
       const { HYPERVIBE_SERVER_INSTRUCTIONS } = await import('../../server.js');
       expect(client.getInstructions()).toBe(HYPERVIBE_SERVER_INSTRUCTIONS);
+      expect(client.getInstructions()).toContain('Always name the service selected');
       expect(client.getInstructions()!.length).toBeGreaterThan(4096);
     } finally {
       await client.close();

@@ -17,6 +17,7 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 }
 
 const RETIRED_ENVIRONMENT_FIELDS = [
+  'secretRotation',
   'runtimeObservation',
   'inboundTestEmail',
   'messaging',
@@ -24,6 +25,7 @@ const RETIRED_ENVIRONMENT_FIELDS = [
 ] as const;
 
 const RETIRED_DATABASE_FIELDS = [
+  'passwordGeneration',
   'credentialAliases',
   'freshInitialization',
 ] as const;

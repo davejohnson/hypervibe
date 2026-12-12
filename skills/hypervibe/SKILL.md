@@ -145,6 +145,12 @@ such keys in the spec's `secrets` (ownership not `hypervibe`); never ask for
 their values in chat. `hv_secrets action="collect" env=<env>` opens the same page
 for any missing key, on GCP or AWS. Call `hv_launch` again after `pending`.
 
+For masked hosting settings, pass the exact environment to `hv_secrets`.
+Use the service the user named. Otherwise omit `service` so Hypervibe selects
+the only deployed service or the unique web service. If several remain,
+ask the user which listed service to check and wait for their answer.
+Name the selected service and environment in every update, result or error.
+
 For a declared website reCAPTCHA key, use the private Google issuer flow.
 Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
 with `hv_plan scope="recaptcha-install"`. The approved private read returns the
@@ -448,7 +454,6 @@ API in the same environment the agent can record:
   "domain": "example.com",
   "domainService": "website",
   "domains": [
-    { "domain": "www.example.com" },
     { "domain": "api.example.com", "service": "backend" }
   ]
 }
@@ -464,6 +469,18 @@ one `hv_spec` update, keeping the other routes, and continue. Pending DNS
 changes for multiple hostnames are batched into one reviewed plan while still
 verifying each hostname separately. Ask the user for access or a choice only
 when discovery needs it.
+
+For a public root such as `example.com` with Cloudflare DNS, leave `www`
+out of the serving hostnames unless the owner wants it to serve a site.
+Hypervibe defaults to a permanent redirect from `www.example.com` to
+`https://example.com` at Cloudflare, keeping the path and query. Leave the
+app alone. Once the root serves HTTPS, follow the suggested
+`hv_plan scope="domain-redirects"` for the same project and environment.
+Show the exact DNS and redirect changes and obtain approval before `hv_apply`.
+Recheck the plan and verify the public redirect before saying both names work.
+If www already carries traffic, explain the conflict and ask before changing it.
+An explicit `domainRedirects` list replaces the default. Use `[]` to opt out
+and review removal in that same scope if a redirect was already applied.
 
 AWS uses CloudFront in front of the existing public web service. The estimate
 includes requests and data transfer. A zone apex on AWS requires Route 53 or

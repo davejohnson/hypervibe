@@ -113,6 +113,11 @@ separate databases and credentials; separate apps and clients stay isolated.
 
 ## 4. Present the proposal in plain language
 
+On Google Cloud, AWS or Azure with a public root domain managed through
+Cloudflare DNS, plan for Cloudflare to redirect www to the root by default.
+Keep the app unchanged. Explain the separate redirect approval once the
+root serves HTTPS. Respect existing www routes and explicit redirect lists.
+
 Before calling `hv_spec` or `hv_plan` for a meaningful setup or change, give the
 owner a compact, upbeat plain-language summary calibrated to their appetite for
 detail:

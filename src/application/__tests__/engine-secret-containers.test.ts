@@ -7,7 +7,6 @@ import { createCommandContext } from '../context.js';
 import { observeSecret, writeSecretVersion, planInfrastructureEngine, recordSecretVersionMetadata } from '../infrastructure-engine.js';
 import * as infrastructure from '../infrastructure-engine.js';
 import * as launch from '../launch.js';
-import { secretAges } from '../secret-rotation.js';
 import * as hosting from '../../domain/services/hosting-env.service.js';
 import { migrateEnvironment } from '../migrate.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
@@ -303,9 +302,6 @@ describe('engine-owned Secret Manager containers', () => {
     } });
     expect(await infrastructure.applyInfrastructureEngine(ctx, { ...params, planId: previous.id, confirmActions: [] }))
       .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('hv_plan') });
-    const inventory = await secretAges(ctx, project, updated, environment.name);
-    if ('blocked' in inventory) throw new Error(inventory.blocked);
-    expect(inventory.secrets.map(entry => entry.key)).not.toContain('JOB_DB_URL');
     const first = await planInfrastructureEngine(ctx, params);
     if ('blocked' in first) throw new Error(first.blocked.join(' '));
     const files = enginePlan.mock.calls[0]![0].configuration.files as Record<string, any>;

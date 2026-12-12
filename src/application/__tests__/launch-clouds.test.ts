@@ -92,6 +92,42 @@ describe('hv_launch on AWS and Azure', () => {
     expect(gcpBootstrap).not.toHaveBeenCalled();
   });
 
+  it('continues to a separate www plan only when the canonical site is serving', async () => {
+    const { registerHvLaunchTools } = await import('../../tools/hv-launch.tools.js');
+    const { CommandRegistry } = await import('../commands.js');
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const site = environment('aws', { domain: 'example.org',
+      dns: { provider: 'cloudflare', zone: { id: 'zone', accountId: 'owner', name: 'example.org' } } });
+    const saved = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({
+      spec: { environments: { shop: site } }, revision: 1, source: { kind: 'local' },
+    } as never);
+    resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
+    const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue('current');
+    const dnsCheck = vi.spyOn(dnsAccess, 'resolveDnsConnection').mockResolvedValue({} as never);
+    const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine');
+    const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [
+      { service: 'web', status: 'released', message: 'verified', url: 'https://service.example.org' },
+    ] } as never);
+    try {
+      const commands = new CommandRegistry();
+      registerHvLaunchTools(commands, Object.assign({}, ctx, { resolveProjectOrThrow: () => project }));
+      for (const status of ['pending', 'serving']) {
+        planner.mockResolvedValue({ actions: [], customDomains: [{ name: 'example.org', status }] } as never);
+        const reply = await commands.execute('hv_launch', { project: 'demo', env: 'shop' });
+        expect(reply.data).toMatchObject({ status: 'live' });
+        if (status === 'pending') {
+          expect(reply.data).not.toHaveProperty('suggestedCall');
+          expect(reply.hint).toContain('pending');
+        } else {
+          expect(reply.data).toMatchObject({ suggestedCall: { command: 'hv_plan',
+            input: { project: 'demo', env: 'shop', scope: 'domain-redirects' } } });
+          expect(reply.agentInstruction?.action).toBe('continue');
+          expect(reply.hint).toContain('www.example.org');
+        }
+      }
+    } finally { saved.mockRestore(); access.mockRestore(); dnsCheck.mockRestore(); planner.mockRestore(); release.mockRestore(); }
+  });
+
   it('shows the role authority and setup cost in the registered AWS launch approval', async () => {
     const { registerHvLaunchTools } = await import('../../tools/hv-launch.tools.js');
     const { CommandRegistry } = await import('../commands.js');

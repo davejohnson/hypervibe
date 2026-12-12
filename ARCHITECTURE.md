@@ -231,7 +231,7 @@ workflow dispatch or engine run is not a verified deployment.
 - Persist uncertain writes and operation identities before retry. Re-observe exact
   targets; do not replay, recreate or compensate from a guess.
 - Lock the affected environment and engine state for mutations. Coordinate deploy,
-  rollback, secret rotation and data operations with the same ownership boundary;
+  rollback, secret updates and data operations with the same ownership boundary;
   overlapping operations must not invalidate each other's reviewed inputs.
 - Failed, pending, blocked or confirmation-required stages stop dependent work
   unless an explicit bounded continuation applies. Read-only diagnosis does not

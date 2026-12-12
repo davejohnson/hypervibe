@@ -376,50 +376,52 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     expect(changes(await plan(both(), 'staging'))).toEqual([]);
   });
 
-  it('rotates staging in two steps, switching the old login off only when every service runs the new version at that moment', async () => {
-    const rotated = specFor({ production: {}, staging: { passwordGeneration: 2 } });
-    const rotate = await plan(rotated, 'staging');
-    expect(changes(rotate)).toEqual(['update shared-database:rotate']);
-    expect((await apply(rotate)).success).toBe(true);
-    expect(urls('staging')).toHaveLength(2);
-    expect(await reach(urls('staging')[0]!)).toBe(record('staging')!.databaseName);
-    expect(await reach(urls('staging')[1]!)).toBe(record('staging')!.databaseName);
+  it('finishes an interrupted login change from an earlier release once every service uses the new version', async () => {
+    const current = specFor({ production: {}, staging: {} });
+    const secret = google.secrets.get('hv-staging-database-url')!;
+    // Stored by an earlier run without an acknowledgement or matching version receipt.
+    secret.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
+    const repair = await plan(current, 'staging');
+    expect(changes(repair)).toEqual(['update shared-database:allocate']);
+    expect((await apply(repair)).success).toBe(true);
+    const repairedVersion = String(secret.versions.length);
+    expect(await reach(secret.versions[0]!)).toBe(record('staging')!.databaseName);
+    expect(await reach(secret.versions.at(-1)!)).toBe(record('staging')!.databaseName);
 
     // Staging's service is still on the first version.
     ctx.repos.environments.updatePlatformBindings(environments.staging!.id, { services: { web: { serviceId: 'web-staging' } } });
     google.services.set('web-staging', '1');
-    expect(changes(await plan(rotated, 'staging'))).toEqual([]);
-    google.services.set('web-staging', '2');
-    const retire = await plan(rotated, 'staging');
+    expect(changes(await plan(current, 'staging'))).toEqual([]);
+    google.services.set('web-staging', repairedVersion);
+    const retire = await plan(current, 'staging');
     expect(changes(retire)).toEqual(['update shared-database:retire']);
     // Rolled back between review and apply: the old login stays on.
     google.services.set('web-staging', '1');
     expect((await apply(retire)).success).toBe(false);
     expect(await reach(urls('staging')[0]!)).toBe(record('staging')!.databaseName);
-    google.services.set('web-staging', '2');
-    expect((await apply(await plan(rotated, 'staging'))).success).toBe(true);
+    google.services.set('web-staging', repairedVersion);
+    expect((await apply(await plan(current, 'staging'))).success).toBe(true);
     expect(['28P01', '28000']).toContain(await reach(urls('staging')[0]!));
-    expect(await reach(urls('staging')[1]!)).toBe(record('staging')!.databaseName);
+    expect(await reach(urls('staging').at(-1)!)).toBe(record('staging')!.databaseName);
     expect(record('staging')!.activeLogin).toBe(`${record('staging')!.databaseName}_b`);
-    expect(changes(await plan(rotated, 'staging'))).toEqual([]);
+    expect(changes(await plan(current, 'staging'))).toEqual([]);
     // Production's login, secret and record were never touched.
     expect(urls('production')).toHaveLength(1);
     expect(await reach(urls('production')[0]!)).toBe(record('production')!.databaseName);
-    expect(changes(await plan(rotated, 'production'))).toEqual([]);
+    expect(changes(await plan(current, 'production'))).toEqual([]);
   });
 
   it('recovers through the planner when Google stored a secret version and the answer was lost', async () => {
-    const serving = urls('staging')[1]!;
-    const rotated = specFor({ production: {}, staging: { passwordGeneration: 3 } });
+    const serving = urls('staging').at(-1)!;
+    const current = specFor({ production: {}, staging: {} });
+    const stored = google.secrets.get('hv-staging-database-url')!;
+    stored.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
     google.loseNextAnswer = true;
-    expect((await apply(await plan(rotated, 'staging'))).success).toBe(false);
-    expect(urls('staging')).toHaveLength(3);
-    // Nothing is known about the second version; the first still works and is what services run.
-    const recover = await plan(rotated, 'staging');
+    expect((await apply(await plan(current, 'staging'))).success).toBe(false);
+    const recover = await plan(current, 'staging');
     expect(changes(recover)).toEqual(['update shared-database:allocate']);
     expect((await apply(recover)).success).toBe(true);
-    expect(urls('staging')).toHaveLength(4);
-    expect(await reach(urls('staging')[3]!)).toBe(record('staging')!.databaseName);
+    expect(await reach(urls('staging').at(-1)!)).toBe(record('staging')!.databaseName);
     expect(await reach(serving)).toBe(record('staging')!.databaseName);
     expect(await reach(urls('production')[0]!)).toBe(record('production')!.databaseName);
   });
@@ -427,7 +429,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
   it('tearing staging down removes its database and secret after confirmation, and leaves production and the server', async () => {
     google.services.delete('web-staging');
     const stagingDatabase = record('staging')!.databaseName!;
-    const teardown = await plan(specFor({ production: {}, staging: { passwordGeneration: 2 } }), 'staging', true);
+    const teardown = await plan(specFor({ production: {}, staging: {} }), 'staging', true);
     expect(changes(teardown)).toEqual(['destroy secret-container:hv-staging-database-url', 'destroy shared-database:release', 'destroy cleanup:leftovers']);
     expect(teardown.confirmActions).toEqual(expect.arrayContaining(['shared-database:release', 'cleanup:leftovers']));
     expect(teardown.warnings.join(' ')).toMatch(/The server and the other environments' databases on it stay/);
@@ -440,7 +442,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     // Without confirmation nothing is deleted.
     expect((await apply(teardown, [])).success).toBe(false);
     expect(await databases()).toContain(stagingDatabase);
-    const result = await apply(await plan(specFor({ production: {}, staging: { passwordGeneration: 2 } }), 'staging', true));
+    const result = await apply(await plan(specFor({ production: {}, staging: {} }), 'staging', true));
     expect(result.success).toBe(true);
     expect(await databases()).toEqual([record('production')!.databaseName]);
     expect((await local.boot.query('SELECT 1 FROM pg_roles WHERE rolname LIKE $1', [`${stagingDatabase}%`])).rows).toEqual([]);

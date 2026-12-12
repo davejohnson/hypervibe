@@ -1,4 +1,3 @@
-import type { readGcpSecretAges, rotateGcpSecrets } from './secret-rotation.js';
 import type { DailyBucketArchive } from '../domain/services/daily-bucket-backup.service.js';
 import type { writeEngineCiWorkflow } from './engine-ci-workflow.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
@@ -96,8 +95,6 @@ export interface CloudEngine {
    * create, and create it once approved. `input` carries the person's answers.
    */
   connect?(params: { project: Project; spec?: ProjectSpec; input: Record<string, unknown> }): Promise<EngineConnectStep>;
-  readSecretAges?: typeof readGcpSecretAges;
-  rotateSecrets?: typeof rotateGcpSecrets;
   costReview(environment: EnvironmentSpec, environmentName: string, spec?: ProjectSpec): EnvironmentCostReview;
   planSpend?(ctx: CommandContext, params: EnginePlanParams): Promise<SpendPlanResult>;
   applySpend?(ctx: CommandContext, params: SpendApplyParams, review: SpendReview): ReturnType<typeof executeSpendPlan>;
@@ -151,8 +148,6 @@ export interface CloudEngine {
 // neighbours, and most commands touch one cloud.
 const gcp: CloudEngine = {
   prepareRollback: async (ctx, params) => (await import('./infrastructure-engine.js')).prepareGcpRollback(ctx, params),
-  readSecretAges: async (...args) => (await import('./secret-rotation.js')).readGcpSecretAges(...args),
-  rotateSecrets: async (...args) => (await import('./secret-rotation.js')).rotateGcpSecrets(...args),
   costReview: gcpCostReview,
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),

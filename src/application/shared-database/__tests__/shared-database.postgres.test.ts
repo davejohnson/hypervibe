@@ -474,19 +474,24 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
 
   it('reports "run again", not damage, when another apply replaced the administrator password first', async () => {
     google.refuseAdministratorOnce = true;
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 2 }));
-    const results = await applyAll(staging, rotate);
+    const reviewed = await planned(planFor(staging, { ...shared, connections: 9 }));
+    const results = await applyAll(staging, reviewed);
     expect(results[0]).toMatchObject({ success: false, status: 'pending' });
     expect(results[0]!.message).toMatch(/Another change to the app's shared database server is in progress.*run the same command again/);
     expect(google.connectionSecrets.get(secretIdOf(staging))!.versions).toHaveLength(1);
   });
 
-  it('rotates staging\'s password in two steps without touching production\'s login', async () => {
+  it('finishes an interrupted credential change without touching the other environment', async () => {
     const productionUrl = latestUrl(production);
     const before = latestUrl(staging);
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 2 }));
-    expect(rotate.actions.map((action) => action.id)).toEqual(['shared-database:rotate']);
-    expect((await applyAll(staging, rotate)).map((result) => result.success)).toEqual([true]);
+    const secret = google.connectionSecrets.get(secretIdOf(staging))!;
+    // The previous release stored a version and stopped before recording its identity.
+    secret.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
+    secret.unrecorded = true;
+    const repair = await planned(planFor(staging, shared));
+    expect(repair.actions.map(action => action.id)).toEqual(['shared-database:allocate']);
+    expect((await applyAll(staging, repair)).map(result => result.success)).toEqual([true]);
+    const repairedVersion = String(secret.versions.length);
     const after = latestUrl(staging);
     expect(after).not.toBe(before);
     // Both of staging's logins work until its services have moved.
@@ -495,21 +500,21 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(record(staging).activeLogin).toBe(`${record(staging).databaseName}_b`);
 
     running = ['1'];
-    expect((await planned(planFor(staging, { ...shared, passwordGeneration: 2 }))).actions).toEqual([]);
-    running = ['2', '2'];
-    const retire = await planned(planFor(staging, { ...shared, passwordGeneration: 2 }));
+    expect((await planned(planFor(staging, shared))).actions).toEqual([]);
+    running = [repairedVersion, repairedVersion];
+    const retire = await planned(planFor(staging, shared));
     expect(retire.actions.map((action) => action.id)).toEqual(['shared-database:retire']);
     // Between review and apply a job is found still on the old version: the old login is left on.
-    running = ['2', '1'];
+    running = [repairedVersion, '1'];
     const early = await applyAll(staging, retire);
     expect(early[0]).toMatchObject({ success: false, status: 'blocked' });
     expect(early[0]!.message).toMatch(/Not every service and job of staging uses the new database password yet/);
     expect(await reach(before)).toBe(record(staging).databaseName);
-    running = ['2', '2'];
+    running = [repairedVersion, repairedVersion];
     expect((await applyAll(staging, retire)).map((result) => result.success)).toEqual([true]);
     expect(DENIED).toContain(await reach(before));
     expect(await reach(after)).toBe(record(staging).databaseName);
-    expect((await planned(planFor(staging, { ...shared, passwordGeneration: 2 }))).actions).toEqual([]);
+    expect((await planned(planFor(staging, shared))).actions).toEqual([]);
     // Production never noticed.
     expect(latestUrl(production)).toBe(productionUrl);
     expect(await reach(productionUrl)).toBe(record(production).databaseName);
@@ -518,12 +523,15 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
 
   it('recovers when Google stored a new secret version and Hypervibe never heard back', async () => {
     const serving = latestUrl(staging);
+    const prior = google.connectionSecrets.get(secretIdOf(staging))!;
+    prior.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
+    prior.unrecorded = true;
     google.nextPublish = 'lost';
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 3 }));
-    expect((await applyAll(staging, rotate))[0]).toMatchObject({ success: false, status: 'pending' });
+    const attempt = await planned(planFor(staging, shared));
+    expect((await applyAll(staging, attempt))[0]).toMatchObject({ success: false, status: 'pending' });
     // The services still run the version before the lost one, and it still works.
     expect(await reach(serving)).toBe(record(staging).databaseName);
-    const recover = await planned(planFor(staging, { ...shared, passwordGeneration: 3 }));
+    const recover = await planned(planFor(staging, shared));
     expect(recover.actions.map((action) => [action.id, action.type])).toEqual([['shared-database:allocate', 'update']]);
     expect(recover.connection!.wireServices).toBe(false);
     expect((await applyAll(staging, recover)).map((result) => result.success)).toEqual([true]);
@@ -532,11 +540,11 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(await databases()).toHaveLength(2);
     // The login the services were on is switched off only after they have all moved.
     running = [String(google.connectionSecrets.get(secretIdOf(staging))!.versions.length)];
-    const retire = await planned(planFor(staging, { ...shared, passwordGeneration: 3 }));
+    const retire = await planned(planFor(staging, shared));
     expect(retire.actions.map((action) => action.id)).toEqual(['shared-database:retire']);
     expect((await applyAll(staging, retire)).map((result) => result.success)).toEqual([true]);
     expect(DENIED).toContain(await reach(serving));
-    expect((await planned(planFor(staging, { ...shared, passwordGeneration: 3 }))).actions).toEqual([]);
+    expect((await planned(planFor(staging, shared))).actions).toEqual([]);
     expect(await reach(latestUrl(production))).toBe(record(production).databaseName);
   });
 
@@ -564,11 +572,15 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
   });
 
   it('publishes a login only to the environment\'s own secret, whatever the saved action says', async () => {
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 4 }));
-    const action = rotate.actions[0]!;
+    const id = secretIdOf(staging);
+    const held = google.connectionSecrets.get(id)!;
+    google.connectionSecrets.set(id, { labels: labelsOf(staging), versions: [] });
+    const repair = await planned(planFor(staging, shared));
+    google.connectionSecrets.set(id, held);
+    const action = repair.actions[0]!;
     const before = google.connectionSecrets.get(secretIdOf(production))!.versions.length;
     for (const forged of [{ secretId: secretIdOf(production) }, { labels: labelsOf(production) }, { secretId: secretIdOf(production), labels: labelsOf(production) }]) {
-      const result = await applyOne(staging, { ...action, metadata: { ...action.metadata, ...forged } }, rotate.reviewed);
+      const result = await applyOne(staging, { ...action, metadata: { ...action.metadata, ...forged } }, repair.reviewed);
       expect(result).toMatchObject({ success: false, status: 'blocked' });
       expect(result.message).toMatch(/not this environment's own/);
     }
@@ -638,8 +650,8 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     google.stateNames.set(key, tracked);
     // The step cannot be smuggled into an environment's plan, nor an environment's step into the removal.
     expect(await applyOne(production, removal.action, removal.reviewed)).toMatchObject({ success: false, status: 'blocked' });
-    const allocate = (await planned(planFor(staging, { ...shared, passwordGeneration: 9 }))).actions[0]!;
-    expect(await sharedDatabase.applyServerRemoval({ ...serverRequest, action: allocate, reviewed: removal.reviewed })).toMatchObject({ success: false, status: 'blocked' });
+    const environmentStep = (await planned(planFor(staging, { ...shared, connections: 9 }))).actions[0]!;
+    expect(await sharedDatabase.applyServerRemoval({ ...serverRequest, action: environmentStep, reviewed: removal.reviewed })).toMatchObject({ success: false, status: 'blocked' });
   });
 
   it('tearing down staging deletes only staging\'s database, after confirmation, and never the server', async () => {
