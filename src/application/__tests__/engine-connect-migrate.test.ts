@@ -420,7 +420,7 @@ describe('settings-only migration', () => {
   it('records nothing as imported when the store rejects a value', async () => {
     const f = fixture(async (key) => key === 'STRIPE_KEY' ? 'Parameter Store did not accept STRIPE_KEY (AccessDenied).' : undefined);
     const result = await f.migrate(true);
-    expect(result).toMatchObject({ status: 'blocked', message: 'Parameter Store did not accept STRIPE_KEY (AccessDenied). The import did not finish. Some settings may already be saved. Check the destination before retrying.' });
+    expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining('Parameter Store did not accept STRIPE_KEY (AccessDenied).') });
     expect(f.imported()).toBeUndefined();
   });
 });

@@ -257,7 +257,8 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
   if (settings && 'blocked' in settings) return { status: 'blocked', message: settings.blocked };
   const note = settings && skippedSettingsNote(settings.notCopied).trim();
   if ((settings?.keys ?? alreadyImported)?.length === 0) {
-    if (note) return { status: 'blocked', message: `Review the skipped settings for ${params.to} before continuing with hv_deploy.`, warnings: [note] };
+    if (note) return { status: 'blocked', warnings: [note],
+      message: `No settings were copied. Resolve the skipped settings for ${params.to}, then review the infrastructure with hv_plan. Get approval before hv_apply and use hv_deploy to release.` };
     return { status: 'settings_ready', secretsImported: 0,
       message: `There are no runtime settings to import into ${params.to}. This migration only handles settings. Data and traffic are unchanged.` };
   }
@@ -274,7 +275,7 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
     }
     for (const key of keys) {
       const failure = await store.write(key, values[key]!);
-      if (failure) return { status: 'blocked', message: `${failure} The import did not finish. Some settings may already be saved. Check the destination before retrying.` };
+      if (failure) return { status: 'blocked', message: `${failure} Some settings may already be saved. A retry writes all selected settings again and needs your approval.` };
     }
     ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...engine(), kind: 'opentofu', importedSecrets: keys } });
   }

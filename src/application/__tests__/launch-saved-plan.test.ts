@@ -288,11 +288,13 @@ describe('launch exact saved-plan approval', () => {
     registerHvMigrateTools(f.commands, f.ctx);
     const compare = vi.spyOn(migration, 'migrateEnvironment');
     for (const status of ['verified', 'differs', 'blocked'] as const) {
-      compare.mockResolvedValueOnce(status === 'blocked' ? { status, message: 'Private provider diagnostics' }
+      compare.mockResolvedValueOnce(status === 'blocked' ? { status, message: 'Private provider diagnostics',
+        details: { checked: 0 }, nextCall: { command: 'hv_status', input: { project: f.project.name, env: 'staging' }, doing: 'checking the destination' } }
         : { status, target: 'staging', storage: [], message: 'Compared data',
           database: { tables: 2, rows: '10', match: status === 'verified', differences: ['private-table-name'] } });
       const result = await f.commands.execute('hv_migrate', { project: f.project.name, from: 'source', to: 'staging', gcpProjectId: 'example-project', verifyOnly: true });
       const data = (result.data ?? result.error?.details) as { resultRunId: string; reviewUrl: string };
+      if (status === 'blocked') expect(data).toMatchObject({ checked: 0, suggestedCall: { command: 'hv_status' }, resultRunId: expect.any(String) });
       expect(data.reviewUrl).toBe(reviewService.localReviewUrl(base, data.resultRunId));
       const artifact = new LocalReviewCatalog(directory).get(data.resultRunId)!;
       expect(artifact.kind).toBe('result');

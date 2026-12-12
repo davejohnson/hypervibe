@@ -109,14 +109,17 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
           return commandSuccess(result, ask('Ask the user to finish the connect page in their browser, then call again.'));
         case 'pending':
           return commandSuccess(result, { hint: (result.planId ? `Continue hv_migrate with planId ${JSON.stringify(result.planId)} and the same approved confirmActions ${JSON.stringify(result.confirmActions ?? [])}.` : 'Some steps are still settling. Call hv_migrate again shortly.') + continueCutover, warnings, next: ['hv_migrate'] });
-        case 'blocked':
-          if (result.nextCall) return commandError('VALIDATION', result.message, { warnings, ...continueWith(result.nextCall) });
+        case 'blocked': {
+          const step = result.nextCall && continueWith(result.nextCall);
+          const { details } = result;
           return commandError('VALIDATION', result.message, {
-            details: resultRunId ? { ...(result.details && typeof result.details === 'object' && !Array.isArray(result.details)
-              ? result.details : result.details === undefined ? {} : { checks: result.details }), resultRunId } : result.details,
-            warnings,
-            next: result.next ?? ['hv_migrate', 'hv_spec'],
+            warnings, next: result.next ?? ['hv_migrate', 'hv_spec'], ...step,
+            details: resultRunId || step?.details ? {
+              ...(details && typeof details === 'object' && !Array.isArray(details) ? details : details === undefined ? {} : { checks: details }),
+              ...(resultRunId && { resultRunId }), ...step?.details,
+            } : details,
           });
+        }
         default:
           return commandSuccess(result, { warnings, next: ['hv_migrate'] });
       }

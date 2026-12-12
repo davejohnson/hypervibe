@@ -119,6 +119,7 @@ describe('hv_migrate empty selections', () => {
     const result = await f.run({ importSecrets: true });
     expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('Access denied') },
       agentInstruction: { action: 'stop_and_report' } });
+    expect(result.error?.message).toMatch(/retry.*writes all/i);
     expect(f.writeAws).toHaveBeenCalledTimes(2);
     expect(f.binding().importedSecrets).toBeUndefined();
     expect(result.next).not.toContain('hv_plan');
@@ -236,7 +237,8 @@ describe('hv_migrate empty selections', () => {
     const result = await f.run();
     if (provider === 'cloudrun') expect(result).toMatchObject({ ok: true, data: { status: 'needs_release_approval' } });
     else {
-      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('hv_deploy') } });
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/hv_plan.*hv_apply.*hv_deploy/) },
+        agentInstruction: { action: 'stop_and_report' } });
       expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();
     }
     const rendered = (result.warnings ?? []).join(' ');
