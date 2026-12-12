@@ -108,8 +108,9 @@ function seedVerifiedConnection(
 }
 
 function railwayWorkflowFixture(targetProject: Project, environmentName: string) {
-  const { targets, migration } = resolveBranchDeployTargets(targetProject);
+  const { targets, migrationFor } = resolveBranchDeployTargets(targetProject);
   const target = targets.find((candidate) => candidate.environmentName === environmentName)!;
+  const migration = migrationFor(target);
   const workflow = buildBranchDeployWorkflow('railway', target, migration);
   return {
     workflow,

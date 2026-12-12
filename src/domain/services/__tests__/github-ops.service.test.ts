@@ -115,7 +115,8 @@ describe('github tools', () => {
         api: { service: 'api', versions: { v1: { path: '/v1', contract: 'api/v1.json' } }, compatibility: { command: 'node check.cjs' } },
       } } });
     new SpecStore().replace(project, spec);
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
+    const migration = migrationFor(targets[0]!);
     expect(targets[0].api).toEqual(spec.environments.staging.api);
     const workflow = buildBranchDeployWorkflow('railway', targets[0], migration);
     const doc = parseDocument(workflow.content); expect(doc.errors).toEqual([]);
@@ -184,7 +185,8 @@ describe('github tools', () => {
       },
     });
     new SpecStore().replace(project, spec);
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
+    const migration = migrationFor(targets[0]!);
     const target = targets[0]!;
     // Owner contract: backup intent and obsolete policy metadata cannot add a
     // release prerequisite. Compare complete generated programs, then execute
@@ -197,7 +199,7 @@ describe('github tools', () => {
     delete unmanaged.environments.staging.backups;
     new SpecStore().replace(project, unmanaged);
     const baseline = resolveBranchDeployTargets(project);
-    expect(workflow).toEqual(buildBranchDeployWorkflow('railway', baseline.targets[0]!, baseline.migration));
+    expect(workflow).toEqual(buildBranchDeployWorkflow('railway', baseline.targets[0]!, baseline.migrationFor(baseline.targets[0]!)));
     for (const file of [{ path: workflow.path, content: workflow.content }, ...(workflow.companionFiles ?? [])]
       .filter((candidate) => /\.ya?ml$/.test(candidate.path))) {
       const document = parseDocument(file.content, { uniqueKeys: true });
@@ -454,7 +456,8 @@ describe('github tools', () => {
       },
     });
 
-    const { targets, migration } = resolveBranchDeployTargets(projectRepo.findById(project.id)!);
+    const { targets, migrationFor } = resolveBranchDeployTargets(projectRepo.findById(project.id)!);
+    const migration = migrationFor(targets[0]!);
     expect(targets).toHaveLength(1);
     expect(targets[0]).toMatchObject({
         environmentName: 'production',

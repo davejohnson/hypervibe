@@ -172,12 +172,14 @@ function seedVerifiedConnections(options: { github?: boolean } = {}): void {
 }
 
 function expectedWorkflow(project: Project) {
-  const { targets, migration } = resolveBranchDeployTargets(project);
+  const { targets, migrationFor } = resolveBranchDeployTargets(project);
+  const migration = migrationFor(targets[0]!);
   return buildBranchDeployWorkflow('railway', targets[0], migration);
 }
 
 function expectedWorkflowInputHash(project: Project): string {
-  const { targets, migration } = resolveBranchDeployTargets(project);
+  const { targets, migrationFor } = resolveBranchDeployTargets(project);
+  const migration = migrationFor(targets[0]!);
   return githubActionsWorkflowInputHash({
     provider: 'railway',
     target: targets[0],
@@ -191,8 +193,9 @@ function reviewedDeployAction(
   publicationOnly: boolean,
   additionalSecretValues: Record<string, string> = {}
 ): PlanAction {
-  const { targets, migration } = resolveBranchDeployTargets(project);
+  const { targets, migrationFor } = resolveBranchDeployTargets(project);
   const target = targets.find((candidate) => candidate.environmentName === 'production')!;
+  const migration = migrationFor(target);
   const workflow = buildBranchDeployWorkflow(
     environmentSpec.hosting.provider,
     target,
@@ -279,8 +282,9 @@ function configureIosRelease(project: Project) {
   });
   connections.updateStatus(appStore.id, 'verified');
 
-  const { targets, migration } = resolveBranchDeployTargets(project);
+  const { targets, migrationFor } = resolveBranchDeployTargets(project);
   const target = targets.find((candidate) => candidate.environmentName === 'production')!;
+  const migration = migrationFor(target);
   const workflow = buildBranchDeployWorkflow('railway', target, migration, ios);
   const files = workflowFiles(workflow);
   return {
@@ -423,6 +427,47 @@ describe('ci-deploy.service', () => {
     vi.restoreAllMocks();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('renders only the selected environment’s migration, regardless of declaration order', async () => {
+    const { project, envRepo, environmentId } = seedProjectWithSpec();
+    envRepo.create({ projectId: project.id, name: 'staging', platformBindings: {
+      provider: 'railway', projectId: 'rail-project', environmentId: 'stage-env', services: { web: { serviceId: 'stage-web' } },
+    } });
+    const compile = (stagingFirst: boolean, productionCommand?: string, stagingCommand = 'npm run stage') => {
+      const production = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC, production: true,
+        migrations: productionCommand ? { mode: 'tool', command: productionCommand } : { mode: 'none' } });
+      const staging = environmentSpecSchema.parse({ ...CI_ENVIRONMENT_SPEC, production: false,
+        migrations: { mode: 'tool', command: stagingCommand } });
+      new SpecStore().replace(project, { version: 1, project: project.name,
+        runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
+        environments: stagingFirst ? { staging, production } : { production, staging } });
+      const contract = resolveManagedWorkflowContract({ project, environmentName: 'production', environmentSpec: production }, 'publish');
+      if (!contract.ok) throw new Error(contract.error);
+      const steps = parse(contract.workflow.content).jobs.deploy.steps as { name?: string; run?: string }[];
+      return { workflow: contract.workflow, commands: steps.filter(step => step.name === 'Run migrations').map(step => step.run),
+        needsDatabase: contract.workflow.requiredSecrets.includes('DATABASE_URL'), program: contract.target.programFingerprint,
+        input: contract.inputHash, content: contract.renderedContentHash };
+    };
+    const disabled = compile(true);
+    expect(disabled).toMatchObject({ commands: [], needsDatabase: false });
+    expect(compile(false, undefined, 'npm run different')).toEqual(disabled);
+    const enabled = compile(true, 'npm run production');
+    expect(enabled).toMatchObject({ commands: ['npm run production'], needsDatabase: true });
+    expect(compile(false, 'npm run production')).toEqual(enabled);
+    expect(enabled.program).not.toEqual(disabled.program);
+
+    // Recreate the old selection on an installation that accepted staging's command for production.
+    seedVerifiedConnections();
+    const wrong = compile(true, 'npm run stage');
+    const previous = wrong.workflow;
+    acceptWorkflow(project, envRepo, environmentId, previous, {
+      binding: { inputHash: wrong.input, contentHash: wrong.content, managedPaths: [previous.path] },
+    });
+    compile(true);
+    const environmentSpec = new SpecStore().get(project)!.spec.environments.production!;
+    const plan = await planGitHubActionsDeploy({ project, environmentName: 'production', environmentSpec, environment: envRepo.findById(environmentId) });
+    expect(plan.action?.metadata?.workflowPublicationRequired).toBe(true);
   });
 
   describe('requiredProviderSecretNamesForGitHubActions', () => {
@@ -589,7 +634,8 @@ describe('ci-deploy.service', () => {
     it('explains the loss of push deployments before approving a regenerated workflow', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
       seedVerifiedConnections();
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
+      const migration = migrationFor(targets[0]!);
       const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
       const previous = buildBranchDeployWorkflow('railway', preview, migration);
       acceptWorkflow(project, envRepo, environmentId, previous, { binding: {
@@ -744,8 +790,9 @@ describe('ci-deploy.service', () => {
         ios: {...IOS_ENVIRONMENT_SPEC.ios, release: {...IOS_ENVIRONMENT_SPEC.ios!.release, trigger: 'manual', promoteFrom: 'staging'}}});
       new SpecStore().replace(project, {version: 1, project: project.name,
         environments: {production: environmentSpec, staging: IOS_ENVIRONMENT_SPEC}});
-      const {targets, migration} = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
       const target = targets.find(value => value.environmentName === 'production')!;
+      const migration = migrationFor(target);
       const workflow = buildBranchDeployWorkflow('railway', target, migration, environmentSpec.ios);
       expect(workflow.companionFiles ?? []).toEqual([]);
       expect(workflow.requiredSecrets).not.toContain('APP_STORE_CONNECT_PRIVATE_KEY');
@@ -833,7 +880,8 @@ describe('ci-deploy.service', () => {
 
     it('recovers the exact installed preview trigger from accepted inputs for an unmarked environment', async () => {
       const { project, envRepo, environmentId } = seedProjectWithSpec();
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
+      const migration = migrationFor(targets[0]!);
       const preview = { ...targets[0]!, kind: 'development' as const, autoDeployOnPush: true };
       const workflow = buildBranchDeployWorkflow('railway', preview, migration);
       const inputHash = githubActionsWorkflowInputHash({ provider: 'railway', target: preview, migration });
@@ -874,8 +922,9 @@ describe('ci-deploy.service', () => {
         .replace('d3c5b62156a19cb15f861b4cf7c6b4aa1df047f742b46db762b71f0e10f2c717', '35bd5be6d7a12a719827ea4f29da93d36233f234faed572e06ce971dfebf0340');
       if (source === 'qa') expect(sha256(acceptedContent)).toBe('1ba68f177e6cc2c2f51531a15336382c24f41b68f3c2f320d5e1b96f8c9a94b2');
       const oldHash = source === 'qa' ? 'c6bd3d0b2d0ec7c7b908f604989c314865b13e72fde88ee6e92c98ad113bb376' : '126979a2a6b86be69ff5095370775a32268dc15917e303b5a91eb91147739b48';
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
       const target = targets.find(target => target.environmentName === 'production')!;
+      const migration = migrationFor(target);
       const workflow = buildBranchDeployWorkflow('railway', target, migration);
       acceptWorkflow(project, envRepo, environmentId, workflow, { acceptedContent,
         binding: { contentHash: sha256(acceptedContent), inputHash: oldHash, managedPaths: [workflow.path] } });
@@ -1017,7 +1066,8 @@ describe('ci-deploy.service', () => {
       new SpecStore().replace(project, {
         version: 1, project: project.name, environments: { production: protectedSpec },
       });
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
+      const migration = migrationFor(targets[0]!);
       const target = { ...targets[0] };
       delete target.providerImageUris;
       delete target.programFingerprint;
@@ -1091,7 +1141,8 @@ describe('ci-deploy.service', () => {
         backups: { mode: 'disabled', reason: 'Disposable data with no managed backup program.' },
       });
       new SpecStore().replace(project, { version: 1, project: project.name, environments: { production: disabled } });
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
+      const migration = migrationFor(targets[0]!);
       const target = { ...targets[0] };
       delete target.providerImageUris; delete target.programFingerprint; delete target.deploymentContractFingerprint;
       // The old resolver recorded this disabled metadata despite emitting no gate.
@@ -1190,7 +1241,8 @@ describe('ci-deploy.service', () => {
 
     it('ignores observed image URI churn in the workflow input contract', () => {
       const { project } = seedProjectWithSpec();
-      const { targets, migration } = resolveBranchDeployTargets(project);
+      const { targets, migrationFor } = resolveBranchDeployTargets(project);
+      const migration = migrationFor(targets[0]!);
       const target = targets[0];
       const hash = (imageUri: string) => githubActionsWorkflowInputHash({
         provider: 'railway',
@@ -2145,7 +2197,7 @@ describe('ci-deploy.service', () => {
       const oldWorkflow = buildBranchDeployWorkflow(
         'railway',
         oldTarget,
-        oldTargets.migration,
+        oldTargets.migrationFor(oldTarget),
         iosEnvironmentSpec.ios
       );
       const oldFiles = workflowFiles(oldWorkflow);
@@ -2158,7 +2210,7 @@ describe('ci-deploy.service', () => {
               inputHash: githubActionsWorkflowInputHash({
                 provider: 'railway',
                 target: oldTarget,
-                migration: oldTargets.migration,
+                migration: oldTargets.migrationFor(oldTarget),
                 ios: iosEnvironmentSpec.ios,
               }),
               ...(bindingKind !== 'legacy'
@@ -2178,7 +2230,8 @@ describe('ci-deploy.service', () => {
         environments: { production: environmentSpec, ...(bindingKind === 'promotion' ? {staging: iosEnvironmentSpec} : {}) },
       });
       const next = resolveBranchDeployTargets(project);
-      const currentWorkflow = buildBranchDeployWorkflow('railway', next.targets.find(value => value.environmentName === 'production')!, next.migration, environmentSpec.ios);
+      const nextTarget = next.targets.find(value => value.environmentName === 'production')!;
+      const currentWorkflow = buildBranchDeployWorkflow('railway', nextTarget, next.migrationFor(nextTarget), environmentSpec.ios);
       const currentFiles = new Map(workflowFiles(currentWorkflow).map((file) => [file.path, file.content]));
       const retiredContent = oldWorkflow.companionFiles![0]!.content;
       vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(
@@ -2745,8 +2798,8 @@ describe('ci-deploy.service', () => {
       }});
     }
     new SpecStore().replace(project, { ...new SpecStore().get(project)!.spec, environments: { production: envSpec, staging: envSpec }});
-    const { targets, migration } = resolveBranchDeployTargets(project);
-    const workflows = targets.map(target => buildBranchDeployWorkflow(provider, target, migration));
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
+    const workflows = targets.map(target => buildBranchDeployWorkflow(provider, target, migrationFor(target)));
     mockVerifiedGitHub();
     vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, file) =>
       workflows.find(workflow => workflow.path === file)?.content ?? null);

@@ -101,13 +101,13 @@ function seedLegacyRailwayApp() {
     platformBindings: structuredClone(FROZEN_BINDINGS.environments.production.platformBindings),
   });
 
-  const { targets, migration } = resolveBranchDeployTargets(project);
+  const { targets, migrationFor } = resolveBranchDeployTargets(project);
   const stagingTarget = targets.find((t) => t.environmentName === 'staging')!;
   const productionTarget = targets.find((t) => t.environmentName === 'production')!;
   // Historical staging workflow was generated with push deploys enabled before `production` was required.
   const legacyStagingTarget = { ...stagingTarget, kind: 'staging' as const, autoDeployOnPush: true };
-  const stagingWorkflow = buildBranchDeployWorkflow('railway', legacyStagingTarget, migration);
-  const productionWorkflow = buildBranchDeployWorkflow('railway', productionTarget, migration);
+  const stagingWorkflow = buildBranchDeployWorkflow('railway', legacyStagingTarget, migrationFor(legacyStagingTarget));
+  const productionWorkflow = buildBranchDeployWorkflow('railway', productionTarget, migrationFor(productionTarget));
 
   const syncedHashes = {
     RAILWAY_API_TOKEN: sha256('railway-token'),
@@ -122,7 +122,7 @@ function seedLegacyRailwayApp() {
       deployBranch: {
         [stagingWorkflow.path]: {
           contentHash: workflowFilesContentHash([{ path: stagingWorkflow.path, content: stagingWorkflow.content }]),
-          inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: legacyStagingTarget, migration }),
+          inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: legacyStagingTarget, migration: migrationFor(legacyStagingTarget) }),
           syncedEnvironmentSecrets: syncedSecrets,
           syncedEnvironmentSecretHashes: syncedHashes,
         },
@@ -135,7 +135,7 @@ function seedLegacyRailwayApp() {
       deployBranch: {
         [productionWorkflow.path]: {
           contentHash: workflowFilesContentHash([{ path: productionWorkflow.path, content: productionWorkflow.content }]),
-          inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: productionTarget, migration }),
+          inputHash: githubActionsWorkflowInputHash({ provider: 'railway', target: productionTarget, migration: migrationFor(productionTarget) }),
           syncedEnvironmentSecrets: syncedSecrets,
           syncedEnvironmentSecretHashes: syncedHashes,
         },
