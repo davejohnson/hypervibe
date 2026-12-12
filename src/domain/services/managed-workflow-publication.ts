@@ -42,7 +42,8 @@ export async function publishManagedWorkflow(params: {
       const newestFirst = [...pulls].sort((a, b) => b.number - a.number);
       const pull = newestFirst.at(0);
       if (pull) {
-        if (ref && ref.object.sha !== pull.head.sha || receipt && (pull.head.sha !== receipt.head || receipt.pullNumber && receipt.pullNumber !== pull.number)) {
+        // Merging is the owner's review of every commit on the proposal, including ones added after publication.
+        if (ref && ref.object.sha !== pull.head.sha || !pull.merged_at && receipt && (pull.head.sha !== receipt.head || receipt.pullNumber && receipt.pullNumber !== pull.number)) {
           return blocked('The publication head changed. Review the new commits on the existing branch before publishing.');
         }
         if (pull.state === 'closed') {
