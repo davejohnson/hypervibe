@@ -54,11 +54,16 @@ describe('loopback review service', () => {
 
   it('opens the index and friendly links, escapes evidence and keeps approval separate from execution', async () => {
     const index = await fetch(running.origin + prefix + '/');
-    expect(await index.text()).toContain('billforge-file-result');
+    const indexHtml = await index.text();
+    expect(indexHtml).toContain('billforge-file-result');
+    expect(indexHtml).toContain('class="local-mast"');
+    expect(indexHtml).toContain('class="task-panel"');
     const result = await fetch(running.origin + prefix + '/r/billforge-file-result');
     expect(result.headers.get('referrer-policy')).toBe('no-referrer');
     expect(result.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
     const evidence = await result.text();
+    expect(evidence).toContain('class="local-mast"');
+    expect(evidence).toContain('class="task-panel"');
     expect(evidence).toContain('The file could not be read.');
     expect(evidence).toContain('Approved · Failed');
     expect(evidence).not.toContain('<script>privateInput()');

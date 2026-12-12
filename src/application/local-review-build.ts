@@ -3,15 +3,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-let known: string | undefined;
+const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
 
 /**
- * Names the code this process runs: where it is installed and when each file was last built.
- * A review server from another checkout, or from this one before a rebuild, gets a different name.
+ * Names the build currently on disk: where it is installed and when each file was last built.
+ * Computed fresh so a long-lived MCP process sees an in-place rebuild instead of fighting a
+ * newly spawned review daemon running the updated build. Each running daemon freezes its own
+ * startup build once in `startLocalReviewServer`.
  */
-export function localReviewBuild(): string {
-  if (known) return known;
-  const root = fileURLToPath(new URL('../', import.meta.url));
+export function localReviewBuild(root = defaultRoot): string {
   const hash = createHash('sha256').update(root);
   const walk = (dir: string) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -24,5 +24,5 @@ export function localReviewBuild(): string {
     }
   };
   walk(root);
-  return known = hash.digest('hex').slice(0, 32);
+  return hash.digest('hex').slice(0, 32);
 }

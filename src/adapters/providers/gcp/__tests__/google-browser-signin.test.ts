@@ -21,12 +21,24 @@ describe('Google browser sign-in', () => {
       return Response.json({ access_token: 'admin-token' });
     });
     let authUrl = '';
+    let callbackDone: Promise<void> | undefined;
+    let callbackHtml = '';
+    let callbackHeaders: Headers | undefined;
     const token = await signInWithGoogle({
       client: { clientId: 'client.apps.googleusercontent.com' },
       fetchImpl: fetchImpl as unknown as typeof fetch,
-      openBrowser: (url) => { authUrl = url; void fetch(callbackFrom(url)); },
+      openBrowser: (url) => {
+        authUrl = url;
+        callbackDone = fetch(callbackFrom(url)).then(async (res) => { callbackHeaders = res.headers; callbackHtml = await res.text(); });
+      },
     });
+    await callbackDone;
     expect(token).toBe('admin-token');
+    expect(callbackHtml).toContain('class="local-mast"');
+    expect(callbackHtml).toContain('class="task-panel"');
+    expect(callbackHeaders?.get('x-content-type-options')).toBe('nosniff');
+    expect(callbackHeaders?.get('x-frame-options')).toBe('DENY');
+    expect(callbackHeaders?.get('content-security-policy')).not.toContain('unsafe-inline');
     const params = new URL(authUrl).searchParams;
     expect(params.get('code_challenge_method')).toBe('S256');
     expect(params.get('access_type')).toBe('online');

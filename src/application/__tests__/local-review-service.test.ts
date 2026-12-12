@@ -144,4 +144,18 @@ describe('a review server left running by another Hypervibe build', () => {
     await expect(ensureLocalReviewOrigin(async () => { await otherBuild(settings, 'some-other-build'); }))
       .rejects.toThrow('different Hypervibe build');
   });
+
+  it('recomputes the on-disk build hash so an in-place rebuild is not treated as an outdated mismatch', () => {
+    const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-build-hash-'));
+    try {
+      const target = path.join(buildDir, 'entry.js');
+      fs.writeFileSync(target, 'export const version = 1;\n');
+      const before = localReviewBuild(buildDir);
+      fs.writeFileSync(target, 'export const version = 200;\n');
+      const after = localReviewBuild(buildDir);
+      expect(after).not.toBe(before);
+    } finally {
+      fs.rmSync(buildDir, { recursive: true, force: true });
+    }
+  });
 });
