@@ -12,6 +12,7 @@ import { createCommandContext } from '../context.js';
 import * as engineSecrets from '../engine-secrets.js';
 import * as engine from '../infrastructure-engine.js';
 import * as launch from '../launch.js';
+import * as cutover from '../migration-cutover-readiness.js';
 import * as transfer from '../migration-transfer-gcp.js';
 
 let directory: string;
@@ -27,7 +28,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
+function fixture(provider: 'cloudrun' | 'aws' | 'azure' = 'cloudrun', bucket = false) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'empty-selection', defaultPlatform: 'railway' });
   const services = { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } };
@@ -73,6 +74,29 @@ function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
 }
 
 describe('hv_migrate empty selections', () => {
+  it('stops an unsupported Azure migration before setup or reading source settings', async () => {
+    const f = fixture('azure');
+    const result = await f.run();
+    expect(f.launched).not.toHaveBeenCalled();
+    expect(engine.resolveEngineContext).not.toHaveBeenCalled();
+    expect(f.read).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/target.*azure/i) } });
+  });
+
+  it.each([{ copyData: true }, { refreshData: true }, { cutover: true }, { confirmCutover: true },
+    { approveAccess: ['gcp-setup'] }, { approveAccess: [] }, { confirmActions: ['reviewed-change'] },
+    { backupReviewId: 'earlier-review' }])(
+    'refuses %j on a settings-only destination before importing secrets', async options => {
+      const f = fixture('aws');
+      const checkRoute = vi.spyOn(cutover, 'protectForwardingTarget');
+      f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { APP_SETTING: 'example' } });
+      const result = await f.run({ ...options, importSecrets: true });
+      expect(f.writeAws).not.toHaveBeenCalled();
+      expect(f.read).not.toHaveBeenCalled();
+      expect(checkRoute).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/settings only/i) } });
+    });
+
   it('releases a target with no transferable settings or data, without a secret token or transfer job', async () => {
     const f = fixture();
     const review = await f.run();

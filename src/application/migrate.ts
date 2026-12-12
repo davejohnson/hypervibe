@@ -242,7 +242,7 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
  * read them on the next infrastructure apply.
  */
 async function migrateSettingsOnly(ctx: CommandContext, params: {
-  project: Project; from: string; to: string; importSecrets?: boolean; copyData?: boolean; cutover?: boolean;
+  project: Project; from: string; to: string; importSecrets?: boolean;
   spec: ProjectSpec; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment;
 }): Promise<MigrateResult> {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
@@ -282,6 +282,7 @@ interface MigrateParams {
   project: Project;
   from: string;
   to: string;
+  backupReviewId?: string;
   gcpProjectId?: string;
   region?: string;
   domain?: string;
@@ -379,6 +380,7 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
 }
 
 type MigrationRunParams = MigrateParams & { warnings: string[] };
+const settingsOnlyInputs = new Set(['project', 'from', 'to', 'sourceDirectory', 'warnings', 'importSecrets']);
 
 async function runMigration(ctx: CommandContext, params: MigrationRunParams, lease: MigrationTargetLease,
   suppliedPlan = params.planId ? new ConvergeExecutor().loadPlan(params.planId) : undefined,
@@ -391,6 +393,17 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const { sourceEnvironment } = source;
   const sourceSpec = specResult.spec.environments[params.from]!;
   const declaredTarget = specResult.spec.environments[params.to];
+  const migrationMode = cloudEngineFor(specResult.spec, params.to)?.migration;
+  if (declaredTarget && params.verifyOnly && migrationMode !== 'full') {
+    return { status: 'blocked', message: 'Data comparisons are available only for copies made to Google Cloud.' };
+  }
+  if (declaredTarget && !migrationMode) {
+    return { status: 'blocked', message: `Migration into ${params.to} is unavailable for its hosting provider (${declaredTarget.hosting.provider}).` };
+  }
+  if (migrationMode === 'settings' && Object.entries(params).some(([key, value]) =>
+    !settingsOnlyInputs.has(key) && value !== undefined && value !== false)) {
+    return { status: 'blocked', message: `Migration into ${params.to} supports runtime settings only. Review the settings transfer separately.` };
+  }
   // Reading a source, the direct copy and the comparison identify a database by its server; two databases on one server look the same to them.
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.
   const targetEnvironment = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
@@ -418,9 +431,6 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   }
   if (params.verifyOnly && (!declaredTarget || !targetEnvironment)) {
     return { status: 'blocked', message: `Nothing has been copied from ${params.from} to ${params.to} yet; run hv_migrate first.` };
-  }
-  if (params.verifyOnly && declaredTarget?.hosting.provider !== 'cloudrun') {
-    return { status: 'blocked', message: 'Data comparisons are available only for copies made to Google Cloud.' };
   }
   if (!params.verifyOnly && declaredTarget?.hosting.provider === 'cloudrun' && targetEnvironment) {
     const sourceAliases = databaseEnvAliasKeys(sourceSpec);
@@ -530,7 +540,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     if (sourcePlanApproval && !params.cutover) return { status: 'blocked', message: 'A source-environment plan can be confirmed only during the reviewed cutover.' };
   }
   const spec = specResult.spec;
-  if (cloudEngineFor(spec, params.to)?.migration === 'settings') {
+  if (migrationMode === 'settings') {
     if (pendingTransfer) return { status: 'blocked', message: 'The previous Google Cloud transfer must finish cleanup before changing destinations.' };
     return migrateSettingsOnly(ctx, { ...params, spec, sourceSpec, sourceEnvironment });
   }

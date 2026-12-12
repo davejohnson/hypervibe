@@ -524,6 +524,8 @@ describe('read-only migration comparisons', () => {
     const f = comparison();
     f.store.merge(f.project, { environments: { target: { hosting: { provider } } } });
     expect(await f.run()).toMatchObject({ ok: false, error: { message: expect.stringMatching(/data comparisons.*Google Cloud/i) } });
+    f.store.merge(f.project, { environments: { unprovisioned: { hosting: { provider }, services: { web: {} } } } });
+    expect(await f.run({ to: 'unprovisioned' })).toMatchObject({ ok: false, error: { message: expect.stringMatching(/data comparisons.*Google Cloud/i) } });
     expect(launch.launchEnvironment).not.toHaveBeenCalled();
     expect(engine.resolveEngineContext).not.toHaveBeenCalled();
     expect(transfer.runTransferJob).not.toHaveBeenCalled();
