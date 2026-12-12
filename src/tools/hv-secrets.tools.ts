@@ -5,7 +5,8 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
-import { commandError, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
+import { commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
 import {
@@ -14,7 +15,8 @@ import {
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { readHostingEnvVars } from '../domain/services/hosting-env.service.js';
+import { boundHostingServices, readHostingEnvVars } from '../domain/services/hosting-env.service.js';
+import { environmentName } from '../domain/spec/environment-names.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
@@ -54,30 +56,53 @@ function githubRepoForProject(project: Project | null, repoArg?: string): { owne
 function resolveHostingService(
   ctx: CommandContext,
   project: Project,
-  environmentName: string,
+  environment: Environment,
   requestedService?: string
-): Service {
-  const requested = requestedService?.trim();
-  const stored = ctx.repos.services.findByProjectId(project.id)
-    .find((candidate, index) => requested ? candidate.name === requested : index === 0);
-  if (stored) return stored;
-
-  const environmentSpec = new SpecStore().get(project)?.spec.environments[environmentName];
-  const serviceName = requested || Object.keys(environmentSpec?.services ?? {})[0];
-  const serviceSpec = serviceName ? environmentSpec?.services[serviceName] : undefined;
-  if (!serviceName || !serviceSpec) {
-    throw new HvError('NOT_FOUND', requested ? `Service not found: ${requested}` : 'No services found.');
+): { service: Service; selection?: string } {
+  const stored = new Map(ctx.repos.services.findByProjectId(project.id).map(service => [service.name, service]));
+  const explicit = requestedService && stored.get(requestedService);
+  if (explicit) return { service: explicit };
+  const spec = new SpecStore().inspect(project);
+  const declared = new Map(Object.entries(spec?.environments[environment.name]?.services ?? {}));
+  let serviceName = requestedService;
+  let selection: string | undefined;
+  if (!serviceName) {
+    const displayName = environmentName(spec?.environmentNames, environment.name);
+    const bindings = boundHostingServices(environment);
+    const services = [...bindings.keys()].filter(name => stored.has(name) || declared.has(name)).sort();
+    if (!services.length) throw new HvError('NOT_FOUND', `No deployed service found in ${displayName}.`);
+    const web = services.filter(name => {
+      const binding = bindings.get(name);
+      const kind = binding?.workloadKind ?? declared.get(name)?.workloadKind ?? stored.get(name)?.buildConfig.workloadKind;
+      return !binding?.jobName && kind === 'web';
+    });
+    serviceName = services.length === 1 ? services[0] : web.length === 1 ? web[0] : undefined;
+    if (!serviceName) {
+      const choices = new Intl.ListFormat('en', { type: 'disjunction' }).format(services);
+      throw new HvError('VALIDATION', `Which service should I check in ${displayName}, ${choices}?`, {
+        details: { environment: displayName, services },
+        agentInstruction: { action: 'ask_user', message: 'Ask the user which listed service to check. Wait for their choice before retrying with service.' },
+      });
+    }
+    const reason = services.length === 1 ? 'only deployed service available for this read' : 'only web service';
+    selection = `Hypervibe selected ${serviceName} in ${displayName} automatically because it is the ${reason}.`;
   }
-
+  const service = stored.get(serviceName);
+  if (service) return { service, selection };
+  const serviceSpec = declared.get(serviceName);
+  if (!serviceSpec) throw new HvError('NOT_FOUND', `Service not found: ${serviceName}`);
   const timestamp = new Date(0);
   return {
-    id: `desired:${project.id}:${serviceName}`,
-    projectId: project.id,
-    name: serviceName,
-    buildConfig: { ...serviceSpec },
-    envVarSpec: {},
-    createdAt: timestamp,
-    updatedAt: timestamp,
+    selection,
+    service: {
+      id: `desired:${project.id}:${serviceName}`,
+      projectId: project.id,
+      name: serviceName,
+      buildConfig: { ...serviceSpec },
+      envVarSpec: {},
+      createdAt: timestamp,
+      updatedAt: timestamp,
+    },
   };
 }
 
@@ -97,7 +122,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       provider: z.enum(SECRET_MANAGER_PROVIDERS).optional(),
       path: z.string().min(1).optional().describe('Secret-manager path'),
       version: z.string().min(1).optional().describe('Secret-manager version'),
-      service: z.string().min(1).optional().describe('Hosting service name'),
+      service: z.string().trim().min(1).optional().describe('Hosting service name. Omit to select the sole deployed service or unique web service. Otherwise ask the user. Name any automatic selection in your reply.'),
       pathPrefix: z.string().min(1).optional().describe('With provider and no path: restrict listed manager paths'),
       include: z.array(z.literal('github')).optional().describe('Also list GitHub Actions secret names'),
       repo: z.string().min(1).optional().describe('GitHub owner/name; defaults to the project git remote'),
@@ -209,7 +234,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         });
       }
 
-      if (!env) {
+      if (!env?.trim()) {
         throw new HvError('VALIDATION', 'env is required for hosting-variable inspection.', {
           hint: 'Pass project (optional), env (required), and optional service/key. Use project alone to list secret sources.',
         });
@@ -217,21 +242,32 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
 
       const project = selectedProject ?? ctx.resolveProjectOrThrow();
       const environment = ctx.resolveEnvironmentOrThrow(project, env);
-      const targetService = resolveHostingService(ctx, project, environment.name, service);
-      const result = await readHostingEnvVars({ project, environment, service: targetService });
+      const { service: targetService, selection } = resolveHostingService(ctx, project, environment, service);
+      const message = (text: string) => selection ? `${selection} ${text}` : text;
+      let result;
+      try {
+        result = await readHostingEnvVars({ project, environment, service: targetService });
+      } catch (error) {
+        if (!selection) throw error;
+        const failure = commandErrorFromUnknown(error);
+        if (!failure.error) return failure;
+        return commandError(failure.error.code, message(failure.error.message), {
+          ...failure, details: failure.error.details,
+        });
+      }
       if (!result.success) {
         if (result.connectionUnavailable) {
           const scope = getProjectScopeHints(project)
             .find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
-          return commandError('MISSING_CONNECTION', result.error, {
+          return commandError('MISSING_CONNECTION', message(result.error), {
             ...connectionSetupOptions(result.provider, { project: project.name, scope }),
           });
         }
-        return commandError('PROVIDER_ERROR', result.error);
+        return commandError('PROVIDER_ERROR', message(result.error));
       }
       const presentNames = [...new Set([...Object.keys(result.variables), ...(result.unresolvedKeys ?? [])])].sort();
       if (key && !presentNames.includes(key)) {
-        return commandError('NOT_FOUND', `Variable ${key} not set in ${environment.name}.`, {
+        return commandError('NOT_FOUND', selection ? message(`Variable ${key} is not set.`) : `Variable ${key} not set for ${targetService.name} in ${environment.name}.`, {
           details: { available: presentNames },
         });
       }
@@ -241,7 +277,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         service: targetService.name,
         vars: Object.fromEntries(names.map((name) => [name, REDACTED])),
         ...(result.unresolvedKeys?.some(name => names.includes(name)) ? { unresolvedKeys: result.unresolvedKeys.filter(name => names.includes(name)) } : {}),
-      });
+      }, { hint: selection });
     })
   );
 
