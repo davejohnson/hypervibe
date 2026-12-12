@@ -84,7 +84,18 @@ export async function withCommandReview(command: string, input: Fields, result: 
       artifact = catalog.get(id + '-result') ?? artifact;
     }
     if (!artifact) return result;
-    const origin = running ?? await ensureLocalReviewOrigin();
+    let origin: string;
+    try {
+      origin = running ?? await ensureLocalReviewOrigin();
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Local review server unavailable.';
+      const reviewError = `Could not open the local review page (${detail}). Run "hypervibe reviews serve" to inspect it.`;
+      const warnings = [...(result.warnings ?? []), reviewError];
+      const withError = { ...data, reviewError };
+      return result.ok
+        ? { ...result, data: withError, warnings }
+        : { ...result, error: { ...result.error!, details: withError }, warnings };
+    }
     const reviewUrl = localReviewUrl(origin, artifact.id);
     const shown = { ...data, reviewUrl, reviewStatus: artifact.status,
       ...(command === 'hv_runs' && artifact.kind === 'plan' && artifact.approval && artifact.report && {

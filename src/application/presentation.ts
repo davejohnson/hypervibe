@@ -1040,8 +1040,10 @@ function renderPresentation(presentation: CommandPresentation, envelope: Command
   if (signedIn) lines.push(signedIn);
   if (presentation.summary) lines.push('', presentation.summary);
   const reviewUrl = stringValue(review?.reviewUrl);
+  const reviewError = stringValue(review?.reviewError);
   const reportPath = stringValue(review?.htmlPath) ?? stringValue(record(review?.grants)?.htmlPath);
   if (reviewUrl) lines.push('', stringValue(review?.reviewStatus) ?? 'Open review', reviewUrl);
+  else if (reviewError) lines.push('', 'Review page unavailable', reviewError);
   else if (reportPath) lines.push('', 'Open the plan in a browser', clickableReportLink(reportPath));
 
   for (const section of presentation.sections) {
@@ -1063,9 +1065,9 @@ function renderPresentation(presentation: CommandPresentation, envelope: Command
 export function formatCommandResult(commandId: string, envelope: CommandEnvelope): string {
   const original = envelope;
   const dataWithReview = record(envelope.data) ?? record(envelope.error?.details);
-  if (dataWithReview?.reviewUrl) {
-    // The structured API retains the export path. Human output links to the same review once.
-    const { reviewUrl: _url, reviewStatus: _status, htmlPath: _path, ...publicFields } = dataWithReview;
+  if (dataWithReview?.reviewUrl || dataWithReview?.reviewError) {
+    // The structured API retains the export path. Human output links to the same review once (or explains why it could not open).
+    const { reviewUrl: _url, reviewStatus: _status, reviewError: _error, htmlPath: _path, ...publicFields } = dataWithReview;
     const grants = record(publicFields.grants);
     if (grants?.htmlPath) {
       const { htmlPath: _nestedPath, ...rest } = grants;

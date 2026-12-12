@@ -3,15 +3,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-let known: string | undefined;
+const defaultRoot = fileURLToPath(new URL('../', import.meta.url));
+let startupBuild: string | undefined;
 
 /**
- * Names the code this process runs: where it is installed and when each file was last built.
- * A review server from another checkout, or from this one before a rebuild, gets a different name.
+ * Computes the build hash currently on disk without caching: where Hypervibe is
+ * installed and when each file was last built.
  */
-export function localReviewBuild(): string {
-  if (known) return known;
-  const root = fileURLToPath(new URL('../', import.meta.url));
+export function currentDiskReviewBuild(root = defaultRoot): string {
   const hash = createHash('sha256').update(root);
   const walk = (dir: string) => {
     const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
@@ -24,5 +23,14 @@ export function localReviewBuild(): string {
     }
   };
   walk(root);
-  return known = hash.digest('hex').slice(0, 32);
+  return hash.digest('hex').slice(0, 32);
+}
+
+/**
+ * Names the code this process loaded when it started. Cached for the process
+ * lifetime so the review daemon and calling process stay on the same build;
+ * compare with `currentDiskReviewBuild()` to detect an in-place rebuild.
+ */
+export function localReviewBuild(): string {
+  return startupBuild ??= currentDiskReviewBuild();
 }
