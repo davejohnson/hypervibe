@@ -99,14 +99,20 @@ files, then creates a fresh branch at that commit. The publication receipt binds
 the repository, environment branch, base, workflow inputs and immutable head.
 Retries reobserve the exact branch and PR even after an unclear response or an
 edited PR description. Closing or merging a PR permits a new proposal from the
-current default branch; the prior branch stays intact. For legacy publications,
-GitHub must confirm the exact repository, head branch and base branch of every
-PR. If an older publisher reused the legacy branch, a complete history of
-distinct closed PRs permits a fresh branch named for the highest PR number.
-Any retained legacy ref must still point to that PR's head commit. An open
-proposal on an earlier successor branch is reused only if the receipt matches.
-Unfinished or unrecognized work there blocks a new publication.
-A changed head, an active legacy PR or unowned work requires owner review.
+current default branch. The prior branch stays intact.
+
+Discover active work from GitHub's matching branch refs and open pull requests,
+including legacy branch names. Follow every page of open reviews. Do not walk
+the chain of deleted branches. A retained tip must match its latest closed proposal,
+an exact active proposal or a verifiable unfinished publication. Check the
+actual repository, branch, base and head. A renamed PR is still the same PR.
+Changed or unrecognized live work must be reviewed before proceeding.
+
+A new proposal uses the current default-branch SHA in its name. Skip occupied
+names and names used by closed proposals on that same base. Never move or
+delete a ref. On loss of the local receipt, the deterministic publication
+commit on this base can prove the full reviewed change. Resume only if that
+exact commit matches the live head and recheck the pull request.
 Review or finish the existing PR and run a fresh publication plan. Publication
 only prepares repository changes for review.
 
