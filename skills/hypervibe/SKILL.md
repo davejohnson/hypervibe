@@ -145,6 +145,12 @@ such keys in the spec's `secrets` (ownership not `hypervibe`); never ask for
 their values in chat. `hv_secrets action="collect" env=<env>` opens the same page
 for any missing key, on GCP or AWS. Call `hv_launch` again after `pending`.
 
+For masked hosting settings, pass the exact environment to `hv_secrets`.
+Use the service the user named. Otherwise omit `service` so Hypervibe selects
+the only deployed service or the unique web service. If several remain,
+ask the user which listed service to check and wait for their answer.
+Name the selected service and environment in every update, result or error.
+
 For a declared website reCAPTCHA key, use the private Google issuer flow.
 Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
 with `hv_plan scope="recaptcha-install"`. The approved private read returns the
