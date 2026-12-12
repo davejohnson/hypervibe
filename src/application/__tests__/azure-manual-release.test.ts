@@ -121,7 +121,7 @@ function fixture(withJob = false, environmentName = 'testing') {
       ctx.repos.connections.updateStatus(connection.id, 'verified');
     }
   };
-  const plan = async (change: 'create' | 'noop' = 'create') => {
+  const plan = async (change: 'create' | 'noop' = 'create', storage?: 'create' | 'noop') => {
     connect();
     let initialImage: string | undefined;
     vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async ({ configuration }: { configuration: { files: Record<string, unknown> } }) => {
@@ -132,7 +132,9 @@ function fixture(withJob = false, environmentName = 'testing') {
         return { id: 'service:' + name, type: change, verified: true, reason: 'Review workload creation.', resource: { kind: 'service', provider: 'azure', name },
           metadata: { engineSegment: { engine: 'opentofu', id: 'opentofu:preview', planDigest: 'd', configurationDigest: 'c', engineVersion: '1', providerVersions: {}, addresses: ['azurerm_container_app.' + name] } } };
       });
-      return { ok: true, blockers: [], actions };
+      const files = storage && configuration.files['storage.tf.json'] ? [{ id: 'storage:images', type: storage, verified: true,
+        resource: { kind: 'storage', name: 'images', provider: 'azure' }, reason: 'Review Blob storage.' }] : [];
+      return { ok: true, blockers: [], actions: [...actions, ...files] };
     } } as never);
     const result = await azure.planAzureInfrastructureEngine(ctx, { project, spec, environmentName, specRevision: 1 });
     return { result, initialImage };
@@ -144,6 +146,26 @@ function fixture(withJob = false, environmentName = 'testing') {
   };
   return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan, connect };
 }
+
+it.each([true, false])('only retains a legacy Blob region mismatch on an existing container (backups %s)', async automatedBackups => {
+  const f = fixture();
+  f.spec.environments.testing!.storage = { images: { type: 'bucket', provider: 'azureblob', region: 'canadaeast', injectInto: ['web'], ...(automatedBackups && { automatedBackups: true }) } };
+  const issue = expect.stringMatching(/images.*canadaeast.*northeurope/);
+  expect((await f.plan('noop', 'create')).result).toMatchObject({ blocked: [issue] });
+  expect((await f.plan('noop', 'noop')).result).toMatchObject({ warnings: expect.arrayContaining([issue]) });
+});
+
+it('does not apply a saved Azure plan after the default region changes', async () => {
+  const f = fixture();
+  const { result } = await f.plan();
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  const stored = f.ctx.repos.connections.findBestVerifiedMatch('azure', f.project.name)!;
+  const credentials = f.ctx.secretStore.decryptObject<Record<string, unknown>>(stored.credentialsEncrypted);
+  f.ctx.repos.connections.updateCredentials(stored.id, f.ctx.secretStore.encryptObject({ ...credentials, location: 'westus2' }));
+  f.ctx.repos.connections.updateStatus(stored.id, 'verified');
+  expect(await applyInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1,
+    planId: result.planRunId, confirmActions: result.confirmActions })).toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/region.*hv_plan/i) });
+});
 
 it('retires old imported database names only after their plan is applied and keeps them out of later workloads', async () => {
   const f = fixture();

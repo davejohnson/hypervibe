@@ -1,3 +1,4 @@
+import { googleHostingRegion } from '../domain/services/scaling-availability.service.js';
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
@@ -449,7 +450,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   approvedAccess: Set<string>, resourceAccess: Array<{ id: string; label: string }>): Promise<LaunchResult | undefined> {
   // 1. Select billing, then review and approve the exact project setup plan.
   const environmentProjectId = environmentSpec.hosting.gcpProjectId;
-  const region = environmentSpec.hosting.region ?? 'us-central1';
+  const region = googleHostingRegion(environmentSpec);
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
   const binding = environment?.platformBindings;
   const boundConflict = gcpEnvironmentBindingConflict(binding, environmentProjectId, region)

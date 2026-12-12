@@ -7,7 +7,6 @@ import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
 import { secretServiceScopeProblems } from './secret-service-scope.js';
 import { gcpSecretScopeProblems } from './gcp-secret-scope.js';
 import { gcpDatabaseAliasProblems } from './gcp-runtime-env.js';
-import { residencyRegionProblems } from './scaling-availability.service.js';
 
 /** Hosting providers the managed OpenTofu engine builds. Everything else is Railway, which the engine never touches. */
 export const ENGINE_HOSTING_PROVIDERS: readonly string[] = ['cloudrun', 'aws', 'azure'];
@@ -74,7 +73,6 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
       problems.push('database.resilience.replicas is not yet supported by the OpenTofu engine (managed read-replica connection wiring and promoted-replica protection are not yet implemented).');
     }
   }
-  problems.push(...residencyRegionProblems(environment));
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.volume) problems.push(`Service ${name}: filesystem volumes are not yet managed by the OpenTofu engine.`);
     if (service.releaseCommand) problems.push(`Service ${name}: release commands are not yet supported by the OpenTofu engine.`);

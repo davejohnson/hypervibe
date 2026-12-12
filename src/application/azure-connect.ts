@@ -1,3 +1,5 @@
+import { azureProjectEnvironments } from '../domain/services/infrastructure-engine-selection.js';
+import { setupRegion } from '../domain/services/scaling-availability.service.js';
 import type { EngineConnectStep } from './cloud-engines.js';
 import { AzureEngineCredentialsSchema, inspectAzureCredential, verifyAzureDeployAccess } from '../adapters/providers/azure/azure-engine.adapter.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
@@ -13,29 +15,6 @@ import { escapeHtml } from './local-paste-page.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyAzureSetup, listAzureSubscriptions, planAzureSetup, type AzureSetupChange, type AzureSetupPlan, type AzureSubscription } from '../adapters/providers/azure/azure-setup.client.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
-
-/**
- * Closest Azure region to the app's other environments; West US 2 otherwise. East US 2 was the default until it refused a
- * new pay-as-you-go subscription the smallest database every time it was tried (docs/opentofu-engine-azure.md). List prices match.
- */
-export function chooseAzureLocation(spec?: ProjectSpec): string {
-  const regions = Object.values(spec?.environments ?? {}).map((environment) => (environment as { hosting?: { region?: string } }).hosting?.region ?? '');
-  const near: Array<[RegExp, string]> = [
-    [/^(europe-west2|eu-west-2|uksouth)/, 'uksouth'], [/^(europe-west[0-9]*|eu-west-|westeurope)/, 'westeurope'],
-    [/^(europe-north|eu-north|europe-central|eu-central|northeurope|swedencentral)/, 'northeurope'],
-    [/^(asia-northeast1|ap-northeast-1|japaneast)/, 'japaneast'], [/^(asia-southeast|ap-southeast-1|southeastasia)/, 'southeastasia'],
-    [/^(australia|ap-southeast-2|australiaeast)/, 'australiaeast'], [/^(us-west|westus)/, 'westus2'], [/^(northamerica-northeast|ca-central|canadacentral)/, 'canadacentral'],
-  ];
-  for (const region of regions) for (const [pattern, azure] of near) if (pattern.test(region)) return azure;
-  return 'westus2';
-}
-
-/** Azure engine environments in the spec, which get a GitHub Actions credential at setup. */
-export function azureEnvironments(spec?: ProjectSpec): string[] {
-  return Object.entries(spec?.environments ?? {})
-    .filter(([, environment]) => environment.hosting.provider === 'azure')
-    .map(([name]) => name).sort();
-}
 
 export type AzureConnectResult =
   | { status: 'waiting'; url: string; message: string }
@@ -68,10 +47,12 @@ export async function connectAzure(params: {
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<AzureConnectResult> {
-  const location = chooseAzureLocation(params.spec);
+  const location = setupRegion('azure', params.spec);
+  if (typeof location !== 'string') return { status: 'failed', message: location.blocked };
+  if (!AzureEngineCredentialsSchema.shape.location.safeParse(location).success) return { status: 'failed', message: 'Choose a valid Azure region in hosting.region.' };
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
-  const environments = azureEnvironments(params.spec);
-  const monitored = Object.values(params.spec?.environments ?? {}).filter(env => env.hosting.provider === 'azure' && monitorsEnvironment(env));
+  const environments = params.spec ? azureProjectEnvironments(params.spec) : [];
+  const members = environments.map(name => params.spec!.environments[name]!);
   const choose = async (session: AzureSignInSession): Promise<AzureSubscription | AzureConnectResult> => {
     const { subscriptions, unreachable } = await listAzureSubscriptions(session);
     if (params.subscriptionId) {
@@ -85,12 +66,18 @@ export async function connectAzure(params: {
     // Which subscription pays is the person's decision, never a default.
     return { status: 'needs_subscription', subscriptions, message: `${session.username} has ${subscriptions.length} Azure subscriptions. Which one should ${params.project.name} run in (and be billed to)?` };
   };
-  const planFor = (session: AzureSignInSession, subscription: AzureSubscription) =>
-    planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}),
-      ...(repository && Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' && env.hosting.managementState === 'project') ? { projectState: true } : {}),
-      ...(monitored.length ? { monitoringResourceProviders: true } : {}),
-      ...(Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'azure' &&
-        Object.values(env.storage ?? {}).some(storage => storage.automatedBackups)) ? { bucketBackupReader: true } : {}) });
+  const planFor = async (session: AzureSignInSession, subscription: AzureSubscription) => {
+    const plan = await planAzureSetup(session, { subscription, project: params.project.name, location, environments, ...(repository ? { repository } : {}),
+      ...(repository && members.some(env => env.hosting.managementState === 'project') ? { projectState: true } : {}),
+      ...(members.some(monitorsEnvironment) ? { monitoringResourceProviders: true } : {}),
+      ...(members.some(env => Object.values(env.storage ?? {}).some(storage => storage.automatedBackups)) ? { bucketBackupReader: true } : {}) });
+
+    if (plan.changes.some(c => c.state === 'create' && (c.id === 'key-vault' || c.id === 'state-resource-group'))
+      && members.some(({ hosting }) => hosting.allowedRegions && !hosting.allowedRegions.includes(plan.location))) {
+      throw new Error(`The existing Azure setup is in ${plan.location}, outside hosting.allowedRegions. No new vault or project state was created.`);
+    }
+    return plan;
+  };
 
   let finished: AzureConnectResult | undefined;
   let early: AzureConnectResult | undefined;
@@ -106,10 +93,9 @@ export async function connectAzure(params: {
       const display = accessDisplay(params.project, session, plan, pending);
       const reviewId = browserAccessPreview('azure', display);
       return {
-        // The person knows their app, not Azure region codes: the app leads, the region is a small aside.
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in your Azure subscription <span title="Subscription ${escapeHtml(display.subscriptionId)}">${escapeHtml(display.subscriptionName)}</span> and stops using this sign-in. These cost nothing. `
-          + `<span class="muted small nowrap" title="The Azure region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
+          + `<span class="muted small nowrap" title="The Azure region for this project’s setup and Key Vault.">Setup region: ${escapeHtml(display.region)}</span>`,
         items: [
           ...(plan.orgPolicyPreflight?.findings ?? []).map((f) => escapeHtml(`Pre-flight warning (${f.policy}): ${f.summary} ${f.remediation}`)),
           ...display.changes.map((change) => escapeHtml(change.change)),

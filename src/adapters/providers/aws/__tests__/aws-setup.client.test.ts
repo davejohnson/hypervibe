@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { awsConnectionScope, chooseAwsRegion, connectAws } from '../../../../application/aws-connect.js';
+import { awsConnectionScope, connectAws } from '../../../../application/aws-connect.js';
 import { ACCOUNT_DEPLOY_ROLE, appBoundaryDocument, awsAccessCurrent, BOUNDARY, deployPolicyDocument, planAwsSetup, trustedGitHubOwners, WEB_INFRASTRUCTURE_POLICY } from '../aws-setup.client.js';
 
 type Statement = { Sid: string; Effect: string; Action: string | string[]; Resource: string | string[]; Condition?: Record<string, Record<string, unknown>> };
@@ -65,12 +65,6 @@ describe('AWS setup', () => {
       'aws:RequestedRegion': 'us-east-1', 'acm:ValidationMethod': 'DNS',
     }, Null: { 'acm:CertificateAuthority': 'true' }, StringEqualsIfExists: { 'acm:Export': 'DISABLED' } });
     expect(JSON.stringify(deployPolicyDocument(account, true, true)).length).toBeLessThanOrEqual(6144);
-  });
-
-  it('picks the AWS region nearest the app\'s other environments', () => {
-    expect(chooseAwsRegion({ environments: { gcp: { hosting: { region: 'us-central1' } } } } as never)).toBe('us-east-1');
-    expect(chooseAwsRegion({ environments: { gcp: { hosting: { region: 'europe-west1' } } } } as never)).toBe('eu-west-1');
-    expect(chooseAwsRegion(undefined)).toBe('us-east-1');
   });
 
   it('shares one deploy role per account: access is saved per GitHub owner, and existing owners stay trusted', () => {

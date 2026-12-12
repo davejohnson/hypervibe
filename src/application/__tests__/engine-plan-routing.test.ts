@@ -133,7 +133,8 @@ describe('engine hv_plan command boundaries', () => {
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
     const review = (revision: number) => recordEnginePlan({ projectId: f.project.id, environmentId: env.id,
       environmentName: env.name, specRevision: revision, actions: [], warnings: [],
-      engine: { planId: 'offline-review', aws: { accountId: '123456789012', region: 'us-east-1' } } });
+      engine: { planId: 'offline-review', state: { provider: 'aws', projectId: f.project.id, environmentId: env.id, partition: 'environment' },
+        aws: { accountId: '123456789012', region: 'us-east-1', prefix: 'hv-routing' } } });
     const original = review(1);
     new ProjectSpecRepository().insert(f.project.id, 2, projectSpecSchema.parse({ ...f.spec, environments: {
       staging: { ...f.spec.environments.staging, services: { web: { healthCheckPath: '/ready' } } },
@@ -149,6 +150,13 @@ describe('engine hv_plan command boundaries', () => {
     expect(syncDomain).not.toHaveBeenCalled();
     await f.commands.execute('hv_apply', { project: f.project.name, planId: review(2).planRunId });
     expect(apply).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a cache outside the default Google region before looking for a connection', async () => {
+    const { ctx, spec, project } = fixture('cloudrun');
+    spec.environments.staging!.cache = { provider: 'memorystore', engine: 'redis', region: 'europe-west2' };
+    expect(await engine.planGcpInfrastructureEngine(ctx, { project, spec, specRevision: 1, environmentName: 'staging' }))
+      .toEqual({ blocked: [expect.stringMatching(/cache.*europe-west2.*us-central1/i)] });
   });
 
   it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {

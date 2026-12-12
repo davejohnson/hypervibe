@@ -255,6 +255,19 @@ export async function azureBucketBackupAccessReady(connection: AzureEngineCreden
     p?.conditionVersion === '2.0' && [[], ci].some(ids => [true, false].some(observer => p.condition === appRoleAssignmentCondition(ids, true, observer)));
 }
 
+async function setupLocation(fetchImpl: Fetch, tokens: Tokens, subscription: string, group: string) {
+  const scope = groupScope(subscription, group);
+  const found = await readOptional(fetchImpl, tokens.arm, ARM + scope + '?api-version=2021-04-01', ['ResourceGroupNotFound'], `Reading resource group ${group}`);
+  if (!found) return;
+  if ((found.tags as Record<string, string> | undefined)?.['managed-by'] !== 'hypervibe') {
+    throw new Error(`A resource group named ${group} already exists and was not created by Hypervibe. Rename or remove it, then run setup again.`);
+  }
+  if (String(found.id).toLowerCase() !== scope.toLowerCase() || found.name !== group || typeof found.location !== 'string' || !found.location.trim()) {
+    throw new Error('Azure did not confirm the existing Hypervibe application group and location.');
+  }
+  return found.location.toLowerCase();
+}
+
 /** Read-only: what setup would create or update in this subscription. */
 export async function planAzureSetup(session: AzureSignInSession, target: AzureSetupTarget, fetchImpl: Fetch = fetch): Promise<AzureSetupPlan> {
   const { subscriptionId, tenantId } = target.subscription;
@@ -263,12 +276,14 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   const appName = azureDeployAppName(target.project);
   const changes: AzureSetupChange[] = [];
 
+  const existingLocation = await setupLocation(fetchImpl, tokens, subscriptionId, group);
+  const location = existingLocation ?? target.location;
   const base = { tenantId, subscriptionId, subscriptionName: target.subscription.displayName, signedInAs: session.username,
-    location: target.location, resourceGroup: group, appName, vaultName: azureProjectVaultName(subscriptionId, target.project),
+    location, resourceGroup: group, appName, vaultName: azureProjectVaultName(subscriptionId, target.project),
     environments: target.environments, ...(target.repository && { repository: target.repository }),
     ...(target.bucketBackupReader && { bucketBackupReader: true as const }), ...(target.runtimeObservation && { runtimeObservation: true as const }),
     ...(target.monitoringResourceProviders && { monitoringResourceProviders: true as const }), changes, ready: false };
-  if (target.projectState && target.repository) {
+  if (existingLocation && target.projectState && target.repository) {
     const stateGroup = azureProjectStateNames(target.repository, target.project, subscriptionId, tenantId, group).group;
     const existing = await existingEnrollment(fetchImpl, tokens, base, stateGroup);
     if (existing) return { ...base, ...existing, changes: [
@@ -285,20 +300,16 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   changes.push({ id: 'resource-providers', state: unregistered.length ? 'create' : 'ok',
     change: `Turn on the Azure services your app uses${unregistered.length ? ` (${unregistered.join(', ')})` : ''}` });
 
-  const existingGroup = ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${groupScope(subscriptionId, group)}?api-version=2021-04-01`), `Reading resource group ${group}`, [200, 404]);
-  if (existingGroup.status === 200 && (existingGroup.body.tags as Record<string, string> | undefined)?.['managed-by'] !== 'hypervibe') {
-    throw new Error(`A resource group named ${group} already exists and was not created by Hypervibe. Rename or remove it, then run setup again.`);
-  }
-  changes.push({ id: 'resource-group', state: existingGroup.status === 200 ? 'ok' : 'create',
-    change: `Resource group ${group} in ${target.location}: holds everything Hypervibe builds for ${target.project}` });
+  changes.push({ id: 'resource-group', state: existingLocation ? 'ok' : 'create',
+    change: `Resource group ${group} in ${location}: holds everything Hypervibe builds for ${target.project}` });
 
   // The project's Key Vault exists before any plan, so outside keys can be collected first (like Parameter Store on AWS).
-  const vaultName = azureProjectVaultName(subscriptionId, target.project);
-  const vault = existingGroup.status === 200
-    ? ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${groupScope(subscriptionId, group)}/providers/Microsoft.KeyVault/vaults/${vaultName}?api-version=2023-07-01`), `Reading Key Vault ${vaultName}`, [200, 404])
-    : undefined;
-  changes.push({ id: 'key-vault', state: vault?.status === 200 ? 'ok' : 'create',
-    change: `Key Vault ${vaultName}: your app's secrets, one name prefix per environment (free; a few cents per 10,000 reads)` });
+  const { vaultName } = base;
+  const vault = existingLocation && await readOptional(fetchImpl, tokens.arm,
+    `${ARM}${groupScope(subscriptionId, group)}/providers/Microsoft.KeyVault/vaults/${vaultName}?api-version=2023-07-01`, ['ResourceNotFound'], `Reading Key Vault ${vaultName}`);
+  if (vault && String(vault.location).toLowerCase() !== location) throw new Error(`Azure did not confirm Key Vault ${vaultName} in ${location}.`);
+  changes.push({ id: 'key-vault', state: vault ? 'ok' : 'create',
+    change: `Key Vault ${vaultName} in ${location}: your app's secrets, one name prefix per environment (free; a few cents per 10,000 reads)` });
 
   const app = ensure(await rest(fetchImpl, tokens.graph, 'GET', `${appUrl(appName)}?$select=id,appId`), `Reading app ${appName}`, [200, 404]);
   const appId = app.status === 200 ? String(app.body.appId) : undefined;
@@ -320,7 +331,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   const ciRoles = target.repository ? Object.values(azureCiRoleDefinitions(subscriptionId, group)) : [];
   let ciRolesState: AzureSetupChange['state'] = 'ok';
   for (const role of ciRoles) {
-    const observed = existingGroup.status === 200 ? ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${role.id}?api-version=2022-04-01`), 'Reading fixed CI role', [200, 404]) : undefined;
+    const observed = existingLocation ? ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${role.id}?api-version=2022-04-01`), 'Reading fixed CI role', [200, 404]) : undefined;
     if (!observed || observed.status === 404) ciRolesState = 'create';
     else if (!sameCiRole(observed.body.properties, role.properties)) throw new Error('A fixed CI role has unexpected permissions or ownership. Preserve it and review Azure setup before continuing.');
   }
@@ -331,7 +342,7 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   let withObserver = target.runtimeObservation === true;
   let grants = deployRoleGrants(ciRoleIds, withReader, withObserver);
   let rolesState: AzureSetupChange['state'] = 'create';
-  if (principal?.status === 200 && existingGroup.status === 200) {
+  if (principal?.status === 200 && existingLocation) {
     const listed = ensure(await rest(fetchImpl, tokens.arm, 'GET', `${ARM}${scope}/providers/Microsoft.Authorization/roleAssignments?api-version=2022-04-01&$filter=${encodeURIComponent(`principalId eq '${String(principal.body.id)}'`)}`), 'Reading role assignments', [200]);
     const held = ((listed.body.value ?? []) as Array<{ properties?: { roleDefinitionId?: string; scope?: string; condition?: string } }>)
       .filter((entry) => entry.properties?.scope?.toLowerCase() === scope.toLowerCase());
@@ -356,30 +367,31 @@ export async function planAzureSetup(session: AzureSignInSession, target: AzureS
   changes.push({ id: 'local-secret', state: 'create',
     change: `A client secret for ${appName}, valid ${AZURE_LOCAL_SECRET_DAYS} days: lets this computer deploy; stored encrypted here and never shown` });
   const stateOperator = target.projectState && target.repository ? await readStateOperator(fetchImpl, tokens, {
-    subscriptionId, tenantId, location: target.location,
+    subscriptionId, tenantId, location,
     group: azureProjectStateNames(target.repository, target.project, subscriptionId, tenantId, group).group,
   }) : undefined;
   const recordMonitoring = stateOperator?.groupExists && base.monitoringResourceProviders && !stateOperator.monitoringVerified;
   if (stateOperator) changes.push(
-    { id: 'state-resource-group', state: recordMonitoring ? 'update' : stateOperator.groupExists ? 'ok' : 'create', change: `Resource group ${stateOperator.group} in ${target.location} for private infrastructure state.${base.monitoringResourceProviders ? ' Record the verified Azure monitoring provider registrations here.' : ''}` },
+    { id: 'state-resource-group', state: recordMonitoring ? 'update' : stateOperator.groupExists ? 'ok' : 'create', change: `Resource group ${stateOperator.group} in ${location} for private infrastructure state.${base.monitoringResourceProviders ? ' Record the verified Azure monitoring provider registrations here.' : ''}` },
     { id: 'state-operator', state: stateOperator.principalId ? 'ok' : 'create', change: `Operator application ${stateOperator.appName} for this project's infrastructure records. GitHub workflows cannot sign in as this application.` },
     { id: 'state-roles', state: stateOperator.missingRoles.length ? 'create' : 'ok', change: `Contributor and Storage Blob Data Contributor for the operator on ${stateOperator.group} only.` },
     { id: 'state-local-secret', state: 'update', change: `Verify this computer's private operator credential or issue a ${AZURE_LOCAL_SECRET_DAYS}-day credential for ${stateOperator.appName}. Store it encrypted on this computer.` },
   );
   const orgPreflight = await probeAzureOrgPolicies({
     subscriptionId,
-    location: target.location,
+    location,
     armToken: tokens.arm,
     graphToken: tokens.graph,
     fetchImpl,
   });
   return {
+    ...base,
     ...(stateOperator && { stateOperator }),
     ...(guid(appId) && guid(principal?.body.id) && { workloadIdentity: { clientId: appId, principalId: principal.body.id } }),
-    tenantId, subscriptionId, subscriptionName: target.subscription.displayName, location: target.location, signedInAs: session.username,
-    resourceGroup: group, appName, vaultName, ...(target.monitoringResourceProviders || target.runtimeObservation ? { monitoringResourceProviders: true as const } : {}), ...(withReader ? { bucketBackupReader: true as const } : {}), ...(withObserver ? { runtimeObservation: true as const } : {}), ...(target.repository ? { repository: target.repository } : {}), environments: target.environments,
+    ...(target.runtimeObservation && { monitoringResourceProviders: true as const }),
+    ...(withReader && { bucketBackupReader: true as const }), ...(withObserver && { runtimeObservation: true as const }),
     ...(orgPreflight.checked.length > 0 || orgPreflight.findings.length > 0 || orgPreflight.unchecked.length > 0 ? { orgPolicyPreflight: orgPreflight } : {}),
-    changes, ready: changes.every((change) => change.state === 'ok'),
+    ready: changes.every((change) => change.state === 'ok'),
   };
 }
 
@@ -404,7 +416,8 @@ export async function applyAzureSetup(session: AzureSignInSession, plan: AzureSe
   const tokens = await tokensFor(session, plan.tenantId, fetchImpl);
   const { subscriptionId } = plan;
   if (plan.operatorEnrollment && plan.stateOperator) {
-    const checked = await existingEnrollment(fetchImpl, tokens, plan, plan.stateOperator.group);
+    const location = await setupLocation(fetchImpl, tokens, subscriptionId, plan.resourceGroup);
+    const checked = location === plan.location && await existingEnrollment(fetchImpl, tokens, plan, plan.stateOperator.group);
     if (!checked || !isDeepStrictEqual(checked.operatorEnrollment, plan.operatorEnrollment) || !isDeepStrictEqual(checked.stateOperator, plan.stateOperator)) {
       throw new Error('The existing Azure project access changed after review. Preview the connection again.');
     }
@@ -547,11 +560,11 @@ const monitoringTag = 'hypervibe-monitoring-providers';
 const stateAppTags = (group: string) => ['hypervibe', 'project-engine-state', group];
 const guid = (id: unknown): id is string => typeof id === 'string' && /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id);
 
-async function readOptional(fetchImpl: Fetch, token: string, url: string, absent: string[]) {
+async function readOptional(fetchImpl: Fetch, token: string, url: string, absent: string[], what?: string) {
   const response = await rest(fetchImpl, token, 'GET', url);
   if (response.status === 200) return response.body;
   if (response.status === 404 && absent.includes(String((response.body.error as { code?: string } | undefined)?.code))) return undefined;
-  throw new Error('Azure could not confirm whether the private operator resource exists.');
+  throw new Error(what ? `${what} failed (${errorOf(response)}).` : 'Azure could not confirm whether the private operator resource exists.');
 }
 
 function checkStateGroup(group: Record<string, unknown>, target: StateTarget) {
@@ -708,10 +721,6 @@ async function principalAssignments(fetchImpl: Fetch, token: string, scope: stri
  * obtain an independent credential without subscription-level setup authority. */
 async function existingEnrollment(fetchImpl: Fetch, tokens: Tokens, plan: AzureSetupPlan, stateGroup: string) {
   const scope = groupScope(plan.subscriptionId, plan.resourceGroup);
-  const group = await readOptional(fetchImpl, tokens.arm, ARM + scope + '?api-version=2021-04-01', ['ResourceGroupNotFound']);
-  if (!group) return;
-  if (String(group.id).toLowerCase() !== scope.toLowerCase() || group.name !== plan.resourceGroup ||
-    (group.tags as Record<string, string> | undefined)?.['managed-by'] !== 'hypervibe') throw new Error('Azure did not confirm the existing Hypervibe application group.');
   const stateOperator = await readStateOperator(fetchImpl, tokens, { ...plan, group: stateGroup, appGroup: plan.resourceGroup });
   if (!stateOperator.groupExists || !stateOperator.principalId || stateOperator.missingRoles.length || plan.monitoringResourceProviders && !stateOperator.monitoringVerified) return;
   const app = await readOptional(fetchImpl, tokens.graph, appUrl(plan.appName) + '?$select=id,appId,uniqueName,displayName,signInAudience,tags', ['Request_ResourceNotFound','ResourceNotFound']);
