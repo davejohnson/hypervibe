@@ -36,7 +36,7 @@ import {
   type EnvironmentSpec,
   type ProjectSpec,
 } from '../domain/spec/spec.schema.js';
-import { PlanService } from '../domain/plan/plan.service.js';
+import { PlanService, type PlanOptions } from '../domain/plan/plan.service.js';
 import { diffEnvironment } from '../domain/plan/diff.engine.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 /** Nothing was applied and the saved plan can no longer be used: planning again is read-only and gets its own review. */
@@ -1120,7 +1120,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ? projectEnvRoot({ source: currentSpecResult?.source, projectName: project.name, projectGitRemoteUrl: project.gitRemoteUrl })
         : undefined;
       if (envRoot) preflightRepoEnvFiles(envRoot, scope === 'retained-cleanup' ? ['.env'] : ['.env', `.env.${plannedEnvironment}`]);
+      const ordinaryPlan = (scope === undefined || scope === 'full') && !acceptLiveSecrets?.length
+        && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined);
+      let attachedDns: Awaited<ReturnType<typeof planHostedDns>> | undefined;
+      const planAttachedDns: NonNullable<PlanOptions['planAttachedDns']> = async input => {
+        attachedDns = await planHostedDns(ctx, { project, ...input, requireVerified: true });
+        return attachedDns && !('blocked' in attachedDns) ? attachedDns : undefined;
+      };
       const result = await planService.plan(project, plannedEnvironment, {
+        ...(ordinaryPlan && { planAttachedDns }),
         ...(scope ? { scope } : {}),
         ...(services !== undefined && (scope === 'secrets' || services.length > 0) ? { serviceFilter: services } : {}),
         ...(envVars !== undefined && (scope === 'secrets' || Object.keys(envVars).length > 0) ? { envVarOverrides: envVars } : {}),
@@ -1134,6 +1142,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if ('error' in result) {
         return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
       }
+      const dnsReview = (dns: Pick<typeof result, 'planRunId' | 'environmentName' | 'specRevision' | 'warnings' | 'actions'>) => {
+        const pendingDns = dns.actions.filter(action => action.type !== 'noop');
+        return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
+          specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
+          unchanged: dns.actions.length - pendingDns.length, confirmActions: pendingDns.filter(requiresActionConfirmation).map(action => action.id),
+        }, { warnings: dns.warnings, hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
+      };
+      if (result.scope === 'dns-engine') return dnsReview(result);
       let dnsActionsChanged = false;
       let dnsBlockers: Array<{ category: 'prerequisite'; provider: string; reason: string; actionIds?: string[] }> = [];
       let independentServiceNamesWithDnsBlock: string[] = [];
@@ -1141,8 +1157,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         && !result.actions.some(isNativeAutoDeployAction)
         && !result.actions.some(isMaintenanceAction)
         && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined)) {
-        const hosted = await planHostedDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
-          specRevision: result.specRevision, observed: result.observed, actions: result.actions });
+        const hosted = attachedDns !== undefined ? attachedDns : await planHostedDns(ctx, { project, spec: currentSpec,
+          environmentName: result.environmentName, specRevision: result.specRevision, observed: result.observed, actions: result.actions });
         const dns = hosted ?? await planEmailDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
           specRevision: result.specRevision, actions: result.actions });
         if (dns) {
@@ -1207,11 +1223,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               }
             }
           } else {
-            const pendingDns = dns.actions.filter(action => action.type !== 'noop');
-            return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
-              specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
-              unchanged: dns.actions.length - pendingDns.length, confirmActions: dns.confirmActions,
-            }, { warnings: dns.warnings, hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
+            return dnsReview(dns);
           }
         } else {
           const { planEmailRoutingStage } = await import('../application/email-routing.js');

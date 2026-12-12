@@ -135,6 +135,19 @@ it('completes a requirement the host names relative to the zone, and no other na
 });
 
 describe('hosting DNS saved-plan boundary', () => {
+  it.each(['verification', 'binding'])('rechecks independent hosting DNS before apply after loss of %s', async change => {
+    const f = fixture();
+    const status = f.observed.services[0]!.customDomainStatus!['app.example.com']!;
+    status.providerVerified = true;
+    const planned = await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: 1, requireVerified: true });
+    if (!planned || 'blocked' in planned) throw Error('Expected DNS plan');
+    if (change === 'verification') status.providerVerified = false;
+    else f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'rs-2' } } });
+    expect(await applyDnsPlan(f.ctx, { ...f, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions }))
+      .toMatchObject({ kind: 'blocked', reason: expect.stringContaining(change === 'verification' ? 'no longer verified' : 'service binding changed') });
+    expect(dns.execute).not.toHaveBeenCalled();
+  });
+
   it('stages owned DNS removal without replacing the reviewed service retarget action', async () => {
     const f = retargetFixture();
     expect(f.actions[0]).toMatchObject({ type: 'replace', requiresConfirm: true, metadata: { operation: DOMAIN_RETARGET_OPERATION } });

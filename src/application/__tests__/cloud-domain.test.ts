@@ -17,6 +17,33 @@ const params = (provider: 'aws' | 'azure') => ({ project: { id: 'app-id' }, spec
 const records = [{ key: 'route', name: domain, type: 'CNAME' as const, values: ['bound.example.net'], ttl: 300, purpose: 'traffic' as const }];
 afterEach(() => vi.restoreAllMocks());
 
+it.each(['aws', 'azure'] as const)('plans DNS on a serving %s target independently of a storage update', async provider => {
+  const input = params(provider);
+  const native = { ...saved, actions: [{ type: 'update' as const, id: 'storage:images', verified: true, billable: true,
+    resource: { provider, kind: 'storage' as const, name: 'images' }, reason: 'Adjust storage' }], confirmActions: ['storage:images'] };
+  const observe = vi.fn().mockResolvedValue({ identity: 'bound-web', records, serving: true });
+  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
+  const separate = { ...saved, planRunId: 'review-dns' };
+  const persist = vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(separate);
+  expect(await planCloudDomain(ctx, input, native, observe)).toMatchObject({ planRunId: 'review-dns', confirmActions: [] });
+  expect(persist).toHaveBeenCalledOnce();
+  prepare.mockResolvedValue({ actions: [], ready: false, blocked: ['Zone unavailable'] });
+  expect(await planCloudDomain(ctx, input, native, observe)).toEqual(native);
+  observe.mockResolvedValue({ identity: 'bound-web', records, serving: false });
+  expect(await planCloudDomain(ctx, input, native, observe)).toEqual(native);
+  expect(prepare).toHaveBeenCalledTimes(2);
+  const workload = { ...native, actions: [{ ...native.actions[0]!, resource: { provider, kind: 'service' as const, name: 'web' } }] };
+  expect(await planCloudDomain(ctx, input, workload, observe)).toEqual(workload);
+  expect(observe).toHaveBeenCalledTimes(3);
+  expect(persist).toHaveBeenCalledOnce();
+  const descriptor = { owner: dns.cloudDomainDnsOwner(provider, domain), domain,
+    zone: { provider: 'cloudflare', zoneName: 'example.org', zoneId: 'zone', scope: { accountId: 'acct' } } } as dns.DnsPlanDescriptor;
+  const source = persist.mock.lastCall![1].source!;
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toContain('changed');
+  observe.mockResolvedValue({ identity: 'bound-web', records, serving: true });
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, source, observe)).toBeUndefined();
+});
+
 it.each(['aws', 'azure'] as const)('routes %s DNS through the reviewed DNS engine after native provisioning', async provider => {
   const input = params(provider);
   const engine = cloudEngineFor(input.spec, 'site')!;

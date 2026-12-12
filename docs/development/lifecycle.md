@@ -24,6 +24,15 @@ Keep the desired-state loop central: `hv_spec` defines intent, `hv_plan` compute
 
 Lifecycle infrastructure changes belong in spec/plan/apply. Do not hide creates, attaches, purchases, migrations, deploy-source changes, DNS changes, schedules, or destroys inside CI, diagnostics, or helper tools.
 
+When ordinary planning finds a verified, unchanged hosting attachment,
+review its DNS separately before unrelated CI publication. Keep registration,
+maintenance, migration, handoff and attachment changes in their dependency
+order. A missing DNS prerequisite must not block an independent workflow
+publication. On AWS and Azure a serving route can also precede independent
+data resource updates. Keep each saved OpenTofu plan whole. Recheck the
+attachment, verification, DNS requirements and exact provider identities
+when applying the DNS plan. No release or infrastructure update accompanies it.
+
 ## DG-037
 
 Treat the persisted plan as an authorization boundary. An apply handler may mutate only the resource and operation named by its current non-noop action; dependencies must be explicit plan edges. Never let a service, environment-variable, secret, deploy, or diagnostic action implicitly create, repair, attach, or destroy a database or another unrelated resource.

@@ -86,7 +86,7 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
     warnings: ['DNS changes use the saved OpenTofu plan. Run hv_plan again after apply to continue hosting readiness.'] };
 }
 
-function hostingSource(environment: Environment, spec: EnvironmentSpec, observed: ObservedState, domain: string): Record<string, unknown> | string {
+function hostingSource(environment: Environment, spec: EnvironmentSpec, observed: ObservedState, domain: string, requireVerified = false): Record<string, unknown> | string {
   const bindings = parseHostingBindings(environment);
   const binding = bindings.domainDns;
   if (!binding || binding.name !== domain || !binding.providerDomainId || !binding.serviceName || !binding.serviceId || !binding.environmentId
@@ -98,6 +98,17 @@ function hostingSource(environment: Environment, spec: EnvironmentSpec, observed
   if (matches.length !== 1 || matches[0]!.externalId !== binding.serviceId || matches[0]!.name !== binding.serviceName
     || matches[0]!.customDomainStatus?.[domain]?.providerDomainId !== binding.providerDomainId
     || binding.environmentId !== observed.environmentId) return 'The exact hosting attachment changed or was not observed. DNS records remain untouched.';
+  if (requireVerified) {
+    const serviceName = desiredDomainServiceName(spec);
+    if (spec.domain !== domain || !serviceName || serviceName !== binding.serviceName
+      || bindings.services?.[serviceName]?.serviceId !== binding.serviceId
+      || !observedDomainService(observed, { ...binding, projectId: bindings.projectId })) {
+      return 'The hosting service binding changed. Review a new DNS plan.';
+    }
+    if (matches[0]!.customDomainStatus?.[domain]?.providerVerified !== true) {
+      return 'The source domain is no longer verified. Review its existing route again.';
+    }
+  }
   const requirements = (matches[0]!.customDomainStatus?.[domain]?.dnsRecords ?? []).map(normalizeProviderDnsRecord)
     .map(record => record ? { name: record.name, type: record.type, value: record.value, purpose: record.purpose } : null)
     .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
@@ -126,7 +137,7 @@ const bindingFingerprint = (environment: Environment) => createHash('sha256')
 /** Called after the ordinary planner's fresh hosting observation, before exposing its plan. */
 export async function planHostedDns(ctx: CommandContext, params: {
   project: Project; spec: Pick<ProjectSpec, 'environments'>; environmentName: string; specRevision: number; observed: ObservedState | null;
-  actions?: PlanAction[]; adoptTrafficOnly?: boolean; verifyOnly?: boolean;
+  actions?: PlanAction[]; adoptTrafficOnly?: boolean; verifyOnly?: boolean; requireVerified?: boolean;
 }): Promise<SavedDnsPlan | { blocked: string[] } | null> {
   const spec = params.spec.environments[params.environmentName];
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
@@ -188,7 +199,7 @@ export async function planHostedDns(ctx: CommandContext, params: {
   if (cancellation && !(binding.dnsStagePending === true && binding.dnsSelection && !binding.zoneId
     && Array.isArray(binding.records) && binding.records.length === 0)) return null;
   if (!params.observed) return { blocked: ['The current hosting attachment could not be observed. DNS remains unchanged.'] };
-  const source = hostingSource(environment, spec, params.observed, domain);
+  const source = hostingSource(environment, spec, params.observed, domain, params.requireVerified);
   if (typeof source === 'string') return { blocked: [source] };
   const importedClaim = importedTrafficClaim(environment, domain);
   if (!remove && !retarget && importedClaim && importedClaim !== binding.providerDomainId) {
@@ -262,6 +273,7 @@ export async function planHostedDns(ctx: CommandContext, params: {
     return null;
   }
   return persistDnsPlanRun(ctx, { ...params, environment, prepared, source: { ...source, remove,
+    ...(params.requireVerified && { requireVerified: true }),
     ...(adoptTrafficOnly ? { adoptTrafficOnly: true } : {}), ...(retargetSource ? { retarget: retargetSource } : {}) } });
 }
 
@@ -395,7 +407,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       let observed: ObservedState;
       try { observed = await adapterResult.adapter.observe(environment); }
       catch { return { kind: 'blocked', reason: 'The hosting attachment observation failed. DNS remains unchanged.' }; }
-      const current = hostingSource(environment, spec, observed, descriptor.domain);
+      const current = hostingSource(environment, spec, observed, descriptor.domain, source.requireVerified === true);
       if (typeof current === 'string' || Object.entries(current).some(([key, value]) => !isDeepStrictEqual(source[key], value))) {
         return { kind: 'blocked', reason: typeof current === 'string' ? current : 'The hosting attachment changed. Run hv_plan again.' };
       }
