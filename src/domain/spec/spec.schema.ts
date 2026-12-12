@@ -387,8 +387,6 @@ export const databaseSpecSchema = z.object({
   credentialAliases: z.unknown().optional(),
   /** Removed: accepted transiently so spec validation emits an upgrade message. */
   freshInitialization: z.unknown().optional(),
-  /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
-  passwordGeneration: z.number().int().positive().optional(),
   /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
   appAccess: z.literal('database-only').optional(),
   /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
@@ -940,7 +938,7 @@ const secretServicesSchema = z.array(z.string().min(1)).min(1, 'services must na
   .refine(names => new Set(names).size === names.length, 'services cannot contain duplicates');
 
 const REMOVED_CREDENTIAL_TRACKING_MESSAGE =
-  'Legacy secrets.*.credential role tracking (hv_plan scope="credentials" / hv_secrets view="inventory") was removed. Remove credential from secrets.* in hv_spec; use hv_secrets action="collect"|"rotate"|"ages" (or database.passwordGeneration for OpenTofu database passwords) instead.';
+  'Legacy secrets.*.credential role tracking was removed. Remove credential from the secret declaration. Use hv_secrets action="collect" to supply an outside key.';
 
 export const delegatedSecretSpecSchema = z.object({
   /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
@@ -1988,8 +1986,6 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   ).optional(),
   dataMigration: dataMigrationSpecSchema.optional(),
   maintenance: maintenanceSpecSchema.optional(),
-  /** How often runtime secrets should be replaced; hv_status warns when one is older. Defaults to 90 days. */
-  secretRotation: z.object({ everyDays: z.number().int().min(7).max(730) }).strict().optional(),
   payments: paymentsSpecSchema.optional(),
   /** Kept only to produce an actionable migration error for old specs. */
   autofix: z.unknown().optional(),
@@ -2117,7 +2113,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.database?.credentialAliases !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
-      message: 'database.credentialAliases has been removed along with legacy non-engine database-password rotation. Remove database.credentialAliases from hv_spec; on GCP, AWS, and Azure, increment database.passwordGeneration to rotate passwords via OpenTofu.' });
+      message: 'database.credentialAliases has been removed. Remove it from the database declaration.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });

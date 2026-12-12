@@ -116,7 +116,7 @@ import { gcpEnvironmentBindingConflict, gcpCredentialsMatchProject, findPinnedGc
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
 import {
-  executeDatabaseCredential, grantWorkerWakeRead, observeDatabaseCredential, otherLogin,
+  executeDatabaseCredential, grantWorkerWakeRead, observeDatabaseCredential,
   type DatabaseCredentialMetadata, type DatabaseCredentialObservation, type DatabaseLogin, type WorkerWakeGrantMetadata,
 } from './infrastructure-engine-database.js';
 import {
@@ -228,8 +228,6 @@ export interface EngineBinding {
   workerWakeGrant?: string;
   /** When that grant was made; a later data copy replaces the tables and drops it. */
   workerWakeGrantAt?: string;
-  /** An in-progress secret rotation, so hv_secrets action="rotate" resumes where it stopped. */
-  rotation?: { startedAt: string; keys: string[]; databaseGeneration?: number };
   /** Runtime secrets copied from a migration source into Secret Manager. */
   importedSecrets?: string[];
   /** Import names awaiting approved container creation and direct value transfer. */
@@ -812,7 +810,6 @@ export async function planDatabaseCredential(params: {
   observation: DatabaseCredentialObservation;
   appAccess?: 'database-only';
   workerIamUser?: string;
-  desiredGeneration: number;
   dependsOn: string[];
   servicesUpdating: boolean;
 }): Promise<PlanAction[] | { blocked: string }> {
@@ -827,7 +824,7 @@ export async function planDatabaseCredential(params: {
   const metadata = (mode: DatabaseCredentialMetadata['mode'], login?: DatabaseLogin): DatabaseCredentialMetadata => ({
     operation: ENGINE_DATABASE_CREDENTIAL_OPERATION, mode, gcpProjectId: params.context.gcpProjectId, instanceName: database.instanceName,
     secretId: params.databaseSecretId, labels: params.labels, databaseName: database.databaseName,
-    generation: mode === 'restrict' || (appAccess && mode === 'revoke') ? observation.generation : params.desiredGeneration,
+    generation: Math.max(1, observation.generation),
     ...(appAccess ? { appAccess, ...(mode === 'initialize' ? { setupLogin: true } : {}), region: params.context.region, ...(params.workerIamUser ? { workerIamUser: params.workerIamUser } : {}),
       ...(observation.latestVersion ? { expectedVersion: observation.latestVersion } : {}) } : {}),
     ...(login ? { login } : {}),
@@ -860,12 +857,6 @@ export async function planDatabaseCredential(params: {
     return [{ ...base, type: 'update',
       reason: `Every service now uses the new database password; Hypervibe will revoke the previous password (${observation.retirePending}).`,
       metadata: metadata('revoke', observation.retirePending) as unknown as Record<string, unknown> }];
-  }
-  if (observation.generation < params.desiredGeneration) {
-    const next = otherLogin(observation.login!);
-    return [{ ...base, type: 'update',
-      reason: `Hypervibe will rotate the database password with no downtime: set a new password on the idle login (${next}), then move services to it before revoking the old one.`,
-      metadata: metadata('rotate', next) as unknown as Record<string, unknown> }];
   }
   return [];
 }
@@ -1932,7 +1923,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       observation: databaseCredential,
       appAccess: databaseSpec.appAccess ?? (setupLogin && !databaseCredential.ready ? 'database-only' : undefined),
       workerIamUser: onDemandWorkers.length ? wakeUser : undefined,
-      desiredGeneration: databaseSpec.passwordGeneration ?? 1,
       dependsOn: [...(databaseAction && databaseAction.type !== 'noop' ? [databaseAction.id] : []), ...secretDependencies([databaseSecretId])],
       servicesUpdating: serviceActions.some((action) => action.id.startsWith('service:') && action.type !== 'noop'),
     })

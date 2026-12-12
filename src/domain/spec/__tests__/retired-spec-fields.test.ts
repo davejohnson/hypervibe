@@ -130,6 +130,22 @@ function rawInsertSpec(
 }
 
 describe('curated retired spec field tolerance', () => {
+  it.each(['cloudrun', 'aws', 'azure'])('keeps an older %s app readable and rejects new rotation settings', provider => {
+    const project = new ProjectRepository().create({ name: 'old-secret-settings', defaultPlatform: 'railway' });
+    rawInsertSpec(project.id, 1, { version: 1, project: project.name, environments: { staging: {
+      hosting: { provider }, services: { web: {} }, secretRotation: { everyDays: 30 }, database: { engine: 'postgres', passwordGeneration: 4 },
+    } } });
+    const store = new SpecStore();
+    const current = store.get(project)!.spec.environments.staging!;
+    expect(current).not.toHaveProperty('secretRotation');
+    expect(current.database).not.toHaveProperty('passwordGeneration');
+    const revised = store.merge(project, { environments: { staging: { services: { web: { healthCheckPath: '/ready' } } } } });
+    expect(revised.spec.environments.staging!.services.web!.healthCheckPath).toBe('/ready');
+    for (const patch of [{ secretRotation: { everyDays: 30 } }, { database: { passwordGeneration: 5 } }]) {
+      expect(() => store.merge(project, { environments: { staging: patch } })).toThrow(/rotation|passwordGeneration/i);
+    }
+  });
+
   it('readRepoSpecFile silently removes retired fields and keeps the raw document for contract hashing', () => {
     const rawDoc = legacySpecDocument('hls-legacy');
     const repoDir = createGitRepo('hls-legacy', rawDoc);

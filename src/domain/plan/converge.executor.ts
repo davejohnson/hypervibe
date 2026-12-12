@@ -65,6 +65,9 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
   // A database made on the app's existing shared server is a create the person must see, yet it starts no new charge:
   // the server is the billable thing, and its own create is marked so. Only that exact step is exempt.
   const sharedStep = action.metadata?.operation === 'gcpSharedDatabase' ? String(action.metadata.step) : undefined;
+  if (action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'rotate') {
+    ctx.addIssue({ code: 'custom', message: 'Managed database password rotation was retired. Run hv_plan for a fresh review.' });
+  }
   const restrictDatabase = action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'restrict';
   if (restrictDatabase || action.id === 'database-access:postgres') {
     if (!restrictDatabase || action.id !== 'database-access:postgres' || action.type !== 'update' || action.requiresConfirm !== true
@@ -78,7 +81,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
     // can never present a deletion as an update or a new server as free.
     const destroys = sharedStep === 'release' || sharedStep === 'remove-server';
-    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
+    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
     // Confirmation is given by action id, so the id must name the step it runs.
     // A cap is only ever one the setup can ask for, and the step that changes it must say which.
     const cap = action.metadata?.connectionLimit;

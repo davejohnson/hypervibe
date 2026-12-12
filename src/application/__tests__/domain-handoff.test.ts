@@ -25,7 +25,6 @@ import { mergeRepoPlatformBindings } from '../../domain/spec/repo-bindings-file.
 import { resolveServiceBaseUrl } from '../../domain/services/health.service.js';
 import * as engine from '../infrastructure-engine.js';
 import { cloudEngineFor } from '../cloud-engines.js';
-import * as secrets from '../secret-rotation.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { exactHandoffDnsChanges, handoffReviewSchema } from '../../domain/plan/domain-handoff.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
@@ -397,7 +396,6 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect((await f.plan()).actions).toMatchObject([{ type: 'noop', resource: { name: hostname } }]);
     new SpecStore().replace(f.params.project, f.params.spec);
     vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
-    vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret ages in this fixture.' });
     const status = () => commands.execute('hv_status', { project: f.params.project.name, env: 'next' });
     expect(await status()).toMatchObject({ ok: true, data: { edgeDomain: { state: 'serving', publicUrl: 'https://example.com', nativeOrigin: `https://${f.native}`,
       worker: 'forwarder', note: expect.stringMatching(/Cloudflare Worker named forwarder forwards example\.com to next and is in use\. Do not delete it/) } } });
@@ -525,7 +523,6 @@ describe('retaining a live hostname when retiring its old hosting environment', 
     expect(target.platformBindings.edgeDomain).toMatchObject({ recordId: 'zone/record' });
     expect(domainHandoffBlocker(f.params.spec, 'next', target)).toBeUndefined();
     vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
-    vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret ages in this fixture.' });
     expect(await commands.execute('hv_status', { project: request.project, env: 'next' })).toMatchObject({
       data: { edgeDomain: { state: 'unverified', owner: 'target', publicUrl: 'https://example.com' } },
     });
@@ -779,7 +776,6 @@ describe('retaining a live hostname when retiring its old hosting environment', 
       expect(await teardown()).toMatchObject({ ok: false, error: { details: { blocked: [
         expect.stringMatching(/still forwards example\.com.*hv_plan scope="domain-handoff"/s)] } } });
       vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
-      vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret ages in this fixture.' });
       expect(await commands.execute('hv_status', { project: f.params.project.name, env: 'next' })).toMatchObject({ ok: true,
         data: { edgeDomain: { state: 'unverified', worker: 'forwarder', reason: expect.stringMatching(/hv_plan scope="domain-handoff"/) } } });
 

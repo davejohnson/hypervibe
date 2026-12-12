@@ -66,6 +66,23 @@ async function makeClient() {
 }
 
 describe('reduced secret command surface', () => {
+  it.each(['cloudrun', 'aws', 'azure'])('rejects the retired actions before looking up credentials on %s', async provider => {
+    const ctx = createToolContext();
+    const project = ctx.repos.projects.create({ name: 'secret-actions', defaultPlatform: 'railway' });
+    new SpecStore().replace(project, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { staging: { hosting: { provider }, services: { web: {} } } } }));
+    const commands = new CommandRegistry(ctx);
+    registerHvSecretsTools(commands, ctx);
+    const resolve = vi.spyOn(ctx, 'resolveProjectOrThrow');
+    for (const action of ['ages', 'rotate']) {
+      const result = await commands.execute('hv_secrets', { project: project.name, env: 'staging', action });
+      expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', details: { fieldErrors: { action: expect.any(Array) } } } });
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    const schema = commands.get('hv_secrets')!.inputSchema;
+    for (const action of ['collect', 'reveal']) expect(schema.safeParse({ env: 'staging', action, key: 'API_KEY' }).success).toBe(true);
+  });
+
   it('lists sources by default and keeps secret managers read-only', async () => {
     const client = await makeClient();
     expect(await client.names()).toEqual(['hv_secrets']);

@@ -16,7 +16,6 @@ import { planScheduleActivations } from '../domain/services/schedule-activation.
 import { applyProjectCareDefaults } from '../domain/spec/project-care.js';
 import { planDomainRedirects, redirectReviewStep } from '../application/domain-redirects.js';
 import { projectDefaultBranch } from '../application/project-care-defaults.js';
-import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
 import { classifyPlanBlocks } from '../domain/plan/plan-block.js';
 import {
@@ -1535,13 +1534,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained,
         }, { warnings: [engine.blocked] });
         if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { details: { accessReview: access() }, next: ['hv_connections'] });
-        const ages = await secretAges(ctx, project, specResult.spec, envName);
-        if (!('blocked' in ages)) {
-          const notes = secretAgeNotes(ages);
-          if (notes.overdue) engine.warnings.push(notes.overdue);
-          // A failed read is not "fresh": say the age is unknown instead of staying silent.
-          if (notes.unreadable) engine.warnings.push(notes.unreadable);
-        }
         const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
           environmentSpec: envSpec,
           environment: retainedEnvironment,
@@ -2013,7 +2005,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       project: projectField,
       planId: z.string().describe('Plan id returned by hv_plan'),
       useBrowserApproval: z.boolean().optional().describe('Use the approval recorded in the browser for this exact plan. Omit confirmActions when using this option.'),
-      confirmActions: z.array(z.string()).optional().describe('Exact action ids for consequential confirmation-gated changes such as purchases, deletion, or an application-secret rotation.'),
+      confirmActions: z.array(z.string()).optional().describe('Exact action ids for consequential confirmation-gated changes such as purchases, deletion, or replacing an application secret.'),
     },
     wrapCommandHandler(async ({ project: projectRef, planId, confirmActions, useBrowserApproval }) => {
       if (useBrowserApproval && confirmActions) return commandError('VALIDATION', 'Use the browser approval or supply explicitly confirmed action IDs.');

@@ -12,7 +12,6 @@ import { CommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
 import * as githubSignIn from '../../application/github-sign-in.js';
 import * as engine from '../../application/infrastructure-engine.js';
-import * as secrets from '../../application/secret-rotation.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -41,7 +40,6 @@ it('captures current registered hv_status responses for the companion decoder co
     { service: 'unobserved-worker', mode: 'always-on' },
     { service: 'blocked-worker', mode: 'on-demand', instances: 1, waker: { state: 'FAILED', readError: 'access denied' } },
   ], warnings: ['Worker blocked-worker cannot read pending work.'] });
-  vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret-age observation in this contract fixture.' });
   vi.spyOn(PlanService.prototype, 'observeEnvironment').mockResolvedValue({ observed: {
     provider: 'railway', observedAt: '2026-11-17T12:00:00.000Z', projectExists: true, services: [], databases: [],
     partial: false, warnings: [],

@@ -194,14 +194,14 @@ describe('server tool surface', () => {
     await server.close();
   });
 
-  it('advertises the mixed secret tool as write-capable without removing read modes', async () => {
+  it('advertises collection and private reveal on the write-capable secret tool', async () => {
     // MCP annotations describe the whole tool, not a selected input mode:
     // https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations
-    // Ages only inspects secrets, while collect/rotate change them.
+    // Collection can write a value. Reveal opens it privately.
     const { client, server } = await makeClient();
     try {
       const tool = (await client.listTools()).tools.find(({ name }) => name === 'hv_secrets')!;
-      expect(tool.inputSchema.properties?.action).toMatchObject({ enum: ['collect', 'rotate', 'ages', 'reveal'] });
+      expect(tool.inputSchema.properties?.action).toMatchObject({ enum: ['collect', 'reveal'] });
       expect(tool.inputSchema.properties?.view).toBeUndefined();
       expect(tool.annotations?.readOnlyHint).toBe(false);
     } finally {

@@ -90,11 +90,9 @@ describe('apply the reviewed Cloud SQL permission change', () => {
     expect(await run()).toMatchObject({success: true});
     expect(secrets.writeSecretVersion).not.toHaveBeenCalled();
   });
-  it('refuses a legacy initialization or rotation plan against active scoped credentials', async () => {
+  it('refuses legacy initialization over active scoped credentials', async () => {
     vi.mocked(secrets.observeSecret).mockResolvedValue({state: 'present', value:{...secret.value, labels:{...labels, 'hv-db-access': 'database-only'}}});
-    for (const mode of ['initialize', 'rotate']) {
-      expect(await run({mode, appAccess: undefined})).toMatchObject({success: false, status: 'blocked'});
-    }
+    expect(await run({mode: 'initialize', appAccess: undefined})).toMatchObject({success: false, status: 'blocked'});
     expect(data.sqlAdmin).not.toHaveBeenCalled();
     expect(secrets.writeSecretVersion).not.toHaveBeenCalled();
   });

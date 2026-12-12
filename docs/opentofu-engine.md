@@ -48,7 +48,7 @@ configuration, authentication, resource identities and deployment behavior.
 | Calculate resource changes for migrated GCP resources | OpenTofu + Google provider |
 | Execute those reviewed changes (the exact saved plan) | OpenTofu |
 | Provider resource state | OpenTofu (encrypted, Hypervibe-held key) |
-| Secret ownership, generation, rotation, redaction | Hypervibe |
+| Secret ownership, generation and redaction | Hypervibe |
 | Builds, releases, logs, DB queries, migrations, recovery, health | Hypervibe (retained adapters) |
 | Project identity, bindings, approval records, history | Hypervibe |
 
@@ -693,11 +693,11 @@ Design notes:
 
 ### Dedicated Cloud SQL application permissions
 
-New dedicated Cloud SQL declarations written by `hv_spec` and newly proposed migration destinations record `database.appAccess: "database-only"`. Hypervibe creates the two rotating application logins with the ability to act as `app_owner` for migrations. They cannot administer PostgreSQL roles or create databases. OpenTofu manages a separate setup login on fresh instances. Its credential stays out of the app, the connection secret and OpenTofu state.
+New dedicated Cloud SQL declarations written by `hv_spec` and newly proposed migration destinations record `database.appAccess: "database-only"`. Hypervibe creates two application logins with the ability to act as `app_owner` for migrations. They cannot administer PostgreSQL roles or create databases. OpenTofu manages a separate setup login on fresh instances. Its credential stays out of the app, the connection secret and OpenTofu state.
 
 The policy removes privileges granted to every login through PostgreSQL's `PUBLIC` role on the environment's `app` database. The two application logins retain explicit connection rights. An on-demand worker uses its reviewed IAM login to connect and read the app's tables. Hypervibe checks for other logins that depend on public access and stops for review if their privileges would change. PostgreSQL's own maintenance accounts retain their access. Other databases on the server keep their own access lists.
 
-An upgrade preserves existing database declarations and credentials. To change one existing dedicated environment, set `environments.<name>.database.appAccess` to `"database-only"` with `hv_spec`. Review the `database-access:postgres` action from `hv_plan` and confirm it with `hv_apply`. The action keeps the app's current password, `DATABASE_URL` version and object ownership. Password rotations preserve the recorded permissions.
+An upgrade preserves existing database declarations and credentials. To change one existing dedicated environment, set `environments.<name>.database.appAccess` to `"database-only"` with `hv_spec`. Review the `database-access:postgres` action from `hv_plan` and confirm it with `hv_apply`. The action keeps the app's current password, `DATABASE_URL` version and object ownership.
 
 On PostgreSQL 16 and later, a database initialized by an older Hypervibe release can carry an automatic grant that lets `app_a` grant `app_owner` to other logins. Hypervibe checks for this grant after Cloud SQL updates both logins. If it remains, the upgrade stops. Ask Cloud SQL support to remove the creator’s `ADMIN OPTION` while preserving ordinary `app_owner` membership for both logins, then run the permission plan again. [PostgreSQL creator grants](https://www.postgresql.org/docs/16/role-attributes.html)
 
@@ -797,11 +797,10 @@ Rules it enforces:
   server itself says none exists and none was ever finished for that
   environment; a finished one that has gone missing blocks.
 - A new password is proven to open that environment's database before it is
-  published. Rotation (`passwordGeneration`) sets the idle login, publishes,
-  and switches the old login off only after checking, at that moment, that
-  every service and job (the release job included) runs the reviewed secret
-  version. A secret version Google stored without Hypervibe hearing back is
-  set aside and replaced on the next plan.
+  published. When an earlier release already issued a replacement, a fresh
+  plan can retire the previous login after every service and job uses the
+  reviewed version. A credential write with a lost acknowledgement is repaired
+  without replacing the login the app currently uses.
 - Two applies at once is normal. Whoever is turned away (a replaced
   administrator password, Cloud SQL busy with another change) is told to run
   again; it is never reported as damage.
@@ -863,7 +862,7 @@ succeeded:
   the databases and roles, and setting its password through the Admin API on
   each apply worked. Cloud SQL accepted the pre-hashed (SCRAM) passwords and
   `PASSWORD NULL` for the environments' logins.
-- Rotation on one environment: new password on the idle login, services moved
+- In that release, rotation placed a new password on the idle login, services moved
   to the new secret version, previous login switched off. The app kept
   answering throughout and the other environment was untouched.
 - Server removal was refused while both environments used the server. After
@@ -1046,7 +1045,7 @@ rehearsal and no way back built in: moving back is the opposite move, below.
 
 - While a move is under way, these are refused with the reason: putting
   `"placement": "app"` back, tearing the environment down, removing its
-  database, changing its password (`passwordGeneration`), removing the shared
+  database, removing the shared
   server, and any other step on that database from an older saved plan. A move
   cannot be cancelled once the own server exists; it has to be finished.
 - Refused before anything is created or paused: a database not fully set up, a
