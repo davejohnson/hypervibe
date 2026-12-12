@@ -854,6 +854,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
+  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision) {
+    return invalidSpec ?? {
+      kind: 'executed', envName, actionScopedWarnings: [],
+      result: { success: false, error: 'The app spec changed after this plan was reviewed. Re-run hv_plan.', receipts: [] },
+    };
+  }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
     && (action.resource.kind === 'repo'
       || action.resource.kind === 'secret' && action.resource.provider === 'github'

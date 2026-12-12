@@ -14,6 +14,7 @@ import { cloudEngines } from '../cloud-engines.js';
 import { engineSecretStore } from '../engine-secrets.js';
 import * as engine from '../infrastructure-engine.js';
 import * as awsEngine from '../infrastructure-engine-aws.js';
+import * as movedDomains from '../moved-domain-record.js';
 
 let directory: string;
 beforeEach(() => {
@@ -127,6 +128,29 @@ describe('saved cloud ownership at hv_apply', () => {
 // (docs/opentofu-engine-aws.md). Terminal planners are replaced to forbid writes;
 // the public command validation, persisted spec selection and dispatch stay real.
 describe('engine hv_plan command boundaries', () => {
+  it('asks for a new infrastructure plan after an ordinary spec edit before contacting the cloud', async () => {
+    const f = fixture('aws');
+    const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+    const review = (revision: number) => recordEnginePlan({ projectId: f.project.id, environmentId: env.id,
+      environmentName: env.name, specRevision: revision, actions: [], warnings: [],
+      engine: { planId: 'offline-review', aws: { accountId: '123456789012', region: 'us-east-1' } } });
+    const original = review(1);
+    new ProjectSpecRepository().insert(f.project.id, 2, projectSpecSchema.parse({ ...f.spec, environments: {
+      staging: { ...f.spec.environments.staging, services: { web: { healthCheckPath: '/ready' } } },
+    } }));
+    const apply = vi.spyOn(awsEngine, 'applyAwsInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'Reached AWS.' });
+    const syncDomain = vi.spyOn(movedDomains, 'syncMovedDomainRecord');
+    const browser = await f.commands.execute('hv_apply', { project: f.project.name, planId: original.planRunId, useBrowserApproval: true });
+    expect(browser).toMatchObject({ ok: false, error: { details: { planId: original.planRunId } }, next: ['hv_runs'] });
+    const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: original.planRunId });
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('hv_plan') },
+      agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(apply).not.toHaveBeenCalled();
+    expect(syncDomain).not.toHaveBeenCalled();
+    await f.commands.execute('hv_apply', { project: f.project.name, planId: review(2).planRunId });
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
   it('shows a newly declared secret reader alongside exact, dated applied controls', async () => {
     const f = fixture('aws');
     const env = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });
