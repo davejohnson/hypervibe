@@ -817,7 +817,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if ('blocked' in planned) {
           return commandError('VALIDATION', 'Removing the shared database server is blocked.', {
             details: { blocked: planned.blocked },
-            agentInstruction: { action: 'stop_and_report', message: 'Report each blocker in plain language. Do not work around it with provider CLIs or APIs.' },
             next: ['hv_plan'],
           });
         }
@@ -1025,7 +1024,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           });
           return commandError('VALIDATION', 'The infrastructure plan is blocked.', {
             details: { blocked: planned.blocked },
-            agentInstruction: { action: 'stop_and_report', message: 'Report each blocker in plain language. Do not work around it with provider CLIs or APIs.' },
             next: ['hv_spec', 'hv_connections'],
           });
         }
@@ -2064,7 +2062,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           details: { planId: outcome.reviewPlanId }, hint: 'Open its review to see its current status. An expired or changed plan needs a new review.',
           next: ['hv_runs'],
         });
-        const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+        const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, nextCall: outcome.nextCall,
           connectionAfter: 'Then re-run hv_plan and hv_apply.', connectionNext: ['hv_connections', 'hv_plan', 'hv_apply'] });
         return commandError(recovery.code, recovery.message, recovery);
       }

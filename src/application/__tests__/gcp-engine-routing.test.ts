@@ -119,6 +119,25 @@ describe('GCP engine public routing', () => {
     expect(f.plan).not.toHaveBeenCalled();
   });
 
+  it.each(['aws', 'azure', 'cloudrun'] as const)('offers a settings review instead of restarting %s', async provider => {
+    const f = fixture(provider);
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    const request = { project: f.project.name, env: 'staging' };
+    const result = await f.commands.execute('hv_deploy', { ...request, redeployCurrent: true, confirm: true });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(result.error?.details).toEqual({ suggestedCall: { command: 'hv_plan', input: { ...request, scope: 'infrastructure' } } });
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.infrastructure).not.toHaveBeenCalled();
+    const { suggestedCall } = result.error?.details as { suggestedCall: { command: string; input: Record<string, string> } };
+    f.infrastructure.mockResolvedValue({ planRunId: 'review', environmentName: 'staging', specRevision: 1,
+      actions: [], confirmActions: [], warnings: [] });
+    expect(await f.commands.execute(suggestedCall.command, suggestedCall.input)).toMatchObject({
+      ok: true, data: { planId: 'review', environment: 'staging', scope: 'infrastructure' } });
+    expect(f.release).not.toHaveBeenCalled();
+    const blocked = await f.commands.execute('hv_deploy', request);
+    expect(blocked).toMatchObject({ ok: false, agentInstruction: { action: 'stop_and_report' } });
+  });
+
   it.each([undefined, 'opentofu'] as const)('routes hv_deploy with persisted engine=%s', async engineChoice => {
     const f = fixture('cloudrun', engineChoice);
     // Existing persisted specs can predate the current provider maturity gate.
@@ -239,8 +258,25 @@ describe('GCP engine public routing', () => {
       const execute = vi.spyOn(ConvergeExecutor.prototype, 'execute').mockRejectedValue(new Error('LEGACY_EXECUTOR_REACHED'));
       const result = await executePlanApply(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: run.id, confirmActions: ['service:web'] });
       expect(result).toMatchObject({ kind: 'blocked', applyBlocked: [{ provider: engineId, reason: expect.stringContaining('requires an OpenTofu plan') }] });
+      new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+      const reply = await f.commands.execute('hv_apply', { project: f.project.name, planId: run.id, confirmActions: ['service:web'] });
+      expect(reply).toMatchObject({ ok: false, agentInstruction: { action: 'continue' }, next: ['hv_plan'],
+        error: { details: { blocked: [{ provider: engineId }], suggestedCall: { command: 'hv_plan',
+          input: { project: f.project.name, env: 'staging', scope: 'infrastructure' } } } } });
       expect(execute).not.toHaveBeenCalled();
     });
+
+  it('does not suggest a new plan when the recorded environment differs from the saved target', async () => {
+    const f = fixture('aws');
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+    const other = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'other' });
+    const run = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: other.id, type: 'plan',
+      plan: { kind: 'hv_plan', scope: 'full', environmentName: 'staging', specRevision: 1, observedFingerprint: null, actions: [] } });
+    const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: run.id });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'stop_and_report' } });
+    expect(result.error?.details).not.toHaveProperty('suggestedCall');
+  });
 
   it('launches a saved GCP spec without an engine flag', async () => {
     const f = fixture('cloudrun');

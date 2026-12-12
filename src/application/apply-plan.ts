@@ -1,4 +1,6 @@
 import { redactExactValues } from '../utils/redact-exact-values.js';
+import { infrastructurePlanCall } from './command-environment.js';
+import { continueWith, type SafeNextCall } from './results.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
@@ -493,10 +495,14 @@ export function connectionRecoveryDetails(
 
 export function planBlockRecovery(
   blocked: PlanBlock[],
-  options: { project?: string; gitRemoteUrl?: string; connectionAfter: string; connectionNext: string[] }
+  options: { project?: string; gitRemoteUrl?: string; connectionAfter: string; connectionNext: string[]; nextCall?: SafeNextCall }
 ) {
   const { connections, prerequisites } = classifyPlanBlocks(blocked);
   const reasons = prerequisites.map(block => block.reason).filter(Boolean).join(' ');
+  if (options.nextCall && !connections.length) {
+    const { details, next = [], agentInstruction } = continueWith(options.nextCall);
+    return { code: 'VALIDATION' as const, message: reasons, hint: '', agentInstruction, next, details: { blocked, ...details } };
+  }
   const prerequisiteHint = prerequisites.length
     ? `Prerequisites are incomplete. ${reasons} Resolve the reported gaps, then run hv_plan to review a fresh plan before applying or deploying.`
     : '';
@@ -678,7 +684,7 @@ export type PlanApplyOutcome =
   | { kind: 'plan_not_found'; error: string }
   | { kind: 'env_missing'; envName: string }
   | { kind: 'input_required'; envName: string; requirements: DelegatedSecretInputRequirement[] }
-  | { kind: 'blocked'; applyBlocked: ConnectionBlock[]; reviewPlanId?: string }
+  | { kind: 'blocked'; applyBlocked: ConnectionBlock[]; reviewPlanId?: string; nextCall?: SafeNextCall }
   | {
     kind: 'executed';
     envName: string;
@@ -1016,8 +1022,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (invalidSpec && planScope !== 'repository') return invalidSpec;
   const engine = cloudEngineFor(spec, envName);
   if (engine && planScope !== 'repository') {
+    const sameTarget = loaded.run.projectId === project.id && recordedEnvironment && loaded.run.environmentId === recordedEnvironment.id;
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engine.id,
-      reason: 'This environment requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
+      reason: 'This environment requires an OpenTofu plan. The older plan cannot be applied. Review a new plan with hv_plan.' }],
+      ...(sameTarget && planScope === 'full' && { nextCall: infrastructurePlanCall(project.name, spec, envName) }) };
   }
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };

@@ -395,7 +395,7 @@ describe('settings-only migration', () => {
     const result = await f.migrate(true);
     expect(f.writes).toEqual(['SENTRY_DSN', 'STRIPE_KEY']);
     expect(f.imported()).toEqual(['SENTRY_DSN', 'STRIPE_KEY']);
-    expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/2 runtime setting\(s\) are in AWS Parameter Store for testing.*hv_plan scope="infrastructure"/) });
+    expect(result).toMatchObject({ status: 'settings_ready', secretsImported: 2, message: expect.stringContaining('AWS Parameter Store') });
     expect(JSON.stringify(result)).not.toContain('sk_live_value');
   });
 
@@ -420,7 +420,7 @@ describe('settings-only migration', () => {
   it('records nothing as imported when the store rejects a value', async () => {
     const f = fixture(async (key) => key === 'STRIPE_KEY' ? 'Parameter Store did not accept STRIPE_KEY (AccessDenied).' : undefined);
     const result = await f.migrate(true);
-    expect(result).toMatchObject({ status: 'blocked', message: 'Parameter Store did not accept STRIPE_KEY (AccessDenied). Nothing was recorded as imported. Run the migration again.' });
+    expect(result).toMatchObject({ status: 'blocked', message: 'Parameter Store did not accept STRIPE_KEY (AccessDenied). The import did not finish. Some settings may already be saved. Check the destination before retrying.' });
     expect(f.imported()).toBeUndefined();
   });
 });

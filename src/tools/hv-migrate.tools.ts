@@ -7,7 +7,8 @@ import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { retirementStatus } from '../application/retirement-status.js';
 import { migrateEnvironment } from '../application/migrate.js';
-import { commandError, commandSuccess, wrapCommandHandler, noSpec } from '../application/results.js';
+import { infrastructurePlanCall } from '../application/command-environment.js';
+import { commandError, commandSuccess, continueWith, wrapCommandHandler, noSpec } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectField } from './schemas.js';
 
@@ -90,6 +91,10 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
           return commandSuccess({ ...result, ...(resultRunId && { resultRunId }) }, { hint: result.message, warnings, next: ['hv_migrate'] });
         case 'needs_secret_import':
           return commandSuccess(result, ask('Show the described changes and setting names. After the user approves those changes, call again with importSecrets=true.'));
+        case 'settings_ready': {
+          const review = continueWith(infrastructurePlanCall(project.name, specResult.spec, to));
+          return commandSuccess({ ...result, ...review.details }, { ...review, warnings });
+        }
         case 'needs_copy_approval':
           return commandSuccess(result, ask('Explain what will be copied and that existing target data is replaced, then call again with copyData=true after approval.'));
         case 'needs_billing_choice':
@@ -105,11 +110,11 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
         case 'pending':
           return commandSuccess(result, { hint: (result.planId ? `Continue hv_migrate with planId ${JSON.stringify(result.planId)} and the same approved confirmActions ${JSON.stringify(result.confirmActions ?? [])}.` : 'Some steps are still settling. Call hv_migrate again shortly.') + continueCutover, warnings, next: ['hv_migrate'] });
         case 'blocked':
+          if (result.nextCall) return commandError('VALIDATION', result.message, { warnings, ...continueWith(result.nextCall) });
           return commandError('VALIDATION', result.message, {
             details: resultRunId ? { ...(result.details && typeof result.details === 'object' && !Array.isArray(result.details)
               ? result.details : result.details === undefined ? {} : { checks: result.details }), resultRunId } : result.details,
             warnings,
-            agentInstruction: { action: 'stop_and_report', message: 'Explain the blocker in plain language. Do not work around it with provider tools.' },
             next: result.next ?? ['hv_migrate', 'hv_spec'],
           });
         default:

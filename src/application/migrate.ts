@@ -8,6 +8,7 @@ import { chooseCloudSqlVersion, newCloudSqlSettings, sharedServerOldestMajor, un
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapters/db/migration-target-lease.js';
 import { cloudEngineFor } from './cloud-engines.js';
+import { infrastructurePlanCall } from './command-environment.js';
 import { engineSecretStore } from './engine-secrets.js';
 import { ConvergeExecutor, type ActionReceipt } from '../domain/plan/converge.executor.js';
 import { createCommandRegistry } from './commands.js';
@@ -98,6 +99,7 @@ export type MigrateResult = (
   | { status: 'setup_saved'; message: string }
   | { status: 'source_inspected'; source: string; inventory: MigrationSourceInventory }
   | { status: 'needs_secret_import'; keys: string[]; message: string }
+  | { status: 'settings_ready'; secretsImported: number; message: string }
   | { status: 'needs_copy_approval'; database?: { tables: number; rows: string; version: string }; storage: string[]; message: string }
   | {
       status: 'migrated';
@@ -246,19 +248,21 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
   spec: ProjectSpec; sourceSpec: EnvironmentSpec; sourceEnvironment: Environment;
 }): Promise<MigrateResult> {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
-  if (!target) return { status: 'blocked', message: `Environment ${params.to} has no local record yet. Run hv_plan scope="infrastructure" first.` };
+  if (!target) return { status: 'blocked', message: `Environment ${params.to} needs an infrastructure plan before settings can be imported.`,
+    nextCall: infrastructurePlanCall(params.project.name, params.spec, params.to) };
   const environment = () => ctx.repos.environments.findById(target.id) ?? target;
   const engine = () => (environment().platformBindings as { engine?: EngineBinding }).engine ?? {};
   const { importedSecrets: alreadyImported, retainedDatabaseAliasImports } = engine();
   const settings = alreadyImported ? undefined : await sourceSettings(ctx, { ...params, retainedDatabaseAliasImports });
   if (settings && 'blocked' in settings) return { status: 'blocked', message: settings.blocked };
+  const note = settings && skippedSettingsNote(settings.notCopied).trim();
   if ((settings?.keys ?? alreadyImported)?.length === 0) {
-    const note = settings && skippedSettingsNote(settings.notCopied).trim();
-    return { status: 'blocked', message: `There are no runtime settings to import into ${params.to}. Continue with hv_plan scope="infrastructure", hv_apply and hv_deploy. Copying data to this cloud is not available yet.`,
-      ...(note && { warnings: [note] }) };
+    if (note) return { status: 'blocked', message: `Review the skipped settings for ${params.to} before continuing with hv_deploy.`, warnings: [note] };
+    return { status: 'settings_ready', secretsImported: 0,
+      message: `There are no runtime settings to import into ${params.to}. This migration only handles settings. Data and traffic are unchanged.` };
   }
   const store = await engineSecretStore(ctx, params.project, params.spec, params.to);
-  if ('blocked' in store) return { status: 'blocked', message: store.blocked };
+  if ('blocked' in store) return { status: 'blocked', message: store.blocked, nextCall: store.nextCall };
   if (settings) {
     const { values, keys, notCopied } = settings;
     if (!params.importSecrets) {
@@ -270,12 +274,14 @@ async function migrateSettingsOnly(ctx: CommandContext, params: {
     }
     for (const key of keys) {
       const failure = await store.write(key, values[key]!);
-      if (failure) return { status: 'blocked', message: `${failure} Nothing was recorded as imported. Run the migration again.` };
+      if (failure) return { status: 'blocked', message: `${failure} The import did not finish. Some settings may already be saved. Check the destination before retrying.` };
     }
     ctx.repos.environments.updatePlatformBindings(target.id, { engine: { ...engine(), kind: 'opentofu', importedSecrets: keys } });
   }
   const imported = engine().importedSecrets ?? [];
-  return { status: 'blocked', message: `${imported.length} runtime setting(s) are in ${store.name} for ${params.to}. Run hv_plan scope="infrastructure" and hv_apply so the services read them, then hv_deploy. Copying data to this cloud is not available yet.` };
+  return { status: 'settings_ready', secretsImported: imported.length,
+    message: `${imported.length} runtime ${imported.length === 1 ? 'setting is' : 'settings are'} in ${store.name} for ${params.to}. Services will use them after the reviewed plan is applied. Data and traffic are unchanged.`,
+    ...(note && { warnings: [note] }) };
 }
 
 interface MigrateParams {

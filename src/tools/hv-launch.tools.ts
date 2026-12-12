@@ -6,7 +6,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { GCP_REVIEWED_ACCESS, LAUNCH_ACCESS_IDS, launchEnvironment } from '../application/launch.js';
-import { commandError, commandSuccess, wrapCommandHandler, noSpec } from '../application/results.js';
+import { commandError, commandSuccess, continueWith, wrapCommandHandler, noSpec } from '../application/results.js';
 import { redirectReviewStep } from '../application/domain-redirects.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectField, envField } from './schemas.js';
@@ -157,9 +157,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             next: ['hv_launch', 'hv_status'],
           });
         case 'blocked':
+          if (result.nextCall) return commandError('VALIDATION', result.message, continueWith(result.nextCall));
           return commandError('VALIDATION', result.message, {
             details: result.details,
-            agentInstruction: { action: 'stop_and_report', message: 'Explain the blocker in plain language and the one next step. Do not work around it with provider CLIs or APIs.' },
             next: result.next ?? ['hv_spec', 'hv_launch'],
           });
         case 'live': {

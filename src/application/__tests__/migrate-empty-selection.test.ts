@@ -60,7 +60,7 @@ function fixture(provider: 'cloudrun' | 'aws' | 'azure' = 'cloudrun', bucket = f
     : { status: 'live', urls: { web: 'https://target.invalid' }, releases: [], infrastructureRounds: 0 });
   const write = vi.spyOn(engine, 'writeSecretVersion').mockResolvedValue(undefined);
   const transferJob = vi.spyOn(transfer, 'runTransferJob');
-  const writeAws = vi.fn(async () => undefined);
+  const writeAws = vi.fn(async (): Promise<string | undefined> => undefined);
   vi.spyOn(engineSecrets, 'engineSecretStore').mockResolvedValue({
     name: 'AWS Parameter Store', observe: async () => 'absent', write: writeAws,
   });
@@ -70,17 +70,68 @@ function fixture(provider: 'cloudrun' | 'aws' | 'azure' = 'cloudrun', bucket = f
   const commands = createCommandRegistry(ctx);
   const run = (options = {}) => commands.execute('hv_migrate', { project: project.id, from: 'source', to: 'target', ...options });
   const binding = () => ctx.repos.environments.findById(target.id)!.platformBindings.engine as engine.EngineBinding;
-  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx, archive };
+  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx, archive, project };
 }
 
 describe('hv_migrate empty selections', () => {
+  const targetPlan = { command: 'hv_plan', input: { project: 'empty-selection', env: 'target', scope: 'infrastructure' } };
+
+  it('can review a new AWS destination by its public name before reading settings', async () => {
+    const f = fixture('aws');
+    new SpecStore().merge(f.project, { environmentNames: { other: 'preview' },
+      environments: { other: { hosting: { provider: 'aws' }, services: { web: {} } } } });
+    const result = await f.run({ to: 'preview' });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(result.error?.details).toEqual({ suggestedCall: { command: 'hv_plan', input: { ...targetPlan.input, env: 'preview' } } });
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.writeAws).not.toHaveBeenCalled();
+  });
+
+  it('asks before importing settings, then offers only a review of the AWS destination, including on resume', async () => {
+    const f = fixture('aws');
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { APP_KEY: 'private-fixture' } });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_secret_import' }, agentInstruction: { action: 'ask_user' } });
+    expect(f.writeAws).not.toHaveBeenCalled();
+    for (const input of [{ importSecrets: true }, {}]) {
+      const result = await f.run(input);
+      expect(result).toMatchObject({ ok: true, data: { status: 'settings_ready', secretsImported: 1 },
+        agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+      expect((result.data as { suggestedCall: unknown }).suggestedCall).toEqual(targetPlan);
+      expect(JSON.stringify(result)).not.toContain('private-fixture');
+    }
+    expect(f.writeAws).toHaveBeenCalledOnce();
+    expect(f.binding().importedSecrets).toEqual(['APP_KEY']);
+    expect(f.launched).not.toHaveBeenCalled();
+    expect(f.transferJob).not.toHaveBeenCalled();
+  });
+
+  it('can review the destination when there were no settings to copy', async () => {
+    const f = fixture('aws');
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'settings_ready', secretsImported: 0,
+      suggestedCall: targetPlan }, agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();
+  });
+
+  it('stops after a partial settings write and keeps the failure visible', async () => {
+    const f = fixture('aws');
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { A_KEY: 'first', B_KEY: 'second' } });
+    f.writeAws.mockResolvedValueOnce(undefined).mockResolvedValueOnce('Access denied.');
+    const result = await f.run({ importSecrets: true });
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('Access denied') },
+      agentInstruction: { action: 'stop_and_report' } });
+    expect(f.writeAws).toHaveBeenCalledTimes(2);
+    expect(f.binding().importedSecrets).toBeUndefined();
+    expect(result.next).not.toContain('hv_plan');
+  });
+
   it('stops an unsupported Azure migration before setup or reading source settings', async () => {
     const f = fixture('azure');
     const result = await f.run();
     expect(f.launched).not.toHaveBeenCalled();
     expect(engine.resolveEngineContext).not.toHaveBeenCalled();
     expect(f.read).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/target.*azure/i) } });
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/target.*azure/i) },
+      agentInstruction: { action: 'stop_and_report' } });
   });
 
   it.each([{ copyData: true }, { refreshData: true }, { cutover: true }, { confirmCutover: true },
