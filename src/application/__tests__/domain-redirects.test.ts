@@ -144,7 +144,7 @@ function mockOpenTofu(options: {
         mode: 'managed',
         type: 'cloudflare_ruleset',
         provider_name: providerName,
-        values: { id: options.state.ruleset.id, zone_id: options.state.ruleset.zoneId },
+        values: { id: options.state.ruleset.id, zone_id: options.state.ruleset.zoneId, rules: options.state.ruleset.rules },
       });
     }
     return {
@@ -491,7 +491,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
     expect(applied.receipts[0]?.message).toContain(change === 'rules' ? 'changed since this plan was prepared' : '*.usebillforge.com');
   });
 
-  it.each(['empty list', 'root removed', 'shared ruleset'])('retires only managed redirects with %s', async change => {
+  function retirement(change = 'empty list') {
     const { project, env } = createProjectWithCloudflare();
     const dnsAddr = redirectDnsAddress('www.usebillforge.com');
     ctx.repos.environments.updatePlatformBindings(env.id, {
@@ -506,30 +506,28 @@ describe('Cloudflare domain redirects plan and apply', () => {
     const specWithoutRedirects = makeSpec(change === 'root removed' ? undefined : []);
     if (change === 'root removed') delete specWithoutRedirects.environments.production.domains;
     const preserved = change === 'shared ruleset'
-      ? [{ ref: 'blog', expression: '(http.host eq "blog.usebillforge.com")', action: 'redirect' }] : [];
+      ? [{ id: 'blog-1', ref: 'blog', enabled: false, expression: '(http.host eq "blog.usebillforge.com")', action: 'redirect' }] : [];
     const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
-    mockCloudflare({
-      dnsRecords: [makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true })],
-      ruleset: {
-        status: 'present',
-        ruleset: {
-          id: 'c'.repeat(32),
-          name: 'default',
-          kind: 'zone',
-          phase: 'http_request_dynamic_redirect',
-          rules: [...preserved, {
-            ref: String(managedRule.ref),
-            expression: String(managedRule.expression),
-            action: 'redirect',
-            action_parameters: managedRule.action_parameters as Record<string, unknown>,
-          }],
-        },
-      },
-    });
-    mockOpenTofu({
+    const record = makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true });
+    const rule = {
+      id: change === 'missing rule ID' ? '' : 'rule-1', ref: String(managedRule.ref), description: String(managedRule.description),
+      enabled: true, expression: String(managedRule.expression),
+      action: 'redirect', action_parameters: managedRule.action_parameters as Record<string, unknown>,
+    };
+    const ruleset = {
+      id: 'c'.repeat(32), name: 'default', kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [...preserved, rule],
+    };
+    const records = [record];
+    mockCloudflare({ dnsRecords: records, ruleset: { status: 'present', ruleset } });
+    const beforeDns = { id: 'rec-1', zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true };
+    // The pinned provider emits null optional fields that are omitted by the API.
+    const beforeRuleset = { id: ruleset.id, zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect',
+      rules: [...structuredClone(preserved), { ...rule, action_parameters: { ...rule.action_parameters, from_list: null } }] };
+    const afterRules = structuredClone(preserved);
+    const { applySpy } = mockOpenTofu({
       state: {
         dnsRecords: [{ address: dnsAddr, id: 'rec-1', name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA }],
-        ruleset: { id: 'c'.repeat(32), zoneId },
+        ruleset: { id: 'c'.repeat(32), zoneId, rules: structuredClone(ruleset.rules) },
       },
       shown: {
         errored: false,
@@ -541,7 +539,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
             provider_name: providerName,
             change: {
               actions: ['delete'],
-              before: { zone_id: zoneId, name: 'www.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true },
+              before: beforeDns,
               after: null,
             },
           },
@@ -552,19 +550,101 @@ describe('Cloudflare domain redirects plan and apply', () => {
             provider_name: providerName,
             change: {
               actions: [preserved.length ? 'update' : 'delete'],
-              before: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [...preserved, managedRule] },
-              after: preserved.length ? { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: preserved } : null,
+              before: beforeRuleset,
+              after: preserved.length ? { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: afterRules } : null,
             },
           },
         ],
       },
     });
 
+    const target = { project, spec: specWithoutRedirects, specRevision: 2, environmentName: 'production' };
+    return { target, env, record, records, rule, ruleset, applySpy, preserved, beforeDns, beforeRuleset, afterRules };
+  }
+
+  it('refuses to remove a rule without its native ID', async () => {
+    const { target } = retirement('missing rule ID');
+    expect(await planDomainRedirects(ctx, target)).toHaveProperty('blocked');
+  });
+
+  it('refuses a removal plan that would enable an unrelated redirect', async () => {
+    const { target, afterRules } = retirement('shared ruleset');
+    afterRules[0]!.enabled = true;
+    expect(await planDomainRedirects(ctx, target)).toHaveProperty('blocked');
+  });
+
+  it.each(['live DNS', 'live rule', 'plan DNS', 'plan content', 'plan rule', 'plan ruleset'])(
+    'refuses a new removal review with mismatched %s', async change => {
+      const { target, record, rule, beforeDns, beforeRuleset } = retirement();
+      switch (change) {
+        case 'live DNS': record.name = 'store.usebillforge.com'; break;
+        case 'live rule': rule.expression = '(http.host eq "store.usebillforge.com")'; break;
+        case 'plan DNS': beforeDns.id = 'rec-2'; break;
+        case 'plan content': beforeDns.content = '2001:db8::1'; break;
+        case 'plan rule': beforeRuleset.rules[0]!.expression = '(http.host eq "store.usebillforge.com")'; break;
+        case 'plan ruleset': beforeRuleset.id = 'd'.repeat(32); break;
+      }
+      expect(await planDomainRedirects(ctx, target)).toHaveProperty('blocked');
+    });
+
+  it('requires a fresh review for an older removal saved without live evidence', async () => {
+    const { target, applySpy } = retirement();
+    // Feed the original private review shape through normal encryption and approval.
+    const encrypt = ctx.secretStore.encryptObject.bind(ctx.secretStore);
+    vi.spyOn(ctx.secretStore, 'encryptObject').mockImplementationOnce(value => {
+      const old = structuredClone(value) as { intent?: { observed?: unknown } };
+      if (old.intent) delete old.intent.observed;
+      return encrypt(old);
+    });
+    const plan = await planDomainRedirects(ctx, target);
+    if ('blocked' in plan) throw new Error(plan.blocked);
+    const applied = await applyDomainRedirects(ctx, target, plan.planId, plan.confirmActions);
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(applied.receipts[0]?.message).toContain('hv_plan scope="domain-redirects"');
+    const fresh = await planDomainRedirects(ctx, target);
+    if ('blocked' in fresh) throw new Error(fresh.blocked);
+    expect((await applyDomainRedirects(ctx, target, fresh.planId, fresh.confirmActions)).success).toBe(true);
+    expect(applySpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    'repurposed DNS', 'new address', 'proxy disabled', 'record gone', 'changed host', 'changed destination',
+    'replacement rule', 'replacement ruleset', 'disabled rule', 'shared rule changed',
+  ])('stops a stale removal before apply and keeps the binding for %s', async change => {
+    const { target, env, record, records, rule, ruleset, applySpy } = retirement(change === 'shared rule changed' ? 'shared ruleset' : undefined);
+    const planned = await planDomainRedirects(ctx, target);
+    if ('blocked' in planned) throw new Error(planned.blocked);
+    const binding = ctx.repos.environments.findById(env.id)!.platformBindings.domainRedirects;
+    switch (change) {
+      case 'repurposed DNS': record.name = 'store.usebillforge.com'; break;
+      case 'new address': record.content = '2001:db8::1'; break;
+      case 'proxy disabled': record.proxied = false; break;
+      case 'record gone': records.pop(); break;
+      case 'changed host': rule.expression = '(http.host eq "store.usebillforge.com")'; break;
+      case 'shared rule changed': ruleset.rules[0]!.enabled = true; break;
+      case 'changed destination': rule.action_parameters = { from_value: { target_url: { value: 'https://store.usebillforge.com' } } }; break;
+      case 'replacement rule': rule.id = 'rule-2'; break;
+      case 'replacement ruleset': ruleset.id = 'd'.repeat(32); break;
+      case 'disabled rule': rule.enabled = false; break;
+    }
+    const applied = await applyDomainRedirects(ctx, target, planned.planId, planned.confirmActions);
+    expect(applySpy).not.toHaveBeenCalled();
+    expect(applied.success).toBe(false);
+    expect(applied.receipts[0]?.message).toContain('hv_plan scope="domain-redirects"');
+    expect(ctx.repos.environments.findById(env.id)!.platformBindings.domainRedirects).toEqual(binding);
+  });
+
+  it.each(['empty list', 'root removed', 'shared ruleset'])('retires only managed redirects with %s', async change => {
+    const { target, env, preserved, record, records } = retirement(change);
+    const { project, spec: specWithoutRedirects } = target;
     const planned = await planDomainRedirects(ctx, { project, spec: specWithoutRedirects, specRevision: 2, environmentName: 'production' });
     expect('blocked' in planned).toBe(false);
     if ('blocked' in planned) return;
     expect(planned.actions[0]!.type).toBe('destroy');
 
+    // Neither unrelated traffic nor a provider timestamp changes the approved removal.
+    record.modified_on = '2026-12-12T12:00:00Z';
+    records.push({ ...record, id: 'unrelated', name: 'shop.usebillforge.com', content: '2001:db8::2' });
     const applied = await applyDomainRedirects(
       ctx,
       { project, spec: specWithoutRedirects, specRevision: 2, environmentName: 'production' },

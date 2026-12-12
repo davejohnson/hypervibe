@@ -156,6 +156,22 @@ describe('Cloudflare domain redirects OpenTofu configuration', () => {
     }, zoneId)).toThrow(/unexpected resource type/i);
   });
 
+  it.each([['delete', 'create'], ['update']])('protects a repurposed DNS ID on a retained route during %s', (...ops) => {
+    const retired = 'old.usebillforge.com';
+    const from = 'www.usebillforge.com';
+    const record = { id: 'rec-1', name: 'sales.usebillforge.com', type: 'AAAA', content: REDIRECT_ORIGIN_AAAA, proxied: true };
+    const intent = baseIntent({
+      retiredDns: [{ address: redirectDnsAddress(retired), name: retired, id: 'rec-2' }],
+      observed: { dnsRecords: [record] },
+    });
+    const before = { ...record, zone_id: zoneId };
+    const plan = { resource_changes: [{
+      address: redirectDnsAddress(from), mode: 'managed', type: 'cloudflare_dns_record', provider_name: providerName,
+      change: { actions: ops, before, after: { ...before, name: from } },
+    }] };
+    expect(reviewDomainRedirectsPlan(plan, intent).ok).toBe(false);
+  });
+
   it('reviews planned changes and rejects tampered DNS targets, mutated preserved rules, and ruleset replacement', () => {
     const preserved = {
       ref: 'custom_rule',
