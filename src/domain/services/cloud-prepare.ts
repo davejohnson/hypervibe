@@ -3,6 +3,7 @@ import type { ProjectSpec } from '../spec/spec.schema.js';
 import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
 
 export type CloudPrepareProvider = 'cloudrun';
+export const GOOGLE_BUILD_SOURCE_LOCATION = 'US';
 
 export interface CloudPrepareProfile {
   provider: CloudPrepareProvider;

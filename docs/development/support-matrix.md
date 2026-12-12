@@ -94,6 +94,26 @@ its first live setup (2026-12-03, #1090) has not yet been finished.
 
 For an explicitly non-production Cloud Run hostname with a retained forwarding Worker, `hv_plan scope="domain-handoff" allowPendingCertificate=true` can review pointing DNS at Google while the managed certificate is pending. HTTPS can be unavailable during issuance. The plan keeps the Worker and verifies the native staging app and the exact Google mapping. To roll back, replace the direct hostname declaration with the original `edgeDomain` in one spec edit, then review the handoff. For a primary hostname remove its associated DNS settings in that edit. Withdrawal still requires verified direct and public HTTPS and propagation of the DNS change. [Google Cloud domain mapping](https://docs.cloud.google.com/run/docs/mapping-custom-domains)
 
+## Data residency
+
+`hosting.allowedRegions` constrains the app, declared buckets and database
+replicas. Only an explicit list adds residency warnings to spec, launch,
+infrastructure and backup reviews, and status. Keep the normal launch flow
+for an app with a preferred region alone. When all copies must stay in an
+area, stop before setup, secret import or deployment if a required location
+is outside that area or unknown. These checks never relocate existing data.
+
+| Cloud | Configured locations | Evidence available with a restriction |
+| --- | --- | --- |
+| Google Cloud | Build source uses the US multi-region. New secrets use [automatic replication](https://docs.cloud.google.com/secret-manager/docs/choosing-replication). | Status and backup reviews compare the latest verified automatic [Cloud SQL backup location](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1/backupRuns) for a dedicated server with the list when automated backups are requested. A newer recovery time does not identify the backup location. |
+| AWS | Build storage and [Parameter Store](https://docs.aws.amazon.com/systems-manager/latest/APIReference/API_PutParameter.html) use the workload region. | Status reports the region of the verified Aurora cluster. A recovery time alone cannot establish where all copies are stored. |
+| Azure | Images use the app region. [Key Vault](https://learn.microsoft.com/en-us/azure/key-vault/general/disaster-recovery-guidance) uses the setup region and may replicate to a paired region. | Status shows the [PostgreSQL server region and geographic backup setting](https://learn.microsoft.com/en-us/rest/api/postgresql/servers/get?view=rest-postgresql-2024-08-01) when available. The secondary location remains unverified. |
+
+Infrastructure and backup reviews and status can show the recorded Google
+or AWS project state region. Azure project state uses the setup location.
+Local state and provider-managed copies need separate verification.
+Offline tests cover the reporting paths. No live residency guarantee.
+
 ## Costs and spending warnings
 
 `hv_plan` and `hv_launch` show a 730-hour zero-traffic scenario with priced

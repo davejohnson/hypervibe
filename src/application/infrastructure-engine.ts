@@ -81,6 +81,7 @@ import { imageRepositoryConfiguration, imageRepositoryState, observeImageReposit
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
+import { residencyWarnings } from './data-residency.js';
 import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, vertexAiPreparationBlocker, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
@@ -1996,6 +1997,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ? ['The hosted database still keeps its legacy SQL-waker login and access grant so you can roll back to onDemand.pendingWorkQuery while verifying the new worker; teardown removes them when the environment is retired.']
     : [];
   const warnings = [
+    ...(!options.teardown ? residencyWarnings(spec, environmentName, context.environment) : []),
     ...(regions?.warnings ?? []), ...secretScope.warnings,
     gcpInfrastructureNotes.release,
     ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)] : []),

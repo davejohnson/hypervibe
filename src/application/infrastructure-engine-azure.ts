@@ -20,6 +20,7 @@ import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-re
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
 import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
@@ -987,6 +988,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const prerequisites = [...changing(aliasReview.actions), ...sharedChanging, ...changing(secretActions), ...changing(buildInfrastructureActions), ...changing(buildActions), ...changing(loginActions)];
   const actions = [...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
   const warnings = [
+    ...residencyWarnings(spec, environmentName, context.environment, { azureSetup: context.connection.location }),
     ...regions.warnings, ...placement.warnings,
     ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),

@@ -6,7 +6,7 @@ export interface AwsDatabaseBinding { clusterArn: string; accountId: string; reg
 export interface AzureDatabaseBinding { serverId: string; subscriptionId: string; resourceGroup: string; host: string; name: string; owner: string; secretUrl: string }
 export type EngineDatabaseBinding = AwsDatabaseBinding | AzureDatabaseBinding;
 
-export interface EngineDatabaseObservationOptions { recoveryPoint?: boolean }
+export interface EngineDatabaseObservationOptions { recoveryPoint?: boolean; residency?: boolean }
 
 /** Read-only native access to one accepted engine environment; no resource mutation authority. */
 export interface IEngineDatabaseAccess {

@@ -3,6 +3,7 @@ import { z } from 'zod';
 const timestamp = z.iso.datetime({ offset: true });
 const successfulRun = z.object({
   id: z.string().regex(/^[0-9]+$/), instance: z.string(), selfLink: z.string().min(1).optional(),
+  location: z.string().regex(/^[a-z][a-z0-9-]{1,40}$/i).toLowerCase().optional().catch(undefined),
   status: z.literal('SUCCESSFUL'), type: z.literal('AUTOMATED'), startTime: timestamp, endTime: timestamp,
 });
 const inventory = z.object({ items: z.array(z.unknown()).max(100).optional(), nextPageToken: z.string().optional() });
@@ -18,7 +19,7 @@ function completedRun(item: unknown, projectId: string, instanceName: string, cr
       || !['/v1', '/sql/v1', '/sql/v1beta4', '/v1beta4'].some(version => link.pathname === version + suffix)) return;
   }
   const start = Date.parse(startTime), end = Date.parse(endTime);
-  if (start >= created && end >= start && end <= now) return { id, start };
+  if (start >= created && end >= start && end <= now) return { id, start, location: row.data.location };
 }
 
 /** Verify the selected run before paying for the destination Cloud SQL must create ahead of a backup restore. */
@@ -33,14 +34,14 @@ export async function retainedCloudSqlBackup(read: (suffix: string) => Promise<R
 
 /** The caller supplies an authenticated reader bound to a verified dedicated instance. */
 export async function readCloudSqlBackupRun(read: (suffix: string, query: URLSearchParams) => Promise<Response>,
-  projectId: string, instanceName: string, createdAt: unknown): Promise<{ id: string; at: string } | undefined> {
+  projectId: string, instanceName: string, createdAt: unknown, includeLocation = false) {
   const instanceCreated = timestamp.safeParse(createdAt);
   if (!instanceCreated.success) return;
   const created = Date.parse(instanceCreated.data);
   const now = Date.now();
-  const fields = 'nextPageToken,items(id,instance,selfLink,status,type,startTime,endTime)';
+  const fields = `nextPageToken,items(id,instance,selfLink,status,type,startTime,endTime${includeLocation ? ',location' : ''})`;
   const seen = new Set<string>();
-  let latest: { id: string; start: number } | undefined;
+  let latest: ReturnType<typeof completedRun>;
   let token: string | undefined;
   for (let page = 0; page < 5; page++) {
     const response = await read('/backupRuns', new URLSearchParams({ maxResults: '100', fields, ...(token && { pageToken: token }) }));
@@ -52,7 +53,7 @@ export async function readCloudSqlBackupRun(read: (suffix: string, query: URLSea
       if (point && (!latest || point.start > latest.start)) latest = point;
     }
     token = parsed.data.nextPageToken;
-    if (!token) return latest && { id: latest.id, at: new Date(latest.start).toISOString() };
+    if (!token) return latest && { id: latest.id, at: new Date(latest.start).toISOString(), location: latest.location };
     if (seen.has(token)) return;
     seen.add(token);
   }

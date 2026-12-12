@@ -714,11 +714,16 @@ describe('hv_spec', () => {
     const t = await makeClient();
     const project = 'audience-app';
     try {
-      await t.call('hv_spec', { project, spec: { environments: {
+      const written = await t.call('hv_spec', { project, spec: { environments: {
         live: { hosting: { provider: 'aws', region: 'ap-northeast-1' }, services: { web: {} } },
         preview: { hosting: { provider: 'cloudrun', allowedRegions: ['northamerica-northeast1'] }, services: { web: {} } },
       } } });
-      expect((await t.call('hv_spec', { project })).data.spec.environments).toMatchObject({
+      const read = await t.call('hv_spec', { project });
+      for (const reply of [written, read]) {
+        const notes = (reply.warnings ?? []).filter((s: string) => s.includes('Data residency'));
+        expect(notes).toEqual([expect.stringMatching(/preview.*northamerica-northeast1.*build source.*US.*secret/i)]);
+      }
+      expect(read.data.spec.environments).toMatchObject({
         live: { hosting: { region: 'ap-northeast-1' } }, preview: { hosting: { region: 'northamerica-northeast1' } },
       });
     } finally { await t.close(); }

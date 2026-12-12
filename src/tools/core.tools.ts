@@ -73,6 +73,7 @@ import { planDomainHandoff, publicEdgeStatus } from '../application/domain-hando
 import { observeCloudflareWebDomainDrift } from '../application/cloudflare-domain-drift.js';
 import { planEmailDns } from '../application/dns-integrations.js';
 import { statusWithSpend } from '../application/environment-spend.js';
+import { residencyWarnings } from '../application/data-residency.js';
 import { awsEngine, cloudEngineFor, planSharedDatabaseRemoval } from '../application/cloud-engines.js';
 import {
   actionScopedBlocksAllowedDuringApply,
@@ -520,6 +521,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
           ...checkRuntimeIssues,
           ...environmentResourceWarnings(result.spec),
+          ...residencyWarnings(result.spec),
         ];
         return commandSuccess({
           project: { id: project.id, name: project.name, gitRemoteUrl },
@@ -736,6 +738,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const warnings = [
         ...careWarnings,
         ...environmentResourceWarnings(result.spec),
+        ...residencyWarnings(result.spec),
         ...(nativeDeploys.length > 0 ? [nativeDeployConfirmationHint(nativeDeploys)] : []),
         ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
         ...checkRuntimeIssues,
@@ -935,13 +938,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             scope, specRevision: planned.specRevision, actions: changes.map(({ metadata: _metadata, ...action }) => action),
             confirmActions: planned.confirmActions, ...(nativeBackups && { nativeBackups,
               bucketBackups: nativeBackups.buckets?.map(row => row.status === 'unknown' ? { ...row, status: 'No completed backup confirmed' } : row) }) }, {
-            warnings: planned.warnings, hint: changes.length
+            warnings: [...planned.warnings, ...residencyWarnings(routingSpec!.spec, routingEnvironment, retainedEnvironment,
+              { backup: nativeBackups?.database?.latestAutomaticBackup })], hint: changes.length
               ? 'Review the archive, access and daily copy costs with the user. Apply this exact plan after approval.'
               : 'Daily bucket backup setup is up to date.', next: changes.length ? ['hv_apply'] : [] });
         }
         if (!selected.backups && selected.database?.automatedBackups && cloud) {
           const nativeBackups = await engineBackupStatus(project, retainedEnvironment, selected);
           return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', nativeBackups }, {
+            warnings: residencyWarnings(routingSpec!.spec, routingEnvironment, retainedEnvironment, { backup: nativeBackups?.database?.latestAutomaticBackup }),
             hint: 'Review database backup settings with an infrastructure plan. Periodic isolated restore tests are unavailable on this cloud.',
           });
         }
@@ -1488,7 +1493,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const cloud = envSpec.hosting.provider === 'aws' ? 'AWS' : envSpec.hosting.provider === 'azure' ? 'Azure' : undefined;
         if (cloud) {
           const databaseEnvironment = retainedEnvironment;
-          const database = envSpec.database && databaseEnvironment ? await observeManagedEngineDatabase(project, databaseEnvironment, { recoveryPoint: envSpec.database?.automatedBackups === true }) : undefined;
+          const database = envSpec.database && databaseEnvironment ? await observeManagedEngineDatabase(project, databaseEnvironment,
+            { recoveryPoint: envSpec.database.automatedBackups === true, residency: !!envSpec.hosting.allowedRegions }) : undefined;
           const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec, database);
           const names = Object.keys(envSpec.services).sort();
           const observedProvider = databaseEnvironment?.platformBindings.provider ?? project.defaultPlatform;
@@ -1506,6 +1512,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
           const engineWarnings = workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`);
+          engineWarnings.push(...residencyWarnings(specResult.spec, envName, retainedEnvironment, { database }));
           if (retainedEnvironment?.platformBindings.engineCi) {
             try {
               if (engineCiIntent(specResult.spec, envName)) {
@@ -1529,14 +1536,15 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
         const edge = await publicEdgeStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
         const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec);
+        const residency = residencyWarnings(specResult.spec, envName, retainedEnvironment, { backup: nativeBackups?.database?.latestAutomaticBackup });
         const observations = { ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
         if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), partial: true, workers: 'not read', ...observations },
-          { warnings: ['The target environment has no local hosting binding yet.'] });
+          { warnings: ['The target environment has no local hosting binding yet.', ...residency] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked, ...residency] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
           environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained,
-        }, { warnings: [engine.blocked] });
+        }, { warnings: [engine.blocked, ...residency] });
         if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { details: { accessReview: access() }, next: ['hv_connections'] });
         const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
           environmentSpec: envSpec,
@@ -1544,7 +1552,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
         engine.warnings.push(...cloudflareStatusDrift.warnings);
         return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
-          warnings: engine.warnings,
+          warnings: [...engine.warnings, ...residency],
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],
         });

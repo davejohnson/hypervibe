@@ -168,12 +168,26 @@ function azureSeed(options: { publicAccess?: string; secretDatabase?: string; wr
     if (url.includes('login.microsoftonline.com')) return Response.json({ access_token: 'private-azure-token', expires_in: 3600 });
     if (url.startsWith(`https://management.azure.com${azureServer}/backups?`)) return Response.json(options.backupPages?.shift() ?? {});
     if (url.startsWith('https://management.azure.com/')) return Response.json({ id: options.wrongId ? azureServer.replace('hv-accepted', 'other') : azureServer,
-      properties: { fullyQualifiedDomainName: 'accepted-server.postgres.database.azure.com', state: 'Ready', network: { publicNetworkAccess: options.publicAccess ?? 'Enabled' } } });
+      location: 'swedencentral', properties: { backup: { geoRedundantBackup: 'Enabled' },
+        fullyQualifiedDomainName: 'accepted-server.postgres.database.azure.com', state: 'Ready', network: { publicNetworkAccess: options.publicAccess ?? 'Enabled' } } });
     if (url === `${azureSecretUrl}?api-version=7.4`) return Response.json({ id: `${azureSecretUrl}/version`, value: `postgresql://accepted_login:private-db-password@accepted-server.postgres.database.azure.com:5432/${options.secretDatabase ?? 'accepted_db'}?sslmode=require` });
     throw new Error('Unexpected Azure request.');
   }));
   return { project, environment, requests };
 }
+it('keeps the observed Azure server and its backup policy distinct from the requested app region', async () => {
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
+  const { project, environment, requests } = azureSeed();
+  new SpecStore().replace(project, { version: 1, project: project.name, environments: { [environment.name]: {
+    hosting: { provider: 'azure', region: 'westus2', allowedRegions: ['westus2'] },
+    database: { provider: 'azure-postgres' }, services: { web: {} } } } });
+  const result = await query({ project: project.name, env: environment.name }, 'hv_status');
+  expect(result.data.database).toMatchObject({ serverRegion: 'swedencentral', geoRedundantBackup: 'Enabled' });
+  expect(result.warnings).toContainEqual(expect.stringMatching(/swedencentral.*outside.*westus2/));
+  expect(result.warnings).toContainEqual(expect.stringMatching(/second region is unverified.*stay in westus2/i));
+  expect(requests.some(r => r.url.includes('vault.azure.net'))).toBe(false);
+});
+
 it('queries Azure through its project-shared ARM server and exact environment Key Vault credential with PostgreSQL readonly and cleanup', async () => {
   const { project, environment, requests } = azureSeed();
   const result = await query({ project: project.name, env: environment.name, sql: 'SELECT 42 AS answer' });
@@ -331,10 +345,11 @@ it('includes safe database observation in engine status without executing SQL', 
   vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1');
   const { project, environment } = seed();
   clusterRecoveryTime = new Date(Date.now() - 3_600_000).toISOString();
-  new SpecStore().replace(project, { version: 1, project: project.name, environments: { [environment.name]: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds', automatedBackups: true }, services: { web: { public: true } } } } });
+  new SpecStore().replace(project, { version: 1, project: project.name, environments: { [environment.name]: { hosting: { provider: 'aws', engine: 'opentofu', allowedRegions: ['us-west-2'] }, database: { provider: 'rds', automatedBackups: true }, services: { web: { public: true } } } } });
   const result = await query({ project: project.name, env: environment.name }, 'hv_status');
   expect(result.ok, JSON.stringify(result)).toBe(true);
   expect(result.data.database).toMatchObject({ state: 'present', authentication: 'unchecked', database: 'app_accepted' });
+  expect(result.data.database.serverRegion).toBe('us-west-2');
   expect(result.data.nativeBackups.database).toMatchObject({ scope: 'server or cluster', source: clusterArn, kind: 'point-in-time', status: 'current', latestRecoveryPoint: clusterRecoveryTime });
   expect(calls.filter(call => call.host.startsWith('rds.'))).toHaveLength(1);
   expect(calls.some(call => call.host.startsWith('rds-data.'))).toBe(false);
