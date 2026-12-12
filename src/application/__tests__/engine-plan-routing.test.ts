@@ -12,6 +12,7 @@ import { CommandRegistry } from '../commands.js';
 import { recordEnginePlan } from '../engine-shared.js';
 import * as engine from '../infrastructure-engine.js';
 import * as awsEngine from '../infrastructure-engine-aws.js';
+import * as movedDomains from '../moved-domain-record.js';
 
 let directory: string;
 beforeEach(() => {
@@ -58,9 +59,12 @@ describe('engine hv_plan command boundaries', () => {
       staging: { ...f.spec.environments.staging, services: { web: { healthCheckPath: '/ready' } } },
     } }));
     const apply = vi.spyOn(awsEngine, 'applyAwsInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'Reached AWS.' });
+    const syncDomain = vi.spyOn(movedDomains, 'syncMovedDomainRecord');
     const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: original.planRunId });
     expect(apply).not.toHaveBeenCalled();
-    expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/hv_plan/) }] } } });
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('hv_plan') },
+      agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(syncDomain).not.toHaveBeenCalled();
     await f.commands.execute('hv_apply', { project: f.project.name, planId: review(2).planRunId });
     expect(apply).toHaveBeenCalledOnce();
   });

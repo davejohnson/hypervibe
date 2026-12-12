@@ -2191,9 +2191,6 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: {
     if (!cloud) return { kind: 'blocked', reason: 'The connected cloud changed after reviewing project state.' };
     return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, loaded.document.environmentName, management, cloud.projectManagement);
   }
-  if (loaded.document.specRevision !== params.specRevision) {
-    return { kind: 'blocked', reason: 'The app spec changed after this plan was reviewed. Run hv_plan again.' };
-  }
   const cloud = cloudEngineForPlan(loaded.document as PlanRunDocument & { engine?: Record<string, unknown> }, params.spec);
   if (cloud.observeDomain) {
     const name = loaded.document.environmentName;
