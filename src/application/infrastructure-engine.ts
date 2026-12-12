@@ -32,6 +32,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { HvError } from './results.js';
+import { infrastructurePlanCall } from './command-environment.js';
 import { googleOperatorToken } from '../adapters/providers/gcp/gcp-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { readGoogleProjectManagementAccess } from '../adapters/providers/gcp/gcp-project-management-access.js';
@@ -620,7 +621,7 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
     const observed = await observeSecret(await context.adapter.engineAccessToken(), context.gcpProjectId, secretId);
     if (observed.state === 'unknown') return { unknown: observed.reason };
     if (observed.state === 'absent') return { unknown: `${environmentName} has nowhere to save ${key} yet. A plan creates it.`,
-      nextCall: { command: 'hv_plan', input: { project: project.name, env: environmentName, scope: 'infrastructure' }, doing: `preparing ${environmentName} to hold these values` } };
+      nextCall: infrastructurePlanCall(project.name, spec, environmentName) };
     const ownership = observed.value.containerLabels ?? observed.value.labels;
     if (ownership['managed-by'] !== 'hypervibe' || ownership['hv-environment'] !== labels['hv-environment']) {
       return { unknown: `Secret ${secretId} is not owned by this Hypervibe environment.` };

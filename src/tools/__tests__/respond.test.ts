@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   toolSuccess,
   toolError,
+  continueWith,
   wrapHandler,
   HvError,
   type ToolEnvelope,
@@ -75,6 +76,12 @@ describe('toolSuccess', () => {
         apiKeySecret: '[redacted]',
       },
     });
+  });
+
+  it('does not show a stop sign when a refused action has a safe next review', () => {
+    const response = toolError('VALIDATION', 'Review a new plan.', continueWith({ command: 'hv_plan', doing: 'preparing a review' }));
+    expect(rendered(response)).toContain('→  AGENT INSTRUCTION');
+    expect(rendered(response)).not.toContain('🛑  AGENT INSTRUCTION');
   });
 
   it('tells agents to stop when successful tool output contains failed receipts', () => {

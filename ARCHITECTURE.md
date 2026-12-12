@@ -422,6 +422,11 @@ validation, handling, redaction and results once; expose the same structured res
 and safety contract through both. Interface code may parse, prompt and render,
 but it must not call cloud APIs or invoke the engine independently.
 
+Use the shared result defaults for agent instructions. When a specific read or
+review is safe, use `continueWith` and pass only the inputs needed for that step.
+Never carry approvals forward or infer permission from message text or a list
+of suggested commands. Keep partial writes and uncertain outcomes stopped.
+
 Resolve repository and environment context per request. Ambiguous roots or a
 mismatched repository identity fail closed. The agent installer remains a CLI-only
 bootstrap exception: it installs the skill and matching MCP registration before

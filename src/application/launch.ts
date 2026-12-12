@@ -1,4 +1,6 @@
 import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { infrastructurePlanCall } from './command-environment.js';
+import type { SafeNextCall } from './results.js';
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
@@ -99,7 +101,7 @@ export type LaunchResult =
   | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; hostnames?: Array<{ hostname: string; dns: DnsSpec }>; provider?: string; message: string }
   | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[]; costReview?: EnvironmentCostReview }
     & ReturnType<typeof accessChangesForApproval>
-  | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
+  | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections']; nextCall?: SafeNextCall }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
   /** Returned only when a caller asked to stop after a phase (for example migration). */
   | { status: 'ready'; phase: 'prepare' | 'infrastructure' | 'ci-workflow'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[]; ciWorkflow?: LaunchWorkflow }
@@ -192,7 +194,8 @@ async function runLaunch(ctx: CommandContext, params: {
       return { status: 'blocked', message: 'Review the release workflow separately. Continue Google access setup using the exact CI review’s browser approval.' };
     }
     if (!ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName)) {
-      return { status: 'blocked', message: 'Apply infrastructure for this environment before preparing its release workflow.' };
+      return { status: 'blocked', message: 'Apply infrastructure for this environment before preparing its release workflow.',
+        nextCall: infrastructurePlanCall(params.project.name, params.spec, params.environmentName) };
     }
     const ciWorkflow = await prepareCiWorkflow(ctx, params);
     if ('status' in ciWorkflow) return ciWorkflow;
@@ -721,6 +724,10 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (engine?.ciWorkflow) {
     const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+    if (params.stopAfter === 'ci-workflow' && environment?.platformBindings.engineCi === undefined) {
+      return { status: 'blocked', message: 'The release workflow needs infrastructure and access settings for this environment first.',
+        nextCall: infrastructurePlanCall(params.project.name, params.spec, params.environmentName) };
+    }
     try {
       const binding = parseEngineCiBinding(environment?.platformBindings.engineCi);
       if (binding.provider !== engine.id || binding.environmentName !== params.environmentName || binding.repository !== repository
@@ -738,7 +745,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       }
       return workflow;
     }
-    catch { return { status: 'blocked', message: 'CI needs complete applied resource and access bindings. Run hv_plan and hv_apply, then hv_launch again to generate the workflow.' }; }
+    catch { return { status: 'blocked', message: 'Hypervibe could not prepare the release workflow. Check the applied resources and access settings for this environment.' }; }
   }
   const context = await resolveEngineContext(ctx, params.project, params.spec, params.environmentName);
   if ('blocked' in context) return { status: 'blocked', message: context.blocked };
@@ -753,7 +760,8 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       return target.kind === (kind === 'cron' ? 'jobs' : kind === 'worker' && !isQueueOnDemandWorker(serviceSpec) ? 'workerPools' : 'services');
     });
     if (binding.engine?.kind !== 'opentofu' || targets.length !== Object.keys(spec.services).length || !targets.length || !matchesKinds) {
-      return { status: 'blocked', message: 'Apply the environment’s complete Cloud Run workload bindings before preparing its release workflow.' };
+      return { status: 'blocked', message: 'Apply the environment’s complete Cloud Run workload bindings before preparing its release workflow.',
+        nextCall: infrastructurePlanCall(params.project.name, params.spec, params.environmentName) };
     }
     const command = ciReleaseCommand(spec, binding.engine.releaseJob, targets);
     if (command && 'blocked' in command) return { status: 'blocked', message: command.blocked };

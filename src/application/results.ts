@@ -308,7 +308,7 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   }
   return {
     action: 'stop_and_report',
-    message: 'Hypervibe cannot tell what should happen next. Retrying or working around this needs the user to agree; reading more state does not. Use the conversation, the project\'s rules and your own engineering judgement to decide what you recommend, then tell the user in a sentence or two what did not happen and what you would do, and offer to do it. Leave out resource names and internals they do not need to act on.',
+    message: 'Explain what blocked the request and what you recommend in a sentence or two. You can read more state. Get the user’s agreement before retrying or changing course. Do not bypass Hypervibe with provider CLIs or APIs.',
   };
 }
 
@@ -896,7 +896,8 @@ export function formatCommandGuidanceLines(payload: CommandEnvelope): string[] {
   }
 
   if (payload.agentInstruction) {
-    lines.push('', '🛑  AGENT INSTRUCTION', payload.agentInstruction.message);
+    const marker = payload.agentInstruction.action === 'continue' ? '→' : '🛑';
+    lines.push('', `${marker}  AGENT INSTRUCTION`, payload.agentInstruction.message);
   }
 
   if (payload.hint) {

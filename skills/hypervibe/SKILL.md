@@ -255,7 +255,10 @@ source already records its PostgreSQL major version in `database.version`,
 inspection.
 
 `hv_migrate` proposes an OpenTofu-managed Google Cloud environment for a new
-destination. At `needs_setup_approval`, show the destination or database version change. After approval, use the returned `confirmSetup` with the displayed inputs to save it. Continue after `setup_saved`. An empty migration that reaches its first release asks for `confirmRelease`. It can import runtime settings into an existing AWS environment.
+destination. At `needs_setup_approval`, show the destination or database version change. After approval, use the returned `confirmSetup` with the displayed inputs to save it. Continue after `setup_saved`. An empty migration that reaches its first release asks for `confirmRelease`.
+For an existing AWS destination, only runtime settings can be imported. At
+`settings_ready`, report the count and prepare the suggested infrastructure plan
+for review. Applying it requires separate approval. Data and traffic stay in place.
 Guided migration to Azure is unavailable. Copying a Railway database and Railway
 buckets into Google Cloud was run live once (2026-11-26: a small production
 database and a bucket of about 200 files, copy and check only); the final
