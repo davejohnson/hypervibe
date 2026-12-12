@@ -240,6 +240,18 @@ separate evidence requirements below. Existing Actions runs keep the workflow
 and runner they started with. Install the updated managed workflow on the release
 branch and start a fresh run to use these checks.
 
+For AWS and Azure, ordinary launch keeps a recorded release wrapper when
+its exact bytes still render for the applied policy and its stable runner is
+supported (0.1.54 through the installed 0.1 patch, subject to the binding
+reader floor). Bump the compatibility floor when a prior runner cannot read
+the full project or safely release it. The 0.1.53 runner needs the original
+deployment hash and rejects newer service fields even in other environments.
+To adopt the
+installed runner explicitly, including when using a newer spec feature, prepare
+the CI workflow with `hv_launch` and `stopAfter: ci-workflow`. Review and publish
+the workflow and corresponding bindings together. Receipt recognition for
+rollback does not make an old wrapper suitable for new releases.
+
 Rollback freezes the selected artifact, successful producing run, immutable
 source, target identities and current execution state, then re-observes them
 before dispatch. Pin the latest and source workflow attempts when dispatching.
