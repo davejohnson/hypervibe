@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema, type ProjectSpec } from '../../spec/spec.schema.js';
 import { engineEnvironmentProblems } from '../infrastructure-engine-selection.js';
-import { reviewRegions, setupRegion } from '../scaling-availability.service.js';
+import { recordNewRegions, reviewRegions, setupRegion } from '../scaling-availability.service.js';
 import { buildEngineInput } from '../../../application/infrastructure-engine.js';
 import { buildCloudRunConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { dedicatedDatabase } from '../../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
@@ -24,6 +24,30 @@ const awsSpec = regionFixture('aws', 'ca-central-1');
 const azureSpec = regionFixture('azure', 'canadacentral');
 
 describe('setup regions', () => {
+  it('does not let a new bucket choose a different Azure network for a teammate', () => {
+    const existing = azureSpec({ hosting: { provider: 'azure' } });
+    const spec = structuredClone(existing);
+    spec.environments.staging = azureSpec({ hosting: { provider: 'azure' },
+      storage: { uploads: { type: 'bucket', provider: 'azureblob', region: 'canadaeast', injectInto: ['web'] } } }).environments.production!;
+    recordNewRegions(spec, existing, new Set());
+    expect(spec.environments.staging.hosting.region).toBeUndefined();
+  });
+
+  it('honors shared Azure placement in either order and leaves existing apps alone', () => {
+    for (const reversed of [false, true]) {
+      const spec = azureSpec({ hosting: { provider: 'azure' } });
+      const staging = azureSpec({ hosting: { provider: 'azure', allowedRegions: ['swedencentral'] } }).environments.production!;
+      spec.environments = reversed ? { staging, ...spec.environments } : { ...spec.environments, staging };
+      recordNewRegions(spec, undefined, new Set());
+      expect(spec.environments.production!.hosting.region).toBe('swedencentral');
+    }
+    const spec = gcpSpec({ hosting: { provider: 'cloudrun', allowedRegions: ['northamerica-northeast1'] } });
+    recordNewRegions(spec, undefined, new Set(['production']));
+    expect(spec.environments.production!.hosting.region).toBeUndefined();
+    recordNewRegions(spec, structuredClone(spec), new Set());
+    expect(spec.environments.production!.hosting.region).toBeUndefined();
+  });
+
   it('uses geographic hints only when the destination is unspecified', () => {
     const europe = gcpSpec({ hosting: { provider: 'cloudrun', region: 'europe-west1' } });
     expect(setupRegion('aws', europe)).toBe('eu-west-1');

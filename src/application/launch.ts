@@ -1,4 +1,4 @@
-import { googleHostingRegion } from '../domain/services/scaling-availability.service.js';
+import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
@@ -201,7 +201,8 @@ async function runLaunch(ctx: CommandContext, params: {
 
   const sharedRecord = await syncMovedDomainRecord(ctx, params);
   if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
-  const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
+  const existing = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const handoff = domainHandoffBlocker(params.spec, params.environmentName, existing);
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) {
@@ -267,6 +268,13 @@ async function runLaunch(ctx: CommandContext, params: {
         return { status: 'blocked', message: `confirmActions must match the exact actions returned for this saved planId. ${expected.length ? `It asks for: ${expected.join(', ')}.` : 'It asks for none: pass the planId alone.'} Review that plan before applying it.` };
       }
     }
+  }
+
+  // A first launch cannot be retaining a legacy container or cache.
+  const region = environmentSpec.hosting.provider === 'cloudrun' ? googleHostingRegion(environmentSpec) : environmentSpec.hosting.region;
+  if (!existing && region) {
+    const { blocked, warnings } = reviewRegions(environmentSpec, region);
+    if (blocked.length || warnings.length) return { status: 'blocked', message: [...blocked, ...warnings].join(' ') };
   }
 
   // Account selection and infrastructure/access approval are separate authorities.

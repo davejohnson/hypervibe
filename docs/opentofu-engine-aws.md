@@ -49,8 +49,9 @@ Each hostname gets its own CloudFront distribution. After CloudFront reports it 
 
 ## Access
 
-- **Region.** Each environment can declare its own region. New setup prefers a
-  declared region for the account default. If several are possible and an
+- **Region.** Each environment can declare its own region. For a new app,
+  `hv_spec` can save a nearby region from the local time zone. New setup
+  prefers a declared region for the account default. If several are possible and an
   environment needs that default, give it an explicit `hosting.region`.
   Reconnecting preserves an existing account default.
 - **Sign-in.** Hypervibe implements AWS Sign-In OAuth, the documented flow behind

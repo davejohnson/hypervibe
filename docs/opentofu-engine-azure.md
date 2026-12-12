@@ -106,8 +106,9 @@ Databases that use the same server must agree on its PostgreSQL version.
 - **Who can run setup:** an Owner (or Contributor plus User Access Administrator) of
   the subscription, in a directory where they may register apps (the default).
 - **Region.** Azure environments share one network. New setup uses their declared
-  region and checks their allowed regions. With no declaration, setup can suggest
-  a nearby region or `westus2`. In four live attempts before 2026-11-18, `eastus2`
+  region and checks their allowed regions. For a new app without a region,
+  `hv_spec` can save a nearby region based on the local time zone. Setup falls
+  back to other deployment hints or `westus2`. In four live attempts before 2026-11-18, `eastus2`
   refused the smallest database for a new subscription (`SkuNotAvailable`).
   `westus2` accepted it at the same list price.
   Reconnecting keeps the verified setup group's location, which can differ from

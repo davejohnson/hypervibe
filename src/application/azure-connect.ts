@@ -23,9 +23,12 @@ export type AzureConnectResult =
   | { status: 'needs_approval'; setupPreviewId: string; subscriptionId: string; subscriptionName: string; location: string; signedInAs: string; changes: Array<Pick<AzureSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
   | { status: 'connected'; subscriptionId: string; location: string; resourceGroup: string; message: string };
 
-function accessDisplay(project: Project, session: AzureSignInSession, plan: AzureSetupPlan, visible: AzureSetupChange[]) {
+function accessDisplay(project: Project, session: AzureSignInSession, plan: AzureSetupPlan, visible: AzureSetupChange[], appRegion?: string) {
   const display = redactExactValues({
     project: project.name, subscriptionName: plan.subscriptionName, subscriptionId: plan.subscriptionId,
+    note: appRegion && appRegion !== plan.location
+      ? `Setup stays in ${plan.location}. The app is configured for ${appRegion}. This approval does not move the app.`
+      : `Setup region: ${plan.location}`,
     region: plan.location, signedInAs: plan.signedInAs, changes: visible.map(({ id, change, state }) => ({ id, change, state })),
   }, [session.accessToken, session.refreshToken].filter(Boolean));
   return { ...display, target: `Azure subscription ${display.subscriptionName} (${display.subscriptionId})` };
@@ -53,6 +56,7 @@ export async function connectAzure(params: {
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec?.gitRemoteUrl) ?? undefined;
   const environments = params.spec ? azureProjectEnvironments(params.spec) : [];
   const members = environments.map(name => params.spec!.environments[name]!);
+  const appRegion = members.find(env => env.hosting.region)?.hosting.region;
   const choose = async (session: AzureSignInSession): Promise<AzureSubscription | AzureConnectResult> => {
     const { subscriptions, unreachable } = await listAzureSubscriptions(session);
     if (params.subscriptionId) {
@@ -90,12 +94,12 @@ export async function connectAzure(params: {
       if ('status' in subscription) { early = subscription; return undefined; }
       const plan = await planFor(session, subscription);
       const pending = plan.changes.filter((change) => change.state !== 'ok');
-      const display = accessDisplay(params.project, session, plan, pending);
+      const display = accessDisplay(params.project, session, plan, pending, appRegion);
       const reviewId = browserAccessPreview('azure', display);
       return {
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
-        leadHtml: `Hypervibe creates its own limited access in your Azure subscription <span title="Subscription ${escapeHtml(display.subscriptionId)}">${escapeHtml(display.subscriptionName)}</span> and stops using this sign-in. These cost nothing. `
-          + `<span class="muted small nowrap" title="The Azure region for this project’s setup and Key Vault.">Setup region: ${escapeHtml(display.region)}</span>`,
+        leadHtml: `Hypervibe creates its own limited access in your Azure subscription <span title="Subscription ${escapeHtml(display.subscriptionId)}">${escapeHtml(display.subscriptionName)}</span> and stops using this sign-in. Setup costs nothing. `
+          + `<span>${escapeHtml(display.note)}</span>`,
         items: [
           ...(plan.orgPolicyPreflight?.findings ?? []).map((f) => escapeHtml(`Pre-flight warning (${f.policy}): ${f.summary} ${f.remediation}`)),
           ...display.changes.map((change) => escapeHtml(change.change)),
@@ -121,7 +125,7 @@ export async function connectAzure(params: {
   const subscription = early ?? await choose(signedIn.session);
   if ('status' in subscription) return subscription;
   const plan = await planFor(signedIn.session, subscription);
-  const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
+  const display = accessDisplay(params.project, signedIn.session, plan, plan.changes, appRegion);
   // Exclude advisory pre-flight state from the approval fingerprint so transient API/order shifts never block confirmation.
   const { orgPolicyPreflight: _preflight, ...approvalPlan } = plan;
   const approval = reviewChatSetup(params.project, 'azure', approvalPlan, display, params.approved && params.subscriptionId === subscription.subscriptionId ? params.setupPreviewId : undefined);
@@ -130,7 +134,7 @@ export async function connectAzure(params: {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, subscriptionId: display.subscriptionId, subscriptionName: display.subscriptionName, location: display.region, signedInAs: display.signedInAs,
     changes: display.changes,
     ...(plan.orgPolicyPreflight ? { orgPolicyPreflight: plan.orgPolicyPreflight } : {}),
-    message: (params.approved ? 'Please review the current setup before approving it. ' : '') + `Signed in to Azure as ${display.signedInAs}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${display.subscriptionName} to set up Hypervibe's access (they cost nothing).`,
+    message: (params.approved ? 'Please review the current setup before approving it. ' : '') + `Signed in to Azure as ${display.signedInAs}. ${display.note} Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes in ${display.subscriptionName} to set up Hypervibe's access (they cost nothing).`,
   };
 }
 

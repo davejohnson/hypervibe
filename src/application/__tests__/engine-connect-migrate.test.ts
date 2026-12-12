@@ -118,6 +118,32 @@ describe('guided connection through the engine registry', () => {
     expect(apply).not.toHaveBeenCalled();
   });
 
+  it('lets Azure verify an existing group when the default is outside several permitted regions', async () => {
+    const { project, run, azurePlan } = accessFixture('azure');
+    azurePlan.location = 'eastus2';
+    const hosting = { provider: 'azure', allowedRegions: ['eastus2', 'centralus'] };
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { app: { hosting, services: { web: {} } } } }));
+    const result = await run();
+    expect(azureSetup.planAzureSetup).toHaveBeenCalledOnce();
+    expect(JSON.stringify(result)).toContain('eastus2');
+  });
+
+  it('shows the distinct app and setup locations before anyone approves Azure access', async () => {
+    const { project, run, azureSignIn, apply } = accessFixture('azure');
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { live: { hosting: { provider: 'azure', region: 'swedencentral' }, services: { web: {} } } } }));
+    let review: BrowserSignInReview | undefined;
+    azureSignIn.mockImplementationOnce(async params => {
+      review = await params.review!({ tenantId: 'synthetic' } as never);
+      return { status: 'waiting', url: 'http://127.0.0.1', message: 'Review' };
+    });
+    await run();
+    expect(review?.leadHtml).toMatch(/westus2.*swedencentral/);
+    expect(JSON.stringify(await run())).toMatch(/westus2.*swedencentral/);
+    expect(apply).not.toHaveBeenCalled();
+  });
+
   describe.each(['aws', 'azure'] as const)('%s access review history', provider => {
     it.each(['browser', 'chat'] as const)('keeps echoed sign-in credentials out of the %s review', async flow => {
       const f = accessFixture(provider);

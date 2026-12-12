@@ -2,6 +2,7 @@ import { renameEnvironment } from '../application/environment-rename.js';
 import { recordedVersions, versionDisagreements } from '../domain/spec/software-versions.js';
 import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
 import path from 'node:path';
+import { recordNewRegions } from '../domain/services/scaling-availability.service.js';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { recordNewCacheVersion, recordNewDatabaseSettings } from '../application/new-database-settings.js';
@@ -613,12 +614,23 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
           ? careCheckout : null;
         const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
-        const existingEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
+        const previous = previousSpec ?? existingRepositorySpec?.spec;
+        const existingEnvironments = previous?.environments ?? {};
         const candidateSpec = projectSpecFieldsSchema.parse(initialInput);
-        recordEnvironmentPurpose(candidateSpec, previousSpec ?? existingRepositorySpec?.spec);
-        for (const [name, env] of Object.entries(candidateSpec.environments)) {
-          if (!existingEnvironments[name] && env.deploy?.strategy === 'branch') {
-            env.deploy.autoDeploy ??= effectiveBranchCiAutoDeploy(undefined, env.production);
+        recordEnvironmentPurpose(candidateSpec, previous);
+        const github = parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl);
+        const existing = Object.values(existingEnvironments);
+        for (const [name, { hosting, deploy, production }] of Object.entries(candidateSpec.environments)) {
+          const saved = existingEnvironments[name]?.hosting;
+          if (saved) {
+            if (replace && saved.provider === hosting.provider && saved.region) hosting.region ??= saved.region;
+            continue;
+          }
+          if (deploy?.strategy === 'branch') deploy.autoDeploy ??= effectiveBranchCiAutoDeploy(undefined, production);
+          if (!github || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
+          const sameCloud = existing.filter(env => env.hosting.provider === hosting.provider);
+          if (!existing.length || (sameCloud.length && sameCloud.every(env => env.hosting.managementState === 'project'))) {
+            hosting.managementState ??= 'project';
           }
         }
         const patches = asRecord(spec.environments);
@@ -632,32 +644,24 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             env.envVarExceptions = [...(env.envVarExceptions ?? []), gap.key];
           }
         }
-        if (parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)) {
-          const existing = Object.values(existingEnvironments);
-          for (const [name, { hosting }] of Object.entries(candidateSpec.environments)) {
-            if (existingEnvironments[name] || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
-            const sameCloud = existing.filter(env => env.hosting.provider === hosting.provider);
-            if (!existing.length || (sameCloud.length > 0 && sameCloud.every(env => env.hosting.managementState === 'project'))) {
-              hosting.managementState ??= 'project';
-            }
-          }
-        }
         const retained = project ? ctx.repos.environments.findByProjectId(project.id)
           : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
             .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
-        recordNewCacheVersion(candidateSpec, previousSpec ?? existingRepositorySpec?.spec);
+        const installedEnvironments = new Set(retained.map(env => env.name));
+        recordNewRegions(candidateSpec, previous, installedEnvironments);
+        recordNewCacheVersion(candidateSpec, previous);
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
-          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec,
+          recordNewDatabaseSettings(candidateSpec, previous,
             Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { alarms: true, backups: true };
           if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
         }
-        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec ?? existingRepositorySpec?.spec ?? null,
+        careWarnings = await applyProjectCareDefaults(candidateSpec, previous ?? null,
           repository => projectDefaultBranch(repository, careRoot), {
             recordedRemote: project?.gitRemoteUrl ?? undefined,
-            installedEnvironments: new Set(retained.map(env => env.name)),
+            installedEnvironments,
             clearedDeploy: name => asRecord(patches?.[name])?.deploy === null,
           });
         currentProjectSpecSchema.parse(candidateSpec);
