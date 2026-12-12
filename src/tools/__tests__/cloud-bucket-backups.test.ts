@@ -73,6 +73,11 @@ it('routes only explicit bucket backup intent to its own reviewed plan, through 
     { actions: [{ ...action, id: 'bucket-backup:other' }] }, { actions: [{ ...action, metadata: {} }] }]) {
     expect(planRunDocumentSchema.safeParse({ ...loaded.document, ...patch }).success).toBe(false);
   }
+  store.merge(project, { environments: { production: { envVars: { LOG_LEVEL: 'debug' } } } });
+  const apply = vi.spyOn(gcpEngine, 'applyBucketBackups');
+  const stale = await commands.execute('hv_apply', { project: project.name, planId: id });
+  expect(stale).toMatchObject({ ok: false, next: ['hv_plan'], agentInstruction: { action: 'continue' } });
+  expect(apply).not.toHaveBeenCalled();
 });
 
 it('reports a daily backup that finished slightly later as current', async () => {

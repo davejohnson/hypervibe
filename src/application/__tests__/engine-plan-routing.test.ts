@@ -60,10 +60,12 @@ describe('engine hv_plan command boundaries', () => {
     } }));
     const apply = vi.spyOn(awsEngine, 'applyAwsInfrastructureEngine').mockResolvedValue({ kind: 'blocked', reason: 'Reached AWS.' });
     const syncDomain = vi.spyOn(movedDomains, 'syncMovedDomainRecord');
+    const browser = await f.commands.execute('hv_apply', { project: f.project.name, planId: original.planRunId, useBrowserApproval: true });
+    expect(browser).toMatchObject({ ok: false, error: { details: { planId: original.planRunId } }, next: ['hv_runs'] });
     const result = await f.commands.execute('hv_apply', { project: f.project.name, planId: original.planRunId });
-    expect(apply).not.toHaveBeenCalled();
     expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('hv_plan') },
       agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(apply).not.toHaveBeenCalled();
     expect(syncDomain).not.toHaveBeenCalled();
     await f.commands.execute('hv_apply', { project: f.project.name, planId: review(2).planRunId });
     expect(apply).toHaveBeenCalledOnce();

@@ -829,12 +829,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if ('error' in loaded) {
     return invalidSpec ?? { kind: 'plan_not_found', error: loaded.error };
   }
-  const envName = loaded.document.environmentName;
-  const planScope = loaded.document.scope ?? 'full';
-  const infrastructureReview = planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state';
-  if (infrastructureReview && loaded.document.specRevision !== params.specRevision) {
-    return { kind: 'executed', envName, result: { success: false, error: 'The app spec changed after this plan was reviewed. Run hv_plan again.', receipts: [] }, actionScopedWarnings: [] };
-  }
   if (params.useBrowserApproval) {
     const confirmed = browserApprovedRunActions(loaded.run, project.id);
     if (!confirmed) return { kind: 'blocked', ...(loaded.run.projectId === project.id && { reviewPlanId: planId }), applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
@@ -854,9 +848,17 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
       reason: 'This plan must publish and verify the reviewed GitHub workflows before changing their keys. Run hv_plan again.' }] };
   }
+  const envName = loaded.document.environmentName;
+  const planScope = loaded.document.scope ?? 'full';
   if (planScope === 'native-commit-release') {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
+  }
+  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision) {
+    return invalidSpec ?? {
+      kind: 'executed', envName, actionScopedWarnings: [],
+      result: { success: false, error: 'The app spec changed after this plan was reviewed. Re-run hv_plan.', receipts: [] },
+    };
   }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
     && (action.resource.kind === 'repo'
@@ -952,7 +954,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const unpublished = movedDnsSource ? await publishMovedDomainRecord(ctx, { project, spec, environmentName: movedDnsSource }) : undefined;
     return { ...outcome, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
-  if (infrastructureReview) {
+  if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
       planId, confirmActions: params.confirmActions });
