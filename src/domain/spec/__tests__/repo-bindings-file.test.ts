@@ -546,4 +546,46 @@ describe('repo bindings delegated metadata', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('keeps retired local-only binding keys omitted from public bindings and preserved across repo merges', () => {
+    const exported = {
+      provider: 'cloudrun',
+      projectId: 'hv-app-012345',
+      engine: { kind: 'opentofu', domains: ['staging.example.com'] },
+    };
+    const localWithRetiredKeys = {
+      ...exported,
+      testInboundEmail: { state: 'submitted' },
+      testInboundRetirement: { state: 'done' },
+      'dnsEngine_test-inbound-email': { version: 1, domain: 'checks.staging.example.com' },
+      engine: {
+        ...exported.engine,
+        hostMoveWake: { phase: 'resumed', workers: [] },
+      },
+    };
+
+    const merged = mergeRepoPlatformBindings(localWithRetiredKeys, exported);
+    expect(merged).toEqual(localWithRetiredKeys);
+
+    const root = mkdtempSync(path.join(os.tmpdir(), 'hypervibe-retired-bindings-'));
+    mkdirSync(path.join(root, '.git'));
+    const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+    const now = new Date('2026-12-11T00:00:00.000Z');
+    const project: Project = { id: 'p-retired', name: 'retired-bindings-app', defaultPlatform: 'cloudrun', policies: {}, createdAt: now, updatedAt: now };
+    const environment: Environment = { id: 'e-retired', projectId: project.id, name: 'gcp', platformBindings: localWithRetiredKeys, createdAt: now, updatedAt: now };
+    mkdirSync(path.join(root, '.hypervibe'), { recursive: true });
+    writeFileSync(path.join(root, '.hypervibe', 'spec.json'), JSON.stringify({
+      version: 1, project: project.name, environments: {},
+    }));
+    try {
+      process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
+      const file = writeRepoBindingsForEnvironment(project, environment, root)!;
+      const persisted = JSON.parse(readFileSync(file, 'utf8'));
+      expect(persisted.environments.gcp.platformBindings).toEqual(exported);
+    } finally {
+      if (oldDisable === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+      else process.env.HYPERVIBE_DISABLE_REPO_SPEC = oldDisable;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

@@ -14,7 +14,8 @@ Present costs honestly, including uncertainty. An authorization for one action
 does not authorize another provider resource or a changed plan.
 
 Stop dependent work after a blocked, failed, pending, or confirmation-required
-stage. Report what worked, what stopped, and the next decision. An explicit
+stage. Report what worked, what stopped, and the next decision in a few plain
+sentences. An explicit
 bounded `agentInstruction.action="continue"` permits only the stated work.
 Broad investigation or iteration requires the user's request and still cannot
 bypass resource ownership, confirmation, or secret boundaries.
@@ -494,11 +495,13 @@ or administrative SQL login does not verify application credentials, deployment
 provenance or operation. This exception authorizes no SQL mutations, credential
 rotation, deployment or other infrastructure changes.
 
-For OpenTofu-managed environments (GCP, AWS, Azure), rotate database passwords
-by incrementing `database.passwordGeneration` in `hv_spec` or running
-`hv_secrets action="rotate"`. Updating an initialization variable alone does not
-change an existing database password. Production diagnosis does not authorize
-rotation, deployment, new access paths, session termination or data changes.
+Hypervibe has paused runtime secret age reports and managed password rotation
+on Google Cloud, AWS and Azure. Earlier specs may contain `secretRotation` or
+`database.passwordGeneration`. Hypervibe ignores those fields on upgrade.
+Existing credentials stay in place. For an interrupted change, keep the old
+credential available and use `hv_plan` to review any pending database or
+workload updates. Verify the app with `hv_health` before retiring a key at
+its issuer. A saved review that starts a password rotation requires a new plan.
 
 ## Operational tasks and recovery
 

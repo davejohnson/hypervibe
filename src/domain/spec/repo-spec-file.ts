@@ -28,8 +28,6 @@ export interface RepoSpecFile {
   /** Original JSON document, retained for release-contract hashing. */
   document: unknown;
   spec: ProjectSpec;
-  /** Non-blocking warnings for retired spec declarations ignored during read. */
-  warnings?: string[];
 }
 
 export interface RepoSpecWrite {
@@ -204,7 +202,6 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
     path: specPath,
     document,
     spec: parsed.data,
-    ...(stripped.warnings.length > 0 ? { warnings: stripped.warnings } : {}),
   };
 }
 

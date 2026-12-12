@@ -12,8 +12,9 @@ import { createCommandContext } from '../context.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
-import { applyAwsInfrastructureEngine, resolveAwsEngineContext } from '../infrastructure-engine-aws.js';
-import { applyAzureInfrastructureEngine, resolveAzureEngineContext } from '../infrastructure-engine-azure.js';
+import { applyInfrastructureEngine } from '../infrastructure-engine.js';
+import { resolveAwsEngineContext } from '../infrastructure-engine-aws.js';
+import { resolveAzureEngineContext } from '../infrastructure-engine-azure.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import * as shared from '../engine-shared.js';
 import * as awsBackend from '../../adapters/providers/aws/tofu/aws-engine.backend.js';
@@ -103,10 +104,10 @@ async function fixture(provider: 'aws' | 'azure') {
   let nativeMissing = false;
   const inspectState = vi.fn(async (request: any) => nativeMissing ? { ok: true, present: false } : { ok: true, present: true, value: request.project(request.state.environmentId === `${env.id}-build` ? buildState : environmentState) });
   vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ inspectState } as never);
-  const document = { actions: [] as PlanAction[], environmentName: env.name, specRevision: 1, engine: { planId: 'native-plan', state: context.state, build: { planId: 'native-build', state: context.buildState }, [provider]: provider === 'aws' ? { accountId, region, prefix } : { subscriptionId, resourceGroup: 'hv-ci-app', prefix } } };
-  vi.spyOn(ConvergeExecutor.prototype, 'loadPlan').mockReturnValue({ run: {}, document } as never);
+  const document = { scope: 'infrastructure-engine', actions: [] as PlanAction[], environmentName: env.name, specRevision: 1, engine: { planId: 'native-plan', state: context.state, build: { planId: 'native-build', state: context.buildState }, [provider]: provider === 'aws' ? { accountId, region, prefix } : { subscriptionId, resourceGroup: 'hv-ci-app', prefix } } };
+  vi.spyOn(ConvergeExecutor.prototype, 'loadPlan').mockReturnValue({ run: { id: 'plan', projectId: project.id, environmentId: env.id }, document } as never);
   const execute = vi.spyOn(ConvergeExecutor.prototype, 'execute').mockResolvedValue({ success: true, applyRunId: 'accepted-apply', receipts: [] });
-  const apply = () => (provider === 'aws' ? applyAwsInfrastructureEngine : applyAzureInfrastructureEngine)(ctx, { project, spec, specRevision: 1, planId: 'plan', confirmActions: [] });
+  const apply = () => applyInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: 'plan', confirmActions: [] });
   return { ctx, project, env, spec, prefix, context, execute, document, inspectState, apply, replace: () => { createdAt = '2026-01-01T00:00:00.000Z'; },
     binding: () => ctx.repos.environments.findById(env.id)!.platformBindings.engineCi,
     missing: () => { nativeMissing = true; },

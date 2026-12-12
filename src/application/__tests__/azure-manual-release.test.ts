@@ -1,6 +1,6 @@
 import { declareAppDatabases } from './app-database-default.fixture.js';
 import { retainLocalEngineState, switchedProductionCheckout } from './production-archive.fixture.js';
-import { releaseEngineServices } from '../infrastructure-engine.js';
+import { applyInfrastructureEngine, releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -172,12 +172,12 @@ it('retires old imported database names only after their plan is applied and kee
   const old = await review();
   expect(environment().platformBindings.engine).toEqual({ importedSecrets: ['APP_DB'], pendingImportedSecrets: [] });
   setImports(['APP_DB'], ['OLDER_DB']);
-  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: old.planRunId, confirmActions: old.confirmActions }))
+  expect(await applyInfrastructureEngine(f.ctx, { ...params, planId: old.planRunId, confirmActions: old.confirmActions }))
     .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('target database aliases') });
   const current = await review();
   expect(current.actions).toContainEqual(expect.objectContaining({ id: 'database-alias-imports:retain',
     metadata: expect.objectContaining({ keys: ['APP_DB', 'OLDER_DB'] }) }));
-  const applied = await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: current.planRunId, confirmActions: current.confirmActions });
+  const applied = await applyInfrastructureEngine(f.ctx, { ...params, planId: current.planRunId, confirmActions: current.confirmActions });
   if (applied.kind === 'blocked') throw new Error(applied.reason);
   expect(applied.result.success, applied.result.error).toBe(true);
   expect(environment().platformBindings.engine).toEqual({ importedSecrets: [], pendingImportedSecrets: [], retainedDatabaseAliasImports: ['APP_DB', 'OLDER_DB'] });
@@ -297,7 +297,7 @@ it.each([false, true])('rechecks Azure ownership before both plan and apply when
   f.ctx.repos.environments.updatePlatformBindings(sibling.id, { azure: { kind: 'opentofu', databaseLoginAt: '2026-11-20' } });
   expect(await azure.planAzureTeardown(f.ctx, params)).toMatchObject({ blocked: [expect.stringContaining('omitted')] });
   expect(plan).not.toHaveBeenCalled();
-  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }))
+  expect(await applyInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }))
     .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('omitted') });
   expect(apply).not.toHaveBeenCalled();
 });
@@ -337,7 +337,7 @@ it('reviews stuck Azure teardown separately, then refreshes the plan so Tofu doe
   if ('blocked' in reviewed) throw new Error(reviewed.blocked.join(' '));
   expect(reviewed.actions.map(action => action.id)).toEqual(['shared-repair:stuck-teardown']);
   expect(deletes).toEqual([]);
-  const applied = await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
+  const applied = await applyInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
   if (applied.kind === 'blocked') throw new Error(applied.reason);
   expect(applied.result.success, applied.result.error).toBe(true);
   expect(deletes).toEqual([networkId, appsEnvironmentId]);
@@ -499,7 +499,7 @@ it.each([true, false])('blocks a failed legacy image for a new workload (retryin
   f.state.mode = 'prior';
   expect(await f.run()).toMatchObject({ status: 'failed' });
   expect(f.build).toHaveBeenCalledTimes(sameCommit ? 0 : 1);
-  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: before.planRunId, confirmActions: [] }))
+  expect(await applyInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: before.planRunId, confirmActions: [] }))
     .toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/incomplete web release/i) });
   expect(f.binding().verifiedWebReleases).toBeUndefined();
   expect((await f.plan()).result).toMatchObject({ blocked: [expect.stringMatching(/incomplete web release/i)] });

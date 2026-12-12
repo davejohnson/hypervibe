@@ -13,7 +13,6 @@ import { recordEnginePlan } from '../engine-shared.js';
 import { rollbackEngineRelease } from '../engine-rollback.js';
 import { rollbackStatelessRelease } from '../stateless-rollback.js';
 import * as engine from '../infrastructure-engine.js';
-import * as secretRotation from '../secret-rotation.js';
 
 let directory: string;
 let originalDisableRepoSpec: string | undefined;
@@ -169,7 +168,6 @@ describe('historical spec revision reads across retired schema fields', () => {
         confirmActions: [],
       });
       vi.spyOn(engine, 'engineWorkerStatus').mockResolvedValue({ workers: [], warnings: [] });
-      vi.spyOn(secretRotation, 'secretAges').mockResolvedValue({ blocked: 'skipped in test' } as never);
 
       const plan = await commands.execute('hv_plan', { project: project.name, env: env.name, scope: 'infrastructure' });
       expect(plan).toMatchObject({
@@ -392,16 +390,8 @@ describe('historical spec revision reads across retired schema fields', () => {
       environments: {
         production: {
           hosting: { provider: 'aws', engine: 'opentofu' },
-          services: { web: { public: true, healthCheckPath: '/ready' } },
+          services: { web: { workloadKind: 'job', public: true, healthCheckPath: '/ready' } },
           deploy: { strategy: 'manual', statelessRollback: true },
-        },
-      },
-      secrets: {
-        IMAGE_REGISTRY_TOKEN: {
-          ownership: 'delegated',
-          principal: 'owner',
-          environments: ['production'],
-          credential: legacyCredential(),
         },
       },
     }, { version: HYPERVIBE_VERSION, schema: 'efdc98f1bd7fdd99' });

@@ -1,5 +1,6 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { turnstileSpecSchema } from './turnstile.js';
+import { domainRedirectSpecSchema, resolveDomainRedirectDns, servesHostname } from './domain-redirects.js';
 import { billingExportSchema } from './billing-export.js';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
@@ -386,8 +387,6 @@ export const databaseSpecSchema = z.object({
   credentialAliases: z.unknown().optional(),
   /** Removed: accepted transiently so spec validation emits an upgrade message. */
   freshInitialization: z.unknown().optional(),
-  /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
-  passwordGeneration: z.number().int().positive().optional(),
   /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
   appAccess: z.literal('database-only').optional(),
   /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
@@ -939,7 +938,7 @@ const secretServicesSchema = z.array(z.string().min(1)).min(1, 'services must na
   .refine(names => new Set(names).size === names.length, 'services cannot contain duplicates');
 
 const REMOVED_CREDENTIAL_TRACKING_MESSAGE =
-  'Legacy secrets.*.credential role tracking (hv_plan scope="credentials" / hv_secrets view="inventory") was removed. Remove credential from secrets.* in hv_spec; use hv_secrets action="collect"|"rotate"|"ages" (or database.passwordGeneration for OpenTofu database passwords) instead.';
+  'Legacy secrets.*.credential role tracking was removed. Remove credential from the secret declaration. Use hv_secrets action="collect" to supply an outside key.';
 
 export const delegatedSecretSpecSchema = z.object({
   /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
@@ -1937,6 +1936,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
   googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
+  /** An explicit list replaces the default Cloudflare www redirect. An empty list opts out. */
+  domainRedirects: z.array(domainRedirectSpecSchema).max(20).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
   /** Whether Cloudflare proxies the custom-domain traffic record. Disable temporarily when origin certificate validation is stuck. */
@@ -1985,8 +1986,6 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   ).optional(),
   dataMigration: dataMigrationSpecSchema.optional(),
   maintenance: maintenanceSpecSchema.optional(),
-  /** How often runtime secrets should be replaced; hv_status warns when one is older. Defaults to 90 days. */
-  secretRotation: z.object({ everyDays: z.number().int().min(7).max(730) }).strict().optional(),
   payments: paymentsSpecSchema.optional(),
   /** Kept only to produce an actionable migration error for old specs. */
   autofix: z.unknown().optional(),
@@ -2114,7 +2113,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.database?.credentialAliases !== undefined) {
     ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
-      message: 'database.credentialAliases has been removed along with legacy non-engine database-password rotation. Remove database.credentialAliases from hv_spec; on GCP, AWS, and Azure, increment database.passwordGeneration to rotate passwords via OpenTofu.' });
+      message: 'database.credentialAliases has been removed. Remove it from the database declaration.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
@@ -2733,6 +2732,41 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
+    }
+    if (environment.domainRedirects?.length) {
+      const seenRedirectSources = new Set<string>();
+      for (const [index, redirect] of environment.domainRedirects.entries()) {
+        if (seenRedirectSources.has(redirect.from)) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Duplicate redirect source hostname "${redirect.from}".` });
+        }
+        seenRedirectSources.add(redirect.from);
+
+        const conflictsWithServing = Object.values(spec.environments).some(other => servesHostname(other, redirect.from));
+        if (conflictsWithServing) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Redirect source "${redirect.from}" cannot also be declared as a serving hostname.` });
+        }
+        const conflictsWithOtherRedirect = Object.entries(spec.environments).some(([otherName, other]) =>
+          otherName !== environmentName && other.domainRedirects?.some(entry => entry.from === redirect.from)
+        );
+        if (conflictsWithOtherRedirect) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Redirect source "${redirect.from}" can belong to only one environment.` });
+        }
+
+        const resolvedDns = resolveDomainRedirectDns(environment, redirect);
+        if (!resolvedDns) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'dns'],
+            message: `Declare Cloudflare DNS for the zone containing "${redirect.from}" (on this redirect or on the environment).` });
+        } else if (resolvedDns.provider !== 'cloudflare') {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'dns'],
+            message: 'Declarative hostname redirects currently require Cloudflare DNS.' });
+        } else if (!dnsHostnameBelongsToZone(redirect.from, resolvedDns.zone.name)) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Redirect source "${redirect.from}" must belong to Cloudflare zone "${resolvedDns.zone.name}".` });
+        }
+      }
     }
     if (environment.googleHttpsLoadBalancer) {
       const { hostname, service, dns } = environment.googleHttpsLoadBalancer;

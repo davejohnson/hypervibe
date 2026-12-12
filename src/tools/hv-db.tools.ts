@@ -26,7 +26,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { projectField, envField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 
 type ResolvedDatabaseTarget = {
@@ -164,7 +164,7 @@ export function registerHvDbTools(commands: CommandRegistrar, ctx: CommandContex
     },
     wrapCommandHandler(async ({ project, env, sql, params, allowMutations, connectionUrl, connectionName, service }) => {
       if (connectionUrl && connectionName) {
-        return commandError('VALIDATION', 'Pass either connectionUrl or connectionName, not both.', {
+        return invalidCall('Pass either connectionUrl or connectionName, not both.', {
           hint: 'Choose one exact database target before running the query.',
         });
       }

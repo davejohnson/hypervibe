@@ -135,3 +135,52 @@ it.each(['spec', 'masked-key'] as const)('rejects a persisted pre-upgrade plan a
   expect(result).toMatchObject({ success: false, receipts: [], error: expect.stringMatching(/changed.*plan/i) });
   expect(handler).not.toHaveBeenCalled();
 });
+
+it('rejects a pre-upgrade storage-bearing plan safely and lets the re-planned run succeed across bucket usage growth', async () => {
+  initializeDatabase(databasePath);
+  const project = new ProjectRepository().findById('project')!;
+  const initial = new SpecStore().get(project)!;
+  const withBucket = (objectCount: number, sizeBytes: number): ObservedState => ({
+    ...observed(),
+    storage: [{
+      provider: 'railway', kind: 'object', externalId: 'bucket-pitr',
+      instanceScope: { projectId: 'rail-project', environmentId: 'rail-env' },
+      name: 'Postgres-PITR', region: 'sjc', status: 'ready', objectCount, sizeBytes,
+    }],
+  });
+  // Exact observedFingerprint saved by 0.1.53 when objectCount/sizeBytes were included in the hash.
+  const preUpgradeFingerprint = '25dedb65b96280b4676c31b085ca976bdff4cc7e2d7c9b094e9f3fc101d7bf44';
+  const preUpgradePlan = new RunRepository().create({
+    projectId: project.id, environmentId: 'environment', type: 'plan',
+    plan: {
+      kind: 'hv_plan', environmentName: 'production', specRevision: initial.revision,
+      observedFingerprint: preUpgradeFingerprint,
+      actions: [{ id: 'service:web', type: 'update', verified: true, reason: 'saved configuration update',
+        resource: { kind: 'service', name: 'web', provider: 'railway' } }],
+    },
+  });
+
+  const handler = vi.fn(async () => ({ success: true, message: 'updated web' }));
+  const stale = await new ConvergeExecutor().execute({
+    planRunId: preUpgradePlan.id, currentSpecRevision: initial.revision,
+    freshObservedFingerprint: fingerprintObservedState(withBucket(41434, 13003766632)), handler,
+  });
+  expect(stale).toMatchObject({ success: false, receipts: [], error: 'Live infrastructure changed since this plan was created. Re-run hv_plan.' });
+  expect(handler).not.toHaveBeenCalled();
+
+  const replanned = new RunRepository().create({
+    projectId: project.id, environmentId: 'environment', type: 'plan',
+    plan: {
+      kind: 'hv_plan', environmentName: 'production', specRevision: initial.revision,
+      observedFingerprint: fingerprintObservedState(withBucket(41434, 13003766632)),
+      actions: [{ id: 'service:web', type: 'update', verified: true, reason: 'saved configuration update',
+        resource: { kind: 'service', name: 'web', provider: 'railway' } }],
+    },
+  });
+  const applied = await new ConvergeExecutor().execute({
+    planRunId: replanned.id, currentSpecRevision: initial.revision,
+    freshObservedFingerprint: fingerprintObservedState(withBucket(41439, 13005299716)), handler,
+  });
+  expect(applied.success).toBe(true);
+  expect(handler).toHaveBeenCalledTimes(1);
+});

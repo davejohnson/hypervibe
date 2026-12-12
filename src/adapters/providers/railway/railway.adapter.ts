@@ -2,7 +2,8 @@ import { localConnectionRoleInputs } from '../../../domain/services/connection-r
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
 import { railwayDeploySource } from './railway-deploy-source.js';
 import {
-  observeRailwayNativeRelease, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy, verifyRailwayNativeCommitTarget,
+  observeRailwayNativeRelease, railwaySourceIsLinked, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy,
+  verifyRailwayNativeCommitTarget,
 } from './railway-native-release.js';
 import { GraphQLClient, gql } from 'graphql-request';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
@@ -5260,7 +5261,18 @@ export class RailwayAdapter implements
       throw new Error('Not connected. Call connect() first.');
     }
     const scopeError = await this.globalSourceMutationScopeError(params);
-    if (scopeError) return { success: false, message: 'Railway deploy-source connection is blocked', error: scopeError };
+    if (scopeError) {
+      // Applying settings re-asserts the source. An instance already on it needs no
+      // global write, so a service shared with other environments is not refused.
+      if (params.projectId && params.environmentId && await railwaySourceIsLinked(this.client, {
+        projectId: params.projectId, environmentId: params.environmentId, serviceId: params.serviceId,
+        repo: params.repo, branch: params.branch,
+      })) {
+        return { success: true, message: 'Railway service is already connected to this repository and branch',
+          data: { repo: params.repo, branch: params.branch } };
+      }
+      return { success: false, message: 'Railway deploy-source connection is blocked', error: scopeError };
+    }
 
     const mutation = gql`
       mutation ServiceConnect($id: String!, $input: ServiceConnectInput!) {

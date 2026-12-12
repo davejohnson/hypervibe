@@ -10,11 +10,17 @@ import { EnvironmentRepository } from '../../adapters/db/repositories/environmen
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
+import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import type { ISecretManagerAdapter } from '../../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../../domain/registry/secretmanager.registry.js';
+import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import * as hostingEnv from '../../domain/services/hosting-env.service.js';
-import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
+import { CommandRegistry } from '../../application/commands.js';
 import { createToolContext } from '../../application/context.js';
 import { registerHvSecretsTools } from '../hv-secrets.tools.js';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
@@ -35,7 +41,10 @@ afterEach(() => {
 
 async function makeClient() {
   const server = new McpServer({ name: 'hv-secrets-test', version: '1.0.0' });
-  registerHvSecretsTools(createMcpCommandRegistrar(server), createToolContext());
+  const ctx = createToolContext();
+  const commands = new CommandRegistry(ctx);
+  registerHvSecretsTools(commands, ctx);
+  registerCommandRegistry(server, commands);
   const client = new Client({ name: 'hv-secrets-test-client', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -57,6 +66,23 @@ async function makeClient() {
 }
 
 describe('reduced secret command surface', () => {
+  it.each(['cloudrun', 'aws', 'azure'])('rejects the retired actions before looking up credentials on %s', async provider => {
+    const ctx = createToolContext();
+    const project = ctx.repos.projects.create({ name: 'secret-actions', defaultPlatform: 'railway' });
+    new SpecStore().replace(project, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { staging: { hosting: { provider }, services: { web: {} } } } }));
+    const commands = new CommandRegistry(ctx);
+    registerHvSecretsTools(commands, ctx);
+    const resolve = vi.spyOn(ctx, 'resolveProjectOrThrow');
+    for (const action of ['ages', 'rotate']) {
+      const result = await commands.execute('hv_secrets', { project: project.name, env: 'staging', action });
+      expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', details: { fieldErrors: { action: expect.any(Array) } } } });
+    }
+    expect(resolve).not.toHaveBeenCalled();
+    const schema = commands.get('hv_secrets')!.inputSchema;
+    for (const action of ['collect', 'reveal']) expect(schema.safeParse({ env: 'staging', action, key: 'API_KEY' }).success).toBe(true);
+  });
+
   it('lists sources by default and keeps secret managers read-only', async () => {
     const client = await makeClient();
     expect(await client.names()).toEqual(['hv_secrets']);
@@ -179,6 +205,130 @@ describe('secret reads', () => {
       project: project.name,
       scope: 'davejohnson/hosting-setup-app',
     });
+    const automatic = await client.call('hv_secrets', { project: project.name, env: 'staging' });
+    expect(automatic.error.message).toMatch(/selected web in staging automatically/i);
+    expect(automatic.error.details.connectionSetup).toEqual(result.error.details.connectionSetup);
+    await client.close();
+  });
+
+  it('defaults masked reads to a deployed service in the requested environment and respects explicit services', async () => {
+    const project = new ProjectRepository().create({ name: 'split-app', defaultPlatform: 'cloudrun' });
+    const environments = new EnvironmentRepository();
+    const services = new ServiceRepository();
+    for (const name of ['staging-web', 'web', 'worker']) services.create({ projectId: project.id, name });
+    environments.create({
+      projectId: project.id, name: 'staging-gcp',
+      platformBindings: { provider: 'cloudrun', services: { 'staging-web': { serviceId: 'staging-web-id' } } },
+    });
+    environments.create({
+      projectId: project.id, name: 'production-gcp',
+      platformBindings: { provider: 'cloudrun', services: {
+        worker: { serviceId: 'worker-id', workloadKind: 'worker' }, web: { serviceId: 'web-id', workloadKind: 'web' },
+      } },
+    });
+    const adapter = new CloudRunAdapter();
+    const read = vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: {} });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const client = await makeClient();
+    const production = { project: project.name, env: 'production-gcp' };
+
+    expect(await client.call('hv_secrets', { project: project.name, env: 'staging-gcp' }))
+      .toMatchObject({ ok: true, data: { environment: 'staging-gcp', service: 'staging-web' } });
+    expect(await client.call('hv_secrets', production))
+      .toMatchObject({ ok: true, data: { environment: 'production-gcp', service: 'web' } });
+    expect(await client.call('hv_secrets', { ...production, service: 'worker' }))
+      .toMatchObject({ ok: true, data: { service: 'worker' } });
+    expect(await client.call('hv_secrets', { ...production, service: 'staging-web' })).toMatchObject({ ok: false });
+    expect(read.mock.calls.map(([{ environment, service }]) => [environment.name, service.name])).toEqual([
+      ['staging-gcp', 'staging-web'], ['production-gcp', 'web'], ['production-gcp', 'worker'],
+    ]);
+    await client.close();
+  });
+
+  it('chooses the unique web workload across saved and spec services and identifies it even on failure', async () => {
+    const project = new ProjectRepository().create({ name: 'store', defaultPlatform: 'cloudrun' });
+    const env = 'pre-production';
+    new EnvironmentRepository().create({ projectId: project.id, name: 'original', platformBindings: {
+      provider: 'cloudrun', services: { web: { jobName: 'job' }, storefront: { serviceId: 'site' } },
+    } });
+    new ServiceRepository().create({ projectId: project.id, name: 'web' });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1, project: project.name, environmentNames: { original: env }, environments: { original: {
+        hosting: { provider: 'cloudrun' }, services: { storefront: { workloadKind: 'web' }, future: {} },
+      } },
+    }));
+    const adapter = new CloudRunAdapter();
+    const read = vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: {} });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const client = await makeClient();
+    const args = { project: project.name, env };
+    const raw = await client.rawCall('hv_secrets', args);
+    const result = parseToolEnvelope(raw);
+    expect(result).toMatchObject({ ok: true, data: { service: 'storefront', environment: env } });
+    expect(result.hint).toMatch(/selected.*storefront.*pre-production.*only web/i);
+    expect(JSON.stringify(raw.content)).toContain(result.hint);
+    expect((await client.call('hv_secrets', { ...args, key: 'MISSING' })).error.message).toContain(result.hint);
+    read.mockResolvedValueOnce({ success: false, error: 'Read failed.' });
+    expect((await client.call('hv_secrets', args)).error.message).toContain(result.hint);
+    read.mockRejectedValueOnce(new Error('Connection closed.'));
+    expect((await client.call('hv_secrets', args)).error.message).toContain(result.hint);
+    await client.close();
+  });
+
+  it.each(['web', 'worker', undefined] as const)('asks before reading ambiguous services with workload kind %s', async workloadKind => {
+    const project = new ProjectRepository().create({ name: 'multiple', defaultPlatform: 'railway' });
+    const env = 'rehearsal';
+    new EnvironmentRepository().create({ projectId: project.id, name: env, platformBindings: {
+      provider: 'railway', services: { checkout: { serviceId: 'checkout-id' }, web: { serviceId: 'other-id' }, future: {} },
+    } });
+    for (const name of ['checkout', 'web', 'future', 'elsewhere']) {
+      new ServiceRepository().create({ projectId: project.id, name, buildConfig: { workloadKind } });
+    }
+    const adapter = new RailwayAdapter();
+    vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: { APP_KEY: 'fixture' } });
+    const provider = vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const client = await makeClient();
+    const args = { project: project.name, env, key: 'APP_KEY' };
+    const result = await client.call('hv_secrets', args);
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'ask_user' },
+      error: { code: 'VALIDATION', details: { environment: env, services: ['checkout', 'web'] } } });
+    expect(result.error.message).toMatch(/Which service.*rehearsal.*checkout.*web.*\?/);
+    expect(provider).not.toHaveBeenCalled();
+    expect(await client.call('hv_secrets', { ...args, service: 'web' })).toMatchObject({
+      ok: true, data: { service: 'web', vars: { APP_KEY: '[redacted]' } },
+    });
+    await client.close();
+  });
+
+  it('skips undeployed services when only the spec has service definitions', async () => {
+    const project = new ProjectRepository().create({ name: 'spec-app', defaultPlatform: 'railway' });
+    new EnvironmentRepository().create({
+      projectId: project.id, name: 'production',
+      platformBindings: { provider: 'railway', services: { api: {}, web: { serviceId: 'web-id' } } },
+    });
+    new SpecStore().replace(project, projectSpecSchema.parse({
+      version: 1, project: project.name,
+      environments: { production: { hosting: { provider: 'railway' }, services: { api: {}, web: {} } } },
+    }));
+    const adapter = new RailwayAdapter();
+    vi.spyOn(adapter, 'readProviderEnvironmentVariables').mockResolvedValue({ success: true, variables: {} });
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    const client = await makeClient();
+    const result = await client.call('hv_secrets', { project: project.name, env: 'production' });
+    expect(result).toMatchObject({ ok: true, data: { environment: 'production', service: 'web' } });
+    expect(result.hint).toMatch(/selected.*web.*production.*only deployed/i);
+    await client.close();
+  });
+
+  it('does not borrow a project service when the environment has no deployments', async () => {
+    const project = new ProjectRepository().create({ name: 'empty-app', defaultPlatform: 'cloudrun' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'production' });
+    new ServiceRepository().create({ projectId: project.id, name: 'staging-web' });
+    const getAdapter = vi.spyOn(adapterFactory, 'getProviderAdapter');
+    const client = await makeClient();
+    const result = await client.call('hv_secrets', { project: project.name, env: 'production' });
+    expect(result.error).toMatchObject({ code: 'NOT_FOUND', message: 'No deployed service found in production.' });
+    expect(getAdapter).not.toHaveBeenCalled();
     await client.close();
   });
 
@@ -217,6 +367,10 @@ describe('secret reads', () => {
 
   it('requires explicit env before hosting-variable selectors', async () => {
     const project = new ProjectRepository().create({ name: 'hosting-selector-app', defaultPlatform: 'railway' });
+    new ServiceRepository().create({ projectId: project.id, name: 'storefront' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'live', platformBindings: {
+      provider: 'railway', services: { storefront: { serviceId: 'site' } },
+    } });
     const hostingRead = vi.spyOn(hostingEnv, 'readHostingEnvVars');
     const client = await makeClient();
 
@@ -231,6 +385,8 @@ describe('secret reads', () => {
       message: 'env is required for hosting-variable inspection.',
     });
     expect(result.hint).toContain('Use project alone to list secret sources');
+    const blank = await client.call('hv_secrets', { project: project.name, env: ' ' });
+    expect(blank.error?.code).toBe('VALIDATION');
     expect(hostingRead).not.toHaveBeenCalled();
     await client.close();
   });

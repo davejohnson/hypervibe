@@ -90,7 +90,7 @@ describe('toolSuccess', () => {
       action: 'stop_and_report',
     });
     expect(rendered(response)).toContain('🛑  AGENT INSTRUCTION');
-    expect(rendered(response)).toContain('Report which stage receipts succeeded');
+    expect(rendered(response)).toContain('what did not happen and what you recommend, then offer to do it');
   });
 
   it('tells agents to ask the user when output contains blockers', () => {

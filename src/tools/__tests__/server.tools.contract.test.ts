@@ -88,6 +88,7 @@ describe('server tool surface', () => {
       expect(instructions).toContain('complete query string');
       expect(instructions).toContain('action="describe"');
       expect(instructions).toContain('hypervibe://guidance');
+      expect(instructions).toContain('Always name the service selected');
       const resources = await client.listResources();
       expect(resources.resources).toContainEqual(expect.objectContaining({ uri: 'hypervibe://guidance' }));
       const guidance = await client.readResource({ uri: 'hypervibe://guidance' });
@@ -105,6 +106,7 @@ describe('server tool surface', () => {
     try {
       const { HYPERVIBE_SERVER_INSTRUCTIONS } = await import('../../server.js');
       expect(client.getInstructions()).toBe(HYPERVIBE_SERVER_INSTRUCTIONS);
+      expect(client.getInstructions()).toContain('Always name the service selected');
       expect(client.getInstructions()!.length).toBeGreaterThan(4096);
     } finally {
       await client.close();
@@ -192,14 +194,14 @@ describe('server tool surface', () => {
     await server.close();
   });
 
-  it('advertises the mixed secret tool as write-capable without removing read modes', async () => {
+  it('advertises collection and private reveal on the write-capable secret tool', async () => {
     // MCP annotations describe the whole tool, not a selected input mode:
     // https://modelcontextprotocol.io/specification/2025-06-18/schema#toolannotations
-    // Ages only inspects secrets, while collect/rotate change them.
+    // Collection can write a value. Reveal opens it privately.
     const { client, server } = await makeClient();
     try {
       const tool = (await client.listTools()).tools.find(({ name }) => name === 'hv_secrets')!;
-      expect(tool.inputSchema.properties?.action).toMatchObject({ enum: ['collect', 'rotate', 'ages', 'reveal'] });
+      expect(tool.inputSchema.properties?.action).toMatchObject({ enum: ['collect', 'reveal'] });
       expect(tool.inputSchema.properties?.view).toBeUndefined();
       expect(tool.annotations?.readOnlyHint).toBe(false);
     } finally {

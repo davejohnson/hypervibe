@@ -1,24 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import { serveMultiPastePage, unfinishedPage } from '../local-paste-page.js';
-import { looksSecret } from '../secret-rotation.js';
 
-describe('secret rotation', () => {
-  it('rotates credentials, not configuration copied alongside them', () => {
-    for (const key of ['ANTHROPIC_API_KEY', 'JWT_SECRET', 'SESSION_SECRET', 'RECAPTCHA_SECRET_KEY', 'GITHUB_TOKEN', 'SMTP_PASSWORD', 'SENTRY_DSN']) expect(looksSecret(key)).toBe(true);
-    for (const key of ['SENDGRID_FROM_EMAIL', 'SENDGRID_FROM_NAME', 'SENDGRID_INBOUND_HOSTNAME', 'RECAPTCHA_SITE_KEY', 'STRIPE_PUBLISHABLE_KEY', 'APP_URL']) expect(looksSecret(key)).toBe(false);
-  });
-
+describe('private key entry', () => {
   it('saves each key on one page independently and finishes when all are saved', async () => {
     let url = '';
     const saved: Array<[string, string]> = [];
     const pending = serveMultiPastePage({
-      key: 'test-rotate', provider: 'secret', scope: 'staging', waitMs: 10_000, openBrowser: (opened) => { url = opened; },
+      key: 'test-private-entry', provider: 'secret', scope: 'staging', waitMs: 10_000, openBrowser: (opened) => { url = opened; },
       accept: async (field, value) => {
         if (value === 'bad') return { ok: false, error: 'rejected' };
         saved.push([field, typeof value === 'string' ? value : 'generated']);
         return { ok: true, message: 'saved' };
       },
-      spec: { tabTitle: 'Rotate', eyebrow: 'Rotate keys', titleHtml: 'Replace keys', leadHtml: 'Lead', rows: [], agent: 'Claude Code', storedWhere: 'Saved', doneTitle: 'Done',
+      spec: { tabTitle: 'Keys', eyebrow: 'Add keys', titleHtml: 'Replace keys', leadHtml: 'Lead', rows: [], agent: 'Claude Code', storedWhere: 'Saved', doneTitle: 'Done',
         fields: [{ id: 'API_KEY' }, { id: 'OTHER_KEY' }, { id: 'JWT_SECRET', allowGenerate: true }] },
     });
     await new Promise((resolve) => setTimeout(resolve, 50));

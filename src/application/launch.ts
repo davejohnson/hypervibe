@@ -15,7 +15,7 @@ export function unknownEngineOutcome(receipt: { status: string; data?: unknown }
 
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
-import { environmentDomains, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
+import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { createHash } from 'node:crypto';
 import { strictHealthCheck } from '../domain/services/release-health.js';
@@ -213,7 +213,7 @@ async function runLaunch(ctx: CommandContext, params: {
     catch (error) { return { status: 'blocked', message: error instanceof Error ? error.message : 'CI release intent is invalid.' }; }
   }
 
-  const routes = environmentDomains(environmentSpec);
+  const routes = environmentHttpsRoutes(environmentSpec);
   const registrationDomain = environmentSpec.domainRegistration?.register && routes[0]?.domain;
   const missingDns = routes.filter(route => !route.dns && route.domain !== registrationDomain);
   if (missingDns.length) {
@@ -344,11 +344,9 @@ async function runLaunch(ctx: CommandContext, params: {
     try {
       const loaded = new ConvergeExecutor().loadPlan(planned.planRunId);
       if ('error' in loaded) return { status: 'blocked', message: loaded.error };
-      const apply = loaded.document.scope === 'dns-engine' ? applyDnsPlan : applyInfrastructureEngine;
-      applied = await apply(ctx, {
-        project: params.project, spec: params.spec, specRevision: params.specRevision,
-        planId: planned.planRunId, confirmActions: planned.confirmActions,
-      });
+      const input = { project: params.project, spec: params.spec, specRevision: params.specRevision,
+        planId: planned.planRunId, confirmActions: planned.confirmActions };
+      applied = loaded.document.scope === 'dns-engine' ? await applyDnsPlan(ctx, input) : await applyInfrastructureEngine(ctx, input, loaded);
     } catch (error) {
       if (!isNetworkError(error)) throw error;
       return { status: 'pending', planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId), confirmActions: tokens,
@@ -416,7 +414,9 @@ async function runLaunch(ctx: CommandContext, params: {
     ...(primaryUrl && { primaryUrl }),
     urls,
     releases: released.results,
-    ...(primary ? { domain: primary } : {}), ...(environmentSpec.domains?.length ? { domains } : {}), ...(edge && { edgeDomain: edge }),
+    ...(primary ? { domain: primary } : {}),
+    ...(environmentSpec.domains?.length || environmentSpec.googleHttpsLoadBalancer ? { domains } : {}),
+    ...(edge && { edgeDomain: edge }),
     infrastructureRounds: rounds,
     ...(ciWorkflow ? { ciWorkflow } : {}),
   };

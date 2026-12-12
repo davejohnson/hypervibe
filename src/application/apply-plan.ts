@@ -853,6 +853,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
+  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision) {
+    return invalidSpec ?? {
+      kind: 'executed', envName, actionScopedWarnings: [],
+      result: { success: false, error: 'The app spec changed after this plan was reviewed. Re-run hv_plan.', receipts: [] },
+    };
+  }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
     && (action.resource.kind === 'repo'
       || action.resource.kind === 'secret' && action.resource.provider === 'github'
@@ -887,6 +893,14 @@ export async function executePlanApply(ctx: CommandContext, params: {
       reason: 'Use hv_apply to apply the exact Cloudflare Email Routing review.' }] };
     const { applyEmailRouting } = await import('./email-routing.js');
     const result = await applyEmailRouting(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  if (planScope === 'domain-redirects') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-domain-redirects',
+      reason: 'Use hv_apply to apply the exact Cloudflare hostname redirect review.' }] };
+    const { applyDomainRedirects } = await import('./domain-redirects.js');
+    const result = await applyDomainRedirects(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
   if (planScope === 'spend') {
@@ -942,12 +956,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
-      planId, confirmActions: params.confirmActions });
-    if (engineOutcome.kind === 'blocked') {
-      const target = loaded.run.projectId === project.id ? ctx.repos.runs.planCloudTarget(planId) : undefined;
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: target?.provider ?? 'hypervibe', reason: engineOutcome.reason }] };
-    }
-    return { kind: engineOutcome.kind, envName: engineOutcome.envName, result: engineOutcome.result, actionScopedWarnings: engineOutcome.warnings ?? [] };
+      planId, confirmActions: params.confirmActions }, loaded);
+    return engineOutcome.kind === 'blocked'
+      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engineOutcome.provider ?? 'hypervibe', reason: engineOutcome.reason }] }
+      : { kind: engineOutcome.kind, envName: engineOutcome.envName, result: engineOutcome.result, actionScopedWarnings: engineOutcome.warnings ?? [] };
   }
   const secretsOnly = planScope === 'secrets';
   const retainedCleanupOnly = planScope === 'retained-cleanup';

@@ -32,7 +32,7 @@ import {
 export { DATABASE_LOGINS, DATABASE_OWNER_ROLE };
 export type DatabaseLogin = typeof DATABASE_LOGINS[number];
 
-export type DatabaseCredentialMode = 'initialize' | 'rotate' | 'revoke' | 'restrict';
+export type DatabaseCredentialMode = 'initialize' | 'revoke' | 'restrict';
 
 export interface DatabaseCredentialMetadata {
   operation: string;
@@ -48,7 +48,7 @@ export interface DatabaseCredentialMetadata {
   labels: Record<string, string>;
   databaseName: string;
   generation: number;
-  /** rotate: the login that becomes active; revoke: the login whose password is scrambled. */
+  /** The login reviewed for restriction or retirement. */
   login?: DatabaseLogin;
 }
 
@@ -243,6 +243,7 @@ async function restrictExistingLogins(token: string, serviceAccount: Record<stri
 export async function executeDatabaseCredential(token: string, serviceAccount: Record<string, unknown>, action: PlanAction, operatorToken?: string): Promise<ActionResult> {
   const sessionToken = operatorToken ?? (serviceAccount.auth_mode === 'impersonation' ? token : undefined);
   const meta = action.metadata as unknown as DatabaseCredentialMetadata;
+  if (!['initialize', 'restrict', 'revoke'].includes(meta.mode)) return changedCredential();
   let container = await observeSecret(token, meta.gcpProjectId, meta.secretId);
   if (container.state === 'unknown' && meta.mode === 'initialize') {
     // An earlier run was stopped between Google storing a version and Hypervibe recording it. Both logins get new
@@ -266,7 +267,7 @@ export async function executeDatabaseCredential(token: string, serviceAccount: R
     const active = previous['hv-db-login'];
     if (meta.mode === 'restrict' ? (active !== meta.login || previous['hv-db-retire'] || Number(previous['hv-db-generation']) !== meta.generation)
       : (previous['hv-db-access'] !== 'database-only' || otherLogin(active) !== meta.login
-        || (meta.mode === 'revoke' ? previous['hv-db-retire'] !== meta.login : previous['hv-db-retire'] !== undefined))) return changedCredential();
+        || previous['hv-db-retire'] !== meta.login)) return changedCredential();
   }
   const instanceResponse = await sqlAdmin(token, meta.gcpProjectId, `instances/${meta.instanceName}`);
   if (instanceResponse.status === 404) return { success: false, status: 'blocked', message: `Database instance ${meta.instanceName} does not exist yet.` };
@@ -275,11 +276,10 @@ export async function executeDatabaseCredential(token: string, serviceAccount: R
   if (scoped && !isReviewedInstance(instance, meta, meta.labels['hv-environment'])) return changedCredential();
   if (instance.state !== 'RUNNABLE' || !instance.connectionName) return { success: false, status: 'pending', message: `Database instance ${meta.instanceName} is not ready yet.` };
   if (instance.settings?.userLabels?.['managed-by'] !== 'hypervibe') return { success: false, status: 'blocked', message: `Database instance ${meta.instanceName} is not managed by Hypervibe.` };
-  const labelsFor = (login: DatabaseLogin, retire?: DatabaseLogin) => ({
+  const labelsFor = (login: DatabaseLogin) => ({
     ...meta.labels, 'hv-db-instance': meta.instanceName, 'hv-db-login': login, 'hv-db-generation': String(meta.generation),
     ...(scoped ? { 'hv-db-access': 'database-only' } : {}),
     ...(scoped && (meta.mode === 'initialize' || previous['hv-db-setup'] === 'managed') ? { 'hv-db-setup': 'managed' } : {}),
-    ...(retire ? { 'hv-db-retire': retire } : {}),
   });
 
   try {
@@ -320,24 +320,7 @@ export async function executeDatabaseCredential(token: string, serviceAccount: R
       }, sessionToken);
       const failure = await writeSecretVersion(token, meta.gcpProjectId, meta.secretId, labelsFor('app_a'), connectionUrl('app_a', secrets.app_a, meta.databaseName, instance.connectionName));
       if (failure) return failure;
-      // app_b's password is discarded on purpose; the first rotation sets a new one.
       return { success: true, message: `Database logins are ready; the app connects as app_a through ${meta.secretId}.` };
-    }
-
-    if (meta.mode === 'rotate') {
-      const next = meta.login!;
-      const secret = password();
-      if (scoped && !existing.has(next)) return { success: false, status: 'blocked', message: 'The inactive database login is missing. Its role and login defaults must be restored before password rotation.' };
-      const set = await setCloudSqlLoginPassword(token, meta.gcpProjectId, meta.instanceName, next, secret, existing.has(next));
-      if (set !== 'done') return set;
-      if (!await verifyLogin(serviceAccount, instance.connectionName, next, secret, meta.databaseName, sessionToken)) {
-        return { success: false, message: `The new password for ${next} did not work; the app keeps using its current login.` };
-      }
-      if (scoped) await withCloudSqlSession(serviceAccount, instance.connectionName, next, secret, meta.databaseName,
-        client => verifyGcpAppDatabasePermissions(client, meta.databaseName, meta.workerIamUser), sessionToken);
-      const failure = await writeSecretVersion(token, meta.gcpProjectId, meta.secretId, labelsFor(next, otherLogin(next)), connectionUrl(next, secret, meta.databaseName, instance.connectionName));
-      if (failure) return failure;
-      return { success: true, message: `A new password for ${next} is published. The app keeps running on its current login until its services move to the new secret version.` };
     }
 
     // revoke: every service now runs the new secret version, so the old password can go.

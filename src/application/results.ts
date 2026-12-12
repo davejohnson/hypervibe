@@ -84,6 +84,59 @@ export interface ResponseExtras {
   agentInstruction?: CommandEnvelope['agentInstruction'];
 }
 
+/**
+ * The one Hypervibe call that clears a block and is safe to make without asking:
+ * it only reads, or it puts its changes in front of the user for review.
+ * Any blocked result may carry one; `continueWith` turns it into the reply.
+ */
+export interface SafeNextCall {
+  command: string;
+  /** Omit when the agent must repeat its own earlier inputs, which Hypervibe does not hold. */
+  input?: Record<string, string>;
+  /** What is being done, to finish "Tell the user in one sentence that you are ...". */
+  doing: string;
+}
+
+/** Reply extras that send the agent on to a safe next call instead of back to the user. */
+export function continueWith(call: SafeNextCall): ResponseExtras & { details?: { suggestedCall: Pick<SafeNextCall, 'command' | 'input'> } } {
+  return {
+    ...(call.input && { details: { suggestedCall: { command: call.command, input: call.input } } }),
+    next: [call.command],
+    agentInstruction: {
+      action: 'continue',
+      message: `No decision from the user is needed for this step: ${call.command} only reads, or puts its changes up for review. ${call.input ? 'suggestedCall holds the exact call' : 'Use the same inputs as before'}. If it fits what the user asked for, go ahead and tell them in one sentence that you are ${call.doing}. If the conversation or the project's rules give a reason to check first, check.`,
+    },
+  };
+}
+
+/** The call's own inputs were wrong and nothing ran: the agent corrects them without involving the user. */
+export const CORRECT_CALL: NonNullable<CommandEnvelope['agentInstruction']> = {
+  action: 'continue',
+  message: 'Nothing ran: the inputs of this call were not valid. That is yours to fix, and the user does not need to hear about it unless the corrected call is rejected too.',
+};
+
+/**
+ * After a change stopped part-way with nothing left for the user to decide yet:
+ * a fresh plan only reads, and shows what is left before anyone is asked.
+ */
+export function replanAfterFailure(planCall: string): NonNullable<CommandEnvelope['agentInstruction']> {
+  return {
+    action: 'continue',
+    message: `Nothing here needs a decision from the user yet, and retrying this apply will not help. ${planCall} with the same inputs only reads and shows what is left, so it is usually the best next step. Judge from what the user asked for whether to run it now or check with them first. Either way, tell them in two or three plain sentences what is now live, what failed and what you recommend. Any new plan needs its own approval before it is applied.`,
+  };
+}
+
+/** A project Hypervibe knows but that has no saved setup: reading its spec starts that setup. */
+export function noSpec(projectName: string): HvError {
+  return new HvError('NOT_FOUND', `Project "${projectName}" has no spec.`,
+    continueWith({ command: 'hv_spec', input: { project: projectName }, doing: 'setting this project up in Hypervibe first' }));
+}
+
+/** A rejected call the agent can correct on its own. */
+export function invalidCall(message: string, extras?: Omit<ResponseExtras, 'agentInstruction'> & { details?: unknown }): CommandEnvelope {
+  return commandError('VALIDATION', message, { ...extras, agentInstruction: CORRECT_CALL });
+}
+
 const REDACTED = '[redacted]';
 
 const SENSITIVE_KEYS = new Set([
@@ -222,13 +275,13 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
     }
     return {
       action: 'ask_user',
-      message: 'Stop here. Summarize the blockers and ask the user to provide the missing connection, confirmation, or direction before running more apply/deploy tools.',
+      message: 'This needs the user: a connection, confirmation or direction is missing, and more apply or deploy calls will not get past it. Use the conversation to work out what they most likely want, then say in plain words what is blocked, what you recommend, and ask the one question that settles it. Leave out internals they do not need to act on.',
     };
   }
   if (data.applied === false || data.success === false || hasReceiptStatus(data.receipts, new Set(['failed', 'blocked', 'pending', 'aborted']))) {
     return {
       action: 'stop_and_report',
-      message: 'Stop here. Report which stage receipts succeeded, failed, were blocked, or are pending; ask the user before retrying or trying a different path.',
+      message: 'Part of this did not complete, and retrying or taking a different path needs the user to agree. Read the receipts, weigh them against what the user asked for, and tell them in two or three plain sentences what is now live, what did not happen and what you recommend, then offer to do it. Leave out resource names and internals they do not need to act on.',
     };
   }
   return undefined;
@@ -255,7 +308,7 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   }
   return {
     action: 'stop_and_report',
-    message: 'Stop here. Summarize what worked and what failed, include the actionable error details, and ask the user before retrying or trying an alternate approach.',
+    message: 'Hypervibe cannot tell what should happen next. Retrying or working around this needs the user to agree; reading more state does not. Use the conversation, the project\'s rules and your own engineering judgement to decide what you recommend, then tell the user in a sentence or two what did not happen and what you would do, and offer to do it. Leave out resource names and internals they do not need to act on.',
   };
 }
 

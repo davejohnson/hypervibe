@@ -13,7 +13,8 @@ import * as backend from '../../adapters/providers/aws/tofu/aws-engine.backend.j
 import * as setup from '../../adapters/providers/aws/aws-setup.client.js';
 import { projectSpecSchema, type ProjectSpec } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
-import { applyAwsInfrastructureEngine, awsBinding, planAwsInfrastructureEngine } from '../infrastructure-engine-aws.js';
+import { applyInfrastructureEngine } from '../infrastructure-engine.js';
+import { awsBinding, planAwsInfrastructureEngine } from '../infrastructure-engine-aws.js';
 import * as shared from '../engine-shared.js';
 
 const accountId = '123456789012';
@@ -99,7 +100,7 @@ it('plans and applies each certificate independently, preserving the original ad
     return result;
   };
   const run = async (spec: ProjectSpec, result: Awaited<ReturnType<typeof read>>) => {
-    const outcome = await applyAwsInfrastructureEngine(ctx, { project, specRevision: 1, spec, planId: result.planRunId, confirmActions: result.confirmActions });
+    const outcome = await applyInfrastructureEngine(ctx, { project, specRevision: 1, spec, planId: result.planRunId, confirmActions: result.confirmActions });
     expect(outcome).toMatchObject({ kind: 'executed', result: { success: true } });
   };
   const single = specFor([]);
@@ -138,7 +139,7 @@ it('plans and applies each certificate independently, preserving the original ad
   // A provider failure can leave a reservation before the certificate exists. Release only that hostname.
   const retry = await read(multi);
   apply.mockResolvedValueOnce({ outcomes: {}, diagnostics: ['Fixture provider did not create a certificate.'] });
-  const failed = await applyAwsInfrastructureEngine(ctx, { project, spec: multi, specRevision: 1, planId: retry.planRunId, confirmActions: retry.confirmActions });
+  const failed = await applyInfrastructureEngine(ctx, { project, spec: multi, specRevision: 1, planId: retry.planRunId, confirmActions: retry.confirmActions });
   expect(failed).toMatchObject({ kind: 'executed', result: { success: false } });
   expect(binding().customDomains?.some(route => route.domain === 'www.example.com')).toBe(true);
   const forget = await read(keepApi);

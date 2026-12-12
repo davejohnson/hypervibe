@@ -285,7 +285,6 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
 
     const credential = credentialState(await cloud.observeConnectionSecret(request.gcpProjectId, request.secret.id),
       { secretId: request.secret.id, environmentLabel: request.secret.labels['hv-environment'] ?? '', instanceName, names: identity.names });
-    const generation = desired.passwordGeneration ?? 1;
     const secret = { secretId: request.secret.id, labels: request.secret.labels };
     const finished = recorded === 'finished';
     const limit = desired.connections ?? DEFAULT_CONNECTION_LIMIT;
@@ -296,7 +295,7 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
           ? `Keep the existing shared database server, turn on deletion protection, and create the database for ${name}. The other environments keep their data and connections.`
           : finished ? `Give ${name}'s database on the app's shared database server a working login again and store its connection URL in Secret Manager (${request.secret.id}). Its data is not touched.`
           : `Create ${name}'s own database on ${scope.host ? `${scope.host.name}'s existing instance ${instanceName}` : "the app's shared database server"} (up to ${limit} connections), with two logins that take turns, and store its connection URL in Secret Manager (${request.secret.id}). No extra server charge. Passwords never enter OpenTofu.`,
-        metadata: metadata('allocate', instanceName, { ...secret, generation, ...(restoreProtection && { restoreProtection: true }), ...(!finished && { connectionLimit: limit }) }) });
+        metadata: metadata('allocate', instanceName, { ...secret, generation: Math.max(1, credential.generation), ...(restoreProtection && { restoreProtection: true }), ...(!finished && { connectionLimit: limit }) }) });
     } else if (credential.retirePending) {
       const running = await request.runningSecretVersions();
       if ('blocked' in running) return running;
@@ -306,10 +305,6 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
           reason: `Every service now uses ${name}'s new database password; Hypervibe will switch off the previous login. Other environments' logins are not touched.`,
           metadata: metadata('retire', instanceName, { ...secret, secretVersion: credential.latestVersion }) });
       }
-    } else if (credential.generation < generation) {
-      actions.push({ id: 'shared-database:rotate', type: 'update', resource, verified: true,
-        reason: `Rotate ${name}'s database password with no downtime: set a new password on its idle login, then move services to it before switching the old one off. Other environments' logins are not touched.`,
-        metadata: metadata('rotate', instanceName, { ...secret, generation }) });
     }
     // An interrupted change is finished or undone here: the record cannot say which cap the server holds.
     if (!scope.host && finished && credential.ready && (recordedConnectionLimit(binding) !== limit || binding?.database?.connectionLimitPending)) {
@@ -383,7 +378,7 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
   if (metadata?.operation !== SHARED_DATABASE_OPERATION || metadata.gcpProjectId !== request.gcpProjectId || metadata.region !== scope.region
     || (metadata.restoreProtection && (metadata.step !== 'allocate' || scope.host || request.action.type !== 'create' || !request.action.requiresConfirm || !reviewed?.server))
     || !isDeepStrictEqual(reviewed?.host, scope.host) || !isDeepStrictEqual(metadata.host, scope.host)
-    || (scope.host && (serverSteps || !['allocate', 'rotate', 'retire', 'release'].includes(metadata.step)
+    || (scope.host && (serverSteps || !['allocate', 'retire', 'release'].includes(metadata.step)
       || metadata.step === 'allocate' && request.action.requiresConfirm !== true
       || metadata.step !== 'allocate' && !request.binding?.database
       || metadata.instanceName !== scope.host.instanceName || (current && !isDeepStrictEqual(current.hostEnvironment, scope.host))))

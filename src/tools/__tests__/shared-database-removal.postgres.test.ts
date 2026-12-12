@@ -26,7 +26,7 @@ import { CommandRegistry } from '../../application/commands.js';
 import { createCommandContext, type CommandContext } from '../../application/context.js';
 import { registerCoreTools } from '../core.tools.js';
 import '../../application/providers.js';
-import { applyGcpInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../../application/infrastructure-engine.js';
+import { applyInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../../application/infrastructure-engine.js';
 
 function postgresBin(): string {
   const candidates = [process.env.HYPERVIBE_TEST_POSTGRES_BIN, '/Applications/Postgres.app/Contents/Versions/16/bin'].filter((entry): entry is string => Boolean(entry));
@@ -200,7 +200,7 @@ async function plan(spec: ReturnType<typeof specFor>, environmentName: string, t
   return { ...planned, spec, saved: saved as { actions: PlanAction[] } };
 }
 async function apply(planned: Awaited<ReturnType<typeof plan>>, confirmActions = planned.confirmActions) {
-  const applied = await applyGcpInfrastructureEngine(ctx, { project, spec: planned.spec, specRevision: revision, planId: planned.planRunId, confirmActions });
+  const applied = await applyInfrastructureEngine(ctx, { project, spec: planned.spec, specRevision: revision, planId: planned.planRunId, confirmActions });
   if (applied.kind !== 'executed') throw new Error(`not executed: ${applied.reason}`);
   return applied.result;
 }

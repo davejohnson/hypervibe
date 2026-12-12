@@ -90,7 +90,7 @@ prerequisites and are not covered by this command.
 | Queues and caches | Where configured, process one queued job and read back a cache entry from the app. Verify the app handles an empty queue or cache. |
 | Custom HTTPS and DNS | Run the [DNS lifecycle fixture](../test/provider-conformance/DNS-LIFECYCLE.md) against an authorized Cloudflare test hostname and a running fixture. Verify routing, certificates, a record update and removal, and preservation of a neighboring record. |
 | SendGrid | Use a disposable sender or [test inbox](disposable-inbound-email.md). Verify management and an actual send or inbound parse separately, then verify the matching delivery or receipt and retire the test route. |
-| Secrets and access | Verify the running app reads its saved secret, an unrelated workload cannot read it, and the intended app operation works after a reviewed rotation. |
+| Secrets and access | Verify the running app reads its saved secret, an unrelated workload cannot read it, and the intended app operation works after a reviewed update to an outside key. |
 | Backups and restore | Check the configured database and bucket policies. Use synthetic data for a separately selected restore into an isolated destination and compare the recovered contents. |
 | Logs and runtime status | Require an emitted marker in Hypervibe's log results. Check the worker and scheduled-job status. Exercise a known failure before relying on logs or status alone. |
 | Costs and limits | Check that the initial estimate names the billable resources and any usage-dependent charges. Verify a configured spend warning against its actual provider alert in the test account. |

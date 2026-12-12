@@ -2,6 +2,7 @@ import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { turnstileAction } from './turnstile.contract.js';
 import { emailRoutingAction } from './email-routing.contract.js';
+import { domainRedirectAction } from './domain-redirects.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
@@ -64,6 +65,9 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
   // A database made on the app's existing shared server is a create the person must see, yet it starts no new charge:
   // the server is the billable thing, and its own create is marked so. Only that exact step is exempt.
   const sharedStep = action.metadata?.operation === 'gcpSharedDatabase' ? String(action.metadata.step) : undefined;
+  if (action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'rotate') {
+    ctx.addIssue({ code: 'custom', message: 'Managed database password rotation was retired. Run hv_plan for a fresh review.' });
+  }
   const restrictDatabase = action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'restrict';
   if (restrictDatabase || action.id === 'database-access:postgres') {
     if (!restrictDatabase || action.id !== 'database-access:postgres' || action.type !== 'update' || action.requiresConfirm !== true
@@ -77,7 +81,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
     // can never present a deletion as an update or a new server as free.
     const destroys = sharedStep === 'release' || sharedStep === 'remove-server';
-    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
+    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
     // Confirmation is given by action id, so the id must name the step it runs.
     // A cap is only ever one the setup can ask for, and the step that changes it must say which.
     const cap = action.metadata?.connectionLimit;
@@ -254,6 +258,7 @@ export const planRunDocumentSchema = z.object({
     'turnstile',
     'turnstile-install',
     'email-routing',
+    'domain-redirects',
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
@@ -370,6 +375,21 @@ export const planRunDocumentSchema = z.object({
       ctx.addIssue({ code: 'custom', message: 'An Email Routing plan requires one exact domain operation and its private review.' });
     }
     return;
+  }
+  if (document.scope === 'domain-redirects') {
+    const action = domainRedirectAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'domainRedirectsEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.domainRedirectsEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)) {
+      ctx.addIssue({ code: 'custom', message: 'A Cloudflare hostname redirect plan requires one exact domain operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('domain-redirects:') || action.metadata?.operation === 'cloudflareDomainRedirects') || document.domainRedirectsEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped domain-redirects plan can manage Cloudflare hostname redirects.' });
   }
   if (document.actions.some(action => action.id.startsWith('email-routing:') || action.metadata?.operation === 'cloudflareEmailRouting') || document.emailRoutingEncrypted !== undefined) {
     ctx.addIssue({ code: 'custom', message: 'Only a scoped Email Routing plan can manage Cloudflare Email Routing.' });
@@ -860,7 +880,8 @@ export const DEFAULT_MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Stable fingerprint of observed state, ignoring volatile fields
- * (observedAt, warnings) so two observations of an unchanged world match.
+ * (observedAt, warnings, live storage usage counts) so two observations of an
+ * unchanged control-plane world match.
  */
 export function fingerprintObservedState(observed: ObservedState): string {
   const essence = {
@@ -949,8 +970,6 @@ export function fingerprintObservedState(observed: ObservedState): string {
         name: item.name,
         region: item.region ?? null,
         status: item.status,
-        objectCount: item.objectCount ?? null,
-        sizeBytes: item.sizeBytes ?? null,
       })),
     completeness: observed.completeness
       ? {
