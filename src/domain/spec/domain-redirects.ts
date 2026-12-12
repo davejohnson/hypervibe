@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema, type DnsSpec } from './dns.schema.js';
+import type { EnvironmentSpec } from './spec.schema.js';
 
 export const domainRedirectStatusCodeSchema = z.union([
   z.literal(301),
@@ -28,6 +29,13 @@ export const domainRedirectSpecSchema = z.object({
 });
 
 export type DomainRedirectSpec = z.infer<typeof domainRedirectSpecSchema>;
+
+export function servesHostname(env: EnvironmentSpec, hostname: string): boolean {
+  return env.domain?.trim().toLowerCase().replace(/\.$/, '') === hostname
+    || !!env.domains?.some(alias => alias.domain === hostname)
+    || env.googleHttpsLoadBalancer?.hostname === hostname
+    || env.edgeDomain?.hostname === hostname;
+}
 
 export interface DomainRedirectDnsContext {
   dns?: DnsSpec;

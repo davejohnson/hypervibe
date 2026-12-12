@@ -17,6 +17,8 @@ import {
 } from '../../adapters/providers/cloudflare/tofu/domain-redirects.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createToolContext, type CommandContext } from '../context.js';
+import { createCommandRegistry } from '../commands.js';
+import * as infrastructure from '../infrastructure-engine.js';
 import { applyDomainRedirects, planDomainRedirects } from '../domain-redirects.js';
 import * as engineShared from '../engine-shared.js';
 
@@ -173,9 +175,44 @@ afterEach(() => {
 });
 
 describe('Cloudflare domain redirects plan and apply', () => {
-  it('plans, applies, records platformBindings, and reports verified when converged', async () => {
+  it('guides a normal hosting plan to a separate www review after DNS discovery and HTTPS readiness', async () => {
+    const commands = createCommandRegistry(ctx);
+    const project = 'store';
+    const env = 'shop';
+    const hosting = { provider: 'aws' };
+    const site = { hosting, services: { storefront: {} }, domain: 'example.org' };
+    const dns = { provider: 'cloudflare', zone: { id: zoneId, name: site.domain, accountId } };
+    const save = (patch: object) => commands.execute('hv_spec', { project, spec: { environments: { [env]: patch } } });
+    expect(await save(site)).toMatchObject({ ok: true });
+    expect(await save({ dns })).toMatchObject({ ok: true });
+    const plan = () => commands.execute('hv_plan', { project, env });
+    const native = vi.spyOn(infrastructure, 'planInfrastructureEngine');
+    const observed = (status: 'pending' | 'serving') => native.mockResolvedValue({
+      planRunId: 'hosting', specRevision: 2, environmentName: env, actions: [], warnings: [],
+      confirmActions: [], customDomains: [{ name: site.domain, status }],
+    } as never);
+    observed('pending');
+    const pending = await plan();
+    expect(pending, JSON.stringify(pending.error)).toMatchObject({ ok: true, hint: expect.stringContaining('pending') });
+    expect(pending.data).not.toHaveProperty('suggestedCall');
+    observed('serving');
+    const ready = await plan();
+    expect(ready).toMatchObject({ ok: true, data: { suggestedCall: {
+      command: 'hv_plan', input: { project, env, scope: 'domain-redirects' },
+    } }, agentInstruction: { action: 'continue' } });
+    expect(ready.hint).toContain('www.example.org');
+    const review = await commands.execute('hv_plan', { project, env, scope: 'domain-redirects' });
+    expect(review.error?.message).toContain('No verified Cloudflare connection matches example.org');
+    expect(await save({ domainRedirects: [] })).toMatchObject({ ok: true });
+    const disabled = await plan();
+    expect(disabled).toMatchObject({ ok: true });
+    expect(disabled.data).not.toHaveProperty('suggestedCall');
+    expect(JSON.stringify(disabled)).not.toContain('www.example.org');
+  });
+
+  it.each(['explicit', 'default'])('plans, applies, and verifies the %s www redirect when converged', async mode => {
     const { project, env } = createProjectWithCloudflare();
-    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 }]);
+    const spec = makeSpec(mode === 'explicit' ? [{ from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 }] : undefined);
     const dnsAddr = redirectDnsAddress('www.usebillforge.com');
     const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
 
@@ -214,6 +251,8 @@ describe('Cloudflare domain redirects plan and apply', () => {
     expect('blocked' in planned).toBe(false);
     if ('blocked' in planned) return;
     expect(planned.actions[0]!.type).toBe('create');
+    expect(planned.actions[0]!.reason).toContain('www.usebillforge.com → https://usebillforge.com (301)');
+    expect(applySpy).not.toHaveBeenCalled();
     expect(planned.confirmActions).toEqual([planned.actions[0]!.id]);
 
     const applied = await applyDomainRedirects(
@@ -313,9 +352,22 @@ describe('Cloudflare domain redirects plan and apply', () => {
     expect(planned.blocked).toContain('hv_connections provider="cloudflare" action="connect" scope="usebillforge.com"');
   });
 
-  it('blocks before mutating when an unmanaged DNS record or unmanaged redirect rule already claims the hostname', async () => {
+  it('refuses to plan a default against a zone from another account', async () => {
     const { project } = createProjectWithCloudflare();
-    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com' }]);
+    const spec = makeSpec();
+    mockCloudflare();
+    spec.environments.production.domains![0]!.dns = {
+      provider: 'cloudflare', zone: { id: zoneId, name: 'usebillforge.com', accountId: 'f'.repeat(32) },
+    };
+    const { planSpy } = mockOpenTofu({});
+    const planned = await planDomainRedirects(ctx, { project, spec, specRevision: 1, environmentName: 'production' });
+    expect(planned).toMatchObject({ blocked: expect.stringMatching(/zone.*could not be verified/i) });
+    expect(planSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(['explicit', 'default'])('blocks the %s redirect when unmanaged DNS or a redirect rule claims the hostname', async mode => {
+    const { project } = createProjectWithCloudflare();
+    const spec = makeSpec(mode === 'explicit' ? [{ from: 'www.usebillforge.com', to: 'usebillforge.com' }] : undefined);
     mockOpenTofu({});
 
     mockCloudflare({
@@ -351,9 +403,30 @@ describe('Cloudflare domain redirects plan and apply', () => {
     }
   });
 
-  it('rejects apply when live Cloudflare rules change after plan approval (drift check)', async () => {
+  it('keeps a wildcard serving www until the user deliberately redirects it', async () => {
+    const { project } = createProjectWithCloudflare();
+    mockCloudflare({ dnsRecords: [makeDnsRecord({ id: 'wildcard', type: 'A', name: '*.usebillforge.com', content: '192.0.2.1', proxied: true })] });
+    const { planSpy } = mockOpenTofu({});
+    const planned = await planDomainRedirects(ctx, { project, spec: makeSpec(), specRevision: 1, environmentName: 'production' });
+    expect(planned).toMatchObject({ blocked: expect.stringContaining('*.usebillforge.com') });
+    expect(planSpy).not.toHaveBeenCalled();
+  });
+
+  it('directs a zone move to the existing retirement workflow', async () => {
     const { project, env } = createProjectWithCloudflare();
-    const spec = makeSpec([{ from: 'www.usebillforge.com', to: 'usebillforge.com' }]);
+    ctx.repos.environments.updatePlatformBindings(env.id, {
+      domainRedirects: { zoneId: 'd'.repeat(32), zoneName: 'previous.org', accountId },
+    });
+    mockCloudflare();
+    const { planSpy } = mockOpenTofu({});
+    const planned = await planDomainRedirects(ctx, { project, spec: makeSpec(), specRevision: 2, environmentName: 'production' });
+    expect(planned).toMatchObject({ blocked: expect.stringMatching(/previous.org.*domainRedirects.*\[\]/) });
+    expect(planSpy).not.toHaveBeenCalled();
+  });
+
+  it.each(['rules', 'wildcard'])('rejects apply when live Cloudflare %s change after plan approval', async change => {
+    const { project, env } = createProjectWithCloudflare();
+    const spec = makeSpec(change === 'rules' ? [{ from: 'www.usebillforge.com', to: 'usebillforge.com' }] : undefined);
     const dnsAddr = redirectDnsAddress('www.usebillforge.com');
     const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
 
@@ -392,8 +465,9 @@ describe('Cloudflare domain redirects plan and apply', () => {
     expect('blocked' in planned).toBe(false);
     if ('blocked' in planned) return;
 
-    // Someone manually creates a ruleset in Cloudflare before apply runs.
-    mockCloudflare({
+    mockCloudflare(change === 'wildcard' ? {
+      dnsRecords: [makeDnsRecord({ id: 'wildcard', type: 'CNAME', name: '*.usebillforge.com', content: 'old.example.org', proxied: false })],
+    } : {
       ruleset: {
         status: 'present',
         ruleset: {
@@ -414,10 +488,10 @@ describe('Cloudflare domain redirects plan and apply', () => {
     );
     expect(applied.success).toBe(false);
     expect(applySpy).not.toHaveBeenCalled();
-    expect(applied.receipts[0]?.message).toContain('changed since this plan was prepared');
+    expect(applied.receipts[0]?.message).toContain(change === 'rules' ? 'changed since this plan was prepared' : '*.usebillforge.com');
   });
 
-  it('retires Hypervibe redirects cleanly and clears platformBindings when removed from spec', async () => {
+  it.each(['empty list', 'root removed', 'shared ruleset'])('retires only managed redirects with %s', async change => {
     const { project, env } = createProjectWithCloudflare();
     const dnsAddr = redirectDnsAddress('www.usebillforge.com');
     ctx.repos.environments.updatePlatformBindings(env.id, {
@@ -429,7 +503,10 @@ describe('Cloudflare domain redirects plan and apply', () => {
       },
     });
 
-    const specWithoutRedirects = makeSpec(undefined);
+    const specWithoutRedirects = makeSpec(change === 'root removed' ? undefined : []);
+    if (change === 'root removed') delete specWithoutRedirects.environments.production.domains;
+    const preserved = change === 'shared ruleset'
+      ? [{ ref: 'blog', expression: '(http.host eq "blog.usebillforge.com")', action: 'redirect' }] : [];
     const managedRule = buildManagedRedirectRule(env.id, { from: 'www.usebillforge.com', to: 'usebillforge.com', statusCode: 301 });
     mockCloudflare({
       dnsRecords: [makeDnsRecord({ id: 'rec-1', type: 'AAAA', name: 'www.usebillforge.com', content: REDIRECT_ORIGIN_AAAA, proxied: true })],
@@ -440,7 +517,7 @@ describe('Cloudflare domain redirects plan and apply', () => {
           name: 'default',
           kind: 'zone',
           phase: 'http_request_dynamic_redirect',
-          rules: [{
+          rules: [...preserved, {
             ref: String(managedRule.ref),
             expression: String(managedRule.expression),
             action: 'redirect',
@@ -474,9 +551,9 @@ describe('Cloudflare domain redirects plan and apply', () => {
             type: 'cloudflare_ruleset',
             provider_name: providerName,
             change: {
-              actions: ['delete'],
-              before: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [managedRule] },
-              after: null,
+              actions: [preserved.length ? 'update' : 'delete'],
+              before: { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: [...preserved, managedRule] },
+              after: preserved.length ? { zone_id: zoneId, kind: 'zone', phase: 'http_request_dynamic_redirect', rules: preserved } : null,
             },
           },
         ],
@@ -495,6 +572,16 @@ describe('Cloudflare domain redirects plan and apply', () => {
       planned.confirmActions
     );
     expect(applied.success).toBe(true);
-    expect(ctx.repos.environments.findById(env.id)!.platformBindings.domainRedirects).toBeUndefined();
+    const binding = ctx.repos.environments.findById(env.id)!.platformBindings.domainRedirects;
+    if (!preserved.length) {
+      expect(binding).toBeUndefined();
+      return;
+    }
+    const next = makeSpec();
+    next.environments.production.domains = [{ domain: 'next.org',
+      dns: { provider: 'cloudflare', zone: { id: 'd'.repeat(32), name: 'next.org', accountId } } }];
+    const moved = await planDomainRedirects(ctx, { project, spec: next, specRevision: 3, environmentName: 'production' });
+    expect(moved).toMatchObject({ blocked: expect.stringMatching(/shared.*usebillforge.com/i) });
+    expect(binding).toMatchObject({ zoneId, routes: [] });
   });
 });

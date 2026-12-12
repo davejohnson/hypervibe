@@ -31,11 +31,14 @@ import { engineSegmentOf, type EngineActionSegment, type EngineStateIdentity } f
 import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
 import { CLOUDFLARE_TOKEN_URLS, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
+import { environmentDomainRedirects } from '../domain/services/infrastructure-engine-selection.js';
 import { resolveDomainRedirectDns } from '../domain/spec/domain-redirects.js';
+import { environmentName } from '../domain/spec/environment-names.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
 import { openTofuEngine } from './engine-shared.js';
+import { continueWith } from './results.js';
 
 type Segment = Omit<EngineActionSegment, 'addresses'>;
 
@@ -60,6 +63,25 @@ const stop = (reason: string): never => { throw new DomainRedirectsBlocked(reaso
 const cloudflareIdPattern = /^[a-f0-9]{32}$/;
 const TRAFFIC_DNS_TYPES = new Set(['A', 'AAAA', 'CNAME']);
 
+/** A serving origin allows a separate read-only redirect review, never an implicit apply. */
+export function redirectReviewStep(
+  { project, spec, environmentName: name }: Pick<EnginePlanParams, 'project' | 'spec' | 'environmentName'>,
+  domains: ReadonlyArray<{ name: string; status: string }>,
+) {
+  const redirects = environmentDomainRedirects(spec, name);
+  if (!redirects.length) return;
+  const routes = redirects.map(r => `${r.from} → https://${r.to}`).join(', ');
+  const hint = `Review ${routes} separately with hv_plan scope="domain-redirects".`;
+  if (!redirects.every(r => domains.some(d => d.name === r.to && d.status === 'serving'))) {
+    return { hint: `Check HTTPS on the destination first. ${hint}` };
+  }
+  return { hint, ...continueWith({
+    command: 'hv_plan',
+    input: { project: project.name, env: environmentName(spec.environmentNames, name), scope: 'domain-redirects' },
+    doing: `checking the Cloudflare redirects for ${routes}`,
+  }) };
+}
+
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
@@ -81,10 +103,10 @@ function expressionTargetsHost(expression: string, hostname: string): boolean {
 }
 
 function resolveZoneScope(
-  envSpec: NonNullable<EnginePlanParams['spec']['environments'][string]>,
+  target: EnginePlanParams,
   savedBinding: Record<string, unknown> | undefined
 ): { zoneId: string; zoneName: string; accountId: string; connectionScope?: string; redirects: DesiredDomainRedirect[] } {
-  const declared = envSpec.domainRedirects ?? [];
+  const declared = environmentDomainRedirects(target.spec, target.environmentName);
   if (declared.length === 0) {
     const zoneId = typeof savedBinding?.zoneId === 'string' ? savedBinding.zoneId : '';
     const zoneName = typeof savedBinding?.zoneName === 'string' ? savedBinding.zoneName : '';
@@ -93,13 +115,13 @@ function resolveZoneScope(
     if (cloudflareIdPattern.test(zoneId) && cloudflareIdPattern.test(accountId) && zoneName) {
       return { zoneId, zoneName, accountId, ...(connectionScope ? { connectionScope } : {}), redirects: [] };
     }
-    return stop('Declare domainRedirects in this environment before planning Cloudflare hostname redirects.');
+    return stop('No hostname redirects to review. Select a public root domain with Cloudflare DNS or declare domainRedirects.');
   }
 
   let selected: { zoneId: string; zoneName: string; accountId: string; connectionScope?: string } | null = null;
   const redirects: DesiredDomainRedirect[] = [];
   for (const entry of declared) {
-    const dns = resolveDomainRedirectDns(envSpec, entry);
+    const dns = resolveDomainRedirectDns(target.spec.environments[target.environmentName]!, entry);
     if (!dns || dns.provider !== 'cloudflare') {
       return stop(`Declare Cloudflare DNS for the zone containing "${entry.from}" before planning hostname redirects.`);
     }
@@ -111,7 +133,7 @@ function resolveZoneScope(
         ...(dns.connectionScope ? { connectionScope: dns.connectionScope } : {}),
       };
     } else if (selected.zoneId !== dns.zone.id || selected.accountId !== dns.zone.accountId) {
-      return stop('All domainRedirects in one environment must belong to the same Cloudflare zone.');
+      return stop('Hypervibe can manage redirects in one Cloudflare zone per environment. Set domainRedirects explicitly for one zone before continuing.');
     }
     redirects.push({
       from: entry.from.toLowerCase(),
@@ -128,7 +150,13 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
 
   const existingEnv = ctx.repos.environments.findByProjectAndName(target.project.id, target.environmentName);
   const savedBinding = asRecord(existingEnv?.platformBindings.domainRedirects);
-  const resolved = resolveZoneScope(envSpec, savedBinding);
+  const resolved = resolveZoneScope(target, savedBinding);
+  if (savedBinding && (savedBinding.zoneId !== resolved.zoneId || savedBinding.accountId !== resolved.accountId)) {
+    if (Array.isArray(savedBinding.routes) && !savedBinding.routes.length) {
+      return stop(`The shared Cloudflare ruleset in ${savedBinding.zoneName} still belongs to this environment. Switching redirect zones is unsupported while it holds other rules. Keep domainRedirects set to [] to leave them intact.`);
+    }
+    return stop(`This environment still manages redirects in ${savedBinding.zoneName}. Set domainRedirects to [] and review their removal with hv_plan scope="domain-redirects" before switching zones.`);
+  }
 
   const hints = [
     ...(resolved.connectionScope ? [resolved.connectionScope] : []),
@@ -151,7 +179,7 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
   const adapter = new CloudflareAdapter();
   adapter.connect(credentials);
   const zone = await findCloudflareZone(adapter, resolved.zoneName).catch(() => null);
-  if (!zone || zone.id !== resolved.zoneId) {
+  if (!zone || zone.id !== resolved.zoneId || zone.name !== resolved.zoneName || zone.account?.id !== resolved.accountId) {
     return stop(`Cloudflare zone "${resolved.zoneName}" (${resolved.zoneId}) could not be verified with the saved connection. Check that the token has Zone Read and DNS Edit permissions.`);
   }
 
@@ -222,6 +250,12 @@ function computeIntent(
 ): DomainRedirectsIntent {
   const managedDnsIds = new Set(managed.dnsRecords.map(record => record.id));
   for (const entry of source.redirects) {
+    if (!source.envSpec.domainRedirects && !live.dnsRecords.some(record => record.name.toLowerCase() === entry.from)) {
+      const wildcard = `*.${entry.to}`;
+      if (live.dnsRecords.some(record => record.name.toLowerCase() === wildcard && TRAFFIC_DNS_TYPES.has(record.type.toUpperCase()))) {
+        return stop(`${wildcard} may already serve ${entry.from}. Confirm who uses that address before explicitly declaring the redirect, or set domainRedirects to [] to keep the wildcard.`);
+      }
+    }
     const conflicting = live.dnsRecords.filter(record =>
       record.name.toLowerCase() === entry.from
       && TRAFFIC_DNS_TYPES.has(record.type.toUpperCase())
@@ -474,7 +508,8 @@ async function executeDomainRedirects(
 
     const latest = ctx.repos.environments.findById(source.environment.id);
     if (latest) {
-      if (review.intent.redirects.length > 0) {
+      // A shared ruleset stays in this environment's OpenTofu state after our last route retires.
+      if (review.intent.redirects.length > 0 || review.intent.preservedRules.length > 0) {
         ctx.repos.environments.updatePlatformBindings(latest.id, {
           domainRedirects: {
             zoneId: source.zoneId,

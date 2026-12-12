@@ -1,6 +1,6 @@
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
 import { turnstileSpecSchema } from './turnstile.js';
-import { domainRedirectSpecSchema, resolveDomainRedirectDns } from './domain-redirects.js';
+import { domainRedirectSpecSchema, resolveDomainRedirectDns, servesHostname } from './domain-redirects.js';
 import { billingExportSchema } from './billing-export.js';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
@@ -1938,7 +1938,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
   googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
-  /** Canonical hostname redirects managed at the DNS edge (for example www -> apex over Cloudflare Single Redirects). */
+  /** An explicit list replaces the default Cloudflare www redirect. An empty list opts out. */
   domainRedirects: z.array(domainRedirectSpecSchema).max(20).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
@@ -2746,12 +2746,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         }
         seenRedirectSources.add(redirect.from);
 
-        const conflictsWithServing = Object.values(spec.environments).some(other =>
-          other.domain?.toLowerCase().replace(/\.$/, '') === redirect.from
-          || other.domains?.some(alias => alias.domain === redirect.from)
-          || other.googleHttpsLoadBalancer?.hostname === redirect.from
-          || other.edgeDomain?.hostname === redirect.from
-        );
+        const conflictsWithServing = Object.values(spec.environments).some(other => servesHostname(other, redirect.from));
         if (conflictsWithServing) {
           ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
             message: `Redirect source "${redirect.from}" cannot also be declared as a serving hostname.` });
