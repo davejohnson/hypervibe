@@ -242,6 +242,37 @@ describe('Cloudflare domain redirects OpenTofu configuration', () => {
     const wrongImport = structuredClone(validPlan);
     wrongImport.resource_changes[1]!.change.importing = { id: `zones/${zoneId}/${'e'.repeat(32)}` };
     expect(reviewDomainRedirectsPlan(wrongImport, intent).ok).toBe(false);
+
+    // OpenTofu show -json populates unset optional nested attributes as null (e.g. target_url.value: null).
+    const withNullSiblings = structuredClone(validPlan);
+    (withNullSiblings.resource_changes[1]!.change.after.rules![0] as Record<string, unknown>).action_parameters = {
+      cache: null,
+      from_list: null,
+      from_value: {
+        status_code: 302,
+        preserve_query_string: true,
+        target_url: { value: 'https://usebillforge.com/old', expression: null },
+      },
+    };
+    (withNullSiblings.resource_changes[1]!.change.after.rules![1] as Record<string, unknown>).action_parameters = {
+      cache: null,
+      from_list: null,
+      from_value: {
+        status_code: 301,
+        preserve_query_string: true,
+        target_url: {
+          expression: 'concat("https://usebillforge.com", http.request.uri.path)',
+          value: null,
+        },
+      },
+    };
+    expect(reviewDomainRedirectsPlan(withNullSiblings, intent).ok).toBe(true);
+
+    // Adding an unexpected non-null sibling attribute (e.g. target_url.value) is still rejected.
+    const tamperedSibling = structuredClone(withNullSiblings);
+    (tamperedSibling.resource_changes[1]!.change.after.rules![1] as { action_parameters: { from_value: { target_url: Record<string, unknown> } } })
+      .action_parameters.from_value.target_url.value = 'https://evil.example';
+    expect(reviewDomainRedirectsPlan(tamperedSibling, intent).ok).toBe(false);
   });
 
   const cachedTofuBin = path.join(homedir(), '.hypervibe', 'engine', 'bin', '1.13.9', 'tofu');
