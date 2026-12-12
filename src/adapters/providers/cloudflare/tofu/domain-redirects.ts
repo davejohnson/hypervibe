@@ -292,6 +292,19 @@ export interface DomainRedirectsPlanReview {
   reason?: string;
 }
 
+function stripNullEntries(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripNullEntries);
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v === null || v === undefined) continue;
+      out[k] = stripNullEntries(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function reviewDomainRedirectsPlan(shown: unknown, intent: DomainRedirectsIntent): DomainRedirectsPlanReview {
   const parsed = z.object({
     errored: z.literal(false).optional(),
@@ -374,7 +387,8 @@ export function reviewDomainRedirectsPlan(shown: unknown, intent: DomainRedirect
         const actual = plannedRules[i];
         if (!actual || actual.expression !== expected.expression || actual.action !== expected.action
           || (expected.ref && actual.ref !== expected.ref)
-          || (expected.action_parameters !== undefined && !isDeepStrictEqual(actual.action_parameters, expected.action_parameters))) {
+          || (expected.action_parameters !== undefined
+            && !isDeepStrictEqual(stripNullEntries(actual.action_parameters), stripNullEntries(expected.action_parameters)))) {
           return { ok: false, hasChanges: false, addresses: [], summary: [], reason: 'Planned Cloudflare ruleset modified an existing non-Hypervibe redirect rule.' };
         }
       }
@@ -388,7 +402,7 @@ export function reviewDomainRedirectsPlan(shown: unknown, intent: DomainRedirect
           || !actualFromValue
           || actualFromValue.status_code !== expectedFromValue.status_code
           || actualFromValue.preserve_query_string !== true
-          || !isDeepStrictEqual(actualFromValue.target_url, expectedFromValue.target_url)) {
+          || !isDeepStrictEqual(stripNullEntries(actualFromValue.target_url), stripNullEntries(expectedFromValue.target_url))) {
           return { ok: false, hasChanges: false, addresses: [], summary: [], reason: `Planned Cloudflare redirect rule for ${sortedRedirects[j]!.from} did not match the reviewed target.` };
         }
       }
