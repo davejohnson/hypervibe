@@ -296,7 +296,7 @@ describe('hv_launch on AWS and Azure', () => {
     const lines = estimateAzureMonthlyCost(environment('azure', { services: {
       fixed: { workloadKind: 'worker' }, queue: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT 1' } },
     } }) as never);
-    expect(lines).toContainEqual({ item: 'Worker fixed (always on)', estimate: expect.stringContaining('one replica') });
+    expect(lines).toContainEqual({ item: 'Worker fixed (always on)', estimate: expect.stringContaining('$5–$20 per month for 1 replica'), fixedMonthlyUsd: 5 });
     expect(lines).toContainEqual({ item: 'Worker queue (on demand)', estimate: expect.stringContaining('$0') });
   });
 

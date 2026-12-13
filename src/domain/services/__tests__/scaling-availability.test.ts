@@ -413,7 +413,7 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
 });
 
 describe('cost review and worker approval text', () => {
-  it('reflects warm minInstances (published idle memory rate) and regional DB standby in cost reviews', () => {
+  it('reflects warm minInstances, idle memory and regional DB standby in cost reviews', () => {
     const gcp = gcpSpec({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
       services: {
@@ -426,8 +426,8 @@ describe('cost review and worker approval text', () => {
     const warmWebLine = gcpCosts.items.find((line) => line.item.includes('Web service web'));
     const alwaysOnApiLine = gcpCosts.items.find((line) => line.item.includes('Web service api'));
     const dbLine = gcpCosts.items.find((line) => line.item.includes('Cloud SQL Postgres'));
-    expect(warmWebLine?.fixedMonthlyUsd).toBe(33); // 1 vCPU + 4 GiB idle = $32.85/mo rounded
-    expect(alwaysOnApiLine?.fixedMonthlyUsd).toBeGreaterThan(80);
+    expect(warmWebLine?.fixedMonthlyUsd).toBe(35);
+    expect(alwaysOnApiLine?.fixedMonthlyUsd).toBe(100);
     expect(dbLine?.fixedMonthlyUsd).toBe(100);
 
     const aws = awsSpec({

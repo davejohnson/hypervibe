@@ -11,14 +11,69 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { estimateMonthlyCost } from '../launch.js';
 import { continuousWorkerWarnings } from '../environment-costs.js';
 import { cloudEngineFor } from '../cloud-engines.js';
+import { gcpDatabaseShape } from '../gcp-database-shape.js';
 
 describe('the cost an owner reviews before launch', () => {
+  it.each([
+    ['cloudrun', '3 instances', 90, 'about $90'],
+    ['aws', '3 tasks', 45, 'about $45'],
+    ['azure', '3 replicas', 15, 'about $15–$60'],
+  ] as const)('counts every continuous %s worker in both the warning and the review', (provider, units, idle, estimate) => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
+      staging: { hosting: { provider }, services: { jobs: { workloadKind: 'worker', mode: 'continuous', minInstances: 3 } } },
+    } });
+    const env = spec.environments.staging!;
+    const review = cloudEngineFor(spec, 'staging')!.costReview(env, 'staging', spec);
+    const worker = review.items.find(line => line.item.startsWith('Worker jobs'))!;
+    const warnings = continuousWorkerWarnings(env);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(units);
+    expect(warnings[0]).toContain(worker.estimate);
+    expect(worker.estimate).toContain(estimate);
+    expect(worker.fixedMonthlyUsd).toBe(idle);
+    expect(review).toMatchObject({ modeledFixedCostsUsd: idle });
+    expect(review.assumptions).toContain('ballpark');
+    expect(review.total).toBe('unknown');
+  });
+
+  it.each([
+    ['cloudrun', { cpu: '2', memory: '2Gi' }, 'about $130', 130],
+    ['azure', { memory: '1Gi' }, 'about $20–$80', 20],
+  ] as const)('accounts for larger %s workers without quoting a subtotal in another region', (provider, size, estimate, idle) => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
+      staging: { hosting: { provider, region: provider === 'cloudrun' ? 'europe-west1' : 'westeurope' },
+        services: { jobs: { workloadKind: 'worker', minInstances: 2, ...size } } },
+    } });
+    const env = spec.environments.staging!;
+    const review = cloudEngineFor(spec, 'staging')!.costReview(env, 'staging', spec);
+    expect(review.items.find(line => line.item.includes('Worker jobs'))).toMatchObject({
+      fixedMonthlyUsd: idle, estimate: expect.stringContaining(estimate),
+    });
+    expect(continuousWorkerWarnings(env)[0]).toContain(estimate);
+    expect(review).toMatchObject({ total: 'unknown', regionalPrices: 'unknown' });
+    expect(review).not.toHaveProperty('modeledFixedCostsUsd');
+    expect(review).not.toHaveProperty('modeledSharedCostsUsd');
+  });
+
+  it('shows the same regional database ballpark in the approval and review, and distinguishes small secret costs', () => {
+    const env = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
+      prod: { hosting: { provider: 'cloudrun', region: 'europe-west1' },
+        database: { size: 'small', placement: 'dedicated', resilience: { availability: 'regional' } } },
+    } }).environments.prod!;
+    const lines = estimateMonthlyCost(env);
+    expect(lines.find(line => line.item.includes('Cloud SQL Postgres'))).toMatchObject({ fixedMonthlyUsd: 100 });
+    expect(gcpDatabaseShape(env.database!).summary).toContain('US$100');
+    expect(lines.find(line => line.item.includes('Secret Manager'))?.estimate).toContain('few secrets');
+  });
+
   it('uses the selected shared server capacity in the estimate', () => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'sample',
       databaseServers: { aws: { minCapacity: 1, maxCapacity: 4 }, azure: { skuName: 'B_Standard_B2ms', storageMb: 65536 } },
       environments: { dev: { hosting: { provider: 'aws' }, database: {} }, test: { hosting: { provider: 'azure' }, database: {} }, worker: { hosting: { provider: 'azure' } } } });
     const aurora = cloudEngineFor(spec, 'dev')!.costReview(spec.environments.dev!, 'dev', spec).items.find(line => line.item.includes('Aurora'));
     expect(aurora).toMatchObject({ item: expect.stringContaining('1–4'), estimate: expect.stringContaining('even when idle') });
+    expect(aurora?.sharedMonthlyUsd).toBe(90);
+    expect(aurora?.fixedMonthlyUsd).toBeUndefined();
     spec.databaseServers!.aws = { minCapacity: 0, maxCapacity: 2, pauseAfterSeconds: 900 };
     expect(cloudEngineFor(spec, 'dev')!.costReview(spec.environments.dev!, 'dev', spec).items)
       .toContainEqual(expect.objectContaining({ item: expect.stringMatching(/900 seconds/) }));
@@ -27,18 +82,30 @@ describe('the cost an owner reviews before launch', () => {
     expect(postgres).not.toHaveProperty('sharedMonthlyUsd');
   });
 
+  it('counts an always-on Aurora standby in the environment, leaving storage and usage unknown', () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
+      production: { hosting: { provider: 'aws' }, database: { provider: 'rds', placement: 'dedicated', resilience: { availability: 'regional' } } },
+    } });
+    const review = cloudEngineFor(spec, 'production')!.costReview(spec.environments.production!, 'production', spec);
+    const line = review.items.find(line => line.item.includes('Aurora'));
+    expect(line).toMatchObject({ fixedMonthlyUsd: 90, estimate: expect.stringContaining('standby') });
+    expect(review).toMatchObject({ modeledFixedCostsUsd: 90, modeledSharedCostsUsd: 0, total: 'unknown' });
+  });
+
   it('prices an always-on web instance separately from scale-to-zero web and scheduled jobs', () => {
     const environment = projectSpecSchema.parse({ version: 1, project: 'sample', environments: { production: {
       hosting: { provider: 'cloudrun' }, services: { web: { alwaysOn: true, cpu: '2', memory: '2Gi' }, public: {},
         cron: { workloadKind: 'cron', cronSchedule: '0 1 * * *', startCommand: 'true' } },
     } } }).environments.production!;
     const estimate = estimateMonthlyCost(environment);
-    expect(estimate.find(line => line.item.includes('web (always on'))?.estimate).toMatch(/about \$105 per month/);
+    expect(estimate.find(line => line.item.includes('web (always on'))).toMatchObject({
+      estimate: 'about $100 per month', fixedMonthlyUsd: 100,
+    });
     expect(estimate.find(line => line.item.includes('scale to zero'))?.item).toContain('1 ');
     expect(estimate.find(line => line.item.includes('scheduled job'))?.item).toContain('1 ');
   });
 
-  it('prices GCP worker pools using Tier 1 worker-pool rates rather than web-service rates', () => {
+  it('distinguishes the Google worker pool ballpark from the cost of checking for work', () => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
       prod: {
         hosting: { provider: 'cloudrun' },
@@ -50,13 +117,14 @@ describe('the cost an owner reviews before launch', () => {
       },
     } });
     const lines = estimateMonthlyCost(spec.environments.prod!);
+    expect(continuousWorkerWarnings(spec.environments.prod!)).toHaveLength(1);
     expect(lines.find(line => line.item.startsWith('Worker fixed'))).toMatchObject({
-      fixedMonthlyUsd: 31,
-      estimate: 'about $31 per month',
+      fixedMonthlyUsd: 30,
+      estimate: 'about $30 per month for 1 instance (1 vCPU and 512Mi)',
     });
     expect(lines.find(line => line.item.startsWith('Worker polled'))).toMatchObject({
       fixedMonthlyUsd: 2,
-      estimate: 'about $2 per month for the checks, plus about $0.04 per hour while working',
+      estimate: 'about $2 per month for checks, plus compute while working',
     });
   });
 
@@ -93,24 +161,24 @@ describe('the cost an owner reviews before launch', () => {
     } });
     const gcpWarnings = continuousWorkerWarnings(spec.environments.gcpStaging!);
     expect(gcpWarnings).toHaveLength(2);
-    expect(gcpWarnings[0]).toContain('Worker legacy runs continuously: about $31 per month');
+    expect(gcpWarnings[0]).toContain('Worker legacy runs continuously at about $30 per month for 1 instance');
     expect(gcpWarnings[0]).toContain('non-production environment');
     expect(gcpWarnings[0]).toContain('Set mode to "continuous"');
-    expect(gcpWarnings[1]).toContain('Worker explicit runs continuously: about $31 per month');
+    expect(gcpWarnings[1]).toContain('Worker explicit runs continuously at about $30 per month for 1 instance');
     expect(gcpWarnings[1]).toContain('non-production environment');
     expect(gcpWarnings[1]).not.toContain('Set mode to "continuous"');
 
     const awsWarnings = continuousWorkerWarnings(spec.environments.awsStaging!);
-    expect(awsWarnings).toEqual([expect.stringContaining('about $13 per month')]);
+    expect(awsWarnings).toEqual([expect.stringContaining('about $15 per month for 1 task')]);
     expect(awsWarnings[0]).toContain('non-production environment');
 
     const azureWarnings = continuousWorkerWarnings(spec.environments.azureStaging!);
-    expect(azureWarnings).toEqual([expect.stringContaining('Container Apps replica')]);
+    expect(azureWarnings).toEqual([expect.stringContaining('about $5–$20 per month for 1 replica on Container Apps')]);
     expect(azureWarnings[0]).toContain('non-production environment');
     expect(azureWarnings[0]).not.toContain('pause');
 
     const prodWarnings = continuousWorkerWarnings(spec.environments.gcpProd!);
-    expect(prodWarnings).toEqual([expect.stringContaining('about $31 per month')]);
+    expect(prodWarnings).toEqual([expect.stringContaining('about $30 per month for 1 instance')]);
     expect(prodWarnings[0]).not.toContain('non-production');
 
     expect(continuousWorkerWarnings(spec.environments.railway!)).toEqual([]);

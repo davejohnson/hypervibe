@@ -12,7 +12,7 @@ import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/az
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
-import { azureDatabaseCost, continuousWorkerWarnings } from './environment-costs.js';
+import { azureDatabaseCost, azureNetworkMonthlyUsd, continuousWorkerWarnings } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
@@ -985,7 +985,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...regions.warnings, ...placement.warnings,
     ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
-    `Azure environments in ${location} share the project's private network (about $26/month).`,
+    `Azure environments in ${location} share the project's private network (about $${azureNetworkMonthlyUsd}/month).`,
     ...(sharedInput.database ? [`Databases with app placement share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Azure PostgreSQL automatically backs up the whole server. A new server starts with seven days of retention. An existing server keeps its retention and backup redundancy.'] : []),
     ...(planned.actions.some((action) => action.id === 'environment:base' && action.type !== 'noop') ? [`${environmentName}'s apps move into the project's shared private app environment: they are recreated, are briefly unavailable, and get new addresses.`] : []),

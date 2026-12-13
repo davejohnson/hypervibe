@@ -116,10 +116,19 @@ Offline tests cover the reporting paths. No live residency guarantee.
 
 ## Costs and spending warnings
 
-`hv_plan` and `hv_launch` show a 730-hour zero-traffic scenario with priced
-fixed items, shared resources and usage-based costs. Totals without reliable
-inputs remain unknown. The provider region and the price reference region can
-differ. Teardown plans also report their observed retained resources.
+`hv_plan` and `hv_launch` use rounded monthly USD examples to compare choices
+at zero incoming traffic over 730 hours. These estimates work offline. Prices
+vary by region, time and account. The fixed subtotal counts the configured
+minimum instances and uses the idle end of Azure's idle-to-active range.
+Shared resources count once per project. A different region leaves both
+subtotals unknown. The full bill remains unknown because usage, credits and
+other charges vary. Teardown plans also report observed retained resources.
+
+For current pricing, check [Cloud Run](https://cloud.google.com/run/pricing),
+[Cloud SQL](https://cloud.google.com/sql/pricing),
+[AWS Fargate](https://aws.amazon.com/fargate/pricing/),
+[Aurora](https://aws.amazon.com/rds/aurora/pricing/) and
+[Azure Container Apps](https://azure.microsoft.com/en-us/pricing/details/container-apps/).
 
 An optional per-environment `spendWarning` takes a positive whole-number
 `monthlyAmount` and the owner's `ownerEmail`. The saved infrastructure plan
