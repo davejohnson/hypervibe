@@ -104,6 +104,7 @@ import {
   preflightRepoEnvFiles,
   ensureRepoLocalEnv,
   removeRetiredConnectionSlots,
+  repoEnvFileRemovalWarning,
   specLocalEnvRequirements,
   type LocalEnvRequirement,
   type RepoEnvFileWrite,
@@ -742,8 +743,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ...(nativeDeploys.length > 0 ? [nativeDeployConfirmationHint(nativeDeploys)] : []),
         ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
         ...checkRuntimeIssues,
-        ...(result.removedEnvironmentEnvFiles ?? []).filter((file) => !file.removed).map((file) =>
-          `${path.basename(file.path)} belongs to an environment no longer in the spec but still holds values for ${(file.keptValues ?? []).join(', ')}, so it was left in place. Delete it once those values are not needed.`),
+        ...(result.removedEnvironmentEnvFiles ?? []).filter((file) => !file.removed).map(repoEnvFileRemovalWarning),
         ...(coverageReport.issues.length > 0
           ? [`The spec has ${coverageReport.issues.length} pre-existing or rename-exposed environment-variable declaration gap(s). These are not proof of missing live variables. Existing values and ownership remain unchanged; new input gaps are blocked.`]
           : []),

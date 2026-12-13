@@ -221,6 +221,36 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('reports private files that need attention without exposing commented values in the response', async () => {
+    const cwd = process.cwd();
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'hv-private-')));
+    const project = path.basename(root);
+    const t = await makeClient();
+    vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      process.chdir(root);
+      const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+      const saved = await t.call('hv_spec', { project, spec: { environments: { production: cloud, preview: cloud, old: cloud } } });
+      expect(saved.ok, JSON.stringify(saved)).toBe(true);
+      writeFileSync('.env.preview', '# cHJpdmF0ZQ==\n');
+      mkdirSync('.env.old');
+      const result = await t.call('hv_spec', { project, spec: { environments: { preview: null, old: null } } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('cHJpdmF0ZQ');
+      expect(result.warnings).toContainEqual(expect.stringContaining('kept .env.preview'));
+      expect(result.warnings).toContainEqual(expect.stringContaining('could not check .env.old'));
+      expect(result.data.removedEnvironmentEnvFiles).toContainEqual(
+        expect.objectContaining({ path: path.join(root, '.env.old'), removed: false, unverified: true }));
+      expect(readFileSync('.env.preview', 'utf8')).toBe('# cHJpdmF0ZQ==\n');
+    } finally {
+      process.chdir(cwd);
+      vi.unstubAllEnvs();
+      await t.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('gives a new cloud preview its own Google project and a database on the live app server', async () => {
     const t = await makeClient();
     const project = 'shared-site';
