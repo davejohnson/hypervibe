@@ -27,7 +27,7 @@ jobs:
         run: |
           npm install --global npm@11.19.0 && npm ci --no-audit --no-fund
       - name: "Cache SwiftPM build"
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: "apps/macos/.build"
           key: ${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}
