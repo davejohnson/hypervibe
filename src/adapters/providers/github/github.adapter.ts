@@ -263,6 +263,10 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     return this.request('GET', `/repos/${owner}/${repo}`);
   }
 
+  async listMatchingRefs(owner: string, repo: string, prefix: string): Promise<Array<{ref: string; object: {sha: string}}>> {
+    return this.request('GET', `/repos/${owner}/${repo}/git/matching-refs/${prefix.split('/').map(encodeURIComponent).join('/')}`);
+  }
+
   async getRef(owner: string, repo: string, ref: string): Promise<{ ref: string; object: { sha: string; type?: string } } | null> {
     try {
       return await this.request<{ ref: string; object: { sha: string } }>(
@@ -392,9 +396,10 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   async listPullRequests(
     owner: string,
     repo: string,
-    options: { state?: 'open' | 'closed' | 'all'; head?: string; base?: string } = {}
+    options: { state?: 'open' | 'closed' | 'all'; head?: string; base?: string; page?: number } = {}
   ): Promise<GitHubPullRequestSummary[]> {
     const params = new URLSearchParams({ state: options.state ?? 'open', per_page: String(GITHUB_PULL_REQUEST_PAGE_SIZE) });
+    if (options.page) params.set('page', String(options.page));
     if (options.head) params.set('head', options.head);
     if (options.base) params.set('base', options.base);
     return this.request('GET', `/repos/${owner}/${repo}/pulls?${params.toString()}`);

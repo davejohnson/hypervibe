@@ -1714,7 +1714,7 @@ describe('ci-deploy.service', () => {
       expect(createPullRequest).toHaveBeenCalledWith(
         'davejohnson',
         'billforge',
-        expect.objectContaining({ head: MANAGED_WORKFLOW_BRANCH + '-v2' })
+        expect.objectContaining({ head: MANAGED_WORKFLOW_BRANCH + '-at-' + 'a'.repeat(40) })
       );
     });
 
