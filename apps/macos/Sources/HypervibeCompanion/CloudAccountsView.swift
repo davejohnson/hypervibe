@@ -58,9 +58,6 @@ struct CloudAccountsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(20)
-        .frame(width: 520)
-        .background(WindowFocusBridge())
         .task(id: refreshID) {
             state = .checking
             do {

@@ -66,6 +66,9 @@ struct HypervibeCompanionApp: App {
 
         WindowGroup("Cloud Accounts", id: "cloud-accounts", for: String.self) { _ in
             CloudAccountsView(load: model.cloudAccounts)
+                .padding(20)
+                .frame(width: 520)
+                .background(WindowFocusBridge())
         }
         .windowResizability(.contentSize)
 

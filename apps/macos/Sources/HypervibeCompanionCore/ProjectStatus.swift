@@ -67,7 +67,7 @@ public struct EnvironmentStatus: Equatable, Sendable {
             )
         }
         for service in environment.observation?.services ?? []
-        where service.status == .failed && !downServices.contains(service.name) {
+        where health != .failed && service.status == .failed && !downServices.contains(service.name) {
             issues.append(
                 StatusIssue(
                     id: "\(name)|failed|\(service.name)",
@@ -100,6 +100,14 @@ public struct EnvironmentStatus: Equatable, Sendable {
                 ))
                 label = label ?? "Worker needs attention"
             }
+        }
+
+        for (index, alert) in (environment.observation?.alerts ?? []).enumerated() {
+            issues.append(StatusIssue(
+                id: "\(name)|alert|\(index)", level: .attention, title: "\(alert) in \(name)",
+                chatPrompt: "Use Hypervibe to check \(name) in \(projectName). Investigate this alert and explain what needs fixing before making changes. Alert: \(alert)"
+            ))
+            label = label ?? "Needs attention"
         }
 
         switch health {
@@ -152,15 +160,18 @@ public struct EnvironmentStatus: Equatable, Sendable {
 
         // A public address that answered is live, whether or not this Mac has
         // the cloud access needed to compare settings.
+        let services = environment.observation?.services ?? []
+        if checks.isEmpty, !services.isEmpty, services.allSatisfy({ $0.status == .empty }) {
+            return EnvironmentStatus(level: .unknown, label: "Not deployed yet", issues: [])
+        }
+        if !environment.uncheckedServices.isEmpty {
+            return EnvironmentStatus(level: .unknown, label: checks.isEmpty ? "Not checked" : "Partly checked", issues: [])
+        }
         if !checks.isEmpty {
             return EnvironmentStatus(level: .good, label: "Live", issues: [])
         }
         guard health == .inSync else {
             return EnvironmentStatus(level: .unknown, label: environment.observation?.engine == "opentofu" ? "Drift not checked" : "Not checked", issues: [])
-        }
-        let services = environment.observation?.services ?? []
-        if !services.isEmpty, services.allSatisfy({ $0.status == .empty }) {
-            return EnvironmentStatus(level: .unknown, label: "Not deployed yet", issues: [])
         }
         return EnvironmentStatus(level: .good, label: "Up to date", issues: [])
     }
@@ -284,7 +295,8 @@ public extension EnvironmentSnapshot {
     /// Where this environment's app can be opened, once a public address is known.
     var appURL: URL? {
         for resource in resources where resource.kind == .service && resource.isPublic != false {
-            if let url = observation?.service(named: resource.name)?.preferredURL {
+            if let url = publicEndpointHealth?.first(where: { $0.service == resource.name })?.url
+                ?? observation?.service(named: resource.name)?.preferredURL {
                 return url
             }
         }
@@ -369,7 +381,8 @@ public struct EnvironmentSummary: Equatable, Sendable {
             headline = issues.count == 1
                 ? down[0].title
                 : (down.count == 1 ? "1 service is down" : "\(down.count) services are down")
-        } else if environment.isResponding, status.level != .unknown {
+        } else if environment.isResponding, status.level != .unknown,
+                  environment.observation?.alerts?.isEmpty != false {
             // The app answering is the main news; anything waiting is listed under it.
             (level, headline) = (.good, "Your app is running")
         } else if issues.count == 1 {

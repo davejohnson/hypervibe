@@ -40,6 +40,40 @@ struct CurrentCoreDashboardStatusEvidenceTests {
     }
 
     @Test
+    func spendingAlertsRequireAReportedEnvironmentThresholdAndSurvivePartialFailure() throws {
+        let observation = try decode(#"""
+        {"ok":false,"error":{"code":"BLOCKED","message":"No access","details":{
+          "spend":{"state":"reported","currency":"USD","monthToDate":80},
+          "requestedSpendWarning":{"monthlyAmount":75,"currency":"USD"},
+          "alarms":{"state":"reported","alarms":[{"name":"errors","state":"firing"}]}}}}
+        """#)
+        #expect(observation.health == .failed)
+        #expect(status(observation).issues.contains { $0.title.contains("USD 75") })
+        #expect(status(observation).issues.contains { $0.title.contains("errors") })
+        let other = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[],"alarms":{"state":"unknown"},
+          "spend":{"state":"reported","currency":"CAD","monthToDate":80},
+          "requestedSpendWarning":{"monthlyAmount":75,"currency":"USD"} }}
+        """#)
+        #expect(status(other).issues.isEmpty)
+        #expect(other.partialEvidence?.first?.contains("unavailable") == true)
+    }
+
+    @Test
+    func oneRespondingWebServiceCannotSpeakForAnUncheckedOne() throws {
+        let observation = try decode(#"{"ok":true,"data":{"engine":"opentofu","workers":[]}}"#)
+        let address = try #require(URL(string: "https://api.example.com"))
+        let environment = EnvironmentSnapshot(name: "staging", specRevision: 1, resources: ["web", "api"].map {
+            ResourceSummary(id: "service:\($0)", kind: .service, name: $0, desiredProvider: "aws", workloadKind: "web", isPublic: true)
+        }, observation: observation, publicEndpointHealth: [
+            PublicEndpointHealth(service: "api", url: address, ok: true, status: 200, latencyMs: 34, checkedAt: Date())
+        ])
+        #expect(!environment.isResponding)
+        #expect(environment.uncheckedServices == ["web"])
+        #expect(EnvironmentStatus.evaluate(environment, projectName: "shop").level == .unknown)
+    }
+
+    @Test
     func idleWebAndDisabledAlarmsAreNotFailures() throws {
         let observation = try decode(#"""
         {"ok":true,"data":{"engine":"opentofu","workers":[],

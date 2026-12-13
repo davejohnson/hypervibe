@@ -26,7 +26,7 @@ final class CompanionAppModel: ObservableObject {
     @Published private(set) var snapshots: [UUID: ProjectSnapshot] = [:]
     @Published private(set) var connections: [UUID: [ConnectionNeed]] = [:]
     /// Memory only, like connections: read fresh on each check.
-    @Published private(set) var actionsUsage: [UUID: ActionsUsage] = [:]
+    @Published private(set) var activity: [UUID: ProjectActivity] = [:]
     @Published private(set) var connectionCatalogs: [UUID: ConnectionCatalog] = [:]
     @Published private(set) var loadingConnectionCatalogIDs: Set<UUID> = []
     @Published private(set) var connectionCatalogErrors: [UUID: String] = [:]
@@ -81,8 +81,8 @@ final class CompanionAppModel: ObservableObject {
         selectedProject.flatMap { connections[$0.id] }
     }
 
-    var selectedActionsUsage: ActionsUsage? {
-        selectedProject.flatMap { actionsUsage[$0.id] }
+    func actionsUsage(for project: CompanionProject) async throws -> ActionsUsage {
+        try await mcpClient.actionsUsage(project: project, projectName: project.displayName)
     }
 
     /// Any environment in any project is drifted, blocked, or failed to refresh.
@@ -207,6 +207,7 @@ final class CompanionAppModel: ObservableObject {
                 projects = try await registry.upsert(project)
                 snapshots.removeValue(forKey: projectID)
                 connections.removeValue(forKey: projectID)
+                activity.removeValue(forKey: projectID)
                 try await cache.remove(projectID: projectID)
                 refreshErrors.removeValue(forKey: projectID)
                 return
@@ -218,6 +219,7 @@ final class CompanionAppModel: ObservableObject {
                 if project.readiness == .uninitialized {
                     snapshots.removeValue(forKey: projectID)
                     connections.removeValue(forKey: projectID)
+                    activity.removeValue(forKey: projectID)
                     try await cache.remove(projectID: projectID)
                     refreshErrors.removeValue(forKey: projectID)
                     return
@@ -236,14 +238,16 @@ final class CompanionAppModel: ObservableObject {
                 current: refresh.snapshot
             )
             snapshots[projectID] = refresh.snapshot
-            connections[projectID] = refresh.connections
-            actionsUsage[projectID] = refresh.actionsUsage
+            connections[projectID] = refresh.connectionsChecked ? refresh.connections : nil
+            activity[projectID] = refresh.activity
             try await cache.replace(refresh.snapshot)
             refreshErrors.removeValue(forKey: projectID)
             if CompanionPreferences.notificationsEnabled {
                 await CompanionNotifier.post(notices)
             }
         } catch {
+            activity.removeValue(forKey: projectID)
+            connections.removeValue(forKey: projectID)
             refreshErrors[projectID] = userFacingMessage(for: error)
         }
     }
@@ -491,6 +495,7 @@ final class CompanionAppModel: ObservableObject {
             try await cache.remove(projectID: id)
             snapshots.removeValue(forKey: id)
             connections.removeValue(forKey: id)
+            activity.removeValue(forKey: id)
             connectionCatalogs.removeValue(forKey: id)
             connectionCatalogErrors.removeValue(forKey: id)
             refreshErrors.removeValue(forKey: id)
