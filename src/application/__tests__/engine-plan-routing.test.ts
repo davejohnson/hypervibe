@@ -89,6 +89,33 @@ describe('saved cloud ownership at hv_apply', () => {
       expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/live.*migration/i) }] } } });
     });
 
+  it.each(['cloudrun', 'aws', 'azure'] as const)('allows a renamed %s preview to leave during an unrelated migration', async provider => {
+    const f = fixture(provider, 'migration');
+    f.teardown.mockRestore();
+    const store = new SpecStore();
+    const { spec } = store.merge(f.project, {
+      primaryEnvironment: 'review', environmentNames: { review: 'preview' },
+      environments: { review: { hosting: { provider }, services: { web: {} } } },
+      secrets: {
+        SHARED: { ownership: 'delegated', principal: 'owner', environments: ['staging', 'review'] },
+        REVIEW_ONLY: { ownership: 'delegated', principal: 'owner', environments: ['review'] },
+      },
+    });
+    // The public command boundary resolves a renamed environment before selecting its engine.
+    const commands = new CommandRegistry(f.ctx);
+    registerCoreTools(commands, f.ctx);
+    const plan = await commands.execute('hv_plan', { project: f.project.name, env: 'preview', scope: 'teardown' });
+    expect(plan).toMatchObject({ error: { details: { blocked: [expect.stringContaining('hv_connections')] } } });
+    expect(store.get(f.project)?.spec).toEqual(spec);
+    const remaining = store.merge(f.project, specWithoutEnvironment(spec, 'review')).spec;
+    expect(remaining.environments).toEqual(f.spec.environments);
+    expect(remaining.secrets.SHARED?.environments).toEqual(['staging']);
+    expect(remaining.secrets.REVIEW_ONLY).toBeUndefined();
+    expect(remaining.primaryEnvironment).toBeUndefined();
+    expect(remaining.environmentNames?.review).toBeUndefined();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['cloudrun', 'migration'], ['aws', 'migration'], ['azure', 'migration'], ['aws', 'traffic'], ['azure', 'traffic'],
   ] as const)('blocks %s teardown until the %s reference is removed', async (provider, dependency) => {
@@ -127,6 +154,8 @@ describe('saved cloud ownership at hv_apply', () => {
 
   it.each([
     ['cloudrun', google, 'gcp'], ['aws', aws, 'aws'], ['azure', azure, 'azure'],
+    ['cloudrun', { ...google, teardown: true }, 'gcp'], ['aws', { ...aws, teardown: true }, 'aws'],
+    ['azure', { ...azure, teardown: true }, 'azure'],
     // The environment is just where the app-wide database review is filed.
     ['aws', { ...google, serverRemoval: true, state: undefined }, 'gcp'],
   ] as const)('uses the reviewed %s target for %s', async (host, target, provider) => {
