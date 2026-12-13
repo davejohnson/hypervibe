@@ -21,6 +21,9 @@ import { sharedDatabase } from './shared-database/index.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { isOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { issuedPairSlots } from '../domain/spec/turnstile.js';
+import { BUILD_TOKEN_KEYS } from '../domain/services/runtime-env-policy.js';
+import { normalizedEngineSecretId } from '../domain/services/engine-secret-id.js';
 import { deepMergeSpec, SpecStore, type SpecResult } from '../domain/spec/spec.store.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import { acquireManagedDatabaseAccess, type DatabaseAccessLease } from '../domain/services/database-access.service.js';
@@ -234,8 +237,14 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
     ...databaseEnvAliasKeys(params.sourceSpec),
     ...databaseEnvAliasKeys(targetSpec),
   ]);
-  const retained = retainedAliasMatcher(params.retainedDatabaseAliasImports, params.secretId);
-  const canImport = (key: string) => !declared.has(key) && !MANAGED_KEY.test(key) && !retained(key);
+  // Provider-issued pairs and build credentials have their own installation flows.
+  // Compare native secret IDs too: distinct variable names can share a destination.
+  const reserved = retainedAliasMatcher([
+    ...(params.retainedDatabaseAliasImports ?? []), ...BUILD_TOKEN_KEYS,
+    ...Object.values(issuedPairSlots(targetSpec, 'recaptcha') ?? {}),
+    ...Object.values(issuedPairSlots(targetSpec, 'turnstile') ?? {}),
+  ], params.secretId);
+  const canImport = (key: string) => !declared.has(key) && !MANAGED_KEY.test(key) && !reserved(key);
   const candidates = Object.keys(values).filter((key) => canImport(key) && !pointsAtSourceData(values[key]!)).sort();
   return { values, keys: candidates, notCopied: { conflicting: conflicting.filter(canImport), unresolved: unresolved.filter(canImport) } };
 }
@@ -684,7 +693,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     message: `Remove these obsolete setting names from the saved import list for ${params.to}: ${keys.join(', ')}.` });
   if (!params.copyOnly && !(environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets) {
     const settings = await sourceSettings(ctx, { project: params.project, from: params.from, to: params.to, spec, sourceSpec, sourceEnvironment,
-      retainedDatabaseAliasImports: recorded?.retainedDatabaseAliasImports, secretId: key => engineSecretId(params.to, key) });
+      retainedDatabaseAliasImports: recorded?.retainedDatabaseAliasImports, secretId: key => normalizedEngineSecretId(params.to, key) });
     if ('blocked' in settings) return { status: 'blocked', message: settings.blocked };
     const { values, keys, notCopied } = settings;
     const note = skippedSettingsNote(notCopied);
