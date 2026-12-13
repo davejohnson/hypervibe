@@ -188,6 +188,9 @@ it('captures the other answers the companion refresh decodes', async () => {
     }));
     const renamed = await commands.execute('hv_spec', { project: project.name, renameEnvironment: { from: 'production', to: 'live' } });
     expect(renamed).toMatchObject({ ok: true });
+    expect(await commands.execute('hv_ci_status', { project: project.name, include: ['activity'] })).toMatchObject({
+      ok: true, data: { activity: { releases: [{ id: 59, environment: 'live' }, { id: 56, environment: 'live' }] } },
+    });
     const named = await commands.execute('hv_spec', { project: project.name });
     const topology = named.data as { project: { name: string }; revision: number; spec: { environments: Record<string, unknown> }; environmentKeys: Record<string, string> };
     captures.renamedTopology = { ok: named.ok, data: { project: { name: topology.project.name }, revision: topology.revision,

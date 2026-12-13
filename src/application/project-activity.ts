@@ -1,5 +1,6 @@
 import type { GitHubAdapter } from '../adapters/providers/github/github.adapter.js';
 import { branchDeployWorkflowPath } from '../domain/services/github-ops.service.js';
+import { environmentName } from '../domain/spec/environment-names.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 
 function releaseStatus(status: string, conclusion: string | null) {
@@ -22,9 +23,10 @@ export async function projectActivity(adapter: GitHubAdapter, repository: string
     throw new Error('Cannot read activity for this GitHub repository.');
   }
   const paths = new Map<string, string>();
-  for (const [name, environment] of Object.entries(spec?.environments ?? {})) {
-    paths.set(`.github/workflows/hypervibe-release-${name}.yml`, name);
-    paths.set(branchDeployWorkflowPath(environment.hosting.provider, name), name);
+  for (const [key, environment] of Object.entries(spec?.environments ?? {})) {
+    const name = environmentName(spec?.environmentNames, key);
+    paths.set(`.github/workflows/hypervibe-release-${key}.yml`, name);
+    paths.set(branchDeployWorkflowPath(environment.hosting.provider, key), name);
   }
 
   // Pull requests and Actions have separate read permissions. Null means unavailable, [] means checked and empty.
