@@ -291,7 +291,15 @@ the source pause or destination changes, show the replacement copy for approval
 before using `refreshData=true`. Scheduled backups run independently of cutover.
 Review the cutover using the destination's deployment settings.
 
-For supported operations the workflow also stops at
+For a rehearsal that must stop after the data copy, use `hv_migrate` with
+`from`, `to` and `copyOnly="preview"` for an existing Google Cloud destination.
+Review the selected database, buckets, replacement, temporary access and costs.
+After approval set `copyOnly` to the returned `confirmCopyOnly` value. Stop at
+`copied` and report the verification results. A retry or refresh needs a new
+preview and approval. Keep this option separate from the full migration flags
+below, which can import settings and release the app.
+
+For a full migration the workflow also stops at
 `needs_secret_import` and `needs_copy_approval`. The source keeps serving.
 After a verified copy, retrying a pending release uses its reviewed commit. A completed release returns its recorded URLs. When an older copy has no recorded release commit, review the proposed commit and retry with the displayed `confirmRelease`. Pass
 `refreshData=true` only after the user approves copying again, and

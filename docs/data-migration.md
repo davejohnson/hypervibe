@@ -52,6 +52,23 @@ applies to releases to that environment. The guided copy covers PostgreSQL and a
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
 
+### Rehearse the copy without releasing the app
+
+For an existing Google Cloud destination, `hv_migrate` with `copyOnly="preview"`
+reviews the source database and application buckets. Both environments must
+already be configured. The destination infrastructure must match the plan.
+Keep destination writers quiet, including scheduled jobs and workers.
+
+The copy replaces destination data and may incur transfer and storage charges.
+Review the temporary access described below. After approval, use the returned
+`confirmCopyOnly` value as `copyOnly` with the same project, source and
+destination. The CLI equivalent is `hypervibe migrate --from SOURCE --to TARGET
+--copy-only preview`, then replace `preview` with the approved value.
+The command stops at `copied` after checking the data. It skips runtime settings,
+code release and routing. A failed copy can leave partial data. Keep traffic on
+the source and review a fresh replacement before retrying. Do the same for a
+refresh. The full migration and cutover options can release code.
+
 ### Publishing the move's records
 
 A move run from the app's checkout writes its progress to

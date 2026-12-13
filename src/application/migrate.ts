@@ -43,6 +43,7 @@ import {
   ENGINE_DATABASE_URL_KEY,
   engineSecretId,
   observeSecret,
+  planInfrastructureEngine,
   reconcileCutoverReleaseCommand,
   resolveEngineContext,
   writeSecretVersion,
@@ -100,7 +101,8 @@ export type MigrateResult = (
   | { status: 'source_inspected'; source: string; inventory: MigrationSourceInventory }
   | { status: 'needs_secret_import'; keys: string[]; message: string }
   | { status: 'settings_ready'; secretsImported: number; message: string }
-  | { status: 'needs_copy_approval'; database?: { tables: number; rows: string; version: string }; storage: string[]; message: string }
+  | { status: 'copied'; target: string; database?: MigrationCopyEvidence['database']; storage: ReturnType<typeof bucketSummaries>; dataCopiedAt: string; message: string }
+  | { status: 'needs_copy_approval'; database?: { tables: number; rows: string; version: string }; storage: string[]; message: string; confirmCopyOnly?: string }
   | {
       status: 'migrated';
       target: string;
@@ -303,6 +305,7 @@ interface MigrateParams {
   confirmRelease?: string;
   inspectSource?: boolean;
   importSecrets?: boolean;
+  copyOnly?: string;
   copyData?: boolean;
   /** Copy the data again even though a verified copy exists (refresh before cutover). */
   refreshData?: boolean;
@@ -328,11 +331,20 @@ function selectMigrationSource(ctx: CommandContext, params: MigrateParams, store
   return { specResult, sourceEnvironment };
 }
 
+const copyOnlyInputs = new Set(['project', 'from', 'to', 'sourceDirectory', 'copyOnly']);
+
 export async function migrateEnvironment(ctx: CommandContext, params: MigrateParams): Promise<MigrateResult> {
   // Reject before even proposing or preparing a target. This applies equally
   // to every provider and to copy, refresh, verification and cutover resumes.
   if (params.from.trim() === params.to.trim()) {
     return { status: 'blocked', message: 'The migration source and target must be different environments. Migrating an environment into itself can erase its source data.' };
+  }
+  if (params.copyOnly) {
+    if (Object.entries(params).some(([key, value]) => !copyOnlyInputs.has(key) && value !== undefined)) {
+      return { status: 'blocked', message: 'Use copyOnly with just the project, from and to. Review other migration steps separately.' };
+    }
+    // A rehearsal always reviews a fresh replacement, never a continuation of an app release.
+    params = { ...params, copyData: params.copyOnly !== 'preview', refreshData: true };
   }
   if ((params.confirmSetup || params.confirmRelease) && (params.verifyOnly || params.inspectSource || (params.confirmRelease && params.confirmSetup) || params.planId || params.confirmActions
     || params.browserAccess || params.approveAccess || params.billingAccountName || params.gcpSetupPlanId
@@ -380,6 +392,13 @@ export async function migrateEnvironment(ctx: CommandContext, params: MigratePar
   try {
     const warnings: string[] = [];
     const result = await runMigration(ctx, { ...params, warnings }, lease, suppliedPlan);
+    if (params.copyOnly && params.copyData && result.status === 'blocked') {
+      const destination = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
+      const transfer = (destination?.platformBindings.engine as EngineBinding | undefined)?.migration;
+      if (transfer?.from === params.from && transfer.copyAttempt?.status === 'incomplete') {
+        result.message += ` ${params.to} may contain partial data. Keep traffic on ${params.from}. Run hv_migrate with copyOnly="preview" and approve a new copy before retrying.`;
+      }
+    }
     return warnings.length ? { ...result, warnings: [...new Set([...warnings, ...(result.warnings ?? [])])] } : result;
   } finally {
     lease.close();
@@ -415,6 +434,9 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // The saved binding counts as much as the spec: removing "placement" from the spec does not move the database.
   const targetEnvironment = ctx.repos.environments.findByProjectAndName(params.project.id, params.to);
   const targetBinding = targetEnvironment?.platformBindings.engine as EngineBinding | undefined;
+  if (params.copyOnly && (!declaredTarget || !targetEnvironment || migrationMode !== 'full' || (sourceSpec.database && !targetBinding?.database))) {
+    return { status: 'blocked', message: `Prepare the Google Cloud destination ${params.to} before copying data.` };
+  }
   const activeCopy = targetBinding?.migration;
   if (!params.verifyOnly && activeCopy?.finalCopy && specResult.spec.environments[activeCopy.from]?.maintenance?.enabled
     && (activeCopy.from !== params.from || (!params.cutover && !finalPause))) {
@@ -567,7 +589,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   };
 
   // 2. Connect the target cloud and grant access (stop points pass through).
-  if (!params.verifyOnly) {
+  if (!params.verifyOnly && !params.copyOnly) {
     const prepared = await prepare(() => launchEnvironment(ctx, { ...launchParams, stopAfter: 'prepare' }));
     if (prepared.status !== 'ready') return prepared;
   }
@@ -586,10 +608,13 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const selected = selectMigrationBuckets(sourceSpec, targetSpec, sourceEnvironment, context.gcpProjectId, params.to);
   if (!selected.buckets) return { status: 'blocked', message: selected.blocked };
   const buckets = selected.buckets;
+  if (params.copyOnly && !sourceSpec.database && !buckets.length) {
+    return { status: 'blocked', message: `${params.from} has no database or application files to copy.` };
+  }
 
   // 3. Review runtime-secret names. Containers are prepared through the engine before values move.
   let pendingSecretValues: Record<string, string> | undefined;
-  if (pendingTransfer) {
+  if (pendingTransfer && params.copyOnly !== 'preview') {
     const retry = params.copyData && params.refreshData && !params.verifyOnly && !params.cutover;
     const copyJob = !pendingTransfer.probe;
     const wait = copyJob ? transferSettleMinutes(pendingTransfer) : 0;
@@ -607,7 +632,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     lease.record(null);
   }
   // A copy that died may have left its database export file behind. Whatever is run next removes it; a new copy insists on it.
-  if (params.copyData && sourceSpec.database?.provider === 'railway') {
+  if (params.copyData && !params.copyOnly && sourceSpec.database?.provider === 'railway') {
     await removeRailwayExports(() => context.adapter.engineAccessToken(), buildSourceBucketName(context.gcpProjectId), params.to);
   }
   const environment = () => ctx.repos.environments.findById(context.environment.id) ?? context.environment;
@@ -657,7 +682,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   const pendingAliases = (binding: EngineBinding) => (binding.pendingImportedSecrets ?? []).filter(key => aliasKeys.has(key));
   const reviewRetiredSettings = (keys: string[]): MigrateResult => ({ status: 'needs_secret_import', keys,
     message: `Remove these obsolete setting names from the saved import list for ${params.to}: ${keys.join(', ')}.` });
-  if (!(environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets) {
+  if (!params.copyOnly && !(environment().platformBindings as { engine?: EngineBinding }).engine?.importedSecrets) {
     const settings = await sourceSettings(ctx, { project: params.project, from: params.from, to: params.to, spec, sourceSpec, sourceEnvironment,
       retainedDatabaseAliasImports: recorded?.retainedDatabaseAliasImports, secretId: key => engineSecretId(params.to, key) });
     if ('blocked' in settings) return { status: 'blocked', message: settings.blocked };
@@ -694,7 +719,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     return !!current && sameAttempt(copy, current) && evidenceMatchesSelection(current);
   };
   const incomplete = migration()?.copyAttempt && migration()?.copyAttempt?.status !== 'complete';
-  if (incomplete && (params.cutover || !params.copyData || !params.refreshData)) {
+  if (incomplete && !params.copyOnly && (params.cutover || !params.copyData || !params.refreshData)) {
     if (sourceSpec.domainTarget?.environment === params.to) return { status: 'blocked', message: `The current copy is incomplete and traffic may reach ${params.to}. ${targetWriteRecovery}` };
     return { status: 'blocked', message: `The latest copy into ${params.to} did not complete. Earlier copy evidence is historical and cannot authorize release or cutover. Run hv_migrate with copyData=true and refreshData=true to replace the target data with a fresh verified copy. If a cutover paused ${params.from}, it remains paused.` };
   }
@@ -706,7 +731,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // Say so before the source is paused, not after.
   const replacesCopy = Boolean(migration()?.copiedAt || migration()?.copyAttempt)
     && (params.cutover ? sourceSpec.domainTarget?.environment !== params.to : Boolean(params.copyData && params.refreshData));
-  const runningWorkers = sourceSpec.database && replacesCopy && ['cloudrun', 'aws'].includes(targetSpec.hosting.provider)
+  const runningWorkers = sourceSpec.database && (replacesCopy || params.copyOnly) && ['cloudrun', 'aws'].includes(targetSpec.hosting.provider)
     ? Object.entries(targetSpec.services).filter(([, service]) => service.workloadKind === 'worker' && !isOnDemandWorker(service) && service.workerPaused !== true).map(([name]) => name)
     : [];
   if (runningWorkers.length) {
@@ -723,11 +748,11 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // A Railway export hands the target job its signed download URL, other databases their source URL, and bucket
   // transfers the source's access keys: each in a temporary secret that exists only while its job does.
   const needsSourceValue = !!sourceSpec.database || buckets.length > 0;
-  const resources = (web: string) => {
+  const resources = (web?: string) => {
     if (selectionProblem()) return undefined;
     const from = ctx.repos.environments.findById(sourceEnvironment.id)!;
     const to = environment();
-    const service = (to.platformBindings.services as Record<string, { serviceId?: string }> | undefined)?.[web];
+    const service = web ? (to.platformBindings.services as Record<string, { serviceId?: string }> | undefined)?.[web] : undefined;
     return canonicalJsonSha256({
       project: context.gcpProjectId, region: context.region, service: service?.serviceId,
       ...(sourceSpec.database && {
@@ -774,8 +799,20 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
 
 
   // 4. Infrastructure for the target, without releasing code yet.
-  const built = await prepare(() => launchEnvironment(ctx, { ...launchParams, stopAfter: 'infrastructure' }));
-  if (built.status !== 'ready') return built;
+  if (params.copyOnly) {
+    // Check the existing destination without collecting app settings or applying an infrastructure plan.
+    const planned = await planInfrastructureEngine(ctx, launchParams);
+    if ('blocked' in planned && planned.missingOutsideKeys?.length) {
+      return { status: 'blocked', message: `Hypervibe cannot verify the infrastructure for ${params.to} while its app settings are incomplete. No settings were imported or data copied.` };
+    }
+    if ('blocked' in planned) return { status: 'blocked', message: planned.blocked.join('\n') };
+    if (planned.actions.some(action => action.type !== 'noop')) {
+      return { status: 'blocked', message: `Review the pending infrastructure changes for ${params.to} separately before copying data.` };
+    }
+  } else {
+    const built = await prepare(() => launchEnvironment(ctx, { ...launchParams, stopAfter: 'infrastructure' }));
+    if (built.status !== 'ready') return built;
+  }
   const preparedConflict = bindingConflict();
   if (preparedConflict) return { status: 'blocked', message: preparedConflict };
   // This phase consumed its exact artifact approval; later rounds need their own review.
@@ -802,6 +839,18 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   if (missing) return { status: 'blocked', message: missing };
   if (finalPause && finalPause.resources !== resources(finalPause.web)) return supersededResult;
   const storageNames = buckets.map(({ name }) => name);
+  const selectedResources = params.copyOnly ? resources() : undefined;
+  const copyReview = () => {
+    const selected = resources();
+    if (!selected || store.getForInspection(params.project)?.revision !== specResult.revision) return undefined;
+    const previous = (environment().platformBindings.engine as EngineBinding | undefined)?.migration;
+    return canonicalJsonSha256({ operation: 'copy-only', project: params.project.id, revision: specResult.revision,
+      source: sourceEnvironment.id, target: context.environment.id, selected, from: params.from, to: params.to,
+      prior: previous?.copyAttempt?.id, copiedAt: previous?.copiedAt });
+  };
+  const changedReview = { status: 'blocked' as const, message: 'The selection or prior copy changed. Run hv_migrate with copyOnly="preview" and review the replacement again.' };
+  const confirmCopyOnly = params.copyOnly ? copyReview() : undefined;
+  if (params.copyOnly && (!confirmCopyOnly || (params.copyData && params.copyOnly !== confirmCopyOnly))) return changedReview;
   // Railway databases are private: export from inside Railway rather than opening a public port.
   const privateRailwaySource = sourceSpec.database?.provider === 'railway';
   const migrated = (copy: NonNullable<EngineBinding['migration']>, urls: Record<string, string>): MigrateResult => {
@@ -849,7 +898,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     ? savedRelease.commit : undefined;
   const needsReleaseApproval = !finalPause && (reuseCopy ? !pendingCommit : !needsSourceValue && !params.copyData && !pendingSecretValues && !suppliedPlan);
   let releaseCommit = pendingCommit;
-  if (!releaseCommit && !finalPause && (needsReleaseApproval || params.copyData || !needsSourceValue)) {
+  if (!params.copyOnly && !releaseCommit && !finalPause && (needsReleaseApproval || params.copyData || !needsSourceValue)) {
     releaseCommit = admitted?.commit ?? (params.sourceDirectory && resolveGitHeadCommitSha(params.sourceDirectory)) ?? undefined;
     if (!releaseCommit) {
       const source = await repositorySourceArchive({ projectRemote: params.project.gitRemoteUrl, specRemote: spec.gitRemoteUrl,
@@ -889,8 +938,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       return {
         status: 'needs_copy_approval',
         ...(summary ? { database: { tables: summary.tables, rows: summary.rows, version: summary.version } } : {}),
-        storage: storageNames,
-        message: `Hypervibe will copy ${what} into ${params.to}, replacing anything there now. ${params.from}'s app, data and settings are not changed. ${TRANSFER_SECRET_NOTICE}`,
+        storage: storageNames, ...(confirmCopyOnly && { confirmCopyOnly }),
+        message: params.copyOnly
+          ? `Copy ${what} into ${params.to} and replace the destination data. Verify the copy without releasing the app, importing settings or moving traffic. ${params.from} keeps serving. Transfer and storage charges may apply. ${TRANSFER_SECRET_NOTICE}`
+          : `Hypervibe will copy ${what} into ${params.to}, replacing anything there now. ${params.from}'s app, data and settings are not changed. ${TRANSFER_SECRET_NOTICE}`,
       };
     }
     const prepared = await prepareMigrationBuckets(params.project, sourceEnvironment, buckets);
@@ -913,6 +964,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       sharedTarget = found;
     }
     const prior = migration();
+    if (params.copyOnly && copyReview() !== params.copyOnly) return changedReview;
     const previousCopy = prior?.copiedAt
       ? { copiedAt: prior.copiedAt, ...(prior.database ? { database: prior.database } : {}), ...(prior.storage ? { storage: prior.storage } : {}) }
       : prior?.previousCopy;
@@ -924,18 +976,21 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       return { status: 'blocked', message: 'Migration state changed before copying started. Review the latest migration state before retrying.' };
     }
     const superseded = () => migration()?.copyAttempt?.id !== copyAttempt.id || migration()?.copyAttempt?.status !== 'incomplete'
+      || (params.copyOnly && (resources() !== selectedResources || store.getForInspection(params.project)?.revision !== specResult.revision))
       || (finalPause ? resources(finalPause.web) !== finalPause.resources : !!selectionProblem());
     let database: Extract<MigrateResult, { status: 'migrated' }>['database'];
     if (privateRailwaySource) {
       const copied = await copyPrivateRailwayDatabase(ctx, { project: params.project, sourceEnvironment, to: params.to, context, transfer,
-        sourceMajor: copySourceMajor, targetMajor: knownTargetMajor(spec.environments[params.to]!) ?? unrecordedCloudSqlMajor, database: gcpDatabaseLocation(context.gcpProjectId, (environment().platformBindings as { engine?: EngineBinding }).engine),
+        sourceMajor: copySourceMajor, targetMajor: knownTargetMajor(spec.environments[params.to]!) ?? unrecordedCloudSqlMajor,
+        database: gcpDatabaseLocation(context.gcpProjectId, expected.platformBindings.engine as EngineBinding),
+        ...(params.copyOnly && { superseded }),
         ...(sharedTarget && { sharedTarget }) });
       if ('blocked' in copied) return { status: 'blocked', message: copied.blocked, ...(copied.details ? { details: copied.details } : {}) };
       database = copied;
     } else if (sourceAccess && summary) {
       // Tools match the server they write to: newer ones can send it settings it does not know.
       const major = Math.max(spec.environments[params.to]!.database?.version ?? unrecordedCloudSqlMajor, Math.floor(Number(summary.version) / 10000));
-      const target = await transferDatabaseTarget(transfer, params.to, gcpDatabaseLocation(context.gcpProjectId, environment().platformBindings.engine as EngineBinding));
+      const target = await transferDatabaseTarget(transfer, params.to, gcpDatabaseLocation(context.gcpProjectId, expected.platformBindings.engine as EngineBinding));
       if (!target) return { status: 'blocked', message: 'The target database is not ready yet. Run hv_migrate again.' };
       if (superseded()) return supersededResult;
       const result = await sourceAccess.lease.withConnection((sourceUrl) => runTransferJob<DatabaseTransferResult>(transfer, {
@@ -961,6 +1016,7 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
       storage.push({ name: bucket.name, files: checked.files, bytes: checked.bytes, match: true, downloadVerifiedFor: bucket.identity });
     }
 
+    if (params.copyOnly && superseded()) return supersededResult;
     const current = environment();
     const currentMigration = (current.platformBindings as { engine?: EngineBinding }).engine?.migration;
     if (currentMigration?.from !== params.from || currentMigration.copyAttempt?.id !== copyAttempt.id
@@ -975,6 +1031,10 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
     }
     // Commit the verified copy and its next step together, before starting the release.
     if (!persistCopy(current, completed)) return supersededResult;
+    if (params.copyOnly) return {
+      status: 'copied', target: params.to, dataCopiedAt: completed.copiedAt, database, storage: bucketSummaries(storage),
+      message: `Verified the copy from ${params.from} to ${params.to} at ${completed.copiedAt}. App settings, releases and traffic are unchanged.`,
+    };
     return await releaseCopy(completed);
   } finally {
     if (sourceAccess?.ok) await sourceAccess.lease.release().catch(() => undefined);
@@ -992,6 +1052,7 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   project: Project; sourceEnvironment: Environment; to: string;
   context: EngineContext;
   transfer: TransferContext; database?: GcpDatabaseLocation;
+  superseded?: () => boolean;
   /** Set when the target is one of several databases on the app's shared server: the database and owner role the restore must find. */
   sharedTarget?: { databaseName: string; owner: string };
   /** PostgreSQL major versions of the two servers: the source's from its reviewed inspection, the target's as it was created. */
@@ -1030,6 +1091,7 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   // What Railway or the task reports may quote the request it was given, links included.
   const safe = (text: string) => links.reduce((kept, link) => kept.split(link).join('[redacted]'), redactSensitiveString(text)).slice(0, 300);
   // The export runs with the source server's own version of the tools.
+  if (params.superseded?.()) return { blocked: 'The selected resources changed before export.' };
   const exported = await source.runPrivateTask({
     ...railwayScope, image: tools.exportImage, command: databaseExportScript({ sharedTarget: !!shared }),
     variables: { SOURCE_DATABASE_URL: `\${{${databaseServiceName}.DATABASE_URL}}`, UPLOAD_URL: links[0]! }, timeoutMs: 30 * 60 * 1000,
@@ -1045,6 +1107,7 @@ async function copyPrivateRailwayDatabase(ctx: CommandContext, params: {
   if (!cleanedUp) return { blocked: 'The private export finished, but its temporary task could not be removed from Railway, and that task can read the source database. Remove the temporary Hypervibe task service in Railway (hv_status lists it), then run the migration again. The target was not changed.' };
   const sourceIdentity = parsePostgresDatabaseIdentity(exportResult.sourceIdentity);
   if (!sourceIdentity) return { blocked: 'The private export did not verify the source database identity; the target was not changed.' };
+  if (params.superseded?.()) return { blocked: 'The selected resources changed before restore.' };
   const restored = await runTransferJob<{ ok: boolean; error?: string; target?: DatabaseManifest; restoreWarnings?: number }>(transfer, {
     purpose: 'database', image: tools.restoreImage, script: databaseRestoreScript({ sharedTarget: !!shared }), env: { SOURCE_DATABASE_IDENTITY: sourceIdentity, ...(shared && sharedTargetExpectation(shared)) },
     sourceSecrets: { DUMP_URL: links[1]! },

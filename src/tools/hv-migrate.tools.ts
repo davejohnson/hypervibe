@@ -15,7 +15,7 @@ import { projectField } from './schemas.js';
 export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_migrate',
-    'Inspect a supported private PostgreSQL source before choosing or preparing a cloud destination, or guide a migration between named environments. A new migration destination defaults to Google Cloud. An existing AWS destination supports runtime settings only. Guided migration to Azure is unavailable. For the Google Cloud migration, review each request for access, infrastructure, runtime settings and data copying. The source keeps serving during preparation. The database and file copy has run live. The final traffic switch has yet to run live. A temporary job in the Google Cloud project copies private source data. Its access to the source (a signed link to the database export, a source database URL or the access keys of a source bucket) is held in a temporary secret in that project which the app there could read. The secret is deleted when the job ends. A fresh comparison of a private source database after the copy is not available. Resume pending work with the same plan. After a verified copy, use refreshData to request a new copy, verifyOnly to compare the data or cutover to review moving traffic.',
+    'Inspect a supported private PostgreSQL source before choosing or preparing a cloud destination, or guide a migration between named environments. A new migration destination defaults to Google Cloud. An existing AWS destination supports runtime settings only. Guided migration to Azure is unavailable. For the Google Cloud migration, review each request for access, infrastructure, runtime settings and data copying. The source keeps serving during preparation. The database and file copy has run live. The final traffic switch has yet to run live. A temporary job in the Google Cloud project copies private source data. Its access to the source (a signed link to the database export, a source database URL or the access keys of a source bucket) is held in a temporary secret in that project which the app there could read. The secret is deleted when the job ends. A fresh comparison of a private source database after the copy is not available. Resume pending work with the same plan. For a data-only rehearsal or refresh use copyOnly="preview". A full migration can release the app. Use verifyOnly to compare data or cutover to review moving traffic.',
     {
       project: projectField,
       retirementStatus: z.boolean().optional().describe('Read the dependencies that still need the source. Use only with project, from and to.'),
@@ -34,12 +34,13 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       confirmSetup: z.string().min(1).optional().describe('Exact change returned by needs_setup_approval. Saves only the reviewed target setup.'),
       inspectSource: z.boolean().optional().describe('Review one query of the running PostgreSQL version, user-table count and estimated live rows through the source provider’s private connection. Works with any named destination, including one that has not been created.'),
       importSecrets: z.boolean().optional().describe('true only after the user approved copying the listed runtime settings.'),
-      copyData: z.boolean().optional().describe('true only after the user approved copying the data, replacing anything in the target.'),
+      copyOnly: z.union([z.literal('preview'), z.string().regex(/^[a-f0-9]{64}$/)]).optional().describe('Copy and verify data in an existing Google Cloud destination without importing settings, releasing code or moving traffic. Use "preview" first, then the returned confirmCopyOnly after approval. Pass only project, from and to alongside it.'),
+      copyData: z.boolean().optional().describe('Approve replacing data as part of a full migration that also releases the app. For data alone use copyOnly.'),
       cutover: z.boolean().optional().describe('Final move after the copy was checked: pause the source behind its maintenance page, copy and verify the data again, then forward its domain to the target. Returns needs_cutover_approval first.'),
       confirmCutover: z.boolean().optional().describe('true only after the user approved the steps from needs_cutover_approval, including the short maintenance window.'),
       backupReviewId: z.string().min(1).optional().describe('Legacy backup review. Request a fresh cutover preview before confirming a migration from an older version.'),
       verifyOnly: z.boolean().optional().describe('Read-only: compare the source and the copy (row counts, per-table content checksums and downloaded file contents) without copying or releasing anything. Returns verified, differs, or blocked when required access or verification jobs are unavailable.'),
-      refreshData: z.boolean().optional().describe('true only after the user approved copying the data again over an earlier verified copy. Without it, a re-run releases using the existing copy.'),
+      refreshData: z.boolean().optional().describe('For full migrations only. Replace a verified copy after approval. For a data-only refresh, use copyOnly="preview" again.'),
     },
     wrapCommandHandler(async (input) => {
       const { project: projectRef, from, to, retirementStatus: inspectRetirement, ...options } = input;
@@ -95,7 +96,10 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
           const review = continueWith(infrastructurePlanCall(project.name, specResult.spec, to));
           return commandSuccess({ ...result, ...review.details }, { ...review, warnings });
         }
+        case 'copied':
+          return commandSuccess(result, { hint: result.message, warnings });
         case 'needs_copy_approval':
+          if (result.confirmCopyOnly) return commandSuccess(result, ask(`Explain the replacement, temporary access and charges. After approval repeat with copyOnly="${result.confirmCopyOnly}".`));
           return commandSuccess(result, ask('Explain what will be copied and that existing target data is replaced, then call again with copyData=true after approval.'));
         case 'needs_billing_choice':
           return commandSuccess(result, ask('Ask which billing account should pay for the new environment, then call again with billingAccountName. Billing selection does not approve infrastructure or permissions; review the saved plan at needs_access.'));
