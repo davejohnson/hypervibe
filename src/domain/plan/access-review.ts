@@ -85,7 +85,7 @@ export const accessClasses: Record<string, AccessClass> = {
 };
 /** Provider-prefixed names in the source that are data sources, name prefixes or attributes, not resources. */
 export const notResourceTypes = ['aws_caller_identity', 'aws_region', 'aws_subnets', 'aws_logs_configuration', 'aws_cloudwatch', 'aws_kms',
-  'azurerm_client_config', 'azurerm_dns', 'azurerm_storage', 'google_client_openid_userinfo', 'google_cloud_run_v2', 'google_pubsub'];
+  'azurerm_client_config', 'azurerm_dns', 'azurerm_storage', 'google_application_credentials', 'google_client_openid_userinfo', 'google_cloud_run_v2', 'google_pubsub'];
 /** Helper providers that create no cloud resource. */
 const helperProviders = /^(?:random|time|null|tls|local|archive)_|^terraform_data$/;
 export function accessClassOf(type: string): AccessClass {

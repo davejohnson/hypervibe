@@ -51,6 +51,13 @@ const auditRepo = new AuditRepository();
 const GCP_ADC_SETUP_URL = 'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment';
 const GCP_CLOUD_CLI_INSTALL_URL = 'https://cloud.google.com/sdk/docs/install';
 const GCP_CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
+const SELECTED_GOOGLE_LOGIN = 'Check the file selected by GOOGLE_APPLICATION_CREDENTIALS and renew access for the intended Google account in this session. Then retry the preview.';
+
+function hasSelectedGoogleCredentials(): boolean {
+  // The Google SDK accepts both spellings on case-sensitive systems.
+  return Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.google_application_credentials);
+}
+
 const REQUIRED_ADMIN_PERMISSIONS = [
   'serviceusage.services.enable',
   'resourcemanager.projects.getIamPolicy',
@@ -566,7 +573,9 @@ export async function runCloudPrepare(params: {
         error: 'Hypervibe could not authenticate or resolve the selected worker connection.',
         requiredReadPermissions: ['resourcemanager.projects.get', 'resourcemanager.projects.getIamPolicy',
           'serviceusage.services.get', 'iam.serviceAccounts.get', 'iam.serviceAccounts.getIamPolicy'],
-        nextStep: 'Use a Google identity that can read the selected project and service accounts. For local sign-in, run "gcloud auth application-default login" or set GOOGLE_APPLICATION_CREDENTIALS to an authorized credential file, then retry the same worker access check.',
+        nextStep: hasSelectedGoogleCredentials()
+          ? 'Check that the account selected by GOOGLE_APPLICATION_CREDENTIALS can read the project and service accounts, then retry the worker access check.'
+          : 'Use a Google identity that can read the selected project and service accounts. For local sign-in, run "gcloud auth application-default login" or set GOOGLE_APPLICATION_CREDENTIALS to an authorized credential file, then retry the same worker access check.',
       };
     }
     const reviewRecorded = savedReview?.finishReview?.('failed');
@@ -622,7 +631,7 @@ async function getExistingAdminAccessToken(): Promise<string> {
 }
 
 export function isExpiredGoogleAdcError(error: unknown): boolean {
-  if (process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim()) return false;
+  if (hasSelectedGoogleCredentials()) return false;
   const parts: string[] = [];
   if (error instanceof Error) parts.push(error.message);
   else if (typeof error === 'string') parts.push(error);
@@ -643,6 +652,9 @@ export async function getDefaultAdminAccessToken(): Promise<string> {
   try {
     return await getExistingAdminAccessToken();
   } catch (error) {
+    if (hasSelectedGoogleCredentials()) {
+      throw new Error(`Hypervibe could not use this session’s Google credentials. ${SELECTED_GOOGLE_LOGIN}`);
+    }
     const oauthClient = configuredGoogleOAuthClient();
     if (!oauthClient) {
       if (isExpiredGoogleAdcError(error)) {
@@ -748,8 +760,8 @@ function describePrepareError(error: unknown, context: {
   deployServiceAccountEmail: string;
 }): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (context.adminAuth === 'default' && isMissingDefaultCredentialsError(message)) {
-    return `Google Application Default Credentials are not configured for Hypervibe. The stored deploy connection authenticates as ${context.deployServiceAccountEmail}, but that service account cannot grant itself new project IAM roles. Run "gcloud auth application-default login" with a Google user that can administer project ${context.gcpProjectId}, then retry the same confirmed hv_connections preparation call.`;
+  if (context.adminAuth === 'default' && !hasSelectedGoogleCredentials() && isMissingDefaultCredentialsError(message)) {
+    return `Google Application Default Credentials are not configured for Hypervibe. The stored deploy connection authenticates as ${context.deployServiceAccountEmail}, but that service account cannot grant itself new project IAM roles. Run "gcloud auth application-default login" with a Google user that can administer project ${context.gcpProjectId}, then preview preparation again before confirming.`;
   }
   if (/service ?usage|service enablement|services\.enable|enable .*api/i.test(message)) {
     return `${message}. Use different admin credentials with permission to enable GCP services/APIs.`;
@@ -841,6 +853,7 @@ function cloudPrepareAdminCredentialSetup(params: {
   requiredAdminRoles: string[];
   runtimeServiceAccountEmail?: string;
 }): Record<string, unknown> {
+  const selected = hasSelectedGoogleCredentials();
   const retryCall = {
     project: params.projectName,
     provider: params.provider,
@@ -855,27 +868,9 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.frontendAccess ? { frontendAccess: params.frontendAccess } : {}),
     ...(params.workerAccess ? { workerAccess: params.workerAccess } : {}),
-    adminAuth: 'default',
-    confirm: true,
   };
-  const credentialExample = [
-    'hv_connections',
-    `project="${params.projectName}"`,
-    `provider="${params.provider}"`,
-    'action="prepare"',
-    ...(params.environmentName ? [`environment="${params.environmentName}"`] : []),
-    ...(params.environmentProjectId ? [`gcpProjectId="${params.environmentProjectId}"`] : []),
-    ...(params.region ? [`region="${params.region}"`] : []),
-    ...(params.gcsAccess ? [`gcsAccess="${params.gcsAccess}"`] : []),
-    ...(params.memorystoreAccess ? [`memorystoreAccess="${params.memorystoreAccess}"`] : []),
-    ...(params.queueAccess ? [`queueAccess="${params.queueAccess}"`] : []),
-    ...(params.vertexAiAccess ? [`vertexAiAccess="${params.vertexAiAccess}"`] : []),
-    ...(params.budgetAccess ? ['budgetAccess=true'] : []),
-    ...(params.frontendAccess ? [`frontendAccess="${params.frontendAccess}"`] : []),
-    ...(params.workerAccess ? [`workerAccess="${params.workerAccess}"`] : []),
-    'adminAuth="default"',
-    'confirm=true',
-  ].join(' ');
+  const credentialExample = ['hv_connections', ...Object.entries(retryCall)
+    .map(([key, value]) => `${key}=${JSON.stringify(value)}`)].join(' ');
   return {
     credentialType: 'Google user Application Default Credentials (ADC)',
     recommendedSetupUrl: GCP_ADC_SETUP_URL,
@@ -891,8 +886,8 @@ function cloudPrepareAdminCredentialSetup(params: {
       officialInstallUrl: GCP_CLOUD_CLI_INSTALL_URL,
       recommendedInstallation: 'Use Google\'s official platform installer or archive from officialInstallUrl.',
     },
-    commands: ['gcloud auth application-default login'],
-    optionalQuotaProjectCommand: `gcloud auth application-default set-quota-project ${params.gcpProjectId}`,
+    commands: selected ? [] : ['gcloud auth application-default login'],
+    ...(!selected && { optionalQuotaProjectCommand: `gcloud auth application-default set-quota-project ${params.gcpProjectId}` }),
     requiredOAuthScopes: [GCP_CLOUD_PLATFORM_SCOPE],
     requiredPermissions: params.requiredAdminPermissions,
     requiredRoles: params.requiredAdminRoles,
@@ -906,9 +901,11 @@ function cloudPrepareAdminCredentialSetup(params: {
       ...(params.runtimeServiceAccountEmail
         ? ['Grant roles/iam.serviceAccountAdmin only on serviceAccountResourceScope; it is not needed project-wide.']
         : []),
-      'Set the ADC quota project only if Google reports a missing or incorrect quota project.',
-      'The local ADC file contains a refresh token; keep it private and revoke it with gcloud auth application-default revoke when it is no longer needed.',
-      'Hypervibe uses this identity only for the confirmed preparation call and does not copy it into deployed workloads or store its token.',
+      ...(selected ? [SELECTED_GOOGLE_LOGIN] : [
+        'Set the ADC quota project only if Google reports a missing or incorrect quota project.',
+        'The local ADC file contains a refresh token; keep it private and revoke it with gcloud auth application-default revoke when it is no longer needed.',
+      ]),
+      'Preview preparation again and review the requested changes before confirming. Hypervibe does not copy this login into deployed workloads or store its token.',
     ],
     ...(params.environmentProjectId && !params.environmentName
       ? { retry: 'Retry preparation for the same environment, GCP project and region after authorizing Google access.' }

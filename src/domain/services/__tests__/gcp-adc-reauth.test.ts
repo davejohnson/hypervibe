@@ -1,10 +1,51 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GoogleAuth } from 'google-auth-library';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { GoogleAuth, UserRefreshClient } from 'google-auth-library';
 import * as browserSignIn from '../../../adapters/providers/gcp/google-browser-signin.js';
 import { getDefaultAdminAccessToken } from '../cloud-prepare.execute.js';
 
+beforeEach(() => {
+  vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', undefined);
+  vi.stubEnv('google_application_credentials', undefined);
+});
+
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+});
+
+describe('a Google login selected for one Hypervibe process', () => {
+  it.each(['GOOGLE_APPLICATION_CREDENTIALS', 'google_application_credentials'])('keeps %s selected through a missing file and sign-in renewal', async variable => {
+    const folder = mkdtempSync(join(tmpdir(), 'hv-google-session-'));
+    try {
+      const file = join(folder, 'application_default_credentials.json');
+      vi.stubEnv('CLOUDSDK_CONFIG', folder);
+      vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'session-project');
+      vi.stubEnv(variable, file);
+      vi.spyOn(browserSignIn, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'available' });
+      const browser = vi.spyOn(browserSignIn, 'signInWithGoogle').mockResolvedValue('other-account');
+      const refresh = vi.spyOn(UserRefreshClient.prototype, 'getAccessToken').mockImplementation(async function (this: UserRefreshClient) {
+        if (this.credentials.refresh_token !== 'renewed') throw new Error('invalid_grant private-google-details');
+        return { token: 'selected-account' };
+      });
+      const renew = (refresh_token: string) => writeFileSync(file, JSON.stringify({
+        type: 'authorized_user', client_id: 'test-client', client_secret: 'test-secret', refresh_token,
+      }), { mode: 0o600 });
+      for (const state of ['missing', 'expired']) {
+        if (state === 'expired') renew(state);
+        await expect(getDefaultAdminAccessToken()).rejects.toThrow(/GOOGLE_APPLICATION_CREDENTIALS/);
+        expect(browser).not.toHaveBeenCalled();
+      }
+      renew('renewed');
+      expect(await getDefaultAdminAccessToken()).toBe('selected-account');
+      expect(refresh).toHaveBeenCalledTimes(2);
+      expect(browser).not.toHaveBeenCalled();
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('getDefaultAdminAccessToken error clarity (#1223)', () => {
