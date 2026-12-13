@@ -263,6 +263,29 @@ describe('SpecStore', () => {
     expect(store.getRevision(project.id, 1)!.gitRemoteUrl).toBe('git@github.com:davejohnson/spec-one.git');
   });
 
+  it('requires a fresh preview after a competing save even when the proposed settings now match', () => {
+    const project = makeProject();
+    const store = new SpecStore();
+    const initial = store.replace(project, { version: 1, project: project.name, environments: {} });
+    const patch = { environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } };
+    const other = new SpecStore().merge(project, patch);
+    expect(() => store.replacePreview(project, other.spec, initial, patch)).toThrow(/settings changed/);
+    const fresh = store.get(project);
+    if (!fresh) throw new Error('The competing save must remain readable');
+    expect(store.replacePreview(project, other.spec, fresh, patch).revision).toBe(other.revision);
+  });
+
+  it('supersedes the review when the order of executable steps changes', () => {
+    const project = makeProject();
+    const store = new SpecStore();
+    const settings = (commands: string[]) => ({
+      version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } },
+      github: { actions: { tests: { kind: 'check', category: 'test', runtime: { kind: 'node' }, commands } } },
+    });
+    const first = store.replace(project, settings(['npm run build', 'npm test']));
+    expect(store.replace(project, settings(['npm test', 'npm run build'])).revision).toBe(first.revision + 1);
+  });
+
   it('refuses to store a spec under a different project identity', () => {
     const project = makeProject();
     const store = new SpecStore();
@@ -344,6 +367,16 @@ describe('SpecStore', () => {
         expect(content).toContain('# NODE_ENV=');
         expect(content).not.toContain('staging-site');
       }
+
+      const reordered = JSON.stringify({ ...v1.spec, secrets: Object.fromEntries(Object.entries(v1.spec.secrets).reverse()) });
+      writeFileSync(specPath, reordered);
+      rmSync(envTemplatePath);
+      const repeated = store.replace(project, v1.spec);
+      expect(repeated.revision).toBe(v1.revision);
+      expect(readFileSync(specPath, 'utf8')).toBe(reordered);
+      expect(store.getForInspection(project)?.revision).toBe(v1.revision);
+      expect(store.get(project)?.revision).toBe(v1.revision);
+      expect(readFileSync(envTemplatePath, 'utf8')).toContain('SESSION_SECRET');
 
       const edited = {
         ...v1.spec,
@@ -515,6 +548,7 @@ describe('SpecStore', () => {
       });
 
       expect(() => writeRepoSpecFile(replacement)).toThrow(/git already tracks \.env/);
+      expect(() => store.replace(project, initial.spec)).toThrow(/git already tracks \.env/);
       expect(() => store.replace(project, replacement)).toThrow(/git already tracks \.env/);
       expect(readFileSync(specPath, 'utf8')).toBe(initialDocument);
       expect(store.getRevision(project.id, 1)).toEqual(initial.spec);

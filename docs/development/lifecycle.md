@@ -155,6 +155,8 @@ Stale-plan fingerprints must include both environment-variable hashes and sorted
 
 ## DG-091
 
+Saving the same validated settings as the latest stored document keeps its revision. Ignore object key order and formatting, preserve list order, and leave an equivalent checkout document untouched. Still check the checkout and prepare local environment files. Every recorded change, including a revert, supersedes the previous review. Applying a saved plan still requires fresh evidence for its targets and dependencies.
+
 Consequential confirmation is part of mutation authority, not a caller-only flag. At apply time, recompute the transition from fresh provider and binding evidence, then require both the persisted `requiresConfirm` marker and the exact caller-confirmed action id before any write.
 
 ## DG-095
