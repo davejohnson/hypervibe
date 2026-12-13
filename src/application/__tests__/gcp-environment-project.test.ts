@@ -186,6 +186,48 @@ it('does not use the live runtime when an older checkout lists its new preview f
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it('keeps the live account out of a preview-only checkout', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'site',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
+    preview: { hosting: pinnedHosting, services: { web: {} }, deploy: { strategy: 'branch', trigger: 'ci', branch: 'preview' } },
+  } });
+  expect(await resolveEngineContext(ctx, project, spec, 'preview')).toMatchObject({ blocked: expect.stringContaining('runtime account') });
+  expect(gcpCiReleaseScopes(ctx, project, spec, repository, 'preview', production)).toEqual([]);
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it('keeps the repository account for a bound environment even when a different account targets the same project', async () => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  const runtime = `runner@${production}.iam.gserviceaccount.com`;
+  connect(repository, production, undefined, runtime);
+  connect(repository + '#gcp:' + production, production, undefined, `other-runtime@${production}.iam.gserviceaccount.com`);
+  ctx.repos.environments.create({ projectId: project.id, name: 'rehearsal',
+    platformBindings: { provider: 'cloudrun', projectId: production, environmentId: 'us-central1' } });
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site', environments: {
+    site: { hosting: pinnedHosting, services: { web: {} } },
+    rehearsal: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+  } });
+  expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({ runtimeServiceAccountEmail: runtime });
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each([['one', 'two'], ['two', 'one']])('never treats %s as the primary Google environment based on key order', async (first, second) => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, undefined, `runner@${production}.iam.gserviceaccount.com`);
+  const cloud = { hosting: pinnedHosting, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: { [first]: cloud, [second]: cloud } });
+  for (const name of [first, second]) {
+    expect(await resolveEngineContext(ctx, project, spec, name)).toMatchObject({ blocked: expect.stringContaining('runtime account') });
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('does not let a preview branch into the live GitHub deployment account', () => {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create(projectInput);

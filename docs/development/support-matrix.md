@@ -48,10 +48,12 @@ its first live setup (2026-12-03, #1090) has not yet been finished.
 A new Cloud Run environment can share the app's Google project with a separate
 runtime account and its own secret, bucket and queue grants. GitHub releases for
 that environment use a separate deploy account, workload permissions and image
-repository. Existing deployments keep their project and accounts. The shared
-project release path has been exercised offline. Removing the environment
-removes its workload permissions, while its image repository stays with the
-Google project for release history.
+repository. Existing deployments keep their project and accounts. If multiple
+new environments share a project and none is clearly primary, each gets its
+own runtime account regardless of the order in the spec. The shared project
+release path has been exercised offline. Removing the environment removes its
+workload permissions. Its image repository stays with the Google project for
+release history.
 
 | Capability | GCP | AWS | Azure |
 | --- | --- | --- | --- |

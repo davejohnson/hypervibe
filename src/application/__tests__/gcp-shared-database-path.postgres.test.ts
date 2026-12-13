@@ -176,7 +176,7 @@ const stopServer = () => {
   if (directory && existsSync(path.join(directory, 'data/postmaster.pid'))) spawnSync(`${bin}/pg_ctl`, ['-D', path.join(directory, 'data'), '-m', 'fast', '-w', 'stop'], { stdio: 'pipe' });
 };
 
-const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, environments: Object.fromEntries(
+const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'production', environments: Object.fromEntries(
   Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', version: 16, ...database } } : {}) }])) });
 let revision = 0;
 async function plan(spec: ReturnType<typeof specFor>, environmentName: string, teardown = false) {
@@ -347,7 +347,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
   });
 
   it('refuses a declared data copy out of a database that is on the shared server, even after "placement" left the spec', async () => {
-    ctx.repos.environments.create({ projectId: project.id, name: 'copy' });
+    prepareRuntime(ctx.repos.environments.create({ projectId: project.id, name: 'copy' }));
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
       staging: { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, database: { provider: 'cloudsql' } },
       copy: { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, database: { provider: 'cloudsql' }, dataMigration: { id: 'copy-1', fromEnvironment: 'staging', include: { database: true } } } } });
@@ -471,6 +471,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
   it('routes the saved consumer plan and releases its data before forgetting the owner lock', async () => {
     const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });
     const child = ctx.repos.environments.create({ projectId: project.id, name: 'consumer' });
+    prepareRuntime(child);
     const hostSpec = { hosting: { provider: 'cloudrun', region: REGION }, services: {}, database: { provider: 'cloudsql', appAccess: 'database-only' } };
     const childSpec = { hosting: { provider: 'cloudrun', region: REGION },
       services: { web: { databaseEnvAliases: { JOB_DB_URL: 'DATABASE_URL' } } }, database: { provider: 'cloudsql', hostEnvironment: 'host' } };
@@ -487,7 +488,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     ctx.repos.environments.updatePlatformBindings(child.id, { engine: {} });
 
     const identity = { id: owner.id, name: owner.name, gcpProjectId: 'owner-project', instanceName: 'original-instance', region: REGION, createdAt: '2026-01-01T00:00:00Z' };
-    const runtimeEmail = 'runtime@demo-project.iam.gserviceaccount.com';
+    const runtimeEmail = gcpRuntimeEmail(GCP, child);
     const receipt = { identity, consumerProjectId: GCP, runtimeServiceAccountEmail: runtimeEmail, clientAccounts: [runtimeEmail], onDemand: false };
     const saved = (ctx.repos.environments.findById(child.id)!.platformBindings.engine ?? {}) as Record<string, unknown>;
     expect(saved.database).toBeUndefined();

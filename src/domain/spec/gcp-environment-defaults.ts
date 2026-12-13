@@ -13,8 +13,10 @@ export function gcpEnvironmentProject(spec: ProjectSpec, name: string, bindings:
   const primary = primaryEnvironment(spec);
   if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return;
   const projectId = recordedGcpProjectId(bindings(primary)) ?? spec.environments[primary].hosting.gcpProjectId;
-  const existingProject = recordedGcpProjectId(bindings(name));
-  if (!existingProject || existingProject === projectId) return projectId;
+  const current = bindings(name);
+  const existingProject = recordedGcpProjectId(current);
+  // An existing unpinned deployment keeps its repository connection, even for the same project.
+  if (!existingProject || (existingProject === projectId && current?.gcpRuntime !== undefined)) return projectId;
 }
 
 export function recordGcpProjectDefaults(spec: ProjectSpec, existing: ReadonlySet<string>, bindings: EnvironmentBindings) {

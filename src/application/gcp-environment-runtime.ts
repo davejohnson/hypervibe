@@ -56,13 +56,23 @@ export function needsGcpRuntime(ctx: Pick<CommandContext, 'repos'>, project: Pro
     return !binding || (desired.queues && !binding.queues) || (desired.onDemand && !binding.onDemand) || (desired.ci && !binding.ci);
   }
   if (environment?.platformBindings.provider || environment?.platformBindings.projectId) return false;
-  const binding = (env: string) => ctx.repos.environments.findByProjectAndName(project.id, env)?.platformBindings;
-  const cloudEnvironments = Object.keys(spec.environments).filter(name => spec.environments[name]?.hosting.provider === 'cloudrun');
-  if (cloudEnvironments.some(other => other !== name && recordedGcpProjectId(binding(other)) === projectId)) return true;
+  // A preview checkout can omit the live environment.
+  const recorded = ctx.repos.environments.findByProjectId(project.id);
+  if (recorded.some(other => other.name !== name && recordedGcpProjectId(other.platformBindings) === projectId)) return true;
+  const binding = (env: string) => recorded.find(other => other.name === env)?.platformBindings;
   // A hosted database uses its own cross-project placement check, even before either environment has a local binding.
   if (spec.environments[name]?.database?.hostEnvironment) return false;
-  const primary = primaryEnvironment(spec) ?? cloudEnvironments[0];
-  if (!primary || primary === name || spec.environments[primary]?.hosting.provider !== 'cloudrun') return false;
+  const primary = primaryEnvironment(spec);
+  if (!primary || spec.environments[primary]?.hosting.provider !== 'cloudrun') {
+    // Without a unique owner, no new environment gets the shared identity by declaration order.
+    const defaultProject = getCloudPreparation(project, 'cloudrun')?.gcpProjectId;
+    return Object.entries(spec.environments).some(([other, { hosting }]) => {
+      if (other === name || hosting.provider !== 'cloudrun') return false;
+      const target = recordedGcpProjectId(binding(other)) ?? hosting.gcpProjectId ?? defaultProject;
+      return !target || target === projectId;
+    });
+  }
+  if (primary === name) return false;
   const live = recordedGcpProjectId(binding(primary)) ?? gcpEnvironmentProject(spec, primary, binding)
     ?? getCloudPreparation(project, 'cloudrun')?.gcpProjectId;
   return live ? live === projectId : !spec.environments[name]?.hosting.gcpProjectId;
