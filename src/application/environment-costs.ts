@@ -10,7 +10,6 @@ export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: nu
 
 // Rounded monthly comparisons for small US deployments. Billing reports use the provider's actual charges.
 const awsTaskMonthlyUsd = 15;
-const auroraCapacityUnitMonthlyUsd = 90;
 const azureRegistryMonthlyUsd = 5;
 export const azureNetworkMonthlyUsd = 25;
 const storageEstimate = 'A few dollars a month per 100 GB of standard storage. Requests, transfer and extra copies can add to that.';
@@ -117,7 +116,8 @@ export function awsCostReview(environment: EnvironmentSpec, _name?: string, spec
   if (auroraSettings) {
     const { minCapacity, maxCapacity, pauseAfterSeconds } = auroraSettings;
     const regionalHa = dedicatedAwsDb && environment.database?.resilience?.availability === 'regional';
-    const monthly = auroraCapacityUnitMonthlyUsd * minCapacity * (regionalHa ? 2 : 1);
+    const monthlyUsdPerCapacityUnit = 90;
+    const monthly = monthlyUsdPerCapacityUnit * minCapacity * (regionalHa ? 2 : 1);
     const compute = minCapacity === 0 ? '$0 compute while paused' : `about $${monthly} per month even when idle`;
     lines.push({ item: `Aurora Serverless Postgres${regionalHa ? ' (regional multi-AZ HA)' : ''}, ${minCapacity}–${maxCapacity} capacity units${minCapacity === 0 ? `, pauses after ${pauseAfterSeconds} seconds idle` : ''}`,
       estimate: `${compute}${regionalHa ? ' for the writer and standby' : ''}${dedicatedAwsDb ? '' : ' on the shared server'}. Additional compute, storage and I/O cost extra.`,
