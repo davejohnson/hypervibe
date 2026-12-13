@@ -1,4 +1,6 @@
 import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
+import { SpecStore } from '../spec/spec.store.js';
 import { recaptchaAction } from './recaptcha.contract.js';
 import { turnstileAction } from './turnstile.contract.js';
 import { emailRoutingAction } from './email-routing.contract.js';
@@ -806,6 +808,8 @@ export interface ConvergeParams {
   confirmActions?: string[];
   /** Latest spec revision for the project (from SpecStore). */
   currentSpecRevision: number;
+  /** Effective settings for checking the dependencies of a saved DNS review. */
+  currentSpec?: ProjectSpec;
   /**
    * Fingerprint of a fresh observation taken just before apply.
    * Pass null when the provider is unobservable; undefined skips the check.
@@ -1043,6 +1047,49 @@ export function dnsPlanEntries(dns: PlanRunDocument['dns']): DnsPlanEntry[] {
   return 'entries' in dns ? dns.entries : [dns];
 }
 
+// A sibling's runtime settings cannot affect an already verified route.
+// Keep the entire target, project settings and all other environments' routing
+// and ownership inputs, including which services can receive public traffic.
+function hostedDnsInputs(spec: ProjectSpec, target: string) {
+  const environments = Object.fromEntries(Object.entries(spec.environments).map(([name, environment]) => {
+    if (name === target) return [name, environment];
+    const { services, envVars, envVarExceptions, removeEnvVars, envFile, ...settings } = environment;
+    return [name, { ...settings, services: Object.fromEntries(Object.entries(services)
+      .map(([key, service]) => [key, { workloadKind: service.workloadKind, public: service.public }])) }];
+  }));
+  return { ...spec, environments };
+}
+
+export function verifiedHostingDns(document: PlanRunDocument) {
+  const entry = document.scope === 'dns-engine' && document.dns && 'source' in document.dns ? document.dns : undefined;
+  return entry?.source?.kind === 'hosting-domain' && entry.source.requireVerified === true ? entry : undefined;
+}
+
+function planSpecIsCurrent({ run, document }: { run: Run; document: PlanRunDocument },
+  currentRevision: number, currentSpec?: ProjectSpec): boolean {
+  const dns = verifiedHostingDns(document);
+  if (!dns) return document.specRevision === currentRevision;
+  const store = new SpecStore();
+  if (store.latestRevision(run.projectId) !== currentRevision) return false;
+  if (document.specRevision === currentRevision) return true;
+  if (!currentSpec || document.specRevision < 1 || document.specRevision > currentRevision) return false;
+  const { source, descriptor } = dns;
+  if (descriptor.owner !== 'hosting-domain' || source?.remove !== false || source.retarget || source.adoptTrafficOnly
+    || currentSpec.environments[document.environmentName]?.domain !== descriptor.domain
+    || document.actions.some(action => !action.verified || action.billable || action.dataBearing
+      || action.metadata?.operation !== 'dnsEngine' || action.metadata.engineAdopt || engineSegmentOf(action)?.operations
+      || action.type !== 'noop' && (!action.requiresConfirm || !['update', 'create'].includes(action.type)))) return false;
+
+  if (!isDeepStrictEqual(store.getRevision(run.projectId, currentRevision), currentSpec)) return false;
+  const required = hostedDnsInputs(currentSpec, document.environmentName);
+  // A change followed by a revert must not revive an earlier approval.
+  for (let revision = document.specRevision; revision < currentRevision; revision++) {
+    const saved = store.getRevision(run.projectId, revision);
+    if (!saved || !isDeepStrictEqual(hostedDnsInputs(saved, document.environmentName), required)) return false;
+  }
+  return true;
+}
+
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
@@ -1140,7 +1187,7 @@ export class ConvergeExecutor {
         receipts: [],
       };
     }
-    if (document.specRevision !== params.currentSpecRevision) {
+    if (!planSpecIsCurrent(loaded, params.currentSpecRevision, params.currentSpec)) {
       return {
         success: false,
         error: `Spec has changed since this plan (plan revision ${document.specRevision}, current ${params.currentSpecRevision}). Re-run hv_plan.`,

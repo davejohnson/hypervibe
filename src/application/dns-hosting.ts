@@ -8,7 +8,7 @@ import type { ProjectSpec, EnvironmentSpec } from '../domain/spec/spec.schema.js
 import type { ObservedState } from '../domain/ports/observe.port.js';
 import type { DnsRecordType } from '../domain/ports/dns.port.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
-import { ConvergeExecutor, dnsPlanEntries, type DnsPlanEntry, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor, dnsPlanEntries, verifiedHostingDns, type DnsPlanEntry, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
 import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliation, getDnsBindingIdentity, hasOwnedDnsRecords, importedTrafficClaim, prepareDnsEnginePlan } from './dns-engine.js';
@@ -464,7 +464,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       catch (error) { throw new Error(error instanceof DomainHandoffBlocked ? error.message : 'The source, DNS or replacement route could not be verified before applying this handoff.'); }
     }
   };
-  const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision,
+  const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, currentSpec: params.spec,
     confirmActions: params.confirmActions,
     handler: async action => {
       if (action.metadata?.operation !== 'dnsOwnershipReconcile') {
@@ -482,8 +482,11 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       const entry = entries.find(item => item.descriptor.segment.id === segment.id);
       if (!entry) return { outcomes: {}, diagnostics: ['The saved DNS segment does not match any reviewed hostname entry.'] };
       await checkSource(entry);
-      const current = ctx.repos.environments.findById(environment.id) ?? environment;
-      return executeDnsEngineSegment({ ctx, project: params.project, environment: current, descriptor: entry.descriptor, segment, members });
+      const specRevisions = verifiedHostingDns(loaded.document)
+        ? { reviewed: loaded.document.specRevision, current: params.specRevision } : undefined;
+      // Keep the binding snapshot that passed hosting verification until the attempt is claimed.
+      const current = specRevisions ? environment : ctx.repos.environments.findById(environment.id) ?? environment;
+      return executeDnsEngineSegment({ ctx, project: params.project, environment: current, descriptor: entry.descriptor, segment, members, specRevisions });
     },
   });
   const single = entries.length === 1 ? entries[0] : undefined;

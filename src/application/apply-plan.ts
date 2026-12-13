@@ -20,6 +20,7 @@ import { environmentResourceName } from '../domain/services/resource-names.js';
 import {
   ConvergeExecutor,
   fingerprintObservedState,
+  verifiedHostingDns,
   type ActionExecutionContext,
   type ActionResult,
   type ConvergeResult,
@@ -40,7 +41,7 @@ import { cloudEngineFor } from './cloud-engines.js';
 import { anyBucketBackupDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import { applyDnsPlan } from './dns-hosting.js';
 import { applyDomainHandoff } from './domain-handoff.js';
-import { publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
+import { needsMovedDomainSync, publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
 import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { getDnsBindingIdentity, hasOwnedDnsRecords } from './dns-engine.js';
@@ -859,7 +860,11 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
-  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision) {
+  // Only an isolated hosting DNS plan can defer the settings decision to the
+  // executor. Synchronizing a moved domain could write before execution.
+  const isolatedHostingDns = verifiedHostingDns(loaded.document) && !needsMovedDomainSync(
+    { project, spec, environmentName: envName }, ctx.repos.environments.findByProjectAndName(project.id, envName));
+  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision && !isolatedHostingDns) {
     return invalidSpec ?? {
       kind: 'executed', envName, actionScopedWarnings: [],
       result: { success: false, error: 'The app spec changed after this plan was reviewed. Re-run hv_plan.', receipts: [] },
@@ -921,7 +926,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const movedDnsSource = planScope === 'dns-engine' && singleDnsSource?.kind === 'domain-handoff'
     ? handoffReviewSchema.safeParse(singleDnsSource.review).data?.targetEnvironment : undefined;
   const movedTarget = movedDnsSource ?? envName;
-  for (const environmentName of new Set([envName, movedTarget])) {
+  for (const environmentName of isolatedHostingDns ? [] : new Set([envName, movedTarget])) {
     const shared = await syncMovedDomainRecord(ctx, { project, spec, environmentName });
     if (shared.blocked) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: shared.blocked }] };
   }

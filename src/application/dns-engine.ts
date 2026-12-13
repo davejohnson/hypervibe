@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { isDeepStrictEqual } from 'node:util';
+import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { dnsEngineBackend, buildDnsConfiguration, dnsRecordAddress, dnsRecordNativeId } from '../adapters/dns/tofu/dns-engine.backend.js';
 import { resolveDnsConnection, dnsZoneFingerprint } from '../adapters/dns-observation/connections.js';
@@ -808,6 +810,7 @@ function exactManagedIds(zone: DnsZoneIdentity, records: DnsRecordIntent[], stat
 export async function executeDnsEngineSegment(input: {
   ctx: CommandContext; project: Project; environment: Environment; descriptor: DnsPlanDescriptor;
   segment: EngineActionSegment; members: PlanAction[];
+  specRevisions?: { reviewed: number; current: number };
 }, deps: DnsEngineDependencies = defaults): Promise<EngineSegmentResult> {
   const addresses = [...new Set(input.members.flatMap(member => engineSegmentOf(member)?.addresses ?? []))];
   const stop = (message: string): EngineSegmentResult => ({ outcomes: Object.fromEntries(addresses.map(address => [address, 'not_started'])), diagnostics: [message] });
@@ -826,11 +829,18 @@ export async function executeDnsEngineSegment(input: {
     const payload = input.ctx.secretStore.decryptObject<DnsPayload>(d.payloadEncrypted);
     if (!payload || !Array.isArray(payload.observations) || !Array.isArray(payload.records) || !Array.isArray(payload.retired)
       || !payload.configuration?.files || !payload.configuration.resources) return stop('The saved DNS plan payload is unreadable.');
+    // Removing one managed value from a shared record can be an in-place update.
+    if (input.specRevisions && input.specRevisions.reviewed !== input.specRevisions.current
+      && (payload.retired.length || payload.records.some(record => record.authority.kind === 'adopt'))) {
+      return stop('This plan would retire or adopt DNS records. Run hv_plan again with the current settings.');
+    }
     for (const snapshot of payload.observations) {
       const present = await observeRecords(connection.observer, snapshot.name, snapshot.type);
       if (recordFingerprint(present) !== snapshot.fingerprint) return stop('DNS records changed after review. Generate a fresh plan before modifying them.');
     }
-    const current = input.ctx.repos.environments.findById(input.environment.id) ?? input.environment;
+    const changed = 'The environment bindings or settings changed during DNS verification. Run hv_plan again.';
+    const current = input.ctx.repos.environments.findById(input.environment.id);
+    if (!current || input.specRevisions && !isDeepStrictEqual(current, input.environment)) return stop(changed);
     const old = binding(current, d.owner);
     if (hash(old ?? null) !== payload.bindingFingerprint || old && !sameZone(old.zone, d.zone)) return stop('The environment DNS binding changed after this plan.');
     const overlap = otherOwnership(input.ctx, current, d.owner, d.zone, [...payload.records, ...payload.retired]);
@@ -843,8 +853,16 @@ export async function executeDnsEngineSegment(input: {
       ownersEncrypted: input.ctx.secretStore.encryptObject(payload.owners), configurationEncrypted: input.ctx.secretStore.encryptObject(payload.configuration),
       ownedOwners: sorted(payload.managed.filter(record => record.intent.values.length).map(record => record.owner)),
       ownerDomains: { ...old?.ownerDomains, [d.owner]: d.domain }, attempt: d };
-    input.ctx.repos.environments.updatePlatformBindings(current.id, { [bindingKey(d.owner)]: base });
     const engine = await deps.engine();
+    // Claim the attempt only if no newer settings or bindings arrived during provider reads.
+    const specs = new ProjectSpecRepository();
+    const claimed = specs.withWriteTransaction(() => {
+      if (input.specRevisions && specs.findLatest(input.project.id)?.revision !== input.specRevisions.current) return false;
+      return input.ctx.repos.environments.replacePlatformBindingsIfUnchanged(current,
+        { ...current.platformBindings, [bindingKey(d.owner)]: base });
+    });
+    if (!claimed) return stop(changed);
+    input.ctx.repos.environments.syncRepoBindingsForId(current.id);
     const auth = { ...connection.auth, redact: sorted([...connection.auth.redact, ...privateValues([...payload.records, ...payload.retired])]) };
     const outcome = await engine.apply({ backend: dnsEngineBackend(d.zone), auth, state: d.state,
       planId: d.planId, segment: { ...input.segment, addresses }, approvedAddresses: addresses });

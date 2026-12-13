@@ -146,6 +146,66 @@ it.each(['update', 'blocked', 'unchanged', 'changed claim'] as const)(
     expect(f.engineApply).not.toHaveBeenCalled();
   });
 
+it.each(['none', 'settings', 'binding', 'restored binding'])('uses the saved DNS plan after a sibling edit only while the target stays current (edit during zone check=%s)', async race => {
+  const f = await fixture();
+  const project = f.project.name;
+  for (let stage = 0; stage < 2; stage++) {
+    const claim = (await f.plan()).data as { planId: string; confirmActions: string[] };
+    expect(await f.apply(claim.planId, claim.confirmActions)).toMatchObject({ ok: true, data: { applied: true } });
+  }
+  f.observed.services[0]!.customDomainStatus![hostname]!.dnsConfigured = true;
+  expect(await f.commands.execute('hv_spec', { project, spec: { environments: {
+    staging: { envVars: { LOG_LEVEL: 'info' }, dns: { ...dns, ttl: 600, policy: { proxy: 'off' }, adoptRecords: [] } },
+    next: { hosting: { provider: 'cloudrun' }, services: { web: {} }, envVars: { LOG_LEVEL: 'info' } },
+  } } })).toMatchObject({ ok: true });
+  f.action('update');
+  const review = await f.commands.execute('hv_plan', { project, env: 'staging' });
+  expect(review, JSON.stringify(review.error)).toMatchObject({ ok: true, data: { scope: 'dns-engine', actions: [{ type: 'update' }] } });
+  const { planId, confirmActions } = review.data as { planId: string; confirmActions: string[] };
+  const saved = f.ctx.repos.runs.findById(planId)!.plan;
+  const enginePlanId = f.enginePlan.mock.calls.at(-1)![0].planId;
+  const edit = await f.commands.execute('hv_spec', { project, spec: { environments: {
+    next: { envVars: { LOG_LEVEL: 'debug' } },
+  } } });
+  expect(edit, JSON.stringify(edit.error)).toMatchObject({ ok: true });
+  const execute = f.engineApply.getMockImplementation()!;
+  if (race === 'restored binding') {
+    const original = f.current().platformBindings.domainDns;
+    const engine = vi.mocked(engines.openTofuEngine);
+    const open = engine.getMockImplementation()!;
+    engine.mockImplementationOnce(async () => {
+      f.ctx.repos.environments.updatePlatformBindings(f.current().id, { domainDns: original });
+      return open();
+    });
+  }
+  if (race !== 'none') {
+    const observe = vi.mocked(HttpDnsObserver.prototype.observeZone);
+    const read = observe.getMockImplementation()!;
+    observe.mockImplementationOnce(async () => {
+      if (race === 'settings') new SpecStore().merge(f.project, { environments: { staging: { dns: { ttl: 900 } } } });
+      else f.ctx.repos.environments.updatePlatformBindings(f.current().id, {
+        domainDns: { ...f.current().platformBindings.domainDns as object, providerDomainId: 'replacement-claim' },
+      });
+      return read();
+    });
+  }
+  f.engineApply.mockClear().mockImplementationOnce(async params => {
+    Object.assign(f.records[0]!, { ttl: 600, proxied: false });
+    return execute(params);
+  });
+  const applied = await f.apply(planId, confirmActions);
+  if (race !== 'none') {
+    expect(JSON.stringify(applied)).toContain('settings changed');
+    expect(f.engineApply).not.toHaveBeenCalled();
+    expect(f.current().platformBindings.dnsEngine).not.toHaveProperty('attempt');
+    return;
+  }
+  expect(applied, JSON.stringify(applied.error)).toMatchObject({ ok: true, data: { applied: true } });
+  expect(f.engineApply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ planId: enginePlanId }));
+  expect(f.ctx.repos.runs.findById(planId)!.plan).toEqual(saved);
+  expect(f.adapter.deploy).not.toHaveBeenCalled();
+});
+
 it('imports a paused source’s verified CNAME while its Worker keeps forwarding to the existing destination', async () => {
   const f = await fixture();
   const maintenance = { enabled: true, mode: 'application', page: 'off' };
