@@ -1,3 +1,4 @@
+import { operatorLogin } from '../lib/operator-login.js';
 import { setupRegion } from '../domain/services/scaling-availability.service.js';
 import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { federatedAwsOutboundAudiences } from '../domain/services/workload-identity-federation.js';
@@ -187,7 +188,11 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
   // The local key is account-wide; the account role replaces per-project ones once setup has created it.
   const scope = normalizeConnectionScope(awsConnectionScope(project, repo));
   const target = saved.find(entry => entry.connection.scope === scope);
-  if (!target && repository.findByProviderAndScope('aws', scope)) return;
+  if (!target) {
+    const selected = operatorLogin('aws', project.name)?.identity;
+    if (selected && selected.split(':')[4] !== accountId) return;
+    if (repository.findByProviderAndScope('aws', scope)) return;
+  }
   const base = (target ?? saved[0]!).credentials;
   if (!await awsDeploymentKeyUserId(base, accountId, base.region)) return;
   const credentials: AwsEngineCredentials = { ...base, roleArn: `arn:aws:iam::${accountId}:role/hypervibe/${ACCOUNT_DEPLOY_ROLE}` };

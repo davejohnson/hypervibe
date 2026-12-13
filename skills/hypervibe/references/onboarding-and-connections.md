@@ -100,49 +100,28 @@ Unknown credential-chain errors do not establish missing authentication.
 
 ## Two Google accounts on one computer
 
-Keep the first session running normally. For a second Google operator, start
-a separate Hypervibe process. A named gcloud configuration alone can still
-share [Application Default Credentials](https://docs.cloud.google.com/docs/authentication/application-default-credentials).
-Use an independent [Google CLI directory](https://docs.cloud.google.com/sdk/docs/configurations)
-and select its credential file explicitly. This works for trusted sessions
-under one OS user. Use separate OS users or VMs if the sessions must be
-unable to read each other's files.
+When the person wants to use a different account for an app, run
+`hv_connections action="login" project="shop" provider="cloudrun"` for that
+app. The browser opens on the computer running Hypervibe. Let them choose
+their Google account. The other app can keep using its usual account.
+For AWS use `provider="aws"`. For Microsoft use `provider="azure"`.
 
-On Linux or macOS with gcloud installed, the operator can sign in once in a
-private terminal. Choose the second account in the browser. Keep the code
-and credential file private. Stop if the directory already exists.
+Each teammate makes their own choice on their computer. Sign-in grants
+no access to infrastructure. Check the target and deployment identity in
+the preview. The machine account list shows system defaults. A plan shows
+the project's personal login when available.
 
-```sh
-second="$HOME/.config/gcloud-secondary"
-(umask 077 && mkdir -m 700 "$second" &&
-  CLOUDSDK_CONFIG="$second" gcloud auth application-default login --no-launch-browser)
-```
+Hypervibe remembers the choice locally. It opens the browser again when
+work needs the person and the session has expired or the process restarted.
+A different login is refused. To switch, repeat the login action and get a
+new preview. Never retry an earlier confirmation after switching accounts.
+Do not run login as a routine preflight.
 
-For a [Codex CLI session](https://developers.openai.com/codex/config-advanced/)
-with an existing `hypervibe` stdio server, run this from the second checkout
-each time. Other clients should pass these same two variables only to the
-second Hypervibe process.
-
-```sh
-second="$HOME/.config/gcloud-secondary"
-test -s "$second/application_default_credentials.json" && codex \
-  -c "mcp_servers.hypervibe.env.CLOUDSDK_CONFIG='$second'" \
-  -c "mcp_servers.hypervibe.env.GOOGLE_APPLICATION_CREDENTIALS='$second/application_default_credentials.json'"
-```
-
-Check the Google account with `hv_connections view="cloud-accounts"` alone
-when available. Verify the intended project and effective connection in the
-preview before approval. Stored deployment identities and CI are unchanged.
-Do not put these settings in the app, a shared agent profile or a repository.
-Older servers including 0.1.53 lack this account check and can offer browser
-sign-in if the selected file fails. Cancel any unexpected sign-in prompt.
-Use a build that stops on an unavailable selected file for unattended work.
-If this login expires, stop work in that session. The operator can renew
-only that login with the following command, then repeat the preview.
-
-```sh
-CLOUDSDK_CONFIG="$HOME/.config/gcloud-secondary" gcloud auth application-default login --no-launch-browser
-```
+If an older client lacks this action, leave the existing account alone.
+Use a client with project sign-in or keep using the operator's existing
+separate credential files. When an explicit Google credential file does
+not identify its user, use the login action for the intended project.
+Keep credentials and local paths out of chat and the repository.
 
 ## Externally issued credentials
 

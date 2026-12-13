@@ -58,7 +58,7 @@ function renderGoogleCallbackPage(title: string, body: string, done = false) {
     tabTitle: title,
     mainHtml: `<div class="task-panel">${panelBody}</div>`,
     afterMainHtml: renderTrustPanel({
-      storedWhere: 'Used once for Google Cloud setup, kept in memory only and never saved',
+      storedWhere: 'Sign-in tokens stay in memory. If you choose an account for a project, Hypervibe remembers that choice on this computer',
       agent: requestingAgent(),
       checkedAgainst: 'Google',
     }),
@@ -68,6 +68,8 @@ function renderGoogleCallbackPage(title: string, body: string, done = false) {
 
 export interface BrowserSignInOptions {
   client: GoogleOAuthClient;
+  loginHint?: string;
+  accept?: (token: string, expiresIn?: number, active?: () => boolean) => Promise<string | void>;
   /** Called with the sign-in URL so callers can also show it as a link. */
   onUrl?: (url: string) => void;
   openBrowser?: (url: string) => void;
@@ -83,6 +85,7 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
   const fetchImpl = options.fetchImpl ?? fetch;
 
   let settled = false;
+  let exchanging = false;
   let resolve!: (token: string) => void;
   let reject!: (error: Error) => void;
   const result = new Promise<string>((res, rej) => { resolve = res; reject = rej; });
@@ -113,12 +116,15 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
           send(400, 'Sign-in not accepted', 'This response did not come from the sign-in Hypervibe started. You can close this tab.');
           return;
         }
+        if (settled) { ctx.sendStatus(409); return; }
         const code = ctx.url.searchParams.get('code');
         if (!code) {
           send(200, 'Sign-in cancelled', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
           finish(new Error('Google sign-in was cancelled.'), undefined, true);
           return;
         }
+        if (exchanging) { ctx.sendStatus(409); return; }
+        exchanging = true;
         try {
           const redirectUri = `${ctx.origin}/callback`;
           const exchange = await fetchImpl('https://oauth2.googleapis.com/token', {
@@ -130,9 +136,12 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
               ...(options.client.clientSecret ? { client_secret: options.client.clientSecret } : {}),
             }),
           });
-          const body = await exchange.json() as { access_token?: string; error?: string };
+          const body = await exchange.json() as { access_token?: string; expires_in?: number; error?: string };
           if (!exchange.ok || !body.access_token) throw new Error(`Google did not complete sign-in (${body.error ?? exchange.status}).`);
-          send(200, 'Signed in', 'Hypervibe can now set up Google Cloud. You can close this tab and return to your assistant.', true);
+          if (settled) { ctx.sendStatus(409); return; }
+          const message = await options.accept?.(body.access_token, body.expires_in, () => !settled);
+          if (settled) { ctx.sendStatus(409); return; }
+          send(200, 'Signed in', message || 'You can close this tab and return to your assistant.', true);
           finish(null, body.access_token, true);
         } catch (error) {
           send(200, 'Sign-in failed', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
@@ -145,7 +154,7 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
   }
   timer = setTimeout(() => finish(new Error('Google sign-in timed out. Ask your assistant to try again.')), options.timeoutMs ?? 5 * 60 * 1000);
   const redirectUri = `${server.origin}/callback`;
-  const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge });
+  const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge, loginHint: options.loginHint });
   options.onUrl?.(url);
   (options.openBrowser ?? openInBrowser)(url);
   return result;

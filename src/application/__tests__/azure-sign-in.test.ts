@@ -1,3 +1,4 @@
+import { operatorScope } from '../../lib/operator-login.js';
 import http from 'http';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AZURE_CLI_CLIENT_ID, azureAuthorizeUrl, azureTokenFor, exchangeAzureCode, resetAzureSignIn, signInToAzure, type AzureSignInSession } from '../azure-sign-in.js';
@@ -23,6 +24,50 @@ function request(port: number, path: string, options: { method?: string; host?: 
 afterEach(() => resetAzureSignIn());
 
 describe('Azure sign-in', () => {
+  it('keeps pending browser pages and signed-in people separate between projects', async () => {
+    const signIn = (project: string) => signInToAzure({ context: { project }, waitMs: 1, openBrowser: () => {},
+      fetchImpl: async () => json(200, { access_token: 'arm', refresh_token: 'rt',
+        id_token: idToken({ tid: 't1', oid: project, preferred_username: project + '@example.org' }) }) });
+    const first = await signIn('shop');
+    const second = await signIn('blog');
+    if (first.status !== 'waiting' || second.status !== 'waiting') throw new Error('Expected separate sign-in pages');
+    expect(second.url).not.toBe(first.url);
+    for (const { url } of [second, first]) {
+      const page = new URL(url);
+      const port = Number(page.port);
+      const start = await request(port, page.pathname.replace('/connect/', '/start/'));
+      const state = new URL(start.location!).searchParams.get('state');
+      expect((await request(port, '/?code=x&state=' + state, { host: 'localhost:' + port })).status).toBe(200);
+    }
+    for (const project of ['shop', 'blog']) {
+      expect(await signIn(project)).toMatchObject({ status: 'signed_in', session: { userObjectId: project } });
+    }
+  });
+
+  it('rejects approval on an old page after switching accounts', async () => {
+    let current = true;
+    let applied = false;
+    const login = { project: 'shop', key: 'old-choice', isCurrent: () => current };
+    const result = await operatorScope.run(() => login, () => signInToAzure({
+      context: { project: 'shop' }, waitMs: 1, openBrowser: () => {},
+      fetchImpl: async () => json(200, { access_token: 'arm', refresh_token: 'rt', id_token: idToken({ tid: 't1', oid: 'old' }) }),
+      review: async () => ({ titleHtml: 'Setup', leadHtml: 'Review', items: [], approveLabel: 'Approve',
+        apply: async () => { applied = true; return { ok: true, message: 'Done' }; } }),
+    }));
+    if (result.status !== 'waiting') throw new Error('Expected a sign-in page');
+    const page = new URL(result.url);
+    const port = Number(page.port);
+    const host = 'localhost:' + port;
+    const nonce = page.pathname.split('/').pop();
+    const start = await request(port, '/start/' + nonce);
+    const state = new URL(start.location!).searchParams.get('state');
+    expect((await request(port, '/?code=x&state=' + state, { host })).body).toContain('Approve');
+    current = false;
+    const response = await request(port, '/approve/' + nonce, { method: 'POST', host, origin: 'http://' + host, body: 'nonce=' + nonce });
+    expect(applied).toBe(false);
+    expect(response.status).toBe(409);
+  });
+
   it('asks Entra for a PKCE code with the Azure CLI public client and a localhost redirect', () => {
     const url = new URL(azureAuthorizeUrl({ redirectUri: 'http://localhost:51234', state: 's', challenge: 'c' }));
     expect(url.origin + url.pathname).toBe('https://login.microsoftonline.com/organizations/oauth2/v2.0/authorize');

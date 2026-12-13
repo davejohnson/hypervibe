@@ -187,22 +187,41 @@ switch environments, mutate services or rotate credentials; the operator perform
 those actions explicitly and then renews the verified Hypervibe connection.
 
 
-## Google accounts in separate sessions
+## Personal cloud accounts
 
-Two trusted operators or agents on the same computer can select separate
-[Google logins per process](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer).
-An explicit `GOOGLE_APPLICATION_CREDENTIALS` file (including the Google library's
-lowercase spelling) selects the local credential source. If that file cannot
-supply a token, stop and ask for renewal in that session. Opening a browser
-could select a different principal. Keep the ordinary browser flow available
-when there is no explicit file. Keep both spellings and `CLOUDSDK_CONFIG` out
-of app environment imports. A setup retry after authentication always starts
-with a fresh preview. Never include confirmation in the suggested retry.
+Use [project sign-in](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
+to choose an operator for Google Cloud, AWS or Azure. Store only the encrypted
+provider identity for that project on this computer. Keep it out of the
+spec, repository bindings, plans and CI. Two teammates can choose different
+logins for the same infrastructure. This is account selection for trusted
+users, not isolation between processes that can read each other's files.
 
-This selection grants no authority over a project. Continue to verify the
-actual target, connection and access on every operation. It neither overrides
-stored deployment credentials nor isolates agents that can read each other's
-files.
+Only an explicit login action can replace a choice. A cancelled sign-in or
+a late callback from a superseded choice must leave the newer choice alone.
+Separate pending pages and live sessions by project. Keep tokens in memory
+and verify the returning identity before using it or presenting a setup
+review. The command may open a browser when it needs personal access.
+Reading the account list, decorating a result or checking a transfer must
+never open one. Sign-in grants no permission, creates no deployment key and
+cannot replay an approval. Start a fresh preview after changing accounts.
+
+A project choice takes precedence for personal access. Existing saved
+deployment connections, including explicitly configured SDK credential
+chains, keep their own sources. Keep checking the target, ownership and
+authority using the actual deployment identity. Without a choice, existing
+credentials still work. If an explicit Google user file expires, only renew
+in the browser when the file names the account and Google verifies that
+email. Otherwise offer explicit login. Never replace the file or fall back
+to a different account. Keep both spellings of `GOOGLE_APPLICATION_CREDENTIALS`
+and `CLOUDSDK_CONFIG` out of app environment imports.
+
+Google browser login uses the desktop registration when available. On a
+build without one, project sign-in can use an already installed Google Cloud
+CLI for [browser authentication](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login)
+in a fresh private [configuration directory](https://docs.cloud.google.com/sdk/docs/configurations).
+Delete the temporary credentials on completion or failure. Never change
+the user's Google defaults, use the CLI for cloud operations or return
+its output to the agent.
 
 ## Release configuration for Google browser sign-in
 

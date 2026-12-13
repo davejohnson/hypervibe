@@ -1,3 +1,4 @@
+import { operatorLogin, requireSameOperator, type OperatorLogin } from '../lib/operator-login.js';
 import crypto from 'crypto';
 import { contextRows, type ConnectContext } from './local-connect-page.js';
 import { escapeHtml, openInBrowser, renderTaskPage } from './local-paste-page.js';
@@ -31,6 +32,40 @@ export interface BrowserSignInReview {
 export interface BrowserSignInState<TSession> {
   current?: TSession | undefined;
   pending?: { url: string; result: Promise<BrowserSignInResult<TSession>> } | undefined;
+}
+
+export type RememberLogin = (identity: string) => OperatorLogin;
+
+export class ProjectSignIns<T extends { expiresAt: string }> {
+  private sessions = new Map<string, BrowserSignInState<T>>();
+  constructor(private provider: 'aws' | 'azure', private identity: (session: T) => string) {}
+
+  forProject(project?: string, remember?: RememberLogin) {
+    const login = remember ? undefined : operatorLogin(this.provider, project);
+    const key = login?.key ?? JSON.stringify([project]);
+    const held: BrowserSignInState<T> = remember ? {} : this.sessions.get(key) ?? {};
+    if (!remember) this.sessions.set(key, held);
+    return {
+      held, isCurrent: login?.isCurrent,
+      accept: (session: T) => {
+        if (!remember && !login?.identity) return;
+        const identity = this.identity(session);
+        requireSameOperator(login?.identity, identity, this.provider);
+        if (remember) this.sessions.set(remember(identity).key, held);
+      },
+    };
+  }
+
+  current(login: OperatorLogin) {
+    const session = this.sessions.get(login.key)?.current;
+    return session && Date.parse(session.expiresAt) > Date.now() ? session : undefined;
+  }
+
+  discard(session: T) {
+    for (const [key, held] of this.sessions) if (held.current === session) this.sessions.delete(key);
+  }
+
+  clear() { this.sessions.clear(); }
 }
 
 export interface BrowserSignInCloud<TSession extends { expiresAt: string }> {
@@ -75,6 +110,9 @@ const base64url = (value: Buffer) => value.toString('base64url');
  */
 export async function browserSignIn<TSession extends { expiresAt: string }>(cloud: BrowserSignInCloud<TSession>, held: BrowserSignInState<TSession>, params: {
   context?: Partial<ConnectContext>;
+  isCurrent?: () => boolean;
+  accept?: (session: TSession) => void;
+  remember?: RememberLogin;
   waitMs?: number;
   openBrowser?: (url: string) => void;
   /** Skip Hypervibe's intro page and open the cloud's sign-in directly. */
@@ -95,8 +133,13 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
     let finished: Result | undefined;
     let review: BrowserSignInReview | undefined;
     let applying = false;
+    let exchanging = false;
     let server: LocalWebServer | undefined;
-    const close = (outcome: Result) => { settle(outcome); setTimeout(() => { void server?.close(); held.pending = undefined; }, 2000).unref(); };
+    const close = (outcome: Result) => {
+      if (held.pending?.result === result) held.pending = undefined;
+      settle(outcome);
+      setTimeout(() => { void server?.close(); }, 2000).unref();
+    };
 
     try {
       server = await startLocalWebServer({
@@ -113,12 +156,20 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
               tabTitle: `Sign in to ${cloud.cloud}`,
               body,
               agent: context.agent,
-              storedWhere: "Used once to set up Hypervibe's own limited access, kept in memory only and never saved",
+              storedWhere: params.remember ? 'Your account choice is saved on this computer. Sign-in tokens stay in memory'
+                : 'Sign-in tokens stay in memory for this project only',
               checkedAgainst: cloud.identityProvider,
               scriptNonce,
               referrerMeta: 'no-referrer',
             });
             ctx.sendHtml(rendered.html, rendered.csp, status);
+          };
+          const stalePage = () => {
+            if (held.pending?.result === result && (!params.isCurrent || params.isCurrent())) return false;
+            const message = 'This sign-in expired or your account choice changed. Ask for a fresh preview.';
+            sendPage(409, '<h1>Start again</h1><p>' + message + '</p>');
+            close({ status: 'failed', message });
+            return true;
           };
           const authorize = cloud.authorizeUrl({ redirectUri, state, challenge });
           const closeTab = `You can close this tab; ${escapeHtml(context.agent)} continues from here.`;
@@ -127,15 +178,18 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
             sendPage(200, finished?.status === 'signed_in'
               ? renderDoneCard({ title: `Signed in to ${cloud.cloud}`, noteHtml: closeTab })
               : `<p class="eyebrow">Connect ${cloud.cloud}</p><h1>Sign in to your ${cloud.cloud} account</h1>
-<p class="lead">${escapeHtml(context.agent)} needs one sign-in to ${escapeHtml(context.purpose ?? cloud.defaultPurpose)}. Hypervibe then creates its own limited access and does not use this sign-in again.</p>
+<p class="lead">${params.remember ? `Choose the account you use for ${escapeHtml(context.project ?? 'this project')} on this computer. This won’t change infrastructure or anyone else’s access.`
+  : `${escapeHtml(context.agent)} needs one sign-in to ${escapeHtml(context.purpose ?? cloud.defaultPurpose)}.`}</p>
 ${renderContextList(contextRows(context))}
 <p><a class="button" href="${cloud.signInLink === 'authorize' ? escapeHtml(authorize) : `/start/${nonce}`}">Sign in with ${cloud.identityProvider} ↗</a></p>
-${cloud.connectNotesHtml}`);
+${cloud.connectNotesHtml}
+${params.remember ? '<p class="muted small">Close this tab to keep your current choice. To switch later, ask to sign in again.</p>' : ''}`);
             return;
           }
           if (approving) {
             const form = await ctx.readForm(4096);
             if (!ctx.isSameOriginPost() || form?.get('nonce') !== nonce || !review || !held.current || applying) { ctx.sendStatus(403); return; }
+            if (stalePage()) return;
             applying = true;
             const applied = await review.apply().catch((error: unknown) => ({ ok: false, message: error instanceof Error ? error.message : 'Setup failed.' }));
             sendPage(applied.ok ? 200 : 502, applied.ok
@@ -157,8 +211,13 @@ ${cloud.connectNotesHtml}`);
               sendPage(400, `<p class="eyebrow">Connect ${cloud.cloud}</p><h1>${cloud.cloud} sign-in did not finish</h1><p>${escapeHtml(reason)}</p>${retry}`);
               return;
             }
+            if (exchanging) { ctx.sendStatus(409); return; }
+            if (held.pending?.result !== result) { ctx.sendStatus(409); return; }
+            exchanging = true;
             try {
               const session = await cloud.exchange({ code: ctx.url.searchParams.get('code')!, verifier, redirectUri });
+              if (stalePage()) return;
+              params.accept?.(session);
               held.current = session;
               finished = { status: 'signed_in', session };
               review = params.review ? await params.review(session).catch((error: unknown) => {
@@ -174,6 +233,7 @@ ${cloud.connectNotesHtml}`);
               }
               sendPage(200, renderDoneCard({ title: `Signed in to ${cloud.cloud}`, messageHtml: escapeHtml(cloud.sessionSummary(session)), noteHtml: closeTab }));
             } catch (error) {
+              exchanging = false;
               // The code is single-use; leave the page open so the person can sign in again.
               const message = error instanceof Error ? error.message : `${cloud.cloud} sign-in failed.`;
               process.stderr.write(`${cloud.logName} sign-in token exchange failed: ${message}\n`);
@@ -191,7 +251,11 @@ ${cloud.connectNotesHtml}`);
     }
     const url = `${server.origin}/connect/${nonce}`;
     // Unapproved after sign-in: report the session so the agent can ask in chat instead.
-    setTimeout(() => { if (!finished || (review && !applying)) { void server?.close(); held.pending = undefined; settle(finished ?? { status: 'failed', message: `The ${cloud.cloud} sign-in page expired.` }); } }, 30 * 60 * 1000).unref();
+    setTimeout(() => {
+      if (held.pending?.result === result && (!finished || (review && !applying))) {
+        close(finished ?? { status: 'failed', message: `The ${cloud.cloud} sign-in page expired.` });
+      }
+    }, 30 * 60 * 1000).unref();
     held.pending = { url, result };
     (params.openBrowser ?? openInBrowser)(params.direct ? url.replace('/connect/', '/start/') : url);
   }

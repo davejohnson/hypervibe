@@ -1,3 +1,4 @@
+import { operatorLogin } from '../../lib/operator-login.js';
 import type { GoogleProjectOperator } from '../spec/project-engine-state.js';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -51,7 +52,7 @@ const auditRepo = new AuditRepository();
 const GCP_ADC_SETUP_URL = 'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment';
 const GCP_CLOUD_CLI_INSTALL_URL = 'https://cloud.google.com/sdk/docs/install';
 const GCP_CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
-const SELECTED_GOOGLE_LOGIN = 'Check the file selected by GOOGLE_APPLICATION_CREDENTIALS and renew access for the intended Google account in this session. Then retry the preview.';
+const SELECTED_GOOGLE_LOGIN = 'Check the file selected by GOOGLE_APPLICATION_CREDENTIALS. To choose a personal login for this project instead, open the browser with hv_connections action="login" provider="cloudrun" and the project name. Then retry the preview.';
 
 function hasSelectedGoogleCredentials(): boolean {
   // The Google SDK accepts both spellings on case-sensitive systems.
@@ -244,7 +245,7 @@ export async function runCloudPrepare(params: {
       region: params.region ?? 'us-central1',
       runtimeEmail: resolved.runtimeServiceAccountEmail,
       deployEmail: resolved.deployServiceAccountEmail,
-      token: params.defaultAdminAccessTokenProvider ?? getExistingAdminAccessToken,
+      token: params.defaultAdminAccessTokenProvider ?? (() => operatorLogin('cloudrun')?.googleToken?.(false) ?? getExistingAdminAccessToken()),
       planId: params.gcpSetupPlanId,
       ...(params.requireBrowserApproval && { requireBrowserApproval: true }),
     });
@@ -621,8 +622,11 @@ export async function runCloudPrepare(params: {
   }
 }
 
-async function getExistingAdminAccessToken(): Promise<string> {
-  const auth = new GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
+function adminAuth() {
+  return new GoogleAuth({ scopes: [GCP_CLOUD_PLATFORM_SCOPE] });
+}
+
+async function getExistingAdminAccessToken(auth = adminAuth()): Promise<string> {
   const client = await auth.getClient();
   const result = await client.getAccessToken();
   const token = typeof result === 'string' ? result : result.token;
@@ -630,8 +634,7 @@ async function getExistingAdminAccessToken(): Promise<string> {
   return token;
 }
 
-export function isExpiredGoogleAdcError(error: unknown): boolean {
-  if (hasSelectedGoogleCredentials()) return false;
+function isExpiredGoogleAdcError(error: unknown): boolean {
   const parts: string[] = [];
   if (error instanceof Error) parts.push(error.message);
   else if (typeof error === 'string') parts.push(error);
@@ -649,9 +652,17 @@ export function isExpiredGoogleAdcError(error: unknown): boolean {
 
 /** Ordinary GCP setup offers browser sign-in when existing credentials are unavailable. */
 export async function getDefaultAdminAccessToken(): Promise<string> {
+  const login = operatorLogin('cloudrun');
+  if (login?.googleToken) return login.googleToken(true);
+  const auth = adminAuth();
   try {
-    return await getExistingAdminAccessToken();
+    return await getExistingAdminAccessToken(auth);
   } catch (error) {
+    // Only a known human login can be renewed. An explicitly selected file must name the person.
+    if (login?.renewGoogleUser && auth.jsonContent?.type === 'authorized_user' && isExpiredGoogleAdcError(error)) {
+      const account = 'account' in auth.jsonContent && typeof auth.jsonContent.account === 'string' ? auth.jsonContent.account.trim() : '';
+      if (account || !hasSelectedGoogleCredentials()) return login.renewGoogleUser(account || undefined);
+    }
     if (hasSelectedGoogleCredentials()) {
       throw new Error(`Hypervibe could not use this session’s Google credentials. ${SELECTED_GOOGLE_LOGIN}`);
     }
