@@ -70,6 +70,11 @@ export const CloudRunCredentialsSchema = z.preprocess((input) => {
 }, CloudRunAuthenticationSchema);
 
 export type CloudRunCredentials = z.infer<typeof CloudRunCredentialsSchema>;
+
+export class InvalidCloudRunCredentials extends Error {
+  constructor() { super('The saved Google deployment account is unreadable. Reconnect Cloud Run and retry the preview.'); }
+}
+
 const DEFAULT_CLOUD_RUN_REGION = 'us-central1';
 const CloudRunRegionSchema = z.string().trim().min(1, 'GCP region is required');
 type ConnectedCloudRunCredentials = CloudRunCredentials & { region: string };
@@ -435,7 +440,10 @@ export class CloudRunAdapter implements
     try {
       this.serviceAccountCreds = JSON.parse(this.credentials.credentials);
     } catch {
-      throw new Error('Invalid service account JSON');
+      throw new InvalidCloudRunCredentials();
+    }
+    if (!this.serviceAccountCreds || typeof this.serviceAccountCreds !== 'object' || Array.isArray(this.serviceAccountCreds)) {
+      throw new InvalidCloudRunCredentials();
     }
     const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
     if (impersonation && impersonation.project_id === this.credentials.projectId) {

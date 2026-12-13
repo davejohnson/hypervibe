@@ -228,6 +228,25 @@ it.each([['one', 'two'], ['two', 'one']])('never treats %s as the primary Google
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it.each(['not-json', 'null', '{"client_email":5}',
+  JSON.stringify({ type: 'service_account', project_id: staging, client_email: `deployer@${production}.iam.gserviceaccount.com` }),
+  JSON.stringify({ type: 'service_account', project_id: production, client_email: `bad user@${production}.iam.gserviceaccount.com` }),
+])('blocks runtime setup on an unusable Google deployment identity (%s)', async credentials => {
+  const ctx = createCommandContext();
+  const project = ctx.repos.projects.create(projectInput);
+  connect(repository, production, credentials, `runner@${production}.iam.gserviceaccount.com`);
+  const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+  const spec = projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'site',
+    environments: { site: cloud, rehearsal: cloud } });
+  vi.spyOn(preparation, 'isCloudPreparedForRegion').mockReturnValue(true);
+  const admin = vi.spyOn(prepare, 'getDefaultAdminAccessToken').mockRejectedValue(new Error('Unexpected admin request'));
+  const result = await launchEnvironment(ctx, { project, spec, specRevision: 1, environmentName: 'rehearsal', stopAfter: 'prepare' });
+  expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/deployment account|reconnect/i) });
+  expect(admin).not.toHaveBeenCalled();
+  expect(ctx.repos.environments.findByProjectAndName(project.id, 'rehearsal')).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('does not let a preview branch into the live GitHub deployment account', () => {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create(projectInput);

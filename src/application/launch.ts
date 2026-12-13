@@ -1,6 +1,7 @@
 import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
 import { infrastructurePlanCall } from './command-environment.js';
 import type { SafeNextCall } from './results.js';
+import { InvalidCloudRunCredentials } from '../adapters/providers/gcp/cloudrun.adapter.js';
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
@@ -68,7 +69,7 @@ import {
   matchesEnvironmentDeploymentContractHashForApply,
 } from '../domain/services/deployment-contract.service.js';
 import { generatedContainerDockerfile } from '../domain/services/generated-container.js';
-import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
+import { gcpCredentialsMatchProject, gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import { gcpPreparationProjectId, declaredGcpBootstrapAddons, isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForVertexAi, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
@@ -149,6 +150,7 @@ export async function launchEnvironment(ctx: CommandContext, params: Parameters<
   try {
     return await runLaunch(ctx, params);
   } catch (error) {
+    if (error instanceof InvalidCloudRunCredentials) return { status: 'blocked', message: error.message };
     if (!isNetworkError(error)) throw error;
     // Saved infrastructure applies retain their exact continuation identity below.
     // A failure elsewhere stops the journey without asserting a write's outcome.
@@ -540,6 +542,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const connection = adapter?.engineConnection();
   const needsRuntime = connection && needsGcpRuntime(ctx, params.project, params.spec, params.environmentName, connection.projectId, environment);
 
+  if (needsRuntime && !gcpCredentialsMatchProject(connection, connection.projectId)) {
+    return { status: 'blocked', message: 'Reconnect Cloud Run with a verified deployment account for this Google project before setting up the environment.' };
+  }
+
   // A connected project can host several environments in different regions.
   // Each regional repository belongs to retained project-shared engine state.
   if (!isCloudPreparedForRegion(ctx.repos.projects.findById(params.project.id) ?? params.project, region, environmentProjectId)) {
@@ -552,13 +558,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       access: `Prepare build resources in ${region} using this saved OpenTofu plan. Shared resources in other regions are retained.`, grants: prepared };
   }
 
-  if (connection && needsRuntime) {
+  if (adapter && connection && needsRuntime) {
     const secretScopeBlocker = gcpRuntimeSecretScopeBlocker(params.spec, params.environmentName);
     if (secretScopeBlocker) return { status: 'blocked', message: secretScopeBlocker };
-    const deploy = JSON.parse(connection.credentials).client_email as string | undefined;
-    if (!deploy?.endsWith(`@${connection.projectId}.iam.gserviceaccount.com`)) {
-      return { status: 'blocked', message: 'Google Cloud has no verified deployment account for setting up this environment’s runtime.' };
-    }
+    const deploy = adapter.engineDeploymentIdentity();
     const accountEnvironment = environment ?? ctx.repos.environments.create({ projectId: params.project.id, name: params.environmentName });
     const setup = await prepareGcpEnvironmentRuntime(ctx, params.project, accountEnvironment, environmentSpec, connection.projectId, deploy,
       browserAccessPlan(params, 'gcp-runtime')?.gcpSetupPlanId);
