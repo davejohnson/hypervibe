@@ -1596,7 +1596,9 @@ describe('hv_connections', () => {
     { view: 'requirements' },
     { environment: 'production' },
     { view: 'requirements', provider: 'github', action: 'describe' },
-  ])('rejects an ambiguous requirements or catalog request %j', async args => {
+    { view: 'cloud-accounts', project: 'other-project' },
+    { view: 'cloud-accounts', provider: 'aws', action: 'remove' },
+  ])('rejects an ambiguous connection view request %j', async args => {
     const t = await makeClient();
     try {
       expect(await t.call('hv_connections', args)).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });

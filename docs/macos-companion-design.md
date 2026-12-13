@@ -297,6 +297,15 @@ An exited or nonresponsive runtime ends the refresh with targeted guidance,
 preserves the last successful snapshot as stale, and must never leave the UI in
 an indefinite observing state.
 
+### Cloud accounts on this Mac
+
+Opening **Cloud Accounts** or clicking **Refresh** calls
+`hv_connections view="cloud-accounts"` through the bundled server with a
+temporary data directory and no repository. The three rows show the default
+AWS, Azure and Google Cloud identities available to that process. A missing
+sign-in and a failed lookup have different labels. The result stays in the
+window and says nothing about access to a specific deployment target.
+
 ### Provider connection management
 
 Connections are explicitly project-scoped because each configured project can

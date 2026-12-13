@@ -1812,6 +1812,22 @@
     },
     "hint": "Follow each returned connectionAction with hv_connections. For other missing connections use action=\"describe\" with the provider, project and scope."
   },
+  "cloudAccounts": {
+    "ok": true,
+    "data": {
+      "aws": {
+        "status": "signed_in",
+        "user": "pat (session for Deploy)",
+        "accountId": "123456789012"
+      },
+      "azure": {
+        "status": "not_signed_in"
+      },
+      "gcp": {
+        "status": "unknown"
+      }
+    }
+  },
   "catalog": {
     "ok": true,
     "data": {
