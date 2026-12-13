@@ -1,12 +1,67 @@
 import { describe, expect, it } from 'vitest';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
-import { engineEnvironmentProblems, isEngineManaged } from '../infrastructure-engine-selection.js';
+import { engineEnvironmentProblems, environmentDomainRedirects, isEngineManaged } from '../infrastructure-engine-selection.js';
 
 function specFor(provider: 'cloudrun' | 'aws' | 'azure' | 'railway', engine?: 'opentofu') {
   return projectSpecSchema.parse({ version: 1, project: 'engine-selection', environments: {
     staging: { hosting: { provider, ...(engine ? { engine } : {}) }, services: { web: {} } },
   }, secrets: { API_KEY: { ownership: 'delegated', principal: 'app-owner', environments: ['staging'] } } });
 }
+
+describe('default Cloudflare www redirect', () => {
+  const site = { hosting: { provider: 'cloudrun' }, services: { storefront: {} } };
+  const dns = { provider: 'cloudflare', zone: { name: 'example.co.uk', accountId: 'customer', id: 'zone' } };
+  const root = { domain: dns.zone.name, dns };
+  const route = { from: 'www.example.co.uk', to: 'example.co.uk', statusCode: 301 };
+  function project(choices: Record<string, unknown>, others = {}) {
+    return projectSpecSchema.parse({ version: 1, project: 'shop', environments: { ...others, live: { ...site, ...choices } } });
+  }
+  it.each(['cloudrun', 'azure', 'aws'])('uses the exact public zone on %s without adding a serving hostname', provider => {
+    const spec = project({ hosting: { provider }, domain: 'EXAMPLE.co.uk.', dns });
+    const before = structuredClone(spec);
+    expect(environmentDomainRedirects(spec, 'live')).toEqual([{ ...route, dns }]);
+    expect(spec).toEqual(before);
+  });
+
+  it('follows an additional root across environments without keeping a stale redirect', () => {
+    const spec = project({ domains: [root] }, { destination: site });
+    expect(environmentDomainRedirects(spec, 'live')).toEqual([{ ...route, dns }]);
+    spec.environments.destination.domains = spec.environments.live.domains;
+    delete spec.environments.live.domains;
+    expect(environmentDomainRedirects(spec, 'live')).toEqual([]);
+    expect(environmentDomainRedirects(spec, 'destination')).toEqual([{ ...route, dns }]);
+  });
+
+  it('reuses only the selected zone and connection for a Google frontend', () => {
+    const spec = project({ googleHttpsLoadBalancer: {
+      hostname: root.domain, service: 'storefront', dns: { ...dns, connectionScope: 'shop', policy: { proxy: 'off' },
+        adoptRecords: [{ id: 'manual', type: 'A', name: root.domain, values: ['192.0.2.3'] }] },
+    } });
+    expect(environmentDomainRedirects(spec, 'live')).toEqual([{ ...route, dns: { ...dns, connectionScope: 'shop' } }]);
+  });
+
+  it('leaves explicit lists, www routes, and other environments’ claims alone', () => {
+    const explicit = [{ ...route, to: 'custom.example.org', statusCode: 308 }];
+    for (const domainRedirects of [explicit, []]) {
+      expect(environmentDomainRedirects(project({ ...root, domainRedirects }), 'live')).toEqual(domainRedirects);
+    }
+    expect(environmentDomainRedirects(project({ ...root, domains: [{ domain: route.from }] }), 'live')).toEqual([]);
+    for (const other of [{ domain: route.from }, { domainRedirects: [{ ...route, dns }] }, root]) {
+      expect(environmentDomainRedirects(project(root, { preview: { ...site, ...other } }), 'live')).toEqual([]);
+    }
+  });
+
+  it('skips subdomains, private suffixes, unselected or private zones, and unsupported hosting', () => {
+    for (const choices of [
+      { domain: 'docs.example.co.uk', dns }, { domain: 'www.example.co.uk', dns },
+      { domain: 'customer.github.io', dns: { ...dns, zone: { ...dns.zone, name: 'customer.github.io' } } },
+      { ...root, dns: { ...dns, policy: { exposure: 'private' } } },
+      { ...root, dns: { ...dns, policy: { tls: 'disabled' } } },
+      { ...root, dns: { provider: 'gcp', zone: { name: root.domain, projectId: 'project', id: 'zone' } } },
+      { domain: root.domain }, { ...root, hosting: { provider: 'railway' } },
+    ]) expect(environmentDomainRedirects(project(choices), 'live')).toEqual([]);
+  });
+});
 
 // Contract: the engine is not a setting. Google Cloud, AWS and Azure always use
 // OpenTofu; Railway never does (ARCHITECTURE.md, Provider Scope).
@@ -34,7 +89,7 @@ describe('engine selection', () => {
     environment.email = { enabled: true } as never;
     environment.domainRegistration = { provider: 'cloudflare', register: true };
     environment.services.web!.volume = { mountPath: '/data' } as never;
-    environment.database = { engine: 'postgres', provider: provider === 'cloudrun' ? 'cloudsql' : provider === 'aws' ? 'rds' : 'azure-postgres', resilience: {} } as never;
+    environment.database = { engine: 'postgres', provider: provider === 'cloudrun' ? 'cloudsql' : provider === 'aws' ? 'rds' : 'azure-postgres', resilience: { backups: { retainedBackups: 14, pitrRetentionDays: 7 } } } as never;
     const problems = engineEnvironmentProblems(spec, 'staging').join('\n');
     for (const field of ['backups', 'email', 'domainRegistration', 'filesystem volumes', 'database.resilience']) expect(problems).toContain(field);
   });
@@ -61,5 +116,22 @@ describe('engine selection', () => {
         services: { web: { databaseEnvAliases: { REDIS_URL: 'DATABASE_URL', QUEUE_BACKEND: 'DATABASE_URL', AWS_ACCESS_KEY_ID: 'DATABASE_URL' } } } },
     } });
     expect(engineEnvironmentProblems(spec, 'staging')).toEqual([]);
+  });
+
+  it.each(['cloudrun', 'aws', 'azure'] as const)('allows Cloudflare Email Routing forwarding on %s while still refusing SendGrid email', (provider) => {
+    const spec = specFor(provider);
+    spec.environments.staging.domain = 'app.example.com';
+    spec.environments.staging.email = {
+      enabled: true,
+      forwarding: { aliases: { support: 'owner@example.net' }, catchAll: { action: 'drop' } },
+    };
+    expect(engineEnvironmentProblems(spec, 'staging')).toEqual([]);
+
+    spec.environments.staging.email = {
+      enabled: true,
+      sender: { address: 'hello@app.example.com' },
+      forwarding: { aliases: { support: 'owner@example.net' }, catchAll: { action: 'drop' } },
+    };
+    expect(engineEnvironmentProblems(spec, 'staging').join('\n')).toContain('email');
   });
 });

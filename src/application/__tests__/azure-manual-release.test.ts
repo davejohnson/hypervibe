@@ -1,8 +1,8 @@
 import { declareAppDatabases } from './app-database-default.fixture.js';
 import { retainLocalEngineState, switchedProductionCheckout } from './production-archive.fixture.js';
-import { releaseEngineServices } from '../infrastructure-engine.js';
+import { applyInfrastructureEngine, releaseEngineServices } from '../infrastructure-engine.js';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -121,7 +121,7 @@ function fixture(withJob = false, environmentName = 'testing') {
       ctx.repos.connections.updateStatus(connection.id, 'verified');
     }
   };
-  const plan = async (change: 'create' | 'noop' = 'create') => {
+  const plan = async (change: 'create' | 'noop' = 'create', storage?: 'create' | 'noop') => {
     connect();
     let initialImage: string | undefined;
     vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan: async ({ configuration }: { configuration: { files: Record<string, unknown> } }) => {
@@ -132,7 +132,9 @@ function fixture(withJob = false, environmentName = 'testing') {
         return { id: 'service:' + name, type: change, verified: true, reason: 'Review workload creation.', resource: { kind: 'service', provider: 'azure', name },
           metadata: { engineSegment: { engine: 'opentofu', id: 'opentofu:preview', planDigest: 'd', configurationDigest: 'c', engineVersion: '1', providerVersions: {}, addresses: ['azurerm_container_app.' + name] } } };
       });
-      return { ok: true, blockers: [], actions };
+      const files = storage && configuration.files['storage.tf.json'] ? [{ id: 'storage:images', type: storage, verified: true,
+        resource: { kind: 'storage', name: 'images', provider: 'azure' }, reason: 'Review Blob storage.' }] : [];
+      return { ok: true, blockers: [], actions: [...actions, ...files] };
     } } as never);
     const result = await azure.planAzureInfrastructureEngine(ctx, { project, spec, environmentName, specRevision: 1 });
     return { result, initialImage };
@@ -144,6 +146,37 @@ function fixture(withJob = false, environmentName = 'testing') {
   };
   return { ctx, project, spec, environment, layout, appId, jobId, state, original, build, binding, run, plan, connect };
 }
+
+it.each([true, false])('only retains a legacy Blob region mismatch on an existing container (backups %s)', async automatedBackups => {
+  const f = fixture();
+  f.spec.environments.testing!.storage = { images: { type: 'bucket', provider: 'azureblob', region: 'canadaeast', injectInto: ['web'], ...(automatedBackups && { automatedBackups: true }) } };
+  const issue = expect.stringMatching(/images.*canadaeast.*northeurope/);
+  expect((await f.plan('noop', 'create')).result).toMatchObject({ blocked: [issue] });
+  expect((await f.plan('noop', 'noop')).result).toMatchObject({ warnings: expect.arrayContaining([issue]) });
+});
+
+it('includes setup placement in the saved Azure review for a restricted app', async () => {
+  const f = fixture();
+  f.spec.environments.testing!.hosting.allowedRegions = ['northeurope'];
+  const { result } = await f.plan();
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  const saved = f.ctx.repos.runs.findById(result.planRunId)?.plan;
+  expect(saved).toMatchObject({ warnings: expect.arrayContaining([expect.stringMatching(/Azure setup.*northeurope.*Key Vault/)]) });
+  const report = f.ctx.repos.runs.planReport(result.planRunId)!;
+  expect(readFileSync(report.htmlPath, 'utf8')).toContain('Azure setup is in northeurope');
+});
+
+it('does not apply a saved Azure plan after the default region changes', async () => {
+  const f = fixture();
+  const { result } = await f.plan();
+  if ('blocked' in result) throw new Error(result.blocked.join(' '));
+  const stored = f.ctx.repos.connections.findBestVerifiedMatch('azure', f.project.name)!;
+  const credentials = f.ctx.secretStore.decryptObject<Record<string, unknown>>(stored.credentialsEncrypted);
+  f.ctx.repos.connections.updateCredentials(stored.id, f.ctx.secretStore.encryptObject({ ...credentials, location: 'westus2' }));
+  f.ctx.repos.connections.updateStatus(stored.id, 'verified');
+  expect(await applyInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1,
+    planId: result.planRunId, confirmActions: result.confirmActions })).toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/region.*hv_plan/i) });
+});
 
 it('retires old imported database names only after their plan is applied and keeps them out of later workloads', async () => {
   const f = fixture();
@@ -172,12 +205,12 @@ it('retires old imported database names only after their plan is applied and kee
   const old = await review();
   expect(environment().platformBindings.engine).toEqual({ importedSecrets: ['APP_DB'], pendingImportedSecrets: [] });
   setImports(['APP_DB'], ['OLDER_DB']);
-  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: old.planRunId, confirmActions: old.confirmActions }))
+  expect(await applyInfrastructureEngine(f.ctx, { ...params, planId: old.planRunId, confirmActions: old.confirmActions }))
     .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('target database aliases') });
   const current = await review();
   expect(current.actions).toContainEqual(expect.objectContaining({ id: 'database-alias-imports:retain',
     metadata: expect.objectContaining({ keys: ['APP_DB', 'OLDER_DB'] }) }));
-  const applied = await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: current.planRunId, confirmActions: current.confirmActions });
+  const applied = await applyInfrastructureEngine(f.ctx, { ...params, planId: current.planRunId, confirmActions: current.confirmActions });
   if (applied.kind === 'blocked') throw new Error(applied.reason);
   expect(applied.result.success, applied.result.error).toBe(true);
   expect(environment().platformBindings.engine).toEqual({ importedSecrets: [], pendingImportedSecrets: [], retainedDatabaseAliasImports: ['APP_DB', 'OLDER_DB'] });
@@ -187,6 +220,19 @@ it('retires old imported database names only after their plan is applied and kee
   const final = configurations.find(config => config.resources['azurerm_container_app.web']);
   expect(final).toBeDefined();
   expect(JSON.stringify(final!.files)).not.toMatch(/APP_DB|OLDER_DB|testing--app-db|testing--older-db/);
+});
+
+it.each(['production', 'staging'])('stops when Azure would create the shared server and no environment records a PostgreSQL version (planning %s)', async environmentName => {
+  const f = fixture(false, 'production');
+  f.connect();
+  const spec = await declareAppDatabases(f.ctx, f.project, 'azure');
+  // Planning any environment plans the shared server, so the stop does not depend on which one is selected.
+  delete spec.environments.production!.database;
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], actions: [{ id: 'shared:database', type: 'create', verified: true,
+    resource: { kind: 'database', name: 'shared database server', provider: 'azure' }, reason: 'OpenTofu will create azurerm_postgresql_flexible_server.postgres.' }] }));
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  const result = await azure.planAzureInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 2, environmentName });
+  expect(result).toEqual({ blocked: [expect.stringMatching(/^The new database server for staging needs a PostgreSQL version.*do not ask the user to pick.*Azure's current stable version.*environments\.staging\.database\.version/)] });
 });
 
 it('plans both newly declared databases on one private Flexible Server and retires only the staging tenant', async () => {
@@ -210,6 +256,7 @@ it('plans both newly declared databases on one private Flexible Server and retir
     resource: { name: 'staging database' }, metadata: { host: f.layout.shared.databaseHost },
   });
   expect(removal.actions.find(action => action.id === 'cleanup:leftovers')?.metadata?.sharedRemoved).toBe(false);
+  expect(removal.warnings.join(' ')).toContain(`hv_connections provider="azure" action="remove-project" project="${f.project.name}"`);
   expect(plan.mock.calls.some(([request]) => request.state.partition === 'project-shared')).toBe(false);
 });
 
@@ -283,9 +330,53 @@ it.each([false, true])('rechecks Azure ownership before both plan and apply when
   f.ctx.repos.environments.updatePlatformBindings(sibling.id, { azure: { kind: 'opentofu', databaseLoginAt: '2026-11-20' } });
   expect(await azure.planAzureTeardown(f.ctx, params)).toMatchObject({ blocked: [expect.stringContaining('omitted')] });
   expect(plan).not.toHaveBeenCalled();
-  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }))
+  expect(await applyInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }))
     .toMatchObject({ kind: 'blocked', reason: expect.stringContaining('omitted') });
   expect(apply).not.toHaveBeenCalled();
+});
+
+it('reviews stuck Azure teardown separately, then refreshes the plan so Tofu does not delete the missing subnet', async () => {
+  const f = fixture();
+  f.connect();
+  const { appsEnvironmentId, networkId, label } = f.layout.shared;
+  const subnet = networkId + '/subnets/apps';
+  const tags = { 'managed-by': 'hypervibe', 'hv-shared': label };
+  const present = new Map([
+    [appsEnvironmentId, { provisioningState: 'ScheduledForDelete', vnetConfiguration: { infrastructureSubnetId: subnet } }],
+    [networkId, { provisioningState: 'Succeeded', subnets: [{ id: subnet, properties: {} }] }],
+  ]);
+  const deletes: string[] = [];
+  const fetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (input: string | URL, init?: RequestInit) => {
+    const id = new URL(input).pathname;
+    if (id !== appsEnvironmentId && id !== networkId) return fetch(input, init);
+    if (init?.method === 'DELETE') {
+      deletes.push(id);
+      present.delete(id);
+      return new Response(null, { status: 202 });
+    }
+    return present.has(id) ? Response.json({ id, tags, properties: present.get(id) }) : new Response(null, { status: 404 });
+  });
+  const apply = vi.fn();
+  const plan = vi.fn(async ({ state }: { state: EngineStateIdentity }) => ({ ok: true, blockers: [], actions:
+    state.partition === 'project-shared' && present.size ? [
+      ['shared:apps', 'azurerm_container_app_environment.main'], ['shared:network', 'azurerm_virtual_network.main'], ['shared:network', 'azurerm_subnet.apps'],
+    ].map(([id, address]) => ({ id, reason: 'Remove Azure resource.', resource: { kind: 'service', name: id, provider: 'azure' }, type: 'destroy', verified: true,
+      metadata: { engineSegment: { id: 'shared', engine: 'opentofu', planDigest: 'reviewed', addresses: [address] } } })) : [],
+  }));
+  vi.spyOn(engine, 'openTofuEngine').mockResolvedValue({ plan, apply } as never);
+  const params = { project: f.project, spec: f.spec, environmentName: 'testing', specRevision: 1 };
+  const reviewed = await azure.planAzureTeardown(f.ctx, params);
+  if ('blocked' in reviewed) throw new Error(reviewed.blocked.join(' '));
+  expect(reviewed.actions.map(action => action.id)).toEqual(['shared-repair:stuck-teardown']);
+  expect(deletes).toEqual([]);
+  const applied = await applyInfrastructureEngine(f.ctx, { ...params, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
+  if (applied.kind === 'blocked') throw new Error(applied.reason);
+  expect(applied.result.success, applied.result.error).toBe(true);
+  expect(deletes).toEqual([networkId, appsEnvironmentId]);
+  expect(apply).not.toHaveBeenCalled();
+  const refreshed = await azure.planAzureTeardown(f.ctx, params);
+  expect(refreshed).toMatchObject({ actions: [{ id: 'cleanup:leftovers' }] });
 });
 
 it.each(['app', 'dedicated'] as const)('tears down %s placement while retaining a sibling with the other placement', async (placement) => {
@@ -441,7 +532,7 @@ it.each([true, false])('blocks a failed legacy image for a new workload (retryin
   f.state.mode = 'prior';
   expect(await f.run()).toMatchObject({ status: 'failed' });
   expect(f.build).toHaveBeenCalledTimes(sameCommit ? 0 : 1);
-  expect(await azure.applyAzureInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: before.planRunId, confirmActions: [] }))
+  expect(await applyInfrastructureEngine(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: before.planRunId, confirmActions: [] }))
     .toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/incomplete web release/i) });
   expect(f.binding().verifiedWebReleases).toBeUndefined();
   expect((await f.plan()).result).toMatchObject({ blocked: [expect.stringMatching(/incomplete web release/i)] });

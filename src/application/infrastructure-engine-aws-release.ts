@@ -12,6 +12,7 @@ import {
 import type { EngineReleaseParams } from './cloud-engines.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import type { CommandContext } from './context.js';
 import { appliedReleaseOwner, checkoutRequiresReleaseBindings, packageLocalCommit, runLocalCommitRelease, selectReleaseWorkloads } from './engine-release.js';
 import { awsBinding, awsResourceName, resolveAwsEngineContext } from './infrastructure-engine-aws.js';
@@ -124,7 +125,9 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: Engi
         webImageUri: webImageUri ?? (params.services?.length ? previous.webImageUri : undefined) } });
     },
     releaseWorkload: async ({ name, kind, resource, image }) => {
-      // A private web service is an ordinary ECS service, released like a worker.
+      // A private web service is an ordinary ECS service; cron jobs and queue-triggered workers register task revisions.
+      const queueWorker = isQueueOnDemandWorker(environmentSpec.services[name]!);
+      const taskOnly = kind === 'cron' || queueWorker;
       let result: EngineReleaseResult;
       if (kind === 'web' && (environmentSpec.services[name]!.public ?? true)) {
         const readVerified = boundRelease ? async () => (await inspect(name, target.environmentId)).web : undefined;
@@ -138,13 +141,13 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: Engi
           catch { return { service: name, status: 'unknown', message: 'AWS could not reverify this workload before switching the image.' }; }
         }
         const exact = checked?.exact;
-        const task = exact && kind === 'cron'
-          ? { ...exact, expectedCreatedAt: await awsReleaseCreationTime(target, 'ecs-task', resource).catch(() => undefined) }
+        const task = exact && taskOnly
+          ? { ...exact, ...(queueWorker ? { queueWorker: true } : {}), expectedCreatedAt: await awsReleaseCreationTime(target, 'ecs-task', resource, queueWorker).catch(() => undefined) }
           : exact;
-        result = await releaseTask(target, name, resource, image, kind !== 'cron', task,
+        result = await releaseTask(target, name, resource, image, !taskOnly, task,
           kind === 'web' ? { startCommand: environmentSpec.services[name]!.startCommand } : undefined);
       }
-      if (boundRelease && kind === 'cron' && result.status === 'released') {
+      if (boundRelease && taskOnly && result.status === 'released') {
         const confirmed = await inspect(name, target.environmentId).catch(() => undefined);
         if (!confirmed?.exact || confirmed.exact.taskDefinitionArn !== result.taskDefinitionArn) return {
           ...result, status: 'unknown', message: 'AWS registered the revision but could not confirm the bound schedule targets its cluster and latest revision.',
@@ -164,7 +167,7 @@ export async function releaseAwsEngineServices(ctx: CommandContext, params: Engi
         const services = (current.platformBindings as { services?: Record<string, Record<string, unknown>> }).services ?? {};
         const binding = services[name];
         if (binding) ctx.repos.environments.updatePlatformBindings(current.id, { services: { ...services, [name]: { ...binding,
-          taskDefinitionArn: result.taskDefinitionArn, ...(kind === 'cron' ? { serviceId: result.taskDefinitionArn } : {}) } } });
+          taskDefinitionArn: result.taskDefinitionArn, ...(taskOnly ? { serviceId: result.taskDefinitionArn } : {}) } } });
       }
       return result;
     },
@@ -248,12 +251,14 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
   const familyOf = (name: string) => `${scope}:task-definition/${awsResourceName(context.prefix, name)}`;
   for (const w of candidate.workloads) {
     const bound = bindings?.[w.name];
-    const expected = w.kind === 'cron' ? familyOf(w.name) : awsWebServiceArn(target, awsResourceName(context.prefix, w.name));
-    const type = w.kind === 'cron' ? 'ecs-task' : w.kind === 'web' && services[w.name]!.public !== false ? 'ecs-express' : 'ecs-service';
-    if (!bound || w.resource !== expected || (w.kind === 'cron' ? taskDefinitionIdentity(bound.serviceId)?.familyArn : bound.serviceId) !== expected
+    const queueWorker = isQueueOnDemandWorker(services[w.name]!);
+    const taskOnly = w.kind === 'cron' || queueWorker;
+    const expected = taskOnly ? familyOf(w.name) : awsWebServiceArn(target, awsResourceName(context.prefix, w.name));
+    const type = taskOnly ? 'ecs-task' : w.kind === 'web' && services[w.name]!.public !== false ? 'ecs-express' : 'ecs-service';
+    if (!bound || w.resource !== expected || (taskOnly ? taskDefinitionIdentity(bound.serviceId)?.familyArn : bound.serviceId) !== expected
       || bound.resourceType !== type)
       return { blocked: `The original ECS binding for ${w.name} could not be verified from the selected release.` };
-    const createdAt = await awsReleaseCreationTime(target, type, awsResourceName(context.prefix, w.name)).catch(() => undefined);
+    const createdAt = await awsReleaseCreationTime(target, type, awsResourceName(context.prefix, w.name), queueWorker).catch(() => undefined);
     if (!createdAt || (w.resourceCreatedAt ? createdAt !== w.resourceCreatedAt : !existedBeforeRelease(createdAt, candidate.runStartedAt))) {
       return { blocked: `AWS could not verify the original ${w.name} workload and its target.` };
     }
@@ -265,22 +270,25 @@ export async function prepareAwsRollback(ctx: CommandContext, params: EngineRoll
   return {
     release: async w => {
       const bound = bindings![w.name]!;
+      const queueWorker = isQueueOnDemandWorker(services[w.name]!);
+      const taskOnly = w.kind === 'cron' || queueWorker;
       if (bound.resourceType === 'ecs-express') {
         const result = await releaseWebService(target, w.name, bound.serviceId, w.image, services[w.name]!.healthCheckPath ?? '/', strictHealthCheck(services[w.name]!), undefined, null, undefined, verified.get(w.name)!);
         if (result.status === 'released' && !result.health) return { ...result, status: 'unknown', message: 'AWS did not confirm the restored public endpoint.' };
         return result;
       }
       const definition = await currentAwsReleaseTask(target, clusterArn, awsResourceName(context.prefix, w.name),
-        w.kind === 'cron' ? undefined : w.resource);
+        taskOnly ? undefined : w.resource);
       if (!definition || taskDefinitionIdentity(definition)?.familyArn !== familyOf(w.name))
         return { service: w.name, status: 'unknown', message: 'AWS did not confirm the exact current task family.' };
-      const result = await releaseTask(target, w.name, w.resource, w.image, w.kind !== 'cron', { clusterArn, taskDefinitionArn: definition, expectedCreatedAt: verified.get(w.name)!,
-        ...(w.kind !== 'cron' ? { serviceArn: w.resource } : {}) });
+      const result = await releaseTask(target, w.name, w.resource, w.image, !taskOnly, { clusterArn, taskDefinitionArn: definition, expectedCreatedAt: verified.get(w.name)!,
+        ...(queueWorker ? { queueWorker: true } : {}),
+        ...(!taskOnly ? { serviceArn: w.resource } : {}) });
       if (result.status === 'released' && result.taskDefinitionArn) {
         const latest = ctx.repos.environments.findById(context.environment.id)!;
         const current = latest.platformBindings.services as Record<string, EngineWorkloadBinding>;
         ctx.repos.environments.updatePlatformBindings(latest.id, { services: { ...current, [w.name]: { ...current[w.name],
-          taskDefinitionArn: result.taskDefinitionArn, ...(w.kind === 'cron' ? { serviceId: result.taskDefinitionArn } : {}) } } });
+          taskDefinitionArn: result.taskDefinitionArn, ...(taskOnly ? { serviceId: result.taskDefinitionArn } : {}) } } });
       }
       return result;
     },

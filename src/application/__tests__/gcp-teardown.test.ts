@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { GCP_STORAGE_EMPTY_OPERATION, GCP_TEARDOWN_CLEANUP_OPERATION, emptyGcpBucket, finishGcpTeardown } from '../infrastructure-engine.js';
+import { lastEnvironmentRemovalHint, removeProjectCall } from '../engine-shared.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
@@ -93,7 +94,9 @@ describe('the last Google teardown step', () => {
     const merge = vi.spyOn(SpecStore.prototype, 'merge').mockReturnValue({ source: { kind: 'repo', path: path.join(root, '.hypervibe', 'spec.json') } } as never);
     answers(() => 404);
     try {
-      expect(await run()).toMatchObject({ success: true, message: expect.stringContaining('Hypervibe deleted .github/workflows/hypervibe-release-test.yml') });
+      const done = await run();
+      expect(done).toMatchObject({ success: true, message: expect.stringContaining('Hypervibe deleted .github/workflows/hypervibe-release-test.yml') });
+      expect(done.message).not.toContain('action="remove-project"');
       expect(fs.existsSync(workflow)).toBe(false);
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
     expect(merge).toHaveBeenCalledWith(expect.anything(), { environments: { test: null } });
@@ -134,5 +137,24 @@ describe('the last Google teardown step', () => {
       expect(await run()).toMatchObject({ success: false, status: 'blocked' });
     }
     expect(merge).not.toHaveBeenCalled(); expect(updates).toEqual([]);
+  });
+
+  it('points to remove-project when tearing down the last cloud environment in the spec', async () => {
+    updates.length = 0;
+    const onlySpec = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { test: { hosting: { provider: 'cloudrun' }, services: { web: {} } } } });
+    vi.spyOn(SpecStore.prototype, 'merge').mockReturnValue(undefined as never);
+    answers(() => 404);
+    const done = await finishGcpTeardown(ctx, 'token', { gcpProjectId: 'demo', region: 'us-central1', environment } as never, { project: { id: 'p', name: 'demo' } as never, spec: onlySpec }, 'test', cleanup);
+    expect(done).toMatchObject({
+      success: true,
+      message: expect.stringContaining('hv_connections provider="cloudrun" action="remove-project" project="demo" gcpProjectId="demo" adminAuth="default"'),
+    });
+
+    const awsOnly = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { prod: { hosting: { provider: 'aws' }, services: { web: {} } } } });
+    expect(lastEnvironmentRemovalHint(awsOnly, 'prod', { provider: 'aws', projectName: 'demo', awsAccountId: '123456789012' }))
+      .toContain(removeProjectCall({ provider: 'aws', projectName: 'demo', awsAccountId: '123456789012' }));
+    const azureOnly = projectSpecSchema.parse({ version: 1, project: 'demo', environments: { prod: { hosting: { provider: 'azure' }, services: { web: {} } } } });
+    expect(lastEnvironmentRemovalHint(azureOnly, 'prod', { provider: 'azure', projectName: 'demo' }))
+      .toContain(removeProjectCall({ provider: 'azure', projectName: 'demo' }));
   });
 });

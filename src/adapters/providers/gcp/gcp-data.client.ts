@@ -12,6 +12,17 @@ export async function sqlAdmin(token: string, gcpProjectId: string, path: string
   });
 }
 
+/** The PostgreSQL major versions Cloud SQL accepts now, previews included. Undefined when Google did not say. */
+export async function cloudSqlListedPostgresVersions(token: string): Promise<number[] | undefined> {
+  try {
+    const response = await fetchWithRetry('https://sqladmin.googleapis.com/v1/flags', { headers: { Authorization: `Bearer ${token}` } });
+    if (!response.ok) return undefined;
+    const body = await response.json() as { items?: Array<{ appliesTo?: string[] }> };
+    const majors = new Set((body.items ?? []).flatMap((flag) => flag.appliesTo ?? []).flatMap((version) => /^POSTGRES_([1-9][0-9])$/.exec(version)?.[1] ?? []).map(Number));
+    return majors.size ? [...majors] : undefined;
+  } catch { return undefined; }
+}
+
 export async function waitForSqlOperation(token: string, gcpProjectId: string, operation: { name?: string; status?: string; error?: unknown }): Promise<'done' | 'failed' | 'unknown'> {
   if (operation.status === 'DONE') return operation.error ? 'failed' : 'done';
   if (!operation.name) return 'unknown';
@@ -49,19 +60,20 @@ export function readPubsubTopic(token: string, gcpProjectId: string, topicId: st
 }
 
 const teardownCollections = {
-  jobs: { type: 'google_cloud_scheduler_job', api: 'cloudscheduler' },
-  workflows: { type: 'google_workflows_workflow', api: 'workflows' },
-  subscriptions: { type: 'google_pubsub_subscription', api: 'pubsub' },
+  jobs: { type: 'google_cloud_scheduler_job', api: 'cloudscheduler', version: 'v1' },
+  workflows: { type: 'google_workflows_workflow', api: 'workflows', version: 'v1' },
+  subscriptions: { type: 'google_pubsub_subscription', api: 'pubsub', version: 'v1' },
+  queues: { type: 'google_cloud_tasks_queue', api: 'cloudtasks', version: 'v2' },
 } as const;
 
 function teardownEndpoint(id: string, project: string, region: string) {
   const [collection, name] = id.split('/').slice(-2);
   if (!name || !/^[A-Za-z0-9][A-Za-z0-9._~%+-]*$/.test(name)) return;
-  if (collection !== 'jobs' && collection !== 'workflows' && collection !== 'subscriptions') return;
+  if (collection !== 'jobs' && collection !== 'workflows' && collection !== 'subscriptions' && collection !== 'queues') return;
   const parent = collection === 'subscriptions' ? `projects/${project}` : `projects/${project}/locations/${region}`;
   if (id !== `${parent}/${collection}/${name}`) return;
-  const { type, api } = teardownCollections[collection];
-  return { type, url: `https://${api}.googleapis.com/v1/${parent}/${collection}/${encodeURIComponent(name)}` };
+  const { type, api, version } = teardownCollections[collection];
+  return { type, url: `https://${api}.googleapis.com/${version}/${parent}/${collection}/${encodeURIComponent(name)}` };
 }
 
 /** Keep only provider IDs of these managed resources from the approved destroy, before OpenTofu drops them from state. */
@@ -123,12 +135,17 @@ export function listLogEntries(token: string, body: Record<string, unknown>, quo
   });
 }
 
-/**
- * V4 signed URL for one Cloud Storage object, signed locally with the
- * deployment identity's key. It grants exactly one method on one object and
- * expires; it carries no reusable credential.
- */
-export function signedObjectUrl(params: { clientEmail: string; privateKey: string; bucket: string; object: string; method: 'PUT' | 'GET'; expiresSeconds: number; generation?: string; now?: Date }): string {
+interface SignedObjectUrlInput {
+  clientEmail: string;
+  bucket: string;
+  object: string;
+  method: 'PUT' | 'GET';
+  expiresSeconds: number;
+  generation?: string;
+  now?: Date;
+}
+
+function signedObjectUrlPayload(params: SignedObjectUrlInput): { path: string; query: string; toSign: string } {
   const now = params.now ?? new Date();
   const datetime = now.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
   const date = datetime.slice(0, 8);
@@ -146,7 +163,46 @@ export function signedObjectUrl(params: { clientEmail: string; privateKey: strin
   }).map(([key, value]) => `${encode(key)}=${encode(value)}`).sort().join('&');
   const canonical = [params.method, path, query, 'host:storage.googleapis.com', '', 'host', 'UNSIGNED-PAYLOAD'].join('\n');
   const toSign = ['GOOG4-RSA-SHA256', datetime, scope, crypto.createHash('sha256').update(canonical).digest('hex')].join('\n');
+  return { path, query, toSign };
+}
+
+/**
+ * V4 signed URL for one Cloud Storage object, signed locally with the
+ * deployment identity's key. It grants exactly one method on one object and
+ * expires; it carries no reusable credential.
+ */
+export function signedObjectUrl(params: SignedObjectUrlInput & { privateKey: string }): string {
+  const { path, query, toSign } = signedObjectUrlPayload(params);
   const signature = crypto.createSign('RSA-SHA256').update(toSign).sign(params.privateKey, 'hex');
+  return `https://storage.googleapis.com${path}?${query}&X-Goog-Signature=${signature}`;
+}
+
+/**
+ * V4 signed URL for one Cloud Storage object, signed keyless via Google's IAM
+ * Credentials API (:signBlob) so no static private key is needed.
+ */
+export async function signedObjectUrlWithIam(
+  params: SignedObjectUrlInput & { token: string; fetchImpl?: typeof fetch }
+): Promise<string> {
+  const { path, query, toSign } = signedObjectUrlPayload(params);
+  const read = params.fetchImpl ?? fetchWithRetry;
+  const response = await read(
+    `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(params.clientEmail)}:signBlob`,
+    {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${params.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ payload: Buffer.from(toSign, 'utf8').toString('base64') }),
+    }
+  );
+  if (!response.ok) {
+    throw new Error(`Google IAM signBlob failed with HTTP ${response.status} for ${params.clientEmail}. Ensure iamcredentials.googleapis.com is enabled and the deployment identity has Service Account Token Creator on itself.`);
+  }
+  const body = await response.json().catch(() => null) as { signedBlob?: unknown } | null;
+  if (!body || typeof body.signedBlob !== 'string' || body.signedBlob.length === 0) {
+    throw new Error('Google IAM signBlob did not return a signature.');
+  }
+  const signature = Buffer.from(body.signedBlob, 'base64').toString('hex');
+  if (!signature) throw new Error('Google IAM signBlob returned an empty signature.');
   return `https://storage.googleapis.com${path}?${query}&X-Goog-Signature=${signature}`;
 }
 

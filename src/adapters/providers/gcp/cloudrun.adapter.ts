@@ -1,6 +1,7 @@
 import { googleTokenError } from './google-key-rejection.js';
-import { createCloudRunRegistryCredentialLifecycle } from './cloudrun-registry-credential.js';
 import { readGcpProjectNumber } from './gcp-data.client.js';
+import { googleOperatorToken, parseImpersonationCredential } from './gcp-project-operator.js';
+import { getDefaultAdminAccessToken } from '../../../domain/services/cloud-prepare.execute.js';
 import { z } from 'zod';
 import type {
   IProviderAdapter,
@@ -372,6 +373,8 @@ interface CloudLoggingEntry {
 interface ServiceAccountCredentials {
   client_email: string;
   private_key?: string;
+  auth_mode?: 'impersonation';
+  service_account_unique_id?: string;
 }
 
 export class CloudRunAdapter implements
@@ -381,15 +384,6 @@ export class CloudRunAdapter implements
   IProviderDeploymentsAdapter,
   IProviderEnvironmentVariablesAdapter {
   readonly name = 'cloudrun';
-  readonly registryCredentialLifecycle = createCloudRunRegistryCredentialLifecycle(async (environment, service) => {
-    if (!this.credentials) throw new Error();
-    const binding = parseHostingBindings(environment); const workload = binding.services?.[service];
-    if (binding.provider !== this.name || binding.projectId !== this.credentials.projectId || binding.environmentId !== this.credentials.region || !workload) throw new Error();
-    const id = workload.jobName ?? workload.serviceId;
-    if (!id || !/^[a-z][a-z0-9-]*$/.test(id)) throw new Error();
-    const name = `projects/${this.credentials.projectId}/locations/${this.credentials.region}/${workload.jobName ? 'jobs' : 'services'}/${id}`;
-    return { name, projectId: this.credentials.projectId, environmentId: this.credentials.region, resourceUid: workload.resourceUid };
-  }, () => this.getAccessToken());
 
   readonly capabilities: ProviderCapabilities = {
     supportedBuilders: ['dockerfile'],
@@ -442,6 +436,14 @@ export class CloudRunAdapter implements
       this.serviceAccountCreds = JSON.parse(this.credentials.credentials);
     } catch {
       throw new Error('Invalid service account JSON');
+    }
+    const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
+    if (impersonation && impersonation.project_id === this.credentials.projectId) {
+      this.operatorToken = async (scope) => googleOperatorToken(
+        { deployment: { email: impersonation.client_email, id: impersonation.service_account_unique_id } },
+        await getDefaultAdminAccessToken(),
+        scope
+      );
     }
   }
 
@@ -694,7 +696,9 @@ export class CloudRunAdapter implements
       const resourceType = targetBinding?.resourceType;
       const workloadKind = targetBinding?.workloadKind;
       const scheduledTarget = resourceType === 'scheduledJob' || workloadKind === 'cron';
-      const jobTarget = scheduledTarget || resourceType === 'taskJob';
+      const jobTarget = scheduledTarget
+        || resourceType === 'taskJob'
+        || Boolean(targetBinding?.jobName && !targetBinding.serviceId && !targetBinding.schedulerJobName);
       const serviceTarget = resourceType === 'service'
         || workloadKind === 'web'
         || workloadKind === 'worker';
@@ -732,6 +736,21 @@ export class CloudRunAdapter implements
       if (jobTarget) {
         const jobName = targetBinding?.jobName ?? deploymentId;
         const job = await this.getCloudRunJob(jobName, token);
+        if (!job) {
+          return {
+            status: 'unknown',
+            reason: `Cloud Run job ${jobName} is absent in region ${this.credentials.region}.`,
+          };
+        }
+        const pinnedUid = typeof (targetBinding as { resourceUid?: unknown } | undefined)?.resourceUid === 'string'
+          ? (targetBinding as { resourceUid: string }).resourceUid
+          : undefined;
+        if (pinnedUid && job.uid !== pinnedUid) {
+          return {
+            status: 'unknown',
+            reason: `Cloud Run job ${jobName} does not match its recorded resource identity.`,
+          };
+        }
         const readiness = this.cloudRunJobReadiness(job);
         if (readiness.ready) {
           return { status: 'deployed' };
@@ -739,10 +758,7 @@ export class CloudRunAdapter implements
         if (readiness.error) {
           return { status: 'failed', reason: readiness.error };
         }
-        return {
-          status: 'unknown',
-          reason: `Cloud Run job ${jobName} is absent in region ${this.credentials.region}.`,
-        };
+        return { status: 'deploying' };
       }
 
       const service = await this.getService(deploymentId);

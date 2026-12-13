@@ -305,6 +305,7 @@ describe('CloudRunAdapter.observe', () => {
     expect(cron).toMatchObject({
       externalId: 'gcp-project-cron-schedule',
       workloadKind: 'cron',
+      maintenance: { providerState: { schedulerState: 'ENABLED' } },
       customDomains: [],
       config: {
         startCommand: 'npm run cron',

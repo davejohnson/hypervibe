@@ -143,6 +143,7 @@ describe('connection guidance', () => {
       { key: 'account_settings', type: 'read' },
       { key: 'workers_routes', type: 'edit' },
       { key: 'workers_scripts', type: 'edit' },
+      { key: 'dynamic_redirect', type: 'edit' },
     ];
 
     for (const [kind, value] of Object.entries(CLOUDFLARE_TOKEN_URLS)) {

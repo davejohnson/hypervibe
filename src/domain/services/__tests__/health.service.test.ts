@@ -396,4 +396,53 @@ describe('health.service', () => {
       }],
     });
   });
+
+  it('observes Cloud Run web, workerPoolName, and jobName bindings as healthy', async () => {
+    const project = new ProjectRepository().create({
+      name: 'cloudrun-all-workloads-health',
+      defaultPlatform: 'cloudrun',
+    });
+    const environment = new EnvironmentRepository().create({
+      projectId: project.id,
+      name: 'staging-gcp',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'lspc-staging',
+        environmentId: 'northamerica-northeast2',
+        services: {
+          web: { serviceId: 'web-2de83abc59' },
+          worker: { workerPoolName: 'worker-2de83abc59' },
+          cron: { jobName: 'cron-2de83abc59' },
+        },
+      },
+    });
+    const observedIds: string[] = [];
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({
+      success: true,
+      adapter: {
+        name: 'cloudrun',
+        getDeployStatus: async (_environment: unknown, serviceId: string) => {
+          observedIds.push(serviceId);
+          return { status: 'deployed' };
+        },
+      } as never,
+    });
+
+    const result = await collectProjectDeploymentHealth({
+      project,
+      environments: [environment],
+      desiredServiceNamesByEnvironment: { 'staging-gcp': ['web', 'worker', 'cron'] },
+    });
+
+    expect(observedIds).toEqual(['cron-2de83abc59', 'web-2de83abc59', 'worker-2de83abc59']);
+    expect(result).toMatchObject({
+      state: 'healthy',
+      failures: [],
+      environments: [{
+        environment: 'staging-gcp',
+        provider: 'cloudrun',
+        state: 'healthy',
+      }],
+    });
+  });
 });

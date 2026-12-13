@@ -321,6 +321,16 @@ export async function applyMaintenanceAction(params: {
         return blocked(`Cannot suspend ${serviceName}`, 'An earlier workload suspension stage is no longer provider-verified.');
       }
       const snapshot = snapshots[serviceName]!;
+      // The restore point predates maintenance. A later release on that service
+      // may be stopped only by a plan reviewed for its own deployment identity.
+      const deploymentId = stringField(params.action, 'deploymentId');
+      const environmentId = stringField(params.action, 'providerEnvironmentId');
+      if (deploymentId && (params.environmentSpec.hosting.provider !== 'railway' || !environmentId
+        || observed.environmentId !== environmentId || snapshot.serviceId !== serviceId
+        || (snapshot.environmentId && snapshot.environmentId !== environmentId)
+        || (observed.state === 'running' && observed.deploymentId !== deploymentId))) {
+        return blocked(`Cannot suspend ${serviceName}`, 'The reviewed deployment or environment changed. Preview the current workload again.');
+      }
       environment = saveBinding(params.ctx, environment, {
         ...currentBinding,
         state: 'entering',
@@ -328,7 +338,8 @@ export async function applyMaintenanceAction(params: {
         workloads: snapshots,
         updatedAt: new Date().toISOString(),
       });
-      const receipt = await adapter.suspendMaintenanceWorkload(environment, snapshot);
+      const receipt = await adapter.suspendMaintenanceWorkload(environment,
+        deploymentId ? { ...snapshot, deploymentId, environmentId } : snapshot);
       return receipt.success
         ? { success: true, message: receipt.message, data: receipt.data }
         : blocked(`Failed to suspend ${serviceName}`, receipt.error ?? receipt.message);

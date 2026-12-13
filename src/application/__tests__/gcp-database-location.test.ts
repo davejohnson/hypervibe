@@ -20,6 +20,16 @@ const shared = { instanceName: 'hv-shared-db', gcpProjectId: 'shared-project', d
 
 
 describe('gcpDatabaseLocation', () => {
+  it.each([
+    ['database-credential:postgres', 'secret', { operation: 'gcpDatabaseCredentialEnsure', mode: 'rotate' }],
+    ['shared-database:rotate', 'database', { operation: 'gcpSharedDatabase', step: 'rotate' }],
+  ])('asks for a new review for the retired saved password action %s', (id, kind, metadata) => {
+    const parsed = planRunDocumentSchema.safeParse({ kind: 'hv_plan', scope: 'infrastructure-engine', environmentName: 'staging',
+      specRevision: 1, observedFingerprint: null, warnings: [], engine: { planId: 'old-review', gcpProjectId: 'offline-project' },
+      actions: [{ id, type: 'update', verified: true, reason: 'Previous release', resource: { kind, name: 'postgres', provider: 'gcp' }, metadata }] });
+    expect(parsed.success).toBe(false);
+  });
+
   it('has no location when the binding records no database', () => {
     expect(gcpDatabaseLocation('env-project', undefined)).toBeUndefined();
     expect(gcpDatabaseLocation('env-project', {})).toBeUndefined();
@@ -46,7 +56,7 @@ describe('readers follow the location', () => {
     const actions = await planDatabaseCredential({
       token: 'token', context: { gcpProjectId: 'env-project', region: 'us-central1', environment: environment(database) }, environmentName: 'production',
       database: gcpDatabaseLocation('env-project', { database: database as never })!, databaseSecretId: 'production-database-url',
-      labels: { 'managed-by': 'hypervibe' }, observation: { ready: false, generation: 0 }, desiredGeneration: 1, dependsOn: [], servicesUpdating: false,
+      labels: { 'managed-by': 'hypervibe' }, observation: { ready: false, generation: 0 }, dependsOn: [], servicesUpdating: false,
     }) as PlanAction[];
     return actions[0]!.metadata as unknown as DatabaseCredentialMetadata;
   };
@@ -65,17 +75,17 @@ describe('readers follow the location', () => {
     }));
   });
 
-  it('reviews an opted-in permission change for the exact current login before any requested rotation', async () => {
+  it('reviews an opted-in permission change for the exact current login while preserving its password', async () => {
     const database = { gcpProjectId: 'env-project', instanceName: 'hv-prod-db-a1b2c3', databaseName: 'app' };
     const params = {
       token: 'token', context: { gcpProjectId: 'env-project', region: 'us-central1', environment: environment(database) },
       database, environmentName: 'production', databaseSecretId: 'hv-production-database-url',
-      labels: { 'managed-by': 'hypervibe', 'hv-environment': 'env-1' }, desiredGeneration: 3,
+      labels: { 'managed-by': 'hypervibe', 'hv-environment': 'env-1' },
       observation: { ready: true, generation: 2, login: 'app_b' as const, latestVersion: '7' },
       dependsOn: ['database:postgres'], servicesUpdating: false, workerIamUser: 'worker@env-project.iam',
     };
     const restricted = { ...params, appAccess: 'database-only' as const };
-    expect(await planDatabaseCredential({ ...params, desiredGeneration: 2 })).toEqual([]);
+    expect(await planDatabaseCredential(params)).toEqual([]);
     const actions = await planDatabaseCredential(restricted);
     expect(actions).toMatchObject([{
       id: 'database-access:postgres', type: 'update', requiresConfirm: true, dependsOn: ['database:postgres'],
@@ -95,10 +105,8 @@ describe('readers follow the location', () => {
     expect(retiring).toMatchObject([{ metadata: { mode: 'revoke', login: 'app_a' } }]);
     expect((retiring as PlanAction[])[0]!.metadata).not.toHaveProperty('appAccess');
     const converged = { ...params.observation, appAccess: 'database-only' as const };
-    expect(await planDatabaseCredential({ ...restricted, desiredGeneration: 2, observation: converged })).toEqual([]);
-    expect(await planDatabaseCredential({ ...params, observation: converged })).toMatchObject([{
-      metadata: { mode: 'rotate', login: 'app_a', appAccess: 'database-only', generation: 3, expectedVersion: '7' },
-    }]);
+    expect(await planDatabaseCredential({ ...restricted, observation: converged })).toEqual([]);
+    expect(await planDatabaseCredential({ ...params, observation: converged })).toEqual([]);
     expect(await planDatabaseCredential({ ...restricted, observation: { ready: false, generation: 0 } })).toMatchObject([{
       metadata: { mode: 'initialize', appAccess: 'database-only', setupLogin: true, region: 'us-central1', workerIamUser: params.workerIamUser },
     }]);

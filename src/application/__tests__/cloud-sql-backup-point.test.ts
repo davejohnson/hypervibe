@@ -4,6 +4,8 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { environmentSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
 import { readEngineDatabaseBackupPoint } from '../engine-database-backup-point.js';
+import { engineBackupStatus } from '../engine-backup-status.js';
+import { residencyWarnings } from '../data-residency.js';
 
 const projectId = 'backup-target';
 const region = 'us-central1';
@@ -163,6 +165,26 @@ it('does not attribute a shared server or a different environment to this dedica
   expect(await readEngineDatabaseBackupPoint(f.project, f.destination, f.target)).toBeUndefined();
   expect(await readEngineDatabaseBackupPoint(f.project, f.destination, { ...f.target, database: { ...f.target.database!, placement: 'app' } })).toBeUndefined();
   expect(requests.map(r => r.path)).toEqual([instancePath]);
+});
+
+it.each(['EU', 'US-CENTRAL1', undefined, 'bad/metadata'])('checks automatic backup placement separately from a newer recovery time (%s)', async location => {
+  const run = { instance: instanceName, id: '17', type: 'AUTOMATED', status: 'SUCCESSFUL', location,
+    startTime: '2025-05-30T12:00:00Z', endTime: '2025-05-30T12:05:00Z' };
+  const requests = transport(Response.json({ ...f.instance, createTime: '2024-01-01T00:00:00Z' }),
+    Response.json(recoveryTime), Response.json({ items: [run] }));
+  const target = { ...f.target, hosting: { ...f.target.hosting, allowedRegions: [region] },
+    database: { ...f.target.database!, automatedBackups: true as const } };
+  const status = await engineBackupStatus(f.project, f.destination, target);
+  const endpoint = vi.mocked(fetch).mock.calls.find(([url]) => String(url).includes('/backupRuns'))![0];
+  expect(new URL(String(endpoint)).searchParams.get('fields')).toContain('location');
+  expect(status?.database).toMatchObject({ kind: 'point-in-time', latestRecoveryPoint: '2025-06-01T14:30:22.000Z',
+    latestAutomaticBackup: location === 'EU' ? { location: 'eu', allowed: false } :
+      location === 'US-CENTRAL1' ? { location: region, allowed: true } : { location: 'unknown' } });
+  expect(requests).toHaveLength(3);
+  const warnings = residencyWarnings({ project: 'app', environments: { green: target } }, 'green', f.destination,
+    { backup: status?.database?.latestAutomaticBackup });
+  expect(warnings[0]).toMatch(location === 'EU' ? /backup is in eu, outside us-central1/ :
+    location === 'US-CENTRAL1' ? /backup is in us-central1/ : /backup location is unverified/);
 });
 
 it.each([undefined, '2025-05-30T00:00:00Z'])('reports a later automatic backup of the dedicated instance when the PITR time is %s', async latestRecoveryTime => {

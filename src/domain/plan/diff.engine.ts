@@ -1,6 +1,5 @@
 import { serviceRuntimeEnv } from '../services/runtime-env-policy.js';
 import type { EnvironmentSpec, ProjectRuntimeSpec, ServiceSpec } from '../spec/spec.schema.js';
-import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
 import { createHash } from 'crypto';
 import { normalizeGitSourceRepo } from '../../lib/git-remote.js';
 import { migrationReleaseCommandWarning, withMigrationReleaseCommand } from '../spec/spec-bootstrap.js';
@@ -8,7 +7,6 @@ import type { ObservedState, ObservedService } from '../ports/observe.port.js';
 import { hashEnvValue } from '../ports/observe.port.js';
 import type { PlanAction, PlanFieldDiff, DiffResult, LocalSnapshot } from './plan.types.js';
 import { buildDatabaseAliasEnvVars } from '../services/database-env.js';
-import { databaseSeedGeneration } from '../services/database-seed-generation.js';
 import {
   DOMAIN_ADOPT_OPERATION,
   DOMAIN_DETACH_OPERATION,
@@ -983,15 +981,7 @@ export function diffEnvironment(input: {
     }
   }
 
-  if (localDbBindings && hasPendingDatabaseInitialization(localDbBindings)) {
-    const provider = localDbProvider ?? spec.database?.provider ?? 'unknown';
-    activeDatabaseActionId = spec.database ? `database:${provider}` : undefined;
-    actions.push({ id: `database:${provider}`, type: 'update', resource: {
-      kind: 'database', name: localDb?.type ?? spec.database?.engine ?? 'postgres', provider }, verified: false,
-      reason: 'The exact database initialization attempt has not completed verification',
-      metadata: { blockedReason: 'database_initialization_pending' } });
-    warnings.push('Recover the isolated database initialization before dependent changes; previous deployment success does not prove the new storage is active.');
-  } else if (databaseProvisioningIncomplete) {
+  if (databaseProvisioningIncomplete) {
     const retainedProvider = localDbProvider ?? spec.database?.provider ?? 'unknown';
     const retainedId = `database:${retainedProvider}`;
     activeDatabaseActionId = spec.database ? retainedId : undefined;
@@ -1334,10 +1324,7 @@ export function diffEnvironment(input: {
       const seedRecord = localDbBindings?.seed && typeof localDbBindings.seed === 'object' && !Array.isArray(localDbBindings.seed)
         ? localDbBindings.seed as Record<string, unknown>
         : {};
-      const databaseGeneration = localDb ? databaseSeedGeneration(localDb, local.bindings ?? {}) : undefined;
       const seeded = currentDbProvider === wanted
-        && databaseGeneration !== null
-        && seedRecord.databaseGeneration === databaseGeneration
         && seedRecord.commandHash === commandHash
         && typeof seedRecord.seededAt === 'string';
       const serviceDeps = actions
@@ -1360,8 +1347,6 @@ export function diffEnvironment(input: {
           command: spec.database.seedCommand,
           commandHash,
           mode: 'once',
-          ...(databaseGeneration ? { databaseGeneration } : {}),
-          ...(databaseGeneration === null ? { blockedReason: 'database_initialization_generation_unverified' } : {}),
         },
       });
     }

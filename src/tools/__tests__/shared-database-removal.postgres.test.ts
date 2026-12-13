@@ -28,7 +28,7 @@ import { CommandRegistry } from '../../application/commands.js';
 import { createCommandContext, type CommandContext } from '../../application/context.js';
 import { registerCoreTools } from '../core.tools.js';
 import '../../application/providers.js';
-import { applyGcpInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../../application/infrastructure-engine.js';
+import { applyInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../../application/infrastructure-engine.js';
 
 function postgresBin(): string {
   const candidates = [process.env.HYPERVIBE_TEST_POSTGRES_BIN, '/Applications/Postgres.app/Contents/Versions/16/bin'].filter((entry): entry is string => Boolean(entry));
@@ -105,7 +105,8 @@ async function answer(input: string | URL | Request, init?: RequestInit): Promis
     return json({ secrets: [...google.secrets].filter(([, held]) => held.labels['hv-environment'] === wanted).map(([id]) => ({ name: `projects/${GCP}/secrets/${id}` })) });
   }
   if (url.hostname === 'sqladmin.googleapis.com' && method === 'GET') {
-    if (url.pathname.endsWith('/instances')) return json({ items: google.servers, ...(google.listWarning ? { warnings: [{ code: 'REGION_UNREACHABLE', region: 'europe-west1' }] } : {}) });
+    // Google always reports the version a server runs.
+    if (url.pathname.endsWith('/instances')) return json({ items: google.servers.map((server) => ({ databaseVersion: 'POSTGRES_16', ...server })), ...(google.listWarning ? { warnings: [{ code: 'REGION_UNREACHABLE', region: 'europe-west1' }] } : {}) });
     if (url.pathname.endsWith('/users')) return json({ items: [] });
     return json({}, 404);
   }
@@ -188,7 +189,7 @@ const stopServer = () => {
 };
 
 const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, environments: Object.fromEntries(
-  Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', ...database } } : {}) }])) });
+  Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', version: 16, ...database } } : {}) }])) });
 let revision = 0;
 async function plan(spec: ReturnType<typeof specFor>, environmentName: string, teardown = false) {
   const params = { project, spec, specRevision: ++revision, environmentName };
@@ -201,7 +202,7 @@ async function plan(spec: ReturnType<typeof specFor>, environmentName: string, t
   return { ...planned, spec, saved: saved as { actions: PlanAction[] } };
 }
 async function apply(planned: Awaited<ReturnType<typeof plan>>, confirmActions = planned.confirmActions) {
-  const applied = await applyGcpInfrastructureEngine(ctx, { project, spec: planned.spec, specRevision: revision, planId: planned.planRunId, confirmActions });
+  const applied = await applyInfrastructureEngine(ctx, { project, spec: planned.spec, specRevision: revision, planId: planned.planRunId, confirmActions });
   if (applied.kind !== 'executed') throw new Error(`not executed: ${applied.reason}`);
   return applied.result;
 }
@@ -213,8 +214,8 @@ beforeAll(async () => {
   const data = path.join(directory, 'data');
   local.socket = path.join(directory, 'socket');
   mkdirSync(local.socket);
-  execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { stdio: 'pipe' });
-  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${local.socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\n`);
+  execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale', '--no-sync'], { stdio: 'pipe' });
+  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${local.socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n`);
   writeFileSync(path.join(data, 'pg_hba.conf'), 'local all boot trust\nlocal all all scram-sha-256\n');
   execFileSync(`${bin}/pg_ctl`, ['-D', data, '-l', path.join(directory, 'postgres.log'), '-w', 'start'], { stdio: 'pipe' });
   local.boot = new pg.Client({ host: local.socket, user: 'boot', database: 'postgres' });
@@ -325,7 +326,7 @@ describe.runIf(major >= 15)('removing the app\'s shared database server with hv_
   });
 
   it('is its own scope and intent, and takes nothing else', async () => {
-    for (const input of [{ scope: 'shared-database' }, { intent: 'remove' }, { scope: 'credentials', intent: 'remove' }, { scope: 'shared-database', intent: 'rotate' }]) {
+    for (const input of [{ scope: 'shared-database' }, { intent: 'remove' }, { scope: 'full', intent: 'remove' }]) {
       const result = await registry.execute('hv_plan', { project: NAME, ...input }) as { ok: boolean; error?: { message?: string } };
       expect(result.ok).toBe(false);
       expect(result.error?.message).toMatch(/scope="shared-database" together with intent="remove"/);

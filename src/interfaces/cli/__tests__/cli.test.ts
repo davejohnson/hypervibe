@@ -111,9 +111,15 @@ describe('Hypervibe CLI', () => {
         const code = await runWithWorkspaceDirectories([root], () => runCli(['diagram', '--env', 'preview'], { io: output.io }));
         expect(code, output.stderr()).toBe(0);
         expect(output.stdout()).toContain('sample / preview / ' + title);
-        expect(output.stdout()).toContain('shop.example.com --> site');
-        expect(output.stdout()).toContain('site (web service)\n  |-- preview PostgreSQL database (app-shared server)\n  \\-- Bucket uploads');
-        expect(output.stdout()).toContain('batch (worker)\n  \\-- preview PostgreSQL database (app-shared server)');
+        expect(output.stdout()).toContain('shop.example.com');
+        expect(output.stdout()).toContain('→ site');
+        expect(output.stdout()).toContain('site');
+        expect(output.stdout()).toContain('batch');
+        expect(output.stdout()).toContain('postgres');
+        expect(output.stdout()).toContain('app-shared server');
+        expect(output.stdout()).toContain('uploads');
+        expect(output.stdout()).toContain('← site, batch');
+        expect(output.stdout()).toContain('← site');
         expect(output.stdout()).not.toMatch(/never-print-this|unrelated/);
         expect(existsSync(path.join(root, 'unused'))).toBe(false);
         expect(await runWithWorkspaceDirectories([root], () => runCli(['diagram', '--env', 'missing'], { io: output.io }))).toBe(1);

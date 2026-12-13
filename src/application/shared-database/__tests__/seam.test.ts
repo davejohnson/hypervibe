@@ -162,9 +162,16 @@ describe('what the spec alone shows is refused where specs are checked', () => {
     expect(sharedDatabaseSpecProblems(spec({ deletionProtection: false }), 'production')).toEqual([]);
   });
 
+  it('accepts a newer version for the shared server: it means "at least this", so environments may name different ones', () => {
+    expect(sharedDatabaseSpecProblems(spec({ version: 18 }), 'production')).toEqual([]);
+    const mixed = spec({ version: 18 });
+    mixed.environments.staging!.database!.version = 16;
+    expect(sharedDatabaseSpecProblems(mixed, 'production')).toEqual([]);
+  });
+
   it.each([
     ['size', { size: 'medium' }, {}, /database\.size cannot be set/],
-    ['version', { version: 17 }, {}, /database\.version cannot be set/],
+    ['a version the shared server cannot run', { version: 14 }, {}, /database\.version cannot be set to 14.*needs PostgreSQL 15 or later/],
     ['deletion protection turned on', { deletionProtection: true }, {}, /deletionProtection cannot be turned on.*always asks for confirmation/],
     ['an on-demand worker', {}, { services: { web: {}, jobs: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } } } }, /on-demand worker that counts pending work/],
     ['a declared data migration into it', {}, { dataMigration: { id: 'copy-1', fromEnvironment: 'staging', include: { database: true } } }, /dataMigration is not available yet for production/],

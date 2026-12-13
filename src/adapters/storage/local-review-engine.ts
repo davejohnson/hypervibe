@@ -17,8 +17,12 @@ export function matchingReviewEngineFiles(directory: string, planId: string, seg
 
 export function matchingRunEngineFiles(root: string, projectId: string, plan: Record<string,unknown>): boolean {
   const engine = reviewRecord(plan.engine);
+  const dns = reviewRecord(plan.dns);
+  const dnsDescriptors = Array.isArray(dns.entries)
+    ? dns.entries.map(entry => reviewRecord(reviewRecord(entry).descriptor))
+    : [reviewRecord(dns.descriptor)];
   const records = [engine,reviewRecord(engine.build),reviewRecord(engine.shared),reviewRecord(engine.imageRepository),
-    reviewRecord(reviewRecord(plan.dns).descriptor)];
+    ...dnsDescriptors];
   const verified = new Map<string, string>();
   for (const action of Array.isArray(plan.actions) ? plan.actions : []) {
     const source = reviewRecord(reviewRecord(action).metadata).engineSegment;
@@ -32,7 +36,7 @@ export function matchingRunEngineFiles(root: string, projectId: string, plan: Re
     if (typeof planId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(planId) || state.projectId !== projectId
       || !['environment','project-shared'].includes(String(state.partition))
       || !components.every((part): part is string => typeof part === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(part))) return false;
-    const signature = JSON.stringify([segment.planDigest,segment.configurationDigest,segment.engineVersion]);
+    const signature = JSON.stringify([segment.planDigest,segment.configurationDigest,segment.engineVersion,segment.projectStateDigest ?? null]);
     if (verified.has(segment.id)) {
       if (verified.get(segment.id) !== signature) return false;
       continue;

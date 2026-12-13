@@ -1,16 +1,7 @@
-import { isDatabasePasswordAction, DATABASE_PASSWORD_OPERATIONS } from './database-password-plan.contract.js';
-import { isServiceInstanceAction } from '../services/service-instance.service.js';
-import { isRepositoryVariableAction } from '../services/repository-variables.service.js';
 import { migrationVersionActionSchema } from './migration-version.contract.js';
-import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
-import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
-import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
-import { databaseCredentialAliasesActionSchema, DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
 import { scheduleActivationActionMetadataSchema } from '../services/schedule-activation.service.js';
 import { INBOUND_SIGNING_KEY_OPERATION } from '../services/email-inbound-signing.service.js';
-import { databaseCheckpointIdentitySchema } from '../services/database-checkpoint.js';
-import { backupPolicyActionId, backupPolicyActionMetadataSchema, DAILY_BACKUP_OPERATION } from '../services/backup-policy-plan.service.js';
-import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
+import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
 import { EMAIL_SIGNING_OPERATIONS } from '../services/email-signing.service.js';
@@ -28,8 +19,11 @@ import { isGitHubCollaborationAction } from '../services/repo-collaboration.serv
 import {
   isGitHubInfrastructureAction,
   isGitHubDelegatedSecretAction,
+  isGitHubFederatedVariableAction,
   GITHUB_DELEGATED_SECRET_DESTROY_OPERATION,
   GITHUB_DELEGATED_SECRET_OPERATION,
+  GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+  GITHUB_FEDERATED_VARIABLE_OPERATION,
   isGitHubNativeSettingAction,
 } from '../services/github-infrastructure.service.js';
 import { IOS_OPERATIONS, isIosAction } from '../services/appstore-plan.service.js';
@@ -74,15 +68,8 @@ import {
 } from '../services/maintenance-plan.service.js';
 
 export type PlanMutationCapability =
-  | 'database.bootstrap'
   | 'database.source-version'
-  | 'database.fresh-initialization'
-  | 'credential.lifecycle.update'
-  | 'database.credential-aliases.repair'
   | 'database.scope.bind'
-  | 'database.provision.recover'
-  | 'database.provision.candidate.bind'
-  | 'backup-policy.configure'
   | 'api.policy.accept'
   | 'hosting.volume.mutate'
   | 'hosting.environment.ensure'
@@ -91,10 +78,10 @@ export type PlanMutationCapability =
   | 'github.ci.rollback'
   | 'github.ci.release'
   | 'github.applied-spec-hash.sync'
-  | 'ci.repository-variable.sync'
   | 'github.collaboration.sync'
   | 'github.infrastructure.sync'
   | 'github.delegated-secret.sync'
+  | 'github.federated-variable.sync'
   | 'github.setting.sync'
   | 'appstore.mutate'
   | 'queue.mutate'
@@ -112,7 +99,6 @@ export type PlanMutationCapability =
   | 'cache.retained.destroy'
   | 'database.provision'
   | 'database.availability.configure'
-  | 'database.checkpoint.create'
   | 'database.backup-policy.configure'
   | 'database.replica.provision'
   | 'database.replica.destroy'
@@ -144,7 +130,6 @@ export type PlanMutationCapability =
   | 'hosting.project.ensure'
   | 'hosting.schedule.activate'
   | 'hosting.service.converge'
-  | 'hosting.service-instance.create'
   | 'hosting.service.rollback';
 
 export interface PlanActionAuthority {
@@ -244,15 +229,6 @@ function hasServiceDeleteTarget(action: PlanAction): boolean {
   if (!metadataString(action, 'externalId') || !providerScope?.projectId) return false;
   return scope === 'project'
     || (scope === 'environment' && Boolean(providerScope.environmentId));
-}
-
-function githubInfrastructureIncludesRestoreDrill(action: PlanAction): boolean {
-  const files = action.metadata?.desiredFiles;
-  return Array.isArray(files) && files.some((file) => {
-    if (!file || typeof file !== 'object' || Array.isArray(file)) return false;
-    const path = (file as Record<string, unknown>).path;
-    return typeof path === 'string' && path.includes('restore-drill');
-  });
 }
 
 function metadataBoolean(action: PlanAction, key: string): boolean | undefined {
@@ -430,47 +406,13 @@ export function resolvePlanActionAuthority(
   action: PlanAction
 ): PlanActionAuthority | null {
   if (action.type === 'noop') return null;
-  if (isRepositoryVariableAction(action)) return authority(action, 'ci.repository-variable.sync');
   if (migrationVersionActionSchema.safeParse(action).success) return authority(action, 'database.source-version');
-  if (isDatabaseBootstrapAction(action)) return authority(action, 'database.bootstrap');
-  if (DATABASE_PASSWORD_OPERATIONS.includes(action.metadata?.operation as typeof DATABASE_PASSWORD_OPERATIONS[number])) return isDatabasePasswordAction(action) ? authority(action, 'credential.lifecycle.update') : null;
-  if (action.metadata?.operation === CREDENTIAL_OPERATION) return isCredentialAction(action) ? authority(action, 'credential.lifecycle.update') : null;
   if (!action.id.trim() || !action.resource.name.trim() || !action.resource.provider.trim()) {
     return null;
   }
 
-  if (action.metadata?.operation === DATABASE_CREDENTIAL_ALIASES_OPERATION) {
-    return databaseCredentialAliasesActionSchema.safeParse(action).success
-      ? authority(action, 'database.credential-aliases.repair') : null;
-  }
-
   if (action.metadata?.operation === DATABASE_SCOPE_BIND_OPERATION) {
     return isDatabaseScopeBindingAction(action) ? authority(action, 'database.scope.bind') : null;
-  }
-  if (action.metadata?.operation === DATABASE_PROVISION_RECOVERY_OPERATION) {
-    return isDatabaseProvisionRecoveryAction(action) ? authority(action, 'database.provision.recover') : null;
-  }
-  if (action.metadata?.operation === DATABASE_PROVISION_CANDIDATE_OPERATION) {
-    return isDatabaseProvisionRecoveryAction(action) ? authority(action, 'database.provision.candidate.bind') : null;
-  }
-  if (action.metadata?.operation === DATABASE_FRESH_INITIALIZATION_OPERATION) {
-    return isDatabaseInitializationAction(action) ? authority(action, 'database.fresh-initialization') : null;
-  }
-
-  if (action.metadata?.operation === DAILY_BACKUP_OPERATION) {
-    const parsed = backupPolicyActionMetadataSchema.safeParse(action.metadata);
-    if (!parsed.success) return null;
-    const { item, source } = parsed.data;
-    const capability = providerRegistry.getMetadata(action.resource.provider)?.lifecycle?.dailyBackups;
-    if (action.type !== 'update' || !action.verified || action.requiresConfirm !== true
-      || action.billable !== true || action.dataBearing !== true
-      || action.id !== backupPolicyActionId(item.resource)
-      || item.resource.kind !== action.resource.kind || item.resource.name !== action.resource.name
-      || item.resource.provider !== action.resource.provider || source.provider !== action.resource.provider
-      || item.target.kind !== item.resource.kind || !capability?.[item.resource.kind]
-      || (item.target.kind === 'database' ? item.target.componentId !== item.resource.componentId
-        : item.target.name !== item.resource.name)) return null;
-    return authority(action, 'backup-policy.configure');
   }
 
   if (
@@ -590,15 +532,9 @@ export function resolvePlanActionAuthority(
   }
   if (
     isGitHubInfrastructureAction(action)
-    && (action.metadata?.backupWorkflowPublicationRequired !== true || action.requiresConfirm === true
-      && (action.billable === true || Array.isArray(action.metadata?.desiredFiles) && action.metadata.desiredFiles.length === 0))
     && exactResource(action, 'repo', 'github')
     && action.type === 'update'
     && action.resource.name === metadataString(action, 'repository')
-    && (
-      !githubInfrastructureIncludesRestoreDrill(action)
-      || action.billable === true
-    )
   ) {
     return authority(action, 'github.infrastructure.sync');
   }
@@ -608,11 +544,23 @@ export function resolvePlanActionAuthority(
     && (
       (action.metadata?.operation === GITHUB_DELEGATED_SECRET_OPERATION && action.type === 'update')
       || (action.metadata?.operation === GITHUB_DELEGATED_SECRET_DESTROY_OPERATION && action.type === 'destroy')
+      || (action.metadata?.operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION && action.type === 'destroy')
     )
     && metadataString(action, 'repository')
     && metadataString(action, 'targetScope')
   ) {
     return authority(action, 'github.delegated-secret.sync');
+  }
+  if (
+    isGitHubFederatedVariableAction(action)
+    && exactResource(action, 'ci', 'github')
+    && action.metadata?.operation === GITHUB_FEDERATED_VARIABLE_OPERATION
+    && action.type === 'update'
+    && metadataString(action, 'repository')
+    && metadataString(action, 'targetScope')
+    && metadataString(action, 'slotKey')
+  ) {
+    return authority(action, 'github.federated-variable.sync');
   }
   if (
     isGitHubNativeSettingAction(action)
@@ -901,18 +849,6 @@ export function resolvePlanActionAuthority(
   }
   if (exactResource(action, 'database')) {
     if (isDatabaseResilienceAction(action) && metadataString(action, 'primaryExternalId')) {
-      const checkpointSource = databaseCheckpointIdentitySchema.safeParse(action.metadata?.source);
-      if (action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.checkpointCreate
-        && ['create', 'update'].includes(action.type) && action.requiresConfirm === true
-        && action.billable === true && action.dataBearing === true
-        && metadataString(action, 'checkpointId')
-        && action.id === `database:${action.resource.provider}:checkpoint:${metadataString(action, 'checkpointId')}`
-        && checkpointSource.success
-        && checkpointSource.data.provider === action.resource.provider
-        && checkpointSource.data.primaryExternalId === metadataString(action, 'primaryExternalId')) {
-        return authority(action, 'database.checkpoint.create');
-      }
-
       if (
         action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.availabilityConfigure
         && action.type === 'update'
@@ -1156,7 +1092,6 @@ export function resolvePlanActionAuthority(
   ) {
     return authority(action, 'hosting.service.converge');
   }
-  if (isServiceInstanceAction(action)) return authority(action, 'hosting.service-instance.create');
   if (
     exactResource(action, 'service')
     && action.type === 'update'

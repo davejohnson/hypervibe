@@ -1,35 +1,26 @@
-import { applyTestInbound } from './test-inbound-email.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
+import { infrastructurePlanCall } from './command-environment.js';
+import { continueWith, type SafeNextCall } from './results.js';
 import { repositoryOwnershipIssue, repositoryEnvironment } from '../domain/spec/repository-environment.js';
 import { billingReadAction } from '../domain/plan/billing-read.contract.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { isDeepStrictEqual } from 'node:util';
-import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
-import { applyCredentialLifecycle, pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
-import { applyServiceInstanceAction } from '../domain/services/service-instance.service.js';
-import { applyRepositoryVariable, isRepositoryVariableAction, pendingRepositoryVariableEnvironment, repositoryVariablesEnvironment } from '../domain/services/repository-variables.service.js';
-import { applyDatabaseCredentialAliases, verifyDatabaseCredentialAliases } from '../domain/services/database-credential-aliases.service.js';
-import { applyDatabaseFreshInitialization } from '../domain/services/database-fresh-initialization.service.js';
-import { hasPendingDatabaseInitialization } from '../domain/plan/database-initialization.contract.js';
-import { databaseSeedGeneration } from '../domain/services/database-seed-generation.js';
 import { migrationVersionActionSchema } from '../domain/plan/migration-version.contract.js';
 import { applyMigrationSourceVersion } from './migration-version-inspection.js';
-import { databaseBootstrapActionSchema, hasPendingDatabaseBootstrap, matchesDatabaseBootstrapObservationOrCleanup } from '../domain/plan/database-bootstrap.contract.js';
-import { applyDatabaseBootstrap } from '../domain/services/database-bootstrap.service.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
+import { matchesGitHubAppliedHash } from '../domain/services/deployment-contract.service.js';
 import { applyDatabaseScopeBinding } from './apply-database-scope-binding.js';
 import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/plan/plan.service.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { isScopedSecretAction, scopedSecretObservation } from '../domain/plan/scoped-secrets.js';
 import { deploymentPrerequisitePhase, isManagedCiCredentialAction } from '../domain/plan/plan-stage.js';
-import { compileManagedBackupFiles } from '../domain/services/managed-backup-workflows.service.js';
-import { withBackupStorageDefaults } from '../domain/services/backup-strategy.service.js';
 import { environmentResourceName } from '../domain/services/resource-names.js';
 import {
   ConvergeExecutor,
   fingerprintObservedState,
+  verifiedHostingDns,
   type ActionExecutionContext,
   type ActionResult,
   type ConvergeResult,
@@ -50,7 +41,7 @@ import { cloudEngineFor } from './cloud-engines.js';
 import { anyBucketBackupDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import { applyDnsPlan } from './dns-hosting.js';
 import { applyDomainHandoff } from './domain-handoff.js';
-import { publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
+import { needsMovedDomainSync, publishMovedDomainRecord, syncMovedDomainRecord } from './moved-domain-record.js';
 import { handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { getDnsBindingIdentity, hasOwnedDnsRecords } from './dns-engine.js';
@@ -91,6 +82,8 @@ import {
 import {
   applyGitHubInfrastructure,
   applyGitHubDelegatedSecret,
+  applyGitHubFederatedVariables,
+  isGitHubFederatedVariableAction,
   applyGitHubNativeSetting,
   resolveGitHubInfrastructureRepository,
   shouldPlanGitHubDelegatedSecrets,
@@ -170,7 +163,6 @@ import {
   resolvePlanActionAuthority,
 } from '../domain/plan/action-authority.js';
 import { applyDatabaseResilienceAction } from './apply-database-resilience.js';
-import { applyBackupPolicyAction } from './apply-backup-policy.js';
 import { applyDataMigrationAction } from './apply-data-migration.js';
 import { applyMaintenanceAction } from './apply-maintenance.js';
 import { bindingIdentityFingerprint } from '../domain/services/binding-identity.js';
@@ -504,10 +496,14 @@ export function connectionRecoveryDetails(
 
 export function planBlockRecovery(
   blocked: PlanBlock[],
-  options: { project?: string; gitRemoteUrl?: string; connectionAfter: string; connectionNext: string[] }
+  options: { project?: string; gitRemoteUrl?: string; connectionAfter: string; connectionNext: string[]; nextCall?: SafeNextCall }
 ) {
   const { connections, prerequisites } = classifyPlanBlocks(blocked);
   const reasons = prerequisites.map(block => block.reason).filter(Boolean).join(' ');
+  if (options.nextCall && !connections.length) {
+    const { details, next = [], agentInstruction } = continueWith(options.nextCall);
+    return { code: 'VALIDATION' as const, message: reasons, hint: '', agentInstruction, next, details: { blocked, ...details } };
+  }
   const prerequisiteHint = prerequisites.length
     ? `Prerequisites are incomplete. ${reasons} Resolve the reported gaps, then run hv_plan to review a fresh plan before applying or deploying.`
     : '';
@@ -689,7 +685,7 @@ export type PlanApplyOutcome =
   | { kind: 'plan_not_found'; error: string }
   | { kind: 'env_missing'; envName: string }
   | { kind: 'input_required'; envName: string; requirements: DelegatedSecretInputRequirement[] }
-  | { kind: 'blocked'; applyBlocked: ConnectionBlock[]; reviewPlanId?: string }
+  | { kind: 'blocked'; applyBlocked: ConnectionBlock[]; reviewPlanId?: string; nextCall?: SafeNextCall }
   | {
     kind: 'executed';
     envName: string;
@@ -739,6 +735,7 @@ async function executeRepositoryPlanApply(
     if (
       action.resource.name !== actionRepository
       && authority.capability !== 'github.delegated-secret.sync'
+      && authority.capability !== 'github.federated-variable.sync'
     ) {
       return blockedActionIdentity(
         action,
@@ -770,6 +767,19 @@ async function executeRepositoryPlanApply(
           environmentName: params.envName,
           action,
           value: params.delegatedSecretValues?.[action.resource.name],
+        });
+      case 'github.federated-variable.sync':
+        if (stringField(asRecord(action.metadata), 'repository') !== expectedRepository) {
+          return blockedActionIdentity(
+            action,
+            `The reviewed variable destination must be ${expectedRepository ?? 'a configured GitHub repository'}.`
+          );
+        }
+        return applyGitHubFederatedVariables({
+          project: projectForApply,
+          spec: params.spec,
+          environmentName: params.envName,
+          action,
         });
       default:
         return {
@@ -817,9 +827,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
 
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(planId);
-  // Validate only the plan's environment; credential plans span environments.
-  const validationEnvironment = 'error' in loaded || (loaded.document.scope ?? 'full') === 'credentials'
-    ? undefined : loaded.document.environmentName;
+  // Validate only the plan's environment.
+  const validationEnvironment = 'error' in loaded ? undefined : loaded.document.environmentName;
   const providerValidation = firstProviderSpecValidationFailure(spec, validationEnvironment);
   const invalidSpec = providerValidation ? { kind: 'invalid_spec' as const, message: providerValidation.message,
     hint: providerValidation.hint, details: providerValidation.details } : undefined;
@@ -839,7 +848,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
     action.type !== 'noop' && resolvePlanActionAuthority(action)?.capability === 'github.infrastructure.sync');
   if (githubPublication && loaded.document.actions.some(action =>
     action.type !== 'noop'
-    && resolvePlanActionAuthority(action)?.capability === 'github.delegated-secret.sync'
+    && ['github.delegated-secret.sync', 'github.federated-variable.sync']
+      .includes(resolvePlanActionAuthority(action)?.capability ?? '')
     && !action.dependsOn?.includes(githubPublication.id))) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'github',
       reason: 'This plan must publish and verify the reviewed GitHub workflows before changing their keys. Run hv_plan again.' }] };
@@ -850,12 +860,24 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
+  // Only an isolated hosting DNS plan can defer the settings decision to the
+  // executor. Synchronizing a moved domain could write before execution.
+  const isolatedHostingDns = verifiedHostingDns(loaded.document) && !needsMovedDomainSync(
+    { project, spec, environmentName: envName }, ctx.repos.environments.findByProjectAndName(project.id, envName));
+  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision && !isolatedHostingDns) {
+    return invalidSpec ?? {
+      kind: 'executed', envName, actionScopedWarnings: [],
+      result: { success: false, error: 'The app spec changed after this plan was reviewed. Re-run hv_plan.', receipts: [] },
+    };
+  }
   const repositoryChanges = loaded.document.actions.some(action => action.type !== 'noop' && !action.metadata?.backupEnvironment && !isGitHubCollaborationAction(action)
-    && (action.resource.kind === 'repo' || action.resource.kind === 'secret' && action.resource.provider === 'github' || isRepositoryVariableAction(action)));
+    && (action.resource.kind === 'repo'
+      || action.resource.kind === 'secret' && action.resource.provider === 'github'
+      || isGitHubFederatedVariableAction(action)));
   if (repositoryChanges) {
     const canonical = repositoryEnvironment(spec);
-    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), planScope === 'credentials' ? canonical : envName);
-    if (issue || planScope !== 'credentials' && envName !== canonical) {
+    const issue = repositoryOwnershipIssue(spec, ctx.repos.environments.findByProjectId(project.id), envName);
+    if (issue || envName !== canonical) {
       return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
         reason: issue ?? 'This plan targets a different repository owner. Review the repository settings and plan again.' }] };
     }
@@ -868,6 +890,30 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const result = await applyRecaptcha(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
+  if (planScope === 'turnstile' || planScope === 'turnstile-install') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-turnstile',
+      reason: 'Use hv_apply to apply the exact Cloudflare Turnstile review.' }] };
+    const { applyTurnstile } = await import('./turnstile.js');
+    const result = await applyTurnstile(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  if (planScope === 'email-routing') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-email-routing',
+      reason: 'Use hv_apply to apply the exact Cloudflare Email Routing review.' }] };
+    const { applyEmailRouting } = await import('./email-routing.js');
+    const result = await applyEmailRouting(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
+  if (planScope === 'domain-redirects') {
+    if (invalidSpec) return invalidSpec;
+    if (params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudflare-domain-redirects',
+      reason: 'Use hv_apply to apply the exact Cloudflare hostname redirect review.' }] };
+    const { applyDomainRedirects } = await import('./domain-redirects.js');
+    const result = await applyDomainRedirects(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName }, planId, params.confirmActions);
+    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
+  }
   if (planScope === 'spend') {
     const action = billingReadAction.safeParse(loaded.document.actions[0]);
     const cloud = cloudEngineFor(spec, envName);
@@ -875,22 +921,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
       || envName !== action.data.resource.name) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: cloud?.id ?? 'cloud', reason: 'The billing query does not belong to this project and environment.' }] };
     return cloud.applySpend(ctx, { project, spec, specRevision: params.specRevision, environmentName: envName, planId, confirmActions: params.confirmActions ?? [] }, action.data.metadata);
   }
-  if (planScope === 'test-inbound-retirement') {
-    if (invalidSpec) return invalidSpec;
-    const { applyTestInboundRetirement } = await import('./test-inbound-retirement.js');
-    const result = await applyTestInboundRetirement(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
-  if (planScope === 'test-inbound-email') {
-    if (invalidSpec) return invalidSpec;
-    const result = await applyTestInbound(ctx, { ...params, environmentName: envName, confirmActions: params.confirmActions ?? [] });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
   // A moved address is decided from the copy teammates share. Bring this computer's copy up to date before any step reads it.
-  const movedDnsSource = planScope === 'dns-engine' && loaded.document.dns?.source?.kind === 'domain-handoff'
-    ? handoffReviewSchema.safeParse(loaded.document.dns.source.review).data?.targetEnvironment : undefined;
+  const singleDnsSource = loaded.document.dns && 'source' in loaded.document.dns ? loaded.document.dns.source : undefined;
+  const movedDnsSource = planScope === 'dns-engine' && singleDnsSource?.kind === 'domain-handoff'
+    ? handoffReviewSchema.safeParse(singleDnsSource.review).data?.targetEnvironment : undefined;
   const movedTarget = movedDnsSource ?? envName;
-  for (const environmentName of new Set([envName, movedTarget])) {
+  for (const environmentName of isolatedHostingDns ? [] : new Set([envName, movedTarget])) {
     const shared = await syncMovedDomainRecord(ctx, { project, spec, environmentName });
     if (shared.blocked) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: shared.blocked }] };
   }
@@ -900,7 +936,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     const unpublished = await publishMovedDomainRecord(ctx, { project, spec, environmentName: envName });
     return { kind: 'executed', envName, result, actionScopedWarnings: unpublished ? [unpublished] : [] };
   }
-  if (planScope !== 'dns-engine' || loaded.document.dns?.source?.kind !== 'domain-handoff') {
+  if (planScope !== 'dns-engine' || singleDnsSource?.kind !== 'domain-handoff') {
     const handoff = domainHandoffBlocker(spec, envName, ctx.repos.environments.findByProjectAndName(project.id, envName),
       (loaded.document.engine as { teardown?: boolean } | undefined)?.teardown);
     if (handoff) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: handoff }] };
@@ -931,17 +967,16 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (planScope === 'infrastructure-engine' || planScope === 'domain-registration' || planScope === 'project-engine-state') {
     if (invalidSpec) return invalidSpec;
     const engineOutcome = await applyInfrastructureEngine(ctx, { project, spec, specRevision: params.specRevision,
-      planId, confirmActions: params.confirmActions });
+      planId, confirmActions: params.confirmActions }, loaded);
     return engineOutcome.kind === 'blocked'
-      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'gcp', reason: engineOutcome.reason }] }
+      ? { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engineOutcome.provider ?? 'hypervibe', reason: engineOutcome.reason }] }
       : { kind: engineOutcome.kind, envName: engineOutcome.envName, result: engineOutcome.result, actionScopedWarnings: engineOutcome.warnings ?? [] };
   }
   const secretsOnly = planScope === 'secrets';
   const retainedCleanupOnly = planScope === 'retained-cleanup';
-  const backupProvisioningOnly = planScope === 'backup-provisioning';
   const ciCredentialsOnly = planScope === 'managed-ci-credentials';
   const managedCiBindingsOnly = planScope === 'managed-ci-bindings' || planScope === 'hosting-bindings';
-  const workflowPublicationOnly = planScope === 'managed-ci-publication' || planScope === 'backup-program-publication';
+  const workflowPublicationOnly = planScope === 'managed-ci-publication';
   const projectForPreflight = spec.gitRemoteUrl
     ? { ...project, gitRemoteUrl: spec.gitRemoteUrl }
     : project;
@@ -989,77 +1024,22 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: reviewedNamespace.resource.provider,
       reason: 'The shared project binding changed after the environment was reviewed. Run hv_plan again.' }] };
   }
-  try {
-    const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
-    if (pendingVariables && (planScope !== 'full' || envName !== pendingVariables
-      || !loaded.document.actions.some(action => action.type !== 'noop')
-      || !loaded.document.actions.every(isRepositoryVariableAction))) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Reconcile the pending repository-variable write in its canonical full plan before other mutations.' }] };
-    }
-  } catch { return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-    reason: 'Retained repository-variable ownership is malformed or ambiguous; no new mutation is authorized.' }] }; }
-  const bootstrapAction = loaded.document.actions[0];
-  const observationOrCleanup = planScope === 'database-bootstrap' && environment
-    && loaded.run.projectId === project.id && loaded.run.environmentId === environment.id
-    && loaded.document.actions.length === 1 && bootstrapAction
-    && ctx.repos.components.findByEnvironmentId(environment.id).some(component =>
-      component.id === bootstrapAction.metadata?.componentId
-      && matchesDatabaseBootstrapObservationOrCleanup(component.bindings, bootstrapAction));
-  if (invalidSpec && !observationOrCleanup && planScope !== 'repository' && planScope !== 'credentials') return invalidSpec;
-  // These exceptions depend on the validated persisted scope and, for retained
-  // tasks, its exact acknowledged execution. User-supplied scope labels cannot
-  // authorize infrastructure through the credential/recovery executor.
-  if (isEngineManaged(spec.environments[envName]) && planScope !== 'repository' && planScope !== 'credentials' && !observationOrCleanup) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'cloudrun',
-      reason: 'Cloud Run infrastructure requires an OpenTofu plan. Run hv_plan again before applying this older plan.' }] };
+  if (invalidSpec && planScope !== 'repository') return invalidSpec;
+  const engine = cloudEngineFor(spec, envName);
+  if (engine && planScope !== 'repository') {
+    const sameTarget = loaded.run.projectId === project.id && recordedEnvironment && loaded.run.environmentId === recordedEnvironment.id;
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: engine.id,
+      reason: 'This environment requires an OpenTofu plan. The older plan cannot be applied. Review a new plan with hv_plan.' }],
+      ...(sameTarget && planScope === 'full' && { nextCall: infrastructurePlanCall(project.name, spec, envName) }) };
   }
   if (loaded.document.inputRequired?.length) {
     return { kind: 'input_required', envName, requirements: loaded.document.inputRequired };
   }
-  const pendingDatabaseAliases = environment ? ctx.repos.components.findByEnvironmentId(environment.id)
-    .some(component => component.bindings.credentialAliasRepair !== undefined) : false;
-  if (pendingDatabaseAliases && planScope !== 'database-credential-aliases') {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'A database reference repair needs readback verification. Recover its isolated plan before other mutations.' }] };
+  if (loaded.document.dnsBlockers?.length) {
+    return { kind: 'blocked', applyBlocked: loaded.document.dnsBlockers };
   }
-  const initializationEnvironments = planScope === 'credentials'
-    ? ctx.repos.environments.findByProjectId(project.id) : environment ? [environment] : [];
-  if (planScope !== 'database-bootstrap' && initializationEnvironments.some(candidate =>
-    ctx.repos.components.findByEnvironmentId(candidate.id).some(component => hasPendingDatabaseBootstrap(component.bindings)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'Private database bootstrap has a retained attempt. Recover its isolated stage before other mutations.' }] };
-  }
-  if (planScope !== 'database-initialization' && initializationEnvironments.some(candidate =>
-    ctx.repos.components.findByEnvironmentId(candidate.id).some(component => hasPendingDatabaseInitialization(component.bindings)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'Database initialization needs exact readback verification. Recover its isolated stage before other mutations.' }] };
-  }
-  if (planScope === 'credentials') {
-    if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'Credential plans require the exact existing environment and cannot bootstrap.' }] };
-    const result = await applyCredentialLifecycle(ctx, { project: projectForPreflight, spec, specRevision: params.specRevision, planId, confirmActions: params.confirmActions });
-    return { kind: 'executed', envName, result, actionScopedWarnings: ['Use the managed rollout, then status/health. Configuration, authentication, deployment and application operation are separate outcomes. Revocation remains pending.'] };
-  }
-  const pendingCredential = pendingCredentialUpdate(project.id);
-  if (pendingCredential) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: `Recover credential plan ${pendingCredential} before other lifecycle mutations.` }] };
 
-  const repositoryVariablesOnly = planScope === 'full'
-    && loaded.document.actions.every(isRepositoryVariableAction)
-    && (loaded.document.actions.length > 0 || spec.devops?.ci?.repositoryVariables !== undefined)
-    && envName === repositoryVariablesEnvironment(spec);
-  if (repositoryVariablesOnly) {
-    if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Repository variables require the exact isolated plan and cannot bootstrap a deployment.' }] };
-    }
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision,
-      confirmActions: params.confirmActions, handler: action => applyRepositoryVariable({ project: projectForPreflight,
-        spec, environmentName: envName, action }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: ['Repository-variable readback does not prove a workflow ran.'] };
-  }
-  const rawEnvironmentSpec = spec.environments[envName];
-  const envSpec = rawEnvironmentSpec && planScope === 'backup-provisioning'
-    ? withBackupStorageDefaults(rawEnvironmentSpec) : rawEnvironmentSpec;
+  const envSpec = spec.environments[envName];
   if (planScope === 'repository' || !envSpec) {
     if (planScope === 'repository' && (params.alwaysRunBootstrap || loaded.run.projectId !== project.id
       || !environment || loaded.run.environmentId !== environment.id
@@ -1101,57 +1081,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       handler: action => applyMigrationSourceVersion(ctx, { project, spec, source: environment, targetName: reviewed.data.metadata.targetEnvironment }, planId, action) });
     return { kind: 'executed', envName, result, actionScopedWarnings: [] };
   }
-  if (planScope === 'database-bootstrap') {
-    const reviewedAction = databaseBootstrapActionSchema.safeParse(loaded.document.actions[0]);
-    if (loaded.document.databaseBootstrapReady !== true || !environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
-      || loaded.document.actions.length !== 1 || !reviewedAction.success || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Database bootstrap requires one exact action and the existing environment; it cannot deploy applications.' }] };
-    }
-    const blocked = planService.providerPreflight([reviewedAction.data.metadata.hostingProvider]);
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision,
-      confirmActions: params.confirmActions, handler: action =>
-        resolvePlanActionAuthority(action)?.capability === 'database.bootstrap'
-          ? applyDatabaseBootstrap({ project: projectForPreflight, spec: envSpec, environmentName: envName,
-            action, confirmed: new Set(params.confirmActions), encrypted: loaded.document.overrides?.databaseBootstrapEncrypted })
-          : Promise.resolve({ success: false, status: 'blocked' as const, message: 'Only the exact reviewed database bootstrap action is authorized.' }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [
-      'Private task authentication and schema bootstrap do not prove running application readiness. Future backups, restore verification and managed deployment remain separate.' ] };
-  }
-  if (planScope === 'database-initialization') {
-    if (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
-      || loaded.document.actions.length !== 1 || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Initialization requires its exact ready plan and existing environment; it cannot bootstrap applications.' }] };
-    }
-    const blocked = planService.providerPreflight([envSpec.database?.provider ?? 'unconfigured']);
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision,
-      confirmActions: params.confirmActions, handler: action =>
-        resolvePlanActionAuthority(action)?.capability === 'database.fresh-initialization'
-          ? applyDatabaseFreshInitialization({ project: projectForPreflight, spec: envSpec, environmentName: envName,
-            action, confirmed: new Set(params.confirmActions), encrypted: loaded.document.overrides?.databaseInitializationEncrypted })
-          : Promise.resolve({ success: false, status: 'blocked' as const, message: 'Only the exact reviewed database initialization is authorized.' }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [
-      'This stage authorizes only database storage initialization. Application rollout, schema migrations, SQL access, backups and restore remain separate.' ] };
-  }
-  if (planScope === 'database-credential-aliases') {
-    if (loaded.document.databaseCredentialAliasesReady !== true || !environment || loaded.run.projectId !== project.id
-      || loaded.run.environmentId !== environment.id || params.alwaysRunBootstrap) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Credential alias repair requires its ready plan and exact existing environment; it cannot deploy.' }] };
-    }
-    if (!loaded.document.actions.length && !await verifyDatabaseCredentialAliases({ project: projectForPreflight,
-      spec: envSpec, environmentName: envName, metadata: loaded.document.databaseCredentialAliasesVerification })) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-        reason: 'Database reference configuration changed or could not be verified. Re-plan; no repair was attempted.' }] };
-    }
-    const result = await executor.execute({ planRunId: planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
-      handler: action => applyDatabaseCredentialAliases({ project: projectForPreflight, spec: envSpec, environmentName: envName,
-        action, confirmed: new Set(params.confirmActions), encrypted: loaded.document.overrides?.databaseCredentialAliasesEncrypted }) });
-    return { kind: 'executed', envName, result, actionScopedWarnings: ['Database reference configuration is separate from SQL authentication, application use and runtime rollout.'] };
-  }
   if (secretsOnly && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id
     || envSpec.deploy?.strategy !== 'branch' || envSpec.deploy.trigger !== 'ci' || params.alwaysRunBootstrap)) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
@@ -1164,20 +1093,8 @@ export async function executePlanApply(ctx: CommandContext, params: {
         reason: 'The hosting adapter cannot verify secret-only updates without restarting workloads.' }] };
     }
   }
-  if ((backupProvisioningOnly || ciCredentialsOnly) && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
+  if (ciCredentialsOnly && (!environment || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id)) {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The reviewed prerequisite plan belongs to another project or environment.' }] };
-  }
-  if (planScope === 'backup-readiness') {
-    if (asRecord(loaded.document.backupReadiness)?.ready === true) {
-      const result = await executor.execute({ planRunId: planId, confirmActions: [], currentSpecRevision: params.specRevision,
-        handler: async () => ({ success: false, status: 'blocked', message: 'Backup diagnostics authorize no provider mutations.' }) });
-      return { kind: 'executed', envName, result, actionScopedWarnings: ['This diagnostic plan performs no provider mutation or application deployment. Use hv_status for current backup health.'] };
-    }
-    // Saved diagnostics are not execution authority and may predate this field.
-    const savedGaps = asRecord(loaded.document.backupReadiness)?.gaps;
-    const gaps = Array.isArray(savedGaps) ? savedGaps.filter((gap): gap is string => typeof gap === 'string').join(' ') : '';
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: `Backup readiness is blocked. ${gaps} No provider mutation is authorized; run hv_plan after resolving the reported protection gaps.` }] };
   }
   if (planScope === 'domain-adoption') {
     if (!environment || params.alwaysRunBootstrap || loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
@@ -1195,7 +1112,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
     const result = await executor.execute({ planRunId: planId, confirmActions: params.confirmActions,
       currentSpecRevision: params.specRevision, handler: async action => {
-        if (!['database.scope.bind', 'database.provision.recover', 'database.provision.candidate.bind'].includes(resolvePlanActionAuthority(action)?.capability ?? '')) {
+        if (resolvePlanActionAuthority(action)?.capability !== 'database.scope.bind') {
           return { success: false, status: 'blocked', message: 'This stage can only record the reviewed existing database scope.' };
         }
         return applyDatabaseScopeBinding({ ctx, project, environmentName: envName, environmentSpec: envSpec,
@@ -1211,44 +1128,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const isDeferredIdentityCandidate = (action: PlanAction) => serviceIdentityOnly
     && resolvePlanActionAuthority(action)?.capability === 'hosting.service.converge'
     && (action.type === 'create' || action.type === 'update' && action.metadata?.workloadCreateRequired === true);
-  if (planScope === 'backup-policy') {
-    if (!environment) return { kind: 'env_missing', envName };
-    if (loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The reviewed backup policy plan belongs to another project or environment.' }] };
-    }
-    const blocked = planService.providerPreflight(loaded.document.actions.map(action => action.resource.provider));
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({
-      planRunId: planId, confirmActions: params.confirmActions, currentSpecRevision: params.specRevision,
-      handler: async action => {
-        if (resolvePlanActionAuthority(action)?.capability !== 'backup-policy.configure') {
-          return { success: false, status: 'blocked', message: 'The backup policy stage can only configure the reviewed daily schedule. Re-run hv_plan.' };
-        }
-        return applyBackupPolicyAction({ ctx, project, environmentName: envName, environmentSpec: envSpec,
-          action, confirmedActionIds: new Set(params.confirmActions) });
-      },
-    });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
-  if (planScope === 'database-checkpoint') {
-    if (!environment) return { kind: 'env_missing', envName };
-    if (loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) {
-      return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The snapshot plan belongs to a different project or environment.' }] };
-    }
-    const blocked = planService.providerPreflight([envSpec.database?.provider ?? 'unconfigured']);
-    if (blocked.length) return { kind: 'blocked', applyBlocked: blocked };
-    const result = await executor.execute({
-      planRunId: planId, confirmActions: params.confirmActions, currentSpecRevision: params.specRevision,
-      handler: async (action) => {
-        if (resolvePlanActionAuthority(action)?.capability !== 'database.checkpoint.create') {
-          return { success: false, status: 'blocked', message: 'The snapshot stage cannot mutate deployment configuration. Re-run hv_plan.' };
-        }
-        return applyDatabaseResilienceAction({ ctx, project, environmentName: envName, environmentSpec: envSpec,
-          action, confirmedActionIds: new Set(params.confirmActions) });
-      },
-    });
-    return { kind: 'executed', envName, result, actionScopedWarnings: [] };
-  }
   if (planScope === 'api-policy') {
     if (!environment) return { kind: 'env_missing', envName };
     if (loaded.run.projectId !== project.id || loaded.run.environmentId !== environment.id) return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe', reason: 'The reviewed API policy plan belongs to a different project or environment.' }] };
@@ -1291,7 +1170,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     .map((action) => action.resource.provider);
   const workflowPublicationActions = loaded.document.actions.filter((action) =>
     action.type !== 'noop'
-    && (action.metadata?.workflowPublicationRequired === true || action.metadata?.backupWorkflowPublicationRequired === true)
+    && action.metadata?.workflowPublicationRequired === true
   );
   const workflowPublicationProviders = workflowPublicationActions.map((action) => {
     const codeProvider = stringField(asRecord(action.metadata), 'codeProvider');
@@ -1300,7 +1179,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const selectedCi = resolveDevOpsSelection(spec)?.ci;
   const credentialConnectionProvider = selectedCi
     ? devOpsProviderRegistry.ciProvider(selectedCi.provider)?.connectionProvider : undefined;
-  const blocked = secretsOnly
+  const preflightBlocked = secretsOnly
     ? planService.providerPreflight([envSpec.hosting.provider])
     : retainedCleanupOnly
     ? planService.providerPreflight([
@@ -1314,7 +1193,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     : ciCredentialsOnly
     ? planService.providerPreflight(credentialConnectionProvider ? [credentialConnectionProvider]
       : loaded.document.actions.map(action => action.resource.provider))
-    : managedCiBindingsOnly || backupProvisioningOnly
+    : managedCiBindingsOnly
     ? planService.providerPreflight(
         loaded.document.actions
           .filter((action) => action.type !== 'noop')
@@ -1325,6 +1204,10 @@ export async function executePlanApply(ctx: CommandContext, params: {
         ...planService.projectPreflight(projectForPreflight, spec, envName),
         ...planService.providerPreflight(cleanupProviders),
       ];
+  const blocked = [
+    ...preflightBlocked,
+    ...(loaded.document.dnsBlockers ?? []),
+  ];
   const { hardBlocked, actionScopedBlocked } = splitActionScopedConnectionBlocks(blocked, loaded.document.actions, {
     project: projectForPreflight.name, repositoryUrl: projectForPreflight.gitRemoteUrl,
   });
@@ -1337,7 +1220,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const shouldRefreshIntegration = (configured: boolean, planned?: string) =>
     !secretsOnly && !retainedCleanupOnly
     && !workflowPublicationOnly
-    && !backupProvisioningOnly
     && !ciCredentialsOnly
     && (managedCiBindingsOnly ? Boolean(planned) : configured || Boolean(planned));
   const stripeSpec = envSpec.payments?.stripe;
@@ -1394,6 +1276,17 @@ export async function executePlanApply(ctx: CommandContext, params: {
       envSpec,
       { hostingOnly: retainedCleanupOnly || secretsOnly }
     ));
+    const rateLimited = rateLimitObservationBlocker(observed, envSpec.hosting.provider);
+    if (rateLimited) {
+      return {
+        kind: 'blocked',
+        applyBlocked: [{
+          category: 'prerequisite',
+          provider: rateLimited.provider,
+          reason: rateLimited.reason,
+        }],
+      };
+    }
     freshFingerprint = observed ? fingerprintObservedState(observed) : null;
   }
   if (planScope === 'full' && desiredNativeAutoDeploy(envSpec) !== undefined) {
@@ -1616,13 +1509,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
 
     const volumeSafetyBlock = retainedVolumeHostingBlock(volumeEnvironment, envSpec, action);
     if (volumeSafetyBlock) return { success: false, status: 'blocked', message: volumeSafetyBlock };
-    if (capability === 'hosting.service-instance.create') {
-      const result = await adapterFactory.getProviderAdapter(envSpec.hosting.provider, applyProject);
-      if (!result.success || result.adapter?.name !== envSpec.hosting.provider || !result.adapter.serviceInstances || !volumeEnvironment)
-        return { success: false, status: 'blocked', message: 'Scoped service instance capability or environment unavailable.' };
-      return applyServiceInstanceAction({ project: applyProject, environment: volumeEnvironment, action,
-        driver: result.adapter.serviceInstances, confirmedActionIds, specRevision: params.specRevision, planId });
-    }
     if (capability === 'hosting.volume.mutate') {
       const result = await adapterFactory.getProviderAdapter(envSpec.hosting.provider, applyProject);
       const volumes = (result.adapter as IProviderAdapter | undefined)?.serviceVolumes;
@@ -1712,6 +1598,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
         || action.resource.name !== `applied-spec-hash:${envName}`
         || stringField(asRecord(action.metadata), 'repository') !== expectedRepository
         || stringField(asRecord(action.metadata), 'environmentName') !== envName
+        || !matchesGitHubAppliedHash(desiredHash, spec, envName)
       ) {
         return {
           success: false,
@@ -1777,20 +1664,6 @@ export async function executePlanApply(ctx: CommandContext, params: {
       return applyGitHubCollaboration({ project: applyProject, spec, environmentName: envName, action });
     }
     if (capability === 'github.infrastructure.sync') {
-      if (planScope === 'backup-program-publication') {
-        const reviewedFiles = action.metadata?.desiredFiles;
-        const publishing = Array.isArray(reviewedFiles) && reviewedFiles.length > 0;
-        if (action.metadata?.backupEnvironment !== envName || envSpec.backups?.mode !== (publishing ? 'daily' : 'disabled')) {
-          return { success: false, status: 'blocked', message: 'The selected backup publication no longer matches the explicit environment backup intent. Re-run hv_plan scope="backups".' };
-        }
-        if (publishing) {
-          const current = await compileManagedBackupFiles({ project: applyProject, spec, environmentName: envName });
-          if (current.issues.length || current.files.length !== reviewedFiles.length || current.files.some(file =>
-            !reviewedFiles.some(reviewed => reviewed?.path === file.path && reviewed.content === file.content && reviewed.hash === file.hash))) {
-            return { success: false, status: 'blocked', message: 'The saved backup program differs from the current configuration or generator. Re-run hv_plan scope="backups" and review the new files.' };
-          }
-        }
-      }
       const expectedRepository = resolveGitHubInfrastructureRepository(applyProject, spec);
       if (action.resource.name !== expectedRepository) {
         return blockedActionIdentity(
@@ -1814,6 +1687,21 @@ export async function executePlanApply(ctx: CommandContext, params: {
         environmentName: envName,
         action,
         value: delegatedSecretEnvVars?.[action.resource.name],
+      });
+    }
+    if (capability === 'github.federated-variable.sync') {
+      const expectedRepository = resolveGitHubInfrastructureRepository(applyProject, spec);
+      if (stringField(asRecord(action.metadata), 'repository') !== expectedRepository) {
+        return blockedActionIdentity(
+          action,
+          `The reviewed variable destination must be ${expectedRepository ?? 'a configured GitHub repository'}.`
+        );
+      }
+      return applyGitHubFederatedVariables({
+        project: applyProject,
+        spec,
+        environmentName: envName,
+        action,
       });
     }
     if (capability === 'github.setting.sync') {
@@ -1904,6 +1792,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
         );
       }
 
+      if (declaredSecret.ownership === 'federated') {
+        return blockedActionIdentity(
+          action,
+          `${key} uses federated GitHub Actions OIDC and cannot be synced as a runtime hosting secret.`
+        );
+      }
       const hypervibeOwned = declaredSecret.ownership === 'hypervibe';
       let bindingOnly = false;
       let bindingEnvironment = latestEnvironment;
@@ -2396,8 +2290,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
       });
     }
     if (
-      capability === 'database.checkpoint.create'
-      || capability === 'database.availability.configure'
+      capability === 'database.availability.configure'
       || capability === 'database.backup-policy.configure'
       || capability === 'database.replica.provision'
       || capability === 'database.replica.destroy'
@@ -5221,10 +5114,6 @@ export async function applyDatabaseSeed(
     };
   }
 
-  const databaseGeneration = databaseSeedGeneration(component, environment.platformBindings);
-  if (databaseGeneration === null || action.metadata?.databaseGeneration !== databaseGeneration) {
-    return { success: false, status: 'blocked', message: 'The database generation changed or is unverified. Re-plan before running the seed command.' };
-  }
   const result = await runEnvironmentTask({
     project,
     environment,
@@ -5256,9 +5145,8 @@ export async function applyDatabaseSeed(
 
   const currentComponent = ctx.repos.components.findById(component.id);
   const currentEnvironment = ctx.repos.environments.findById(environment.id);
-  if (!currentComponent || !currentEnvironment || currentComponent.externalId !== component.externalId
-    || databaseSeedGeneration(currentComponent, currentEnvironment.platformBindings) !== databaseGeneration) {
-    return { success: false, status: 'blocked', message: 'The database generation changed during the seed task. Its outcome was not recorded as current seed completion.' };
+  if (!currentComponent || !currentEnvironment || currentComponent.externalId !== component.externalId) {
+    return { success: false, status: 'blocked', message: 'The database binding changed during the seed task. Its outcome was not recorded as current seed completion.' };
   }
   const seededAt = new Date().toISOString();
   ctx.repos.components.updateBindings(component.id, {
@@ -5266,7 +5154,6 @@ export async function applyDatabaseSeed(
       commandHash,
       seededAt,
       source: 'hv_apply',
-      ...(databaseGeneration ? { databaseGeneration } : {}),
     },
   });
 
@@ -5280,5 +5167,27 @@ export async function applyDatabaseSeed(
         seededAt,
       },
     },
+  };
+}
+
+/** Detect a provider HTTP 429 rate-limit failure on pre-apply observation so apply does not misreport drift. */
+export function rateLimitObservationBlocker(
+  observed: ObservedState | null | undefined,
+  fallbackProvider: string
+): { provider: string; reason: string } | undefined {
+  if (!observed?.partial || !observed.warnings?.length) return undefined;
+  const hit = observed.warnings.find((warning) =>
+    /(?:Code:\s*429|"status":\s*429|\bHTTP\s+429\b|\bstatus\s+429\b|rate limit exceeded|too many requests)/i.test(warning)
+  );
+  if (!hit) return undefined;
+  const providerMatch = hit.match(/^Observation failed \(([^)]+)\):/i);
+  const provider = providerMatch?.[1]?.trim() || fallbackProvider;
+  const retry = hit.match(/try again in\s+(\d+(?:\.\d+)?)\s+seconds?/i);
+  const wait = retry
+    ? `Wait about ${Math.ceil(Number(retry[1]))} seconds, then re-run hv_plan and hv_apply.`
+    : 'Wait a moment, then re-run hv_plan and hv_apply.';
+  return {
+    provider,
+    reason: `Provider ${provider} API rate limit exceeded (HTTP 429). ${wait} Live infrastructure was not modified.`,
   };
 }

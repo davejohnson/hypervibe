@@ -1,9 +1,10 @@
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
-import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { gcpEngineAuthentication } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
-import { ENGINE_PLAN_SCOPE, recordEnginePlan } from './engine-shared.js';
+import type { EngineApplyOutcome, ReviewedEngineApply } from './cloud-engines.js';
+import { recordEnginePlan } from './engine-shared.js';
 import type { GcpDatabaseBinding } from './gcp-database-location.js';
 import { boundEngine, engineGcpAdapter, type InfrastructurePlanResult } from './infrastructure-engine.js';
 import { googleSharedDatabaseCloud, sharedDatabase, type SharedServerRequest } from './shared-database/index.js';
@@ -34,7 +35,9 @@ function googleTargets(environments: Environment[]): Target[] {
 /** Signs in as the app's deployment identity for that Google project and gathers what the module asks for. */
 async function serverRequest(ctx: CommandContext, project: Project, target: Pick<Target, 'gcpProjectId' | 'region'>): Promise<SharedServerRequest | { blocked: string }> {
   // An environment may have named its Google project or used the repository's default connection.
-  const adapter = await engineGcpAdapter(project, target.gcpProjectId) ?? await engineGcpAdapter(project);
+  let adapter;
+  try { adapter = await engineGcpAdapter(project, { provider: 'cloudrun', gcpProjectId: target.gcpProjectId }); }
+  catch (error) { return { blocked: error instanceof Error ? error.message : String(error) }; }
   const connection = adapter?.engineConnection();
   if (!adapter || !connection || connection.projectId !== target.gcpProjectId) {
     return { blocked: `Hypervibe has no saved access to Google Cloud project ${target.gcpProjectId} for ${project.name}. Connect it again with hv_connections, then plan the removal again.` };
@@ -45,7 +48,11 @@ async function serverRequest(ctx: CommandContext, project: Project, target: Pick
   const token = await adapter.engineAccessToken();
   return {
     project: { id: project.id, name: project.name }, gcpProjectId: target.gcpProjectId, region: target.region, engine: boundEngine(auth),
-    cloud: googleSharedDatabaseCloud({ token, credentials: () => JSON.parse(connection.credentials) as Record<string, unknown> }),
+    cloud: googleSharedDatabaseCloud({
+      token,
+      ...(connection.operatorToken && { operatorToken: connection.operatorToken }),
+      credentials: () => connection.credentials ? JSON.parse(connection.credentials) as Record<string, unknown> : {},
+    }),
     recorded: ctx.repos.environments.findByProjectId(project.id).map((environment) => ({ environment: environment.name, binding: (environment.platformBindings as { engine?: GcpDatabaseBinding }).engine })),
   };
 }
@@ -76,18 +83,11 @@ export async function planGcpSharedDatabaseRemoval(ctx: CommandContext, params: 
   });
 }
 
-export async function applyGcpSharedDatabaseRemoval(ctx: CommandContext, params: { project: Project; specRevision: number; planId: string; confirmActions: string[] }):
-Promise<{ kind: 'executed'; envName: string; result: ConvergeResult } | { kind: 'blocked'; reason: string }> {
-  const executor = new ConvergeExecutor();
-  const loaded = executor.loadPlan(params.planId);
-  if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const document = loaded.document as PlanRunDocument & { engine?: { gcpProjectId?: unknown; region?: unknown; serverRemoval?: unknown; sharedDatabase?: unknown } };
-  const reviewed = document.engine;
-  if (document.scope !== ENGINE_PLAN_SCOPE || loaded.run.projectId !== params.project.id || reviewed?.serverRemoval !== true || typeof reviewed.gcpProjectId !== 'string' || typeof reviewed.region !== 'string') {
-    return { kind: 'blocked', reason: 'This is not a saved plan to remove this app\'s shared database server. Run hv_plan scope="shared-database" intent="remove" again.' };
-  }
+export async function applyGcpSharedDatabaseRemoval(ctx: CommandContext, params: ReviewedEngineApply): Promise<EngineApplyOutcome> {
+  const { document } = params;
+  const reviewed = document.engine as { gcpProjectId: string; region: string; sharedDatabase?: unknown };
   const target = { gcpProjectId: reviewed.gcpProjectId, region: reviewed.region };
-  const result = await executor.execute({
+  const result = await new ConvergeExecutor().execute({
     planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
     handler: async (action) => {
       // Asked again for every step: who is signed in, and what every environment records now.

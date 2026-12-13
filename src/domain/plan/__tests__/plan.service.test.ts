@@ -54,7 +54,6 @@ import * as environmentMaintenanceService from '../../services/environment-maint
 import { applyStorageAction, STORAGE_OPERATIONS } from '../../services/storage-plan.service.js';
 import { CACHE_OPERATIONS } from '../../services/cache-plan.service.js';
 import '../../../application/devops-providers.js';
-import { dailyBackupEvidence } from '../../../test/backup-fixtures.js';
 import type { RecoverySourceIdentity } from '../../ports/recovery-source.port.js';
 import type { ObservedDatabase } from '../../ports/observe.port.js';
 
@@ -109,8 +108,9 @@ function seedVerifiedConnection(
 }
 
 function railwayWorkflowFixture(targetProject: Project, environmentName: string) {
-  const { targets, migration } = resolveBranchDeployTargets(targetProject);
+  const { targets, migrationFor } = resolveBranchDeployTargets(targetProject);
   const target = targets.find((candidate) => candidate.environmentName === environmentName)!;
+  const migration = migrationFor(target);
   const workflow = buildBranchDeployWorkflow('railway', target, migration);
   return {
     workflow,
@@ -292,7 +292,7 @@ function mockObservingAdapter(observed: ObservedState, extra: Record<string, unk
 async function mockProtectedRailwayDatabase(source: RecoverySourceIdentity) {
   const hosting = await adapterFactory.getProviderAdapter('railway', project);
   const adapter = { ...createRailwayDatabaseAdapter({ hostingAdapter: hosting.adapter!, envRepo: new EnvironmentRepository() }),
-    dailyBackups: dailyBackupEvidence(source) };
+    observeRecoverySource: async () => source };
   vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true, adapter });
 }
 
@@ -517,7 +517,7 @@ describe('PlanService.plan', () => {
     expect(doc.observedFingerprint).toBeTruthy();
   });
 
-  it('plans Redis before service wiring through the shared provider lifecycle', async () => {
+  it('refuses to plan a new Redis cache on Railway, where Hypervibe keeps existing caches but creates none', async () => {
     new SpecStore().replace(project, {
       version: 1,
       project: project.name,
@@ -596,21 +596,13 @@ describe('PlanService.plan', () => {
     expect(result).not.toHaveProperty('error');
     const plan = result as Exclude<typeof result, { error: string }>;
     expect(plan.actions.find((action) => action.id === 'cache:railway')).toMatchObject({
-      type: 'create',
-      verified: true,
-      billable: true,
-      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
-      metadata: {
-        operation: CACHE_OPERATIONS.ensure,
-        region: 'ca-central-1', network: 'default', subnetwork: 'default',
-        tier: 'BASIC', size: '1gb',
-      },
-    });
-    expect(plan.actions.find((action) => action.id === 'service:web')).toMatchObject({
       type: 'update',
-      dependsOn: expect.arrayContaining(['cache:railway']),
+      reason: expect.stringContaining('Hypervibe does not create new Redis caches on railway'),
+      resource: { kind: 'cache', name: 'redis', provider: 'railway' },
+      metadata: { operation: CACHE_OPERATIONS.ensure, blockedReason: 'cache_creation_unsupported' },
     });
-    expect(plan.blocked).toEqual([]);
+    expect(plan.actions.some((action) => action.id === 'cache:railway' && (action.type === 'create' || action.billable))).toBe(false);
+    expect(JSON.stringify(plan.warnings)).toContain('Hypervibe does not create new Redis caches on railway');
     expect(configureCacheTarget).toHaveBeenCalledWith({
       projectName: project.name,
       region: 'ca-central-1', network: 'default', subnetwork: 'default',
@@ -1333,7 +1325,7 @@ describe('PlanService.plan', () => {
         getConnectionUrl: async () => null,
         destroy: async () => ({ success: true, message: 'unused' }),
         observeDatabase,
-        dailyBackups: dailyBackupEvidence({ provider: 'railway', primaryExternalId: 'database-1',
+        observeRecoverySource: async () => ({ provider: 'railway', primaryExternalId: 'database-1',
           providerScope: { projectId: 'tea-owner-1' }, resourceIdentity: { volumeId: 'database-volume' } }),
       } as never,
     });
@@ -1437,7 +1429,7 @@ describe('PlanService.plan', () => {
           observeDatabasePersistence: native.adapter.observeDatabasePersistence.bind(native.adapter),
         } as never,
         envRepo: new EnvironmentRepository(),
-      }), dailyBackups: dailyBackupEvidence({ provider: 'railway', primaryExternalId: databaseId,
+      }), observeRecoverySource: async () => ({ provider: 'railway', primaryExternalId: databaseId,
         providerScope: { projectId: nativeProjectId, environmentId: nativeEnvironmentId }, resourceIdentity: { volumeId: 'database-volume' } }) },
     });
 

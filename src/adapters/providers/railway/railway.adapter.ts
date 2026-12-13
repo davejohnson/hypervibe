@@ -1,18 +1,14 @@
 import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
 import { nativeDatabaseConnectivity } from '../../../domain/registry/database-connectivity.js';
-import { createRailwayRegistryCredentialLifecycle } from './railway-registry-credential.js';
 import { railwayDeploySource } from './railway-deploy-source.js';
 import {
-  observeRailwayNativeRelease, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy, verifyRailwayNativeCommitTarget,
+  observeRailwayNativeRelease, railwaySourceIsLinked, readRailwayAutoDeploy, releaseRailwayNativeCommit, setRailwayAutoDeploy,
+  verifyRailwayNativeCommitTarget,
 } from './railway-native-release.js';
-import { runRailwayDatabaseTask } from './railway-database-task.js';
-import { createRailwayDatabaseInitializationInspection } from './railway-database-initialization-inspection.js';
 import { GraphQLClient, gql } from 'graphql-request';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
-import { randomBytes } from 'crypto';
 import { z } from 'zod';
 import { resourceName } from '../../../domain/services/resource-names.js';
-import { railwayServiceInstances } from './railway-service-instance.js';
 import { parseGitHubRepoFromRemote } from '../../../lib/git-remote.js';
 import type {
   IProviderAdapter,
@@ -35,8 +31,6 @@ import { railwayInspectionProgramHash } from './railway-version-program.js';
 import { createRailwayVersionInspection } from './railway-version-inspection.js';
 import { createRailwayRuntimeEvidence, railwaySshCredentialsForProject, railwaySshProjectAllowed, readRailwayServerVersion, trustedRailwaySshCredentials } from './railway-runtime-evidence.js';
 import type { MigrationInspectionAccess } from '../../../domain/plan/migration-version.contract.js';
-import { createRailwayDatabaseRotationConfiguration } from './railway-database-rotation.js';
-import { createRailwayDatabaseInitialization } from './railway-database-initialization.js';
 import { railwayReplicaConfiguration } from './railway-replica-configuration.js';
 import {
   createHostingServiceCreateRecovery,
@@ -72,7 +66,6 @@ import {
   type NormalizedDnsRecord,
 } from '../../../domain/services/domain-dns-records.js';
 import { inspectRailwayResources } from './railway-inspection.driver.js';
-import { createRailwayCredentialAliases } from './railway-credential-aliases.js';
 import { compareDatabaseCredentials, type DatabaseCredentialConsumer, type DatabaseVariableEvidence } from './railway-database-credential-alignment.js';
 import type {
   IWorkloadMaintenanceAdapter,
@@ -95,16 +88,8 @@ import type {
   ProviderEnvironmentVariablesResult,
 } from '../../../domain/ports/provider-env-vars.port.js';
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
-import {
-  DatabaseCheckpointObservationError,
-  type DatabaseCheckpointBackup, type DatabaseCheckpointIdentity, type DatabaseCheckpointSource,
-  type DatabaseCheckpointBinding, type DatabaseCheckpointObservation, type DatabaseCheckpointObservationFailure,
-} from '../../../domain/ports/database-checkpoint.port.js';
-import { checkpointIdentityMatches } from '../../../domain/services/database-checkpoint.js';
 import { recoveryIdentityStringSchema, recoverySourceIdentitySchema } from '../../../domain/services/recovery-source.js';
-import { railwayDailyBackupPolicy } from './railway-daily-backup.js';
 import { isRailwayPostgresImage, railwayDatabaseReferences, railwayPostgresTemplate, railwayTemplateServices } from './railway-postgres-template.js';
-import { RailwayDatabaseProvisionRecovery } from './railway-database-provision-recovery.js';
 
 // Credentials schema for self-registration
 export const RailwayCredentialsSchema = z.object({
@@ -296,14 +281,6 @@ export class RailwayAdapter implements
   IProviderBuildLogsAdapter,
   IProviderEnvironmentVariablesAdapter {
   readonly name = 'railway';
-  readonly registryCredentialLifecycle = createRailwayRegistryCredentialLifecycle(() => this.client);
-  readonly railwayCredentialAliases = createRailwayCredentialAliases(() => this.client);
-  readonly railwayDatabaseProvisionRecovery = new RailwayDatabaseProvisionRecovery({
-    client: () => this.client,
-    inspectInstance: (serviceId, environmentId) => this.inspectServiceInstance(serviceId, environmentId),
-    inspectPersistence: (target, options) => this.observeDatabasePersistence(target, options),
-    aliases: this.railwayCredentialAliases,
-  });
   readonly privateMigrationSourceInspection = {
     programHash: railwayInspectionProgramHash,
     ...createRailwayVersionInspection(() => this.client, target => this.resolveBackupVolume(target),
@@ -313,20 +290,6 @@ export class RailwayAdapter implements
       : Boolean(await railwaySshCredentialsForProject(this.credentials, projectId)),
   };
   readonly railwayRuntimeEvidence = createRailwayRuntimeEvidence(() => this.client, () => this.credentials);
-  readonly railwayDatabaseRotationConfiguration = createRailwayDatabaseRotationConfiguration(() => this.client, this.railwayRuntimeEvidence);
-  readonly databaseInitialization = createRailwayDatabaseInitializationInspection(() => this.client, async source => {
-    const volume = await this.resolveBackupVolume({ projectId: source.providerScope.projectId!,
-      environmentId: source.providerScope.environmentId!, serviceId: source.primaryExternalId }, source.resourceIdentity.volumeId);
-    if (volume.instanceId !== source.resourceIdentity.volumeInstanceId) throw new Error('Database volume identity changed.');
-  });
-  readonly railwayDatabaseInitialization = createRailwayDatabaseInitialization(() => this.client,
-    async (target, expectedVolumeId, options) => {
-      // Reuse the existing exact target and multi-region replica checks for
-      // every volume admission; scalar numReplicas alone is insufficient.
-      const eligible = await this.observeWebServiceVolume(target, expectedVolumeId);
-      if (eligible.state === 'unknown') return { success: false, error: eligible.reason };
-      return this.resolveServiceVolume(target, expectedVolumeId, options);
-    });
 
   readonly capabilities: ProviderCapabilities = {
     supportedBuilders: ['nixpacks', 'dockerfile'],
@@ -353,31 +316,14 @@ export class RailwayAdapter implements
   private credentials: RailwayCredentials | null = null;
   private resolvedWorkspaceId: string | null | undefined;
 
-  readonly serviceInstances = railwayServiceInstances(() => this.client);
-
-  readonly railwayDailyBackups = railwayDailyBackupPolicy(() => this.client, async ({ target, externalId }) => {
+  readonly observeDatabaseRecoverySource = async ({ target, externalId }: { target: RailwayVolumeTarget; externalId?: string }) => {
     const volume = await this.resolveBackupVolume(target, externalId);
     return recoverySourceIdentitySchema.parse({ provider: 'railway', primaryExternalId: target.serviceId,
       providerScope: { projectId: target.projectId, environmentId: target.environmentId },
       resourceIdentity: { volumeId: volume.volumeId, volumeInstanceId: volume.instanceId } });
-  });
+  };
 
   readonly serviceVolumes: IServiceVolumes = {
-    dailyBackups: {
-      observe: async (input) => {
-        if (!recoveryIdentityStringSchema.safeParse(input.externalId).success) {
-          return { state: 'unknown', reason: 'Railway mount backups require an exact bound volume identity.' };
-        }
-        return this.railwayDailyBackups.observe(input);
-      },
-      configureDaily: async (input, reviewed) => {
-        if (!recoveryIdentityStringSchema.safeParse(input.externalId).success) {
-          return { success: false, message: 'Railway mount backups require an exact bound volume identity.',
-            data: { mutationAttempted: false, applied: 0, skipped: 0 } };
-        }
-        return this.railwayDailyBackups.configureDaily(input, reviewed);
-      },
-    },
     observe: (target, externalId) => this.observeWebServiceVolume(target, externalId),
     create: async (target) => {
       const preflight = await this.observeWebServiceVolume(target);
@@ -1188,11 +1134,6 @@ export class RailwayAdapter implements
     // Match Railway's Add PostgreSQL flow. A generic service image is not the
     // provider's database provisioning contract (volumes, references, metadata).
     if (type === 'postgres') return this.createPostgresFromTemplate(environment, projectId);
-    const created = await this.createServiceBackedDatastore(type, environment, projectId);
-    if (created) {
-      return created;
-    }
-
     const emptyComponent: Component = {
       id: '',
       environmentId: environment.id,
@@ -1208,7 +1149,7 @@ export class RailwayAdapter implements
       receipt: {
         success: false,
         message: `Failed to create ${type} component`,
-        error: `Unable to create ${type} service-backed datastore on Railway project ${projectId}`,
+        error: `Hypervibe does not create new ${type} datastores on Railway. One that already exists there keeps working.`,
       },
     };
   }
@@ -1276,10 +1217,17 @@ export class RailwayAdapter implements
       const attempts = Number.isInteger(configuredAttempts) && configuredAttempts > 0 ? Math.min(configuredAttempts, 300) : 60;
       const delay = Number.isFinite(configuredDelay) && configuredDelay >= 0 ? Math.min(configuredDelay, 5000) : 1000;
       for (let attempt = 0; attempt < attempts; attempt++) {
-        const verified = await this.railwayDatabaseProvisionRecovery.verify({ environment, component: unresolved() },
-          { template, onCorrelated: value => { component = value; } });
-        if (verified.state === 'ready' || verified.state === 'candidate') {
-          component = { ...empty(), externalId: verified.source.primaryExternalId, bindings: verified.bindings };
+        const verified = await this.verifyPostgresTemplateCreation({
+          client,
+          scope,
+          template,
+          workflowId,
+          priorServiceIds: previousIds,
+          baseComponent: empty(),
+          onCorrelated: value => { component = value; },
+        });
+        if (verified.state === 'ready') {
+          component = { ...empty(), externalId: verified.externalId, bindings: verified.bindings };
           return { component, receipt: { success: true,
             message: `Created Railway PostgreSQL database (${component.bindings.pluginName}) from the official database template and verified its persistent data mount.`,
             data: { serviceId: component.externalId, serviceName: component.bindings.pluginName, workflowId, templateId: template.templateId } } };
@@ -1298,377 +1246,65 @@ export class RailwayAdapter implements
     }
   }
 
-  private async createServiceBackedDatastore(
-    type: ComponentType,
-    environment: Environment,
-    projectId: string
-  ): Promise<ComponentResult | null> {
-    const client = this.client;
-    if (!client) return null;
-
-    const imageMap: Partial<Record<ComponentType, string>> = {
-      redis: 'bitnami/redis:7.4',
-    };
-    const image = imageMap[type];
-    if (!image) return null;
-
-    const environmentId = await this.resolveRailwayEnvironmentId(projectId, environment);
-    if (!environmentId) {
-      return {
-        component: {
-          id: '',
-          environmentId: environment.id,
-          type,
-          bindings: {},
-          externalId: null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        },
-        receipt: {
-          success: false,
-          message: `No Railway environment resolved for ${environment.name}`,
-          error: `Could not resolve or create Railway environment "${environment.name}" on project ${projectId}`,
-          data: { phase: 'resolveEnvironment', projectId, environmentName: environment.name },
-        },
-      };
-    }
-    const baseServiceName = `${type}-db`;
-    const serviceName = resourceName(baseServiceName, { maxLength: 64 });
-    const serviceResolution = await this.resolveServiceIdForEnvironment(
-      projectId,
-      this.railwayServiceNameCandidates(baseServiceName, environment.name),
-      environmentId
-    );
-    const existingServiceId = serviceResolution.serviceId;
-    const existingServiceName = serviceResolution.serviceName ?? serviceName;
-    if (existingServiceId) {
-      return {
-        component: {
-          id: '',
-          environmentId: environment.id,
-          type,
-          bindings: {},
-          externalId: null,
-          createdAt: new Date(),
-          updatedAt: new Date(),
-        },
-        receipt: {
-          success: false,
-          message: `Railway ${type} datastore service ${existingServiceName} already exists but is not bound locally`,
-          error: `Hypervibe will not mutate or adopt Railway service ${existingServiceId} from a create action. Use hv_import to adopt that exact datastore, then re-run hv_plan.`,
-          data: {
-            adoptionCandidateServiceId: existingServiceId,
-            serviceName: existingServiceName,
-            projectId,
-            environmentId,
-          },
-        },
-      };
-    }
-    const createMutation = gql`
-      mutation CreateService($input: ServiceCreateInput!) {
-        serviceCreate(input: $input) {
-          id
-          name
-        }
-      }
-    `;
-
-    let createdService: { id: string; name?: string } | undefined;
-    const emptyComponent = (): Component => ({
-      id: '',
-      environmentId: environment.id,
-      type,
-      bindings: {},
-      externalId: null,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-    const unresolvedCreateComponent = (): Component => {
-      const providerScope = { projectId, environmentId };
-      return {
-        id: '',
-        environmentId: environment.id,
-        type,
-        bindings: {
-          provider: 'railway',
-          providerScope,
-          unresolvedMutation: {
-            resourceKind: type === 'redis' ? 'cache' : 'database',
-            operation: 'create',
-            resourceName: serviceName,
-            providerScope,
-          },
-        },
-        externalId: null,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-    };
-    const partialCreatedService = (
-      identity: { id: string; name?: string },
-      volumeId?: string,
-      volumeTarget?: RailwayVolumeTarget
-    ): Component => ({
-      id: '',
-      environmentId: environment.id,
-      type,
-      bindings: {
-        provider: 'railway',
-        providerScope: {
-          projectId,
-          ...(type === 'redis' ? { environmentId } : {}),
-        },
-        resourceKind: 'service',
-        ...(identity.name ? { pluginName: identity.name } : {}),
-        ...(volumeId ? { volumeId } : {}),
-        ...(volumeTarget ? { volumeTarget } : {}),
-      },
-      externalId: identity.id,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    });
-
+  private async verifyPostgresTemplateCreation(input: {
+    client: GraphQLClient;
+    scope: { projectId: string; environmentId: string };
+    template: Awaited<ReturnType<typeof railwayPostgresTemplate>>;
+    workflowId: string;
+    priorServiceIds: ReadonlySet<string>;
+    baseComponent: Component;
+    onCorrelated: (component: Component) => void;
+  }): Promise<{ state: 'ready'; externalId: string; bindings: Record<string, unknown> } | { state: 'pending' | 'blocked' | 'unknown'; phase: string }> {
+    const { client, scope, template, workflowId, priorServiceIds, baseComponent, onCorrelated } = input;
+    let workflowStatus: unknown;
     try {
-      const result = await client.request<{
-        serviceCreate?: { id?: unknown; name?: unknown } | null;
-      }>(
-        createMutation,
-        {
-          input: {
-            projectId,
-            environmentId,
-            name: serviceName,
-            source: {
-              image,
-            },
-          },
-        }
-      );
-      const returnedId = typeof result.serviceCreate?.id === 'string'
-        && result.serviceCreate.id.trim().length > 0
-        ? result.serviceCreate.id
-        : undefined;
-      const returnedName = typeof result.serviceCreate?.name === 'string'
-        && result.serviceCreate.name.trim().length > 0
-        ? result.serviceCreate.name
-        : undefined;
-
-      if (!returnedId) {
-        let recoveryError: string | undefined;
-        try {
-          createdService = await this.recoverServiceIdentityAfterCreate(
-            projectId,
-            serviceName,
-            environmentId
-          );
-        } catch (error) {
-          recoveryError = this.describeError(error);
-        }
-        return {
-          component: createdService
-            ? partialCreatedService(createdService)
-            : unresolvedCreateComponent(),
-          receipt: {
-            success: false,
-            message: createdService
-              ? `Railway created ${type} service ${createdService.name ?? serviceName}, but serviceCreate returned no valid id`
-              : `Railway serviceCreate returned no valid id for ${type}`,
-            error: 'The create acknowledgement was malformed, so Hypervibe stopped before any service-instance, variable, volume, or redeploy follow-up.',
-            data: {
-              phase: 'serviceCreate',
-              projectId,
-              environmentId,
-              image,
-              mutationAttempted: true,
-              ...(createdService
-                ? { recoveredServiceId: createdService.id, recoveredServiceName: createdService.name }
-                : { resourceCreated: 'unknown' }),
-              ...(recoveryError ? { recoveryError } : {}),
-            },
-          },
-        };
-      }
-
-      createdService = {
-        id: returnedId,
-        ...(returnedName ? { name: returnedName } : {}),
-      };
-      if (returnedName !== serviceName) {
-        return {
-          component: partialCreatedService(createdService),
-          receipt: {
-            success: false,
-            message: `Railway returned service ${returnedId} with an unexpected name after creating ${type}`,
-            error: returnedName
-              ? `Expected Railway service name "${serviceName}" but serviceCreate returned "${returnedName}". Hypervibe retained the returned id for cleanup and stopped before follow-up mutations.`
-              : `Expected Railway service name "${serviceName}" but serviceCreate returned no valid name. Hypervibe retained the returned id for cleanup and stopped before follow-up mutations.`,
-            data: {
-              phase: 'serviceCreate',
-              projectId,
-              environmentId,
-              image,
-              mutationAttempted: true,
-              returnedServiceId: returnedId,
-              ...(returnedName ? { returnedServiceName: returnedName } : {}),
-              expectedServiceName: serviceName,
-            },
-          },
-        };
-      }
-
-      const ensured = await this.ensureServiceInstanceForEnvironment(
-        createdService.id,
-        environmentId
-      );
-      if (!ensured.success) {
-        return {
-          component: partialCreatedService(createdService),
-          receipt: {
-            success: false,
-            message: `Created ${type} service ${createdService.name} but Railway did not expose an instance in ${environment.name}`,
-            error: ensured.error,
-          },
-        };
-      }
-
-      const bootstrapVars = this.buildDatastoreBootstrapVars(type, serviceName);
-      if (bootstrapVars) {
-        const varsSet = await this.upsertServiceVariables(projectId, createdService.id, environmentId, bootstrapVars);
-        if (!varsSet.success) {
-          return {
-            component: partialCreatedService(createdService),
-            receipt: {
-              success: false,
-              message: `Created ${type} service ${createdService.name} but failed to set bootstrap variables`,
-              error: varsSet.error,
-            },
-          };
-        }
-      }
-
-      // Persist data across redeploys; without a volume the datastore is ephemeral.
-      const mountPath = this.datastoreVolumeMountPath(type);
-      let volumeId: string | undefined;
-      let volumeTarget: RailwayVolumeTarget | undefined;
-      if (mountPath) {
-        volumeTarget = {
-          projectId,
-          environmentId,
-          serviceId: createdService.id,
-          mountPath,
-        };
-        const volume = await this.attachServiceVolume(volumeTarget);
-        if (!volume.success) {
-          return {
-            component: partialCreatedService(createdService, volume.volumeId, volumeTarget),
-            receipt: {
-              success: false,
-              message: `Created ${type} service ${createdService.name} but failed to attach a volume`,
-              error: volume.error,
-              data: {
-                phase: 'volumeCreate',
-                mutationAttempted: volume.mutationAttempted,
-                volumeTarget,
-                ...(volume.volumeId ? { volumeId: volume.volumeId } : {}),
-              },
-            },
-          };
-        }
-        volumeId = volume.volumeId;
-      }
-
-      // serviceCreate with source.image starts the first deployment before the
-      // variables/volume above exist (postgres crashloops with "superuser
-      // password is not specified"); redeploy so the container boots with them.
-      const redeploy = await this.redeployDatastoreService(createdService.id, environmentId);
-      if (!redeploy.success) {
-        return {
-          component: partialCreatedService(createdService, volumeId, volumeTarget),
-          receipt: {
-            success: false,
-            message: `Created ${type} service ${createdService.name} but failed to redeploy it with bootstrap configuration`,
-            error: redeploy.error,
-          },
-        };
-      }
-
-      const component: Component = {
-        id: '',
-        environmentId: environment.id,
-        type,
-        bindings: {
-          provider: 'railway',
-          providerScope: {
-            projectId,
-            ...(type === 'redis' ? { environmentId } : {}),
-          },
-          resourceKind: 'service',
-          pluginName: createdService.name,
-          ...(volumeId ? { volumeId } : {}),
-          ...(volumeTarget ? { volumeTarget } : {}),
-        },
-        externalId: createdService.id,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-
-      return {
-        component,
-        receipt: {
-          success: true,
-          message: `Created ${type} datastore as Railway service (${createdService.name})`,
-          data: { serviceId: createdService.id, serviceName: createdService.name, serviceBacked: true },
-        },
-      };
-    } catch (error) {
-      const mutationOutcomeUncertain = !createdService && this.isMutationOutcomeUncertain(error);
-      let recoveryError: string | undefined;
-      if (!createdService && mutationOutcomeUncertain) {
-        try {
-          createdService = await this.recoverServiceIdentityAfterCreate(
-            projectId,
-            serviceName,
-            environmentId
-          );
-        } catch (recoveryFailure) {
-          recoveryError = this.describeError(recoveryFailure);
-        }
-      }
-      return {
-        component: createdService
-          ? partialCreatedService(createdService)
-          : mutationOutcomeUncertain
-            ? unresolvedCreateComponent()
-            : emptyComponent(),
-        receipt: {
-          success: false,
-          message: createdService
-            ? `Railway may have created ${type} service ${createdService.name}, but the create response or follow-up setup was not verified`
-            : `Failed to create ${type} service-backed datastore`,
-          error: this.describeError(error),
-          data: {
-            phase: 'serviceCreate',
-            projectId,
-            environmentId,
-            image,
-            mutationAttempted: true,
-            ...(createdService
-              ? { recoveredServiceId: createdService.id, recoveredServiceName: createdService.name }
-              : { resourceCreated: mutationOutcomeUncertain ? 'unknown' : false }),
-            ...(recoveryError ? { recoveryError } : {}),
-          },
-        },
-      };
+      const observed = await client.request<{ workflowStatus?: { status?: unknown } }>(gql`
+        query DatabaseTemplateWorkflow($workflowId: String!) { workflowStatus(workflowId: $workflowId) { status } }
+      `, { workflowId });
+      workflowStatus = observed.workflowStatus?.status;
+    } catch { return { state: 'unknown', phase: 'workflow' }; }
+    if (workflowStatus === 'Running' || workflowStatus === 'NotFound') return { state: 'pending', phase: 'workflow' };
+    if (workflowStatus === 'Error') return { state: 'blocked', phase: 'workflow' };
+    if (workflowStatus !== 'Complete') return { state: 'unknown', phase: 'workflow' };
+    let inventory: Awaited<ReturnType<typeof railwayTemplateServices>>;
+    try { inventory = await railwayTemplateServices(client, scope.projectId); }
+    catch { return { state: 'unknown', phase: 'inventory' }; }
+    const candidates = inventory.filter(service => !priorServiceIds.has(service.id)
+      && service.templateId === template.templateId && service.templateServiceId === template.serviceKey);
+    if (candidates.length > 1) return { state: 'blocked', phase: 'inventory' };
+    const database = candidates[0];
+    if (!database) return { state: 'pending', phase: 'inventory' };
+    let instance: RailwayServiceInstanceInspection;
+    try { instance = await this.inspectServiceInstance(database.id, scope.environmentId); }
+    catch { return { state: 'unknown', phase: 'instance' }; }
+    if (instance.state === 'unknown') return { state: 'unknown', phase: 'instance' };
+    if (instance.state !== 'present' || instance.serviceId !== database.id
+      || instance.environmentId !== scope.environmentId || !instance.instanceId
+      || instance.sourceImage !== template.image) return { state: 'blocked', phase: 'instance' };
+    const databaseTemplate = { templateId: template.templateId, templateServiceId: template.serviceKey,
+      workflowId, priorServiceIds: [...priorServiceIds] };
+    const bindings: Record<string, unknown> = {
+      provider: 'railway', providerScope: scope, resourceKind: 'service', pluginName: database.name,
+      directUrlVariable: template.directUrlVariable, databaseTemplate,
+    };
+    onCorrelated({ ...baseComponent, externalId: database.id, bindings: { ...bindings, provisioningIncomplete: true } });
+    try { railwayDatabaseReferences(database.name, template.directUrlVariable); }
+    catch { return { state: 'blocked', phase: 'references' }; }
+    let persistence: RailwayDatabasePersistenceObservation;
+    try { persistence = await this.observeDatabasePersistence({ ...scope, serviceId: database.id }, { image: template.image }); }
+    catch { return { state: 'unknown', phase: 'persistence' }; }
+    const volume = persistence.volume;
+    if (persistence.persistence.state !== 'configured' || !volume || !volume.volumeId || !volume.instanceId
+      || volume.projectId !== scope.projectId || volume.environmentId !== scope.environmentId
+      || volume.serviceId !== database.id || volume.mountPath !== template.mountPath
+      || persistence.serviceName !== database.name || !persistence.dataPath) {
+      return { state: 'unknown', phase: 'persistence' };
     }
+    bindings.volumeId = volume.volumeId;
+    bindings.volumeTarget = { ...scope, serviceId: database.id, mountPath: volume.mountPath };
+    return { state: 'ready', externalId: database.id, bindings };
   }
 
-  /**
-   * A GraphQL transport failure can happen after Railway committed
-   * serviceCreate. The exact requested name was proved absent in the target
-   * environment before the mutation. Retain a later unique scoped match for
-   * explicit recovery/cleanup, never automatic adoption.
-   */
   private async recoverServiceIdentityAfterCreate(
     projectId: string,
     serviceName: string,
@@ -1702,27 +1338,6 @@ export class RailwayAdapter implements
       );
     }
     return undefined;
-  }
-
-  private buildDatastoreBootstrapVars(type: ComponentType, serviceName: string): Record<string, string> | null {
-    const serviceHost = `${serviceName}.railway.internal`;
-
-    if (type === 'redis') {
-      const password = randomBytes(18).toString('base64url');
-      const connectionUrl = `redis://default:${password}@${serviceHost}:6379`;
-      return {
-        REDIS_PASSWORD: password,
-        ALLOW_EMPTY_PASSWORD: 'no',
-        REDIS_URL: connectionUrl,
-      };
-    }
-
-    return null;
-  }
-
-  private datastoreVolumeMountPath(type: ComponentType): string | null {
-    if (type === 'redis') return '/bitnami/redis/data';
-    return null;
   }
 
   private async attachServiceVolume(
@@ -2291,156 +1906,19 @@ export class RailwayAdapter implements
     return volume;
   }
 
-  /** Snapshot APIs address a volume INSTANCE, never its parent volume ID.
-   * Pinned official CLI database/pitr.rs:1308-1437 establishes that distinction.
-   * Observation and creation never alter a service, volume mount, or database URL.
-   */
-  async observeDatabaseCheckpointSource(
-    target: Pick<RailwayVolumeTarget, 'projectId' | 'environmentId' | 'serviceId'>
-  ): Promise<DatabaseCheckpointSource> {
-    if (!this.client) throw new Error('Railway checkpoint observation requires a connected adapter.');
-    if (Object.values(target).some((value) => typeof value !== 'string' || !value.trim())) {
-      throw new Error('Railway checkpoints require exact project, environment and service identities.');
-    }
-    try {
-      const volume = await this.resolveBackupVolume(target);
-      const result = await this.client.request<unknown>(gql`
-        query DatabaseCheckpointBackups($volumeInstanceId: String!) {
-          volumeInstanceBackupList(volumeInstanceId: $volumeInstanceId) {
-            id externalId name createdAt expiresAt usedMB referencedMB volumeInstanceSizeMB
-          }
-        }
-      `, { volumeInstanceId: volume.instanceId });
-      if (!isRecord(result) || !Array.isArray(result.volumeInstanceBackupList)) {
-        throw new Error('Railway did not return a complete checkpoint inventory.');
-      }
-      const backups: DatabaseCheckpointBackup[] = [];
-      const ids = new Set<string>();
-      const externalIds = new Set<string>();
-      for (const entry of result.volumeInstanceBackupList) {
-        if (!isRecord(entry)
-          || typeof entry.id !== 'string' || !entry.id.trim()
-          || typeof entry.externalId !== 'string' || !entry.externalId.trim()
-          || (entry.name !== null && typeof entry.name !== 'string')
-          || typeof entry.createdAt !== 'string' || !Number.isFinite(Date.parse(entry.createdAt))
-          || (entry.expiresAt !== null && (typeof entry.expiresAt !== 'string' || !Number.isFinite(Date.parse(entry.expiresAt))))
-          || ['usedMB', 'referencedMB', 'volumeInstanceSizeMB'].some((key) => entry[key] !== null
-            && (typeof entry[key] !== 'number' || !Number.isSafeInteger(entry[key]) || entry[key] < 0))
-          || ids.has(entry.id) || externalIds.has(entry.externalId)) {
-          throw new Error('Railway returned incomplete, malformed or duplicate checkpoint evidence.');
-        }
-        ids.add(entry.id);
-        externalIds.add(entry.externalId);
-        backups.push({ id: entry.id, externalId: entry.externalId, name: entry.name as string | null,
-          createdAt: entry.createdAt, expiresAt: entry.expiresAt as string | null,
-          usedMB: entry.usedMB as number | null, referencedMB: entry.referencedMB as number | null,
-          volumeInstanceSizeMB: entry.volumeInstanceSizeMB as number | null });
-      }
-      return { provider: 'railway', providerScope: { projectId: target.projectId, environmentId: target.environmentId },
-        primaryExternalId: target.serviceId, resourceIdentity: { volumeId: volume.volumeId, volumeInstanceId: volume.instanceId }, backups };
-    } catch (error) {
-      throw this.checkpointObservationError(error, 'source_inventory');
-    }
-  }
-
-  private checkpointObservationError(error: unknown, stage: DatabaseCheckpointObservationFailure['stage']): DatabaseCheckpointObservationError {
-    if (error instanceof DatabaseCheckpointObservationError) return error;
+  private classifyTaskDiagnostic(stage: RecoveryDiagnostic['stage'], error: unknown): RecoveryDiagnostic {
     const response = isRecord(error) && isRecord(error.response) ? error.response : undefined;
     const httpStatus = typeof response?.status === 'number' ? response.status : undefined;
     const errors = Array.isArray(response?.errors) ? response.errors.filter(isRecord) : [];
-    let category: DatabaseCheckpointObservationFailure['category'] = 'unknown';
-    // Official CLI f60f3a7 src/client.rs parse_graphql_response recognizes this
-    // phrase. Classify it locally; the provider message itself must never escape.
+    let category: RecoveryDiagnostic['category'] = 'unknown';
     if (httpStatus === 401 || httpStatus === 403
       || errors.some((entry) => typeof entry.message === 'string' && entry.message.toLowerCase().includes('not authorized'))) {
       category = 'authorization';
-    } else if (httpStatus === 429) {
-      category = 'rate_limit';
-    } else if (this.isGraphqlSchemaCompatibilityError(error)) {
-      category = 'schema';
-    } else if ((httpStatus !== undefined && httpStatus >= 400 && httpStatus <= 599) || errors.length > 0) {
-      category = 'provider';
-    }
-    return new DatabaseCheckpointObservationError(stage, category, httpStatus);
-  }
-
-  private checkpointIdentity(source: DatabaseCheckpointIdentity): DatabaseCheckpointIdentity {
-    const id = z.string().trim().min(1);
-    return z.object({ provider: z.literal('railway'), primaryExternalId: id,
-      providerScope: z.object({ projectId: id, environmentId: id }).strict(),
-      resourceIdentity: z.object({ volumeId: id, volumeInstanceId: id }).strict(),
-    }).strict().parse(source);
-  }
-
-  async observeDatabaseCheckpointRequest(binding: DatabaseCheckpointBinding): Promise<DatabaseCheckpointObservation> {
-    const source = this.checkpointIdentity(binding.source);
-    if (binding.acknowledged !== true || !binding.operationId) return { state: 'unknown' };
-    const workflow = await this.observeDatabaseCheckpointWorkflow(binding.operationId);
-    if (workflow.state === 'error') return { state: 'failed' };
-    if (workflow.state === 'not-found') return { state: 'unknown' };
-    if (workflow.state !== 'complete') return { state: 'pending' };
-    const observed = await this.observeDatabaseCheckpointSource({ projectId: source.providerScope.projectId!,
-      environmentId: source.providerScope.environmentId!, serviceId: source.primaryExternalId });
-    if (!checkpointIdentityMatches(source, observed)) return { state: 'unknown' };
-    const matches = observed.backups.filter(backup => backup.name === binding.label
-      && !binding.beforeBackupIds.includes(backup.id)
-      && typeof backup.externalId === 'string' && !binding.beforeBackupExternalIds.includes(backup.externalId)
-      // The provider can round to seconds; allow only the original five-second tolerance.
-      && Date.parse(backup.createdAt) >= Date.parse(binding.requestStartedAt) - 5000
-      && (backup.expiresAt === null || Date.parse(backup.expiresAt) > Date.now()));
-    if (matches.length > 1) return { state: 'unknown' };
-    return matches.length === 1 ? { state: 'complete', source, backup: matches[0]! } : { state: 'pending' };
-  }
-
-  async createDatabaseCheckpoint(source: DatabaseCheckpointIdentity, label: string): Promise<{ workflowId: string | null }> {
-    if (!this.client) throw new Error('Railway checkpoint creation requires a connected adapter.');
-    source = this.checkpointIdentity(source);
-    if (!/^[a-z0-9-]{1,128}$/.test(label)) throw new Error('Invalid checkpoint operation label.');
-    const fresh = await this.observeDatabaseCheckpointSource({
-      projectId: source.providerScope.projectId!, environmentId: source.providerScope.environmentId!,
-      serviceId: source.primaryExternalId,
-    });
-    if (!checkpointIdentityMatches(fresh, source)
-      || fresh.backups.some((backup) => backup.name === label)) {
-      throw new Error('Railway checkpoint source changed or its operation label already exists. Creation refused.');
-    }
-    try {
-      const result = await this.client.request<unknown>(gql`
-        mutation DatabaseCheckpointCreate($volumeInstanceId: String!, $name: String!) {
-          volumeInstanceBackupCreate(volumeInstanceId: $volumeInstanceId, name: $name) { workflowId }
-        }
-      `, { volumeInstanceId: source.resourceIdentity.volumeInstanceId, name: label });
-      if (!isRecord(result) || !isRecord(result.volumeInstanceBackupCreate)
-        || (result.volumeInstanceBackupCreate.workflowId !== null
-          && (typeof result.volumeInstanceBackupCreate.workflowId !== 'string'
-            || !result.volumeInstanceBackupCreate.workflowId.trim()))) {
-        throw new Error('Missing checkpoint workflow acknowledgement.');
-      }
-      return { workflowId: result.volumeInstanceBackupCreate.workflowId as string | null };
-    } catch {
-      throw new Error('Railway checkpoint creation outcome is uncertain. Retain the operation record; do not retry creation.');
-    }
-  }
-
-  async observeDatabaseCheckpointWorkflow(workflowId: string): Promise<{ state: 'running' | 'complete' | 'error' | 'not-found' }> {
-    if (!this.client || typeof workflowId !== 'string' || !workflowId.trim()) {
-      throw new Error('Railway checkpoint workflow observation requires a connected adapter and exact workflow identity.');
-    }
-    try {
-      const result = await this.client.request<unknown>(gql`
-        query DatabaseCheckpointWorkflow($workflowId: String!) {
-          workflowStatus(workflowId: $workflowId) { status }
-        }
-      `, { workflowId });
-      const states = { Running: 'running', Complete: 'complete', Error: 'error', NotFound: 'not-found' } as const;
-      if (!isRecord(result) || !isRecord(result.workflowStatus)
-        || typeof result.workflowStatus.status !== 'string' || !Object.hasOwn(states, result.workflowStatus.status)) {
-        throw new DatabaseCheckpointObservationError('workflow_status', 'invalid_response');
-      }
-      return { state: states[result.workflowStatus.status as keyof typeof states] };
-    } catch (error) {
-      throw this.checkpointObservationError(error, 'workflow_status');
-    }
+    } else if (httpStatus === 429) category = 'rate-limit';
+    else if (this.isGraphqlSchemaCompatibilityError(error)) category = 'schema';
+    else if ((httpStatus !== undefined && httpStatus >= 400 && httpStatus <= 599) || errors.length > 0) category = 'provider';
+    const base = recoveryFailure(stage, category, error).diagnostic;
+    return httpStatus === undefined || base.httpStatus !== undefined ? base : { ...base, httpStatus };
   }
 
   private async waitForCreatedServiceVolume(
@@ -2580,61 +2058,6 @@ export class RailwayAdapter implements
       deleted: false,
       error: lastError ?? `volume ${volumeId} still exists after ${attempts} observation attempts.`,
     };
-  }
-
-  private async redeployDatastoreService(
-    serviceId: string,
-    environmentId: string
-  ): Promise<{ success: boolean; error?: string }> {
-    if (!this.client) {
-      return { success: false, error: 'Not connected. Call connect() first.' };
-    }
-    const mutation = gql`
-      mutation ServiceInstanceRedeploy($serviceId: String!, $environmentId: String!) {
-        serviceInstanceRedeploy(serviceId: $serviceId, environmentId: $environmentId)
-      }
-    `;
-    try {
-      await this.client.request(mutation, { serviceId, environmentId });
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: this.describeError(error) };
-    }
-  }
-
-  private async upsertServiceVariables(
-    projectId: string,
-    serviceId: string,
-    environmentId: string,
-    variables: Record<string, string>
-  ): Promise<{ success: boolean; error?: string }> {
-    if (!this.client) {
-      return { success: false, error: 'Not connected. Call connect() first.' };
-    }
-
-    const mutation = gql`
-      mutation UpsertVariables($projectId: String!, $serviceId: String!, $environmentId: String!, $variables: EnvironmentVariables!) {
-        variableCollectionUpsert(
-          input: {
-            projectId: $projectId
-            serviceId: $serviceId
-            environmentId: $environmentId
-            variables: $variables
-          }
-        )
-      }
-    `;
-    try {
-      await this.client.request(mutation, {
-        projectId,
-        serviceId,
-        environmentId,
-        variables,
-      });
-      return { success: true };
-    } catch (error) {
-      return { success: false, error: this.describeError(error) };
-    }
   }
 
   private async resolveRailwayEnvironmentId(
@@ -4465,39 +3888,6 @@ export class RailwayAdapter implements
     if (!this.client) {
       throw new Error('Not connected. Call connect() first.');
     }
-    if (options?.declaredTask?.databaseTask) {
-      const source = options.declaredTask.databaseTask.source;
-      const phase = options.declaredTask.databaseTask.state?.phase;
-      const observeOrCleanupOnly = phase && ['deployed', 'terminal', 'cleanup-attempted', 'complete'].includes(phase);
-      let registryCredentials = options.declaredTask.registryCredentials;
-      const githubRepo = parseGitHubRepoFromRemote(options.gitRemoteUrl);
-      if (!observeOrCleanupOnly && !registryCredentials && options.declaredTask.expectedImage.startsWith('ghcr.io/')) {
-        try {
-          registryCredentials = (await import('../github/package-pull.js')).githubPackagePullCredentials({ githubRepo: githubRepo ?? undefined }) ?? undefined;
-        } catch { /* A credential selection failure remains a closed private task preflight. */ }
-      }
-      options = { ...options, declaredTask: { ...options.declaredTask, registryCredentials } };
-      return runRailwayDatabaseTask({ client: this.client, environment, service, command, options,
-        verifyVolume: async () => {
-          const volume = await this.resolveBackupVolume({ projectId: source.providerScope.projectId!,
-            environmentId: source.providerScope.environmentId!, serviceId: source.primaryExternalId }, source.resourceIdentity.volumeId);
-          if (volume.instanceId !== source.resourceIdentity.volumeInstanceId) throw new Error('Database volume identity changed.');
-        },
-        cleanup: async (id, instanceId, taskName) => {
-          const target = { scope: 'environment' as const, projectId: source.providerScope.projectId!, environmentId: source.providerScope.environmentId! };
-          const instance = await this.inspectServiceInstance(id, target.environmentId);
-          if (instance.state === 'absent') return { success: true };
-          if (instance.state !== 'present' || instance.instanceId !== instanceId) return { success: false };
-          const result = await this.client!.request<unknown>(gql`
-            query DatabaseTaskCleanupOwnership($id: String!) { service(id: $id) { id name projectId deletedAt } }
-          `, { id });
-          if (!isRecord(result) || !isRecord(result.service) || result.service.id !== id
-            || result.service.name !== taskName || result.service.projectId !== target.projectId || result.service.deletedAt !== null) return { success: false };
-          return this.deleteService(id, target, { allowMutation: true });
-        },
-        logs: id => this.getDeploymentLogs(id, 500),
-      });
-    }
     const client = this.client;
     const startedAt = Date.now();
     const cleanupWarnings: string[] = [];
@@ -4567,7 +3957,7 @@ export class RailwayAdapter implements
         prepared = await this.prepareDeclaredTask(projectId, environmentId, sourceServiceId, declaredTask);
       } catch (error) {
         return fail('Declared environment task preflight failed', error instanceof Error ? error.message : String(error),
-          undefined, recoveryFailure(taskStage, 'unknown', this.checkpointObservationError(error, 'source_inventory')).diagnostic);
+          undefined, this.classifyTaskDiagnostic(taskStage, error));
       }
     } else {
       const sweepWarning = await this.sweepTaskServices(projectId, environmentId);
@@ -4668,7 +4058,7 @@ export class RailwayAdapter implements
         'Could not create the temporary Railway task service',
         error instanceof Error ? error.message : String(error),
         declaredTask ? { executionId: declaredTask.executionId, taskService: taskName, ambiguousCreate: true, ownershipVerified: false } : undefined,
-        recoveryFailure(taskStage, 'unknown', this.checkpointObservationError(error, 'source_inventory')).diagnostic
+        this.classifyTaskDiagnostic(taskStage, error)
       );
     }
 
@@ -4680,8 +4070,7 @@ export class RailwayAdapter implements
         'The created Railway task ownership could not be verified',
         'Inspect the exact execution before retrying; its acknowledged service has been retained.',
         { executionId: declaredTask.executionId, taskService: taskName, taskServiceId, ambiguousCreate: true, ownershipVerified: false },
-        recoveryFailure(taskStage, error === undefined ? 'invalid-response' : 'unknown',
-          error === undefined ? undefined : this.checkpointObservationError(error, 'source_inventory')).diagnostic
+        error === undefined ? recoveryFailure(taskStage, 'invalid-response').diagnostic : this.classifyTaskDiagnostic(taskStage, error)
       );
       try {
         const ownership = await client.request<unknown>(gql`
@@ -4902,7 +4291,7 @@ export class RailwayAdapter implements
         `Railway environment task failed for ${service.name}`,
         error instanceof Error ? error.message : String(error),
         declaredTask ? { executionId: declaredTask.executionId, taskService: taskName, taskServiceId } : undefined,
-        recoveryFailure(taskStage, 'unknown', this.checkpointObservationError(error, 'source_inventory')).diagnostic
+        this.classifyTaskDiagnostic(taskStage, error)
       );
     }
 
@@ -5704,28 +5093,6 @@ export class RailwayAdapter implements
     }
   }
 
-  async synchronizeDatabasePasswordIssuer(target: { projectId: string; environmentId: string; serviceId: string }, password: string): Promise<void> {
-    if (!this.client || !password) throw new Error('Database password issuer synchronization is unavailable.');
-    const instance = await this.inspectServiceInstance(target.serviceId, target.environmentId);
-    if (instance.state !== 'present') throw new Error('The exact database service instance is absent or unknown.');
-    const before = await this.getServiceVariables(target.projectId, target.serviceId, target.environmentId);
-    if (!before.POSTGRES_PASSWORD) throw new Error('The bound password issuer is unavailable.');
-    if (before.POSTGRES_PASSWORD === password) return;
-    try {
-      const result = await this.client.request<{ variableCollectionUpsert?: boolean }>(gql`
-        mutation RotateDatabasePasswordIssuer($projectId: String!, $environmentId: String!, $serviceId: String!, $variables: EnvironmentVariables!) {
-          variableCollectionUpsert(input: { projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId,
-            variables: $variables, replace: false, skipDeploys: true })
-        }
-      `, { ...target, variables: { POSTGRES_PASSWORD: password } });
-      if (result.variableCollectionUpsert !== true) throw new Error('Password issuer write was not acknowledged.');
-    } catch {
-      // The write may have committed. Exact readback is the only recovery proof.
-    }
-    const after = await this.getServiceVariables(target.projectId, target.serviceId, target.environmentId);
-    if (after.POSTGRES_PASSWORD !== password) throw new Error('Database password issuer synchronization remains unconfirmed.');
-  }
-
   // Retained solely to clean up owned proxy leases created by older versions.
   async releaseTemporaryDatabaseAccess(
     environment: Environment,
@@ -5894,7 +5261,18 @@ export class RailwayAdapter implements
       throw new Error('Not connected. Call connect() first.');
     }
     const scopeError = await this.globalSourceMutationScopeError(params);
-    if (scopeError) return { success: false, message: 'Railway deploy-source connection is blocked', error: scopeError };
+    if (scopeError) {
+      // Applying settings re-asserts the source. An instance already on it needs no
+      // global write, so a service shared with other environments is not refused.
+      if (params.projectId && params.environmentId && await railwaySourceIsLinked(this.client, {
+        projectId: params.projectId, environmentId: params.environmentId, serviceId: params.serviceId,
+        repo: params.repo, branch: params.branch,
+      })) {
+        return { success: true, message: 'Railway service is already connected to this repository and branch',
+          data: { repo: params.repo, branch: params.branch } };
+      }
+      return { success: false, message: 'Railway deploy-source connection is blocked', error: scopeError };
+    }
 
     const mutation = gql`
       mutation ServiceConnect($id: String!, $input: ServiceConnectInput!) {
@@ -6028,7 +5406,7 @@ export class RailwayAdapter implements
       records.push(normalized);
     }
 
-    const verificationHost = status?.verificationDnsHost?.trim().replace(/\.$/, '');
+    const verificationHost = status?.verificationDnsHost?.trim();
     const verificationToken = status?.verificationToken?.trim();
     if (verificationHost && verificationToken) {
       records.push({
@@ -8531,14 +7909,12 @@ providerRegistry.register({
         environmentTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live' },
         recoveryTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
         privateMigrationSourceInspection: 'railway-postgres-ssh',
-        databaseInitializationTasks: { variableMode: 'references', execution: 'temporary-workload', status: 'ready-for-live', databaseProviders: ['railway'] },
         serviceVolumes: { workloadKinds: ['web'], retention: 'retain-only' } },
       databaseEngines: ['postgres'],
       databaseTeardownVolume: true,
       databaseConnectivity: nativeDatabaseConnectivity.railway,
-      dailyBackups: { database: true, volume: true },
-      databaseResilience: { checkpoints: true },
       cacheEngines: ['redis'],
+      cacheCreation: 'existing-only',
       cacheConnectivity: { compatibleHostingProviders: ['railway'] },
       queue: { backend: 'postgres', resources: 'application-managed' },
     },

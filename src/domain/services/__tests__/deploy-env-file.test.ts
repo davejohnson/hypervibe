@@ -29,6 +29,21 @@ function initRepo(root: string, ignoreRules = '/.env\n/.env.production\n/.env.st
 }
 
 describe('deploy-env-file', () => {
+  it.each(['runtime', 'all', 'explicit'] as const)('keeps Google login settings out of %s app imports', mode => {
+    const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-google-env-'));
+    try {
+      const envFile = path.join(root, 'private.env');
+      const keys = ['CLOUDSDK_CONFIG', 'GOOGLE_APPLICATION_CREDENTIALS', 'google_application_credentials'];
+      writeFileSync(envFile, [...keys.map(key => key + '=/private/session'), 'APP_VALUE=ok'].join('\n'), { mode: 0o600 });
+      const result = loadDeployEnvFile({ envFile, mode, includeKeys: [...keys, 'APP_VALUE'] });
+      expect(result?.vars).toEqual({ APP_VALUE: 'ok' });
+      expect(result?.skippedKeys).toEqual(expect.arrayContaining(keys));
+      expect(JSON.stringify(result)).not.toContain('/private/session');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each(['runtime', 'all', 'explicit'] as const)('never includes HYPERVIBE_ credentials in %s mode, even when explicitly selected', mode => {
     const root = mkdtempSync(path.join(tmpdir(), 'hypervibe-reserved-env-'));
     try {

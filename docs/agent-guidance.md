@@ -20,7 +20,7 @@ without installing a skill.
 | Codex | Complete instructions; no artificial 2,048/4,096 limit | Native skill, tool results, full resource |
 | Claude Code 2.1.296 and later | Authored summary within 4,096 characters | Native skill, tool results, full resource |
 | Older Claude Code or an unknown Claude version | Authored summary within 2,048 characters | Native skill, tool results, full resource |
-| OpenCode and other clients | Complete instructions | Installed skill where supported, tool results, full resource |
+| Antigravity, OpenCode and other clients | Complete instructions | Installed skill where supported, tool results, full resource |
 
 [Claude documents the version-dependent truncation limits](https://code.claude.com/docs/en/mcp#tool-search-for-mcp-server-authors).
 The server selects the summary using MCP `clientInfo`, and changes only the
@@ -50,7 +50,7 @@ does not publish a marketplace listing. The direct npx installer is the default
 path and also serves clients without native plugin support. OpenCode receives
 its supported skill/configuration layout, not a fictitious shared plugin format.
 
-The macOS build bundles the canonical skill with its server. Codex Connect
+The macOS build bundles both skills with its server. Connecting Antigravity or Codex
 installs missing or owned outdated guidance through the bundled launcher's
 skill-only mode, with separate read-only status and an explicit update control.
 Custom guidance is preserved. For other existing companion-managed connections,

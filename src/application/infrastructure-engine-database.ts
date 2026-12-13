@@ -32,7 +32,7 @@ import {
 export { DATABASE_LOGINS, DATABASE_OWNER_ROLE };
 export type DatabaseLogin = typeof DATABASE_LOGINS[number];
 
-export type DatabaseCredentialMode = 'initialize' | 'rotate' | 'revoke' | 'restrict';
+export type DatabaseCredentialMode = 'initialize' | 'revoke' | 'restrict';
 
 export interface DatabaseCredentialMetadata {
   operation: string;
@@ -48,7 +48,7 @@ export interface DatabaseCredentialMetadata {
   labels: Record<string, string>;
   databaseName: string;
   generation: number;
-  /** rotate: the login that becomes active; revoke: the login whose password is scrambled. */
+  /** The login reviewed for restriction or retirement. */
   login?: DatabaseLogin;
 }
 
@@ -172,7 +172,7 @@ export async function setCloudSqlLoginPassword(token: string, gcpProjectId: stri
 }
 
 /** Makes `login` act as the shared owner role on every connection, then proves it. */
-async function verifyLogin(serviceAccount: Record<string, unknown>, connectionName: string, login: DatabaseLogin, secret: string, databaseName: string): Promise<boolean> {
+async function verifyLogin(serviceAccount: Record<string, unknown>, connectionName: string, login: DatabaseLogin, secret: string, databaseName: string, operatorToken?: string): Promise<boolean> {
   return withCloudSqlSession(serviceAccount, connectionName, login, secret, databaseName, async (client) => {
     // Setup gives each login a default of acting as app_owner. Only set it when missing, and
     // only as the login itself: SET ROLE NONE returns to the session user, whereas RESET ROLE
@@ -185,7 +185,7 @@ async function verifyLogin(serviceAccount: Record<string, unknown>, connectionNa
     await client.query(`SET role = '${DATABASE_OWNER_ROLE}'`);
     const { rows } = await client.query<{ role: string }>(`SELECT current_user AS role`);
     return rows[0]?.role === DATABASE_OWNER_ROLE;
-  });
+  }, operatorToken);
 }
 
 type SqlInstance = {
@@ -217,12 +217,12 @@ async function limitCloudSqlRoles(token: string, meta: DatabaseCredentialMetadat
 }
 
 /** Prepare explicit CONNECT grants before removing the provider role, including across an interrupted two-login change. */
-async function restrictExistingLogins(token: string, serviceAccount: Record<string, unknown>, meta: DatabaseCredentialMetadata, connectionName: string, alreadyRestricted: boolean): Promise<ActionResult> {
+async function restrictExistingLogins(token: string, serviceAccount: Record<string, unknown>, meta: DatabaseCredentialMetadata, connectionName: string, alreadyRestricted: boolean, operatorToken?: string): Promise<ActionResult> {
   if (!meta.expectedVersion || !isLogin(meta.login)) return changedCredential();
   const saved = await readSecretVersionValue(token, meta.gcpProjectId, meta.secretId, meta.expectedVersion);
   const current = saved.state === 'present' ? parseConnectionUrl(saved.value) : undefined;
   if (!current || current.login !== meta.login || current.databaseName !== meta.databaseName || current.connectionName !== connectionName) return changedCredential();
-  const session = <T>(work: (client: pg.Client) => Promise<T>) => withCloudSqlSession(serviceAccount, connectionName, current.login, current.password, meta.databaseName, work);
+  const session = <T>(work: (client: pg.Client) => Promise<T>) => withCloudSqlSession(serviceAccount, connectionName, current.login, current.password, meta.databaseName, work, operatorToken);
   if (!alreadyRestricted) {
     await session(client => prepareGcpAppDatabasePermissions(client, meta.databaseName, meta.workerIamUser));
     for (const login of [otherLogin(meta.login), meta.login]) {
@@ -240,8 +240,10 @@ async function restrictExistingLogins(token: string, serviceAccount: Record<stri
   return { success: true, message: 'Both app logins now have the application owner role without server administration. Their passwords were preserved.' };
 }
 
-export async function executeDatabaseCredential(token: string, serviceAccount: Record<string, unknown>, action: PlanAction): Promise<ActionResult> {
+export async function executeDatabaseCredential(token: string, serviceAccount: Record<string, unknown>, action: PlanAction, operatorToken?: string): Promise<ActionResult> {
+  const sessionToken = operatorToken ?? (serviceAccount.auth_mode === 'impersonation' ? token : undefined);
   const meta = action.metadata as unknown as DatabaseCredentialMetadata;
+  if (!['initialize', 'restrict', 'revoke'].includes(meta.mode)) return changedCredential();
   let container = await observeSecret(token, meta.gcpProjectId, meta.secretId);
   if (container.state === 'unknown' && meta.mode === 'initialize') {
     // An earlier run was stopped between Google storing a version and Hypervibe recording it. Both logins get new
@@ -265,7 +267,7 @@ export async function executeDatabaseCredential(token: string, serviceAccount: R
     const active = previous['hv-db-login'];
     if (meta.mode === 'restrict' ? (active !== meta.login || previous['hv-db-retire'] || Number(previous['hv-db-generation']) !== meta.generation)
       : (previous['hv-db-access'] !== 'database-only' || otherLogin(active) !== meta.login
-        || (meta.mode === 'revoke' ? previous['hv-db-retire'] !== meta.login : previous['hv-db-retire'] !== undefined))) return changedCredential();
+        || previous['hv-db-retire'] !== meta.login)) return changedCredential();
   }
   const instanceResponse = await sqlAdmin(token, meta.gcpProjectId, `instances/${meta.instanceName}`);
   if (instanceResponse.status === 404) return { success: false, status: 'blocked', message: `Database instance ${meta.instanceName} does not exist yet.` };
@@ -274,22 +276,21 @@ export async function executeDatabaseCredential(token: string, serviceAccount: R
   if (scoped && !isReviewedInstance(instance, meta, meta.labels['hv-environment'])) return changedCredential();
   if (instance.state !== 'RUNNABLE' || !instance.connectionName) return { success: false, status: 'pending', message: `Database instance ${meta.instanceName} is not ready yet.` };
   if (instance.settings?.userLabels?.['managed-by'] !== 'hypervibe') return { success: false, status: 'blocked', message: `Database instance ${meta.instanceName} is not managed by Hypervibe.` };
-  const labelsFor = (login: DatabaseLogin, retire?: DatabaseLogin) => ({
+  const labelsFor = (login: DatabaseLogin) => ({
     ...meta.labels, 'hv-db-instance': meta.instanceName, 'hv-db-login': login, 'hv-db-generation': String(meta.generation),
     ...(scoped ? { 'hv-db-access': 'database-only' } : {}),
     ...(scoped && (meta.mode === 'initialize' || previous['hv-db-setup'] === 'managed') ? { 'hv-db-setup': 'managed' } : {}),
-    ...(retire ? { 'hv-db-retire': retire } : {}),
   });
 
   try {
-    if (meta.mode === 'restrict') return await restrictExistingLogins(token, serviceAccount, meta, instance.connectionName, previous['hv-db-access'] === 'database-only');
+    if (meta.mode === 'restrict') return await restrictExistingLogins(token, serviceAccount, meta, instance.connectionName, previous['hv-db-access'] === 'database-only', sessionToken);
     const usersResponse = await sqlAdmin(token, meta.gcpProjectId, `instances/${meta.instanceName}/users`);
     if (!usersResponse.ok) return { success: false, status: 'blocked', message: `Listing database logins returned HTTP ${usersResponse.status}.` };
     const existing = new Set(((await usersResponse.json() as { items?: Array<{ name?: string }> }).items ?? []).map((item) => item.name));
     if (meta.mode === 'initialize') {
       if (scoped) {
         if (!meta.setupLogin) return changedCredential();
-        const failure = await bootstrapGcpDatabaseOwner(token, serviceAccount, meta, instance.connectionName);
+        const failure = await bootstrapGcpDatabaseOwner(token, serviceAccount, meta, instance.connectionName, sessionToken);
         if (failure) return failure;
       }
       const secrets: Record<DatabaseLogin, string> = { app_a: password(), app_b: password() };
@@ -307,36 +308,19 @@ export async function executeDatabaseCredential(token: string, serviceAccount: R
         await client.query(`ALTER DATABASE ${meta.databaseName} OWNER TO ${DATABASE_OWNER_ROLE}`);
         // Cloud SQL leaves public to its admin role; the app's tables belong to the owner role.
         await client.query(`ALTER SCHEMA public OWNER TO ${DATABASE_OWNER_ROLE}`);
-      });
+      }, sessionToken);
       for (const login of DATABASE_LOGINS) {
-        if (!await verifyLogin(serviceAccount, instance.connectionName, login, secrets[login], meta.databaseName)) {
+        if (!await verifyLogin(serviceAccount, instance.connectionName, login, secrets[login], meta.databaseName, sessionToken)) {
           return { success: false, message: `Database login ${login} could not act as ${DATABASE_OWNER_ROLE}.` };
         }
       }
       if (scoped) await withCloudSqlSession(serviceAccount, instance.connectionName, 'app_a', secrets.app_a, meta.databaseName, async client => {
         await prepareGcpAppDatabasePermissions(client, meta.databaseName, meta.workerIamUser);
         await verifyGcpAppDatabasePermissions(client, meta.databaseName, meta.workerIamUser);
-      });
+      }, sessionToken);
       const failure = await writeSecretVersion(token, meta.gcpProjectId, meta.secretId, labelsFor('app_a'), connectionUrl('app_a', secrets.app_a, meta.databaseName, instance.connectionName));
       if (failure) return failure;
-      // app_b's password is discarded on purpose; the first rotation sets a new one.
       return { success: true, message: `Database logins are ready; the app connects as app_a through ${meta.secretId}.` };
-    }
-
-    if (meta.mode === 'rotate') {
-      const next = meta.login!;
-      const secret = password();
-      if (scoped && !existing.has(next)) return { success: false, status: 'blocked', message: 'The inactive database login is missing. Its role and login defaults must be restored before password rotation.' };
-      const set = await setCloudSqlLoginPassword(token, meta.gcpProjectId, meta.instanceName, next, secret, existing.has(next));
-      if (set !== 'done') return set;
-      if (!await verifyLogin(serviceAccount, instance.connectionName, next, secret, meta.databaseName)) {
-        return { success: false, message: `The new password for ${next} did not work; the app keeps using its current login.` };
-      }
-      if (scoped) await withCloudSqlSession(serviceAccount, instance.connectionName, next, secret, meta.databaseName,
-        client => verifyGcpAppDatabasePermissions(client, meta.databaseName, meta.workerIamUser));
-      const failure = await writeSecretVersion(token, meta.gcpProjectId, meta.secretId, labelsFor(next, otherLogin(next)), connectionUrl(next, secret, meta.databaseName, instance.connectionName));
-      if (failure) return failure;
-      return { success: true, message: `A new password for ${next} is published. The app keeps running on its current login until its services move to the new secret version.` };
     }
 
     // revoke: every service now runs the new secret version, so the old password can go.
@@ -380,7 +364,8 @@ export interface WorkerWakeGrantMetadata {
  * owner role creates later. Granted as the owner role through the app's own
  * login, so no broader database role is involved.
  */
-export async function grantWorkerWakeRead(token: string, serviceAccount: Record<string, unknown>, action: PlanAction): Promise<ActionResult> {
+export async function grantWorkerWakeRead(token: string, serviceAccount: Record<string, unknown>, action: PlanAction, operatorToken?: string): Promise<ActionResult> {
+  const sessionToken = operatorToken ?? (serviceAccount.auth_mode === 'impersonation' ? token : undefined);
   const meta = action.metadata as unknown as WorkerWakeGrantMetadata;
   const instanceResponse = await sqlAdmin(token, meta.gcpProjectId, `instances/${meta.instanceName}`);
   if (!instanceResponse.ok) return { success: false, status: 'blocked', message: `Cloud SQL returned HTTP ${instanceResponse.status} for ${meta.instanceName}.` };
@@ -405,7 +390,7 @@ export async function grantWorkerWakeRead(token: string, serviceAccount: Record<
       await client.query(`GRANT USAGE ON SCHEMA public TO ${user}`);
       await client.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${user}`);
       await client.query(`ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO ${user}`);
-    });
+    }, sessionToken);
   } catch (error) {
     return { success: false, message: `Granting the worker waker read access failed: ${error instanceof Error ? error.message.replace(/postgresql:\/\/\S+/g, '<redacted>') : 'unknown error'}.` };
   }

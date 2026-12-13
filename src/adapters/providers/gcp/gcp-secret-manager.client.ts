@@ -84,20 +84,6 @@ export function deleteSecret(token: string, gcpProjectId: string, secretId: stri
   return request(token, secretUrl(gcpProjectId, secretId), { method: 'DELETE' });
 }
 
-/** Metadata of the latest version (never its value). */
-export function latestSecretVersion(token: string, gcpProjectId: string, secretId: string): Promise<Response> {
-  return request(token, `${secretUrl(gcpProjectId, secretId)}/versions/latest`);
-}
-
-export function enabledSecretVersions(token: string, gcpProjectId: string, secretId: string): Promise<Response> {
-  return request(token, `${secretUrl(gcpProjectId, secretId)}/versions?filter=state:ENABLED`);
-}
-
-/** Disables one version by its full resource name. */
-export function disableSecretVersion(token: string, versionName: string): Promise<Response> {
-  return request(token, `${API}/${versionName}:disable`, { method: 'POST', body: '{}' });
-}
-
 /** Reads the latest version's value. The caller must not log or return it. */
 export function accessLatestSecretVersion(token: string, gcpProjectId: string, secretId: string): Promise<Response> {
   return fetch(`${secretUrl(gcpProjectId, secretId)}/versions/latest:access`, { headers: { Authorization: `Bearer ${token}` } });

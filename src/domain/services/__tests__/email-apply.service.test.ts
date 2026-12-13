@@ -421,24 +421,6 @@ describe('declarative email apply', () => {
         account: { id: 'account-1' },
       });
     vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([]);
-    const upsertDnsRecord = vi.spyOn(CloudflareAdapter.prototype, 'upsertDnsRecord')
-      .mockImplementation(async (zoneId, name, type, content, options) => ({
-        action: 'created',
-        record: {
-          id: `dns-${name}`,
-          zone_id: zoneId,
-          zone_name: 'invoiceperfect.com',
-          name,
-          type,
-          content,
-          proxiable: type === 'CNAME',
-          proxied: false,
-          ttl: 1,
-          created_on: '',
-          modified_on: '',
-          ...(options?.priority !== undefined ? { priority: options.priority } : {}),
-        },
-      }));
 
     const result = await applyEmailAction({
       project,
@@ -461,7 +443,6 @@ describe('declarative email apply', () => {
 
     expect(result).toMatchObject({ success: false, status: 'blocked' });
     expect(findZone).not.toHaveBeenCalled();
-    expect(upsertDnsRecord).not.toHaveBeenCalled();
   });
 
   it('creates and verifies the exact service-targeted inbound parse route', async () => {
@@ -723,30 +704,8 @@ describe('declarative email apply', () => {
     }), 'wh-1');
   });
 
-  it('creates a forwarding destination through a parent-zone Cloudflare connection and stops pending verification', async () => {
-    const connection = new ConnectionRepository().create({
-      provider: 'cloudflare',
-      scope: 'invoiceperfect.com',
-      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'cloudflare-token' }),
-    });
-    new ConnectionRepository().updateStatus(connection.id, 'verified');
-    const findZone = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName')
-      .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({
-        id: 'zone-1',
-        name: 'invoiceperfect.com',
-        status: 'active',
-        paused: false,
-        type: 'full',
-        name_servers: [],
-        account: { id: 'account-1' },
-      });
-    vi.spyOn(CloudflareAdapter.prototype, 'listEmailRoutingAddresses').mockResolvedValue([]);
-    const create = vi.spyOn(CloudflareAdapter.prototype, 'createEmailRoutingAddress').mockResolvedValue({
-      id: 'destination-1',
-      email: 'owner@example.net',
-      verified: null,
-    });
+  it('blocks legacy direct Email Routing actions so all forwarding changes go through OpenTofu', async () => {
+    const findZone = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
     const spec = environmentSpecSchema.parse({
       hosting: { provider: 'railway' },
       services: { api: { workloadKind: 'web', public: true } },
@@ -773,17 +732,8 @@ describe('declarative email apply', () => {
         },
       },
     });
-    expect(result).toMatchObject({ success: false, status: 'pending' });
-    expect(findZone).toHaveBeenNthCalledWith(1, 'staging.invoiceperfect.com');
-    expect(findZone).toHaveBeenNthCalledWith(2, 'invoiceperfect.com');
-    expect(create).toHaveBeenCalledWith('account-1', 'owner@example.net');
-    const environment = new EnvironmentRepository().findByProjectAndName(project.id, 'production')!;
-    expect(environment.platformBindings.email).toMatchObject({
-      forwarding: {
-        destinations: {
-          'owner@example.net': { externalId: 'destination-1', verified: false },
-        },
-      },
-    });
+    expect(result).toMatchObject({ success: false, status: 'blocked' });
+    expect(result.error).toContain('OpenTofu');
+    expect(findZone).not.toHaveBeenCalled();
   });
 });

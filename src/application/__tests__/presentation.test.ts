@@ -11,6 +11,31 @@ describe('command presentation', () => {
     expect(text.indexOf(htmlPath)).toBeLessThan(text.indexOf('database:shared'));
     expect(text.split(htmlPath)).toHaveLength(2);
   });
+  it('names the cloud account a plan or apply changes, once, above the summary', () => {
+    const plan = (cloudTarget?: object) => formatCommandResult('hv_plan', commandSuccess({ environment: 'production', cloudTarget,
+      actions: [{ id: 'database:shared', type: 'create', resource: { provider: 'aws' } }] }));
+    const gcp = plan({ provider: 'gcp', projectId: 'hv-example-prod' });
+    expect(gcp).toContain('Target: Google Cloud project hv-example-prod');
+    expect(gcp.indexOf('hv-example-prod')).toBeLessThan(gcp.indexOf('database:shared'));
+    expect(gcp.split('hv-example-prod')).toHaveLength(2);
+    expect(plan({ provider: 'aws', accountId: '123456789012', region: 'us-west-2' })).toContain('Target: AWS account 123456789012 · us-west-2');
+    expect(plan({ provider: 'azure', subscriptionId: '11111111-2222-3333-4444-555555555555', resourceGroup: 'rg-example' }))
+      .toContain('Target: Azure subscription 11111111-2222-3333-4444-555555555555 · resource group rg-example');
+    expect(plan()).not.toContain('Target:');
+    expect(formatCommandResult('hv_apply', commandSuccess({ applied: true, environment: 'production', receipts: [],
+      cloudTarget: { provider: 'gcp', projectId: 'hv-example-prod' } }))).toContain('Target: Google Cloud project hv-example-prod');
+  });
+  it('names who is signed in on this machine and flags a login that cannot open the target', () => {
+    const plan = (cloudLogin: object) => formatCommandResult('hv_plan', commandSuccess({ environment: 'production',
+      cloudTarget: { provider: 'gcp', projectId: 'hv-example-prod' }, cloudLogin, actions: [] }));
+    const reached = plan({ status: 'signed_in', user: 'pat@example.com', reachesTarget: true, targetName: 'Example Prod' });
+    expect(reached).toContain('Target: Google Cloud project Example Prod (hv-example-prod)\nSigned in: pat@example.com\n');
+    expect(reached.split('pat@example.com')).toHaveLength(2);
+    expect(plan({ status: 'signed_in', user: 'pat@example.com', reachesTarget: false }))
+      .toContain("Signed in: pat@example.com. ⚠️ This login cannot open the target; Hypervibe's deployment access makes the change.");
+    expect(plan({ status: 'not_signed_in' })).toContain('Signed in: no usable Google Cloud login on this machine');
+    expect(plan({ status: 'unknown', reason: 'The sign-in check timed out.' })).toContain('Signed in: could not be checked. The sign-in check timed out.');
+  });
   it('keeps complete release failures and their log links readable', () => {
     const message = 'The selected private repository could not be read with the connected GitHub account. Connect repository read access before retrying the deployment.';
     const logsUrl = 'https://console.cloud.google.com/cloud-build/builds/long-build-identifier?project=example';
@@ -643,4 +668,70 @@ it('renders unknown deployment evidence as unknown even when HTTP succeeds, and 
   expect(unknown).toContain('HEALTH UNKNOWN'); expect(unknown).not.toContain('· HEALTHY');
   const worker = formatCommandResult('hv_health', commandSuccess({ service: 'worker', httpCheck: 'not-applicable', deploymentHealth: { state: 'healthy' } }));
   expect(worker).toContain('HTTP check not applicable'); expect(worker).toContain('· HEALTHY');
+});
+
+it('renders local plan report paths as clickable file:// URLs, including nested grants.htmlPath (#1228)', () => {
+  const htmlPath = '/Users/dave/.hypervibe/reports/3a9ee055-6253-4bb5-9791-db817e953a3a.html';
+  const output = formatCommandResult('hv_plan', commandSuccess({
+    htmlPath,
+    actions: [{ id: 'service:worker', type: 'update', resource: { kind: 'service', name: 'worker', provider: 'gcp' } }],
+  }));
+  expect(output).toContain(`file://${htmlPath}`);
+
+  const nestedPath = '/Users/dave/My Reports/setup plan.html';
+  const migrateOutput = formatCommandResult('hv_migrate', commandSuccess({
+    status: 'needs_access',
+    grants: { htmlPath: nestedPath },
+  }));
+  expect(migrateOutput).toContain('file:///Users/dave/My%20Reports/setup%20plan.html');
+});
+
+it('omits internal OpenTofu jargon from non-destructive plan rows, warnings, and apply receipts while preserving destroy details (#1227)', () => {
+  const planOutput = formatCommandResult('hv_plan', commandSuccess({
+    environment: 'staging-gcp',
+    actions: [
+      {
+        id: 'service:worker',
+        type: 'update',
+        requiresConfirm: true,
+        billable: true,
+        verified: true,
+        resource: { kind: 'service', name: 'worker', provider: 'gcp' },
+        reason: 'Hypervibe will run one instance of this worker. OpenTofu will update google_cloud_run_v2_worker_pool.worker.',
+      },
+      {
+        id: 'service:images',
+        type: 'destroy',
+        requiresConfirm: true,
+        verified: true,
+        resource: { kind: 'service', name: 'images', provider: 'aws' },
+        reason: 'OpenTofu will delete aws_ecr_repository.images, delete aws_ecr_lifecycle_policy.images.',
+      },
+    ],
+    confirmActions: ['service:worker', 'service:images'],
+  }, {
+    warnings: [
+      'Infrastructure is planned by OpenTofu. Releasing application code is a separate step: run hv_deploy after this apply.',
+      'DNS changes use the saved OpenTofu plans. Run hv_plan again after apply to continue hosting readiness.',
+    ],
+  }));
+  expect(planOutput).toContain('Hypervibe will run one instance of this worker.');
+  expect(planOutput).not.toContain('google_cloud_run_v2_worker_pool.worker');
+  expect(planOutput).toContain('aws_ecr_repository.images');
+  expect(planOutput).toContain('Releasing application code is a separate step: run hv_deploy after this apply.');
+  expect(planOutput).toContain('DNS changes use the saved plans. Run hv_plan again after apply to continue hosting readiness.');
+  expect(planOutput).not.toContain('planned by OpenTofu');
+  expect(planOutput).not.toContain('saved OpenTofu plans');
+
+  const applyOutput = formatCommandResult('hv_apply', commandSuccess({
+    applied: true,
+    environment: 'staging-gcp',
+    receipts: [{
+      actionId: 'service:worker',
+      status: 'succeeded',
+      message: 'OpenTofu applied 1 change(s) for worker.',
+    }],
+  }));
+  expect(applyOutput).toContain('Applied 1 change(s) for worker.');
+  expect(applyOutput).not.toContain('OpenTofu applied');
 });

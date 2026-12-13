@@ -12,6 +12,7 @@ interface NativeBackupPoint {
   kind: 'point-in-time' | 'automatic-full-backup' | 'automatic-backup';
   latestAt: string;
   backupRunId?: string;
+  latestAutomaticBackup?: { location: string; allowed?: boolean };
 }
 
 async function readCloudSqlBackupPoint(project: Project, environment: Environment, spec: EnvironmentSpec): Promise<NativeBackupPoint | undefined> {
@@ -28,10 +29,15 @@ async function readCloudSqlBackupPoint(project: Project, environment: Environmen
     if (window?.kind === 'sql#getLatestRecoveryTime' && latest && (instance.createdAt === undefined || (created && created <= latest))
       && (window.earliestRecoveryTime === undefined || (earliest && earliest <= latest))) pitr = latest;
   }
-  const backup = await readCloudSqlBackupRun(read, database.gcpProjectId, database.instanceName, instance.createdAt).catch(() => undefined);
+  const allowed = spec.hosting.allowedRegions;
+  const backup = await readCloudSqlBackupRun(read, database.gcpProjectId, database.instanceName, instance.createdAt, !!allowed).catch(() => undefined);
   const source = database.connectionName;
-  if (backup && (!pitr || backup.at > pitr)) return { source, kind: 'automatic-backup', latestAt: backup.at, backupRunId: backup.id };
-  if (pitr) return { source, kind: 'point-in-time', latestAt: pitr };
+  // Recovery time and placement answer different questions. A newer PITR point says nothing about the last full backup.
+  const placement = allowed && backup ? { latestAutomaticBackup: backup.location
+    ? { location: backup.location, allowed: allowed.some(region => region.toLowerCase() === backup.location) }
+    : { location: 'unknown' } } : {};
+  if (backup && (!pitr || backup.at > pitr)) return { source, kind: 'automatic-backup', latestAt: backup.at, backupRunId: backup.id, ...placement };
+  if (pitr) return { source, kind: 'point-in-time', latestAt: pitr, ...placement };
 }
 
 /** Provider evidence applies to the physical instance, server or cluster. The optional observation must come from this same status read. */

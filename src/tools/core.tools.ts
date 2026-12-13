@@ -1,13 +1,12 @@
-import { replacementDelivery as replacementDeliverySchema } from '../domain/plan/test-inbound-retirement.js';
-import { planTestInboundRetirement } from '../application/test-inbound-retirement.js';
 import { renameEnvironment } from '../application/environment-rename.js';
+import { recordedVersions, versionDisagreements } from '../domain/spec/software-versions.js';
 import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
-import { planTestInbound, testInboundStatus } from '../application/test-inbound-email.js';
 import path from 'node:path';
+import { recordNewRegions } from '../domain/services/scaling-availability.service.js';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
 import { recordGcpProjectDefaults } from '../domain/spec/gcp-environment-defaults.js';
 import { commandEnvironment } from '../application/command-environment.js';
-import { recordNewDatabaseSettings } from '../application/new-database-settings.js';
+import { recordNewCacheVersion, recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { initialGitHubSettings } from '../domain/spec/initial-github-settings.js';
 import { ownerAccessReview } from '../application/owner-access-review.js';
@@ -17,17 +16,18 @@ import { isDeepStrictEqual } from 'node:util';
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
 import { planScheduleActivations } from '../domain/services/schedule-activation.service.js';
 import { applyProjectCareDefaults } from '../domain/spec/project-care.js';
+import { planDomainRedirects, redirectReviewStep } from '../application/domain-redirects.js';
 import { projectDefaultBranch } from '../application/project-care-defaults.js';
-import { secretAgeNotes, secretAges } from '../application/secret-rotation.js';
 import { engineWorkerStatus, isEngineManaged } from '../application/infrastructure-engine.js';
 import { classifyPlanBlocks } from '../domain/plan/plan-block.js';
+import {
+  appliedContractMismatchResolutions,
+  dnsPlanBlockResolutions,
+  missingDelegatedInputResolutions,
+  removedPushDeployResolutions,
+} from '../application/resolutions.js';
 import { planApiPolicy } from '../domain/services/api-policy.js';
-import { adapterFactory } from '../domain/services/adapter.factory.js';
-import { observeBackupPolicy, resolveBackupPolicies } from '../domain/services/backup-policy.service.js';
-import { planBackupPolicy } from '../domain/services/backup-policy-plan.service.js';
 import { collectProjectDeploymentHealth } from '../domain/services/health.service.js';
-import { observeBackupHealth } from '../domain/services/backup-health.service.js';
-import { assessBackupReadiness, backupEvidenceSummary } from '../domain/services/backup-readiness.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
@@ -37,13 +37,14 @@ import {
   type EnvironmentSpec,
   type ProjectSpec,
 } from '../domain/spec/spec.schema.js';
-import { PlanService } from '../domain/plan/plan.service.js';
+import { PlanService, type PlanOptions } from '../domain/plan/plan.service.js';
 import { diffEnvironment } from '../domain/plan/diff.engine.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
+/** Nothing was applied and the saved plan can no longer be used: planning again is read-only and gets its own review. */
+const FRESH_PLAN = continueWith({ command: 'hv_plan', doing: 'making a fresh plan because the saved one can no longer be applied' });
 import { planIos } from '../domain/services/appstore-plan.service.js';
 import { planCache } from '../domain/services/cache-plan.service.js';
 import { planDatabaseResilience } from '../domain/services/database-resilience-plan.service.js';
-import { observeDatabaseCredentialAliases } from '../domain/services/database-credential-aliases.service.js';
 import { planQueues } from '../domain/services/queue-plan.service.js';
 import { planStorage } from '../domain/services/storage-plan.service.js';
 import { planServiceVolumes } from '../domain/services/service-volume.service.js';
@@ -52,22 +53,28 @@ import { deriveHypervibeSecretValues } from '../domain/services/hypervibe-secret
 import { withReceiptValidatedManagedSecretBindings } from '../domain/services/managed-secret-binding-receipts.js';
 import { runtimeRolloutRequirements } from '../domain/services/runtime-rollout.service.js';
 import { databaseConsumerReadiness, databaseConsumerRolloutRequirements, databaseConsumersUnknown } from '../domain/services/database-consumer-readiness.service.js';
-import { planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
+import { planManagedCiAppliedSpecHash, planManagedCiDeploy } from '../domain/services/managed-ci.service.js';
+import { environmentUsesGitHubActionsDeploy } from '../domain/services/ci-deploy.service.js';
+import { matchesEnvironmentDeploymentContractHashForApply, matchesGitHubAppliedHash } from '../domain/services/deployment-contract.service.js';
+import { engineCiIntent } from '../domain/spec/engine-ci.js';
+import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
-import { retainedDatabaseStatus, explicitBackupEvidence } from '../application/retained-diagnostics.js';
+import { retainedDatabaseStatus } from '../application/retained-diagnostics.js';
 import { requiredConnectionChecklist } from '../application/spec-connections.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, type CommandEnvelope, noSpec, invalidCall, continueWith, replanAfterFailure } from '../application/results.js';
 import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application/moved-domain-record.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
 import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
 import { hostedDomainAdoptionStatus, planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
+import { observeCloudflareWebDomainDrift } from '../application/cloudflare-domain-drift.js';
 import { planEmailDns } from '../application/dns-integrations.js';
 import { statusWithSpend } from '../application/environment-spend.js';
+import { residencyWarnings } from '../application/data-residency.js';
 import { awsEngine, cloudEngineFor, planSharedDatabaseRemoval } from '../application/cloud-engines.js';
 import {
   actionScopedBlocksAllowedDuringApply,
@@ -121,10 +128,9 @@ import {
   type EnvironmentVariableCoverageReport,
 } from '../domain/services/environment-variable-coverage.service.js';
 import { isNativeAutoDeployAction, observedNativeAutoDeployByService, planProviderNativeDeploySources } from '../domain/services/provider-native-deploy-source.service.js';
-import { planMaintenance } from '../domain/services/maintenance-plan.service.js';
+import { isMaintenanceAction, planMaintenance } from '../domain/services/maintenance-plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { eligibleCredentialRequirements } from '../application/credential-plan-handoff.js';
-import { hasDatabaseBootstrapObservationOrCleanup } from '../domain/plan/database-bootstrap.contract.js';
 
 // Re-exported for existing test imports; implementation lives in apply-plan.ts.
 export { bootstrapActionResultFromSummary } from '../application/apply-plan.js';
@@ -184,12 +190,19 @@ function nativeDeployConfirmationHint(changes: Array<{ environment: string; prov
   return `Provider-native branch deploys are provider-specific and are not Hypervibe's portable default. Do not switch from trigger="ci" to trigger="native" to avoid GitHub package-read/image credentials.${providerDetail} If the user explicitly wants provider-native deploys, rerun hv_spec with confirmNativeDeploy=true.`;
 }
 
-/** Adds what happened to the shared record of a moved address to whatever the command reports. */
-function withSharedRecordNotes<Args>(run: (args: Args, notes: string[]) => Promise<CommandEnvelope> | CommandEnvelope) {
+/**
+ * Adds to whatever the command reports: what happened to the shared record of a moved address, and the software
+ * versions the app records, so an agent can question an old or mismatched one wherever it reads status or a plan.
+ */
+function withSharedRecordNotes<Args>(run: (args: Args, notes: string[], versions: (spec: ProjectSpec) => void) => Promise<CommandEnvelope> | CommandEnvelope) {
   return async (args: Args): Promise<CommandEnvelope> => {
     const notes: string[] = [];
-    const result = await run(args, notes);
-    return notes.length ? { ...result, warnings: [...(result.warnings ?? []), ...notes] } : result;
+    let recorded: ReturnType<typeof recordedVersions> | undefined;
+    const result = await run(args, notes, (spec) => { recorded = recordedVersions(spec.environments); });
+    if (recorded) notes.push(...versionDisagreements(recorded));
+    const data = result.ok && recorded && Object.keys(recorded).length && result.data && typeof result.data === 'object' && !Array.isArray(result.data)
+      ? { data: { ...result.data, recordedVersions: recorded } } : {};
+    return notes.length || 'data' in data ? { ...result, ...data, ...(notes.length ? { warnings: [...(result.warnings ?? []), ...notes] } : {}) } : result;
   };
 }
 
@@ -509,6 +522,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
           ...checkRuntimeIssues,
           ...environmentResourceWarnings(result.spec),
+          ...residencyWarnings(result.spec),
         ];
         return commandSuccess({
           project: { id: project.id, name: project.name, gitRemoteUrl },
@@ -516,8 +530,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           specSource: result.source ?? { kind: 'local' },
           spec: publicSpec(result.spec),
           ...(result.spec.environmentNames && { environmentKeys: Object.fromEntries(Object.entries(result.spec.environmentNames).map(([key, name]) => [name, key])) }),
-          backupPolicies: resolveBackupPolicies(result.spec, ctx.repos.environments.findByProjectId(project.id),
-            ctx.repos.environments.findByProjectId(project.id).flatMap(environment => ctx.repos.components.findByEnvironmentId(environment.id))),
           repositoryRuntime,
           runtimeReview,
           connections: requiredConnectionChecklist(ctx, result.spec, { gitRemoteUrl: project.gitRemoteUrl }),
@@ -605,12 +617,23 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const careRoot = careCheckout && repositoryMatchesProjectIdentity(careCheckout, projectName, newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)
           ? careCheckout : null;
         const existingRepositorySpec = careRoot ? readRepoSpecFile(careRoot) : null;
-        const existingEnvironments = (previousSpec ?? existingRepositorySpec?.spec)?.environments ?? {};
+        const previous = previousSpec ?? existingRepositorySpec?.spec;
+        const existingEnvironments = previous?.environments ?? {};
         const candidateSpec = projectSpecFieldsSchema.parse(initialInput);
-        recordEnvironmentPurpose(candidateSpec, previousSpec ?? existingRepositorySpec?.spec);
-        for (const [name, env] of Object.entries(candidateSpec.environments)) {
-          if (!existingEnvironments[name] && env.deploy?.strategy === 'branch') {
-            env.deploy.autoDeploy ??= effectiveBranchCiAutoDeploy(undefined, env.production);
+        recordEnvironmentPurpose(candidateSpec, previous);
+        const github = parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl);
+        const existing = Object.values(existingEnvironments);
+        for (const [name, { hosting, deploy, production }] of Object.entries(candidateSpec.environments)) {
+          const saved = existingEnvironments[name]?.hosting;
+          if (saved) {
+            if (replace && saved.provider === hosting.provider && saved.region) hosting.region ??= saved.region;
+            continue;
+          }
+          if (deploy?.strategy === 'branch') deploy.autoDeploy ??= effectiveBranchCiAutoDeploy(undefined, production);
+          if (!github || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
+          const sameCloud = existing.filter(env => env.hosting.provider === hosting.provider);
+          if (!existing.length || (sameCloud.length && sameCloud.every(env => env.hosting.managementState === 'project'))) {
+            hosting.managementState ??= 'project';
           }
         }
         const patches = asRecord(spec.environments);
@@ -624,32 +647,25 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             env.envVarExceptions = [...(env.envVarExceptions ?? []), gap.key];
           }
         }
-        if (parseGitHubRepoFromRemote(candidateSpec.gitRemoteUrl ?? newProject?.gitRemoteUrl ?? project?.gitRemoteUrl)) {
-          const existing = Object.values(existingEnvironments);
-          for (const [name, { hosting }] of Object.entries(candidateSpec.environments)) {
-            if (existingEnvironments[name] || !['cloudrun', 'aws', 'azure'].includes(hosting.provider)) continue;
-            const sameCloud = existing.filter(env => env.hosting.provider === hosting.provider);
-            if (!existing.length || (sameCloud.length > 0 && sameCloud.every(env => env.hosting.managementState === 'project'))) {
-              hosting.managementState ??= 'project';
-            }
-          }
-        }
         const retained = project ? ctx.repos.environments.findByProjectId(project.id)
           : Object.entries(careRoot && readRepoBindingsFile(projectName, careRoot)?.document.environments || {})
             .map(([name, env]) => ({ name, platformBindings: env.platformBindings }));
+        const installedEnvironments = new Set(retained.map(env => env.name));
+        recordNewRegions(candidateSpec, previous, installedEnvironments);
+        recordNewCacheVersion(candidateSpec, previous);
         const bindings = Object.fromEntries(retained.map(env => [env.name, env.platformBindings]));
         recordGcpProjectDefaults(candidateSpec, new Set([...Object.keys(existingEnvironments), ...Object.keys(bindings)]), name => bindings[name]);
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
-          recordNewDatabaseSettings(candidateSpec, previousSpec ?? existingRepositorySpec?.spec, bindings);
+          recordNewDatabaseSettings(candidateSpec, previous, bindings);
         }
         if (newProject && !existingRepositorySpec) {
-          candidateSpec.projectCare ??= { runtimeObservation: true, backups: true };
+          candidateSpec.projectCare ??= { alarms: true, backups: true };
           if (newProject.gitRemoteUrl) candidateSpec.gitRemoteUrl ??= newProject.gitRemoteUrl;
         }
-        careWarnings = await applyProjectCareDefaults(candidateSpec, previousSpec ?? existingRepositorySpec?.spec ?? null,
+        careWarnings = await applyProjectCareDefaults(candidateSpec, previous ?? null,
           repository => projectDefaultBranch(repository, careRoot), {
             recordedRemote: project?.gitRemoteUrl ?? undefined,
-            installedEnvironments: new Set(retained.map(env => env.name)),
+            installedEnvironments,
             clearedDeploy: name => asRecord(patches?.[name])?.deploy === null,
           });
         currentProjectSpecSchema.parse(candidateSpec);
@@ -724,6 +740,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const warnings = [
         ...careWarnings,
         ...environmentResourceWarnings(result.spec),
+        ...residencyWarnings(result.spec),
         ...(nativeDeploys.length > 0 ? [nativeDeployConfirmationHint(nativeDeploys)] : []),
         ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
         ...checkRuntimeIssues,
@@ -761,49 +778,47 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
   commands.register(
     'hv_plan',
-    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="pause-autodeploy" turns off automatic releases on an existing native branch link before merging a manual release policy. scope="repository" reviews GitHub files and native settings for the project. scope="recaptcha" reviews a Google website key and its allowed domains independently of hosting. scope="recaptcha-install" reviews private retrieval for a separate runtime installation plan. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="credentials" reviews value-preserving adoption or one replacement for a declared credential role across its exact aliases and consumers; use credential and intent. scope="database-credential-aliases" repairs declared database password references while preserving the canonical password and connection targets, without SQL changes or deployment. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
+    'Observe live infrastructure, diff it against the desired spec, and persist an executable plan. Returns planId, a browser review link (reviewUrl) and local export (htmlPath), and a compact review of non-noop actions; hv_apply requires that planId. scope="pause-autodeploy" turns off automatic releases on an existing native branch link before merging a manual release policy. scope="repository" reviews GitHub files and native settings for the project. scope="recaptcha" reviews a Google website key and its allowed domains independently of hosting. scope="recaptcha-install" reviews private retrieval for a separate runtime installation plan. scope="turnstile" reviews a Cloudflare Turnstile widget and its allowed domains independently of hosting. scope="turnstile-install" reviews private retrieval of its keys for a separate runtime installation plan. scope="email-routing" reviews Cloudflare Email Routing DNS, destination addresses, forwarding rules, and catch-all via OpenTofu independently of hosting. scope="domain-redirects" reviews Cloudflare canonical hostname redirects (proxied DNS + Single Redirect ruleset) via OpenTofu independently of hosting. scope="spend" previews a capped AWS Cost Explorer or Google BigQuery billing report. scope="backups" reviews explicitly requested backup setup in isolated stages without deploying; ordinary full plans never require backup setup or health. scope="secrets" updates only explicitly supplied delegated runtime secretRefs in one existing managed-CI environment, leaving deployment and unrelated infrastructure to separate plans. scope="retained-cleanup" isolates confirm-gated destruction of exact abandoned hosting, database, cache, and provider-declared resource identities retained through hv_import; it excludes ordinary deployment, integrations, domain, email, and repository work. Missing connections block unsafe work. Hypervibe-owned application secrets are generated automatically inside the encrypted plan boundary. Externally owned values use explicit source references or secretRefs and are never returned. Explicit environment.dns selects an existing Cloudflare, Google Cloud DNS, Route 53 or Azure DNS zone independently of hosting; its changes use a saved DNS engine stage before dependent work continues. Optional services restricts a full plan to selected services.',
     {
       project: projectField,
       env: envField,
-      replacementDelivery: replacementDeliverySchema.optional().describe('For test-inbound-retirement only: record a successful synthetic mail delivery retrieved from the replacement application. Supply its environment, hostname, exact native callback, UTC receivedAt and nonsecret test run reference in evidence.'),
-      credential: z.string().optional().describe('Declared credential role to review across all aliases and environments.'),
-      intent: z.enum(['adopt', 'rotate', 'remove']).optional().describe('Adopt preserves existing values; rotate reviews one frozen replacement; both require scope=credentials. Remove requires scope=shared-database.'),
-      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'credentials', 'retained-cleanup', 'secrets', 'database-credential-aliases', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff', 'test-inbound-email', 'test-inbound-retirement']).optional().describe('Default full. test-inbound-retirement uses replacementDelivery for a handoff or intent="remove" to discard a disposable receiver after its Google environment is torn down. test-inbound-email reviews the creation and MX for a dedicated nonproduction Google test mailbox. recaptcha reviews a Google website SCORE key and its allowed domains. recaptcha-install reviews a private read of that key pair for a separate installation approval. pause-autodeploy reviews turning off GitHub push deployments for the selected native branch environment. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. database-credential-aliases repairs provider database references without changing SQL passwords or deploying. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
+      intent: z.enum(['remove']).optional().describe('Remove requires scope=shared-database.'),
+      scope: z.enum(['full', 'repository', 'pause-autodeploy', 'retained-cleanup', 'secrets', 'backups', 'spend', 'recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing', 'domain-redirects', 'infrastructure', 'teardown', 'shared-database', 'domain-adoption', 'domain-handoff']).optional().describe('Default full. recaptcha reviews a Google website SCORE key and its allowed domains. recaptcha-install reviews a private read of that key pair for a separate installation approval. turnstile reviews a Cloudflare Turnstile widget and its allowed domains. turnstile-install reviews a private read of its site key and secret for a separate installation approval. email-routing reviews Cloudflare Email Routing DNS, destination addresses, forwarding rules, and catch-all via OpenTofu. domain-redirects reviews Cloudflare canonical hostname redirects (e.g. www to apex) via OpenTofu. pause-autodeploy reviews turning off GitHub push deployments for the selected native branch environment. repository reviews the project’s GitHub files and settings without deployment inputs or cloud credentials. Omit env to use the canonical GitHub environment. spend previews a capped AWS Cost Explorer report or a query against a selected Google billing export. domain-adoption reviews the verified existing service domain and imports its exact serving DNS records in place. domain-handoff reviews moving an adopted live domain to its new hosting environment. shared-database with intent="remove" plans removing the app\'s shared database server (Google Cloud) once no environment has a database on it: two confirmed steps, each its own plan and apply (turn off deletion protection, then delete); it takes project only, plus env when the app spans several Google projects or regions. Google Cloud, AWS and Azure environments always plan infrastructure with OpenTofu; infrastructure is an explicit alias. The plan includes Hypervibe-owned secrets plus every infrastructure change OpenTofu computes, applied as one reviewed unit; it does not release code (use hv_deploy). teardown plans removing an entire Google Cloud, AWS or Azure environment (every resource, its files and settings; on AWS the database keeps a final snapshot, and on Google Cloud the project setup stays); every action needs exact confirmation, and a successful apply removes the environment from the spec. backups isolates explicitly requested backup setup and never deploys. secrets updates only supplied delegated runtime secretRefs in one existing managed-CI environment, without deployment or unrelated infrastructure changes. retained-cleanup isolates retained resource destruction.'),
       services: z.array(z.string().min(1)).optional().describe('Restrict the plan to these spec services (partial deploy). Must be a subset of the spec services.'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides for this plan only; values are encrypted in the stored plan and win over .env and spec envVars at apply. Durable non-secret values belong in the spec.'),
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Planning leaves both files unchanged. Loaded values are encrypted in the stored plan and never returned.'),
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input and base-value syncing; the private .env.<env> scaffold is still prepared. Ignored for repository-only plans, which never load deploy env files.'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database\'s final snapshot (or, for an environment already torn down, plan deleting just that snapshot). Default keeps it so the data can be restored.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Values are resolved locally and encrypted into this plan; never pass raw secrets here.'),
+      retireForwarder: z.boolean().optional().describe('scope="domain-handoff" only. Review deletion of the unused forwarding Worker script after the hostname serves HTTPS directly from Google.'),
       allowPendingCertificate: z.boolean().optional().describe('scope="domain-handoff" only. For an explicitly non-production hostname, review switching its DNS to Google before certificate issuance. HTTPS can be unavailable and the Worker stays available for rollback.'),
       sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only, and only when Hypervibe says this computer\'s record of a moved address differs from the copy in the project\'s shared cloud storage. use-shared replaces this computer\'s copy with the shared one; keep-local makes this computer\'s copy the shared one. Ask the user which; never choose for them.'),
       acceptLiveSecrets: z.array(z.string().min(1)).optional().describe('Delegated secret keys whose value is already set on the hosting provider by its owner. The plan accepts that value as it stands: it records its fingerprint and writes nothing. Use when the owner set the value directly instead of supplying it here. Needs one readable value that every service agrees on.'),
     },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, credential, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, replacementDelivery, allowPendingCertificate }, sharedNotes) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope, intent, services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets, deleteFinalSnapshot, sharedRecord, allowPendingCertificate, retireForwarder }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
-      if (replacementDelivery !== undefined && scope !== 'test-inbound-retirement') return commandError('VALIDATION', 'replacementDelivery only applies to retirement of a test inbox.');
-      if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return commandError('VALIDATION', 'allowPendingCertificate applies to scope="domain-handoff" only.');
+      if (retireForwarder && (scope !== 'domain-handoff' || allowPendingCertificate)) return commandError('VALIDATION', 'Retiring a forwarding script requires a completed direct hostname transfer.');
+      if (allowPendingCertificate !== undefined && scope !== 'domain-handoff') return invalidCall('allowPendingCertificate applies to scope="domain-handoff" only.');
       if (sharedRecord !== undefined && scope !== 'domain-handoff') {
-        return commandError('VALIDATION', 'sharedRecord applies to scope="domain-handoff" only.', { next: ['hv_plan'] });
+        return invalidCall('sharedRecord applies to scope="domain-handoff" only.', { next: ['hv_plan'] });
       }
       if (deleteFinalSnapshot !== undefined && scope !== 'teardown') {
-        return commandError('VALIDATION', 'deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
+        return invalidCall('deleteFinalSnapshot applies to scope="teardown" only.', { next: ['hv_plan'] });
       }
-      if (scope !== 'test-inbound-retirement' && (scope === 'shared-database') !== (intent === 'remove')) {
+      if ((scope === 'shared-database') !== (intent === 'remove')) {
         return commandError('VALIDATION', 'To remove the app\'s shared database server use scope="shared-database" together with intent="remove".', { next: ['hv_plan'] });
       }
       if (scope === 'shared-database') {
         // The server belongs to the app, not to an environment: this plan takes no deploy inputs and no environment's spec.
-        if ([services, envVars, envFile, includeEnvFile, secretRefs, credential].some((value) => value !== undefined)) {
-          return commandError('VALIDATION', 'Removing the shared database server takes only project, scope and intent (and env when the app spans several Google projects or regions).', { next: ['hv_plan'] });
+        if ([services, envVars, envFile, includeEnvFile, secretRefs].some((value) => value !== undefined)) {
+          return invalidCall('Removing the shared database server takes only project, scope and intent (and env when the app spans several Google projects or regions).', { next: ['hv_plan'] });
         }
         const saved = specStore.get(project);
-        if (!saved) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
+        if (!saved) throw noSpec(project.name);
         const planned = await planSharedDatabaseRemoval(ctx, { project, specRevision: saved.revision, ...(env?.trim() ? { environmentName: env.trim() } : {}) });
         if ('blocked' in planned) {
           return commandError('VALIDATION', 'Removing the shared database server is blocked.', {
             details: { blocked: planned.blocked },
-            agentInstruction: { action: 'stop_and_report', message: 'Report each blocker in plain language. Do not work around it with provider CLIs or APIs.' },
             next: ['hv_plan'],
           });
         }
@@ -817,9 +832,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const routingSpec = scope === 'backups' ? specStore.getForInspection(project) : specStore.get(project);
+      if (routingSpec) versions(routingSpec.spec);
       const repositoryOnly = scope === 'repository';
-      if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
-        return commandError('VALIDATION', 'Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
+      if (repositoryOnly && [services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
+        return invalidCall('Repository planning takes only project, scope and the optional canonical environment.', { next: ['hv_plan'] });
       }
       const routingEnvironment = routingSpec ? commandEnvironment(routingSpec.spec, env, scope) : env?.trim() || ctx.resolveEnvironmentOrThrow(project).name;
       // A moved address is decided from the copy teammates share. Agree the two copies before any plan reads the record.
@@ -835,8 +851,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const retainedEnvironment = ctx.repos.environments.findByProjectAndName(project.id, routingEnvironment);
       const selected = routingSpec?.spec.environments[routingEnvironment];
       if (scope === 'pause-autodeploy') {
-        if ([services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'Pausing automatic releases takes only project, env and scope.');
+        if ([services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
+          return invalidCall('Pausing automatic releases takes only project, env and scope.');
         }
         const native = selected && providerRegistry.getMetadata(selected.hosting.provider)?.orchestration?.nativeBranchDeploy;
         if (!native?.environmentAutoDeploy || selected?.deploy?.strategy !== 'branch' || selected.deploy.trigger !== 'native') {
@@ -845,8 +861,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if (scope === 'recaptcha' || scope === 'recaptcha-install') {
         if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
-          credential, intent, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A Google reCAPTCHA review takes only project, environment and scope.');
+          intent, deleteFinalSnapshot].some(value => value !== undefined)) {
+          return invalidCall('A Google reCAPTCHA review takes only project, environment and scope.');
         }
         const { planRecaptcha } = await import('../application/recaptcha.js');
         const planned = await planRecaptcha(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
@@ -856,9 +872,47 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           { hint: planned.confirmActions.length ? 'Review the selected Google project, environment and action before approving this exact plan.'
             : 'The website key has converged. Use scope="recaptcha-install" for its private runtime values.', next: [planned.confirmActions.length ? 'hv_apply' : 'hv_plan'] });
       }
+      if (scope === 'turnstile' || scope === 'turnstile-install') {
+        if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
+          intent, deleteFinalSnapshot].some(value => value !== undefined)) {
+          return invalidCall('A Cloudflare Turnstile review takes only project, environment and scope.');
+        }
+        const { planTurnstile } = await import('../application/turnstile.js');
+        const planned = await planTurnstile(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
+          environmentName: routingEnvironment }, scope);
+        if ('blocked' in planned) return commandError('VALIDATION', planned.blocked!);
+        return commandSuccess({ ...planned, ...ctx.repos.runs.planReport(planned.planId), scope, environment: routingEnvironment },
+          { hint: planned.confirmActions.length ? 'Review the selected Cloudflare account, environment and action before approving this exact plan.'
+            : 'The widget has converged. Use scope="turnstile-install" for its private runtime values. Setup alone is not protection: the app must show the widget and verify each response on its server.', next: [planned.confirmActions.length ? 'hv_apply' : 'hv_plan'] });
+      }
+      if (scope === 'email-routing') {
+        if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
+          intent, deleteFinalSnapshot].some(value => value !== undefined)) {
+          return invalidCall('A Cloudflare Email Routing review takes only project, environment and scope.');
+        }
+        const { planEmailRouting } = await import('../application/email-routing.js');
+        const planned = await planEmailRouting(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
+          environmentName: routingEnvironment });
+        if ('blocked' in planned) return commandError('VALIDATION', planned.blocked!);
+        return commandSuccess({ ...planned, ...ctx.repos.runs.planReport(planned.planId), scope, environment: routingEnvironment },
+          { hint: planned.confirmActions.length ? 'Review the Cloudflare Email Routing changes before approving this exact plan.'
+            : 'Cloudflare Email Routing has converged and is verified.', next: planned.confirmActions.length ? ['hv_apply'] : [] });
+      }
+      if (scope === 'domain-redirects') {
+        if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, acceptLiveSecrets,
+          intent, deleteFinalSnapshot].some(value => value !== undefined)) {
+          return invalidCall('A Cloudflare hostname redirect review takes only project, environment and scope.');
+        }
+        const planned = await planDomainRedirects(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision,
+          environmentName: routingEnvironment });
+        if ('blocked' in planned) return commandError('VALIDATION', planned.blocked!);
+        return commandSuccess({ ...planned, ...ctx.repos.runs.planReport(planned.planId), scope, environment: routingEnvironment },
+          { hint: planned.confirmActions.length ? 'Review the Cloudflare hostname redirect changes before approving this exact plan.'
+            : 'Cloudflare hostname redirects have converged and are verified.', next: planned.confirmActions.length ? ['hv_apply'] : [] });
+      }
       if (scope === 'spend') {
-        if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A billing report takes only project, env and scope="spend".');
+        if (!routingSpec || !selected || [services, envVars, envFile, includeEnvFile, secretRefs, intent, deleteFinalSnapshot].some(value => value !== undefined)) {
+          return invalidCall('A billing report takes only project, env and scope="spend".');
         }
         const cloud = cloudEngineFor(routingSpec.spec, routingEnvironment);
         if (!cloud?.planSpend) return commandError('VALIDATION', 'This environment has no paid spending report. Use hv_status for available spending data.');
@@ -868,8 +922,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           actions: [review.action], confirmActions: review.confirmActions }, { hint: 'Review the billing source, environment and maximum query cost before approval.', next: ['hv_apply'] });
       }
       if (scope === 'backups' && selected && (isEngineManaged(selected) || firstProviderSpecValidationFailure(routingSpec!.spec, routingEnvironment))) {
-        if ([services, envVars, envFile, secretRefs, credential, intent].some(value => value !== undefined) || includeEnvFile) {
-          return commandError('VALIDATION', 'A backup plan takes only project, env and scope. Remove deploy inputs.');
+        if ([services, envVars, envFile, secretRefs, intent].some(value => value !== undefined) || includeEnvFile) {
+          return invalidCall('A backup plan takes only project, env and scope. Remove deploy inputs.');
         }
         const cloud = cloudEngineFor(routingSpec!.spec, routingEnvironment);
         const buckets = dailyBucketNames(selected);
@@ -885,55 +939,34 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             scope, specRevision: planned.specRevision, actions: changes.map(({ metadata: _metadata, ...action }) => action),
             confirmActions: planned.confirmActions, ...(nativeBackups && { nativeBackups,
               bucketBackups: nativeBackups.buckets?.map(row => row.status === 'unknown' ? { ...row, status: 'No completed backup confirmed' } : row) }) }, {
-            warnings: planned.warnings, hint: changes.length
+            warnings: [...planned.warnings, ...residencyWarnings(routingSpec!.spec, routingEnvironment, retainedEnvironment,
+              { backup: nativeBackups?.database?.latestAutomaticBackup })], hint: changes.length
               ? 'Review the archive, access and daily copy costs with the user. Apply this exact plan after approval.'
               : 'Daily bucket backup setup is up to date.', next: changes.length ? ['hv_apply'] : [] });
         }
         if (!selected.backups && selected.database?.automatedBackups && cloud) {
           const nativeBackups = await engineBackupStatus(project, retainedEnvironment, selected);
           return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', nativeBackups }, {
+            warnings: residencyWarnings(routingSpec!.spec, routingEnvironment, retainedEnvironment, { backup: nativeBackups?.database?.latestAutomaticBackup }),
             hint: 'Review database backup settings with an infrastructure plan. Periodic isolated restore tests are unavailable on this cloud.',
           });
         }
-        if (!selected.backups) return commandError('VALIDATION', cloud
-          ? 'Set database.automatedBackups or storage.<name>.automatedBackups to true on a source to request native backup protection.'
-          : 'Set explicit backups.mode in this environment before requesting a backup review.');
-        const evidence = await explicitBackupEvidence(ctx, project, retainedEnvironment, selected);
-        return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', ...evidence }, {
-          hint: 'Read the policy and recovery evidence for each resource. This review has no executable backup changes.',
-        });
-      }
-      if (scope === 'test-inbound-retirement') {
-        if (!env || !routingSpec || (intent === 'remove' ? !!replacementDelivery : !replacementDelivery || intent !== undefined) || [services, envVars, envFile, includeEnvFile, secretRefs, credential, acceptLiveSecrets, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'Select the old environment and supply a successful replacement delivery, or use intent="remove" after its Google teardown.');
+        if (selected.backups?.mode === 'disabled') {
+          return commandSuccess({ environment: routingEnvironment, scope, mode: 'observation', backups: selected.backups }, {
+            hint: 'Backups are explicitly disabled for this environment.',
+          });
         }
-        const plan = await planTestInboundRetirement(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, replacementDelivery ?? 'discard');
-        if ('blocked' in plan) return commandError('VALIDATION', 'Test receiver retirement requires attention.', { details: { blocked: plan.blocked } });
-        return commandSuccess({ ...('planRunId' in plan && plan.planRunId && { planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId) }), state: plan.state, environment: plan.environmentName, scope,
-          confirmActions: plan.confirmActions, actions: plan.actions.map(({ metadata: _metadata, ...action }) => action) },
-          { hint: plan.state === 'retirement_recorded' ? 'The previous apply recorded verified retirement.' : 'Review the old and replacement receivers and the exact effect of this step before approval.', next: plan.confirmActions.length ? ['hv_apply'] : [] });
-      }
-      if (scope === 'test-inbound-email') {
-        if (!routingSpec || [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent, acceptLiveSecrets, deleteFinalSnapshot].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'Test inbox planning takes only project, target env and scope.');
-        }
-        const plan = await planTestInbound(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment });
-        if ('blocked' in plan) return commandError('VALIDATION', 'The test inbox cannot proceed.', { details: { blocked: plan.blocked } });
-        return commandSuccess({ ...('planRunId' in plan && plan.planRunId && { planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId) }),
-          scope, state: plan.state, environment: plan.environmentName, confirmActions: plan.confirmActions,
-          ...('routeProvenance' in plan && { routeProvenance: plan.routeProvenance }),
-          actions: plan.actions.map(({ metadata: _metadata, ...action }) => action) }, {
-          hint: plan.state === 'configured' ? 'Routing is configured. Send and retrieve a synthetic message through the receiving application to check delivery.'
-            : plan.state === 'dns_propagation' ? 'The native MX is present. Check this plan again after public DNS propagates.'
-            : 'routeProvenance' in plan && plan.routeProvenance === 'externally_observed' ? 'Open the saved MX review. After browser approval, use hv_apply with useBrowserApproval=true, then run the test inbox plan again.'
-            : 'Review this exact step, apply it, then run the test inbox plan again.', next: plan.confirmActions.length ? ['hv_apply'] : [] });
+        if (!selected.backups) return commandError('VALIDATION',
+          'Set database.automatedBackups or storage.<name>.automatedBackups to true on a cloud source to request native backup protection.');
+        return commandError('VALIDATION',
+          'Legacy daily backup-policy reviews were removed. Use native database.automatedBackups / storage.<name>.automatedBackups on GCP, AWS, or Azure.');
       }
       if (scope === 'domain-handoff') {
-        if ([services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some(value => value !== undefined)) {
-          return commandError('VALIDATION', 'A hostname handoff takes only project, target env and scope.');
+        if ([services, envVars, envFile, includeEnvFile, secretRefs, intent].some(value => value !== undefined)) {
+          return invalidCall('A hostname handoff takes only project, target env and scope.');
         }
         if (!routingSpec) return commandError('NOT_FOUND', 'Declare the target edgeDomain in the project spec first.');
-        const plan = await planDomainHandoff(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, allowPendingCertificate);
+        const plan = await planDomainHandoff(ctx, { project, spec: routingSpec.spec, specRevision: routingSpec.revision, environmentName: routingEnvironment }, allowPendingCertificate, retireForwarder);
         if ('blocked' in plan) return commandError('VALIDATION', 'The hostname handoff is blocked.', { details: { blocked: plan.blocked } });
         const pending = plan.actions.some(action => action.type !== 'noop');
         return commandSuccess({ planId: plan.planRunId, ...ctx.repos.runs.planReport(plan.planRunId), scope, environment: plan.environmentName,
@@ -944,8 +977,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           next: pending ? ['hv_apply'] : [] });
       }
       if (scope === 'domain-adoption') {
-        if ([services, envVars, envFile, secretRefs, credential, intent].some(value => value !== undefined) || includeEnvFile) {
-          return commandError('VALIDATION', 'Domain adoption takes only project, env and scope.');
+        if ([services, envVars, envFile, secretRefs, intent].some(value => value !== undefined) || includeEnvFile) {
+          return invalidCall('Domain adoption takes only project, env and scope.');
         }
         if (!routingSpec) return commandError('VALIDATION', 'Declare the existing source domain and DNS zone first.', { next: ['hv_spec'] });
         const plan = await planHostedDomainAdoption(ctx, { project, spec: routingSpec.spec, environmentName: routingEnvironment, specRevision: routingSpec.revision });
@@ -956,25 +989,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           hint: pending.length ? 'Review the saved plan, apply it, then run this domain-adoption plan again.' : 'The existing hosting attachment and its traffic DNS are verified.',
           next: pending.length ? ['hv_apply'] : [] });
       }
-      const retainedExecution = Boolean(retainedEnvironment && ctx.repos.components.findByEnvironmentId(retainedEnvironment.id)
-        .some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
-      const retainedExecutionRecovery = retainedExecution && (scope === undefined || scope === 'full');
-      if (cloudRunEnvironment && retainedExecution && scope === 'infrastructure') {
-        return commandError('VALIDATION', 'An acknowledged database task needs observation or cleanup before new infrastructure. Run hv_plan without scope to recover its exact execution.', { next: ['hv_plan'] });
-      }
-      if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown' && scope !== 'credentials') {
-        return commandError('VALIDATION', `scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
+      if (cloudRunEnvironment && !repositoryOnly && scope !== undefined && scope !== 'full' && scope !== 'infrastructure' && scope !== 'teardown') {
+        return invalidCall(`scope="${scope}" is not supported for Cloud Run environments. Run hv_plan without scope to review OpenTofu infrastructure.`, { next: ['hv_plan'] });
       }
       // AWS and Azure plan through the engine by default too; their other scopes keep their own planners.
       const otherEngineDefault = !cloudRunEnvironment && isEngineManaged(routingSpec?.spec.environments[routingEnvironment])
-        && (scope === undefined || scope === 'full') && !retainedExecutionRecovery;
-      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery)) {
-        const supplied = [services, envVars, envFile, includeEnvFile, secretRefs, credential, intent].some((value) => value !== undefined);
-        if (supplied) return commandError('VALIDATION', scope === 'teardown'
+        && (scope === undefined || scope === 'full');
+      if (scope === 'infrastructure' || scope === 'teardown' || otherEngineDefault || (cloudRunEnvironment && !repositoryOnly)) {
+        const supplied = [services, envVars, envFile, includeEnvFile, secretRefs, intent].some((value) => value !== undefined);
+        if (supplied) return invalidCall(scope === 'teardown'
           ? 'OpenTofu teardown planning takes only project, env, scope and deleteFinalSnapshot.'
-          : 'OpenTofu infrastructure planning takes only project, env and scope.', { next: ['hv_plan'] });
+          : 'OpenTofu infrastructure planning takes only project, env and scope. Save settings with hv_spec envVars or secretRefs first, then plan.', { next: ['hv_spec', 'hv_plan'] });
         const specResult = routingSpec;
-        if (!specResult) return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { next: ['hv_spec'] });
+        if (!specResult) throw noSpec(project.name);
         const environmentName = routingEnvironment;
         // AWS keeps final-snapshot cleanup reachable after its environment has left the spec.
         const engine = cloudEngineFor(specResult.spec, environmentName);
@@ -990,21 +1017,51 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if ('blocked' in planned) {
           if ('suggestedDns' in planned && planned.suggestedDns) return commandSuccess({
             status: 'needs_dns', environment: environmentName, hostname: 'suggestedDnsHostname' in planned ? planned.suggestedDnsHostname : specResult.spec.environments[environmentName]?.domain, suggestedDns: planned.suggestedDns,
+            ...('suggestedDnsEntries' in planned && planned.suggestedDnsEntries ? { hostnames: planned.suggestedDnsEntries } : {}),
           }, {
             hint: planned.blocked.join(' '), next: ['hv_spec', 'hv_plan'],
-            agentInstruction: { action: 'continue', message: 'Use hv_spec to save suggestedDns for the returned hostname, preserving all other routes. Run hv_plan again and show the exact traffic change for separate approval.' },
+            agentInstruction: { action: 'continue', message: 'suggestedDnsEntries' in planned && planned.suggestedDnsEntries
+              ? 'Use one hv_spec update to save every returned hostname DNS selection in data.hostnames, preserving all other routes. Run hv_plan again and show the exact traffic changes for separate approval.'
+              : 'Use hv_spec to save suggestedDns for the returned hostname, preserving all other routes. Run hv_plan again and show the exact traffic change for separate approval.' },
           });
           return commandError('VALIDATION', 'The infrastructure plan is blocked.', {
             details: { blocked: planned.blocked },
-            agentInstruction: { action: 'stop_and_report', message: 'Report each blocker in plain language. Do not work around it with provider CLIs or APIs.' },
             next: ['hv_spec', 'hv_connections'],
           });
         }
         const pending = planned.actions.filter((action) => action.type !== 'noop');
         const desired = specResult.spec.environments[environmentName];
-        if (desired?.inboundTestEmail) planned.warnings.push('Use hv_plan scope="test-inbound-email" on this environment to review or check its disposable inbox separately.');
         const costs = desired && engine?.costReview(desired, environmentName, specResult.spec);
-        const waiting = (planned.customDomains ?? []).filter(item => item.status === 'pending').map(item => item.name);
+        const domains = planned.customDomains ?? (planned.customDomain ? [planned.customDomain] : []);
+        const waiting = domains.filter(item => item.status === 'pending').map(item => item.name);
+        const cloudflareDrift = scope !== 'teardown' && selected
+          ? await observeCloudflareWebDomainDrift({
+            environmentSpec: selected,
+            environment: ctx.repos.environments.findByProjectAndName(project.id, environmentName),
+          })
+          : { warnings: [] as string[], checks: [] };
+        const redirects = scope === 'teardown' ? undefined : redirectReviewStep(plannerParams, domains);
+        const review = !pending.length && !waiting.length ? redirects : undefined;
+        const engineWarnings = [
+          ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
+            ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
+            : planned.warnings),
+          ...cloudflareDrift.warnings,
+          ...(scope !== 'teardown' && selected?.email.forwarding
+            ? ['Review Cloudflare Email Routing with hv_plan scope="email-routing".']
+            : []),
+          ...(redirects && !review ? [redirects.hint] : []),
+        ];
+        const engineResolutions = (
+          engineWarnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+          || planned.actions.some((action) => /pushing code will no longer deploy to/i.test(action.reason))
+        )
+          ? removedPushDeployResolutions(planned.environmentName, planned.planRunId, {
+            project: project.name,
+            hasPromoteFrom: Boolean(desired?.deploy?.promoteFrom),
+            confirmActions: planned.confirmActions,
+          })
+          : undefined;
         return commandSuccess({
           planId: planned.planRunId,
           ...ctx.repos.runs.planReport(planned.planRunId),
@@ -1019,18 +1076,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           unchanged: planned.actions.length - pending.length,
           ...(planned.customDomain && { customDomain: planned.customDomain }),
           ...(planned.customDomains && { customDomains: planned.customDomains }),
+          ...review?.details,
           confirmActions: planned.confirmActions,
         }, {
-          warnings: scope !== 'teardown' && selected && dailyBucketNames(selected).length
-            ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
-            : planned.warnings,
+          warnings: engineWarnings,
+          agentInstruction: review?.agentInstruction,
+          ...(engineResolutions ? { resolutions: engineResolutions } : {}),
           hint: waiting.length && !pending.length
             ? `HTTPS is still pending for ${waiting.join(', ')}. Use hv_launch to release the app, or hv_plan to check an existing release.`
-            : pending.length === 0 ? 'No infrastructure changes are needed.'
+            : pending.length === 0 ? review?.hint ?? 'No infrastructure changes are needed.'
             : planned.confirmActions.length
               ? `Review the changes with the user, then hv_apply with planId and confirmActions exactly ${JSON.stringify(planned.confirmActions)}.`
               : 'Review the changes, then hv_apply with planId.',
-          next: waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply'],
+          next: review?.next ?? (waiting.length && !pending.length ? ['hv_plan', 'hv_launch'] : pending.length === 0 ? ['hv_deploy', 'hv_status'] : ['hv_apply']),
         });
       }
       if (scope === 'retained-cleanup' || scope === 'backups') {
@@ -1054,20 +1112,26 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         }
       }
       if (acceptLiveSecrets?.length && scope !== undefined && scope !== 'full') {
-        return commandError('VALIDATION', 'acceptLiveSecrets is taken only by a full environment plan; remove scope and re-run hv_plan.', { next: ['hv_plan'] });
+        return invalidCall('acceptLiveSecrets is taken only by a full environment plan; remove scope and re-run hv_plan.', { next: ['hv_plan'] });
       }
       const currentSpecResult = specStore.get(project);
       const currentSpec = currentSpecResult?.spec;
       const plannedEnvironment = routingEnvironment;
-      if (currentSpec && !repositoryOnly && scope !== 'credentials' && !retainedExecutionRecovery) validateInstalledProviders(currentSpec, plannedEnvironment);
-      const envRoot = currentSpec && !repositoryOnly && !retainedExecutionRecovery && scope !== 'credentials' && scope !== 'secrets' && scope !== 'database-credential-aliases' && scope !== 'backups' && scope !== 'pause-autodeploy'
+      if (currentSpec && !repositoryOnly) validateInstalledProviders(currentSpec, plannedEnvironment);
+      const envRoot = currentSpec && !repositoryOnly && scope !== 'secrets' && scope !== 'backups' && scope !== 'pause-autodeploy'
         ? projectEnvRoot({ source: currentSpecResult?.source, projectName: project.name, projectGitRemoteUrl: project.gitRemoteUrl })
         : undefined;
       if (envRoot) preflightRepoEnvFiles(envRoot, scope === 'retained-cleanup' ? ['.env'] : ['.env', `.env.${plannedEnvironment}`]);
+      const ordinaryPlan = (scope === undefined || scope === 'full') && !acceptLiveSecrets?.length
+        && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined);
+      let attachedDns: Awaited<ReturnType<typeof planHostedDns>> | undefined;
+      const planAttachedDns: NonNullable<PlanOptions['planAttachedDns']> = async input => {
+        attachedDns = await planHostedDns(ctx, { project, ...input, requireVerified: true });
+        return attachedDns && !('blocked' in attachedDns) ? attachedDns : undefined;
+      };
       const result = await planService.plan(project, plannedEnvironment, {
+        ...(ordinaryPlan && { planAttachedDns }),
         ...(scope ? { scope } : {}),
-        ...(credential ? { credential } : {}),
-        ...(intent && intent !== 'remove' ? { intent } : {}),
         ...(services !== undefined && (scope === 'secrets' || services.length > 0) ? { serviceFilter: services } : {}),
         ...(envVars !== undefined && (scope === 'secrets' || Object.keys(envVars).length > 0) ? { envVarOverrides: envVars } : {}),
         ...(envFile !== undefined && (scope === 'secrets' || envFile) ? { envFile } : {}),
@@ -1080,37 +1144,122 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       if ('error' in result) {
         return commandError('VALIDATION', result.error, { next: ['hv_spec'] });
       }
+      const dnsReview = (dns: Pick<typeof result, 'planRunId' | 'environmentName' | 'specRevision' | 'warnings' | 'actions'>) => {
+        const pendingDns = dns.actions.filter(action => action.type !== 'noop');
+        return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
+          specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
+          unchanged: dns.actions.length - pendingDns.length, confirmActions: pendingDns.filter(requiresActionConfirmation).map(action => action.id),
+        }, { warnings: dns.warnings, hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
+      };
+      if (result.scope === 'dns-engine') return dnsReview(result);
       let dnsActionsChanged = false;
+      let dnsBlockers: Array<{ category: 'prerequisite'; provider: string; reason: string; actionIds?: string[] }> = [];
+      let independentServiceNamesWithDnsBlock: string[] = [];
       if (currentSpec && result.scope === 'full' && (scope === undefined || scope === 'full')
         && !result.actions.some(isNativeAutoDeployAction)
-        && ![services, envVars, envFile, secretRefs, credential, intent].some(value => value !== undefined)) {
-        const hosted = await planHostedDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
-          specRevision: result.specRevision, observed: result.observed, actions: result.actions });
+        && !result.actions.some(isMaintenanceAction)
+        && ![services, envVars, envFile, secretRefs, intent].some(value => value !== undefined)) {
+        const hosted = attachedDns !== undefined ? attachedDns : await planHostedDns(ctx, { project, spec: currentSpec,
+          environmentName: result.environmentName, specRevision: result.specRevision, observed: result.observed, actions: result.actions });
         const dns = hosted ?? await planEmailDns(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
           specRevision: result.specRevision, actions: result.actions });
         if (dns) {
-          if ('blocked' in dns) return commandError('VALIDATION', 'DNS planning is blocked.', {
-            details: { blocked: dns.blocked }, next: ['hv_spec', 'hv_connections'],
-          });
-          const pendingDns = dns.actions.filter(action => action.type !== 'noop');
-          return commandSuccess({ planId: dns.planRunId, ...ctx.repos.runs.planReport(dns.planRunId), scope: 'dns-engine', environment: dns.environmentName,
-            specRevision: dns.specRevision, actions: pendingDns.map(({ metadata: _metadata, ...action }) => action),
-            unchanged: dns.actions.length - pendingDns.length, confirmActions: dns.confirmActions,
-          }, { warnings: dns.warnings, hint: 'Review the DNS changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
-        }
-        const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
-        if (readyDnsIds.size) {
-          result.blocked = result.blocked.filter(block => !block.actionIds?.length || !block.actionIds.every(id => readyDnsIds.has(id)));
-          dnsActionsChanged = true;
+          if ('blocked' in dns) {
+            const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
+            if (readyDnsIds.size) {
+              result.blocked = result.blocked.filter(block => !block.actionIds?.length || !block.actionIds.every(id => readyDnsIds.has(id)));
+              dnsActionsChanged = true;
+            }
+            const envSpecForDns = currentSpec.environments[result.environmentName];
+            const dnsProvider = envSpecForDns?.dns?.provider ?? 'dns';
+            const dnsActionIds = hosted
+              ? result.actions
+                .filter((action) => action.resource.kind === 'domain' && action.resource.provider === envSpecForDns?.hosting.provider)
+                .map((action) => action.id)
+              : result.actions
+                .filter((action) => action.metadata?.operation === 'emailDnsSync' || action.metadata?.operation === 'emailDnsAdopt')
+                .map((action) => action.id);
+            const dnsDependentIds = new Set(dnsActionIds);
+            let grew = true;
+            while (grew) {
+              grew = false;
+              for (const action of result.actions) {
+                if (!dnsDependentIds.has(action.id) && action.dependsOn?.some((dep) => dnsDependentIds.has(dep))) {
+                  dnsDependentIds.add(action.id);
+                  grew = true;
+                }
+              }
+            }
+            independentServiceNamesWithDnsBlock = result.actions
+              .filter((action) =>
+                action.type !== 'noop'
+                && action.type !== 'destroy'
+                && action.resource.kind === 'service'
+                && Boolean(envSpecForDns?.services[action.resource.name])
+                && !dnsDependentIds.has(action.id)
+              )
+              .map((action) => action.resource.name);
+            const normalizedReasons = [...new Set(
+              dns.blocked
+                .map((reason) => reason.trim())
+                .filter((reason) => reason.length > 0)
+            )];
+            const effectiveReasons = normalizedReasons.length > 0
+              ? normalizedReasons
+              : ['DNS planning is blocked.'];
+            dnsBlockers = effectiveReasons.map((reason) => ({
+              category: 'prerequisite' as const,
+              provider: dnsProvider,
+              reason,
+              ...(dnsActionIds.length > 0 ? { actionIds: dnsActionIds } : {}),
+            }));
+            const existingPrerequisiteReasons = new Set(
+              result.blocked
+                .filter((entry) => entry.category === 'prerequisite')
+                .map((entry) => entry.reason)
+            );
+            for (const entry of dnsBlockers) {
+              if (!existingPrerequisiteReasons.has(entry.reason)) {
+                result.blocked.push(entry);
+                existingPrerequisiteReasons.add(entry.reason);
+              }
+            }
+          } else {
+            return dnsReview(dns);
+          }
+        } else {
+          const { planEmailRoutingStage } = await import('../application/email-routing.js');
+          const emailRouting = await planEmailRoutingStage(ctx, { project, spec: currentSpec, environmentName: result.environmentName,
+            specRevision: result.specRevision, actions: result.actions });
+          if (emailRouting) {
+            if ('blocked' in emailRouting) return commandError('VALIDATION', emailRouting.blocked!, {
+              next: ['hv_spec', 'hv_connections'],
+            });
+            return commandSuccess({ ...emailRouting, ...ctx.repos.runs.planReport(emailRouting.planId), scope: 'email-routing', environment: result.environmentName },
+              { hint: 'Review the Cloudflare Email Routing changes, then apply this saved plan. Run hv_plan again to continue the application workflow.', next: ['hv_apply'] });
+          }
+          const readyDnsIds = new Set(result.actions.filter(action => action.metadata?.dnsEngineReady === true || action.metadata?.dnsEngineDeferred === true || action.metadata?.dnsCancellationVerified === true).map(action => action.id));
+          if (readyDnsIds.size) {
+            result.blocked = result.blocked.filter(block => !block.actionIds?.length || !block.actionIds.every(id => readyDnsIds.has(id)));
+            dnsActionsChanged = true;
+          }
         }
       }
-      if (dnsActionsChanged || result.blocked.length) {
+      if (dnsActionsChanged || dnsBlockers.length || result.blocked.length) {
         try {
           ctx.repos.runs.updatePlanReview(result.planRunId, {
             ...(dnsActionsChanged ? { actions: result.actions } : {}),
             reviewBlockers: result.blocked.map(block => block.reason),
+            ...(dnsBlockers.length ? { dnsBlockers } : {}),
           });
         } catch (error) {
+          if (dnsBlockers.length > 0) {
+            try {
+              ctx.repos.runs.updateStatus(result.planRunId, 'cancelled', 'Failed to persist DNS plan blockers');
+            } catch {
+              // Best-effort fail-closed invalidation when local storage is unavailable.
+            }
+          }
           return commandError('INTERNAL', `Plan ${result.planRunId} was saved, but its final review could not be written: ${error instanceof Error ? error.message : String(error)}`, {
             details: { planId: result.planRunId, persisted: true },
             hint: 'Restore write access to local Hypervibe storage and run hv_plan again before applying.',
@@ -1136,7 +1285,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           `${entry.reason} Connect this provider before applying the plan.`
         ),
         ...softActionScopedBlocked.map((entry) =>
-          `${entry.reason} This blocks only the related action; independent service and CI actions can still be applied from this plan.`
+          hardBlocked.length > 0
+            ? `${entry.reason}`
+            : `${entry.reason} This blocks only the related action; independent service and CI actions can still be applied from this plan.`
         ),
       ];
       const credentialRequirements = currentSpec
@@ -1153,8 +1304,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       let hint: string;
       let next: string[] | undefined;
 
+      const dnsOnlyHardBlocks = dnsBlockers.length > 0 && hardBlocked.every((entry) =>
+        dnsBlockers.some((dnsEntry) => dnsEntry.category === entry.category && dnsEntry.reason === entry.reason)
+      );
+      const independentDnsServiceHint = dnsOnlyHardBlocks && independentServiceNamesWithDnsBlock.length > 0
+        ? ` Independent service updates (${independentServiceNamesWithDnsBlock.join(', ')}) can still be planned separately with services=${JSON.stringify(independentServiceNamesWithDnsBlock)} while DNS is resolved.`
+        : '';
       if (hardBlockRecovery) {
-        hint = hardBlockRecovery.hint;
+        hint = hardBlockRecovery.hint + independentDnsServiceHint;
       } else if (connectBeforeApply.length > 0) {
         hint = connectionRecoveryHint(connectBeforeApply, {
           project: project.name,
@@ -1179,14 +1336,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ? 'The reviewed GitHub files and repository settings are in sync.'
           : result.scope === 'pause-autodeploy'
           ? 'Automatic releases are already paused for the selected services.'
-          : result.scope === 'credentials'
-          ? 'The reviewed credential configuration matches or has recorded synchronization. Write-only values, deployment, application operation and revocation still need their own evidence.'
           : result.scope === 'secrets'
           ? 'The selected secrets already match. This does not verify deployment or other environment settings.'
-          : result.scope === 'backup-readiness'
-          ? result.backupReadiness?.ready
-            ? 'Requested backup setup is in sync. This diagnostic plan authorizes no application deployment; use hv_status for current recovery evidence.'
-            : 'Requested backup setup has gaps. Review backupCoverage and backupReadiness, then re-run hv_plan scope="backups". These gaps do not block ordinary deployment.'
           : result.databaseConsumers?.some(consumer => consumer.reason)
           ? 'No configuration mutation is planned, but database consumer activation is pending or unknown. Review databaseConsumers; fresh SQL authentication and application operation remain separate checks.'
           : result.databaseConsumers?.length
@@ -1203,7 +1354,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
 
       if (hardBlockRecovery) {
-        next = hardBlockRecovery.next;
+        next = dnsBlockers.length > 0
+          ? [...new Set(['hv_spec', 'hv_connections', ...hardBlockRecovery.next])]
+          : hardBlockRecovery.next;
       } else if (result.inputRequired.length > 0) {
         next = credentialRequest ? ['hv_cloud_requests', 'hv_plan'] : ['hv_plan'];
       } else if (pending.length > 0) {
@@ -1214,17 +1367,58 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
             : ['hv_apply'];
       }
 
+      const hasRemovedPushDeployNotice = result.warnings.some((warning) => /pushing code will no longer deploy to/i.test(warning))
+        || result.actions.some((action) => /pushing code will no longer deploy to/i.test(action.reason));
+      const acceptableLiveSecretKeys = result.actions
+        .filter((action) =>
+          action.resource.kind === 'secret'
+          && action.metadata?.inputRequired === true
+          && action.metadata?.liveAcceptable === true
+        )
+        .map((action) => action.resource.name);
+      const planResolutions = dnsOnlyHardBlocks
+        ? dnsPlanBlockResolutions(
+          result.environmentName,
+          dnsBlockers.map((entry) => entry.reason),
+          {
+            project: project.name,
+            serviceNames: independentServiceNamesWithDnsBlock,
+          }
+        )
+        : !hardBlockRecovery && connectBeforeApply.length === 0
+        ? result.inputRequired.length > 0
+          ? missingDelegatedInputResolutions(
+            result.environmentName,
+            result.inputRequired.map((entry) => entry.key),
+            {
+              project: project.name,
+              credentialRequestInput: credentialRequest?.input,
+              liveKeys: acceptableLiveSecretKeys,
+            }
+          )
+          : hasRemovedPushDeployNotice
+            ? removedPushDeployResolutions(result.environmentName, result.planRunId, {
+              project: project.name,
+              hasPromoteFrom: Boolean(plannedEnvironmentSpec?.deploy?.promoteFrom),
+              confirmActions: confirmIds,
+            })
+            : undefined
+        : undefined;
+
+      const cloudflarePlanDrift = plannedEnvironmentSpec && scope !== 'retained-cleanup' && scope !== 'secrets'
+        ? await observeCloudflareWebDomainDrift({
+          environmentSpec: plannedEnvironmentSpec,
+          environment: ctx.repos.environments.findByProjectAndName(project.id, result.environmentName),
+        })
+        : { warnings: [] as string[], checks: [] };
       return commandSuccess(
         {
           planId: result.planRunId,
           ...ctx.repos.runs.planReport(result.planRunId),
-          ...(result.credentialReview ? { credentialReview: result.credentialReview } : {}),
           ...(result.databaseConsumers ? { databaseConsumers: result.databaseConsumers } : {}),
           ...(result.domainSecurity ? { domainSecurity: result.domainSecurity } : {}),
           ...(result.webhookReadiness ? { webhookReadiness: result.webhookReadiness } : {}),
           scope: result.scope,
-          ...(result.backupCoverage ? { backupCoverage: result.backupCoverage } : {}),
-          ...(result.backupReadiness ? { backupReadiness: result.backupReadiness } : {}),
           ...(result.emailSenderReadiness ? { emailSenderReadiness: result.emailSenderReadiness } : {}),
           environment: result.environmentName,
           ...(!repositoryOnly && result.scope !== 'secrets' && plannedEnvironmentSpec && managedDatabaseContract(plannedEnvironmentSpec)
@@ -1252,10 +1446,19 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           warnings: [
             ...result.warnings,
             ...actionScopedWarnings,
+            ...cloudflarePlanDrift.warnings,
             ...(currentSpec && scope !== 'retained-cleanup' && scope !== 'secrets' ? environmentResourceWarnings(currentSpec, result.environmentName) : []),
           ],
           next,
-          ...(hardBlockRecovery?.agentInstruction ? { agentInstruction: hardBlockRecovery.agentInstruction }
+          ...(planResolutions ? { resolutions: planResolutions } : {}),
+          ...(hardBlockRecovery?.agentInstruction ? {
+            agentInstruction: independentDnsServiceHint
+              ? {
+                  ...hardBlockRecovery.agentInstruction,
+                  message: `${hardBlockRecovery.agentInstruction.message}${independentDnsServiceHint}`,
+                }
+              : hardBlockRecovery.agentInstruction,
+          }
             : result.inputRequired.length > 0
             ? {
               agentInstruction: {
@@ -1273,12 +1476,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
     'hv_status',
     'Show reported environment spend or its reason for being unknown and desired vs observed infrastructure state for an environment: drift, unmanaged resources, blocked connections, managed database-variable attachment, pending runtime rollouts, and observed service endpoints. inSync requires a provider-observed post-configuration deployment whenever the provider reports that activation is still pending; runtimeHealth remains unverified until hv_health or worker log/error evidence is checked. Uses repo-backed .hypervibe/spec.json/.hypervibe/bindings.json when present. Read-only; does not persist a plan.',
     { project: projectField, env: envField, scope: z.literal('domain-adoption').optional().describe('Check the existing source hostname’s saved DNS adoption receipt and reverify a completed import.') },
-    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes) => {
+    wrapCommandHandler(withSharedRecordNotes(async ({ project: projectRef, env, scope }, sharedNotes, versions) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const specResult = specStore.getForInspection(project);
       if (!specResult) {
-        return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'Define one with hv_spec.' });
+        throw noSpec(project.name);
       }
+      versions(specResult.spec);
       const envName = commandEnvironment(specResult.spec, env);
       // Status only reads. It says how this computer's record of a moved address compares with the shared copy and leaves both as they are.
       sharedNotes.push(...await describeMovedDomainRecord(ctx, { project, spec: specResult.spec, environmentName: envName }));
@@ -1301,7 +1505,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const cloud = envSpec.hosting.provider === 'aws' ? 'AWS' : envSpec.hosting.provider === 'azure' ? 'Azure' : undefined;
         if (cloud) {
           const databaseEnvironment = retainedEnvironment;
-          const database = envSpec.database && databaseEnvironment ? await observeManagedEngineDatabase(project, databaseEnvironment, { recoveryPoint: envSpec.database?.automatedBackups === true }) : undefined;
+          const database = envSpec.database && databaseEnvironment ? await observeManagedEngineDatabase(project, databaseEnvironment,
+            { recoveryPoint: envSpec.database.automatedBackups === true, residency: !!envSpec.hosting.allowedRegions }) : undefined;
           const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec, database);
           const names = Object.keys(envSpec.services).sort();
           const observedProvider = databaseEnvironment?.platformBindings.provider ?? project.defaultPlatform;
@@ -1318,42 +1523,56 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
             mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
+          const engineWarnings = workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`);
+          engineWarnings.push(...residencyWarnings(specResult.spec, envName, retainedEnvironment, { database }));
+          if (retainedEnvironment?.platformBindings.engineCi) {
+            try {
+              if (engineCiIntent(specResult.spec, envName)) {
+                const binding = parseEngineCiBinding(retainedEnvironment.platformBindings.engineCi);
+                if (!matchesEnvironmentDeploymentContractHashForApply(binding.appliedContractHash, specResult.spec, envName)) {
+                  engineWarnings.push(`The recorded CI deployment contract for ${envName} is out of date. Run hv_plan and hv_apply for ${envName} so managed releases accept the current spec.`);
+                }
+              }
+            } catch { /* Ignore unreadable or currently ineligible engineCi bindings here. */ }
+          }
+          const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
+            environmentSpec: envSpec,
+            environment: retainedEnvironment,
+          });
+          engineWarnings.push(...cloudflareStatusDrift.warnings);
           return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers, workloads, ...retained, ...(database ? { database } : {}), ...(nativeBackups && { nativeBackups }) }, {
-            warnings: workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`),
+            warnings: engineWarnings,
             hint: 'Run hv_health for deployment health or hv_plan scope="infrastructure" for drift.',
             next: ['hv_health', 'hv_plan'],
           });
         }
         const edge = await publicEdgeStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
         const nativeBackups = await engineBackupStatus(project, retainedEnvironment, envSpec);
-        const inbox = await testInboundStatus(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName });
-        const observations = { ...(inbox && { inboundTestEmail: inbox }), ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
+        const residency = residencyWarnings(specResult.spec, envName, retainedEnvironment, { backup: nativeBackups?.database?.latestAutomaticBackup });
+        const observations = { ...(edge && { edgeDomain: edge }), ...(nativeBackups && { nativeBackups }) };
         if (edge && !retainedEnvironment) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), partial: true, workers: 'not read', ...observations },
-          { warnings: ['The target environment has no local hosting binding yet.'] });
+          { warnings: ['The target environment has no local hosting binding yet.', ...residency] });
         const engine = await engineWorkerStatus(ctx, project, specResult.spec, envName);
-        if ('blocked' in engine && (edge || nativeBackups || inbox)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked] });
+        if ('blocked' in engine && (edge || nativeBackups)) return commandSuccess({ environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained, ...observations }, { warnings: [engine.blocked, ...residency] });
         if ('blocked' in engine && retainedDatabases.length) return commandSuccess({
           environment: envName, engine: 'opentofu', accessReview: access(), workers: 'not read', partial: true, ...retained,
-        }, { warnings: [engine.blocked] });
+        }, { warnings: [engine.blocked, ...residency] });
         if ('blocked' in engine) return commandError('VALIDATION', engine.blocked, { details: { accessReview: access() }, next: ['hv_connections'] });
-        const ages = await secretAges(ctx, project, specResult.spec, envName);
-        if (!('blocked' in ages)) {
-          const notes = secretAgeNotes(ages);
-          if (notes.overdue) engine.warnings.push(notes.overdue);
-          // A failed read is not "fresh": say the age is unknown instead of staying silent.
-          if (notes.unreadable) engine.warnings.push(notes.unreadable);
-        }
+        const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
+          environmentSpec: envSpec,
+          environment: retainedEnvironment,
+        });
+        engine.warnings.push(...cloudflareStatusDrift.warnings);
         return commandSuccess({ environment: envName, specRevision: specResult.revision, engine: 'opentofu', accessReview: access(), coverage: { runtimeWorkers: 'included', infrastructure: 'hv_plan', repositoryFiles: 'outside infrastructure status' }, workers: engine.workers, ...retained, ...observations }, {
-          warnings: engine.warnings,
+          warnings: [...engine.warnings, ...residency],
           hint: engine.warnings.length ? 'Fix the warnings above, then check hv_status again.' : 'Run hv_plan scope="infrastructure" to check infrastructure drift.',
           next: engine.warnings.length ? ['hv_plan'] : ['hv_plan', 'hv_health'],
         });
       });
 
       if (lifecycleFailure && envSpec) {
-        if (!retainedDatabases.length && !envSpec.backups) validateInstalledProviders(specResult.spec, envName);
-        const evidence = await explicitBackupEvidence(ctx, project, retainedEnvironment, envSpec);
-        return commandSuccess({ environment: envName, partial: true, verified: false, ...retained, ...evidence },
+        if (!retainedDatabases.length) validateInstalledProviders(specResult.spec, envName);
+        return commandSuccess({ environment: envName, partial: true, verified: false, ...retained },
           { warnings: [lifecycleFailure.message, 'Full infrastructure drift is unavailable. Only the listed operations were observed.'] });
       }
       if (!envSpec) {
@@ -1402,13 +1621,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const projectForStatus = projectWithSpecGitRemoteUrl(project, specResult.spec);
       const { observed, warnings } = await planService.observeEnvironment(projectForStatus, environment, envSpec);
       const local = planService.buildLocalSnapshot(projectForStatus, environment);
-      const backupCoverage = await observeBackupPolicy({ spec: envSpec, environment, components: local.components,
-        project: projectForStatus, adapterFactory });
-      const backupHealth = await observeBackupHealth({ spec: envSpec, environment, components: local.components,
-        project: projectForStatus, adapterFactory });
-      const backupReadiness = assessBackupReadiness(backupCoverage, backupHealth);
-      const backupPolicy = planBackupPolicy(backupCoverage, { explicitDatabaseBackups: Boolean(envSpec.database?.resilience?.backups),
-        attempts: environment?.platformBindings.backupPolicyAttempts });
       const managedDatabaseEnvVars = buildManagedDatabaseEnvVars(
         envSpec.database,
         local.components
@@ -1454,15 +1666,6 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           ?.lifecycle?.databaseResilience,
       });
       const databaseResilienceDrift = databaseResilience.actions.filter((action) => action.type !== 'noop');
-      const databaseAliases = await observeDatabaseCredentialAliases({
-        project: projectForStatus, spec: envSpec, environmentName: envName,
-      });
-      const databaseAliasDrift: PlanAction[] = databaseAliases?.state === 'drift' ? [{
-        id: 'database:credential-aliases', type: 'update',
-        resource: { kind: 'database', provider: envSpec.database!.provider, name: envSpec.database!.engine },
-        verified: true,
-        reason: 'Database password aliases do not reference their issuer. Run hv_plan with scope="database-credential-aliases" to review a repair.',
-      }] : [];
       const nativeSourceOptions = {
         environmentSpec: envSpec,
         observed,
@@ -1523,14 +1726,33 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const ciMetadata = asRecord(ciAction?.metadata);
       const ciWorkflow = asRecord(ciMetadata?.workflow);
       const ciNeedsSync = Boolean(ciAction && ciAction.type !== 'noop');
+      const appliedSpecHash = deployTrigger === 'ci' && !ciDeploy.error
+        ? await planManagedCiAppliedSpecHash({
+          project: projectForStatus,
+          spec: specResult.spec,
+          environmentName: envName,
+          environmentSpec: envSpec,
+          environment: environment ?? null,
+        })
+        : { actions: [] as PlanAction[], warnings: [] as string[] };
+      const appliedSpecHashAction = appliedSpecHash.actions[0];
+      const appliedSpecHashDrift = appliedSpecHash.actions.filter((action) => action.type !== 'noop');
+      const appliedContractState = appliedSpecHashAction
+        ? appliedSpecHashAction.type === 'noop'
+          ? 'in-sync'
+          : appliedSpecHashAction.verified
+            ? 'needs-sync'
+            : 'unverified'
+        : undefined;
       const ciAutoDeployOnPush = booleanField(ciWorkflow, 'autoDeployOnPush')
         ?? effectiveBranchCiAutoDeploy(envSpec.deploy?.autoDeploy, envSpec.production);
       const ciProvider = resolveDevOpsSelection(specResult.spec)?.ci?.provider;
       const ciDeploySource = deployStrategy === 'branch' && deployTrigger === 'ci'
         ? {
           provider: ciProvider ?? 'unavailable',
-          setup: ciDeploy.error ? 'blocked' : ciNeedsSync ? 'needs-sync' : 'in-sync',
-          ...(ciDeploy.error ? { error: ciDeploy.error } : {}),
+          setup: ciDeploy.error || appliedSpecHash.error ? 'blocked' : (ciNeedsSync || appliedSpecHashDrift.length > 0) ? 'needs-sync' : 'in-sync',
+          ...((ciDeploy.error || appliedSpecHash.error) ? { error: ciDeploy.error ?? appliedSpecHash.error } : {}),
+          ...(appliedContractState ? { appliedContract: appliedContractState } : {}),
           ...(ciWorkflow
             ? {
               workflow: {
@@ -1612,10 +1834,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const hasConfigurationDrift = pendingSchedules.length > 0 || Boolean(apiPolicy.action || apiPolicy.error)
         || maintenanceDrift.length > 0
         || nativeDeploySourceDrift.length > 0
+        || appliedSpecHashDrift.length > 0
+        || Boolean(appliedSpecHash.error)
         || drift.length > 0
         || cacheDrift.length > 0
         || databaseResilienceDrift.length > 0
-        || databaseAliasDrift.length > 0
         || iosDrift.length > 0
         || queueDrift.length > 0
         || storageDrift.length > 0
@@ -1659,6 +1882,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         else if (switches.length && switches.every(enabled => enabled === false)) nativePushToDeploy = false;
       }
 
+      const cloudflareStatusDrift = await observeCloudflareWebDomainDrift({
+        environmentSpec: envSpec,
+        environment,
+      });
       return commandSuccess(
         {
           environment: envName,
@@ -1668,7 +1895,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           coverage: { runtime: 'included', repositoryFiles: 'review declared repository changes with hv_plan in the canonical environment' },
           specRevision: specResult.revision,
           specSource: specResult.source ?? { kind: 'local' },
-          verified: observed !== null && !observed.partial && databaseAliases?.state !== 'unknown',
+          verified: observed !== null && !observed.partial,
           ...(observed
             ? {
               observedAt: observed.observedAt,
@@ -1684,13 +1911,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               }),
             }
             : {}),
-          inSync: !observationIncomplete && !databaseRuntimeUnknown && databaseAliases?.state !== 'unknown' && !hasConfigurationDrift && !restartRequired,
+          inSync: !observationIncomplete && !databaseRuntimeUnknown && !hasConfigurationDrift && !restartRequired,
           ...(databaseConsumers.length ? { databaseConsumers } : {}),
-          ...(databaseAliases ? { databaseAliases } : {}),
-          backupCoverage: { ...backupCoverage, complete: backupPolicy.complete,
-            ...backupEvidenceSummary(backupReadiness) },
-          backupHealth,
-          backupReadiness,
           ...((envSpec.api || environment?.platformBindings.apiPolicy !== undefined) ? {
             apiReleasePolicy: {
               status: apiPolicy.error ? 'blocked' : apiPolicy.action ? 'drift' : 'configured',
@@ -1721,8 +1943,8 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                 },
               }
             : {}),
-          summary: summarizeActions([...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenance.actions, ...nativeDeploySources.actions, ...diff.actions, ...cache.actions, ...databaseResilience.actions, ...databaseAliasDrift, ...ios.actions, ...queues.actions, ...storage.actions, ...delegatedSecrets.actions, ...stripeSync.actions, ...email.actions]),
-          drift: [...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenanceDrift, ...nativeDeploySourceDrift, ...drift, ...cacheDrift, ...databaseResilienceDrift, ...databaseAliasDrift, ...iosDrift, ...queueDrift, ...storageDrift, ...delegatedSecretDrift, ...stripeDrift, ...emailDrift],
+          summary: summarizeActions([...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenance.actions, ...nativeDeploySources.actions, ...appliedSpecHash.actions, ...diff.actions, ...cache.actions, ...databaseResilience.actions, ...ios.actions, ...queues.actions, ...storage.actions, ...delegatedSecrets.actions, ...stripeSync.actions, ...email.actions]),
+          drift: [...pendingSchedules, ...(apiPolicy.action ? [apiPolicy.action] : []), ...maintenanceDrift, ...nativeDeploySourceDrift, ...appliedSpecHashDrift, ...drift, ...cacheDrift, ...databaseResilienceDrift, ...iosDrift, ...queueDrift, ...storageDrift, ...delegatedSecretDrift, ...stripeDrift, ...emailDrift],
           unmanaged: [...diff.unmanaged, ...cache.unmanaged, ...databaseResilience.unmanaged, ...storage.unmanaged],
           ...(envSpec.database?.resilience
             ? {
@@ -1753,7 +1975,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           },
         },
         {
-          warnings: [...warnings, ...backupPolicy.warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
+          warnings: [...warnings, ...cloudflareStatusDrift.warnings, ...maintenance.warnings, ...nativeDeploySources.warnings, ...diff.warnings, ...cache.warnings, ...databaseResilience.warnings, ...sourceWarnings, ...ciDeploy.warnings, ...appliedSpecHash.warnings, ...ios.warnings, ...queues.warnings, ...storage.warnings, ...delegatedSecrets.warnings, ...stripeSync.warnings, ...email.warnings],
           hint: blocked.length > 0
             ? connectionRecoveryHint(blocked, {
               project: project.name,
@@ -1768,8 +1990,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                 ? 'Use a safe local secretRef if the value is available here. Otherwise run hv_plan for this environment and offer its hv_cloud_requests handoff for externally owned runtime inputs. Confirm the recipient and secure invitation; do not paste values into chat or interpret unverified live state as absence.'
               : delegatedSecrets.blockers.length > 0
                 ? `Resolve the managed-secret safety block before planning: ${delegatedSecrets.blockers.map((entry) => entry.reason).join('; ')}.`
-              : databaseAliases?.state === 'unknown'
-                ? `${databaseAliases.reason ?? 'Database password references could not be verified.'} No alias write or deployment was attempted.`
+              : deployStrategy === 'branch' && deployTrigger === 'ci' && appliedSpecHashDrift.length > 0
+                ? appliedContractState === 'unverified'
+                  ? `Could not verify ${envName}'s applied deployment contract in GitHub Actions. Check GitHub access, then run hv_status or hv_plan for ${envName}.`
+                  : `The applied deployment contract in GitHub Actions is out of date for ${envName}, so managed deployments will be blocked at the safety gate. Run hv_plan and hv_apply for ${envName} before deploying.`
               : hasConfigurationDrift
                 ? 'Run hv_plan to get an executable plan for this drift.'
                 : restartRequired
@@ -1781,9 +2005,18 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                   : 'Configuration is in sync, but runtime health is unverified. Use hv_health for HTTP services and hv_logs source="service" errorsOnly=true for workers.',
           next: blocked.length > 0
             ? ['hv_connections']
+            : sourceWarnings.length === 0 && delegatedSecrets.inputRequired.length === 0 && delegatedSecrets.blockers.length === 0
+              && deployStrategy === 'branch' && deployTrigger === 'ci' && !ciNeedsSync && !ciDeploy.error && appliedSpecHashDrift.length > 0
+              ? appliedContractState === 'unverified' ? ['hv_status', 'hv_plan'] : ['hv_plan', 'hv_apply']
             : !hasConfigurationDrift && restartRequired && deployStrategy === 'branch' && deployTrigger === 'ci'
               ? ['hv_ci_trigger', 'hv_ci_status', 'hv_status']
               : undefined,
+          ...(blocked.length === 0 && sourceWarnings.length === 0
+            && delegatedSecrets.inputRequired.length === 0 && delegatedSecrets.blockers.length === 0
+            && deployStrategy === 'branch' && deployTrigger === 'ci'
+            && !ciNeedsSync && !ciDeploy.error && appliedContractState === 'needs-sync'
+            ? { resolutions: appliedContractMismatchResolutions(envName, { project: project.name }) }
+            : {}),
         }
       );
     }))
@@ -1796,14 +2029,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       project: projectField,
       planId: z.string().describe('Plan id returned by hv_plan'),
       useBrowserApproval: z.boolean().optional().describe('Use the approval recorded in the browser for this exact plan. Omit confirmActions when using this option.'),
-      confirmActions: z.array(z.string()).optional().describe('Exact action ids for consequential confirmation-gated changes such as purchases, deletion, or an application-secret rotation.'),
+      confirmActions: z.array(z.string()).optional().describe('Exact action ids for consequential confirmation-gated changes such as purchases, deletion, or replacing an application secret.'),
     },
     wrapCommandHandler(async ({ project: projectRef, planId, confirmActions, useBrowserApproval }) => {
       if (useBrowserApproval && confirmActions) return commandError('VALIDATION', 'Use the browser approval or supply explicitly confirmed action IDs.');
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = specStore.get(project);
       if (!specResult) {
-        return commandError('NOT_FOUND', `Project "${project.name}" has no spec.`, { hint: 'hv_spec, then hv_plan.' });
+        throw noSpec(project.name);
       }
       const outcome = await executePlanApply(ctx, {
         project,
@@ -1822,7 +2055,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       if (outcome.kind === 'plan_not_found') {
-        return commandError('NOT_FOUND', outcome.error, { next: ['hv_plan'] });
+        return commandError('NOT_FOUND', outcome.error, FRESH_PLAN);
       }
       if (outcome.kind === 'env_missing') {
         return commandError('VALIDATION', `Spec no longer has environment "${outcome.envName}".`, { next: ['hv_plan'] });
@@ -1843,7 +2076,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           details: { planId: outcome.reviewPlanId }, hint: 'Open its review to see its current status. An expired or changed plan needs a new review.',
           next: ['hv_runs'],
         });
-        const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+        const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, nextCall: outcome.nextCall,
           connectionAfter: 'Then re-run hv_plan and hv_apply.', connectionNext: ['hv_connections', 'hv_plan', 'hv_apply'] });
         return commandError(recovery.code, recovery.message, recovery);
       }
@@ -1851,11 +2084,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       const { result, envName } = outcome;
       const appliedPlan = asRecord(ctx.repos.runs.findById(planId)?.plan);
       const appliedScope = appliedPlan?.scope;
-      const inboxSource = asRecord(asRecord(appliedPlan?.dns)?.source);
-      const credentialPlan = appliedScope === 'credentials';
-      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"'
-        : appliedScope === 'test-inbound-email' || inboxSource?.kind === 'test-inbound-email' ? 'hv_plan scope="test-inbound-email"' : 'hv_plan';
-      const secretOnly = appliedScope === 'secrets' || credentialPlan;
+      const appliedTarget = ctx.repos.runs.planCloudTarget(planId);
+      const cloudTarget = appliedTarget && { cloudTarget: appliedTarget };
+      const reviewAgain = appliedScope === 'repository' ? 'hv_plan scope="repository"' : 'hv_plan';
+      const secretOnly = appliedScope === 'secrets';
       const skipped = result.receipts.filter((r) => r.status === 'skipped_requires_confirm');
       const pending = result.receipts.filter((r) => r.status === 'pending');
       const blockedReceipts = result.receipts.filter((r) => r.status === 'blocked');
@@ -1871,40 +2103,60 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           });
         }
         // Rejected before execution (stale plan, superseded spec, etc.)
-        return commandError('VALIDATION', result.error ?? 'Apply rejected', { next: ['hv_plan'] });
+        return commandError('VALIDATION', result.error ?? 'Apply rejected', FRESH_PLAN);
       }
 
-      if (appliedScope === 'recaptcha' || appliedScope === 'recaptcha-install') {
+      if (typeof appliedScope === 'string' && ['recaptcha', 'recaptcha-install', 'turnstile', 'turnstile-install', 'email-routing', 'domain-redirects'].includes(appliedScope)) {
         const receipt = result.receipts[0];
         const destination = asRecord(receipt?.data)?.destinationPlanId;
         const hint = result.success && receipt?.message ? receipt.message :
           `Review hv_plan scope="${appliedScope}" for ${envName} again, then approve the exact action before applying.`;
-        return commandSuccess({ applied: result.success, applyRunId: result.applyRunId, environment: envName, receipts: result.receipts,
+        return commandSuccess({ applied: result.success, applyRunId: result.applyRunId, environment: envName, ...cloudTarget, receipts: result.receipts,
           ...(result.error && { error: result.error }) }, { hint, next: [typeof destination === 'string' ? 'hv_runs' : 'hv_plan'] });
       }
+
+      const hasWorkflowPublicationPr = appliedScope !== 'repository'
+        && pending.some((receipt) => receipt.actionId.startsWith('ci:') && typeof asRecord(receipt.data)?.pullRequestUrl === 'string');
+      const staleOtherEnvWarnings: string[] = [];
+      if (result.success && pending.length === 0 && appliedScope !== 'repository') {
+        for (const [otherName, otherSpec] of Object.entries(specResult.spec.environments)) {
+          if (otherName === envName || !environmentUsesGitHubActionsDeploy(otherSpec)) continue;
+          const otherEnv = ctx.repos.environments.findByProjectAndName(project.id, otherName);
+          const ciBinding = asRecord(otherEnv?.platformBindings.ci);
+          const recordedHash = stringField(asRecord(ciBinding?.appliedSpecHash), 'hash');
+          if (!recordedHash) continue;
+          try {
+            if (!matchesGitHubAppliedHash(recordedHash, specResult.spec, otherName)) {
+              staleOtherEnvWarnings.push(
+                `Other environment "${otherName}" still has an older recorded deployment contract; run hv_plan and hv_apply for "${otherName}" before deploying it.`
+              );
+            }
+          } catch { /* Ignore environments whose contract cannot be hashed locally. */ }
+        }
+      }
+      const combinedWarnings = [...(outcome.actionScopedWarnings ?? []), ...staleOtherEnvWarnings];
 
       return commandSuccess(
         {
           applied: result.success,
           applyRunId: result.applyRunId,
           environment: envName,
+          ...cloudTarget,
           receipts: result.receipts,
           ...(outcome.bootstrapSummary ? { bootstrapSummary: outcome.bootstrapSummary } : {}),
           ...(result.error ? { error: result.error } : {}),
         },
         {
-          hint: inboxSource?.kind === 'test-inbound-email' && inboxSource.routeProvenance === 'externally_observed'
-            ? `Run ${reviewAgain} on ${envName} to check the SendGrid route and mail DNS.`
-            : credentialPlan && !result.success
-            ? `Inspect these credential receipts and resume the same hv_apply planId="${planId}". Retain the frozen replacement; uncertain writes require the explicit retry confirmation identified in the receipt.`
-            : skipped.length > 0
+          hint: skipped.length > 0
             ? `Skipped confirm-gated actions: ${skipped.map((r) => r.actionId).join(', ')}. Re-run ${reviewAgain}, then hv_apply with confirmActions to execute them.`
             : blockedReceipts.length > 0
               ? `Apply is blocked by actions that need user/provider intervention: ${blockedReceipts.map((r) => r.actionId).join(', ')}. Inspect receipts, complete the required action, then re-run ${reviewAgain} and hv_apply.`
               : pending.length > 0
                 ? appliedScope === 'repository'
                   ? 'Review the open GitHub pull request. After it merges, run hv_plan scope="repository" again to review native settings.'
-                  : `Apply has pending provider workflows: ${pending.map((r) => r.actionId).join(', ')}. Re-run hv_plan and hv_apply after they progress.`
+                  : hasWorkflowPublicationPr
+                    ? `Review and merge the GitHub pull request, then run hv_plan and hv_apply for ${envName} to update the applied deployment contract before deploying.`
+                    : `Apply has pending provider workflows: ${pending.map((r) => r.actionId).join(', ')}. Re-run hv_plan and hv_apply after they progress.`
             : result.success
               ? secretOnly
                 ? 'The selected secrets are saved. They take effect after the managed CI deployment; select its workflow with hv_ci_status, then use hv_ci_trigger.'
@@ -1912,8 +2164,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
                   ? 'Review the GitHub pull request if one was opened. After its files merge, run hv_plan scope="repository" again to review native settings and verify convergence.'
                   : 'Apply complete. Check hv_status to verify convergence.'
               : 'Apply failed; compensations ran where registered. Inspect receipts and re-run hv_plan.',
-          warnings: outcome.actionScopedWarnings,
-          next: [credentialPlan && !result.success ? 'hv_apply' : appliedScope === 'repository' ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
+          warnings: combinedWarnings.length > 0 ? combinedWarnings : undefined,
+          // Skipped, blocked and pending actions each wait on someone; a plain failure does not.
+          ...(!result.success && skipped.length + blockedReceipts.length + pending.length === 0 && { agentInstruction: replanAfterFailure(reviewAgain) }),
+          next: [appliedScope === 'repository' || hasWorkflowPublicationPr ? 'hv_plan' : result.success && secretOnly ? 'hv_ci_status' : result.success || pending.length > 0 ? 'hv_status' : 'hv_plan'],
         }
       );
     })

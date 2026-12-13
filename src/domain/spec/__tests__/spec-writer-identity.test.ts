@@ -67,6 +67,15 @@ function readError(projectId: string, revision: number): unknown {
 }
 
 describe('spec writer identity', () => {
+  it('keeps the original writer and revision when a compatible saved document is resubmitted', () => {
+    const project = makeProject();
+    const document = { version: 1, project: project.name, secrets: {}, environments: {} };
+    rawInsert(project.id, 41, document, { version: '0.1.52', schema: '0'.repeat(16) });
+    const before = storedRows(project.id);
+    expect(new SpecStore().replace(project, document).revision).toBe(41);
+    expect(storedRows(project.id)).toEqual(before);
+  });
+
   it('records the writing build with every new revision', () => {
     const project = makeProject();
     const result = new SpecStore().replace(project, spec(project, { enabled: true, mode: 'application', page: 'active' }));
@@ -108,6 +117,30 @@ describe('spec writer identity', () => {
     expect(envelope.error?.code).toBe('UNSUPPORTED');
     expect(envelope.error?.message).toContain('written by a different Hypervibe build');
     expect(envelope.error?.message).toContain('Upgrade or rebuild this Hypervibe runtime');
+  });
+
+  it('reports an older writer or retired-field rejection as a spec upgrade instead of telling the user to upgrade this runtime', () => {
+    const project = makeProject();
+    const withRetiredWorkloadKind = {
+      version: 1,
+      project: project.name,
+      environments: {
+        staging: {
+          hosting: { provider: 'railway' },
+          services: { runner: { workloadKind: 'job' } },
+        },
+      },
+    };
+    rawInsert(project.id, 10, withRetiredWorkloadKind, { version: HYPERVIBE_VERSION, schema: 'efdc98f1bd7fdd99' });
+    rawInsert(project.id, 11, spec(project, { enabled: true, legacyField: 'x' }), { version: '0.1.0', schema: '2c343f12b0a43904' });
+
+    for (const revision of [10, 11]) {
+      const envelope = commandErrorFromUnknown(readError(project.id, revision));
+      expect(envelope.error?.code).toBe('VALIDATION');
+      expect(envelope.error?.details).toMatchObject({ reason: 'spec-schema-retired', revision });
+      expect(envelope.error?.message).not.toContain('Upgrade or rebuild this Hypervibe runtime');
+      expect(envelope.error?.message).not.toContain('Upgrade Hypervibe to');
+    }
   });
 
   it('keeps failing closed as invalid state when the writer is unknown or matches this build', () => {

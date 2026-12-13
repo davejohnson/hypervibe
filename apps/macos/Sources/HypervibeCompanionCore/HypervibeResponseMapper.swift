@@ -265,6 +265,14 @@ enum HypervibeResponseMapper {
         )
     }
 
+    static func decodeCloudAccounts(_ data: Data) throws -> CloudAccounts {
+        let envelope: ToolEnvelope<CloudAccounts> = try decodeEnvelope(data)
+        guard let accounts = envelope.data else {
+            throw HypervibeClientError.malformedResponse("Hypervibe returned no cloud accounts.")
+        }
+        return accounts
+    }
+
     static func decodeConnections(_ data: Data) throws -> [ConnectionSummary] {
         try decodeConnectionCatalog(data).connections
     }

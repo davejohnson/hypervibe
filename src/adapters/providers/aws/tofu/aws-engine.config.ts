@@ -3,7 +3,6 @@ import type { DatabaseRecoverySource } from '../../database-restore-copy.js';
 import { addAwsRecoveryCopy } from './aws-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAwsMonitoring } from './aws-monitoring.config.js';
-import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
 import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
 import { awsImageBuildspec } from '../aws-buildspec.js';
 import { awsDatabaseQuerySecretName } from '../aws-database-query-secret.js';
@@ -11,7 +10,6 @@ import type { EngineConfiguration, EngineResourceMapping } from '../../../../dom
 import { addAwsCustomDomain, type AwsDomainInput } from './aws-custom-domain.config.js';
 import { addTasks } from './aws-engine.tasks.js';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
-import { addAwsObserverConfiguration } from './aws-observer.config.js';
 import { addAwsCiConfiguration } from './aws-engine-ci.config.js';
 import { awsControlRoleName, awsRuntimeIdentity, awsTaskRoleArns } from './aws-engine.identity.js';
 
@@ -29,9 +27,7 @@ export interface AwsEngineInput {
   retireSpendWarning?: boolean;
   payerBudget?: boolean;
   ci?: EngineCiIntent;
-  observation?: ObserverFederation;
   nativeMonitoring?: boolean;
-  previousObserverServices?: string[];
   webCommands?: boolean;
   accountId: string;
   region: string;
@@ -59,6 +55,15 @@ export interface AwsEngineInput {
   secretScopes?: Record<string, string[]>;
   /** Declared, present package token: CodeBuild alone can read it. */
   packageTokenKey?: string;
+  /** True when the environment's Aurora cluster auto-pauses (minCapacity === 0), so queue worker fallbacks avoid waking an idle database. */
+  auroraAutoPauses?: boolean;
+  /** Workers that previously used queue-triggered on-demand mode and may still own wake/fallback resources in state. */
+  retainedQueueWorkers?: string[];
+  /**
+   * Outbound web identity audiences for federated OpenAI/Anthropic credentials.
+   * Grants least-privilege sts:GetWebIdentityToken scoped to these audiences.
+   */
+  outboundWebIdentity?: { shared: string[]; byService: Record<string, string[]> };
 }
 
 export interface AwsTaskInput {
@@ -76,10 +81,23 @@ export interface AwsTaskInput {
 
 export interface AwsWorkerInput extends AwsTaskInput {
   paused?: boolean;
+  /** Minimum/fixed Fargate task count for continuous workers (defaults to 1). */
+  minInstances?: number;
   /** Run only while this read-only count of pending work is above zero (uses the Aurora Data API). */
   pendingWorkQuery?: string;
   /** Earliest time future work is due; the waker sets a one-time wake for it so a paused database can stay paused. */
   nextWorkAtQuery?: string;
+  /** On-demand Fargate task triggered by a Step Functions Express wake doorbell and 5-minute fallback schedule. */
+  queueOnDemand?: boolean;
+  /** Raw shell command to start the worker's HTTP server when queueOnDemand is true (wrapped by Hypervibe's self-drain runner). */
+  startCommand?: string;
+}
+
+export const AWS_WORKER_DRAIN_PATH = '/_hypervibe/drain';
+
+/** Deterministic Step Functions Express state machine ARN used as an AWS queue worker's wake doorbell. */
+export function awsWorkerWakeArn(accountId: string, region: string, resourceName: string): string {
+  return `arn:aws:states:${region}:${accountId}:stateMachine:${resourceName}-wake`;
 }
 
 export interface AwsJobInput extends AwsTaskInput {
@@ -114,6 +132,8 @@ export interface AwsWebServiceInput extends AwsTaskInput {
   /** A public service gets an HTTPS address; a private one runs with no route from the internet. */
   public: boolean;
   healthCheckPath?: string;
+  /** Minimum running containers (defaults to 1; AWS Fargate requires >= 1). */
+  minInstances?: number;
   /** Most containers the service may scale out to under load (it always keeps one running). */
   maxInstances?: number;
 }
@@ -149,6 +169,8 @@ export interface AwsClusterInput {
   tlsRequiredByDefault?: boolean;
   /** Seconds idle before pausing when minCapacity is 0. */
   pauseAfterSeconds?: number;
+  /** Zonal uses one writer instance; regional adds a standby reader in a second Availability Zone. */
+  availability?: 'zonal' | 'regional';
 }
 
 export const awsKey = (name: string) => name.toLowerCase().replace(/[^a-z0-9_]/g, '_');
@@ -216,8 +238,8 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   const buckets = input.storage ?? [];
   const identity = awsRuntimeIdentity(input, runtimeSecretKeys);
   const parameterArn = (key: string) => `arn:aws:ssm:${input.region}:${input.accountId}:parameter${input.parameterPath}${key}`;
-  /** What a container's role may do: write logs, read exactly its own secrets, pull the image, use the environment's buckets. */
-  const workloadStatements = (secretKeys: string[]): unknown[] => [
+  /** What a container's role may do: write logs, read exactly its own secrets, pull the image, use the environment's buckets, and mint declared outbound OIDC tokens. */
+  const workloadStatements = (secretKeys: string[], outboundAudiences: string[] = []): unknown[] => [
     { Sid: 'Logs', Effect: 'Allow', Action: ['logs:CreateLogGroup', 'logs:CreateLogStream', 'logs:PutLogEvents'], Resource: '*' },
     ...(secretKeys.length ? [{ Sid: 'Secrets', Effect: 'Allow', Action: ['ssm:GetParameter', 'ssm:GetParameters'], Resource: secretKeys.map(parameterArn) }] : []),
     // Decryption happens only inside a Parameter Store read, which the statement above limits to the listed parameters.
@@ -225,16 +247,34 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     { Sid: 'PullImages', Effect: 'Allow', Action: ['ecr:GetAuthorizationToken', 'ecr:BatchGetImage', 'ecr:GetDownloadUrlForLayer', 'ecr:BatchCheckLayerAvailability'], Resource: '*' },
     ...(buckets.length ? [{ Sid: 'Storage', Effect: 'Allow', Action: ['s3:GetObject', 's3:PutObject', 's3:DeleteObject', 's3:ListBucket'],
       Resource: buckets.flatMap((bucket) => [`arn:aws:s3:::${bucket.bucket}`, `arn:aws:s3:::${bucket.bucket}/*`]) }] : []),
+    ...(outboundAudiences.length ? [{
+      Sid: 'OutboundWebIdentity',
+      Effect: 'Allow',
+      Action: 'sts:GetWebIdentityToken',
+      Resource: '*',
+      Condition: {
+        'ForAllValues:StringEquals': { 'sts:IdentityTokenAudience': outboundAudiences },
+        NumericLessThanEquals: { 'sts:DurationSeconds': 900 },
+      },
+    }] : []),
   ];
-  const runtimeStatements = workloadStatements(identity.sharedSecretKeys);
+  const sharedOutboundAudiences = input.outboundWebIdentity ? input.outboundWebIdentity.shared : [];
   const account = `${input.region}:${input.accountId}`;
   const runtimeRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${input.prefix}-runtime`;
   const jobs = input.jobs ?? [];
   const onDemandWorkers = (input.workers ?? []).filter((worker) => worker.pendingWorkQuery);
+  const queueWorkers = (input.workers ?? []).filter((worker) => worker.queueOnDemand);
+  const queueWakeArns = queueWorkers.map((worker) => awsWorkerWakeArn(input.accountId, input.region, worker.resourceName));
   const onDemand = onDemandWorkers.length > 0;
+  const hasQueueWorkers = queueWorkers.length > 0;
+  const queueChecksWeb = hasQueueWorkers && Boolean(input.auroraAutoPauses) && (input.services ?? []).some((service) => service.public);
   if (onDemand && input.database && !new RegExp(`^arn:aws:rds:${account}:cluster:[a-zA-Z0-9-]+$`).test(input.database.clusterArn)) {
     throw new Error('An on-demand worker needs an exact Aurora cluster ARN in this account and region.');
   }
+  const workloadWakeStatements = queueWakeArns.length
+    ? [{ Sid: 'WakeWorkers', Effect: 'Allow', Action: 'states:StartExecution', Resource: queueWakeArns }]
+    : [];
+  const runtimeStatements = [...workloadStatements(identity.sharedSecretKeys, sharedOutboundAudiences), ...workloadWakeStatements];
   // Existing logins need their marker before their scheduler starts relying on it.
   const loginDependencies = onDemand ? { depends_on: onDemandWorkers.map(worker => awsWorkerLoginAddress(worker.logicalName)) } : {};
   const wakerStatements = (roleArn: string) => input.database ? [
@@ -247,7 +287,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
       Resource: [input.database.clusterArn, `arn:aws:ecs:${account}:service/${input.prefix}/*`, `arn:aws:scheduler:${account}:schedule/default/${input.prefix}-*`, roleArn] },
     { Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
   ] : [];
-  if (!identity.scoped && (jobs.length || onDemand)) {
+  if (!identity.scoped && (jobs.length || onDemand || hasQueueWorkers)) {
     // Schedules start this environment's tasks and wakers, handing them only this role.
     runtimeStatements.push(
       { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: `arn:aws:ecs:${account}:task-definition/${input.prefix}-*` },
@@ -256,6 +296,12 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     );
   }
   if (!identity.scoped && onDemand) runtimeStatements.push(...wakerStatements(runtimeRoleArn));
+  if (!identity.scoped && !onDemand && queueChecksWeb) {
+    runtimeStatements.push(
+      { Sid: 'DescribeWebForFallback', Effect: 'Allow', Action: 'ecs:DescribeServices', Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
+      { Sid: 'WebTrafficForFallback', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
+    );
+  }
   const boundary = `arn:aws:iam::${input.accountId}:policy/hypervibe/hypervibe-app-boundary`;
   const trust = (services: string[]) => JSON.stringify({ Version: '2012-10-17', Statement: [{ Effect: 'Allow', Action: 'sts:AssumeRole', Principal: { Service: services } }] });
   const policy = (statements: unknown[]) => JSON.stringify({ Version: '2012-10-17', Statement: statements });
@@ -266,24 +312,36 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
   } };
   const policies: Record<string, unknown> = { runtime: { name: 'runtime', role: '${aws_iam_role.runtime.id}', policy: policy(runtimeStatements), ...(!identity.scoped && loginDependencies) } };
   for (const role of identity.serviceRoles) {
+    const roleAudiences = input.outboundWebIdentity
+      ? [...new Set([...input.outboundWebIdentity.shared, ...(input.outboundWebIdentity.byService[role.task.logicalName] ?? [])])].sort()
+      : [];
     roles[role.key] = { name: role.name, path: '/hypervibe/app/', permissions_boundary: boundary, assume_role_policy: trust(['ecs-tasks.amazonaws.com']) };
-    policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy(workloadStatements(role.secretKeys)) };
+    policies[role.key] = { name: 'runtime', role: `\${aws_iam_role.${role.key}.id}`, policy: policy([...workloadStatements(role.secretKeys, roleAudiences), ...workloadWakeStatements]) };
     resources[`aws_iam_role.${role.key}`] = runtime;
     resources[`aws_iam_role_policy.${role.key}`] = runtime;
   }
-  if (identity.scoped && (jobs.length || onDemand)) {
+  if (identity.scoped && (jobs.length || onDemand || hasQueueWorkers)) {
     // No container runs as this role. It starts exactly this environment's scheduled jobs and wakers.
     const controlRoleArn = `arn:aws:iam::${input.accountId}:role/hypervibe/app/${awsControlRoleName(input.prefix)}`;
+    const runnableTasks = [...jobs, ...queueWorkers];
+    const startMachineArns = [
+      ...onDemandWorkers.map((worker) => `arn:aws:states:${account}:stateMachine:${worker.resourceName}-waker`),
+      ...queueWakeArns,
+    ];
     roles.control = { name: awsControlRoleName(input.prefix), path: '/hypervibe/app/', permissions_boundary: boundary,
-      assume_role_policy: trust(['scheduler.amazonaws.com', ...(onDemand ? ['states.amazonaws.com', 'events.amazonaws.com'] : [])]) };
+      assume_role_policy: trust(['scheduler.amazonaws.com', ...(onDemand || hasQueueWorkers ? ['states.amazonaws.com', 'events.amazonaws.com'] : [])]) };
     policies.control = { name: 'control', role: '${aws_iam_role.control.id}', ...loginDependencies, policy: policy([
-      ...(jobs.length ? [
-        { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: jobs.flatMap((job) => [`arn:aws:ecs:${account}:task-definition/${job.resourceName}`, `arn:aws:ecs:${account}:task-definition/${job.resourceName}:*`]) },
-        { Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: awsTaskRoleArns(input, jobs), Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } },
+      ...(runnableTasks.length ? [
+        { Sid: 'RunTasks', Effect: 'Allow', Action: 'ecs:RunTask', Resource: runnableTasks.flatMap((task) => [`arn:aws:ecs:${account}:task-definition/${task.resourceName}`, `arn:aws:ecs:${account}:task-definition/${task.resourceName}:*`]) },
+        { Sid: 'PassTaskRoles', Effect: 'Allow', Action: 'iam:PassRole', Resource: awsTaskRoleArns(input, runnableTasks), Condition: { StringEquals: { 'iam:PassedToService': 'ecs-tasks.amazonaws.com' } } },
       ] : []),
-      ...(onDemand ? [
-        { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: onDemandWorkers.map((worker) => `arn:aws:states:${account}:stateMachine:${worker.resourceName}-waker`) },
-        ...wakerStatements(controlRoleArn),
+      ...(startMachineArns.length ? [
+        { Sid: 'StartWakers', Effect: 'Allow', Action: 'states:StartExecution', Resource: startMachineArns },
+      ] : []),
+      ...(onDemand ? wakerStatements(controlRoleArn) : []),
+      ...(!onDemand && queueChecksWeb ? [
+        { Sid: 'DescribeWebForFallback', Effect: 'Allow', Action: 'ecs:DescribeServices', Resource: `arn:aws:ecs:${account}:service/${input.prefix}/*` },
+        { Sid: 'WebTrafficForFallback', Effect: 'Allow', Action: 'cloudwatch:GetMetricData', Resource: '*' },
       ] : []),
     ]) };
     resources['aws_iam_role.control'] = runtime;
@@ -358,8 +416,7 @@ export function buildAwsConfiguration(input: AwsEngineInput): EngineConfiguratio
     resources['aws_secretsmanager_secret.database_query'] = { actionId: 'database-query:credential', kind: 'secret', name: 'database query access', billable: true, requiresConfirm: true };
   }
   addAwsCiConfiguration(input, files, resources);
-  if (input.observation || input.previousObserverServices) addAwsObserverConfiguration(input, files, resources);
-  if (input.nativeMonitoring || input.observation || input.previousObserverServices) addAwsMonitoring(input, files, resources);
+  if (input.nativeMonitoring) addAwsMonitoring(input, files, resources);
 
   files['outputs.tf.json'] = { output: {
     runtime_role_arn: { value: '${aws_iam_role.runtime.arn}' },
@@ -393,6 +450,26 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
   for (const address of ['aws_rds_cluster.postgres', 'aws_rds_cluster_instance.postgres', 'aws_rds_cluster_parameter_group.postgres', 'aws_db_subnet_group.postgres', 'aws_security_group.postgres']) {
     resources[address] = mapping;
   }
+  if (input.placement === 'dedicated') {
+    // Always map the standby address on dedicated clusters so downgrading regional -> zonal plans a confirmed delete.
+    resources['aws_rds_cluster_instance.postgres_standby'] = mapping;
+  }
+  const clusterInstances: Record<string, unknown> = {
+    postgres: {
+      identifier: `${input.prefix}-postgres-1`, cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
+      engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
+      publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
+    },
+  };
+  if (input.database.availability === 'regional') {
+    clusterInstances.postgres_standby = {
+      identifier: `${input.prefix}-postgres-2`, cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
+      engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
+      publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
+      depends_on: ['aws_rds_cluster_instance.postgres'],
+    };
+    resources['aws_rds_cluster_instance.postgres_standby'] = mapping;
+  }
   files['database.tf.json'] = {
     data: { aws_vpc: { default: { default: true } }, aws_subnets: { default: { filter: [{ name: 'vpc-id', values: ['${data.aws_vpc.default.id}'] }] } } },
     resource: {
@@ -420,11 +497,7 @@ export function buildAwsSharedConfiguration(input: AwsSharedInput): EngineConfig
         // Native backup retention is managed only by separately reviewed backup work.
         lifecycle: [{ ignore_changes: ['engine_version', 'backup_retention_period'] }],
       } },
-      aws_rds_cluster_instance: { postgres: {
-        identifier: `${input.prefix}-postgres-1`, cluster_identifier: '${aws_rds_cluster.postgres.id}', instance_class: 'db.serverless',
-        engine: '${aws_rds_cluster.postgres.engine}', engine_version: '${aws_rds_cluster.postgres.engine_version}',
-        publicly_accessible: false, db_subnet_group_name: '${aws_db_subnet_group.postgres.name}',
-      } },
+      aws_rds_cluster_instance: clusterInstances,
     },
     output: {
       database_endpoint: { value: '${aws_rds_cluster.postgres.endpoint}' },

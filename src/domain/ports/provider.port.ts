@@ -200,7 +200,6 @@ export interface VerifyResult {
 
 /** Authentication, inspection and operational access do not imply infrastructure ownership. */
 export interface IProviderAdapter {
-  readonly serviceInstances?: import('./service-instance.port.js').IServiceInstances;
   readonly serviceVolumes?: import('./service-volume.port.js').IServiceVolumes;
   readonly name: string;
 

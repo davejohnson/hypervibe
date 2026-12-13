@@ -25,12 +25,9 @@ import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { createCommandContext, type CommandContext } from '../context.js';
 import * as hosts from '../gcp-database-host.js';
-import * as retirement from '../gcp-host-move-retirement.js';
-import * as transfer from '../migration-transfer-gcp.js';
-import type { HostRestoreReview } from '../gcp-host-restore-rehearsal.js';
 import * as access from '../gcp-database-host-access.js';
 import * as logins from '../gcp-database-host-logins.js';
-import { applyGcpInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../infrastructure-engine.js';
+import { applyInfrastructureEngine, planGcpInfrastructureEngine, planGcpTeardown } from '../infrastructure-engine.js';
 
 function postgresBin(): string {
   const candidates = [process.env.HYPERVIBE_TEST_POSTGRES_BIN, '/Applications/Postgres.app/Contents/Versions/16/bin'].filter((entry): entry is string => Boolean(entry));
@@ -104,7 +101,8 @@ async function answer(input: string | URL, init?: RequestInit): Promise<Response
     return json({ secrets: [...google.secrets].filter(([, held]) => held.labels['hv-environment'] === wanted).map(([id]) => ({ name: `projects/${GCP}/secrets/${id}` })) });
   }
   if (url.hostname === 'sqladmin.googleapis.com' && method === 'GET') {
-    if (url.pathname.endsWith('/instances')) return json({ items: google.servers, ...(google.listWarning ? { warnings: [{ code: 'REGION_UNREACHABLE', region: 'europe-west1' }] } : {}) });
+    // Google always reports the version a server runs.
+    if (url.pathname.endsWith('/instances')) return json({ items: google.servers.map((server) => ({ databaseVersion: 'POSTGRES_16', ...server })), ...(google.listWarning ? { warnings: [{ code: 'REGION_UNREACHABLE', region: 'europe-west1' }] } : {}) });
     if (url.pathname.endsWith('/users')) return json({ items: [] });
     return json({}, 404);
   }
@@ -179,7 +177,7 @@ const stopServer = () => {
 };
 
 const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, environments: Object.fromEntries(
-  Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', ...database } } : {}) }])) });
+  Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', version: 16, ...database } } : {}) }])) });
 let revision = 0;
 async function plan(spec: ReturnType<typeof specFor>, environmentName: string, teardown = false) {
   const params = { project, spec, specRevision: ++revision, environmentName };
@@ -192,7 +190,7 @@ async function plan(spec: ReturnType<typeof specFor>, environmentName: string, t
   return { ...planned, spec, saved: saved as { actions: PlanAction[] } };
 }
 async function apply(planned: Awaited<ReturnType<typeof plan>>, confirmActions = planned.confirmActions) {
-  const applied = await applyGcpInfrastructureEngine(ctx, { project, spec: planned.spec, specRevision: revision, planId: planned.planRunId, confirmActions });
+  const applied = await applyInfrastructureEngine(ctx, { project, spec: planned.spec, specRevision: revision, planId: planned.planRunId, confirmActions });
   if (applied.kind !== 'executed') throw new Error(`not executed: ${applied.reason}`);
   return applied.result;
 }
@@ -220,8 +218,8 @@ beforeAll(async () => {
   const data = path.join(directory, 'data');
   local.socket = path.join(directory, 'socket');
   mkdirSync(local.socket);
-  execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { stdio: 'pipe' });
-  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${local.socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\n`);
+  execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale', '--no-sync'], { stdio: 'pipe' });
+  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${local.socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n`);
   writeFileSync(path.join(data, 'pg_hba.conf'), 'local all boot trust\nlocal all all scram-sha-256\n');
   execFileSync(`${bin}/pg_ctl`, ['-D', data, '-l', path.join(directory, 'postgres.log'), '-w', 'start'], { stdio: 'pipe' });
   local.boot = new pg.Client({ host: local.socket, user: 'boot', database: 'postgres' });
@@ -387,50 +385,52 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     expect(changes(await plan(both(), 'staging'))).toEqual([]);
   });
 
-  it('rotates staging in two steps, switching the old login off only when every service runs the new version at that moment', async () => {
-    const rotated = specFor({ production: {}, staging: { passwordGeneration: 2 } });
-    const rotate = await plan(rotated, 'staging');
-    expect(changes(rotate)).toEqual(['update shared-database:rotate']);
-    expect((await apply(rotate)).success).toBe(true);
-    expect(urls('staging')).toHaveLength(2);
-    expect(await reach(urls('staging')[0]!)).toBe(record('staging')!.databaseName);
-    expect(await reach(urls('staging')[1]!)).toBe(record('staging')!.databaseName);
+  it('finishes an interrupted login change from an earlier release once every service uses the new version', async () => {
+    const current = specFor({ production: {}, staging: {} });
+    const secret = google.secrets.get('hv-staging-database-url')!;
+    // Stored by an earlier run without an acknowledgement or matching version receipt.
+    secret.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
+    const repair = await plan(current, 'staging');
+    expect(changes(repair)).toEqual(['update shared-database:allocate']);
+    expect((await apply(repair)).success).toBe(true);
+    const repairedVersion = String(secret.versions.length);
+    expect(await reach(secret.versions[0]!)).toBe(record('staging')!.databaseName);
+    expect(await reach(secret.versions.at(-1)!)).toBe(record('staging')!.databaseName);
 
     // Staging's service is still on the first version.
     ctx.repos.environments.updatePlatformBindings(environments.staging!.id, { services: { web: { serviceId: 'web-staging' } } });
     google.services.set('web-staging', '1');
-    expect(changes(await plan(rotated, 'staging'))).toEqual([]);
-    google.services.set('web-staging', '2');
-    const retire = await plan(rotated, 'staging');
+    expect(changes(await plan(current, 'staging'))).toEqual([]);
+    google.services.set('web-staging', repairedVersion);
+    const retire = await plan(current, 'staging');
     expect(changes(retire)).toEqual(['update shared-database:retire']);
     // Rolled back between review and apply: the old login stays on.
     google.services.set('web-staging', '1');
     expect((await apply(retire)).success).toBe(false);
     expect(await reach(urls('staging')[0]!)).toBe(record('staging')!.databaseName);
-    google.services.set('web-staging', '2');
-    expect((await apply(await plan(rotated, 'staging'))).success).toBe(true);
+    google.services.set('web-staging', repairedVersion);
+    expect((await apply(await plan(current, 'staging'))).success).toBe(true);
     expect(['28P01', '28000']).toContain(await reach(urls('staging')[0]!));
-    expect(await reach(urls('staging')[1]!)).toBe(record('staging')!.databaseName);
+    expect(await reach(urls('staging').at(-1)!)).toBe(record('staging')!.databaseName);
     expect(record('staging')!.activeLogin).toBe(`${record('staging')!.databaseName}_b`);
-    expect(changes(await plan(rotated, 'staging'))).toEqual([]);
+    expect(changes(await plan(current, 'staging'))).toEqual([]);
     // Production's login, secret and record were never touched.
     expect(urls('production')).toHaveLength(1);
     expect(await reach(urls('production')[0]!)).toBe(record('production')!.databaseName);
-    expect(changes(await plan(rotated, 'production'))).toEqual([]);
+    expect(changes(await plan(current, 'production'))).toEqual([]);
   });
 
   it('recovers through the planner when Google stored a secret version and the answer was lost', async () => {
-    const serving = urls('staging')[1]!;
-    const rotated = specFor({ production: {}, staging: { passwordGeneration: 3 } });
+    const serving = urls('staging').at(-1)!;
+    const current = specFor({ production: {}, staging: {} });
+    const stored = google.secrets.get('hv-staging-database-url')!;
+    stored.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
     google.loseNextAnswer = true;
-    expect((await apply(await plan(rotated, 'staging'))).success).toBe(false);
-    expect(urls('staging')).toHaveLength(3);
-    // Nothing is known about the second version; the first still works and is what services run.
-    const recover = await plan(rotated, 'staging');
+    expect((await apply(await plan(current, 'staging'))).success).toBe(false);
+    const recover = await plan(current, 'staging');
     expect(changes(recover)).toEqual(['update shared-database:allocate']);
     expect((await apply(recover)).success).toBe(true);
-    expect(urls('staging')).toHaveLength(4);
-    expect(await reach(urls('staging')[3]!)).toBe(record('staging')!.databaseName);
+    expect(await reach(urls('staging').at(-1)!)).toBe(record('staging')!.databaseName);
     expect(await reach(serving)).toBe(record('staging')!.databaseName);
     expect(await reach(urls('production')[0]!)).toBe(record('production')!.databaseName);
   });
@@ -438,7 +438,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
   it('tearing staging down removes its database and secret after confirmation, and leaves production and the server', async () => {
     google.services.delete('web-staging');
     const stagingDatabase = record('staging')!.databaseName!;
-    const teardown = await plan(specFor({ production: {}, staging: { passwordGeneration: 2 } }), 'staging', true);
+    const teardown = await plan(specFor({ production: {}, staging: {} }), 'staging', true);
     expect(changes(teardown)).toEqual(['destroy secret-container:hv-staging-database-url', 'destroy shared-database:release', 'destroy cleanup:leftovers']);
     expect(teardown.confirmActions).toEqual(expect.arrayContaining(['shared-database:release', 'cleanup:leftovers']));
     expect(teardown.warnings.join(' ')).toMatch(/The server and the other environments' databases on it stay/);
@@ -451,7 +451,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     // Without confirmation nothing is deleted.
     expect((await apply(teardown, [])).success).toBe(false);
     expect(await databases()).toContain(stagingDatabase);
-    const result = await apply(await plan(specFor({ production: {}, staging: { passwordGeneration: 2 } }), 'staging', true));
+    const result = await apply(await plan(specFor({ production: {}, staging: {} }), 'staging', true));
     expect(result.success).toBe(true);
     expect(await databases()).toEqual([record('production')!.databaseName]);
     expect((await local.boot.query('SELECT 1 FROM pg_roles WHERE rolname LIKE $1', [`${stagingDatabase}%`])).rows).toEqual([]);
@@ -467,66 +467,6 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     expect([...google.secrets.keys()]).toEqual(['hv-production-database-url']);
     expect(JSON.stringify(ctx.repos.environments.findById(environments.production!.id)!.platformBindings)).not.toMatch(/hv_admin|password/i);
     expect(JSON.stringify(ctx.repos.runs.findByEnvironmentId(environments.production!.id, 100))).not.toMatch(/hv_admin/);
-  });
-  it('requires approval for a disposable restore, rechecks the native target and records only a completed rehearsal', async () => {
-    const child = ctx.repos.environments.create({ projectId: project.id, name: 'populated' });
-    const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-      populated: { hosting: { provider: 'cloudrun' }, services: { web: {} }, database: { hostEnvironment: 'host' } },
-      host: { hosting: { provider: 'cloudrun' }, services: {}, database: { appAccess: 'database-only' } },
-    } });
-    const original = { kind: 'opentofu', database: { instanceName: 'staging-instance' } };
-    ctx.repos.environments.updatePlatformBindings(child.id, { provider: 'cloudrun', environmentId: REGION, projectId: GCP, engine: original });
-    const review: HostRestoreReview = { source: { project: GCP, instance: 'staging-instance', connection: GCP + ':' + REGION + ':staging-instance',
-      createdAt: '2026-11-01T00:00:00Z', major: 18, databaseIdentity: '12345:617070', secret: 'hv-populated-database-url', version: '2' },
-      host: { environment: 'production', project: 'host-project', instance: 'own-server', createdAt: '2026-10-01T00:00:00Z', major: 16 },
-      runtime: 'runtime@demo-project.iam.gserviceaccount.com' };
-    const observer = vi.spyOn(hosts, 'resolveDatabaseHost').mockResolvedValue({ rehearsal: review });
-    const job = vi.spyOn(transfer, 'runTransferJob').mockResolvedValue({ ok: false, stage: 'grants' } as never);
-    try {
-      const reviewed = await plan(spec, 'populated');
-      expect(reviewed.confirmActions).toEqual(['database-host:rehearse-restore']);
-      expect((await apply(reviewed, [])).success).toBe(false);
-      expect(job).not.toHaveBeenCalled();
-      observer.mockResolvedValue({ rehearsal: { ...review, host: { ...review.host, createdAt: '2026-12-01T00:00:00Z' } } });
-      const stale = await applyGcpInfrastructureEngine(ctx, { project, spec, specRevision: revision, planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
-      expect(stale).toMatchObject({ kind: 'blocked' });
-      expect(job).not.toHaveBeenCalled();
-      observer.mockResolvedValue({ rehearsal: review });
-      expect((await apply(await plan(spec, 'populated'))).success).toBe(false);
-      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toEqual(original);
-      job.mockResolvedValue({ ok: true, stage: 'restored' } as never);
-      expect((await apply(await plan(spec, 'populated'))).success).toBe(true);
-      expect(ctx.repos.environments.findById(child.id)!.platformBindings.engine).toEqual({ ...original, hostRestoreReview: review });
-      const next = await planGcpInfrastructureEngine(ctx, { project, spec, specRevision: ++revision, environmentName: 'populated' });
-      expect(next).toMatchObject({ blocked: [expect.stringMatching(/cutover/)] });
-    } finally { job.mockRestore(); observer.mockRestore(); }
-  });
-  it('recovers a completed source deletion through a saved plan without issuing another provider mutation', async () => {
-    const child = ctx.repos.environments.create({ projectId: project.id, name: 'moved' });
-    const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host-recovery' });
-    const spec = specFor({ moved: { hostEnvironment: owner.name }, [owner.name]: { appAccess: 'database-only', placement: undefined } });
-    const identity = { id: owner.id, name: owner.name, gcpProjectId: 'host-project', region: REGION, instanceName: 'shared',
-      createdAt: '2026-10-01T00:00:00Z' };
-    const tenant = { placement: 'app', instanceName: identity.instanceName, gcpProjectId: identity.gcpProjectId, databaseName: 'isolated', hostEnvironment: identity };
-    const source = { instanceName: 'retired', removalPlanId: crypto.randomUUID() };
-    ctx.repos.environments.updatePlatformBindings(child.id, { provider: 'cloudrun', environmentId: REGION, projectId: GCP,
-      engine: { kind: 'opentofu', databaseHost: { identity }, database: { ...tenant, movedFrom: source } } });
-    const scope = { sourcePlan: source.removalPlanId, host: identity };
-    const observed = vi.spyOn(retirement, 'inspectRetiredHostSource').mockResolvedValue(scope);
-    const native = vi.spyOn(OpenTofuEngine.prototype, 'apply');
-    const callsBeforeRecovery = native.mock.calls.length;
-    try {
-      const first = await plan(spec, child.name);
-      expect(changes(first)).toEqual(['update database-host:record-source-removal']);
-      observed.mockResolvedValueOnce({ blocked: 'Unverified target' });
-      expect((await apply(first)).success).toBe(false);
-      const latest = () => (ctx.repos.environments.findById(child.id)!.platformBindings.engine as { database: unknown }).database;
-      expect(latest()).toMatchObject({ movedFrom: source });
-      const next = await plan(spec, child.name);
-      expect((await apply(next)).success).toBe(true);
-      expect(latest()).toEqual(tenant);
-      expect(native).toHaveBeenCalledTimes(callsBeforeRecovery);
-    } finally { observed.mockRestore(); }
   });
   it('routes the saved consumer plan and releases its data before forgetting the owner lock', async () => {
     const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });

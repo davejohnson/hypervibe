@@ -1,12 +1,18 @@
 import { execFile } from 'child_process';
-import { PASTE_FORM_SCRIPT } from './local-paste-form-script.js';
 import crypto from 'crypto';
-import { localPageTheme, localTaskHeader } from '../presentation/local-page-theme.js';
-import { localFormProgressStyle } from '../utils/local-form-progress.js';
-import { LOCAL_PAGE_ICON_LINK } from '../utils/local-page-icon.js';
-import http from 'http';
-import type { AddressInfo } from 'net';
+import { PASTE_FORM_SCRIPT } from './local-paste-form-script.js';
+import { mountLocalTaskRoute } from './local-web-server.js';
 import { servingMcpClient } from './requesting-agent.js';
+import {
+  escapeHtml,
+  renderContextList,
+  renderDoneCard,
+  renderLocalPage,
+  renderTrustPanel,
+  type RenderedLocalPage,
+} from '../presentation/local-page-shell.js';
+
+export { escapeHtml };
 
 /**
  * A one-time local page that takes a credential pasted by a person: Hypervibe
@@ -46,60 +52,110 @@ export interface PastePageSpec {
   storedWhere: string;
 }
 
-export function escapeHtml(value: string): string {
-  return value.replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
-}
-
 const COPY_ICON = `<svg viewBox="0 0 20 20" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M13 7V4.5A1.5 1.5 0 0 0 11.5 3h-7A1.5 1.5 0 0 0 3 4.5v7A1.5 1.5 0 0 0 4.5 13H7" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>`;
 const CHECK_ICON = `<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 10.5 4 4 8-9" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
-export function pageShell(params: { tabTitle: string; body: string; agent: string; storedWhere: string; checkedAgainst?: string; scriptNonce?: string; expiresMinutes?: number }): string {
-  const agent = escapeHtml(params.agent);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="same-origin">
-${LOCAL_PAGE_ICON_LINK}
-<title>${escapeHtml(params.tabTitle)} · Hypervibe</title>
-<style>
-${localFormProgressStyle}
-${localPageTheme}
-body{font-size:14px;line-height:1.55}
-.wrap{max-width:38rem;margin:7vh auto;padding:0 16px}
-
-.lead{margin:0 0 1.25rem}
-strong{color:#fff;font-weight:600}.nowrap{white-space:nowrap}.muted{color:var(--cloud-300)}.small{font-size:.8rem}
-.steps{list-style:none;padding:0;margin:0 0 1rem}.steps>li{display:flex;gap:.75rem;margin-bottom:1.1rem}.steps p{margin:.4rem 0 0}
+const TASK_FORM_STYLE = `
+.steps{list-style:none;padding:0;margin:0 0 1rem}
+.steps>li{display:flex;gap:.75rem;margin-bottom:1.1rem}
+.steps p{margin:.4rem 0 0}
 .num{flex:none;width:1.5rem;height:1.5rem;border:1px solid var(--signal-700);border-radius:2px;color:var(--signal-300);font-family:var(--mono);font-size:.75rem;display:grid;place-items:center;margin-top:.1rem}
 .steps>li>div{flex:1;min-width:0}
-button[hidden]{display:none}
-.primary-actions button[aria-busy=true]{border-style:dashed;opacity:1}
 form{display:flex;gap:.5rem;margin:.6rem 0 .25rem;flex-wrap:wrap}
 input[type=password]{flex:1 1 14rem;min-width:0;padding:.5rem .75rem;border:1px solid var(--frame);border-radius:2px;background:var(--ink-950);color:var(--cloud-100);font:.875rem var(--mono)}
 input[type=password]::placeholder{color:rgb(147 161 169/.7);font-family:ui-sans-serif,system-ui,sans-serif}
 input[type=password]:focus{outline:none;border-color:var(--signal-300);box-shadow:0 0 0 3px rgb(121 217 139/.2)}
 .error{color:var(--err);margin:.45rem 0 0}
-details{border-top:1px solid var(--frame);padding-top:.85rem}summary{cursor:pointer;color:#fff}.perms{margin:.6rem 0;padding-left:1.1rem}.perms li{margin:.25rem 0}
-.trust{font-size:.8rem}.trust ul{margin:.35rem 0 0;padding-left:1.1rem}.trust li{margin:.2rem 0}.trust strong{font-family:var(--mono);font-size:.72rem;letter-spacing:.08em;text-transform:uppercase;color:var(--signal-300);font-weight:500}
-.done{text-align:center}.tick{width:2.75rem;height:2.75rem;margin:0 auto .6rem;border:1px solid var(--signal-700);border-radius:2px;background:var(--signal-950);color:var(--signal-300);font-size:1.4rem;display:grid;place-items:center}
-.copyrow{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}.copy{font:.8rem var(--mono);color:#fff;background:var(--ink-950);border:1px solid var(--frame);border-radius:2px;padding:.2rem .45rem;overflow-wrap:anywhere}
-.icon-button{min-height:0;width:1.7rem;height:1.7rem;padding:0;justify-content:center;border-color:var(--frame);color:var(--cloud-300)}.icon-button:hover{color:var(--signal-300)}.icon-button svg{width:14px;height:14px}
-.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
-</style></head><body class="primary-actions"><div class="wrap">
-${localTaskHeader()}
-<main class="task-panel">${params.body}<p id="form-status" class="sr" role="status" aria-atomic="true"></p></main>
-<section class="trust support-panel" aria-label="How this is handled"><strong>How this is handled</strong><ul>
-<li>Served on this computer only (127.0.0.1); loads nothing from the internet.</li>
-<li>${escapeHtml(params.storedWhere)}. Never sent to chat, ${agent} or any Hypervibe server.</li>
-<li>${params.checkedAgainst ? `Checked against ${escapeHtml(params.checkedAgainst)} before saving. ` : ''}Link expires in ${params.expiresMinutes ?? 30} minutes.</li>
-</ul></section>
-</div>${params.scriptNonce ? `<script nonce="${params.scriptNonce}">${PASTE_FORM_SCRIPT}document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){navigator.clipboard.writeText(b.getAttribute('data-copy')).then(function(){var i=b.innerHTML;b.innerHTML=${JSON.stringify(CHECK_ICON)};b.title='Copied';setTimeout(function(){b.innerHTML=i;b.title='Copy'},1500)})})})</script>` : ''}</body></html>`;
+details{border-top:1px solid var(--frame);padding-top:.85rem}
+summary{cursor:pointer;color:#fff}
+.perms{margin:.6rem 0;padding-left:1.1rem}
+.perms li{margin:.25rem 0}
+.copyrow{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap}
+.copy{font:.8rem var(--mono);color:#fff;background:var(--ink-950);border:1px solid var(--frame);border-radius:2px;padding:.2rem .45rem;overflow-wrap:anywhere}
+.icon-button{min-height:0;width:1.7rem;height:1.7rem;padding:0;justify-content:center;border-color:var(--frame);color:var(--cloud-300)}
+.icon-button:hover{color:var(--signal-300)}
+.icon-button svg{width:14px;height:14px}
+.review{padding-left:1.25rem;margin:0 0 1.25rem}
+.review li+li{margin-top:.45rem}
+.review-approval{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin-top:1.25rem;padding-top:1rem;border-top:1px solid var(--frame)}
+.review-approval form{margin:0}
+.review-approval p{margin:0}
+`;
+
+const MULTI_PASTE_STYLE = `
+.fields{list-style:none;padding:0;margin:0}
+.field{border-top:1px solid var(--frame);padding:.9rem 0}
+.field.saved{opacity:.8}
+.uselocal{margin:1rem 0}
+.donelist{margin-top:1.2rem}
+.donelist summary{cursor:pointer}
+.fieldname{margin:0 0 .4rem}
+.fieldname code,.fromfile code,.sources code,.ok{overflow-wrap:anywhere}
+.uselocal h2{font-size:1rem;margin:0}
+.sources,.sources ul{list-style:none;padding:0}
+.file-source{margin:.75rem 0}
+.file-source>code{color:#fff}
+.file-source li{display:inline;font-size:.8rem;color:var(--cloud-300)}
+.file-source li:not(:last-child)::after{content:", "}
+.fieldname code{font-family:var(--mono);color:#fff}
+.ok{color:var(--signal-300);font-size:.8rem}
+button.secondary{border-color:var(--frame);color:var(--cloud-100)}
+#keys{display:block;margin:0}
+.inputrow{display:flex;gap:.5rem;margin:.6rem 0 .25rem;flex-wrap:wrap}
+.saveall{border-top:1px solid var(--frame);padding-top:.9rem;margin:0}
+`;
+
+const COPY_BUTTON_SCRIPT = `document.querySelectorAll('[data-copy]').forEach(function(b){b.addEventListener('click',function(){navigator.clipboard.writeText(b.getAttribute('data-copy')).then(function(){var i=b.innerHTML;b.innerHTML=${JSON.stringify(CHECK_ICON)};b.title='Copied';setTimeout(function(){b.innerHTML=i;b.title='Copy'},1500)})})})`;
+
+export interface TaskPageParams {
+  tabTitle: string;
+  body: string;
+  agent: string;
+  storedWhere: string;
+  checkedAgainst?: string;
+  scriptNonce?: string;
+  extraScripts?: Array<{ code: string; nonce?: string }>;
+  extraStyles?: string[];
+  connectSrcSelf?: boolean;
+  expiresMinutes?: number;
+  referrerMeta?: 'same-origin' | 'no-referrer';
 }
 
-export function renderPastePage(spec: PastePageSpec, state: { nonce: string; scriptNonce?: string; error?: string; connected?: string }): string {
-  const agent = escapeHtml(spec.agent);
-  const rows = `<dl class="context">${spec.rows.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;
+export function renderTaskPage(params: TaskPageParams): RenderedLocalPage {
+  const scripts = [
+    ...(params.scriptNonce ? [{ code: `${PASTE_FORM_SCRIPT}\n${COPY_BUTTON_SCRIPT}`, nonce: params.scriptNonce }] : []),
+    ...(params.extraScripts ?? []),
+  ];
+  return renderLocalPage({
+    tabTitle: params.tabTitle,
+    mainHtml: `<div class="task-panel">${params.body}<p id="form-status" class="sr" role="status" aria-atomic="true"></p></div>`,
+    afterMainHtml: renderTrustPanel({
+      storedWhere: params.storedWhere,
+      agent: params.agent,
+      checkedAgainst: params.checkedAgainst,
+      expiresMinutes: params.expiresMinutes ?? 30,
+    }),
+    bodyClass: 'primary-actions',
+    extraStyles: [TASK_FORM_STYLE, ...(params.extraStyles ?? [])],
+    scripts,
+    connectSrcSelf: params.connectSrcSelf,
+    formActionSelf: true,
+    referrerMeta: params.referrerMeta ?? 'same-origin',
+  });
+}
+
+export function pageShell(params: TaskPageParams): string {
+  return renderTaskPage(params).html;
+}
+
+function renderPastePageView(spec: PastePageSpec, state: { nonce: string; scriptNonce?: string; error?: string; connected?: string }): RenderedLocalPage {
+  const rows = renderContextList(spec.rows);
   const body = state.connected
-    ? `<section class="done"><div class="tick" aria-hidden="true">✓</div><h1>${escapeHtml(spec.done.title)}</h1><p>${escapeHtml(state.connected)}</p>
-<p class="muted">${escapeHtml(spec.done.note)} You can close this tab; ${agent} continues from here.</p></section>`
+    ? renderDoneCard({
+      title: spec.done.title,
+      messageHtml: escapeHtml(state.connected),
+      noteHtml: `${escapeHtml(spec.done.note)} You can close this tab; ${escapeHtml(spec.agent)} continues from here.`,
+    })
     : `<p class="eyebrow">${escapeHtml(spec.eyebrow)}</p>
 <h1>${spec.titleHtml}</h1>
 <p class="lead">${spec.leadHtml}</p>
@@ -120,8 +176,15 @@ ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` :
 ${spec.details ? `<details><summary>${escapeHtml(spec.details.summary)}</summary><ul class="perms">
 ${spec.details.items.map((entry) => `  <li><strong>${escapeHtml(entry.name)}</strong> <span class="muted">to ${escapeHtml(entry.why)}</span></li>`).join('\n')}
 </ul><p class="muted small">${escapeHtml(spec.details.note)}</p></details>` : ''}`;
-  return pageShell({ tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere,
-    ...(spec.checkedAgainst ? { checkedAgainst: spec.checkedAgainst } : {}), ...(state.scriptNonce ? { scriptNonce: state.scriptNonce } : {}) });
+  return renderTaskPage({
+    tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere,
+    ...(spec.checkedAgainst ? { checkedAgainst: spec.checkedAgainst } : {}),
+    ...(state.scriptNonce ? { scriptNonce: state.scriptNonce } : {}),
+  });
+}
+
+export function renderPastePage(spec: PastePageSpec, state: { nonce: string; scriptNonce?: string; error?: string; connected?: string }): string {
+  return renderPastePageView(spec, state).html;
 }
 
 const SAVE_IN_PROGRESS = 'Another save is in progress. Check the tab where you started it or ask your agent for the result.';
@@ -144,9 +207,10 @@ export function openInBrowser(url: string): void {
 }
 
 /**
- * Opens (or reuses) a paste page and waits up to `waitMs` for the person to
- * finish. Under MCP the page keeps listening afterwards, so a later call picks
- * up the result; a CLI command waits for the page's whole lifetime.
+ * Opens (or reuses) a paste page on Hypervibe's shared local task server and waits
+ * up to `waitMs` for the person to finish. Under MCP the page keeps listening
+ * afterwards, so a later call picks up the result; a CLI command waits for the
+ * page's whole lifetime.
  */
 export async function servePastePage(params: {
   /** One page per key; a second request reuses it. */
@@ -166,48 +230,42 @@ export async function servePastePage(params: {
     let resolve!: (result: LocalPasteResult) => void;
     const result = new Promise<LocalPasteResult>((done) => { resolve = done; });
     let saving = false;
-    const server = http.createServer((request, response) => {
-      const port = (server.address() as AddressInfo).port;
-      // Reject DNS-rebinding and cross-site requests: only this exact local origin may talk to the page.
-      if (request.headers.host !== `127.0.0.1:${port}`) { response.writeHead(421).end(); return; }
-      const path = new URL(request.url ?? '/', `http://127.0.0.1:${port}`).pathname;
-      if (path !== `/connect/${nonce}`) { response.writeHead(404).end(); return; }
-      // One inline script (the copy button) may run, authorized by a fresh nonce per response.
-      const scriptNonce = crypto.randomBytes(16).toString('base64');
-      const html = (body: string, status = 200) => response.writeHead(status, {
-        'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; form-action 'self'; base-uri 'none'`,
-        // same-origin, not no-referrer: under no-referrer browsers send "Origin: null" on this page's own form post.
-        'Referrer-Policy': 'same-origin',
-      }).end(body);
-      if (request.method === 'GET') { html(renderPastePage(params.spec, { nonce, scriptNonce, ...(entry?.settled?.status === 'connected' ? { connected: entry.settled.message } : {}) })); return; }
-      // Only this page may post: its exact origin, or the browser's own same-origin marker.
-      const sameOrigin = request.headers.origin === `http://127.0.0.1:${port}`
-        || ((request.headers.origin === undefined || request.headers.origin === 'null') && request.headers['sec-fetch-site'] === 'same-origin');
-      if (request.method !== 'POST' || !sameOrigin) { response.writeHead(403).end(); return; }
-      let raw = '';
-      request.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); if (raw.length > 8192) request.destroy(); });
-      request.on('end', async () => {
-        const form = new URLSearchParams(raw);
-        const value = form.get('token')?.trim() ?? '';
-        if (form.get('nonce') !== nonce || !value) { html(renderPastePage(params.spec, { nonce, scriptNonce, error: params.spec.input.missing }), 400); return; }
-        if (entry?.settled) { html(renderPastePage(params.spec, { nonce, scriptNonce, connected: entry.settled.message })); return; }
-        if (saving) { html(renderPastePage(params.spec, { nonce, scriptNonce, error: SAVE_IN_PROGRESS }), 409); return; }
+    let disposeRoute: (() => void) | undefined;
+
+    const mounted = await mountLocalTaskRoute({
+      referrerPolicy: 'same-origin',
+      matches: (url) => url.pathname === `/connect/${nonce}`,
+      handle: async (ctx) => {
+        const scriptNonce = crypto.randomBytes(16).toString('base64');
+        const send = (state: { error?: string; connected?: string }, status = 200) => {
+          const rendered = renderPastePageView(params.spec, { nonce, scriptNonce, ...state });
+          ctx.sendHtml(rendered.html, rendered.csp, status);
+        };
+        if (ctx.method === 'GET') {
+          send(entry?.settled?.status === 'connected' ? { connected: entry.settled.message } : {});
+          return;
+        }
+        if (ctx.method !== 'POST' || !ctx.isSameOriginPost()) { ctx.sendStatus(403); return; }
+        const form = await ctx.readForm(8192);
+        const value = form?.get('token')?.trim() ?? '';
+        if (form?.get('nonce') !== nonce || !value) { send({ error: params.spec.input.missing }, 400); return; }
+        if (entry?.settled) { send({ connected: entry.settled.message }); return; }
+        if (saving) { send({ error: SAVE_IN_PROGRESS }, 409); return; }
         saving = true;
         const outcome = await acceptValue(() => params.accept(value));
         saving = false;
-        if (!outcome.ok) { html(renderPastePage(params.spec, { nonce, scriptNonce, error: outcome.error }), 400); return; }
+        if (!outcome.ok) { send({ error: outcome.error }, 400); return; }
         const settled: LocalPasteResult = { status: 'connected', provider: params.provider, scope: params.scope, message: outcome.message };
         entry!.settled = settled;
-        html(renderPastePage(params.spec, { nonce, scriptNonce, connected: outcome.message }));
+        send({ connected: outcome.message });
         resolve(settled);
-        setTimeout(() => { server.close(); active.delete(params.key); }, 2000).unref();
-      });
+        setTimeout(() => { disposeRoute?.(); active.delete(params.key); }, 2000).unref();
+      },
     });
-    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/connect/${nonce}`;
+    disposeRoute = mounted.dispose;
+    const url = `${mounted.origin}/connect/${nonce}`;
     // Give up quietly after 30 minutes; a new request opens a fresh page.
-    setTimeout(() => { if (!entry?.settled) { server.close(); active.delete(params.key); } }, 30 * 60 * 1000).unref();
+    setTimeout(() => { if (!entry?.settled) { mounted.dispose(); active.delete(params.key); } }, 30 * 60 * 1000).unref();
     entry = { url, result };
     active.set(params.key, entry);
     (params.openBrowser ?? openInBrowser)(url);
@@ -254,8 +312,8 @@ export interface MultiPastePageSpec {
   doneTitle: string;
 }
 
-function renderMultiPastePage(spec: MultiPastePageSpec, state: { nonce: string; scriptNonce: string; saved: Record<string, string>; errors: Record<string, string>; message?: string; finished?: string }): string {
-  const rows = `<dl class="context">${spec.rows.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;
+function renderMultiPastePageView(spec: MultiPastePageSpec, state: { nonce: string; scriptNonce: string; saved: Record<string, string>; errors: Record<string, string>; message?: string; finished?: string }): RenderedLocalPage {
+  const rows = renderContextList(spec.rows);
   const remaining = spec.fields.filter((field) => !state.saved[field.id]).length;
   const items = spec.fields.map((field) => {
     const saved = state.saved[field.id];
@@ -292,8 +350,11 @@ function renderMultiPastePage(spec: MultiPastePageSpec, state: { nonce: string; 
   const sources = [...groups].map(([file, keys]) => `<li class="file-source"><code>${escapeHtml(file)}</code>
 <ul>${keys.map(key => `<li data-source-key="${escapeHtml(key)}"><code>${escapeHtml(key)}</code></li>`).join('')}</ul></li>`).join('');
   const body = state.finished
-    ? `<section class="done"><div class="tick" aria-hidden="true">✓</div><h1>${escapeHtml(spec.doneTitle)}</h1><p>${escapeHtml(state.finished)}</p>
-<p class="muted">You can close this tab; ${escapeHtml(spec.agent)} continues from here.</p></section>`
+    ? renderDoneCard({
+      title: spec.doneTitle,
+      messageHtml: escapeHtml(state.finished),
+      noteHtml: `You can close this tab; ${escapeHtml(spec.agent)} continues from here.`,
+    })
     : `<p class="eyebrow">${escapeHtml(spec.eyebrow)}</p>
 <h1>${spec.titleHtml}</h1>
 <p class="lead">${spec.leadHtml}</p>
@@ -308,8 +369,10 @@ ${local.length > 1 ? `<section class="uselocal" aria-label="Values found on this
 ${remaining > 1 ? '<p class="saveall"><button type="submit" name="save" value="*" data-busy="Saving values…">Save all</button></p>' : ''}
 <details class="donelist"${done ? '' : ' hidden'}><summary><span class="ok">✓</span> <span id="donecount">${done}</span> of ${spec.fields.length} done</summary><ol class="fields" id="donefields">${doneItems}</ol></details>
 </form>`;
-  return pageShell({ tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere, scriptNonce: state.scriptNonce, expiresMinutes: 60 })
-    .replace('</style>', '.fields{list-style:none;padding:0;margin:0}.field{border-top:1px solid var(--frame);padding:.9rem 0}.field.saved{opacity:.8}.uselocal{margin:1rem 0}.donelist{margin-top:1.2rem}.donelist summary{cursor:pointer}.fieldname{margin:0 0 .4rem}.fieldname code,.fromfile code,.sources code,.ok{overflow-wrap:anywhere}.uselocal h2{font-size:1rem;margin:0}.sources,.sources ul{list-style:none;padding:0}.file-source{margin:.75rem 0}.file-source>code{color:#fff}.file-source li{display:inline;font-size:.8rem;color:var(--cloud-300)}.file-source li:not(:last-child)::after{content:", "}.fieldname code{font-family:var(--mono);color:#fff}.ok{color:var(--signal-300);font-size:.8rem}button.secondary{border-color:var(--frame);color:var(--cloud-100)}#keys{display:block;margin:0}.inputrow{display:flex;gap:.5rem;margin:.6rem 0 .25rem;flex-wrap:wrap}.saveall{border-top:1px solid var(--frame);padding-top:.9rem;margin:0}</style>');
+  return renderTaskPage({
+    tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.storedWhere,
+    scriptNonce: state.scriptNonce, extraStyles: [MULTI_PASTE_STYLE], connectSrcSelf: true, expiresMinutes: 60,
+  });
 }
 
 /**
@@ -347,31 +410,28 @@ export async function serveMultiPastePage(params: {
     let resolve!: (result: LocalPasteResult) => void;
     const result = new Promise<LocalPasteResult>((done) => { resolve = done; });
     let saving = false;
-    const server = http.createServer((request, response) => {
-      const port = (server.address() as AddressInfo).port;
-      if (request.headers.host !== `127.0.0.1:${port}`) { response.writeHead(421).end(); return; }
-      const path = new URL(request.url ?? '/', `http://127.0.0.1:${port}`).pathname;
-      if (path !== `/connect/${nonce}`) { response.writeHead(404).end(); return; }
-      const scriptNonce = crypto.randomBytes(16).toString('base64');
-      const html = (status = 200, finished?: string, message?: string) => response.writeHead(status, {
-        'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY',
-        'Content-Security-Policy': `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; connect-src 'self'; form-action 'self'; base-uri 'none'`,
-        'Referrer-Policy': 'same-origin',
-      }).end(renderMultiPastePage(params.spec, { nonce, scriptNonce, saved, errors, ...(message ? { message } : {}), ...(finished ? { finished } : {}) }));
-      if (request.method === 'GET') { html(200, entry?.settled?.message); return; }
-      const sameOrigin = request.headers.origin === `http://127.0.0.1:${port}`
-        || ((request.headers.origin === undefined || request.headers.origin === 'null') && request.headers['sec-fetch-site'] === 'same-origin');
-      if (request.method !== 'POST' || !sameOrigin) { response.writeHead(403).end(); return; }
-      let raw = '';
-      request.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); if (raw.length > 8192) request.destroy(); });
-      request.on('end', async () => {
-        const form = new URLSearchParams(raw);
-        const asJson = request.headers['x-hv-fetch'] === '1';
+    let disposeRoute: (() => void) | undefined;
+
+    const mounted = await mountLocalTaskRoute({
+      referrerPolicy: 'same-origin',
+      matches: (url) => url.pathname === `/connect/${nonce}`,
+      handle: async (ctx) => {
+        const scriptNonce = crypto.randomBytes(16).toString('base64');
+        const sendHtml = (status = 200, finished?: string, message?: string) => {
+          const rendered = renderMultiPastePageView(params.spec, {
+            nonce, scriptNonce, saved, errors,
+            ...(message ? { message } : {}), ...(finished ? { finished } : {}),
+          });
+          ctx.sendHtml(rendered.html, rendered.csp, status);
+        };
+        if (ctx.method === 'GET') { sendHtml(200, entry?.settled?.message); return; }
+        if (ctx.method !== 'POST' || !ctx.isSameOriginPost()) { ctx.sendStatus(403); return; }
+        const form = await ctx.readForm(8192);
+        const asJson = ctx.request.headers['x-hv-fetch'] === '1';
         const reply = (status: number, finished?: string, message?: string) => asJson
-          ? response.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
-            .end(JSON.stringify({ saved, errors, ...(message ? { message } : {}), ...(finished ? { finished } : {}) }))
-          : html(status, finished, message);
-        if (form.get('nonce') !== nonce) { reply(400); return; }
+          ? ctx.sendJson({ saved, errors, ...(message ? { message } : {}), ...(finished ? { finished } : {}) }, status)
+          : sendHtml(status, finished, message);
+        if (!form || form.get('nonce') !== nonce) { reply(400); return; }
         if (entry?.settled) { reply(200, entry.settled.message); return; }
         if (saving) { reply(409, undefined, SAVE_IN_PROGRESS); return; }
         const open = params.spec.fields.filter((candidate) => !saved[candidate.id]);
@@ -415,15 +475,15 @@ export async function serveMultiPastePage(params: {
           entry!.settled = settled;
           reply(200, message);
           resolve(settled);
-          setTimeout(() => { server.close(); active.delete(params.key); }, 2000).unref();
+          setTimeout(() => { disposeRoute?.(); active.delete(params.key); }, 2000).unref();
           return;
         }
         reply(failed ? 400 : 200);
-      });
+      },
     });
-    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/connect/${nonce}`;
-    setTimeout(() => { if (!entry?.settled) { server.close(); active.delete(params.key); } }, 60 * 60 * 1000).unref();
+    disposeRoute = mounted.dispose;
+    const url = `${mounted.origin}/connect/${nonce}`;
+    setTimeout(() => { if (!entry?.settled) { mounted.dispose(); active.delete(params.key); } }, 60 * 60 * 1000).unref();
     entry = { url, result };
     active.set(params.key, entry);
     (params.openBrowser ?? openInBrowser)(url);

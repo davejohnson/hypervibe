@@ -138,7 +138,7 @@ function attentionBadges(actions: PlanReportAction[], oneListedAction: boolean):
 
 export function lightToneFor(report: PlanReport): boolean {
   return !report.blocked.length && !report.warnings.length && !report.setupPurpose && !report.approval
-    && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
+    && !report.bootstrapCapabilityAccess?.length && !report.ciReleaseAccess?.length && !report.runtimeObservationAccess?.length
     && routinePlanActions(report.actions);
 }
 
@@ -156,7 +156,7 @@ const kinds: Record<string, string> = {
 };
 const manyOf = (kind: string) => Object.hasOwn(kinds, kind) ? kinds[kind]! : humanize(kind).toLowerCase() + ' changes';
 function targetProvider(report: PlanReport): string | undefined {
-  const provider = report.hostingProvider ?? report.cloudTarget?.provider;
+  const provider = report.cloudTarget?.provider ?? report.hostingProvider;
   return provider === 'cloudrun' ? 'gcp' : provider;
 }
 /** Beside the approve button an action is told in brief. Its cost has its own place, and a sentence saying there is no more to say stays in its details. */
@@ -413,6 +413,7 @@ export function renderPlanNotices(report: PlanReport) {
   // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
   notes.push(...warnings.filter(warning => !needsAttention(warning)));
   const notices = notice('Blockers', report.blocked, 'blocked') + decisionWarnings(report, warnings.filter(needsAttention))
+    + notice('Permissions by capability', report.bootstrapCapabilityAccess ?? [], 'info')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
     + notice('Database cost and protection', costs, 'info');

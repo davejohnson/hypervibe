@@ -12,7 +12,8 @@ import * as backend from '../../adapters/providers/aws/tofu/aws-engine.backend.j
 import * as native from '../../adapters/providers/aws/aws-engine.client.js';
 import * as setup from '../../adapters/providers/aws/aws-setup.client.js';
 import * as shared from '../engine-shared.js';
-import { planAwsInfrastructureEngine, applyAwsInfrastructureEngine, planAwsTeardown } from '../infrastructure-engine-aws.js';
+import { applyInfrastructureEngine } from '../infrastructure-engine.js';
+import { planAwsInfrastructureEngine, planAwsTeardown } from '../infrastructure-engine-aws.js';
 
 let directory: string;
 beforeEach(() => {
@@ -53,6 +54,24 @@ it.each([
   const cluster = plan.mock.calls.map(([request]) => request.configuration.files['database.tf.json']).find(Boolean);
   expect(cluster).toHaveProperty('resource.aws_rds_cluster.postgres.serverlessv2_scaling_configuration', [scaling]);
   expect(cluster).toHaveProperty('resource.aws_rds_cluster.postgres.deletion_protection', false);
+});
+
+it('stops when AWS would create the cluster and no environment records a PostgreSQL version, then asks only for the one that lacks it', async () => {
+  const { ctx, project } = awsProject();
+  const spec = await declareAppDatabases(ctx, project, 'aws');
+  // What the plan reports for a cluster that does not exist yet. An existing cluster reports no create and is never asked.
+  const plan = vi.fn(async () => ({ ok: true, blockers: [], actions: [{ id: 'shared:database', type: 'create', verified: true,
+    resource: { kind: 'database', name: 'postgres', provider: 'aws' }, reason: 'OpenTofu will create aws_security_group.postgres, create aws_rds_cluster.postgres.' }] }));
+  vi.spyOn(shared, 'openTofuEngine').mockResolvedValue({ plan } as never);
+  const planned = () => planAwsInfrastructureEngine(ctx, { project, spec, specRevision: 2, environmentName: 'staging' });
+  expect(await planned()).toEqual({ blocked: [expect.stringMatching(/^The new database server for production and staging needs a PostgreSQL version.*do not ask the user to pick.*AWS's current stable version.*environments\.production\.database\.version and environments\.staging\.database\.version/)] });
+  // One environment recording a version is not enough: the other is never left to follow silently.
+  spec.environments.production!.database!.version = 18;
+  expect(await planned()).toEqual({ blocked: [expect.stringMatching(/must use the same Postgres version \(production, staging use 18 and 17\)\. staging records no version, which is read as 17.*If this server is new, save the same version for every environment on it\./)] });
+  spec.environments.production!.database!.version = 17;
+  expect(await planned()).toEqual({ blocked: ['staging will use a new database server that the app\'s other environments record as PostgreSQL 17. Save 17 as environments.staging.database.version.'] });
+  spec.environments.staging!.database!.version = 17;
+  expect(await planned()).not.toHaveProperty('blocked');
 });
 
 it('plans both newly declared databases on one Aurora cluster and retires only the staging tenant', async () => {
@@ -149,7 +168,7 @@ it('can later remove the retained final snapshot after its environment settings 
     return { success: action.success, receipts: [] };
   });
   const remove = vi.spyOn(native, 'deleteFinalSnapshot').mockResolvedValue({ success: true, message: 'Removed the retained snapshot.' });
-  const applied = await applyAwsInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions });
+  const applied = await applyInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions });
   expect(applied).toMatchObject({ kind: 'executed', result: { success: true } });
   expect(remove).toHaveBeenCalledWith(expect.anything(), identifier);
   expect(ctx.repos.environments.findById(retired.id)!.platformBindings.aws).not.toHaveProperty('finalSnapshot');
@@ -197,7 +216,7 @@ it('stops an approved last-tenant cluster teardown when a sibling claim arrives 
     expect(segment).toMatchObject({ outcomes: {}, diagnostics: [expect.stringContaining('Another environment')] });
     return { success: false, receipts: [] };
   });
-  const result = await applyAwsInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions });
+  const result = await applyInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions });
   expect(result).toMatchObject({kind: 'executed', result: {success: false}});
   expect(engine.apply).not.toHaveBeenCalled();
 });
@@ -289,7 +308,7 @@ it.each(['fresh', 'dedicated', 'upgrade', 'wrong-native', 'complete'] as const)(
   vi.spyOn(ConvergeExecutor.prototype, 'execute').mockImplementation(async params => {
     const result = await params.handler!(action!, {} as never); return { success: result.success, receipts: [] };
   });
-  const applied = await applyAwsInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions });
+  const applied = await applyInfrastructureEngine(ctx, { project, spec, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions });
   if (scenario === 'wrong-native') { expect(login).not.toHaveBeenCalled(); expect((ctx.repos.environments.findById(env.id)!.platformBindings.aws as any).database).toBeUndefined(); }
   else {
     expect(login, JSON.stringify(applied)).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ appLogin: false, queryCredential: { arn: querySecretArn, accountId, environmentId: env.id } }));

@@ -402,6 +402,7 @@ export function specLocalEnvRequirements(
     : undefined;
 
   for (const [key, secret] of Object.entries(spec.secrets)) {
+    if (secret.ownership === 'federated') continue;
     const actionsSecret = secret.ownership !== 'hypervibe'
       && Boolean(secret.githubActions?.repository || secret.githubActions?.environments?.length);
     if (!actionsSecret && secret.environments.length > 0 && !secret.environments.some(readsLocalFiles)) continue;

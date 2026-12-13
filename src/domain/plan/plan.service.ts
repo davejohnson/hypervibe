@@ -1,17 +1,8 @@
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import { stagedPlanNote } from './staged-plan-note.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
-import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
-import { hasPendingDatabaseInitialization } from './database-initialization.contract.js';
-import { planServiceInstances } from '../services/service-instance.service.js';
-import { pendingRepositoryVariableEnvironment, planRepositoryVariables } from '../services/repository-variables.service.js';
-import { hasDatabaseBootstrapObservationOrCleanup, hasPendingDatabaseBootstrap } from './database-bootstrap.contract.js';
-import { planDatabaseBootstrap } from '../services/database-bootstrap.service.js';
-import { credentialSourceInputKeys } from '../services/accepted-credential-inputs.js';
+import { hasSendGridEmail, isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
-import { planCredentialLifecycle, pendingCredentialUpdate } from '../services/credential-lifecycle.service.js';
-import { planDatabaseCredentialAliases } from '../services/database-credential-aliases.service.js';
-import { planDatabaseFreshInitialization } from '../services/database-fresh-initialization.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
 import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
 import { planApiPolicy } from '../services/api-policy.js';
@@ -27,11 +18,6 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import { adapterFactory } from '../services/adapter.factory.js';
 import { planDatabaseScopeBinding } from '../services/database-scope-binding.service.js';
-import { observeBackupPolicy, resolveBackupPolicies } from '../services/backup-policy.service.js';
-import { planBackupPolicy } from '../services/backup-policy-plan.service.js';
-import { observeBackupHealth } from '../services/backup-health.service.js';
-import { assessBackupReadiness, backupEvidenceSummary, type BackupReadiness } from '../services/backup-readiness.js';
-import { resolveBackupStrategy, withBackupStorageDefaults } from '../services/backup-strategy.service.js';
 import { databaseTeardownVolumeProvider, providerRegistry } from '../registry/provider.registry.js';
 import { firstProviderSpecValidationFailure } from '../services/provider-spec-validation.js';
 import { SpecStore, type SpecResult } from '../spec/spec.store.js';
@@ -58,14 +44,11 @@ import { resolveGitDeploySource } from '../services/deploy-source.js';
 import { diffEnvironment, diffRetainedHostingCleanup } from './diff.engine.js';
 import type { DiffResult, LocalSnapshot, PlanAction } from './plan.types.js';
 import type { PlanBlock } from './plan-block.js';
-import { isManagedCiCredentialAction } from './plan-stage.js';
 import {
   actionDependencyClosure,
   fingerprintObservedState,
   isManagedCiBindingAction,
   isManagedCiBindingRoot,
-  isBackupProvisioningAction,
-  isBackupProgramPublicationAction,
   orderActions,
   type PlanRunDocument,
 } from './converge.executor.js';
@@ -74,7 +57,6 @@ import { declaredInfrastructureKeys } from '../services/infrastructure-env-keys.
 import { buildCacheEnvVarsFromComponent } from '../services/cache-env.js';
 import { CACHE_OPERATIONS, planCache } from '../services/cache-plan.service.js';
 import { planDatabaseResilience, DATABASE_RESILIENCE_OPERATIONS } from '../services/database-resilience-plan.service.js';
-import { supportsDatabaseCheckpoint } from '../ports/database-checkpoint.port.js';
 import {
   addDomainRegistrationDependency,
   cloudflareRegistrarCredentialRequirement,
@@ -116,7 +98,6 @@ import {
   planGitHubCollaboration,
 } from '../services/repo-collaboration.service.js';
 import {
-  GITHUB_INFRASTRUCTURE_OPERATION,
   githubCanonicalEnvironment,
   githubInfrastructureConnectionBlock,
   shouldPlanGitHubDelegatedSecrets,
@@ -147,10 +128,11 @@ import {
 } from '../services/environment-maintenance.service.js';
 
 export interface PlanOptions {
+  /** An attached domain can have its own approved plan before unrelated service or CI planning. */
+  planAttachedDns?: (input: { spec: ProjectSpec; environmentName: string; specRevision: number; observed: ObservedState; actions: PlanAction[] })
+    => Promise<Pick<EnvironmentPlan, 'planRunId' | 'actions' | 'warnings'> | undefined>;
   /** Restrict the plan to one lifecycle stage. Omission preserves full-plan behavior. */
-  credential?: string;
-  intent?: 'adopt' | 'rotate';
-  scope?: 'full' | 'repository' | 'credentials' | 'retained-cleanup' | 'secrets' | 'database-credential-aliases' | 'backups' | 'pause-autodeploy';
+  scope?: 'full' | 'repository' | 'retained-cleanup' | 'secrets' | 'backups' | 'pause-autodeploy';
   /** Restrict the plan to these spec services (partial deploy); must be a subset of the spec. */
   serviceFilter?: string[];
   /** One-off env var overrides merged over spec.envVars, frozen (encrypted) into the plan. */
@@ -172,16 +154,11 @@ export interface PlanOptions {
 
 export interface EnvironmentPlan {
   databaseConsumers?: DatabaseConsumerReadiness[];
-  credentialReview?: { role: string; label: string; purpose: string; intent: 'adopt' | 'rotate'; source?: string; identity?: Record<string, unknown>; validation: import('../registry/credential-validation.registry.js').CredentialValidation; targets: Array<Record<string, unknown>> };
-  backupCoverage?: Awaited<ReturnType<typeof observeBackupPolicy>> & {
-    complete: boolean;
-  } & ReturnType<typeof backupEvidenceSummary>;
   domainSecurity?: DomainSecurityReadiness;
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'credentials' | 'secrets' | 'database-credential-aliases' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-checkpoint' | 'database-bindings' | 'database-initialization' | 'database-bootstrap' | 'backup-policy' | 'backup-provisioning' | 'backup-readiness' | 'backup-program-publication' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
-  backupReadiness?: BackupReadiness;
+  scope: 'full' | 'dns-engine' | 'repository' | 'secrets' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
   environmentName: string;
@@ -580,25 +557,6 @@ export class PlanService {
         }
       }
 
-      if (environmentSpec.database?.resilience?.checkpoint && localDatabase && dbProvider
-        && observed.completeness.databases === 'complete') {
-        const database = observed.databases.find(candidate =>
-          candidate.provider === dbProvider && candidate.externalId === localDatabaseExternalId);
-        if (database) {
-          try {
-            const result = await adapterFactory.getDatabaseAdapter(dbProvider, project, { environment, hosting: environmentSpec.hosting });
-            if (!result.success || !supportsDatabaseCheckpoint(result.adapter)) {
-              throw new Error('The database adapter cannot observe recovery checkpoints.');
-            }
-            const checkpointSource = await result.adapter.observeCheckpointSource(environment, localDatabase);
-            database.resilience = { ...database.resilience, checkpointSource };
-          } catch {
-            observed.partial = true;
-            observed.warnings.push('Database checkpoint observation is unavailable; checkpoint creation is blocked until its exact source and inventory can be verified.');
-          }
-        }
-      }
-
       const localCache = localComponents.find(
         (component) => component.type === 'redis'
       );
@@ -922,7 +880,7 @@ export class PlanService {
     if (environmentSpec.domain) {
       required.push({ provider: 'cloudflare', scopeHints: cloudflareScopeHintsForDomain(environmentSpec.domain) });
     }
-    if (environmentSpec.email.enabled) required.push({ provider: 'sendgrid' });
+    if (hasSendGridEmail(environmentSpec.email)) required.push({ provider: 'sendgrid' });
     if (environmentSpec.deploy?.strategy === 'branch' && environmentSpec.deploy.trigger !== 'native') {
       const selection = projectSpec ? resolveDevOpsSelection(projectSpec) : null;
       if (selection?.ci) {
@@ -1123,29 +1081,6 @@ export class PlanService {
       ];
     }
     return [];
-  }
-
-  private async planRepositoryVariableStage(project: Project, environmentName: string, specResult: SpecResult,
-    options?: PlanOptions): Promise<EnvironmentPlan | { error: string } | null> {
-    const variables = await planRepositoryVariables({ project, spec: specResult.spec, environmentName });
-    if (variables.error) return { error: variables.error };
-    if (!variables.stageRequired) return null;
-    if (options?.serviceFilter?.length || Object.keys(options?.envVarOverrides ?? {}).length
-      || options?.envFile || Object.keys(options?.secretRefs ?? {}).length) {
-      return { error: 'Repository variables are an isolated plan stage; remove deployment inputs.' };
-    }
-    const actions = variables.actions;
-    const warnings = ['Repository variables are non-secret configuration. Readback proves configuration, not workflow execution. Omitted variables are preserved.'];
-    const document: PlanRunDocument = { kind: 'hv_plan', scope: 'full', environmentName,
-      specRevision: specResult.revision, observedFingerprint: null, actions, unmanaged: [], warnings };
-    const environment = this.envRepo.findByProjectAndName(project.id, environmentName)
-      ?? this.envRepo.create({ projectId: project.id, name: environmentName });
-    const run = this.runRepo.create({ projectId: project.id, environmentId: environment.id, type: 'plan',
-      plan: document as unknown as Record<string, unknown> });
-    this.runRepo.updateStatus(run.id, 'succeeded');
-    return { planRunId: run.id, scope: 'full', specRevision: specResult.revision,
-      specSource: specResult.source ?? { kind: 'local' }, environmentName, verified: true, observed: null,
-      actions, unmanaged: [], warnings, inputRequired: [], blocked: [] };
   }
 
   private async planRepositoryInfrastructure(
@@ -1784,7 +1719,7 @@ export class PlanService {
     let observedHosting: ObservedState | undefined;
     if (pause) {
       if (options?.serviceFilter !== undefined || options?.envVarOverrides !== undefined || options?.envFile !== undefined
-        || options?.includeEnvFile !== undefined || options?.secretRefs !== undefined || options?.credential !== undefined || options?.intent !== undefined) {
+        || options?.includeEnvFile !== undefined || options?.secretRefs !== undefined) {
         return { error: 'scope="pause-autodeploy" takes only the project and environment. Remove deployment inputs and service filters.' };
       }
       if (!selectedEnvironment || desiredNativeAutoDeploy(selectedEnvironment, true) === undefined
@@ -1800,66 +1735,17 @@ export class PlanService {
       if (!('observedHosting' in stage)) return stage;
       observedHosting = stage.observedHosting;
     }
-    const retainedEnvironment = scope === 'full' ? this.envRepo.findByProjectAndName(project.id, environmentName) : undefined;
-    const handoff = domainHandoffBlocker(specResult.spec, environmentName, retainedEnvironment ?? this.envRepo.findByProjectAndName(project.id, environmentName));
+    const handoff = domainHandoffBlocker(specResult.spec, environmentName, this.envRepo.findByProjectAndName(project.id, environmentName));
     if (handoff) return { error: handoff };
-    const retainedExecutionRecovery = Boolean(retainedEnvironment && this.componentRepo.findByEnvironmentId(retainedEnvironment.id)
-      .some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
-    // Existing credential values and already acknowledged task observation are
-    // separate from infrastructure ownership. Their isolated planners validate
-    // exact targets and cannot admit a service create/update as a side effect.
-    if (isEngineManaged(selectedEnvironment) && scope !== 'repository' && scope !== 'credentials' && !retainedExecutionRecovery) {
+    if (isEngineManaged(selectedEnvironment) && scope !== 'repository') {
       return { error: `Environment "${environmentName}" is managed by the OpenTofu engine. Plan infrastructure with hv_plan and release code with hv_deploy.` };
     }
     if (scope === 'backups') {
-      if (options?.serviceFilter !== undefined || options?.envVarOverrides !== undefined || options?.envFile !== undefined
-        || options?.secretRefs !== undefined || options?.includeEnvFile === true) {
-        return { error: 'scope="backups" does not accept deployment inputs. Review backup setup separately from application deployment.' };
-      }
-      if (!specResult.spec.environments[environmentName]?.backups) {
-        return { error: 'scope="backups" requires explicit backup intent in this environment. Review backups.mode="daily" or "disabled" with hv_spec first.' };
-      }
-      options = { ...options, includeEnvFile: false };
+      return { error: 'scope="backups" applies to native cloud automated backups (database.automatedBackups / storage.<name>.automatedBackups) on GCP, AWS, and Azure.' };
     }
-    try {
-      const pendingVariables = pendingRepositoryVariableEnvironment(project.id);
-      if (pendingVariables) {
-        if (scope !== 'full' || environmentName !== pendingVariables) return { error: 'Reconcile the pending repository-variable write in its canonical full plan before other work.' };
-        return await this.planRepositoryVariableStage(projectWithSpecGitRemoteUrl(project, specResult.spec), environmentName, specResult, options)
-          ?? { error: 'The pending repository-variable write could not be reconciled.' };
-      }
-    } catch { return { error: 'Retained repository-variable ownership is malformed or ambiguous; no new plan is authorized.' }; }
-    const lifecycleEnvironments = this.envRepo.findByProjectId(project.id)
-      .filter(environment => scope === 'credentials' || environment.name === environmentName);
-    const observationOrCleanup = scope === 'full' && lifecycleEnvironments.some(environment =>
-      this.componentRepo.findByEnvironmentId(environment.id).some(component => hasDatabaseBootstrapObservationOrCleanup(component.bindings)));
-    // Existing credential operations have their own exact-target capability checks;
-    // they do not require permission to create the desired infrastructure.
-    const providerValidation = observationOrCleanup || scope === 'credentials' || scope === 'repository'
+    const providerValidation = scope === 'repository'
       ? undefined : firstProviderSpecValidationFailure(specResult.spec, environmentName);
     if (providerValidation) return { error: providerValidation.message };
-    const pendingBootstrap = lifecycleEnvironments.some(environment =>
-      this.componentRepo.findByEnvironmentId(environment.id).some(component => hasPendingDatabaseBootstrap(component.bindings)));
-    if (scope !== 'full' && pendingBootstrap) {
-      return { error: 'Recover the pending private database bootstrap through its isolated plan before other lifecycle changes.' };
-    }
-    if (scope !== 'full' && lifecycleEnvironments.some(environment =>
-      this.componentRepo.findByEnvironmentId(environment.id).some(component => hasPendingDatabaseInitialization(component.bindings)))) {
-      return { error: 'Recover pending database initialization through its full-plan isolated stage before reviewing other changes.' };
-    }
-    if (scope === 'credentials') return planCredentialLifecycle(projectWithSpecGitRemoteUrl(project, specResult.spec), specResult.spec, specResult.revision, environmentName, options!);
-    if (options?.credential || options?.intent) return { error: 'Credential review inputs require scope=credentials.' };
-    if (Object.keys(options?.secretRefs ?? {}).some(key => specResult.spec.secrets[key]?.credential)) return { error: 'Tracked credentials require a reviewed credential adoption or rotation plan.' };
-    // Retained executions must remain observable/cleanable when current source
-    // configuration drifts. New initialization or alias repairs cannot preempt
-    // the isolated recovery that apply requires before those mutations.
-    if (scope === 'full' && pendingBootstrap) {
-      return await planDatabaseBootstrap({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName, options })
-        ?? { error: 'The retained private database bootstrap could not be reconciled.' };
-    }
-    const pendingCredential = pendingCredentialUpdate(project.id);
-    if (pendingCredential && scope !== 'database-credential-aliases' && scope !== 'full') return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
     if (scope === 'repository') {
       const collaboration = collaborationCanonicalEnvironment(specResult.spec);
       if (!collaboration) {
@@ -1870,23 +1756,6 @@ export class PlanService {
       if (!canonical) return { error: specResult.spec.github?.enabled ? repositoryEnvironmentGuidance : 'Enable GitHub repository management with hv_spec before planning repository changes.' };
       if (environmentName !== canonical) return { error: `This repository is managed in environment "${canonical}". Omit env or select that environment.` };
       return this.planRepositoryInfrastructure(project, canonical, specResult, options);
-    }
-    if (scope === 'full' && !pendingCredential) {
-      const initialization = await planDatabaseFreshInitialization({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName, options });
-      if (initialization) return initialization;
-    }
-    if (scope === 'database-credential-aliases' || scope === 'full') {
-      const aliases = await planDatabaseCredentialAliases({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName,
-        ...(scope === 'full' ? { onlyIfNeeded: true } : { options }) });
-      if (aliases && (!pendingCredential || !('actions' in aliases) || aliases.actions.length === 0)) return aliases;
-    }
-    if (pendingCredential) return { error: `Credential synchronization is incomplete. Recover hv_apply planId="${pendingCredential}" before planning deployment.` };
-    if (scope === 'full') {
-      const bootstrap = await planDatabaseBootstrap({ project: projectWithSpecGitRemoteUrl(project, specResult.spec),
-        spec: specResult.spec, revision: specResult.revision, environmentName, options });
-      if (bootstrap) return bootstrap;
     }
     if (scope === 'secrets') return this.planSecrets(projectWithSpecGitRemoteUrl(project, specResult.spec), environmentName, specResult, options!);
     if (scope === 'retained-cleanup') {
@@ -1904,52 +1773,7 @@ export class PlanService {
       }
     }
     const projectForPlan = projectWithSpecGitRemoteUrl(project, specResult.spec);
-    let scopedBackupProgram: Awaited<ReturnType<typeof planGitHubInfrastructure>> | undefined;
-    if (scope === 'backups') {
-      const environment = this.envRepo.findByProjectAndName(project.id, environmentName);
-      const components = environment ? this.componentRepo.findByEnvironmentId(environment.id) : [];
-      const policy = resolveBackupPolicies(specResult.spec, environment ? [environment] : [], components)[environmentName];
-      if (policy.resources.some(resource => resource.bindingState === 'unknown' || resource.retained)
-        || components.some(component => component.bindings.unresolvedMutation !== undefined)) {
-        return { error: 'Resolve retained or uncertain data-resource identities through the full lifecycle before changing backup programs.' };
-      }
-      scopedBackupProgram = await planGitHubInfrastructure({ project: projectForPlan, spec: specResult.spec,
-        environmentName, backupEnvironment: environmentName });
-      const publications = scopedBackupProgram.actions.filter(isBackupProgramPublicationAction);
-      const disabled = specResult.spec.environments[environmentName].backups?.mode === 'disabled';
-      // Exact, independently observed backup programs have their own repository
-      // authority. App API policy, source detachment and release-workflow drift
-      // cannot authorize or obstruct this repository-only operation.
-      if (publications.length === 1 || disabled || scopedBackupProgram.blocked.length > 0) {
-        const blocked: EnvironmentPlan['blocked'] = [...scopedBackupProgram.blocked, ...this.providerPreflight(publications.map(action => action.resource.provider))];
-        for (const action of scopedBackupProgram.actions) {
-          if (action.metadata?.blockedReason) blocked.push({ category: 'prerequisite', provider: action.resource.provider,
-            reason: action.reason });
-        }
-        const selectedScope = publications.length ? 'backup-program-publication' as const : 'backup-readiness' as const;
-        const readiness = { ready: blocked.length === 0, policyReady: disabled, recoveryPointReady: disabled,
-          restoreReady: disabled, resources: [], gaps: blocked.map(block => block.reason) };
-        const actions = publications.map(action => ({ ...action, dependsOn: undefined }));
-        const document: PlanRunDocument = { kind: 'hv_plan', scope: selectedScope, environmentName,
-          specRevision: specResult.revision, observedFingerprint: null, actions, unmanaged: [],
-          warnings: scopedBackupProgram.warnings, ...(selectedScope === 'backup-readiness' ? { backupReadiness: readiness } : {}) };
-        const record = environment ?? this.envRepo.create({ projectId: project.id, name: environmentName });
-        const run = this.runRepo.create({ projectId: project.id, environmentId: record.id, type: 'plan',
-          plan: document as unknown as Record<string, unknown> });
-        this.runRepo.updateStatus(run.id, 'succeeded');
-        return { planRunId: run.id, scope: selectedScope, environmentName, specRevision: specResult.revision,
-          specSource: specResult.source ?? { kind: 'local' }, observed: null, verified: blocked.length === 0,
-          actions, unmanaged: [], warnings: scopedBackupProgram.warnings, inputRequired: [], blocked,
-          ...(selectedScope === 'backup-readiness' ? { backupReadiness: readiness } : {}) };
-      }
-    }
-    if (scope === 'full') {
-      const variables = await this.planRepositoryVariableStage(projectForPlan, environmentName, specResult, options);
-      if (variables) return variables;
-    }
-    const declaredEnvironmentSpec = specResult.spec.environments[environmentName];
-    const environmentSpec = scope === 'backups' && declaredEnvironmentSpec
-      ? withBackupStorageDefaults(declaredEnvironmentSpec) : declaredEnvironmentSpec;
+    const environmentSpec = specResult.spec.environments[environmentName];
     if (!environmentSpec) {
       if (scope === 'retained-cleanup') {
         return {
@@ -2026,7 +1850,6 @@ export class PlanService {
       )
     )).sort();
     const reservedSecretKeys = new Set([
-      ...credentialSourceInputKeys(specResult.spec),
       ...managedSecretSlots.keys(),
       ...delegatedSecretSlots.keys(),
       ...immutableConflictKeys,
@@ -2478,42 +2301,35 @@ export class PlanService {
       capabilities: providerRegistry.getMetadata(environmentSpec.database?.provider ?? '')
         ?.lifecycle?.databaseResilience,
     });
-    const checkpointActions = databaseResilience.actions.filter(action =>
-      action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.checkpointCreate && action.type !== 'noop');
-    const checkpointStageActive = checkpointActions.length > 0;
-    const backupObservation = scope === 'backups' ? await observeBackupPolicy({ spec: environmentSpec, environment,
-      components: local.components, project: projectForPlan, adapterFactory }) : undefined;
     const databaseScopeBinding = await planDatabaseScopeBinding({ spec: environmentSpec, environment,
       components: local.components, project: projectForPlan, adapterFactory, databaseBindings: this.componentRepo });
-    const backupPolicy = backupObservation ? planBackupPolicy(backupObservation, {
-      explicitDatabaseBackups: Boolean(environmentSpec.database?.resilience?.backups),
-      attempts: environment?.platformBindings.backupPolicyAttempts,
-    }) : undefined;
-    const backupHealth = scope === 'backups' ? await observeBackupHealth({ spec: environmentSpec, environment,
-      components: local.components, project: projectForPlan, adapterFactory }) : undefined;
-    const backupReadiness = backupObservation && backupHealth ? assessBackupReadiness(backupObservation, backupHealth) : undefined;
-    const backupCoverage = backupObservation && backupPolicy && backupReadiness
-      ? { ...backupObservation, complete: backupPolicy.complete, ...backupEvidenceSummary(backupReadiness) } : undefined;
-    if (checkpointStageActive && serviceFilter) {
-      return { error: 'A service-filtered plan cannot skip a pending database checkpoint. Run hv_plan without services to complete the isolated backup stage first.' };
-    }
     const nativeDeploySources = this.nativeDeploySourcePlan(projectForPlan, environmentName, environment, environmentSpec, observed);
     if (desiredNativeAutoDeploy(environmentSpec) !== undefined && nativeDeploySources.actions.length) {
       return { error: 'The provider-native deployment setting or target changed during planning. Run hv_plan again to review the trigger before other changes.' };
     }
-    const providerSafetyStageActive = checkpointStageActive || maintenanceStageActive
+    const providerSafetyStageActive = maintenanceStageActive
       || dataMigration.pending
       || nativeDeploySources.actions.length > 0;
-    if (scope === 'backups' && providerSafetyStageActive) {
-      return { error: 'Complete the pending provider safety stage through hv_plan scope="full" before reviewing backup setup.' };
-    }
-    const backupPolicyStageActive = !providerSafetyStageActive && Boolean(backupPolicy?.actions.length);
-    const databaseBindingStageActive = !providerSafetyStageActive && !backupPolicyStageActive && databaseScopeBinding.actions.length > 0;
+    const databaseBindingStageActive = !providerSafetyStageActive && databaseScopeBinding.actions.length > 0;
     if (databaseBindingStageActive && serviceFilter) {
       return { error: 'A service-filtered plan cannot skip database binding reconciliation. Run hv_plan without services to review the local scope repair.' };
     }
-    if (backupPolicyStageActive && serviceFilter) {
-      return { error: 'A service-filtered plan cannot skip pending daily backup policy configuration. Run hv_plan without services to review the isolated backup policy stage.' };
+    const domainRegistration = await planCloudflareDomainRegistration({ environmentSpec, environment });
+    // A confirmed, unchanged attachment has no dependency on workflow publication.
+    // Retargets, adoption, removal and any unresolved hosting decision stay in the full graph.
+    if (options?.planAttachedDns && scope === 'full' && !providerSafetyStageActive && !databaseBindingStageActive
+      && !domainRegistration.action && !domainRegistration.warnings.length
+      && environmentSpec.domain && environmentSpec.dns && !environmentSpec.domainTarget && observed && !observed.partial) {
+      const domain = diff.actions.find(action => action.resource.kind === 'domain'
+        && action.resource.provider === environmentSpec.hosting.provider && action.resource.name === environmentSpec.domain);
+      if (domain?.type === 'noop' && domain.verified && !domain.dependsOn?.length && !domain.metadata?.blockedReason
+        && !domain.metadata?.operation && observed.services.some(service =>
+          service.customDomainStatus?.[environmentSpec.domain!]?.providerVerified === true)) {
+        const dns = await options.planAttachedDns({ spec: specResult.spec, environmentName, specRevision: specResult.revision,
+          observed, actions: [domain] });
+        if (dns) return { ...dns, scope: 'dns-engine', specRevision: specResult.revision, environmentName,
+          verified: true, observed, unmanaged: [], inputRequired: [], blocked: [] };
+      }
     }
     const blocked: EnvironmentPlan['blocked'] = maintenanceStageActive
       ? this.providerPreflight(maintenance.providers)
@@ -2524,7 +2340,6 @@ export class PlanService {
           ...this.projectPreflight(projectForPlan, specResult.spec, environmentName),
         ];
     const sourceWarnings = await this.checkBranchDeploySource(projectForPlan, environmentSpec);
-    const domainRegistration = await planCloudflareDomainRegistration({ environmentSpec, environment });
 
     if (environmentSpec.domainRegistration?.register && domainRegistration.warnings.length
       && !blocked.some(entry => entry.provider === 'cloudflare')) {
@@ -2537,7 +2352,6 @@ export class PlanService {
       ...diff.actions,
       ...maintenance.actions,
     ];
-    await planServiceInstances({ project: projectForPlan, environment, actions });
     if (databaseResilience.actions.length > 0) {
       const firstServiceIndex = actions.findIndex((action) => action.resource.kind === 'service');
       if (firstServiceIndex === -1) actions.push(...databaseResilience.actions);
@@ -2827,9 +2641,7 @@ export class PlanService {
           && action.verified && !action.metadata?.blockedReason)
       : [];
     const namespaceBindingStage = namespacePrerequisites.length > 0;
-    const serviceInstancePrerequisites = actions.filter(action => ['serviceInstanceCreate','serviceInstanceFinalize','serviceInstanceFinalizeRecovery'].includes(String(action.metadata?.operation)));
-    const instanceIdentityStage = serviceInstancePrerequisites.length > 0;
-    const ciBindingPrerequisites = namespaceBindingStage ? namespacePrerequisites : instanceIdentityStage ? serviceInstancePrerequisites : managedCiEnabled || volumeIdentityStage
+    const ciBindingPrerequisites = namespaceBindingStage ? namespacePrerequisites : managedCiEnabled || volumeIdentityStage
       ? ciProjectBootstrapStage ? [projectAction!] : actions.filter(action => isManagedCiBindingRoot(action)
         && !(pendingVolumes && action.metadata?.workloadCreateRequired === true))
       : [];
@@ -2914,37 +2726,16 @@ export class PlanService {
     if (repoCollaboration.action) {
       actions.push(repoCollaboration.action);
     }
-    const githubInfrastructure = scopedBackupProgram ?? await planGitHubInfrastructure({
+    const githubInfrastructure = await planGitHubInfrastructure({
       project: projectForPlan,
       spec: specResult.spec,
       environmentName,
-      ...(scope === 'backups' ? { backupEnvironment: environmentName } : {}),
       suppliedSecretValues: delegatedSecretValues,
     });
     const secretInputRequired = [
       ...delegatedSecrets.inputRequired,
       ...githubInfrastructure.inputRequired,
     ];
-    if (environmentSpec.database?.resilience?.restoreDrill) {
-      const restorePrerequisites = actions
-        .filter((action) =>
-          action.type !== 'noop'
-          && action.metadata?.operation === DATABASE_RESILIENCE_OPERATIONS.backupPolicyConfigure
-        )
-        .map((action) => action.id);
-      for (const action of githubInfrastructure.actions) {
-        if (
-          action.type !== 'noop'
-          && action.metadata?.operation === GITHUB_INFRASTRUCTURE_OPERATION
-          && restorePrerequisites.length > 0
-        ) {
-          action.dependsOn = Array.from(new Set([
-            ...(action.dependsOn ?? []),
-            ...restorePrerequisites,
-          ]));
-        }
-      }
-    }
     const githubConfirmationActions = githubInfrastructure.actions.filter((action) => action.requiresConfirm);
     actions.push(...githubInfrastructure.actions.filter((action) => !action.requiresConfirm));
     blocked.push(...githubInfrastructure.blocked);
@@ -2955,7 +2746,7 @@ export class PlanService {
     actions.push(...ios.actions);
     actions.push(...githubConfirmationActions);
 
-    const ciConfigurationPending = checkpointStageActive || ciBindingStage || ciWorkflowPublicationActions.length > 0;
+    const ciConfigurationPending = ciBindingStage || ciWorkflowPublicationActions.length > 0;
     const scheduleActivations = ciConfigurationPending ? [] : planScheduleActivations({ environment, environmentSpec, observed });
     actions.push(...scheduleActivations);
 
@@ -3051,10 +2842,6 @@ export class PlanService {
         if (
           action.type === 'noop'
           || prerequisiteIds.has(action.id)
-          // Durable namespace/data identities do not consume CI credentials.
-          // Preserve their own prerequisites without making backup bootstrap
-          // depend on a later CI sync that its isolated stage cannot execute.
-          || isBackupProvisioningAction(action)
         ) {
           return action;
         }
@@ -3151,26 +2938,14 @@ export class PlanService {
         action.metadata = { ...action.metadata, blockedReason: 'retained_service_volumes' };
       }
     }
-    const ciBindingStageActive = ciBindingStage && !providerSafetyStageActive && !backupPolicyStageActive && !databaseBindingStageActive;
-    const ciWorkflowPublicationStageActive = ciWorkflowPublicationStage && !providerSafetyStageActive && !backupPolicyStageActive && !databaseBindingStageActive;
-    const volumeStageActive = !providerSafetyStageActive && !backupPolicyStageActive && !databaseBindingStageActive && !ciBindingStageActive && !ciWorkflowPublicationStageActive
+    const ciBindingStageActive = ciBindingStage && !providerSafetyStageActive && !databaseBindingStageActive;
+    const ciWorkflowPublicationStageActive = ciWorkflowPublicationStage && !providerSafetyStageActive && !databaseBindingStageActive;
+    const volumeStageActive = !providerSafetyStageActive && !databaseBindingStageActive && !ciBindingStageActive && !ciWorkflowPublicationStageActive
       && serviceVolumes.actions.some(action => action.type !== 'noop');
-    let backupProvisioningStageActive = false;
-    let backupReadinessStageActive = false;
-    let ciCredentialsStageActive = false;
     let stagedLaterActions: PlanAction[] = [];
-    if (checkpointStageActive) {
-      // A recovery checkpoint acts only on an already-bound database. It must
-      // precede workflow publication and unrelated reconciliation, and must
-      // never carry their dependency edges or advance a deployment marker.
-      actions = checkpointActions.map(action => ({ ...action, dependsOn: undefined }));
-      databaseResilience.warnings.push('This plan is limited to the requested database checkpoint. After its provider completion is verified, re-run hv_plan for remaining infrastructure changes. A completed snapshot is not a tested restore.');
-    } else if (backupPolicyStageActive && backupPolicy) {
-      actions = backupPolicy.actions;
-      backupPolicy.warnings.push('This plan configures only daily backup schedules on bound resources. Re-run hv_plan scope="backups" for remaining backup setup. Backup completion and restores remain unchecked.');
-    } else if (databaseBindingStageActive) {
+    if (databaseBindingStageActive) {
       actions = databaseScopeBinding.actions;
-      databaseScopeBinding.warnings.push('This plan records only verified metadata for the existing database. Re-run hv_plan for remaining backup provisioning, verification and deployment work.');
+      databaseScopeBinding.warnings.push('This plan records only verified metadata for the existing database. Re-run hv_plan for remaining deployment work.');
     } else if (ciBindingStageActive) {
       const closure = actionDependencyClosure(
         actions,
@@ -3202,40 +2977,6 @@ export class PlanService {
     } else if (volumeStageActive) {
       actions = serviceVolumes.actions;
       storage.warnings.push('This plan is limited to the current filesystem component stage. Apply and re-plan to review dependent resources and deployment; no application code is deployed by this stage.');
-    } else if (backupObservation && backupPolicy && backupReadiness && !providerSafetyStageActive) {
-      if (serviceFilter) {
-        return { error: 'A service-filtered plan cannot bypass backup readiness. Run hv_plan without services to review protection for every persistent resource.' };
-      }
-      const unbound = backupObservation.policy.resources.filter(resource => resource.bindingState === 'unbound');
-      const backupDestination = resolveBackupStrategy(environmentSpec).destination;
-      const provisioningRoots = actions.filter(action => action.type !== 'noop' && isBackupProvisioningAction(action)
-        && (['project', 'environment'].includes(action.resource.kind) && unbound.length > 0
-          || action.resource.kind === 'storage' && action.resource.name === backupDestination
-          || unbound.some(resource => resource.kind === action.resource.kind && resource.name === action.resource.name
-            && resource.provider === action.resource.provider)));
-      // Native namespace identity is needed to observe and review resource
-      // creation. Do not request later billable confirmations in that stage.
-      const scaffolding = provisioningRoots.filter(action => ['project', 'environment'].includes(action.resource.kind));
-      const roots = scaffolding.length ? scaffolding : provisioningRoots;
-      const closure = actionDependencyClosure(actions, roots.map(action => action.id));
-      backupProvisioningStageActive = closure.some(action => action.type !== 'noop') && closure.every(isBackupProvisioningAction);
-      // Credentials are a prerequisite of the first recovery run. Preserve
-      // genuine dependencies: a missing database URL must provision first.
-      const credentials = actionDependencyClosure(actions, ciSyncActions.filter(isManagedCiCredentialAction).map(action => action.id));
-      const credentialIds = new Set(credentials.map(action => action.id));
-      ciCredentialsStageActive = !backupProvisioningStageActive && credentials.length > 0
-        && credentials.every(action => isManagedCiCredentialAction(action)
-          && (action.dependsOn ?? []).every(dependency => credentialIds.has(dependency)));
-      backupReadinessStageActive = !backupProvisioningStageActive && !ciCredentialsStageActive;
-      actions = backupProvisioningStageActive ? closure.map(action => action.type !== 'noop'
-        && ['database', 'storage'].includes(action.resource.kind)
-        ? { ...action, requiresConfirm: true, dataBearing: true } : action) : ciCredentialsStageActive ? credentials : [];
-      backupPolicy.warnings.push(backupProvisioningStageActive
-        ? 'This plan provisions only durable data identities for requested backups. Re-run hv_plan scope="backups" to review schedules and recovery verification.'
-        : ciCredentialsStageActive
-        ? 'This plan synchronizes only credentials for accepted CI workflows so recovery can run. Re-run hv_plan scope="backups" in this environment to publish its backup files.'
-        : backupReadiness.ready ? 'Requested backups are configured and current recovery evidence is verified. No application deployment is authorized by this plan.'
-        : `Requested backup setup is incomplete. ${backupReadiness.gaps.join(' ')}`);
     }
 
     const filterWarnings: string[] = [];
@@ -3357,38 +3098,37 @@ export class PlanService {
           : {}),
       }
       : undefined;
-    const isolatedCiStage = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive;
+    const isolatedCiStage = databaseBindingStageActive || ciBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive;
     const ciSelection = resolveDevOpsSelection(specResult.spec)?.ci;
     const ciConnectionProvider = ciSelection
       ? devOpsProviderRegistry.ciProvider(ciSelection.provider)?.connectionProvider
       : undefined;
-    const isolatedProviders = (ciWorkflowPublicationStageActive || ciCredentialsStageActive) && ciConnectionProvider
+    const isolatedProviders = ciWorkflowPublicationStageActive && ciConnectionProvider
       ? [ciConnectionProvider]
       : actions.map((action) => action.resource.provider);
     const planBlocked = isolatedCiStage
       ? this.providerPreflight(isolatedProviders)
       : blocked;
-    if (backupReadinessStageActive && backupReadiness && !backupReadiness.ready) planBlocked.push({ category: 'prerequisite', provider: 'hypervibe', policy: 'hard', reason: `Requested backup setup is incomplete. ${backupReadiness.gaps.join(' ')}` });
-    const planInputRequired = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive || volumeStageActive
+    const planInputRequired = databaseBindingStageActive || ciWorkflowPublicationStageActive || volumeStageActive
       ? []
       // A volume's new workload identity is prepared with provisionOnly;
       // no application code runs until a later, separately reviewed full plan.
       // Keep runtime input requirements on that later plan, not this empty
       // identity stage. Ordinary managed-CI bindings still require their inputs.
-      : ciBindingStageActive && (volumeIdentityStage || instanceIdentityStage)
+      : ciBindingStageActive && volumeIdentityStage
         ? []
       : ciBindingStageActive
         ? ciBindingInputRequired
         : secretInputRequired;
-    const planOverrides = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive || instanceIdentityStage ? undefined : overrides;
-    const persistedScope = databaseBindingStageActive ? 'database-bindings' as const : checkpointStageActive ? 'database-checkpoint' as const : backupPolicyStageActive ? 'backup-policy' as const
-      : backupProvisioningStageActive ? 'backup-provisioning' as const : ciCredentialsStageActive ? 'managed-ci-credentials' as const : backupReadinessStageActive ? 'backup-readiness' as const : ciBindingStageActive
-      ? ((volumeIdentityStage || namespaceBindingStage || instanceIdentityStage) && !managedCiEnabled ? 'hosting-bindings' as const : 'managed-ci-bindings' as const)
+    const planOverrides = databaseBindingStageActive || ciWorkflowPublicationStageActive || ciProjectBootstrapStage || namespaceBindingStage || volumeStageActive ? undefined : overrides;
+    const persistedScope = databaseBindingStageActive ? 'database-bindings' as const
+      : ciBindingStageActive
+      ? ((volumeIdentityStage || namespaceBindingStage) && !managedCiEnabled ? 'hosting-bindings' as const : 'managed-ci-bindings' as const)
       : ciWorkflowPublicationStageActive
         ? 'managed-ci-publication' as const
         : volumeStageActive ? 'service-volumes' as const : 'full' as const;
     const actionKinds = new Set(actions.map((action) => action.resource.kind));
-    const integrationFingerprints = checkpointStageActive || backupPolicyStageActive || databaseBindingStageActive || backupProvisioningStageActive || backupReadinessStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive ? {} : {
+    const integrationFingerprints = databaseBindingStageActive || ciWorkflowPublicationStageActive ? {} : {
       ...((!ciBindingStageActive || actionKinds.has('payment')) && stripeSync.fingerprint
         ? { stripe: stripeSync.fingerprint } : {}),
       ...((!ciBindingStageActive || actionKinds.has('email')) && email.fingerprint
@@ -3409,12 +3149,11 @@ export class PlanService {
       scope: persistedScope,
       environmentName,
       specRevision: specResult.revision,
-      ...(!databaseBindingStageActive && !ciCredentialsStageActive && sourceCommitSha ? { sourceCommitSha } : {}),
-      ...(backupCoverage && backupReadiness ? { backupCoverage, backupReadiness } : {}),
-      observedFingerprint: instanceIdentityStage || databaseBindingStageActive || ciCredentialsStageActive || ciWorkflowPublicationStageActive || backupPolicyStageActive || backupReadinessStageActive
+      ...(!databaseBindingStageActive && sourceCommitSha ? { sourceCommitSha } : {}),
+      observedFingerprint: databaseBindingStageActive || ciWorkflowPublicationStageActive
         ? null
         : observed ? fingerprintObservedState(observed) : null,
-      ...(!checkpointStageActive && dataMigration.pending && sourceEnvironment
+      ...(dataMigration.pending && sourceEnvironment
         ? { lockEnvironmentIds: [sourceEnvironment.id] }
         : {}),
       ...(Object.keys(integrationFingerprints).length > 0 ? { integrationFingerprints } : {}),
@@ -3438,7 +3177,7 @@ export class PlanService {
       });
       if (note) document.warnings = [note, ...(document.warnings ?? []).filter((warning) => !laterWarnings.has(warning))];
     }
-    document.warnings = [...(document.warnings ?? []), ...(backupPolicy?.warnings ?? []), ...databaseScopeBinding.warnings];
+    document.warnings = [...(document.warnings ?? []), ...databaseScopeBinding.warnings];
 
     // Plans for untracked environments can't reference an environment row;
     // create the local record now so runs can attach to it.
@@ -3456,7 +3195,6 @@ export class PlanService {
     return {
       planRunId: run.id,
       scope: persistedScope,
-      ...(backupCoverage && backupReadiness ? { backupCoverage, backupReadiness } : {}),
       databaseConsumers,
       ...(domainSecurity ? { domainSecurity } : {}),
       ...(webhookReadiness ? { webhookReadiness } : {}),

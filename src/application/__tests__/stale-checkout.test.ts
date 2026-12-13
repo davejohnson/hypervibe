@@ -440,6 +440,144 @@ describe('repository setup and recorded provider bindings', () => {
     expect(after.env.platformBindings).toMatchObject({ services: { web: { serviceId: 'two' } }, delegatedEnvBindings: { noted: 'locally' } });
   });
 
+  it('accepts a teammate’s replacement after a private update while another environment awaited publication', () => {
+    const { current, stale } = repositories(0);
+    publishService(current, 'first');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const environments = ctx.repos.environments;
+    const staging = environments.findByProjectAndName(project.id, 'staging')!;
+    const testing = environments.create({ projectId: project.id, name: 'testing', platformBindings: { projectId: 'separate' } });
+    const file = path.join(current, bindingsFile);
+    const before = readFileSync(file, 'utf8');
+    environments.updatePlatformBindings(staging.id, { delegatedEnvBindings: { noted: 'locally' } });
+    expect(readFileSync(file, 'utf8')).toBe(before);
+    git(current, 'commit', '-qam', 'Publish testing'); git(current, 'push', '-q');
+
+    git(stale, 'pull', '-q');
+    const next = { projectId: 'host-project', services: { api: { serviceId: 'replacement' } } };
+    writeFileSync(path.join(stale, bindingsFile), JSON.stringify({ version: 1, project: 'app', environments: {
+      staging: { platformBindings: next }, testing: { platformBindings: testing.platformBindings },
+    } }));
+    git(stale, 'commit', '-qam', 'Replace staging service'); git(stale, 'push', '-q');
+    git(current, 'pull', '-q');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(environments.findById(staging.id)?.platformBindings).toEqual({ ...next, delegatedEnvBindings: { noted: 'locally' } });
+    expect(environments.findById(testing.id)?.platformBindings).toEqual(testing.platformBindings);
+    expect(git(current, 'status', '--porcelain')).toBe('');
+  });
+
+  it('protects an unpublished replacement when a teammate publishes a different service', () => {
+    const { current, stale } = repositories(0);
+    publishService(current, 'first');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const environments = ctx.repos.environments;
+    const staging = environments.findByProjectAndName(project.id, 'staging')!;
+    environments.create({ projectId: project.id, name: 'testing', platformBindings: { projectId: 'separate' } });
+    const local = { api: { serviceId: 'unpublished' } };
+    environments.updatePlatformBindings(staging.id, { services: local });
+    git(stale, 'pull', '-q');
+    publishService(stale, 'replacement');
+    process.chdir(stale);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(environments.findById(staging.id)?.platformBindings.services).toEqual(local);
+  });
+
+  it('can still prove an earlier export after a private conditional write and a lost race', () => {
+    const { current } = repositories(0);
+    publishService(current, 'first');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const environments = ctx.repos.environments;
+    const staging = environments.findByProjectAndName(project.id, 'staging')!;
+    const local = environments.updatePlatformBindings(staging.id, { services: { api: { serviceId: 'second' } } })!;
+    git(current, 'commit', '-qam', 'Publish second service'); git(current, 'push', '-q');
+    environments.create({ projectId: project.id, name: 'testing', platformBindings: { projectId: 'separate' } });
+    const privateUpdate = { delegatedEnvBindings: { noted: 'locally' } };
+    expect(environments.replacePlatformBindingsIfUnchanged(local, { ...local.platformBindings, ...privateUpdate })).toBe(true);
+    environments.syncRepoBindingsForId(local.id);
+    expect(environments.replacePlatformBindingsIfUnchanged(local, staging.platformBindings)).toBe(false);
+    git(current, 'commit', '-qam', 'Publish testing'); git(current, 'push', '-q');
+    const next = publishService(current, 'third');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(environments.findById(staging.id)?.platformBindings).toEqual({ ...next, ...privateUpdate });
+  });
+
+  it.each([false, true])('protects a local return to an older ID even in a matching checkout (sibling edit: %s)', sibling => {
+    const { current, stale } = repositories(0);
+    const first = publishService(current, 'first');
+    git(stale, 'pull', '-q');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const environments = ctx.repos.environments;
+    const staging = environments.findByProjectAndName(project.id, 'staging')!;
+    const second = publishService(current, 'second');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(environments.findById(staging.id)?.platformBindings).toEqual(second);
+    process.chdir(stale);
+    if (sibling) environments.create({ projectId: project.id, name: 'testing', platformBindings: { projectId: 'separate' } });
+    environments.update(staging.id, { platformBindings: first });
+    process.chdir(current);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(environments.findById(staging.id)?.platformBindings).toEqual(first);
+  });
+
+  it.each(['first', 'second'])('does not count a historical %s ID as publication of a later local change', id => {
+    const { current, stale } = repositories(0);
+    const first = publishService(current, 'first');
+    git(stale, 'pull', '-q');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const environments = ctx.repos.environments;
+    const staging = environments.findByProjectAndName(project.id, 'staging')!;
+    const second = publishService(current, 'second');
+    publishService(current, 'first');
+    const third = publishService(current, 'third');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(environments.findById(staging.id)?.platformBindings).toEqual(third);
+    if (id === 'first') git(stale, 'fetch', '-q');
+    process.chdir(stale);
+    const local = id === 'first' ? first : second;
+    environments.update(staging.id, { platformBindings: local });
+    environments.updatePlatformBindings(staging.id, { delegatedEnvBindings: { noted: 'locally' } });
+    process.chdir(current);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(environments.findById(staging.id)?.platformBindings).toMatchObject(local);
+
+    publishService(current, id);
+    // A separate clone without the third commit needs to see the published IDs agree.
+    if (id === 'second') ctx.resolveProjectOrThrow({ project: project.id });
+    const latest = publishService(current, 'fourth');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(environments.findById(staging.id)?.platformBindings).toEqual({ ...latest, delegatedEnvBindings: { noted: 'locally' } });
+  });
+
+  it('does not trust older history if an identity write was interrupted before export', () => {
+    const { current } = repositories(0);
+    publishService(current, 'initial');
+    process.chdir(current);
+    const ctx = createCommandContext();
+    const project = ctx.resolveProjectOrThrow({ project: 'app' });
+    const environments = ctx.repos.environments;
+    const staging = environments.findByProjectAndName(project.id, 'staging')!;
+    const second = publishService(current, 'second');
+    publishService(current, 'third');
+    expect(environments.replacePlatformBindingsIfUnchanged(staging, second)).toBe(true);
+    expect(() => ctx.resolveProjectOrThrow({ project: project.id })).toThrow(/bindings.*conflict/i);
+    expect(environments.findById(staging.id)?.platformBindings).toEqual(second);
+    environments.syncRepoBindingsForId(staging.id);
+    git(current, 'commit', '-qam', 'Publish recovered service'); git(current, 'push', '-q');
+    const latest = publishService(current, 'fourth');
+    ctx.resolveProjectOrThrow({ project: project.id });
+    expect(environments.findById(staging.id)?.platformBindings).toEqual(latest);
+  });
+
   it('keeps an unpublished release on the same workload when another checkout still contains a published image', () => {
     const { current, stale } = repositories(0);
     for (const checkout of [current, stale]) git(checkout, 'remote', 'set-url', 'origin', 'file://mirror' + path.join(base, 'remote.git'));

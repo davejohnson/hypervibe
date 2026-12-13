@@ -19,7 +19,6 @@ const context = { connection: conn, project, environment: { id: 'E1', platformBi
 const bucket = { provider: 'azureblob', region: 'westus2', type: 'bucket', injectInto: [] };
 const database = { provider: 'azure-postgres', version: 17 };
 const env = (options: Record<string, unknown>) => ({ hosting: { provider: 'azure', engine: 'opentofu' }, services: {}, ...options });
-const obs = { branch: 'main' };
 const spec = (test: Record<string, unknown>, sibling = env({})) => projectSpecSchema.parse({ version: 1, project: 'shop',
   gitRemoteUrl: 'https://github.com/example/shop', environments: { test, 'pr-12': sibling } });
 const config = (source: ReturnType<typeof spec>) => buildAzureEnvironmentConfiguration(buildAzureEngineInput(source, 'test', context, { secretKeys: [] }));
@@ -27,7 +26,7 @@ const shared = (source: ReturnType<typeof spec>) => buildAzureSharedConfiguratio
 const native = (configuration: ReturnType<typeof config>) => (configuration.files['runtime-monitoring.tf.json'] as {resource: Record<string, Record<string, any>>} | undefined)?.resource;
 
 it('monitors database and Blob Storage with zero workloads or GitHub identity and no hosted collector grant', () => {
-  const source = spec(env({ database, storage: { uploads: bucket, exports: bucket }, runtimeObservation: obs }));
+  const source = spec(env({ database, storage: { uploads: bucket, exports: bucket }, alarms: true }));
   delete source.gitRemoteUrl;
   const configured = config(projectSpecSchema.parse(source));
   const r = native(configured)!;
@@ -49,9 +48,9 @@ it('monitors database and Blob Storage with zero workloads or GitHub identity an
 });
 
 it('updates the monitored bucket membership on rename and retains one shared server alarm while any enrolled database remains', () => {
-  const sibling = env({ database, runtimeObservation: obs });
-  const original = spec(env({ database, storage: { uploads: bucket }, runtimeObservation: obs }), sibling);
-  const renamed = spec(env({ storage: { documents: bucket }, runtimeObservation: obs }), sibling);
+  const sibling = env({ database, alarms: true });
+  const original = spec(env({ database, storage: { uploads: bucket }, alarms: true }), sibling);
+  const renamed = spec(env({ storage: { documents: bucket }, alarms: true }), sibling);
   const removed = spec(env({ storage: { documents: bucket } }), env({ database }));
   const tile = native(config(renamed))?.azurerm_portal_dashboard.runtime.dashboard_properties;
   expect(tile).toContain('documents'); expect(tile).not.toContain('uploads'); expect(tile).not.toContain(context.shared.serverId);
@@ -79,9 +78,9 @@ it('refuses shared-alarm removal if its refreshed identity, ownership or Postgre
 it('rebuilds Azure workload monitoring and log scopes from the current spec when a job is renamed and a worker is added', () => {
   const source = (job: string, worker: boolean) => spec(env({ services: {
     api: { public: true }, [job]: { workloadKind: 'cron', startCommand: 'node tasks.js', cronSchedule: '0 3 * * *' }, ...(worker ? { processor: { workloadKind: 'worker', startCommand: 'node worker.js' } } : {}),
-  }, runtimeObservation: obs }));
+  }, alarms: true }));
   const graph = (source: ReturnType<typeof spec>) => native(buildAzureEnvironmentConfiguration(buildAzureEngineInput(source, 'test',
-    { ...context, observerRepository: { repositoryId: '123', ownerId: '456' } }, { secretKeys: [], image: 'example.azurecr.io/app:abc' })))!;
+    context, { secretKeys: [], image: 'example.azurecr.io/app:abc' })))!;
   const initial = graph(source('nightly', false)), renamed = graph(source('reconcile', true));
   expect(Object.keys(initial.azurerm_monitor_metric_alert)).toEqual(['runtime_api', 'runtime_nightly']);
   expect(Object.keys(renamed.azurerm_monitor_metric_alert)).toEqual(['runtime_api', 'runtime_processor', 'runtime_reconcile']);
@@ -92,8 +91,8 @@ it('rebuilds Azure workload monitoring and log scopes from the current spec when
 
 it('keeps an omitted Blob container or entire storage account outside ordinary deletion authority', () => {
   for (const [source, addresses] of [
-    [spec(env({ storage: { retained: bucket }, runtimeObservation: obs })), ['azurerm_storage_container.uploads']],
-    [spec(env({ database, runtimeObservation: obs })), ['azurerm_storage_account.files', 'azurerm_storage_container.uploads']],
+    [spec(env({ storage: { retained: bucket }, alarms: true })), ['azurerm_storage_container.uploads']],
+    [spec(env({ database, alarms: true })), ['azurerm_storage_account.files', 'azurerm_storage_container.uploads']],
   ] as const) {
     const parsed = parseEnginePlan(JSON.stringify({ resource_changes: addresses.map(address =>
       ({ address, mode: 'managed', type: address.split('.')[0], change: { actions: ['delete'] } })) }));
@@ -105,7 +104,7 @@ it('keeps an omitted Blob container or entire storage account outside ordinary d
 });
 
 it('recovers only the applied storage dashboard and alert at the verified Azure resource IDs on opt-out', () => {
-  const previous = config(spec(env({ storage: { uploads: bucket }, runtimeObservation: obs })));
+  const previous = config(spec(env({ storage: { uploads: bucket }, alarms: true })));
   const current = config(spec(env({ storage: { uploads: bucket } })));
   const scope = { provider: 'azure' as const, prefix: context.prefix, resourceGroup: conn.resourceGroup, subscriptionId: conn.subscriptionId };
   const root = '/subscriptions/' + conn.subscriptionId + '/resourceGroups/' + conn.resourceGroup + '/providers/';

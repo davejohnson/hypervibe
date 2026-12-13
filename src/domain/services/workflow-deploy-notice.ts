@@ -14,6 +14,6 @@ function pushTrigger(workflow: string): boolean | undefined {
 
 export function removedPushDeployNotice(previous: string | null | undefined, desired: string, environment: string): string | undefined {
   if (previous && previous !== desired && pushTrigger(previous) === true && pushTrigger(desired) === false) {
-    return `Once this workflow is published, pushing code will no longer deploy to “${environment}”.`;
+    return `Once this workflow is published, pushing code will no longer deploy to “${environment}”. To keep automatic deploys on push, set deploy.autoDeploy=true (or production=false for a non-production environment) in the spec for “${environment}” and re-plan.`;
   }
 }

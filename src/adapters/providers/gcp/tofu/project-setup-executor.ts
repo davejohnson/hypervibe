@@ -48,6 +48,8 @@ export interface GcpProjectSetupParams {
   /** Stable, non-secret identity of the account granting this access. */
   authenticationScope?: string;
   contribution: GcpProjectSetupContribution;
+  /** Additional named add-on contributions bundled alongside initial bootstrap, each saved under its own ID. */
+  extraContributions?: GcpProjectSetupContribution[];
   confirm?: boolean;
   /** Current Google metadata and the exact transfer pair selected for empty-slot setup. */
   transferSlotReview?: TransferSlotReview;
@@ -80,6 +82,7 @@ export interface GcpProjectSetupParams {
   observeRecaptchaApiEnabled?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
+  bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   ciReleaseAdoptionDigest?: string;
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
@@ -111,6 +114,7 @@ export interface SetupPreview {
   manifest: SetupManifest; configuration: EngineConfiguration;
   createdAt?: string; projectName?: string;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
+  bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
   requiresPlanId?: true;
@@ -290,7 +294,7 @@ export async function readBootstrappedProject(backend: InfrastructureEngineBacke
   if (!read.ok) return { ok: false, error: read.error };
   return read.present && read.value ? { ok: true, created: true, projectNumber: read.value } : { ok: true, created: false };
 }
-export function composeGcpProjectConfiguration(contributions: Record<string, EngineConfiguration>): EngineConfiguration {
+export function composeGcpProjectConfiguration(contributions: Record<string, EngineConfiguration>, purpose?: string): EngineConfiguration {
   const merged: EngineConfiguration = { files: {}, resources: {}, imports: {} };
   for (const configuration of Object.values(contributions)) {
     for (const [file, document] of Object.entries(configuration.files)) {
@@ -304,6 +308,16 @@ export function composeGcpProjectConfiguration(contributions: Record<string, Eng
   if (Object.keys(merged.imports!).length) merged.files['setup-imports.tf.json'] = {
     import: Object.entries(merged.imports!).map(([to, id]) => ({ to, id })),
   };
+  // An HTTPS access review owns only its APIs and IAM members. Preserve the current payer
+  // in the one saved engine plan, without editing the durable bootstrap contribution.
+  if (purpose === 'prepare-https-frontend' && merged.files['bootstrap.tf.json']) {
+    merged.files['bootstrap.tf.json'] = structuredClone(merged.files['bootstrap.tf.json']);
+    const project = configuredBootstrapProject(merged);
+    const lifecycle = project.lifecycle as { prevent_destroy?: boolean; ignore_changes?: string[] | 'all' } | undefined;
+    if (lifecycle?.prevent_destroy && lifecycle.ignore_changes !== 'all') {
+      lifecycle.ignore_changes = [...new Set([...(lifecycle.ignore_changes ?? []), 'billing_account'])];
+    }
+  }
   composeBackupArchiveAccess(merged, backupAccessScopes(contributions));
   return merged;
 }
@@ -398,6 +412,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const rename = params.projectRename;
     const intentFor = (jobReview?: TransferBucketJobReview, configuration = params.contribution.configuration) => digest({
       gcpProjectId: params.gcpProjectId, contribution: { ...params.contribution, configuration },
+      ...(params.extraContributions?.length ? { extraContributions: params.extraContributions } : {}),
       ...(params.ciReleaseAdoptionDigest && { ciReleaseAdoptionDigest: params.ciReleaseAdoptionDigest }),
       ...(rename && { projectRename: rename }),
       ...(review ? { transferSlotReview: review } : {}),
@@ -423,7 +438,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const ciRelease = legacyCi || scopedCi;
     const verifiedScopedCiReleases = { ...existing.verifiedScopedCiReleases };
     if (scopedCi) delete verifiedScopedCiReleases[params.contribution.id];
-    const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration },
+    const extraContributionMap = Object.fromEntries((params.extraContributions ?? []).map(item => [item.id, item.configuration]));
+    const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration, ...extraContributionMap },
       ...(!legacyCi && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }),
       ...(Object.keys(verifiedScopedCiReleases).length && { verifiedScopedCiReleases }) };
     const scopes = retainedIsolations(manifest.contributions, params.gcpProjectId);
@@ -431,7 +447,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const protectedAddresses = new Set(scopes.flatMap(scope => isolationGrants(scope).map(grant => grant.address)));
     const archiveGuards = backupAccessScopes(manifest.contributions);
     for (const guard of archiveGuards) protectedAddresses.add(backupAccessAddress(guard.runtimeEmail));
-    const configuration = composeGcpProjectConfiguration(manifest.contributions);
+    const configuration = composeGcpProjectConfiguration(manifest.contributions, params.contribution.id);
     if (backupAccess) {
       const runtime = backupAccess.scope.runtimeEmail;
       const beforeContributions = { ...existing.contributions };
@@ -448,6 +464,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     // Retain deleted address mappings, so a specifically approved removal is representable.
     const previous = existing.contributions[params.contribution.id];
     Object.assign(configuration.resources, previous?.resources, params.contribution.configuration.resources);
+    for (const extra of params.extraContributions ?? []) {
+      Object.assign(configuration.resources, existing.contributions[extra.id]?.resources, extra.configuration.resources);
+    }
     if (isolation) {
       for (const grant of isolationGrants(isolation.scope)) {
         configuration.resources[grant.address] = { ...configuration.resources[grant.address]!, name: grant.name, requiresConfirm: true };
@@ -495,7 +514,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         }
         if (preview.planId !== params.gcpSetupPlanId || !readReviewApproval(dataDir, preview.planId, originalReviewDigest)
           || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
-            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)))) {
+            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)
+            || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])))) {
           return { ...fail('This exact setup and its connection scope still need approval. Open the saved review before continuing.'),
             ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
         }
@@ -503,6 +523,13 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (!preview.requiresPlanId && (binding || preview.observedUnlinkedProject || preview.observedLinkedProject
         || (params.contribution.id === 'bootstrap' && params.observedUnlinkedProject && isInPlaceBillingUpdate(preview.planned.actions)))) {
         return fail('Preview the current project and billing account again to obtain a plan-bound Google Cloud setup confirmation.');
+      }
+      if (bootstrap && (params.extraContributions?.length || preview.bootstrapCapabilityAccess?.length)) {
+        if (!params.gcpSetupPlanId || params.gcpSetupPlanId !== preview.planId
+          || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])) {
+          return { ...fail('Preview and confirm this exact Google Cloud setup and its bundled capabilities using the saved gcpSetupPlanId.'),
+            ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
+        }
       }
       if ((preview.requiresPlanId || params.gcpSetupPlanId !== undefined) && params.gcpSetupPlanId !== preview.planId) {
         if (isolation) return fail('Confirm with the exact saved application permission plan ID.');
@@ -533,6 +560,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     } else {
       saved = { planId: `setup-${randomUUID()}`, reviewContributionId: params.contribution.id, createdAt: new Date().toISOString(), projectName: params.projectName,
         ...(bootstrap && params.bootstrapConnection && { bootstrapConnection: params.bootstrapConnection }),
+        ...(bootstrap && params.bootstrapCapabilityAccess?.length && { bootstrapCapabilityAccess: params.bootstrapCapabilityAccess }),
         ...(params.contribution.id.startsWith('observer_') && params.runtimeObservationAccess && { runtimeObservationAccess: params.runtimeObservationAccess }),
         ...(ciRelease && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
         intent, baseline: digest(existing), manifest, configuration, planned: undefined as unknown as EnginePlanResult };
@@ -671,7 +699,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           !matchesBucketCopyActions(planned.actions, bucketJob, bucketReview.evidence))) {
         return fail('The plan must contain only the reviewed copy job and its two bucket permissions, or their verified no-ops.');
       }
-      const allowed = new Set([...Object.keys(params.contribution.configuration.resources), ...Object.keys(previous?.resources ?? {})]);
+      // Add-ons bundled into this setup are reviewed and approved with it, so their resources are expected too.
+      const allowed = new Set([params.contribution, ...(params.extraContributions ?? [])].flatMap(item =>
+        [...Object.keys(item.configuration.resources), ...Object.keys(existing.contributions[item.id]?.resources ?? {})]));
       const destroy = new Set(params.allowDestroyAddresses ?? []);
       const replace = new Set(params.allowReplaceAddresses ?? []);
       const imports = new Set(params.allowImportAddresses ?? []);
@@ -708,7 +738,8 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         const projectAction = soleProjectAction(planned.actions);
         const project = configuredBootstrapProject(configuration);
         if (projectAction?.type === 'create' && typeof project.name === 'string') {
-          projectAction.resource.name += ` (display name “${project.name}”)`;
+          const orgDetail = typeof project.org_id === 'string' && project.org_id ? `, organization ${project.org_id}` : '';
+          projectAction.resource.name += ` (display name “${project.name}”${orgDetail})`;
         }
       }
       saved.planned = planned;

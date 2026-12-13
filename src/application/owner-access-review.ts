@@ -20,6 +20,32 @@ function declaredAccess(spec: ProjectSpec, name: string) {
       effectiveDatabaseGrants: 'unverified' } : undefined, secretReaders: secrets };
 }
 
+function secretReadersFromDocument(document: Record<string, unknown>, name: string): Record<string, string[]> | undefined {
+  const environments = document.environments;
+  if (!environments || typeof environments !== 'object' || Array.isArray(environments)) return undefined;
+  const env = (environments as Record<string, unknown>)[name];
+  if (!env || typeof env !== 'object' || Array.isArray(env)) return undefined;
+  const services = (env as Record<string, unknown>).services;
+  if (!services || typeof services !== 'object' || Array.isArray(services)) return undefined;
+  const allServices = Object.keys(services).sort();
+  const secrets = document.secrets;
+  if (secrets === undefined) return {};
+  if (!secrets || typeof secrets !== 'object' || Array.isArray(secrets)) return undefined;
+  const readers: Record<string, string[]> = {};
+  for (const [key, value] of Object.entries(secrets as Record<string, unknown>)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const item = value as Record<string, unknown>;
+    const targets = item.environments;
+    if (targets === undefined) continue;
+    if (!Array.isArray(targets) || !targets.every((entry): entry is string => typeof entry === 'string')) return undefined;
+    if (!targets.includes(name)) continue;
+    const named = item.services;
+    if (named !== undefined && (!Array.isArray(named) || !named.every((entry): entry is string => typeof entry === 'string'))) return undefined;
+    readers[key] = (named ? allServices.filter(service => named.includes(service)) : allServices).sort();
+  }
+  return readers;
+}
+
 function accessFacts(actions: PlanAction[]) {
   return actions.flatMap(action => {
     return storedAccess(action.metadata?.access).map(fact => ({ resource: action.resource.name, ...fact }));
@@ -39,11 +65,15 @@ export function ownerAccessReview(ctx: CommandContext, projectId: string, enviro
   }
   const latest = document(history?.planId);
   const applied = document((history?.successful?.plan as { planRunId?: unknown } | undefined)?.planRunId);
-  const beforeSpec = applied && new SpecStore().getRevision(projectId, applied.document.specRevision);
-  const before = beforeSpec && declaredAccess(beforeSpec, name);
+  const prior = applied ? new SpecStore().getHistoricalRevision(projectId, applied.document.specRevision) : undefined;
+  const beforeReaders = prior?.status === 'parsed'
+    ? declaredAccess(prior.spec, name)?.secretReaders
+    : prior?.status === 'legacy'
+      ? secretReadersFromDocument(prior.document, name)
+      : undefined;
   const readers = declared?.secretReaders ?? {};
-  const changes = before && [...new Set([...Object.keys(before.secretReaders), ...Object.keys(readers)])].flatMap(secret => {
-    const previous = before.secretReaders[secret] ?? [];
+  const changes = beforeReaders && [...new Set([...Object.keys(beforeReaders), ...Object.keys(readers)])].flatMap(secret => {
+    const previous = beforeReaders[secret] ?? [];
     const current = readers[secret] ?? [];
     return previous.length === current.length && previous.every((v, i) => current[i] === v) ? [] : [{ name: secret, previous, current }];
   });

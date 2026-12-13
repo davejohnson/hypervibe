@@ -18,6 +18,7 @@ import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
+import { checkedProductionSource } from '../production-checkout.js';
 
 let directory: string;
 const project = 'checkout-app';
@@ -155,6 +156,57 @@ describe('published source for production workflows and shared plans', () => {
     const result = await execute('hv_plan', { project, scope: 'domain-handoff', env: 'staging' });
     expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('origin/release') } });
     expect(ctx.repos.runs.findByProjectId(app.id)).toHaveLength(0);
+  });
+
+  it('continues a reviewed hostname handoff from the DNS receipt Hypervibe just wrote', async () => {
+    const { ctx, app, git } = fixture({ handoff: true });
+    const workspace = path.join(directory, 'app');
+    const bindingFile = path.join(workspace, '.hypervibe', 'bindings.json');
+    const dnsEngine = { version: 1, connectionScope: 'example.com', zone: { provider: 'cloudflare', zoneId: 'zone', zoneName: 'example.com' },
+      ownedOwners: ['hosting-domain'], recordsEncrypted: 'before', ownersEncrypted: 'owners-before', configurationEncrypted: 'config-before' };
+    const prior = { provider: 'railway', projectId: 'railway-project', environmentId: 'railway-prod', dnsEngine };
+    const source = ctx.repos.environments.create({ name: 'production', projectId: app.id, platformBindings: prior });
+    const target = ctx.repos.environments.create({ name: 'staging', projectId: app.id, platformBindings: { provider: 'cloudrun' } });
+    const write = (platformBindings: Record<string, unknown>) => writeFileSync(bindingFile, JSON.stringify({ version: 1, project,
+      environments: { production: { platformBindings }, staging: { platformBindings: target.platformBindings } },
+    }, null, 2) + '\n');
+    write(prior);
+    git('add', '.hypervibe/bindings.json');
+    git('commit', '-qm', 'Publish the original DNS binding');
+    git('push', '-q', 'origin', 'release');
+    const commit = git('rev-parse', 'HEAD');
+    const receipt = { hostname: 'example.com', projectId: app.id, sourceEnvironment: source.name, sourceId: source.id,
+      targetEnvironment: target.name, targetId: target.id, targetService: 'web', sourceProvider: 'railway', providerProjectId: 'railway-project',
+      providerEnvironmentId: 'railway-prod', sourceService: 'web', sourceServiceId: 'railway-web', attachmentId: 'attachment',
+      zone: { provider: 'cloudflare', zoneId: 'zone', zoneName: 'example.com', scope: { accountId: 'account' } }, dnsConnectionId: 'connection',
+      recordId: 'record', recordAddress: 'cloudflare_dns_record.record', verification: [],
+      edge: { hostname: 'example.com', accountId: 'account', zoneId: 'zone', routeId: 'route', scriptName: 'worker', contentHash: 'content',
+        origin: 'https://app-123.run.app', targetFingerprint: '1'.repeat(64) } };
+    const after = { ...prior, dnsEngine: { ...dnsEngine, recordsEncrypted: 'after', ownersEncrypted: 'owners-after', configurationEncrypted: 'config-after' } };
+    ctx.repos.environments.replacePlatformBindingsIfUnchanged(source, { ...after, domainHandoffRoute: receipt });
+    ctx.repos.environments.replacePlatformBindingsIfUnchanged(target, { ...target.platformBindings, domainHandoffIncoming: receipt });
+    write(after);
+    const check = (command: string, arguments_: Record<string, unknown>) => runWithWorkspaceDirectories([workspace],
+      () => checkedProductionSource(ctx, command, { project, ...arguments_ }));
+    const handoff = { env: target.name, scope: 'domain-handoff' };
+
+    const admitted = await check('hv_plan', handoff);
+    expect(admitted).toMatchObject({ branch: 'release', environment: source.name, commit });
+    const save = (plan: Record<string, unknown>) => ctx.repos.runs.create({ projectId: app.id, environmentId: target.id, type: 'plan', plan: {
+      kind: 'hv_plan', environmentName: target.name, lockEnvironmentIds: [source.id], productionSource: admitted, ...plan,
+    } }).id;
+    expect(await check('hv_apply', { planId: save({ scope: 'domain-handoff', handoff: receipt }) })).toEqual(admitted);
+    expect(await check('hv_apply', { planId: save({ scope: 'dns-engine', dns: { source: { kind: 'domain-handoff', review: receipt } } }) })).toEqual(admitted);
+    const changedReview = save({ scope: 'domain-handoff', handoff: { ...receipt, recordId: 'different' } });
+    await expect(check('hv_apply', { planId: changedReview })).rejects.toThrow(/Publish the changed project setup/);
+    await expect(check('hv_plan', { env: source.name, scope: 'full' })).rejects.toThrow(/Publish the changed project setup/);
+    write({ ...after, dnsEngine: { ...after.dnsEngine, recordsEncrypted: 'edited' } });
+    await expect(check('hv_plan', handoff)).rejects.toThrow(/Publish the changed project setup/);
+
+    const unrelatedChange = { ...after, dnsEngine: { ...after.dnsEngine, connectionScope: 'elsewhere.example.com' } };
+    ctx.repos.environments.replacePlatformBindingsIfUnchanged(ctx.repos.environments.findById(source.id)!, { ...unrelatedChange, domainHandoffRoute: receipt });
+    write(unrelatedChange);
+    await expect(check('hv_plan', handoff)).rejects.toThrow(/Publish the changed project setup/);
   });
 
   it('saves the production host commit when previewing tenant logins for staging and rejects it after the branch advances', async () => {

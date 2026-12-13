@@ -7,6 +7,7 @@ import { redactExactValues } from '../utils/redact-exact-values.js';
 import { connectionRoles } from '../domain/services/connection-roles.js';
 import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
+import { readLocalCloudAccounts } from '../application/cloud-login.js';
 import { parseCredentialRef, resolveLocalSecretRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandRegistrar } from '../application/commands.js';
@@ -24,6 +25,7 @@ import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environmen
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { connectCloudflareInBrowser, connectProviderKeyInBrowser, keyPageProviders, pastedKeyRole } from '../application/local-connect-page.js';
+import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { parseSecretRef } from '../domain/ports/secretmanager.port.js';
@@ -36,7 +38,7 @@ import {
 import type { ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, confirmField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
@@ -199,7 +201,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
     'hv_connections',
     [CONTEXTUAL_SETUP_HINT, '{} lists every connection/provider. {project} lists the same saved connections and provider catalog with contextual setup links. Use repositoryContext to select the current repository. Use view="requirements" to see the connections a project needs, optionally filtered by environment. Pass provider to manage a connection. With provider, action="add" is the default. Use action="bootstrap" with provider="cloudrun" for the short, opinionated GCP setup; "verify", "remove", and "prepare" remain explicit advanced operations. Project context alone never changes provider scope. For GCP bootstrap and prepare, select the environment to use its declared project. Credentials are encrypted at rest and never returned. Where a provider has a sign-in or key page, action="connect" is preferred (GitHub, AWS, Azure, Cloudflare, ' + keyPages.map((page) => page.issuer).join(', ') + ', and the GitHub package key): the person signs in or pastes the key on a local page, never in chat or the app\'s .env. Otherwise credentialsRef is preferred. Providers and credential sources that declare native CLI authentication may omit credentials to use the active local/default credential chain.'].join(' '),
     {
-      view: z.enum(['catalog', 'requirements']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter.'),
+      view: z.enum(['catalog', 'requirements', 'cloud-accounts']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter. Use cloud-accounts alone to check this machine’s local AWS, Azure and Google Cloud sign-ins.'),
       role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken (the pasted key some hosts need to pull the app\'s private image). action="connect" with provider="github" role="packageReadToken" opens the local page that takes that key.'),
       provider: z.string().optional().describe(`Omit to list. Otherwise select a provider (available: ${providerNames.join(', ')}). action="remove" also accepts unregistered providers so stale connections can be deleted.`),
       action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For GitHub, "connect" is the recommended setup: it signs in through the browser with a short code (no token to create or paste), and the user chooses which repositories Hypervibe may use; call it again to wait for the approval. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For ' + keyPageNames + ', "connect" is the recommended setup: it opens a local page that links to the provider\'s key page and takes the key directly, checks it and stores it encrypted, never in chat or the app\'s .env; scope is optional. For the GitHub package key, use "connect" with role="packageReadToken" after the GitHub sign-in. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
@@ -211,15 +213,18 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       project: projectField.describe('Hypervibe project name/id for validated context. Required explicitly for action="bootstrap". With no provider, project-only still lists. Omit for an unscoped list. For GCP bootstrap or prepare, specify environment to select its declared GCP project.'),
       repositoryContext: z.boolean().optional().describe('Read-only discovery/describe only: resolve the current client repository without importing its spec or bindings. Do not combine with project. A fresh repository may supply Git-remote context for form labels and owner prefill, but remains unscoped. Ambiguous or unrecorded committed identities remain blocked.'),
       gcpProjectId: z.string().optional().describe('Exact GCP project ID. An environment with hosting.gcpProjectId uses its declared project. Otherwise bootstrap preview reuses repository-scoped access or derives a stable name, and prepare defaults to the Cloud Run connection projectId. Confirm bootstrap using the exact ID returned by preview.'),
-      gcpProjectDisplayName: z.string().optional().describe('For an existing project created by Cloud Run bootstrap, preview changing only its Google display name. Supply its exact gcpProjectId. New projects default to the app name. Confirm a rename with its exact plan ID.'),
+      gcpProjectDisplayName: z.string().optional().describe('Google Cloud project display name (4–30 characters). When creating a new project with billingAccountName, sets its initial display name instead of defaulting to the app name. For an existing project created by Cloud Run bootstrap, previews changing only its Google display name. Confirm with its exact plan ID.'),
+      gcpOrganizationId: z.string().optional().describe('action="bootstrap": optional Google Cloud organization ID (numeric or organizations/<id>) for a new project. Automatically selected when one active organization is visible; required when multiple active organizations exist.'),
       region: z.string().trim().min(1).optional().describe('GCP bootstrap/prepare target region for shared build resources; defaults to us-central1. Each region is reviewed and retained independently.'),
       billingAccountName: z.string().optional().describe('action="bootstrap": exact open billing account name chosen from discovery. Preview again with this account, then confirm the saved infrastructure plan separately.'),
       recoverProjectState: z.string().trim().min(1).optional().describe('For a Google Cloud bootstrap preview that returned projectRecovery, pass its exact recovery reference to repair the local project record and preview again. Omit confirm.'),
       gcpSetupPlanId: z.string().min(1).optional().describe('Exact saved Google Cloud setup or access-check plan. Supply it without confirm to continue using its recorded browser approval.'),
       deployServiceAccountEmail: z.string().optional().describe('action="prepare": deploy service account email (defaults to the Cloud Run connection service account)'),
       gcsAccess: z.enum(['inspect', 'lifecycle', 's3']).optional().describe('action="prepare" for cloudrun: explicitly add project-scoped GCS access. "inspect" grants the deploy identity roles/storage.viewer; "lifecycle" grants it roles/storage.admin and grants the distinct configured runtime identity roles/storage.objectUser in this GCP project with any approved migration exclusions preserved; "s3" grants it roles/storage.hmacKeyAdmin so S3-compatible bucket access keys can be created.'),
+      frontendAccess: z.literal('lifecycle').optional().describe('Prepare the deployment identity for a Google-managed HTTPS frontend in the selected project.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly add Memorystore access to the reused service account. "inspect" grants roles/redis.viewer; "lifecycle" grants roles/redis.admin.'),
       queueAccess: z.enum(['lifecycle', 'remove']).optional().describe('action="prepare" for cloudrun: explicitly grant Pub/Sub queue lifecycle access or remove that exact role from the reused service account.'),
+      vertexAiAccess: z.enum(['user']).optional().describe('action="prepare" for cloudrun: explicitly enable aiplatform.googleapis.com and grant roles/aiplatform.user to the runtime identity for keyless Gemini (Vertex AI).'),
       migrationAccess: z.enum(migrationAccessModes).optional().describe('With action="prepare" and provider="cloudrun", reserve an empty secret and copy account, restrict app access, test both accounts with disposable data, retest file access, or prepare a documents copy job for one selected storage bucket. Select project, migrationSourceEnvironment and destination environment. Each operation has its own saved plan and uses existing Google Application Default Credentials.'),
       migrationStorage: z.string().optional().describe('For prepare-bucket-copy, select the one declared data bucket to copy.'),
       migrationSourceEnvironment: z.string().min(1).optional().describe('Existing source environment in the selected project for migration access preparation.'),
@@ -230,7 +235,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       azureSubscriptionId: z.string().uuid().optional().describe('provider="azure" action="connect": the subscription the user chose (when they have several), or the subscriptionId from the preview. action="remove-project": the subscriptionId from the removal preview, required to confirm.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set only after the user approves the preview\'s changes, together with its azureSubscriptionId.'),
       budgetAccess: z.literal(true).optional().describe('Prepare project-scoped Google billing warning and notification channel access for the deploy identity.'),
-      workerAccess: z.enum(['check', 'lifecycle']).optional().describe('For cloudrun preparation, check reads the current on-demand worker grants and API state without creating a plan. lifecycle previews or applies worker setup.'),
+      workerAccess: z.enum(['check', 'lifecycle', 'queue']).optional().describe('For cloudrun preparation, check reads the current on-demand worker grants and API state without creating a plan. lifecycle previews or applies legacy SQL-waker worker setup. queue previews or applies Cloud Tasks wake queue setup for queue-triggered on-demand workers.'),
       secretScopeAccess: z.enum(['lifecycle']).optional().describe('action="prepare" for cloudrun, with environment: make secrets limited to named services (secret "services" in the spec) an access boundary. Creates one Google service identity per named service and narrows Secret Manager access so other identities cannot read those secrets. Needs a Google Cloud administrator sign-in (adminAuth="default" or adminAccessTokenRef). Preview, then confirm; hv_plan says when to run it again.'),
       adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap, a read-only worker check or confirmed ordinary prepare. Migration access preparation uses these credentials automatically.'),
       adminCredentialsJson: z.string().optional().describe('action="prepare": one-time admin service account JSON. Not stored.'),
@@ -241,6 +246,12 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       confirm: confirmField.describe('For action="bootstrap" or action="prepare", omit for a read-only preview and set true only after reviewing that preview. Other connection actions do not accept confirm.'),
     },
     wrapCommandHandler(async (input) => {
+      if (input.view === 'cloud-accounts') {
+        if (suppliedOptionNames(input).some(name => name !== 'view')) {
+          return commandError('VALIDATION', 'Use view="cloud-accounts" alone to check local cloud sign-ins.');
+        }
+        return commandSuccess(await readLocalCloudAccounts());
+      }
       const {
         provider,
         view,
@@ -255,14 +266,16 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         repositoryContext,
         gcpProjectId,
         gcpProjectDisplayName,
+        gcpOrganizationId,
         region,
         billingAccountName,
         recoverProjectState,
         gcpSetupPlanId,
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess,
+        memorystoreAccess, frontendAccess,
         queueAccess,
+        vertexAiAccess,
         migrationAccess,
         migrationSourceEnvironment,
         migrationStorage,
@@ -288,6 +301,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (gcpProjectDisplayName !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
         return commandError('VALIDATION', 'Use gcpProjectDisplayName with action="bootstrap" and provider="cloudrun".');
+      }
+      if (gcpOrganizationId !== undefined && (action !== 'bootstrap' || provider !== 'cloudrun')) {
+        return commandError('VALIDATION', 'Use gcpOrganizationId with action="bootstrap" and provider="cloudrun".');
       }
       if (action === 'remove-project' || previewId !== undefined) {
         // Deletes cloud setup, so it accepts nothing but its own fields: the engine names which input identifies the target.
@@ -347,14 +363,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       if (migrationAccess !== undefined) {
         if (action !== 'prepare' || !transferAccess) {
-          return commandError('VALIDATION', 'Use migrationAccess only with action="prepare" and provider="cloudrun".');
+          return invalidCall('Use migrationAccess only with action="prepare" and provider="cloudrun".');
         }
         if (!projectRef?.trim() || !environment?.trim() || !migrationSourceEnvironment?.trim()) {
-          return commandError('VALIDATION', 'Migration access preparation requires project, migrationSourceEnvironment and destination environment.');
+          return invalidCall('Migration access preparation requires project, migrationSourceEnvironment and destination environment.');
         }
         const extra = suppliedOptionNames(input).filter(name => !MIGRATION_ACCESS_OPTIONS.has(name));
         if (extra.length) {
-          return commandError('VALIDATION', `Migration access preparation does not accept ${extra.join(', ')}.`);
+          return invalidCall(`Migration access preparation does not accept ${extra.join(', ')}.`);
         }
         if (confirm && !gcpSetupPlanId?.trim()) {
           return commandError('VALIDATION', 'Confirm this migration access change with the exact gcpSetupPlanId from its preview.');
@@ -380,7 +396,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'Use role with a registered credential field and action="describe" or action="connect".');
       }
       if (repositoryContext && projectRef !== undefined) {
-        return commandError('VALIDATION', 'Choose project or repositoryContext, not both.');
+        return invalidCall('Choose project or repositoryContext, not both.');
       }
       if (repositoryContext !== undefined && provider && action !== 'describe') {
         return commandError('VALIDATION', 'repositoryContext is accepted only for discovery or describe.');
@@ -420,8 +436,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           || billingAccountName !== undefined
           || deployServiceAccountEmail !== undefined
           || gcsAccess !== undefined
-          || memorystoreAccess !== undefined
+          || frontendAccess !== undefined || memorystoreAccess !== undefined
           || queueAccess !== undefined
+          || vertexAiAccess !== undefined
           || workerAccess !== undefined || budgetAccess !== undefined
           || secretScopeAccess !== undefined
           || adminAuth !== undefined
@@ -526,9 +543,34 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandSuccess(result, { ...(access?.state === 'unknown' ? { warnings: [`GitHub is connected, but access to ${access.repository} could not be checked just now.`] } : {}),
           next: ['hv_launch', 'hv_plan'] });
       }
+      if (requestedAction === 'connect' && (provider === 'openai' || provider === 'anthropic')) {
+        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const outcome = await connectAiOidcForProject({
+          provider,
+          ...(contextProject ? { project: contextProject } : {}),
+          ...(environment ? { environment } : {}),
+          ...(scope ? { scope } : {}),
+          ...(purpose ? { purpose } : {}),
+        });
+        if (!outcome.ok) return commandError('VALIDATION', outcome.error, { next: ['hv_connections'] });
+        const result = outcome.result;
+        if (result.status === 'failed') return commandError('PROVIDER_ERROR', result.message, { next: ['hv_connections'] });
+        if (result.status === 'connected') {
+          return commandSuccess(result, {
+            hint: `Save specPatch.value under secrets.${result.specPatch.secretKey} with hv_spec, then run hv_plan and hv_apply to sync the non-secret OIDC variables.`,
+            next: ['hv_spec', 'hv_plan'],
+          });
+        }
+        const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
+        return commandSuccess(result, {
+          hint: `Tell the user a ${label} keyless OIDC setup page is open in their browser and give them the link in case it did not open. They paste their temporary credential there, never in chat or a file. Call action="connect" provider="${provider}" again after they finish.`,
+          agentInstruction: { action: 'ask_user', message: `Ask the user to finish the keyless ${label} OIDC setup in the browser tab that opened, then continue.` },
+          next: ['hv_connections'],
+        });
+      }
       if (requestedAction === 'connect') {
         if (provider !== 'cloudflare' || !scope?.trim()) {
-          return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
+          return commandError('VALIDATION', `action="connect" supports provider="github" (browser sign-in, or role="packageReadToken" for the package key page), ${keyPages.map((page) => `provider="${page.provider}"`).join(' or ')} (a page that takes the key), provider="cloudflare" with scope set to the domain to manage, provider="openai" or provider="anthropic" (one-click keyless OIDC setup), and provider="aws" or provider="azure".`, { next: ['hv_connections'] });
         }
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
@@ -553,9 +595,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'describe') {
         const incompatible = suppliedOptionNames({ credentials, credentialsRef, credentialsKey, credentialsMap,
           gcpProjectId, region, billingAccountName, deployServiceAccountEmail,
-          gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
+          gcsAccess, memorystoreAccess, frontendAccess, queueAccess, vertexAiAccess, workerAccess, budgetAccess, secretScopeAccess, adminAuth, adminCredentialsJson,
           adminCredentialsJsonRef, adminAccessToken, adminAccessTokenRef, confirm });
-        if (incompatible.length) return commandError('VALIDATION', `describe does not accept: ${incompatible.join(', ')}.`);
+        if (incompatible.length) return invalidCall(`describe does not accept: ${incompatible.join(', ')}.`);
         const requestedImageKey = provider === 'github' && selectedRoles?.includes('packageReadToken');
         const { context: repositoryGuidance, project } = await resolveGuidanceContext(requestedImageKey);
         const spec = requestedImageKey && project ? new SpecStore().preview(project) : undefined;
@@ -580,8 +622,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const prepareOnlyFields = {
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess,
+        memorystoreAccess, frontendAccess,
         queueAccess,
+        vertexAiAccess,
         workerAccess, budgetAccess,
         secretScopeAccess,
         adminCredentialsJson,
@@ -620,13 +663,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandError('VALIDATION', 'credentialsKey and credentialsMap require credentialsRef for action="add".');
       }
       if (requestedAction === 'add' && credentialsKey !== undefined && credentialsMap !== undefined) {
-        return commandError('VALIDATION', 'Pass either credentialsKey or credentialsMap for action="add", not both.');
+        return invalidCall('Pass either credentialsKey or credentialsMap for action="add", not both.');
       }
       if (requestedAction === 'prepare' && adminCredentialsJson && adminCredentialsJsonRef) {
-        return commandError('VALIDATION', 'Pass either adminCredentialsJson or adminCredentialsJsonRef, not both.');
+        return invalidCall('Pass either adminCredentialsJson or adminCredentialsJsonRef, not both.');
       }
       if (requestedAction === 'prepare' && adminAccessToken && adminAccessTokenRef) {
-        return commandError('VALIDATION', 'Pass either adminAccessToken or adminAccessTokenRef, not both.');
+        return invalidCall('Pass either adminAccessToken or adminAccessTokenRef, not both.');
       }
       if (requestedAction === 'prepare' && region && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'region is supported only when preparing the shared cloudrun connection.');
@@ -634,30 +677,40 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare' && gcsAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'gcsAccess is supported only when preparing the shared cloudrun connection.');
       }
+      if (frontendAccess && (!environment || !projectRef || suppliedOptionNames(input).some(key =>
+        !['action', 'provider', 'project', 'environment', 'region', 'gcpProjectId', 'frontendAccess', 'gcpSetupPlanId'].includes(key)))) {
+        return commandError('VALIDATION', 'Select the project and environment. Use the saved deployment identity and approve HTTPS frontend access on the review page.');
+      }
+      if (frontendAccess && (provider !== 'cloudrun' || requestedAction !== 'prepare' || secretScopeAccess || migrationAccess || queueAccess || vertexAiAccess || workerAccess || gcsAccess || memorystoreAccess || budgetAccess)) {
+        return commandError('VALIDATION', 'Review frontendAccess by itself when preparing the Cloud Run connection for a Google HTTPS frontend.');
+      }
       if (requestedAction === 'prepare' && memorystoreAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'memorystoreAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || migrationAccess || secretScopeAccess)) {
+      if (budgetAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || migrationAccess || secretScopeAccess)) {
         return commandError('VALIDATION', 'Review Google project billing warning access separately with action="prepare" and provider="cloudrun".');
       }
       if (requestedAction === 'prepare' && workerAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'workerAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (workerAccess === 'check' && (requestedAction !== 'prepare' || confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
+      if (workerAccess === 'check' && (requestedAction !== 'prepare' || confirm || gcpSetupPlanId || gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || budgetAccess || migrationAccess || secretScopeAccess)) {
         return commandError('VALIDATION', 'Use action="prepare" to check worker permissions on their own. Omit confirmation and other preparation options.');
       }
       if (requestedAction === 'prepare' && secretScopeAccess) {
         if (provider !== 'cloudrun' || !environment) return commandError('VALIDATION', 'secretScopeAccess is supported only when preparing cloudrun for one named environment.');
-        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, queueAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
+        const other = suppliedOptionNames({ gcsAccess, memorystoreAccess, frontendAccess, queueAccess, vertexAiAccess, workerAccess, budgetAccess, migrationAccess, deployServiceAccountEmail, adminCredentialsJson, adminCredentialsJsonRef });
         if (other.length) return commandError('VALIDATION', `secretScopeAccess is reviewed on its own and signs in with adminAuth="default" or an access token; remove: ${other.join(', ')}.`);
       }
       if (requestedAction === 'prepare' && queueAccess && provider !== 'cloudrun') {
         return commandError('VALIDATION', 'queueAccess is supported only when preparing the shared cloudrun connection.');
       }
-      if (requestedAction === 'prepare' && queueAccess === 'remove' && (gcsAccess || memorystoreAccess)) {
+      if (vertexAiAccess && (requestedAction !== 'prepare' || provider !== 'cloudrun' || gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || migrationAccess || secretScopeAccess)) {
+        return commandError('VALIDATION', 'Review Vertex AI access separately with action="prepare" and provider="cloudrun".');
+      }
+      if (requestedAction === 'prepare' && queueAccess === 'remove' && (gcsAccess || memorystoreAccess || vertexAiAccess)) {
         return commandError(
           'VALIDATION',
-          'queueAccess="remove" is an exact removal-only operation and cannot be combined with GCS or Memorystore grants.'
+          'queueAccess="remove" is an exact removal-only operation and cannot be combined with GCS, Memorystore, or Vertex AI grants.'
         );
       }
       const adminJsonSupplied = adminCredentialsJson !== undefined || adminCredentialsJsonRef !== undefined;
@@ -671,13 +724,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
         });
       }
-      if (requestedAction === 'prepare' && !migrationAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
+      if (requestedAction === 'prepare' && !migrationAccess && !frontendAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
         return commandError('VALIDATION', 'confirm=true requires one admin authentication method for action="prepare".', {
           hint: 'Prefer adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.',
         });
       }
       if (requestedAction === 'bootstrap' && provider !== 'cloudrun') {
-        return commandError('VALIDATION', 'action="bootstrap" is supported only with provider="cloudrun". It creates both Cloud Run and Cloud SQL connections.');
+        return invalidCall('action="bootstrap" is supported only with provider="cloudrun". It creates both Cloud Run and Cloud SQL connections.');
       }
       if (requestedAction === 'bootstrap' && confirm && !gcpProjectId?.trim()) {
         return commandError('VALIDATION', 'Confirmed bootstrap requires the exact gcpProjectId returned by the preview.');
@@ -718,6 +771,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           scope,
           billingAccountName,
           ...(gcpProjectDisplayName !== undefined && { gcpProjectDisplayName }),
+          ...(gcpOrganizationId !== undefined && { gcpOrganizationId }),
           ...(recoverProjectState ? { recoverProjectState } : {}),
           ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
@@ -747,13 +801,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
               return commandError('PROVIDER_ERROR', 'The bootstrap preview did not identify the exact cloud plan to confirm. Preview again.');
             }
             const planId = confirmCall.gcpSetupPlanId;
-            const message = gcpProjectDisplayName !== undefined
+            const isRename = gcpProjectDisplayName !== undefined
+              && (payload.observed as { project?: string } | undefined)?.project !== 'absent';
+            const message = isRename
               ? `Change the display name of Google project ${confirmCall.gcpProjectId} to “${gcpProjectDisplayName}”?`
               : `Apply the changes shown in Google Cloud setup plan ${planId} for ${confirmCall.gcpProjectId}?`;
             return {
               ...commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...payload }, {
-                hint: gcpProjectDisplayName !== undefined ? 'Review the Google project display name and use the exact confirmCall after approval.' : `Review the fresh setup plan and its costs and permissions. After approval, omit recoverProjectState and use the returned confirmCall, or repeat the bootstrap CLI call with --confirm --gcp-setup-plan-id ${planId}.`,
-                agentInstruction: { action: 'ask_user', message: gcpProjectDisplayName !== undefined ? message : `Show the changes and costs in plan ${planId}. After approval, submit its exact confirmCall.` },
+                hint: isRename ? 'Review the Google project display name and use the exact confirmCall after approval.' : `Review the fresh setup plan and its costs and permissions. After approval, omit recoverProjectState and use the returned confirmCall, or repeat the bootstrap CLI call with --confirm --gcp-setup-plan-id ${planId}.`,
+                agentInstruction: { action: 'ask_user', message: isRename ? message : `Show the changes and costs in plan ${planId}. After approval, submit its exact confirmCall.` },
               }),
               confirmation: { message, retryInput: confirmCall, completeInput: true },
             };
@@ -819,13 +875,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcpProjectId,
           deployServiceAccountEmail,
           gcsAccess,
-          memorystoreAccess,
+          memorystoreAccess, frontendAccess,
           queueAccess,
+          vertexAiAccess,
           workerAccess, budgetAccess,
           ...(migrationAccess ? { migrationAccess, migrationSourceEnvironment, ...(migrationStorage && { migrationStorage }) } : {}),
           ...(gcpSetupPlanId && { gcpSetupPlanId }),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
-          adminAuth,
+          adminAuth: frontendAccess && confirm ? 'default' : adminAuth,
           adminCredentialsJson: resolvedAdminCredentialsJson,
           adminAccessToken: resolvedAdminAccessToken,
           adminCredentialSource: adminAuth === 'default'
@@ -843,6 +900,15 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         });
         if (!payload.success) {
           return commandError('PROVIDER_ERROR', String(payload.error ?? 'Cloud preparation failed'), { details: payload });
+        }
+        if (frontendAccess && !confirm) {
+          if (payload.mode !== 'preview' || typeof payload.planId !== 'string') {
+            return commandError('PROVIDER_ERROR', 'The Google HTTPS access preview did not return a saved plan.');
+          }
+          const message = 'Approve the Google certificate and load-balancer permissions for the deployment identity in ' + (selection.environmentProjectId ?? gcpProjectId ?? targetProject.name) + '.';
+          return { ...commandSuccess({ ...projectContext, ...payload }, { agentInstruction: { action: 'ask_user', message } }),
+            confirmation: { message, retryInput: { action: 'prepare', provider, project: projectRef!, environment: environment!, frontendAccess,
+              ...(gcpProjectId && { gcpProjectId }), ...(region && { region }), gcpSetupPlanId: payload.planId }, completeInput: true } };
         }
         if (migrationAccess && !confirm) {
           if (payload.mode !== 'preview' || typeof payload.planId !== 'string' || !payload.planId.trim()) {
@@ -912,7 +978,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
       if (requestedAction === 'add') {
         if (credentials && credentialsRef) {
-          return commandError('VALIDATION', 'Pass either credentials or credentialsRef, not both.');
+          return invalidCall('Pass either credentials or credentialsRef, not both.');
         }
         const nativeCliAuth = providerRegistry.getMetadata(provider)?.credentials?.supportsNativeCliAuth === true
           || secretManagerRegistry.getMetadata(provider)?.credentials?.supportsNativeCliAuth === true;

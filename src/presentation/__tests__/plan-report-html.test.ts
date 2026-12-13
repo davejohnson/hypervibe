@@ -341,6 +341,13 @@ describe('the review page states each fact once', () => {
     expect(html.split('<div class="support-panel">')[1]).toContain('Resource map and plan details');
   });
 
+  it('names the reviewed cloud when an app-wide resource is filed under another host', () => {
+    const shared = { ...engine, hostingProvider: 'aws' as const, cloudTarget: { provider: 'gcp' as const, projectId: 'shared' } };
+    for (const render of [local, renderPlanReportHtml]) {
+      expect(render(shared)).toMatch(/<span class="target-cloud">[\s\S]*?<\/svg>Google Cloud<\/span>/);
+    }
+  });
+
   it('shows a different, self-contained cloud logo beside each accessible provider name', () => {
     for (const render of [local, renderPlanReportHtml]) {
       const logos = (['aws', 'azure', 'cloudrun'] as const).map((hostingProvider, index) => {

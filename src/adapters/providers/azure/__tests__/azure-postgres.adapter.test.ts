@@ -26,10 +26,6 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function accepted(): Response {
-  return new Response(null, { status: 202 });
-}
-
 function server(
   overrides: Record<string, unknown> = {}
 ): Record<string, unknown> {
@@ -122,19 +118,6 @@ describe('AzurePostgresAdapter', () => {
       databases: [{ id: SERVER_ID }],
     });
     expect(paths).toEqual([`GET ${SERVER_ID}`]);
-  });
-
-  it('rejects a malformed successful exact database observation', async () => {
-    installAzureFetch((url, method) => {
-      if (method === 'GET' && url.pathname.endsWith('/databases/app')) {
-        return jsonResponse({});
-      }
-      throw new Error(`unexpected request: ${method} ${url.pathname}`);
-    });
-    const adapter = await connected();
-
-    await expect((adapter as any).client.getDatabase(SERVER_ID, 'app'))
-      .rejects.toThrow('without an ID');
   });
 
   it('inventories bounded servers with subscription and resource-group scope', async () => {
@@ -248,78 +231,6 @@ describe('AzurePostgresAdapter', () => {
     expect(paths[0]).toMatch(/^GET \/subscriptions\/.*\/resourceGroups\/production-[0-9a-f]{10}$/);
   });
 
-  it('opens and removes an operation-scoped firewall rule for portable data access', async () => {
-    const requests: Array<{ method: string; pathname: string; body: any }> = [];
-    let deleted = false;
-    installAzureFetch((url, method, body) => {
-      if (url.hostname === 'checkip.amazonaws.com') {
-        return new Response('203.0.113.24\n');
-      }
-      requests.push({ method, pathname: url.pathname, body });
-      if (url.pathname.includes('/firewallRules/hypervibe-operation-')) {
-        if (method === 'PUT') return accepted();
-        if (method === 'GET' && deleted) return jsonResponse({ error: 'gone' }, 404);
-        if (method === 'GET') return jsonResponse({
-          id: url.pathname,
-          name: url.pathname.split('/').at(-1),
-          properties: { startIpAddress: '203.0.113.24', endIpAddress: '203.0.113.24' },
-        });
-        if (method === 'DELETE') {
-          deleted = true;
-          return accepted();
-        }
-      }
-      throw new Error(`Unexpected ${method} ${url.pathname}`);
-    });
-    const adapter = await connected();
-    const component = {
-      id: 'component',
-      environmentId: 'env-local',
-      type: 'postgres',
-      bindings: {
-        provider: 'azure-postgres',
-        instanceId: SERVER_ID,
-        providerScope: { subscriptionId: SUBSCRIPTION_ID, resourceGroup: RESOURCE_GROUP },
-        connectionString: 'postgresql://user:password@server.example.com/app?sslmode=require',
-      },
-      externalId: SERVER_ID,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    };
-
-    const access = await adapter.acquireTemporaryDatabaseAccess(environment(), component, 5432);
-    expect(access).toMatchObject({ source: 'temporary_firewall', temporary: true });
-    expect(requests).toContainEqual(expect.objectContaining({
-      method: 'PUT',
-      body: { properties: { startIpAddress: '203.0.113.24', endIpAddress: '203.0.113.24' } },
-    }));
-
-    await adapter.releaseTemporaryDatabaseAccess(environment(), component, access);
-    expect(requests.some((request) => request.method === 'DELETE' && request.pathname.includes('/firewallRules/hypervibe-operation-'))).toBe(true);
-  });
-
-  it('refuses temporary firewall mutation for an unscoped legacy binding', async () => {
-    const fetchMock = installAzureFetch((url, method) => {
-      throw new Error(`Unexpected ${method} ${url.pathname}`);
-    });
-    const adapter = await connected();
-
-    await expect(adapter.acquireTemporaryDatabaseAccess(environment(), {
-      id: 'component',
-      environmentId: 'env-local',
-      type: 'postgres',
-      bindings: {
-        provider: 'azure-postgres',
-        instanceId: SERVER_ID,
-        connectionString: 'postgresql://user:password@server.example.com/app?sslmode=require',
-      },
-      externalId: SERVER_ID,
-      createdAt: new Date(),
-      updatedAt: new Date(),
-    }, 5432)).rejects.toThrow(/missing its durable subscription\/resource-group provider scope/);
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
   it('resolves durable ids before names and treats only 404 as absence', async () => {
     let listCalled = false;
     installAzureFetch((url, method) => {
@@ -386,7 +297,7 @@ describe('AzurePostgresAdapter', () => {
     )).rejects.toMatchObject({ status: 403 });
   });
 
-  it('blocks observation when the public ACA connectivity contract drifts', async () => {
+  it('observes a server with no public address, as the current Azure setup creates them', async () => {
     installAzureFetch((url, method) => {
       if (method === 'GET' && url.pathname.endsWith(`/flexibleServers/${SERVER_NAME}`)) {
         return jsonResponse(server({
@@ -414,6 +325,6 @@ describe('AzurePostgresAdapter', () => {
       externalId: SERVER_ID,
       createdAt: new Date(),
       updatedAt: new Date(),
-    })).rejects.toThrow(/publicNetworkAccess Enabled/);
+    })).resolves.toMatchObject({ provider: 'azure-postgres', externalId: SERVER_ID });
   });
 });

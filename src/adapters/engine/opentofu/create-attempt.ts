@@ -29,6 +29,13 @@ function googleKeyCreationDenied(summary: unknown): boolean {
   } catch { return false; }
 }
 
+/** Cloudflare answered the create request itself with 401 or 403, so it made no widget.
+ * Any other failure, a server error included, may have made one. */
+function turnstileCreationDenied(diagnostic: { summary?: unknown; detail?: unknown }): boolean {
+  return diagnostic.summary === 'failed to make http request' && typeof diagnostic.detail === 'string'
+    && /^POST "[^"\s]+\/accounts\/[a-f0-9]{32}\/challenges\/widgets": 40[13] /.test(diagnostic.detail);
+}
+
 /** A cloud-assigned ID cannot be queried after a lost create response. Keep a
  * write-ahead record until complete native events establish no create began. */
 export function startCreateAttempt(root: string, address: string, planId: string) {
@@ -43,7 +50,8 @@ export function startCreateAttempt(root: string, address: string, planId: string
     const denied = events.some(event =>
       event.type === 'diagnostic' && event.diagnostic?.severity === 'error' && event.diagnostic.address === address &&
       (address === 'aws_kms_key.state' && /operation error KMS: CreateKey,\s*https response error StatusCode: 40[13],.*?api error AccessDeniedException:/i.test(String(event.diagnostic.detail))
-        || address === 'google_recaptcha_enterprise_key.website' && googleKeyCreationDenied(event.diagnostic.summary)));
+        || address === 'google_recaptcha_enterprise_key.website' && googleKeyCreationDenied(event.diagnostic.summary)
+        || address === 'cloudflare_turnstile_widget.website' && turnstileCreationDenied(event.diagnostic)));
     if (outcome === 'not_started' || denied) fs.unlinkSync(file);
   };
 }

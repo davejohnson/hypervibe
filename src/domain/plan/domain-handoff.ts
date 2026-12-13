@@ -18,7 +18,7 @@ export const handoffReviewSchema = z.object({
 }).strict();
 export type HandoffReview = z.infer<typeof handoffReviewSchema>;
 /** `release` stops forwarding a moved hostname: it removes the Worker and route, then forgets the hostname. */
-export const handoffSteps = ['detach', 'claim', 'verify', 'cancel', 'release', 'withdraw', 'verify-direct', 'forget-direct', 'resume-worker'] as const;
+export const handoffSteps = ['detach', 'claim', 'verify', 'cancel', 'release', 'withdraw', 'retire-forwarder', 'verify-direct', 'forget-direct', 'resume-worker'] as const;
 export type HandoffStep = typeof handoffSteps[number];
 
 export type HandoffDnsStage = { stage: 'route' | 'cleanup' } | { stage: 'restore'; sourceHost: string } | { stage: 'direct' | 'restore-worker'; googleHost: string };
