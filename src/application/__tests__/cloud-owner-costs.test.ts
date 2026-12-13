@@ -28,11 +28,13 @@ describe('the cost an owner reviews before launch', () => {
     const warnings = continuousWorkerWarnings(env);
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toContain(units);
-    expect(warnings[0]).toContain(worker.estimate);
+    expect(warnings[0]).toContain(`${worker.estimate} in this environment`);
     expect(worker.estimate).toContain(estimate);
     expect(worker.fixedMonthlyUsd).toBe(idle);
     expect(review).toMatchObject({ modeledFixedCostsUsd: idle });
     expect(review.assumptions).toContain('ballpark');
+    expect(review.assumptions).toContain('per environment');
+    expect(review.assumptions).toContain('once per project');
     expect(review.total).toBe('unknown');
   });
 

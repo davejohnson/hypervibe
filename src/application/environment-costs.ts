@@ -61,7 +61,7 @@ export function continuousWorkerWarnings(environment: EnvironmentSpec): string[]
     const explicit = service.mode === undefined
       ? ' Set mode to "continuous" if it needs to run all the time.'
       : '';
-    warnings.push(`Worker ${name} runs continuously at ${estimate}. Regional prices and discounts vary.${nonProd}${explicit}`);
+    warnings.push(`Worker ${name} runs continuously at ${estimate} in this environment. Regional prices and discounts vary.${nonProd}${explicit}`);
   }
   return warnings;
 }
@@ -262,7 +262,7 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
 
 function costReview(environment: EnvironmentSpec, region: string, items: CostLine[],
   options: { continuing?: string[]; currency?: string; prerequisite?: string } = {}) {
-  const assumptions = `Zero incoming requests over 730 hours. Monthly USD ballparks for ${region} use rounded examples. Live prices vary. Subtotals cover modeled idle costs before credits, discounts and taxes. Shared costs count once per project. Storage, scheduled work and usage can add charges.`;
+  const assumptions = `Zero incoming requests over 730 hours. Monthly USD ballparks for ${region} use rounded examples. Actual prices vary. Fixed costs are per environment. Count shared costs once per project. Subtotals cover idle costs before credits, discounts and taxes. Storage, scheduled work and usage can add charges.`;
   const referenceRegion = !environment.hosting.region || environment.hosting.region === region;
   const fixed = items.reduce((sum, line) => sum + (line.fixedMonthlyUsd ?? 0), 0);
   const shared = items.reduce((sum, line) => sum + (line.sharedMonthlyUsd ?? 0), 0);

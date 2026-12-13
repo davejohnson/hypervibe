@@ -120,9 +120,10 @@ Offline tests cover the reporting paths. No live residency guarantee.
 at zero incoming traffic over 730 hours. These estimates work offline. Prices
 vary by region, time and account. The fixed subtotal counts the configured
 minimum instances and uses the idle end of Azure's idle-to-active range.
-Shared resources count once per project. A different region leaves both
-subtotals unknown. The full bill remains unknown because usage, credits and
-other charges vary. Teardown plans also report observed retained resources.
+Fixed costs are per environment. Shared resources count once per project.
+A different region leaves both subtotals unknown. The full bill remains
+unknown because usage, credits and other charges vary. Teardown plans also
+report observed retained resources.
 
 For current pricing, check [Cloud Run](https://cloud.google.com/run/pricing),
 [Cloud SQL](https://cloud.google.com/sql/pricing),
