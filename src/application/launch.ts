@@ -5,6 +5,8 @@ import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credent
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { retainedEngineWorkflow, runnerNeedsLegacyHash } from './engine-ci-workflow.js';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
@@ -59,6 +61,7 @@ import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import {
   environmentDeploymentContractHashForApply,
+  legacyEnvironmentDeploymentContractHashForApply,
   matchesEnvironmentDeploymentContractHashForApply,
 } from '../domain/services/deployment-contract.service.js';
 import { generatedContainerDockerfile } from '../domain/services/generated-container.js';
@@ -713,7 +716,7 @@ async function prepareCiWorkflow(ctx: CommandContext, params: Parameters<typeof 
   const record = environment && releaseWorkflowRecord(environment.platformBindings, fs.readFileSync(ci.path, 'utf8'));
   if (record) ctx.repos.environments.updatePlatformBindings(environment.id, record);
   const filesToCommit = ci.changed ? [ci.path] : [];
-  if (record) filesToCommit.push('.hypervibe/bindings.json');
+  if (record || ci.filesToCommit?.includes('.hypervibe/bindings.json')) filesToCommit.push('.hypervibe/bindings.json');
   return { ...ci, ...(filesToCommit.length && { filesToCommit }) };
 }
 
@@ -732,16 +735,16 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       const binding = parseEngineCiBinding(environment?.platformBindings.engineCi);
       if (binding.provider !== engine.id || binding.environmentName !== params.environmentName || binding.repository !== repository
         || !matchesEnvironmentDeploymentContractHashForApply(binding.appliedContractHash, params.spec, params.environmentName)) throw new Error('Applied CI binding is stale.');
-      const scopedHash = environmentDeploymentContractHashForApply(params.spec, params.environmentName);
-      const updatedBinding = binding.appliedContractHash === scopedHash
-        ? binding
-        : { ...binding, appliedContractHash: scopedHash };
-      const workflow = await engine.ciWorkflow(params.sourceDirectory, updatedBinding);
-      if (environment && updatedBinding.appliedContractHash !== binding.appliedContractHash) {
+      const retained = params.stopAfter !== 'ci-workflow' && environment
+        ? retainedEngineWorkflow(params.sourceDirectory, binding, environment.platformBindings) : undefined;
+      const { runnerVersion, ...workflow } = retained ?? await engine.ciWorkflow(params.sourceDirectory, binding);
+      const hash = runnerNeedsLegacyHash(runnerVersion) ? legacyEnvironmentDeploymentContractHashForApply : environmentDeploymentContractHashForApply;
+      const appliedContractHash = hash(params.spec, params.environmentName);
+      if (environment && binding.appliedContractHash !== appliedContractHash) {
         const latest = ctx.repos.environments.findById(environment.id);
-        if (latest?.platformBindings.engineCi && JSON.stringify(latest.platformBindings.engineCi) === JSON.stringify(binding)) {
-          ctx.repos.environments.updatePlatformBindings(environment.id, { engineCi: updatedBinding });
-        }
+        if (!isDeepStrictEqual(latest?.platformBindings.engineCi, environment.platformBindings.engineCi)) throw new Error('CI binding changed.');
+        ctx.repos.environments.updatePlatformBindings(environment.id, { engineCi: { ...binding, appliedContractHash } });
+        return { ...workflow, filesToCommit: ['.hypervibe/bindings.json'] };
       }
       return workflow;
     }

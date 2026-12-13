@@ -402,7 +402,7 @@ function parseDocument(raw: unknown, file: string, projectName?: string): RepoBi
 }
 
 /** Compares release numbers only; a pre-release of the same number counts as that number. */
-function newerVersion(required: string, current: string): boolean {
+export function newerVersion(required: string, current: string): boolean {
   const parts = (version: string) => version.split('-')[0]!.split('.').map(Number);
   const [a, b] = [parts(required), parts(current)];
   for (let i = 0; i < 3; i++) if (a[i] !== b[i]) return a[i]! > b[i]!;
