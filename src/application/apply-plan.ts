@@ -20,6 +20,7 @@ import { environmentResourceName } from '../domain/services/resource-names.js';
 import {
   ConvergeExecutor,
   fingerprintObservedState,
+  planSpecIsCurrent,
   type ActionExecutionContext,
   type ActionResult,
   type ConvergeResult,
@@ -859,7 +860,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
     return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
       reason: 'Use hv_deploy for this release. It verifies the current branch and observes any earlier deployment before starting another.' }] };
   }
-  if (loaded.run.projectId === project.id && loaded.document.specRevision !== params.specRevision) {
+  if (loaded.run.projectId === project.id && !planSpecIsCurrent(loaded, params.specRevision, spec)) {
     return invalidSpec ?? {
       kind: 'executed', envName, actionScopedWarnings: [],
       result: { success: false, error: 'The app spec changed after this plan was reviewed. Re-run hv_plan.', receipts: [] },

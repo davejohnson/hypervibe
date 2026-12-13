@@ -5,6 +5,8 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
+import { createCommandRegistry } from '../commands.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import type { ObservedState } from '../../domain/ports/observe.port.js';
 import type { IProviderLifecycleAdapter } from '../../domain/ports/provider.port.js';
@@ -135,6 +137,77 @@ it('completes a requirement the host names relative to the zone, and no other na
 });
 
 describe('hosting DNS saved-plan boundary', () => {
+  it.each([false, true])('keeps a 0.1.53 DNS review tied to its original settings (sibling edit=%s)', async changed => {
+    const f = fixture();
+    f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} } });
+    const store = new SpecStore();
+    const initial = store.replace(f.project, f.spec);
+    // The 0.1.53 envelope did not attest to verification of the serving attachment.
+    const run = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: f.environment.id, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'dns-engine', environmentName: 'production', specRevision: 1, observedFingerprint: null,
+      actions: f.actions.map(action => ({ ...action, requiresConfirm: true })),
+      dns: { descriptor: f.descriptor, source: { kind: 'hosting-domain', provider: 'railway', projectId: 'rp-1',
+        environmentId: 're-1', serviceName: 'web', serviceId: 'rs-1', providerDomainId: 'rd-1', domain: 'app.example.com',
+        dnsRequirementsFingerprint: 'f76b019b7112baccc6eedd3154d51de2da7681c7e6cdb9d682baa457c55423d0', remove: false } },
+    } });
+    f.ctx.repos.runs.updateStatus(run.id, 'succeeded');
+    const current = changed ? store.merge(f.project, { environments: { staging: { services: { web: { startCommand: 'npm run staging' } } } } }) : initial;
+    const result = await executePlanApply(f.ctx, { project: f.project, spec: current.spec, specRevision: current.revision,
+      planId: run.id, confirmActions: ['dns:record'] });
+    expect(result).toMatchObject({ kind: 'executed', result: { success: !changed } });
+    expect(dns.execute).toHaveBeenCalledTimes(changed ? 0 : 1);
+  });
+
+  it.each(['staging service', 'production TTL', 'reverted TTL', 'new account', 'staging route', 'adoption',
+    'lost verification', 'missing approval', 'concurrent edit', 'first edit during observation', 'missing revision'] as const)(
+    'checks the dependencies of an existing DNS approval after a settings edit (%s)', async change => {
+      const f = fixture();
+      const commands = createCommandRegistry(f.ctx);
+      const store = new SpecStore();
+      f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} } });
+      const initial = store.replace(f.project, f.spec);
+      const status = f.observed.services[0]!.customDomainStatus!['app.example.com']!;
+      status.providerVerified = true;
+      dns.prepare.mockResolvedValue({ descriptor: f.descriptor, ready: false,
+        actions: f.actions.map(action => ({ ...action, type: 'update', requiresConfirm: true,
+          metadata: { ...action.metadata, ...(change === 'adoption' && { engineAdopt: true }) } })) });
+      const planned = await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: initial.revision, requireVerified: true });
+      if (!planned || 'blocked' in planned) throw Error('Expected a saved DNS plan');
+      expect(planned.confirmActions).toEqual(['dns:record']);
+      const edited = structuredClone(initial.spec);
+      edited.environments.staging.services.web.startCommand = 'npm run staging';
+      if (change === 'staging route') edited.environments.staging.domain = 'staging.example.com';
+      if (change === 'new account') edited.environments.production.dns = {
+        provider: 'cloudflare', zone: { id: 'zone-1', name: 'example.com', accountId: 'account-2' },
+      };
+      if (change === 'production TTL' || change === 'reverted TTL') edited.environments.production.dns!.ttl = 600;
+      if (change !== 'first edit during observation') expect(store.replace(f.project, edited).revision).toBeGreaterThan(initial.revision);
+      if (change === 'reverted TTL') store.replace(f.project, initial.spec);
+      if (change === 'lost verification') status.providerVerified = false;
+      if (change === 'missing revision') SqliteAdapter.getInstance().getDb().prepare(
+        'DELETE FROM project_specs WHERE project_id = ? AND revision = ?').run(f.project.id, initial.revision);
+      if (change === 'concurrent edit' || change === 'first edit during observation') {
+        const provider = await f.ctx.adapterFactory.getProviderAdapter('railway', f.project);
+        vi.mocked(provider.adapter!.observe!).mockImplementationOnce(async () => {
+          store.merge(f.project, { environments: { production: { dns: { ttl: 900 } } } });
+          return f.observed;
+        });
+      }
+      const apply = () => commands.execute('hv_apply', { project: f.project.name, planId: planned.planRunId,
+        confirmActions: change === 'missing approval' ? [] : planned.confirmActions });
+      const result = await apply();
+      if (change === 'staging service') {
+        expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true, data: { applied: true } });
+        expect(dns.execute).toHaveBeenCalledWith(expect.objectContaining({ descriptor: f.descriptor }));
+        await apply();
+        expect(dns.execute).toHaveBeenCalledOnce();
+      } else {
+        expect(JSON.stringify(result)).toMatch(change === 'lost verification' ? /no longer verified/
+          : change === 'missing approval' ? /requires explicit confirmation/i : /spec (has )?changed/i);
+        expect(dns.execute).not.toHaveBeenCalled();
+      }
+    });
+
   it.each(['verification', 'binding'])('rechecks independent hosting DNS before apply after loss of %s', async change => {
     const f = fixture();
     const status = f.observed.services[0]!.customDomainStatus!['app.example.com']!;
