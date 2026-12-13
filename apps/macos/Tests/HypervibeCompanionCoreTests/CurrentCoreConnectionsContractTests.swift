@@ -5,6 +5,18 @@ import Testing
 // The macOS contract check supplies the fixture entry point after building the current core.
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"] != nil))
 struct CurrentCoreConnectionsContractTests {
+    @Test
+    func checksAllCloudAccountsWithoutAProject() async throws {
+        let fixture = try #require(ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"])
+        let launcher = URL(fileURLWithPath: fixture).deletingLastPathComponent()
+            .appendingPathComponent("companion-cloud-accounts.mjs")
+        let client = HypervibeMCPClient(clientVersion: "integration-test")
+        let accounts = try await client.cloudAccounts(launcher: launcher)
+        #expect(accounts.aws == .signedIn(user: "alex", accountID: "123456789012"))
+        #expect(accounts.azure == .signedIn(user: "alex@example.org", accountID: nil))
+        #expect(accounts.gcp == .signedIn(user: "ci@example.iam.gserviceaccount.com", accountID: nil))
+    }
+
     @Test(arguments: ["refresh", "catalog", "browser-github"])
     func savedConnectionsFromTheCurrentServer(_ operation: String) async throws {
         let fixture = try #require(ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"])

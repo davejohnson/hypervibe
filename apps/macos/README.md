@@ -34,6 +34,11 @@ The current v0 slice contains:
 - status checks at launch and about every 15 minutes, with a notification when
   an app stops or resumes responding (both can be turned off in Settings);
 - recent plan/apply activity from `hv_runs`;
+- **Cloud Accounts** in the menu bar panel, even before adding a project.
+  Open it or click **Refresh** to see the default AWS user or role and account
+  number, Azure user or application, and Google Cloud user or service account
+  available on this Mac. A browser session alone may not appear here.
+  The app keeps the results in memory. Projects can deploy with different accounts.
 - the accounts this project needs and whether this Mac has each, from
   `hv_connections view="requirements"`; credentials saved for other projects
   appear only in the connections window, folded under their own heading;

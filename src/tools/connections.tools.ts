@@ -7,6 +7,7 @@ import { redactExactValues } from '../utils/redact-exact-values.js';
 import { connectionRoles } from '../domain/services/connection-roles.js';
 import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
+import { readLocalCloudAccounts } from '../application/cloud-login.js';
 import { parseCredentialRef, resolveLocalSecretRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { CommandRegistrar } from '../application/commands.js';
@@ -197,7 +198,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
     'hv_connections',
     [CONTEXTUAL_SETUP_HINT, '{} lists every connection/provider. {project} lists the same saved connections and provider catalog with contextual setup links. Use repositoryContext to select the current repository. Use view="requirements" to see the connections a project needs, optionally filtered by environment. Pass provider to manage a connection. With provider, action="add" is the default. Use action="bootstrap" with provider="cloudrun" for the short, opinionated GCP setup; "verify", "remove", and "prepare" remain explicit advanced operations. Project context alone never changes provider scope. For GCP bootstrap and prepare, select the environment to use its declared project. Credentials are encrypted at rest and never returned. Where a provider has a sign-in or key page, action="connect" is preferred (GitHub, AWS, Azure, Cloudflare, ' + keyPages.map((page) => page.issuer).join(', ') + ', and the GitHub package key): the person signs in or pastes the key on a local page, never in chat or the app\'s .env. Otherwise credentialsRef is preferred. Providers and credential sources that declare native CLI authentication may omit credentials to use the active local/default credential chain.'].join(' '),
     {
-      view: z.enum(['catalog', 'requirements']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter.'),
+      view: z.enum(['catalog', 'requirements', 'cloud-accounts']).optional().describe('Read-only list view. The default catalog includes saved connections and available providers. Use requirements with a selected project or initialized repository and an optional environment filter. Use cloud-accounts alone to check this machine’s local AWS, Azure and Google Cloud sign-ins.'),
       role: z.union([z.string(), z.array(z.string()).min(1)]).optional().describe('action="describe": select one or more connection credential fields, such as GitHub packageReadToken (the pasted key some hosts need to pull the app\'s private image). action="connect" with provider="github" role="packageReadToken" opens the local page that takes that key.'),
       provider: z.string().optional().describe(`Omit to list. Otherwise select a provider (available: ${providerNames.join(', ')}). action="remove" also accepts unregistered providers so stale connections can be deleted.`),
       action: z.enum(['add', 'describe', 'verify', 'remove', 'prepare', 'bootstrap', 'connect', 'remove-project']).optional().describe('With provider: operation to perform (default: "add"). "describe" returns contextual forms without resolving credentials, observing providers, or writing state. For GCP, "bootstrap" is the recommended one-time setup. For GitHub, "connect" is the recommended setup: it signs in through the browser with a short code (no token to create or paste), and the user chooses which repositories Hypervibe may use; call it again to wait for the approval. For Cloudflare, "connect" with scope=<domain> is the recommended setup: it opens a local page in the user\'s browser that links to a pre-filled Cloudflare token form and receives the token directly, never through chat. For ' + keyPageNames + ', "connect" is the recommended setup: it opens a local page that links to the provider\'s key page and takes the key directly, checks it and stores it encrypted, never in chat or the app\'s .env; scope is optional. For the GitHub package key, use "connect" with role="packageReadToken" after the GitHub sign-in. For GCP, "remove-project" deletes a Google project that bootstrap created, once every environment in it is torn down and nothing else is left in it: preview first, then confirm with the previewId. For AWS, "remove-project" with awsAccountId removes Hypervibe\'s own access from the account (its roles, policies, local user and key, and the GitHub sign-in if nothing else uses it) once every environment there is torn down; database snapshots are kept. Preview first, then confirm with the previewId. For Azure, "remove-project" with project removes what one-time setup created (resource group, Key Vault, deploy app and its roles) once every environment is torn down: it opens a browser sign-in, previews, then confirms with azureSubscriptionId and the previewId.'),
@@ -242,6 +243,12 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       confirm: confirmField.describe('For action="bootstrap" or action="prepare", omit for a read-only preview and set true only after reviewing that preview. Other connection actions do not accept confirm.'),
     },
     wrapCommandHandler(async (input) => {
+      if (input.view === 'cloud-accounts') {
+        if (suppliedOptionNames(input).some(name => name !== 'view')) {
+          return commandError('VALIDATION', 'Use view="cloud-accounts" alone to check local cloud sign-ins.');
+        }
+        return commandSuccess(await readLocalCloudAccounts());
+      }
       const {
         provider,
         view,

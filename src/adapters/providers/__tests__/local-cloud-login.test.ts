@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest';
-import { readLocalCloudLogin, type LocalCloudLoginSources } from '../local-cloud-login.js';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AzureCliCredential, ChainedTokenCredential } from '@azure/identity';
+import { describe, expect, it, vi } from 'vitest';
+import { readLocalCloudAccounts, readLocalCloudLogin, type LocalCloudLoginSources } from '../local-cloud-login.js';
 
 const json = (status: number, body: unknown = {}) => new Response(JSON.stringify(body), { status });
 const azureToken = (claims: object) => `header.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.signature`;
@@ -25,6 +29,68 @@ const subscription = 'https://management.azure.com/subscriptions/11111111-2222-3
 const gcp = { provider: 'gcp', projectId: 'hv-example-prod' } as const;
 const aws = { provider: 'aws', accountId: '123456789012', region: 'us-west-2' } as const;
 const azure = { provider: 'azure', subscriptionId: '11111111-2222-3333-4444-555555555555' } as const;
+
+describe('cloud accounts on this Mac', () => {
+  it.each([
+    ['Please run az login', 'not_signed_in'],
+    ['Could not resolve login.microsoftonline.com', 'unknown'],
+  ])('distinguishes the Azure SDK failure for %s', async (message, status) => {
+    const bin = mkdtempSync(join(tmpdir(), 'hv-azure-login-'));
+    try {
+      writeFileSync(join(bin, 'az'), `#!/bin/sh\necho "${message}" >&2\nexit 1\n`, { mode: 0o700 });
+      vi.stubEnv('PATH', bin);
+      const chain = new ChainedTokenCredential(new AzureCliCredential());
+      const result = await readLocalCloudAccounts(sources({
+        azureToken: async () => (await chain.getToken('https://management.azure.com/.default')).token,
+      }));
+      expect(result.azure).toEqual({ status });
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(bin, { recursive: true, force: true });
+    }
+  });
+
+  it('reports local identities without looking up a project, subscription or saved deployment', async () => {
+    const from = sources({
+      awsCaller: async () => ({ Account: '123456789012', Arn: 'arn:aws:sts::123456789012:assumed-role/Deploy/pat' }),
+      azureToken: async () => azureToken({ preferred_username: 'pat@example.com' }),
+      googleLogin: async () => ({ token: 'private-google-token' }),
+      responses: { [userinfo]: json(200, { email: 'other@example.com', extra: 'private' }) },
+    });
+    expect(await readLocalCloudAccounts(from)).toEqual({
+      aws: { status: 'signed_in', user: 'pat (session for Deploy)', accountId: '123456789012' },
+      azure: { status: 'signed_in', user: 'pat@example.com' },
+      gcp: { status: 'signed_in', user: 'other@example.com' },
+    });
+    expect(from.requested).toEqual([userinfo]);
+  });
+
+  it('keeps service identities visible if another cloud times out', async () => {
+    const from = sources({
+      awsCaller: () => new Promise(() => undefined),
+      azureToken: async () => azureToken({ appid: 'example-app' }),
+      googleLogin: async () => ({ token: 'private-google-token', serviceAccount: 'ci@example.iam.gserviceaccount.com' }),
+    });
+    expect(await readLocalCloudAccounts(from, 5)).toEqual({
+      aws: { status: 'unknown' },
+      azure: { status: 'signed_in', user: 'application example-app' },
+      gcp: { status: 'signed_in', user: 'ci@example.iam.gserviceaccount.com' },
+    });
+    expect(from.requested).toEqual([]);
+  });
+
+  it('distinguishes missing credentials from failed checks and never returns tokens or raw errors', async () => {
+    const from = sources({
+      awsCaller: async () => { throw Object.assign(new Error('Could not load credentials from any providers'), { name: 'CredentialsProviderError' }); },
+      azureToken: async () => { throw new Error('network failure with private-token'); },
+      googleLogin: async () => ({ token: 'private-token' }),
+      responses: { [userinfo]: json(200, { email: 'private-token@example.com' }) },
+    });
+    expect(await readLocalCloudAccounts(from)).toEqual({
+      aws: { status: 'not_signed_in' }, azure: { status: 'unknown' }, gcp: { status: 'unknown' },
+    });
+  });
+});
 
 describe('the login on this machine for a plan\'s cloud', () => {
   it('names the Google user and the project when the login can open it', async () => {

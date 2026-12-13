@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { LocalCloudLogin } from '../adapters/providers/local-cloud-login.js';
 
 // Interfaces reach the machine's logins through the application layer, never a provider adapter.
-export { readLocalCloudLogin } from '../adapters/providers/local-cloud-login.js';
+export { readLocalCloudAccounts, readLocalCloudLogin } from '../adapters/providers/local-cloud-login.js';
 import type { ReportCloudTarget } from '../domain/plan/plan-report.js';
 import type { CommandEnvelope } from './results.js';
 

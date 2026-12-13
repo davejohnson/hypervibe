@@ -80,6 +80,14 @@ struct CompanionMenuView: View {
                     .font(.caption)
                     .foregroundStyle(troubled == 0 ? Color.secondary : CompanionColor.warning)
             }
+
+            Button("Cloud Accounts…") {
+                let menuPanel = NSApplication.shared.keyWindow
+                openWindow(id: "cloud-accounts", value: "local")
+                menuPanel?.orderOut(nil)
+            }
+            .fixedSize()
+            .clickTargetCursor()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
@@ -185,7 +193,7 @@ struct ProjectMenu: View {
                 .lineLimit(1)
         }
         .menuStyle(.borderlessButton)
-        .fixedSize()
+        .frame(maxWidth: 180, alignment: .leading)
         .help("Switch project or add another")
         .accessibilityLabel("Project: \(selected.displayName)")
         .clickTargetCursor()

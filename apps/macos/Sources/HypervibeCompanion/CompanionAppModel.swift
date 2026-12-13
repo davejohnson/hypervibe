@@ -248,6 +248,10 @@ final class CompanionAppModel: ObservableObject {
         }
     }
 
+    func cloudAccounts() async throws -> CloudAccounts {
+        try await mcpClient.cloudAccounts(launcher: CompanionDistribution.launcherURL)
+    }
+
     func loadConnectionCatalog(projectID: UUID) async {
         guard let project = projects.first(where: { $0.id == projectID }),
             !loadingConnectionCatalogIDs.contains(projectID) else {
