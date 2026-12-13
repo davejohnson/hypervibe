@@ -201,6 +201,36 @@ describe('hv_migrate empty selections', () => {
     expect(JSON.stringify(preview)).not.toContain('canary-value');
   });
 
+  it.each(['cloudrun', 'aws'] as const)('keeps destination verification keys and package tokens out of the runtime import on %s', async provider => {
+    const f = fixture(provider);
+    const delegated = { ownership: 'delegated', environments: ['target'], principal: 'app-owner' };
+    new SpecStore().merge(f.project, {
+      secrets: { SITE_KEY: delegated, SERVER_KEY: delegated, WIDGET_ID: delegated, WIDGET_SECRET: delegated, APP_KEY: delegated },
+      environments: { target: {
+        recaptcha: { googleProjectId: 'fixture-project', allowedDomains: ['app.example.org'], siteKeySlot: 'SITE_KEY', legacySecretSlot: 'SERVER_KEY' },
+        turnstile: { cloudflareAccountId: 'a'.repeat(32), allowedDomains: ['app.example.org'], siteKeySlot: 'WIDGET_ID', secretKeySlot: 'WIDGET_SECRET' },
+      } },
+    });
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: {
+      SITE_KEY: 'old-site', SERVER_KEY: 'old-server', WIDGET_ID: 'old-widget', WIDGET_SECRET: 'old-secret',
+      NODE_AUTH_TOKEN: 'old-build', NPM_TOKEN: 'old-npm', APP_KEY: 'carry-over',
+      ...(provider === 'cloudrun' && { SERVER__KEY: 'same-google-slot' }),
+    } });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['APP_KEY'] } });
+    expect(await f.run({ importSecrets: true })).toMatchObject({ ok: true, data: { secretsImported: 1 } });
+    expect(f.binding().importedSecrets).toEqual(['APP_KEY']);
+    expect(provider === 'cloudrun' ? f.write : f.writeAws).toHaveBeenCalledTimes(1);
+  });
+
+  it('still reports an unresolved name too long for a Google secret without blocking the other settings', async () => {
+    const f = fixture();
+    const unresolved = 'X'.repeat(246);
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { APP_KEY: 'keep' }, unresolvedKeys: [unresolved] });
+    expect(await f.run()).toMatchObject({ ok: true, data: {
+      status: 'needs_secret_import', keys: ['APP_KEY'], message: expect.stringContaining(unresolved),
+    } });
+  });
+
   it('skips source settings listed in the target environment removeEnvVars', async () => {
     const f = fixture();
     const project = f.ctx.repos.projects.findByName('empty-selection')!;
