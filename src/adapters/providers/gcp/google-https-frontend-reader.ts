@@ -19,7 +19,9 @@ export class GoogleHttpsFrontendReader {
     if (project === this.project) return true;
     if (!/^[1-9][0-9]*$/.test(project)) return false;
     this.projectNumber ??= readGcpProjectNumber(this.accessToken, this.project);
-    return project === await this.projectNumber;
+    const number = await this.projectNumber;
+    if (!number) throw new Error('Google Cloud Resource Manager could not verify the project number for ' + this.project + '. Preserve the current DNS. Check project access and retry the preview.');
+    return project === number;
   }
 
   async read(resource: FrontendResource): Promise<unknown> {

@@ -93,7 +93,7 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     { mode: 'managed', address: 'google_compute_global_forwarding_rule.https', values: { id: 'projects/' + project + '/global/forwardingRules/' + short, forwarding_rule_id: '123' } },
   ] } }, format_version: '1.0' };
   const engine = { inspectState: async (input: { project: (value: unknown) => unknown }) => ({ ok: true, present: true, value: input.project(state) }) } as Pick<OpenTofuEngine, 'inspectState'>;
-  const fixture = { authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname, referenceProject: project };
+  const fixture = { projectStatus: 200, authorize: false, certificate: false, forward: false, backend: 'web-staging', ipv6: false, redirect: false, redirectHost: hostname, referenceProject: project };
   const read = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input));
     expect(init?.method ?? 'GET').toBe('GET');
@@ -101,6 +101,7 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     if (url.pathname.includes('/dnsAuthorizations/')) return fixture.authorize
       ? json({ name: authId, domain: hostname, type: 'PER_PROJECT_RECORD', dnsResourceRecord: cname }) : new Response(null, { status: 404 });
     if (url.hostname === 'cloudresourcemanager.googleapis.com' && url.pathname === '/v3/projects/' + project) {
+      if (fixture.projectStatus !== 200) return new Response(null, { status: fixture.projectStatus });
       return json({ name: 'projects/' + projectNumber, projectId: project, state: 'ACTIVE' });
     }
     if (url.pathname.includes('/certificates/')) return json({ managed: { state: fixture.certificate ? 'ACTIVE' : 'PROVISIONING', domains: [hostname], dnsAuthorizations: [authId.replace('projects/' + project + '/', 'projects/' + fixture.referenceProject + '/')] } });
@@ -136,6 +137,11 @@ it('reads the owned DNS authorization before issuing traffic and verifies the ma
     expect(await observe()).toMatchObject({ phase: 'serve', records: [{ type: 'CNAME' }], publicReady: false });
     fixture.referenceProject = projectNumber;
     expect(await observe()).toMatchObject({ phase: 'serve', records: [{ type: 'CNAME' }], publicReady: false });
+    for (const status of [403, 503]) {
+      fixture.projectStatus = status;
+      await expect(observe()).rejects.toThrow(/Resource Manager.*project number/);
+    }
+    fixture.projectStatus = 200;
     fixture.referenceProject = '111111111111';
     await expect(observe()).rejects.toThrow(/DNS proof differ/);
     fixture.referenceProject = projectNumber;
