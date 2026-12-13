@@ -7,7 +7,44 @@ import { gql, type GraphQLClient } from 'graphql-request';
 import { z } from 'zod';
 import { migrationSourceInventorySchema, type MigrationSourceInventory, type MigrationVersionSource } from '../../../domain/plan/migration-version.contract.js';
 import { versionProgram } from './railway-version-program.js';
-import { POSTGRES_AUTHENTICATION_PROGRAM_SOURCE } from '../../../domain/services/database-initialization-program.js';
+
+const POSTGRES_AUTHENTICATION_PROGRAM_SOURCE = String.raw`
+async function authenticatePostgresUrls(values, authentication) {
+  if (Object.keys(process.env).some(key => /^PG/.test(key))
+    || ['NODE_OPTIONS','NODE_PATH','NODE_EXTRA_CA_CERTS','NODE_TLS_REJECT_UNAUTHORIZED'].some(key => Object.hasOwn(process.env,key))) return 'unknown';
+  let outcome = 'authenticated';
+  const {Client} = require('pg');
+  for (const connectionString of new Set(Object.values(values))) {
+    let client;
+    try {
+      const url = new URL(connectionString);
+      if (!['postgres:','postgresql:'].includes(url.protocol) || !url.hostname || !url.password || url.hash
+        || decodeURIComponent(url.username)!==authentication.username || decodeURIComponent(url.pathname.slice(1))!==authentication.database
+        || [...url.searchParams.keys()].some(key=>!['sslmode','application_name'].includes(key))
+        || [...new Set(url.searchParams.keys())].some(key=>url.searchParams.getAll(key).length!==1)
+        || (url.searchParams.has('sslmode')&&!['disable','require','verify-full','no-verify'].includes(url.searchParams.get('sslmode')))) return 'unknown';
+      client = new Client({ssl:false,connectionString,connectionTimeoutMillis:5000,statement_timeout:5000,query_timeout:5000,idle_in_transaction_session_timeout:5000});
+      client.on('error',()=>{});
+      let passwordChallenge = false;
+      client.connection.once('authenticationCleartextPassword',()=>{passwordChallenge=true;});
+      client.connection.once('authenticationMD5Password',()=>{passwordChallenge=true;});
+      client.connection.once('authenticationSASL',message=>{
+        passwordChallenge=message.mechanisms?.some(value=>value==='SCRAM-SHA-256'||value==='SCRAM-SHA-256-PLUS')===true;
+      });
+      await client.connect();
+      if (!passwordChallenge) return 'unknown';
+      await client.query('BEGIN READ ONLY');
+      const result = await client.query('SELECT session_user AS username, current_user AS active_user, current_database() AS database');
+      await client.query('ROLLBACK');
+      if (result.rows.length!==1 || result.rows[0].username!==authentication.username || result.rows[0].active_user!==authentication.username || result.rows[0].database!==authentication.database) return 'unknown';
+    } catch(error) {
+      if (error && error.code==='28P01') outcome='rejected';
+      else return 'unknown';
+    } finally { if(client) await client.end().catch(()=>{}); }
+  }
+  return outcome;
+}
+`;
 
 export type RailwayRuntimeTarget = { projectId: string; environmentId: string; serviceId: string; deploymentId: string };
 export type RailwayRuntimeRequest = { keys: string[]; expectedHashes?: Record<string, string>;

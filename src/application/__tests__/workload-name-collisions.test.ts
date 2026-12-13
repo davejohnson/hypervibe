@@ -47,7 +47,6 @@ function preview(provider: 'aws' | 'azure', services: Record<string, ServiceSpec
 
 it.each([
   ['print-queue', 'print_queue', { alarms: true }, 'Azure workload alert'],
-  ['print-queue', 'print_queue', { runtimeObservation: { branch: 'main' } }, 'Azure workload alert'],
   ['job-reports', 'reports', { deploy: { strategy: 'branch', branch: 'main' } }, 'Azure release permission'],
   ['print--queue', 'print-queue', { alarms: true }, 'Azure metric alert'],
 ] as const)('preserves both optional Azure resources for %s and %s after renaming the new job (%j)', async (app, job, settings, target) => {

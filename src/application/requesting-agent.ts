@@ -5,6 +5,7 @@
  * the markers the agent puts in its shell environment.
  */
 const KNOWN_CLIENTS: Record<string, string> = {
+  'antigravity-client': 'Antigravity',
   'claude-code': 'Claude Code',
   'claude-ai': 'Claude',
   'codex-mcp-client': 'Codex',
@@ -20,6 +21,11 @@ export function recordMcpClient(clientInfo: { name?: string; title?: string } | 
   const name = clientInfo?.name?.trim().toLowerCase();
   if (!name) return;
   mcpClient = KNOWN_CLIENTS[name] ?? clientInfo?.title?.trim() ?? clientInfo?.name?.trim();
+}
+
+/** Clears the recorded MCP client between tests sharing a worker. */
+export function resetMcpClient(): void {
+  mcpClient = undefined;
 }
 
 /** Whether Hypervibe is serving an MCP client (a long-lived process), rather than one CLI command. */

@@ -1,5 +1,4 @@
 import { z } from 'zod';
-import { DatabaseCheckpointObservationError } from './database-checkpoint.port.js';
 
 export const WORKER_RECOVERY_FAILURE_STAGES = ['worker-input', 'archive-open', 'source-open', 'recovery-reservation', 'database-backup', 'database-restore',
   'database-verification', 'object-copy', 'reference-verification', 'object-restore', 'restore-cleanup', 'recovery-completion', 'recovery-set'] as const;
@@ -33,11 +32,6 @@ export function recoveryFailure(stage: RecoveryDiagnostic['stage'], category: Re
   error?: unknown, task?: RecoveryDiagnostic['task'], message?: string): RecoveryDiagnosticError {
   let diagnostic: RecoveryDiagnostic = { stage, category };
   if (error instanceof RecoveryDiagnosticError) diagnostic = recoveryDiagnosticSchema.parse(error.diagnostic);
-  else if (error instanceof DatabaseCheckpointObservationError) {
-    const categories = { authorization: 'authorization', schema: 'schema', rate_limit: 'rate-limit', provider: 'provider',
-      invalid_response: 'invalid-response', unknown: 'unknown' } as const;
-    diagnostic = { stage, category: categories[error.category], ...(error.httpStatus === undefined ? {} : { httpStatus: error.httpStatus }) };
-  }
   if (task) diagnostic = { ...diagnostic, task: { ...diagnostic.task, ...task } };
   return new RecoveryDiagnosticError(diagnostic, message);
 }

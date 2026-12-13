@@ -1,4 +1,4 @@
-import { commandEnvironment } from '../application/command-environment.js';
+import { commandEnvironment, infrastructurePlanCall } from '../application/command-environment.js';
 import { isEngineManaged, releaseEngineServices } from '../application/infrastructure-engine.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
@@ -25,7 +25,7 @@ import {
 import { projectField, envField, confirmField } from './schemas.js';
 import { rollbackEngineRelease } from '../application/engine-rollback.js';
 import { rollbackStatelessRelease } from '../application/stateless-rollback.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, continueWith, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
 import { resolveReviewedBranchDeployTargets } from '../domain/services/managed-ci-targets.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
@@ -104,12 +104,20 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
       next: ['hv_runs'],
     });
   }
+  const staleAppliedContract = mode === 'redeploy'
+    && 'appliedContractStale' in result
+    && result.appliedContractStale === true;
+  const warnings = mode === 'rollback'
+    ? [note]
+    : staleAppliedContract
+      ? [`This restart uses the already-running release and does not update ${result.environment}'s applied deployment contract. Normal deployments will remain blocked at the safety gate until you run hv_plan and hv_apply for ${result.environment}.`]
+      : undefined;
   return commandSuccess(
     { ...payload, note },
     {
       hint: `${label} was dispatched but is not yet proven. Inspect the managed workflow with hv_ci_status; after success, verify the public endpoint with hv_health.`,
-      ...(mode === 'rollback' && { warnings: [note] }),
-      next: ['hv_ci_status'],
+      ...(warnings ? { warnings } : {}),
+      next: staleAppliedContract ? ['hv_ci_status', 'hv_plan'] : ['hv_ci_status'],
       agentInstruction: {
         action: 'stop_and_report',
         message: `Stop here. Report the exact ${mode === 'redeploy' ? 'redeployed' : 'rollback'} SHA and pending workflow, then inspect it only through hv_ci_status before running hv_health after success.`,
@@ -177,7 +185,8 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           return commandError('VALIDATION', 'redeployCurrent redeploys the whole running release unchanged; it takes no services or deploy inputs.', { hint: 'Save settings first through hv_spec or hv_plan secretRefs and hv_apply, then call hv_deploy with only redeployCurrent=true.' });
         }
         if (isEngineManaged(envSpec)) {
-          return commandError('VALIDATION', 'This environment applies saved settings through hv_plan and hv_apply, which restart services on the image already running. No redeploy is needed.', { next: ['hv_plan', 'hv_apply'] });
+          return commandError('VALIDATION', 'This environment applies saved settings through hv_plan and hv_apply, which restart services on the image already running. No redeploy is needed.',
+            continueWith(infrastructurePlanCall(project.name, specResult.spec, envName)));
         }
         return rollbackResponse(await executeRollback({ project, environment, redeployCurrent: true }), project, 'redeploy');
       }
@@ -190,10 +199,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
         const sourceDirectory = localRepositoryFor(project, specResult.source);
         const released = await releaseEngineServices(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName, ...(services?.length ? { services } : {}), ...(sourceDirectory ? { sourceDirectory } : {}) });
         if ('blocked' in released) {
-          return commandError('VALIDATION', released.blocked, {
-            next: ['hv_plan'],
-            agentInstruction: { action: 'stop_and_report', message: 'Report the blocker. Releases never create infrastructure.' },
-          });
+          return commandError('VALIDATION', released.blocked, { next: ['hv_plan'] });
         }
         const jobLogs = released.results.find((result) => result.kind === 'release-command')?.logs;
         const logHint = jobLogs && `Read the release command output with hv_logs source="release-command" project=${JSON.stringify(jobLogs.arguments.project)} env=${JSON.stringify(jobLogs.arguments.env)} execution=${JSON.stringify(jobLogs.arguments.execution)}.`;
@@ -293,7 +299,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
         });
       }
       if (outcome.kind === 'blocked') {
-        const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+        const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, nextCall: outcome.nextCall,
           connectionAfter: 'Then re-run hv_deploy.', connectionNext: ['hv_connections', 'hv_deploy'] });
         return commandError(recovery.code, recovery.message, recovery);
       }
@@ -382,6 +388,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
     wrapCommandHandler(async ({ project: projectRef, env, toRunId, toSha, services, confirm, action, sourceWorkflowRunId, sourceArtifactId }) => {
       if (toRunId && toSha) {
         throw new HvError('VALIDATION', 'Pass either toRunId or toSha, not both.', {
+          agentInstruction: CORRECT_CALL,
           hint: 'Use toSha for an app release or toRunId for an enrolled manual stateless web service.',
         });
       }

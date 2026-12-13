@@ -8,13 +8,18 @@ import {
   getGitHubAdapter,
 } from '../domain/services/github-ops.service.js';
 import {
+  checkManagedCiAppliedContractBeforeTrigger,
+  type ManagedCiAppliedContractMismatch,
+} from '../domain/services/ci-deploy.service.js';
+import {
   connectionSetupOptions,
 } from '../domain/services/connection-guidance.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField } from './schemas.js';
-import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
+import { appliedContractMismatchResolutions } from '../application/resolutions.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
@@ -23,7 +28,6 @@ import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 import type { CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
-import { pendingCredentialUpdate } from '../domain/services/credential-lifecycle.service.js';
 
 type ConnectedGitHubAdapter = Extract<
   ReturnType<typeof getGitHubAdapter>,
@@ -299,6 +303,28 @@ function ciStatusOptionWarnings(
     logLines: usesLogs ? undefined : options.logLines,
     branch: usesBranch ? undefined : options.branch,
   });
+}
+
+function throwOnAppliedContractMismatch(
+  mismatch: ManagedCiAppliedContractMismatch | null,
+  projectName?: string
+): void {
+  if (!mismatch) return;
+  const appliedLabel = mismatch.appliedHash ? mismatch.appliedHash.slice(0, 12) : 'missing';
+  const desiredLabel = mismatch.desiredHash.slice(0, 12);
+  throw new HvError(
+    'VALIDATION',
+    `Deployment blocked before dispatch for "${mismatch.environment}": the applied deployment contract in GitHub Actions (${appliedLabel}) does not match .hypervibe/spec.json at ${mismatch.targetRef} (${desiredLabel}).`,
+    {
+      details: mismatch,
+      hint: `Run hv_plan and hv_apply for ${mismatch.environment} to reconcile the environment and update the applied deployment contract, then retry hv_ci_trigger.`,
+      next: ['hv_plan', 'hv_apply', 'hv_ci_trigger'],
+      resolutions: appliedContractMismatchResolutions(mismatch.environment, {
+        project: projectName,
+        includeRollbackOption: true,
+      }),
+    }
+  );
 }
 
 export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContext): void {
@@ -581,8 +607,6 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
     },
     wrapCommandHandler(async ({ project: projectRef, repo: repoOverride, definition, workflow, ref, sha, inputs }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
-      const pending = pendingCredentialUpdate(project.id);
-      if (pending) throw new HvError('VALIDATION', `Credential synchronization is incomplete. Resume hv_apply planId="${pending}" before dispatching deployment.`);
       if (definition && workflow && definition !== workflow) {
         throw new HvError('VALIDATION', 'definition and workflow select different CI definitions.', {
           details: { definition, workflow },
@@ -590,7 +614,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const selectedDefinition = definition ?? workflow;
-      if (!selectedDefinition) throw new HvError('VALIDATION', 'definition is required.');
+      if (!selectedDefinition) throw new HvError('VALIDATION', 'definition is required.', { agentInstruction: CORRECT_CALL });
       const spec = new SpecStore().get(project)?.spec;
       const canonical = await canonicalCiContextOrNull(ctx, project, spec ?? null, repoOverride);
       // GitHub also accepts a workflow's numeric ID. Resolve it to the same managed path used by named dispatch.
@@ -607,6 +631,22 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         const preparedInputs = spec && lifecycle?.prepareCredentialRollout
           ? await lifecycle.prepareCredentialRollout({ project, spec, definition: selectedDefinition, ref: selectedRef, inputs })
           : inputs;
+        if (spec && canonical.ciProvider === 'github-actions') {
+          const [ghOwner, ghRepo] = canonical.repository.canonicalScope.split('/');
+          const ghAdapter = ghOwner && ghRepo ? getGitHubAdapter(canonical.repository.canonicalScope) : null;
+          if (ghAdapter && !('error' in ghAdapter)) {
+            throwOnAppliedContractMismatch(await checkManagedCiAppliedContractBeforeTrigger({
+              adapter: ghAdapter.adapter,
+              owner: ghOwner!,
+              repo: ghRepo!,
+              spec,
+              definition: selectedDefinition,
+              ref: selectedRef,
+              targetCommit: source?.commit ?? sha,
+              inputs: preparedInputs,
+            }), project.name);
+          }
+        }
         const run = await canonical.ci.dispatch(canonical.repository, {
           definition: selectedDefinition,
           ref: selectedRef,
@@ -654,6 +694,18 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         });
       }
       const preparedInputs = spec ? await devOpsProviderRegistry.ciProvider('github-actions')?.lifecycle.prepareCredentialRollout?.({ project, spec, definition: selectedDefinition, ref: selectedRef, inputs }) ?? inputs : inputs;
+      if (spec) {
+        throwOnAppliedContractMismatch(await checkManagedCiAppliedContractBeforeTrigger({
+          adapter,
+          owner,
+          repo,
+          spec,
+          definition: selectedDefinition,
+          ref: selectedRef,
+          targetCommit: source?.commit,
+          inputs: preparedInputs,
+        }), project.name);
+      }
       await adapter.triggerWorkflow(owner, repo, selectedDefinition, selectedRef, preparedInputs);
       ctx.repos.audit.create({
         action: 'hv.ci_trigger',

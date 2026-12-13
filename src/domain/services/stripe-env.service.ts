@@ -695,7 +695,7 @@ function planStripeWebhookActions(params: {
           spec,
           endpointId: binding.endpointId,
           requiresConfirm: true,
-          blockedReason: 'Review an endpoint-bound stripe-webhook credential role and rotate its signing value through scope=credentials. Configuration drift does not authorize deleting an active endpoint.',
+          blockedReason: 'Update the drifted Stripe webhook signing secret directly with hv_secrets (or hv_plan scope="secrets") without deleting the active endpoint.',
         }));
         continue;
       }

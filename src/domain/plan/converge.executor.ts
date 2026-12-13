@@ -1,8 +1,10 @@
-import { recordRetiredSourceAction, recordRetiredSourceOperation } from '../services/gcp-database-location.js';
 import { sharedCloudSqlConnections } from '../spec/database-defaults.js';
-import { retirementAction, retirementLocks, retirementOperation, retirementReview, retiringMxReason } from './test-inbound-retirement.js';
-import { externalRouteMxReason, inboundCreateAction, testInboundDnsSource, testInboundReview } from './test-inbound-email.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
+import { SpecStore } from '../spec/spec.store.js';
 import { recaptchaAction } from './recaptcha.contract.js';
+import { turnstileAction } from './turnstile.contract.js';
+import { emailRoutingAction } from './email-routing.contract.js';
+import { domainRedirectAction } from './domain-redirects.contract.js';
 import { awsDomainResource } from '../services/aws-domain-resource.js';
 import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
@@ -10,15 +12,9 @@ import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../se
 import { productionSourceSchema } from '../../lib/production-source.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
-import { DATABASE_PASSWORD_OPERATIONS, isDatabasePasswordPlan } from './database-password-plan.contract.js';
-import { isDatabaseBootstrapAction } from './database-bootstrap.contract.js';
-import { DATABASE_FRESH_INITIALIZATION_OPERATION, isDatabaseInitializationAction } from './database-initialization.contract.js';
-import { isCredentialAction, CREDENTIAL_OPERATION } from './credential-plan.contract.js';
-import { databaseCredentialAliasesActionSchema, databaseCredentialAliasesMetadataSchema,
-  DATABASE_CREDENTIAL_ALIASES_OPERATION } from '../services/database-credential-aliases.service.js';
 import { isDeepStrictEqual } from 'node:util';
 import { API_POLICY_OPERATION } from '../services/api-policy.js';
-import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction, DATABASE_PROVISION_RECOVERY_OPERATION, DATABASE_PROVISION_CANDIDATE_OPERATION, isDatabaseProvisionRecoveryAction } from '../services/database-scope-binding.service.js';
+import { DATABASE_SCOPE_BIND_OPERATION, isDatabaseScopeBindingAction } from '../services/database-scope-binding.service.js';
 import { createHash } from 'crypto';
 import { z } from 'zod';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from '../spec/dns.schema.js';
@@ -34,8 +30,6 @@ import { migrationVersionActionSchema } from './migration-version.contract.js';
 import { requiresActionConfirmation, type PlanAction } from './plan.types.js';
 import { isManagedCiCredentialAction } from './plan-stage.js';
 import { isScopedSecretAction } from './scoped-secrets.js';
-import { managedBackupTargetSchema } from '../services/managed-backup-target.service.js';
-import { managedBackupFilePaths, parseBackupRetirementFiles } from '../services/backup-workflow.service.js';
 import { additionalGcpDomainDnsOwner } from '../services/domain-scope.js';
 
 /**
@@ -73,6 +67,9 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
   // A database made on the app's existing shared server is a create the person must see, yet it starts no new charge:
   // the server is the billable thing, and its own create is marked so. Only that exact step is exempt.
   const sharedStep = action.metadata?.operation === 'gcpSharedDatabase' ? String(action.metadata.step) : undefined;
+  if (action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'rotate') {
+    ctx.addIssue({ code: 'custom', message: 'Managed database password rotation was retired. Run hv_plan for a fresh review.' });
+  }
   const restrictDatabase = action.metadata?.operation === 'gcpDatabaseCredentialEnsure' && action.metadata.mode === 'restrict';
   if (restrictDatabase || action.id === 'database-access:postgres') {
     if (!restrictDatabase || action.id !== 'database-access:postgres' || action.type !== 'update' || action.requiresConfirm !== true
@@ -86,7 +83,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     // Confirmation follows what an action is shown as, and apply runs its step: the two must agree, so a saved plan
     // can never present a deletion as an update or a new server as free.
     const destroys = sharedStep === 'release' || sharedStep === 'remove-server';
-    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], rotate: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], switch: ['update'], 'confirm-moved': ['update'] };
+    const types: Record<string, string[]> = { server: ['create'], allocate: ['create', 'update'], connections: ['update'], retire: ['update'], release: ['destroy'], 'unprotect-server': ['update'], 'remove-server': ['destroy'], 'upgrade-server': ['update'], switch: ['update'], 'confirm-moved': ['update'] };
     // Confirmation is given by action id, so the id must name the step it runs.
     // A cap is only ever one the setup can ask for, and the step that changes it must say which.
     const cap = action.metadata?.connectionLimit;
@@ -94,6 +91,7 @@ const planActionSchema: z.ZodType<PlanAction> = z.object({
     const honest = capped && action.id === `shared-database:${sharedStep}` && action.resource.kind === 'database' && action.metadata?.engineSegment === undefined && (types[sharedStep] ?? []).includes(action.type)
       && (!destroys || (action.dataBearing === true && action.requiresConfirm === true))
       && (sharedStep !== 'unprotect-server' || action.requiresConfirm === true)
+      && (sharedStep !== 'upgrade-server' || (action.requiresConfirm === true && action.dataBearing === true))
       && (sharedStep !== 'allocate' || action.metadata?.host === undefined || action.requiresConfirm === true)
       && (action.metadata?.restoreProtection === undefined || (action.metadata.restoreProtection === true && sharedStep === 'allocate'
         && action.type === 'create' && action.metadata.host === undefined && action.requiresConfirm === true))
@@ -200,7 +198,7 @@ export function isManagedCiBindingRoot(action: PlanAction): boolean {
     && action.type !== 'destroy'
     && (
       (action.resource.kind === 'project' || action.resource.kind === 'environment')
-      || (action.resource.kind === 'service' && (action.type === 'create' || action.type === 'replace' || action.metadata?.workloadCreateRequired === true || ['serviceInstanceFinalize','serviceInstanceFinalizeRecovery'].includes(String(action.metadata?.operation))))
+      || (action.resource.kind === 'service' && (action.type === 'create' || action.type === 'replace' || action.metadata?.workloadCreateRequired === true))
     );
 }
 
@@ -219,46 +217,12 @@ export function isManagedCiBindingAction(action: PlanAction): boolean {
   );
 }
 
-/** Provision durable data identities only; never wire them into application workloads. */
-export function isBackupProvisioningAction(action: PlanAction): boolean {
-  if (action.type === 'noop') return true;
-  if (action.type === 'destroy' || action.type === 'replace') return false;
-  if (['project', 'environment'].includes(action.resource.kind)) {
-    return ['hosting.project.ensure', 'hosting.environment.ensure', 'local.environment.record']
-      .includes(resolvePlanActionAuthority(action)?.capability ?? '');
-  }
-  if (action.resource.kind === 'database') return action.type === 'create'
-    && resolvePlanActionAuthority(action)?.capability === 'database.provision';
-  return action.resource.kind === 'storage'
-    && ['storageEnsure', 'storageCreateRecoveryFinalize', 'storageCreateRecoveryClear'].includes(String(action.metadata?.operation))
-    && resolvePlanActionAuthority(action)?.capability === 'storage.mutate';
-}
-
-/** A reviewed repository proposal may publish the initial backup program before a point exists. */
-export function isBackupProgramPublicationAction(action: PlanAction): boolean {
-  const environment = action.metadata?.backupEnvironment;
-  if (typeof environment !== 'string' || !managedBackupTargetSchema.shape.environment.safeParse(environment).success) return false;
-  const files = action.metadata?.desiredFiles;
-  if (!Array.isArray(files)) return false;
-  if (files.some(file => !file || typeof file !== 'object' || typeof file.content !== 'string'
-    || typeof file.hash !== 'string' || file.hash !== createHash('sha256').update(file.content, 'utf8').digest('hex'))) return false;
-  const paths = files.map(file => file && typeof file === 'object' ? (file as { path?: unknown }).path : undefined);
-  const expected = managedBackupFilePaths(environment);
-  if (paths.length !== 0 && (paths.length !== 2 || new Set(paths).size !== 2 || paths.some(path => !expected.includes(String(path))))) return false;
-  if (paths.length === 0 ? !parseBackupRetirementFiles(action.metadata?.retiredManagedFiles, environment)
-    : action.metadata?.retiredManagedFiles !== undefined) return false;
-  return action.type === 'update' && action.resource.kind === 'repo' && action.resource.provider === 'github'
-    && action.metadata?.operation === 'githubInfrastructurePullRequest'
-    && action.metadata?.backupWorkflowPublicationRequired === true && !action.metadata?.blockedReason
-    && action.verified && action.requiresConfirm === true && (files.length === 0 || action.billable === true)
-    && resolvePlanActionAuthority(action)?.capability === 'github.infrastructure.sync';
-}
-
 /** Runtime-validated document stored in runs.plan for type 'plan' runs. */
 const dnsPlanDescriptorSchema = z.object({
   version: z.literal(1), planId: z.string().min(1),
   segment: z.object({ id: z.string().min(1), engine: z.literal('opentofu'), planDigest: z.string().min(1),
-    configurationDigest: z.string().min(1), engineVersion: z.string().min(1), providerVersions: z.record(z.string(), z.string()) }).strict(),
+    configurationDigest: z.string().min(1), engineVersion: z.string().min(1), providerVersions: z.record(z.string(), z.string()),
+    projectStateDigest: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict(),
   state: z.object({ provider: z.string().regex(/^dns-(cloudflare|gcp|aws|azure)$/), projectId: z.string().min(1),
     environmentId: z.string().min(1), partition: z.literal('environment') }).strict(),
   zone: z.object({ provider: z.enum(['cloudflare', 'gcp', 'aws', 'azure']), zoneId: z.string().min(1), zoneName: z.string().min(1),
@@ -266,6 +230,13 @@ const dnsPlanDescriptorSchema = z.object({
   owner: z.string().min(1), domain: z.string().min(1), connectionId: z.string().min(1), connectionScope: z.string().optional(),
   zoneFingerprint: z.string().min(1), payloadEncrypted: z.string().min(1),
 }).strict();
+
+const dnsPlanEntrySchema = z.object({
+  descriptor: dnsPlanDescriptorSchema,
+  source: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+export type DnsPlanEntry = z.infer<typeof dnsPlanEntrySchema>;
 
 export const planRunDocumentSchema = z.object({
   productionSource: productionSourceSchema.nullish(),
@@ -275,26 +246,21 @@ export const planRunDocumentSchema = z.object({
     'full',
     'repository',
     'secrets',
-    'credentials',
     'api-policy',
     'retained-cleanup',
     'pause-autodeploy',
     'managed-ci-bindings',
     'hosting-bindings',
     'service-volumes',
-    'database-checkpoint',
-    'database-credential-aliases',
     'database-bindings',
-    'database-initialization',
-    'database-bootstrap',
     'migration-source-version',
     'spend',
     'recaptcha',
     'recaptcha-install',
-    'backup-policy',
-    'backup-provisioning',
-    'backup-readiness',
-    'backup-program-publication',
+    'turnstile',
+    'turnstile-install',
+    'email-routing',
+    'domain-redirects',
     'bucket-backups',
     'managed-ci-publication',
     'managed-ci-credentials',
@@ -302,17 +268,15 @@ export const planRunDocumentSchema = z.object({
     'infrastructure-engine',
     'project-engine-state',
     'domain-handoff',
-    'test-inbound-email',
-    'test-inbound-retirement',
     'dns-engine',
     'domain-adoption',
     'domain-registration',
   ]).optional(),
   environmentName: z.string().min(1),
-  dns: z.object({ descriptor: dnsPlanDescriptorSchema, source: z.record(z.string(), z.unknown()).optional() }).strict().optional(),
-  databaseCredentialAliasesReady: z.boolean().optional(),
-  databaseBootstrapReady: z.boolean().optional(),
-  databaseCredentialAliasesVerification: databaseCredentialAliasesMetadataSchema.optional(),
+  dns: z.union([
+    dnsPlanEntrySchema,
+    z.object({ entries: z.array(dnsPlanEntrySchema).min(2) }).strict(),
+  ]).optional(),
   specRevision: z.number().int().nonnegative(),
   /** Immutable application revision reviewed with this deployment plan. */
   sourceCommitSha: z.string().regex(/^[0-9a-f]{40}$/).optional(),
@@ -322,6 +286,12 @@ export const planRunDocumentSchema = z.object({
   actions: z.array(planActionSchema),
   unmanaged: z.array(z.object({ kind: z.string(), name: z.string(), detail: z.string().optional() })).optional(),
   warnings: z.array(z.string()).optional(),
+  dnsBlockers: z.array(z.object({
+    category: z.literal('prerequisite'),
+    provider: z.string().min(1),
+    reason: z.string().min(1),
+    actionIds: z.array(z.string().min(1)).optional(),
+  }).strict()).optional(),
   inputRequired: z.array(z.object({ key: z.string(), principal: z.string(), reason: z.string() })).optional(),
   overrides: z.object({
     services: z.array(z.string()).optional(),
@@ -330,9 +300,6 @@ export const planRunDocumentSchema = z.object({
     envFileVarsEncrypted: z.string().optional(),
     envVarKeys: z.array(z.string()).optional(),
     envVarsEncrypted: z.string().optional(),
-    databaseCredentialAliasesEncrypted: z.string().min(1).optional(),
-    databaseInitializationEncrypted: z.string().min(1).optional(),
-    databaseBootstrapEncrypted: z.string().min(1).optional(),
     delegatedSecretKeys: z.array(z.string()).optional(),
     delegatedSecretVarsEncrypted: z.string().optional(),
     recaptchaRuntimePairEncrypted: z.string().min(1).optional(),
@@ -385,6 +352,52 @@ export const planRunDocumentSchema = z.object({
       ctx.addIssue({ code: 'custom', message: 'A reCAPTCHA plan requires one exact environment operation and its private review.' });
     }
     return;
+  }
+  if (document.scope === 'turnstile' || document.scope === 'turnstile-install') {
+    const action = turnstileAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'turnstileEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.turnstileEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || action.data.resource.name !== document.environmentName || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)
+      || (document.scope === 'turnstile-install') !== ['prepare', 'install'].includes(action.data.metadata.decision)) {
+      ctx.addIssue({ code: 'custom', message: 'A Turnstile plan requires one exact environment operation and its private review.' });
+    }
+    return;
+  }
+  if (document.scope === 'email-routing') {
+    const action = emailRoutingAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'emailRoutingEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.emailRoutingEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)) {
+      ctx.addIssue({ code: 'custom', message: 'An Email Routing plan requires one exact domain operation and its private review.' });
+    }
+    return;
+  }
+  if (document.scope === 'domain-redirects') {
+    const action = domainRedirectAction.safeParse(document.actions[0]);
+    const fields = ['kind', 'productionSource', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'reviewConfirmActions', 'domainRedirectsEncrypted'];
+    if (!action.success || document.actions.length !== 1 || typeof document.domainRedirectsEncrypted !== 'string'
+      || document.observedFingerprint !== null || Object.keys(document).some(key => !fields.includes(key))
+      || !Array.isArray(document.reviewConfirmActions)
+      || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
+        document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)) {
+      ctx.addIssue({ code: 'custom', message: 'A Cloudflare hostname redirect plan requires one exact domain operation and its private review.' });
+    }
+    return;
+  }
+  if (document.actions.some(action => action.id.startsWith('domain-redirects:') || action.metadata?.operation === 'cloudflareDomainRedirects') || document.domainRedirectsEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped domain-redirects plan can manage Cloudflare hostname redirects.' });
+  }
+  if (document.actions.some(action => action.id.startsWith('email-routing:') || action.metadata?.operation === 'cloudflareEmailRouting') || document.emailRoutingEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped Email Routing plan can manage Cloudflare Email Routing.' });
+  }
+  if (document.actions.some(action => action.id.startsWith('turnstile:') || action.metadata?.operation === 'cloudflareTurnstile') || document.turnstileEncrypted !== undefined) {
+    ctx.addIssue({ code: 'custom', message: 'Only a scoped Turnstile plan can manage a Cloudflare widget.' });
   }
   if (document.actions.some(action => action.id.startsWith('recaptcha:') || action.metadata?.operation === 'googleRecaptcha') || document.recaptchaEncrypted !== undefined) {
     ctx.addIssue({ code: 'custom', message: 'Only a scoped reCAPTCHA plan can manage a Google website key.' });
@@ -451,87 +464,106 @@ export const planRunDocumentSchema = z.object({
     return;
   }
   if (document.scope === 'dns-engine') {
-    const descriptor = document.dns?.descriptor;
-    const handoff = document.dns?.source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(document.dns.source.review) : undefined;
-    // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
-    const releasing = ['release','direct','restore-worker'].includes(String(document.dns?.source?.stage));
-    const handoffLocks = handoff?.success && descriptor?.domain === handoff.data.hostname
-      && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
-      && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
-      && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
-        : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
-          && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
-    const inbox = document.dns?.source?.kind === 'test-inbound-email' ? testInboundDnsSource.safeParse(document.dns.source) : undefined;
-    const mx = document.actions[0];
-    const mxSegment = mx && engineSegmentOf(mx);
-    const recovery = document.dns?.source?.recoverId;
-    const retiring = document.dns?.source?.kind === 'test-inbound-retirement';
-    if (retiring) {
-      const review = retirementReview.safeParse(document.dns?.source?.review).data;
-      const old = review?.original.review;
-      const reconcile = document.dns?.source?.reconcile;
-      if (!review || !old || descriptor?.owner !== 'test-inbound-email' || descriptor.domain !== old.hostname || !isDeepStrictEqual(descriptor.zone, old.zone)
-        || descriptor.connectionId !== old.dnsId || descriptor.state.projectId !== old.projectId || descriptor.state.environmentId !== old.targetId + '-test-inbound-email'
-        || document.environmentName !== old.environment || !isDeepStrictEqual(document.lockEnvironmentIds, retirementLocks(review))
-        || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.kind !== 'domain' || mx.resource.provider !== 'dns-cloudflare'
-        || mx.reason !== retiringMxReason(review, reconcile === true)
-        || (reconcile === true ? mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment
-          : reconcile !== false || mx.id !== 'dns:' + review.address || mx.type !== 'destroy' || mx.metadata?.operation !== 'dnsEngine'
-            || !isDeepStrictEqual(mxSegment?.addresses, [review.address]) || mx.resource.name !== old.hostname + '. MX')) {
-        ctx.addIssue({ code: 'custom', message: 'MX retirement requires exactly the reviewed isolated native record and replacement.' });
+    const entries = dnsPlanEntries(document.dns);
+    if (!entries.length || document.overrides || document.inputRequired?.length || document.sourceCommitSha || document.integrationFingerprints) {
+      ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+      return;
+    }
+    if (entries.length === 1) {
+      const { descriptor, source } = entries[0]!;
+      const handoff = source?.kind === 'domain-handoff' ? handoffReviewSchema.safeParse(source.review) : undefined;
+      // Stopping the forwarding removes the record from the state the target received, so the plan belongs to the target alone.
+      const releasing = ['release','direct','restore-worker'].includes(String(source?.stage));
+      const handoffLocks = handoff?.success && descriptor.domain === handoff.data.hostname
+        && descriptor.state.environmentId === handoff.data.sourceId && descriptor.state.projectId === handoff.data.projectId
+        && isDeepStrictEqual(descriptor.zone, handoff.data.zone)
+        && (releasing ? descriptor.owner === 'edge-domain' && document.environmentName === handoff.data.targetEnvironment && !document.lockEnvironmentIds?.length
+          : descriptor.owner === 'hosting-domain' && document.environmentName === handoff.data.sourceEnvironment
+            && isDeepStrictEqual(document.lockEnvironmentIds, [handoff.data.targetId]));
+      const reconciliation = document.actions.length === 1
+        && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
+        && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
+        && !engineSegmentOf(document.actions[0]) && document.actions[0]?.resource.kind === 'domain'
+        && document.actions[0]?.resource.name === descriptor.domain
+        && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
+      if ((handoff ? !handoffLocks : document.lockEnvironmentIds?.length)
+        || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
+        || descriptor.state.partition !== 'environment'
+        || !reconciliation && document.actions.some(action => {
+          if (action.resource.kind !== 'domain' || action.resource.provider !== `dns-${descriptor.zone.provider}`) return true;
+          if (action.type === 'noop') return Boolean(action.metadata?.engineSegment);
+          const member = engineSegmentOf(action);
+          if (!member) return true;
+          const { addresses: _addresses, ...reviewed } = member;
+          return !isDeepStrictEqual(reviewed, descriptor.segment);
+        })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
+      return;
+    }
+    const planIds = new Set<string>();
+    const segmentIds = new Set<string>();
+    const states = new Set<string>();
+    const owners = new Set<string>();
+    const domains = new Set<string>();
+    const providers = new Set<string>();
+    const bySegment = new Map<string, number>();
+    const byReconcile = new Map<string, number>();
+    let invalid = Boolean(document.lockEnvironmentIds?.length)
+      || new Set(document.actions.map(action => action.id)).size !== document.actions.length;
+    for (const [index, entry] of entries.entries()) {
+      const { descriptor, source } = entry;
+      const provider = `dns-${descriptor.zone.provider}`;
+      const stateKey = `${descriptor.state.provider}:${descriptor.state.projectId}:${descriptor.state.environmentId}`;
+      const domainKey = descriptor.domain.toLowerCase().replace(/\.$/, '');
+      if (source?.kind === 'domain-handoff' || descriptor.state.provider !== provider || descriptor.state.partition !== 'environment'
+        || planIds.has(descriptor.planId) || segmentIds.has(descriptor.segment.id) || states.has(stateKey)
+        || owners.has(descriptor.owner) || domains.has(domainKey)) {
+        invalid = true;
+        break;
+      }
+      planIds.add(descriptor.planId);
+      segmentIds.add(descriptor.segment.id);
+      states.add(stateKey);
+      owners.add(descriptor.owner);
+      domains.add(domainKey);
+      providers.add(provider);
+      bySegment.set(descriptor.segment.id, index);
+      byReconcile.set(`dns-reconcile:${descriptor.owner}`, index);
+    }
+    const matched = new Set<number>();
+    const reconciled = new Set<number>();
+    const segmented = new Set<number>();
+    if (!invalid) {
+      for (const action of document.actions) {
+        if (action.resource.kind !== 'domain') { invalid = true; break; }
+        if (action.type === 'noop') {
+          if (action.metadata?.engineSegment || !providers.has(action.resource.provider)) { invalid = true; break; }
+          continue;
+        }
+        if (action.metadata?.operation === 'dnsOwnershipReconcile') {
+          const index = byReconcile.get(action.id);
+          const entry = index === undefined ? undefined : entries[index];
+          if (!entry || action.type !== 'update' || action.verified !== true || engineSegmentOf(action)
+            || action.resource.name !== entry.descriptor.domain || action.resource.provider !== `dns-${entry.descriptor.zone.provider}`
+            || reconciled.has(index!) || segmented.has(index!)) { invalid = true; break; }
+          reconciled.add(index!);
+          matched.add(index!);
+          continue;
+        }
+        const member = engineSegmentOf(action);
+        const index = member ? bySegment.get(member.id) : undefined;
+        const entry = index === undefined ? undefined : entries[index];
+        if (!member || !entry || action.resource.provider !== `dns-${entry.descriptor.zone.provider}` || reconciled.has(index!)) {
+          invalid = true;
+          break;
+        }
+        const { addresses: _addresses, ...reviewed } = member;
+        if (!isDeepStrictEqual(reviewed, entry.descriptor.segment)) { invalid = true; break; }
+        segmented.add(index!);
+        matched.add(index!);
       }
     }
-    if ((!retiring && descriptor?.owner === 'test-inbound-email' || inbox) && (!inbox?.success || descriptor?.owner !== 'test-inbound-email'
-      || descriptor.domain !== inbox.data.review.hostname || !isDeepStrictEqual(descriptor.zone, inbox.data.review.zone)
-      || descriptor.state.environmentId !== inbox.data.review.targetId + '-test-inbound-email' || descriptor.state.projectId !== inbox.data.review.projectId
-      || document.environmentName !== inbox.data.review.environment || descriptor.connectionId !== inbox.data.review.dnsId
-      || document.actions.length !== 1 || !mx?.verified || mx.requiresConfirm !== true || mx.resource.provider !== 'dns-cloudflare' || mx.resource.kind !== 'domain'
-      || inbox.data.routeProvenance === 'externally_observed' && mx.reason !== externalRouteMxReason(inbox.data.review, recovery !== undefined)
-      || !isDeepStrictEqual(document.lockEnvironmentIds, [inbox.data.review.sourceId])
-      || (recovery === undefined ? mx.type !== 'create' || mx.metadata?.operation !== 'dnsEngine' || !mxSegment || mxSegment.addresses.length !== 1
-        || mx.id !== 'dns:' + mxSegment.addresses[0] || !/^cloudflare_dns_record\.record_[a-f0-9]+$/.test(mxSegment.addresses[0]!)
-        || mx.resource.name !== inbox.data.review.hostname + '. MX'
-        : typeof recovery !== 'string' || mx.id !== 'dns-reconcile:test-inbound-email' || mx.type !== 'update' || mx.metadata?.operation !== 'dnsOwnershipReconcile' || mxSegment))) {
-      ctx.addIssue({ code: 'custom', message: 'A dedicated test inbox requires its exact confirmed MX creation or local recovery, and both environment identities.' });
-    }
-    const reconciliation = descriptor && document.actions.length === 1
-      && document.actions[0]?.type === 'update' && document.actions[0]?.verified === true
-      && document.actions[0]?.metadata?.operation === 'dnsOwnershipReconcile'
-      && !engineSegmentOf(document.actions[0]) && document.actions[0]?.resource.kind === 'domain'
-      && document.actions[0]?.resource.name === descriptor.domain
-      && document.actions[0]?.resource.provider === `dns-${descriptor.zone.provider}`;
-    if (!descriptor || document.overrides || document.inputRequired?.length || document.sourceCommitSha
-      || document.integrationFingerprints || (handoff ? !handoffLocks : !inbox && !retiring && document.lockEnvironmentIds?.length)
-      || descriptor.state.provider !== `dns-${descriptor.zone.provider}`
-      || descriptor.state.partition !== 'environment'
-      || !reconciliation && document.actions.some(action => {
-        if (action.resource.kind !== 'domain' || action.resource.provider !== `dns-${descriptor.zone.provider}`) return true;
-        if (action.type === 'noop') return Boolean(action.metadata?.engineSegment);
-        const member = engineSegmentOf(action);
-        if (!member) return true;
-        const { addresses: _addresses, ...reviewed } = member;
-        return !isDeepStrictEqual(reviewed, descriptor.segment);
-      })) ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
-    return;
-  }
-  if (document.scope === 'test-inbound-retirement' || document.actions.some(action => action.metadata?.operation === 'testInboundRetire')) {
-    const action = document.actions[0];
-    const review = retirementReview.safeParse(action?.metadata?.review).data;
-    const step = retirementOperation.safeParse(action?.metadata?.step).data;
-    if (document.scope !== 'test-inbound-retirement' || !review || !step || !isDeepStrictEqual(document.actions, [retirementAction(review, step)])
-      || document.environmentName !== review.original.review.environment || !isDeepStrictEqual(document.lockEnvironmentIds, retirementLocks(review))
-      || document.engine || document.dns || document.overrides || document.inputRequired?.length || document.observedFingerprint !== null) {
-      ctx.addIssue({ code: 'custom', message: 'Test receiver retirement must contain one exact separately approved step.' });
-    }
-    return;
-  }
-  if (document.scope === 'test-inbound-email' || document.actions.some(action => action.metadata?.operation === 'testInboundCreate')) {
-    const review = testInboundReview.safeParse(document.actions[0]?.metadata?.review);
-    if (document.scope !== 'test-inbound-email' || !review.success ||
-      !isDeepStrictEqual(document.actions, [inboundCreateAction(review.data)]) || document.environmentName !== review.data.environment
-      || !isDeepStrictEqual(document.lockEnvironmentIds, [review.data.sourceId]) || document.engine || document.dns
-      || document.overrides || document.inputRequired?.length) {
-      ctx.addIssue({ code: 'custom', message: 'A test inbox must contain one confirmed creation for the reviewed hostname, destination and domain owner.' });
+    if (invalid || matched.size !== entries.length) {
+      ctx.addIssue({ code: 'custom', message: 'DNS plans contain only the exact saved DNS engine segment and its source identity.' });
     }
     return;
   }
@@ -554,10 +586,10 @@ export const planRunDocumentSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A domain handoff requires its own plan.' });
   }
   if (document.dns) ctx.addIssue({ code: 'custom', message: 'A DNS descriptor requires its isolated DNS engine stage.' });
-  const engineOperations = [recordRetiredSourceOperation, 'gcpDatabaseHostRestoreRehearsal', 'gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
+  const engineOperations = ['gcpDatabaseHostAccess', 'gcpRuntimeObserverSetup', 'gcpSecretManagerEnsure', 'gcpSecretManagerDelete', 'engineImageRelease', 'gcpDatabaseHostLogins', 'gcpDatabaseHostForget', 'gcpDatabaseCredentialEnsure', 'gcpRetainDatabaseAliasImports', 'engineRetainDatabaseAliasImports',
     'gcpDomainVerify', 'gcpDomainDns', 'gcpHttpsForget', 'gcpDomainReady', 'gcpDomainDnsRemove', 'gcpDomainForget', 'gcpCacheCredentialEnsure', 'gcpStorageS3KeyEnsure', 'gcpWorkerWakeGrant',
     'awsParameterEnsure', 'awsDatabaseLoginEnsure', 'awsBucketEmpty', 'awsTeardownCleanup', 'awsSnapshotDelete', 'awsImageBuild', 'awsDatabaseDrop', 'awsDomainForget',
-    'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
+    'azureSecretEnsure', 'azureDatabaseLoginEnsure', 'azureImageBuild', 'azureStorageEmpty', 'azureDatabaseDrop', 'azureTeardownCleanup', 'azureFailedAppEnvironment', 'azureScheduledTeardown', 'azureDomainForget', 'gcpStorageEmpty', 'gcpTeardownCleanup', 'gcpSharedDatabase'];
   const management = (document.engine as { projectManagement?: unknown } | undefined)?.projectManagement;
   if (document.scope === 'project-engine-state') {
     const review = projectStateReviewSchema.safeParse(management).data;
@@ -579,27 +611,6 @@ export const planRunDocumentSchema = z.object({
     const host = (engine as { databaseHost?: { identity?: { id?: string } } } | undefined)?.databaseHost;
     const hostLock = host === undefined ? !document.lockEnvironmentIds?.length : typeof host?.identity?.id === 'string'
       && isDeepStrictEqual(document.lockEnvironmentIds, [host.identity.id]);
-    const restore = document.actions.find(a => a.metadata?.operation === 'gcpDatabaseHostRestoreRehearsal' || a.id === 'database-host:rehearse-restore');
-    if (restore || (engine as { hostRestoreRehearsal?: unknown })?.hostRestoreRehearsal) {
-      if (!restore || !(engine as { hostRestoreRehearsal?: unknown }).hostRestoreRehearsal || document.actions.length !== 1
-        || !restore.verified || !restore.billable || !restore.requiresConfirm || restore.type !== 'create' || restore.id !== 'database-host:rehearse-restore'
-        || restore.metadata?.operation !== 'gcpDatabaseHostRestoreRehearsal' || restore.metadata.gcpProjectId !== (engine as { gcpProjectId?: string })?.gcpProjectId
-        || restore.resource.kind !== 'database' || restore.resource.provider !== 'gcp' || restore.resource.name !== 'restore-rehearsal'
-        || engineSegmentOf(restore) || host || document.lockEnvironmentIds?.length || restore.dependsOn?.length) {
-        ctx.addIssue({ code: 'custom', message: 'A disposable database restore requires its exact, separately confirmed staging job.' });
-      }
-    }
-    const recovered = (engine as { retiredHostSource?: { sourcePlan?: string; host?: { id?: string } } })?.retiredHostSource;
-    const recording = document.actions.find(a => a.id === recordRetiredSourceAction || a.metadata?.operation === recordRetiredSourceOperation);
-    if (recovered || recording) {
-      if (!recovered || !z.uuid().safeParse(recovered.sourcePlan).success || !z.uuid().safeParse(recovered.host?.id).success
-        || !isDeepStrictEqual(host?.identity, recovered.host) || !isDeepStrictEqual(document.lockEnvironmentIds, [recovered.host?.id]) || !recording || document.actions.length !== 1
-        || recording.id !== recordRetiredSourceAction || recording.metadata?.operation !== recordRetiredSourceOperation
-        || recording.type !== 'update' || !recording.verified || recording.resource.provider !== 'gcp' || recording.resource.kind !== 'environment'
-        || recording.resource.name !== document.environmentName || engineSegmentOf(recording)) {
-        ctx.addIssue({ code: 'custom', message: 'Recording a completed source removal requires its isolated host-locked recovery plan.' });
-      }
-    }
     const hostStage = document.actions.find(action => ['gcpDatabaseHostLogins', 'gcpDatabaseHostForget'].includes(String(action.metadata?.operation)));
     if (hostStage && (!host || document.actions.length !== 1 || !hostStage.verified || hostStage.resource.provider !== 'gcp'
       || hostStage.resource.kind !== 'environment' || engineSegmentOf(hostStage)
@@ -644,61 +655,6 @@ export const planRunDocumentSchema = z.object({
   if (document.actions.some((action) => engineSegmentOf(action) || engineOperations.includes(String(action.metadata?.operation)))) {
     ctx.addIssue({ code: 'custom', message: 'Infrastructure-engine actions require their isolated stage.' });
   }
-  if (document.scope === 'database-bootstrap') {
-    if (document.actions.length > 1 || document.actions.some(action => !isDatabaseBootstrapAction(action))
-      || (document.actions.length === 1) !== (document.databaseBootstrapReady === true)
-      || (document.actions.length === 1) !== Boolean(document.overrides?.databaseBootstrapEncrypted)
-      || document.overrides && Object.keys(document.overrides).some(key => key !== 'databaseBootstrapEncrypted')
-      || document.observedFingerprint !== null || document.integrationFingerprints || document.sourceCommitSha
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Database bootstrap requires one exact confirmed action and encrypted private evidence, without rollout inputs.' });
-    }
-    return;
-  }
-  if (document.databaseBootstrapReady !== undefined || document.overrides?.databaseBootstrapEncrypted || document.actions.some(action =>
-    ['databaseBootstrapAuthenticate', 'databaseBootstrapMigrate'].includes(String(action.metadata?.operation)))) {
-    ctx.addIssue({ code: 'custom', message: 'Database bootstrap requires its isolated stage.' });
-  }
-  if (document.scope === 'database-initialization') {
-    if (document.actions.length > 1 || document.actions.some(action => !isDatabaseInitializationAction(action))
-      || (document.actions.length === 1) !== Boolean(document.overrides?.databaseInitializationEncrypted)
-      || document.overrides && Object.keys(document.overrides).some(key => key !== 'databaseInitializationEncrypted')
-      || document.observedFingerprint !== null || document.integrationFingerprints || document.sourceCommitSha
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Database initialization requires one exact confirmed action and encrypted private evidence, without rollout inputs.' });
-    }
-    return;
-  }
-  if (document.overrides?.databaseInitializationEncrypted
-    || document.actions.some(action => action.metadata?.operation === DATABASE_FRESH_INITIALIZATION_OPERATION)) {
-    ctx.addIssue({ code: 'custom', message: 'Fresh database initialization requires its isolated stage.' });
-  }
-  if (document.scope === 'credentials') {
-    if (!document.actions.length || (!isDatabasePasswordPlan(document.actions) && document.actions.some(a => !isCredentialAction(a)))
-      || new Set(document.actions.map(a => a.id)).size !== document.actions.length
-      || !document.overrides?.delegatedSecretVarsEncrypted
-      || Object.keys(document.overrides).some(k => k !== 'delegatedSecretVarsEncrypted')
-      || !document.lockEnvironmentIds?.length || document.observedFingerprint !== null
-      || document.sourceCommitSha || document.integrationFingerprints || document.inputRequired?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Credential plans contain only reviewed credential actions, exact environment locks and one encrypted replacement.' });
-    }
-  } else if (document.actions.some(a => a.metadata?.operation === CREDENTIAL_OPERATION || DATABASE_PASSWORD_OPERATIONS.includes(a.metadata?.operation as typeof DATABASE_PASSWORD_OPERATIONS[number]))) {
-    ctx.addIssue({ code: 'custom', message: 'Credential updates require their isolated scope.' });
-  }
-  if (document.scope === 'database-credential-aliases') {
-    const m = document.databaseCredentialAliasesVerification;
-    if (document.actions.length > 1 || document.actions.some(action => !databaseCredentialAliasesActionSchema.safeParse(action).success
-      || !isDeepStrictEqual(action.metadata, m)) || document.databaseCredentialAliasesReady === true
-        && (!m || !document.overrides?.databaseCredentialAliasesEncrypted || (m.changeNames.length > 0) !== (document.actions.length === 1))
-      || document.overrides && Object.keys(document.overrides).some(key => key !== 'databaseCredentialAliasesEncrypted')
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length || document.sourceCommitSha || document.integrationFingerprints
-      || document.observedFingerprint !== null) {
-      ctx.addIssue({ code: 'custom', message: 'Credential alias plans require one exact database action or verified noop and encrypted private evidence only.' });
-    }
-  } else if (document.databaseCredentialAliasesReady !== undefined || document.databaseCredentialAliasesVerification
-    || document.overrides?.databaseCredentialAliasesEncrypted || document.actions.some(action => action.metadata?.operation === DATABASE_CREDENTIAL_ALIASES_OPERATION)) {
-    ctx.addIssue({ code: 'custom', message: 'Credential alias repair requires its isolated scope.' });
-  }
   if (document.scope === 'secrets') {
     const keys = document.overrides?.delegatedSecretKeys ?? [];
     if (!keys.length || new Set(keys).size !== keys.length || document.actions.length !== keys.length
@@ -722,49 +678,14 @@ export const planRunDocumentSchema = z.object({
     return;
   }
   if (document.scope !== 'database-bindings' && document.actions.some(action =>
-    action.metadata?.operation === DATABASE_SCOPE_BIND_OPERATION || action.metadata?.operation === DATABASE_PROVISION_RECOVERY_OPERATION
-    || action.metadata?.operation === DATABASE_PROVISION_CANDIDATE_OPERATION)) {
+    action.metadata?.operation === DATABASE_SCOPE_BIND_OPERATION)) {
     ctx.addIssue({ code: 'custom', message: 'Database scope binding requires its isolated database-bindings stage.' });
   }
   if (document.scope === 'database-bindings') {
-    if (document.actions.length !== 1 || document.actions.some(action => !isDatabaseScopeBindingAction(action) && !isDatabaseProvisionRecoveryAction(action))
+    if (document.actions.length !== 1 || document.actions.some(action => !isDatabaseScopeBindingAction(action))
       || document.observedFingerprint !== null || document.overrides || document.integrationFingerprints
       || document.sourceCommitSha || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
       ctx.addIssue({ code: 'custom', message: 'Database binding plans contain only one confirmed local scope repair and no rollout inputs.' });
-    }
-    return;
-  }
-  if (document.scope !== 'backup-program-publication' && document.actions.some(action => action.metadata?.backupWorkflowPublicationRequired === true
-    || action.metadata?.backupEnvironment !== undefined)) {
-    ctx.addIssue({ code: 'custom', message: 'Backup program publication requires its isolated selected-environment stage.' });
-  }
-  if (document.scope === 'backup-program-publication') {
-    if (document.actions.length !== 1 || document.actions.some(action => !isBackupProgramPublicationAction(action)
-      || action.metadata?.backupEnvironment !== document.environmentName || action.dependsOn?.length)
-      || document.observedFingerprint !== null || document.overrides || document.integrationFingerprints
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Backup program publication contains only its confirmed reviewed repository proposal and no provider or rollout inputs.' });
-    }
-    return;
-  }
-  if (document.scope === 'backup-readiness' || document.scope === 'backup-provisioning') {
-    if ((document.scope === 'backup-readiness' ? document.actions.length !== 0
-      : !document.actions.some(action => action.type !== 'noop') || document.actions.some(action => !isBackupProvisioningAction(action)))
-      || document.scope === 'backup-readiness' && document.observedFingerprint !== null
-      || document.overrides || document.integrationFingerprints || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'Backup prerequisite plans may provision only reviewed durable data identities and may not carry rollout inputs.' });
-    }
-    return;
-  }
-  if (document.scope !== 'backup-policy' && document.actions.some(action => action.metadata?.operation === 'dailyBackupConfigure')) {
-    ctx.addIssue({ code: 'custom', message: 'Daily backup policy actions require their isolated backup-policy stage.' });
-  }
-  if (document.scope === 'backup-policy') {
-    if (!document.actions.length || document.actions.some(action => action.metadata?.operation !== 'dailyBackupConfigure'
-      || action.type !== 'update' || action.dependsOn?.length)
-      || document.overrides || document.integrationFingerprints || document.observedFingerprint !== null
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'backup-policy plans contain only independent daily backup actions and no deployment inputs.' });
     }
     return;
   }
@@ -810,17 +731,6 @@ export const planRunDocumentSchema = z.object({
     return;
   }
 
-  if (document.scope === 'database-checkpoint') {
-    const action = document.actions[0];
-    if (document.actions.length !== 1 || action?.resource.kind !== 'database'
-      || action.metadata?.operation !== 'databaseCheckpointCreate'
-      || (action.type !== 'create' && action.type !== 'update') || action.dependsOn?.length
-      || document.overrides || document.integrationFingerprints
-      || document.inputRequired?.length || document.lockEnvironmentIds?.length) {
-      ctx.addIssue({ code: 'custom', message: 'database-checkpoint plans must contain only the independent checkpoint action and no runtime or cross-environment inputs.' });
-    }
-    return;
-  }
   if (document.scope === 'service-volumes') {
     if (!document.actions.length || document.actions.some(action => action.resource.kind !== 'volume') || document.overrides || document.inputRequired?.length) {
       ctx.addIssue({ code: 'custom', message: 'service-volumes plan must contain only filesystem actions and no runtime secret inputs.' });
@@ -898,6 +808,8 @@ export interface ConvergeParams {
   confirmActions?: string[];
   /** Latest spec revision for the project (from SpecStore). */
   currentSpecRevision: number;
+  /** Effective settings for checking the dependencies of a saved DNS review. */
+  currentSpec?: ProjectSpec;
   /**
    * Fingerprint of a fresh observation taken just before apply.
    * Pass null when the provider is unobservable; undefined skips the check.
@@ -972,7 +884,8 @@ export const DEFAULT_MAX_PLAN_AGE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * Stable fingerprint of observed state, ignoring volatile fields
- * (observedAt, warnings) so two observations of an unchanged world match.
+ * (observedAt, warnings, live storage usage counts) so two observations of an
+ * unchanged control-plane world match.
  */
 export function fingerprintObservedState(observed: ObservedState): string {
   const essence = {
@@ -1061,8 +974,6 @@ export function fingerprintObservedState(observed: ObservedState): string {
         name: item.name,
         region: item.region ?? null,
         status: item.status,
-        objectCount: item.objectCount ?? null,
-        sizeBytes: item.sizeBytes ?? null,
       })),
     completeness: observed.completeness
       ? {
@@ -1131,12 +1042,60 @@ function dnsZoneLockKey(zone: z.infer<typeof dnsPlanDescriptorSchema>['zone']): 
   return `dns-zone:${createHash('sha256').update(JSON.stringify(identity)).digest('hex')}`;
 }
 
+export function dnsPlanEntries(dns: PlanRunDocument['dns']): DnsPlanEntry[] {
+  if (!dns) return [];
+  return 'entries' in dns ? dns.entries : [dns];
+}
+
+// A sibling's runtime settings cannot affect an already verified route.
+// Keep the entire target, project settings and all other environments' routing
+// and ownership inputs, including which services can receive public traffic.
+function hostedDnsInputs(spec: ProjectSpec, target: string) {
+  const environments = Object.fromEntries(Object.entries(spec.environments).map(([name, environment]) => {
+    if (name === target) return [name, environment];
+    const { services, envVars, envVarExceptions, removeEnvVars, envFile, ...settings } = environment;
+    return [name, { ...settings, services: Object.fromEntries(Object.entries(services)
+      .map(([key, service]) => [key, { workloadKind: service.workloadKind, public: service.public }])) }];
+  }));
+  return { ...spec, environments };
+}
+
+export function verifiedHostingDns(document: PlanRunDocument) {
+  const entry = document.scope === 'dns-engine' && document.dns && 'source' in document.dns ? document.dns : undefined;
+  return entry?.source?.kind === 'hosting-domain' && entry.source.requireVerified === true ? entry : undefined;
+}
+
+function planSpecIsCurrent({ run, document }: { run: Run; document: PlanRunDocument },
+  currentRevision: number, currentSpec?: ProjectSpec): boolean {
+  const dns = verifiedHostingDns(document);
+  if (!dns) return document.specRevision === currentRevision;
+  const store = new SpecStore();
+  if (store.latestRevision(run.projectId) !== currentRevision) return false;
+  if (document.specRevision === currentRevision) return true;
+  if (!currentSpec || document.specRevision < 1 || document.specRevision > currentRevision) return false;
+  const { source, descriptor } = dns;
+  if (descriptor.owner !== 'hosting-domain' || source?.remove !== false || source.retarget || source.adoptTrafficOnly
+    || currentSpec.environments[document.environmentName]?.domain !== descriptor.domain
+    || document.actions.some(action => !action.verified || action.billable || action.dataBearing
+      || action.metadata?.operation !== 'dnsEngine' || action.metadata.engineAdopt || engineSegmentOf(action)?.operations
+      || action.type !== 'noop' && (!action.requiresConfirm || !['update', 'create'].includes(action.type)))) return false;
+
+  if (!isDeepStrictEqual(store.getRevision(run.projectId, currentRevision), currentSpec)) return false;
+  const required = hostedDnsInputs(currentSpec, document.environmentName);
+  // A change followed by a revert must not revive an earlier approval.
+  for (let revision = document.specRevision; revision < currentRevision; revision++) {
+    const saved = store.getRevision(run.projectId, revision);
+    if (!saved || !isDeepStrictEqual(hostedDnsInputs(saved, document.environmentName), required)) return false;
+  }
+  return true;
+}
+
 /** Derive locks only from persisted native scope; arbitrary plan-supplied lock keys are ignored. */
 function dnsZoneResourceLocks(document: PlanRunDocument): string[] | undefined {
-  if (document.scope === 'test-inbound-retirement') return [dnsZoneLockKey(retirementReview.parse(document.actions[0]?.metadata?.review).original.review.zone)];
-  if (document.scope === 'test-inbound-email') return [dnsZoneLockKey(testInboundReview.parse(document.actions[0]?.metadata?.review).zone)];
   if (document.scope === 'domain-handoff') return [dnsZoneLockKey(handoffReviewSchema.parse(document.handoff).zone)];
-  if (document.scope === 'dns-engine' && document.dns) return [dnsZoneLockKey(document.dns.descriptor.zone)];
+  if (document.scope === 'dns-engine' && document.dns) {
+    return [...new Set(dnsPlanEntries(document.dns).map(entry => dnsZoneLockKey(entry.descriptor.zone)))].sort();
+  }
   if (document.scope !== 'infrastructure-engine') return undefined;
   const locks = new Set<string>();
   const domains = new Set<string>();
@@ -1228,7 +1187,7 @@ export class ConvergeExecutor {
         receipts: [],
       };
     }
-    if (document.specRevision !== params.currentSpecRevision) {
+    if (!planSpecIsCurrent(loaded, params.currentSpecRevision, params.currentSpec)) {
       return {
         success: false,
         error: `Spec has changed since this plan (plan revision ${document.specRevision}, current ${params.currentSpecRevision}). Re-run hv_plan.`,

@@ -47,8 +47,6 @@ describe('custom-domain hosting stages', () => {
   it('stages a hosting attachment without direct DNS writes or a Cloudflare connection', async () => {
     const params = target();
     const adapter = attachAdapter();
-    const upsert = vi.spyOn(CloudflareAdapter.prototype, 'upsertDnsRecord');
-    const create = vi.spyOn(CloudflareAdapter.prototype, 'createDnsRecord');
     const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
     const result = await setupCustomDomain(params);
     expect(result).toMatchObject({ customDomainAttached: true, pending: true, dnsConfigured: false, customDomainId: 'domain-1',
@@ -56,8 +54,6 @@ describe('custom-domain hosting stages', () => {
         { name: '_railway.app.example.com', type: 'TXT', value: 'verification' }] });
     expect(adapter.attachCustomDomain).toHaveBeenCalledWith({ projectId: 'rp-1', environmentId: 're-1', serviceId: 'rs-1',
       domain: 'app.example.com', dnsZone: 'example.com' });
-    expect(upsert).not.toHaveBeenCalled();
-    expect(create).not.toHaveBeenCalled();
     expect(lookup).not.toHaveBeenCalled();
   });
 
@@ -109,19 +105,19 @@ describe('custom-domain hosting stages', () => {
   it('reports unavailable hosting support without DNS fallback', async () => {
     const params = target();
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter: base() });
-    const upsert = vi.spyOn(CloudflareAdapter.prototype, 'upsertDnsRecord');
+    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
     expect((await setupCustomDomain(params)).customDomainAttached).toBe(false);
-    expect(upsert).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it('preserves the hosting claim and legacy DNS identities until engine cleanup is confirmed', async () => {
     const params = target({ domainDns: { name: 'app.example.com', providerDomainId: 'domain-1', serviceName: 'web',
       serviceId: 'rs-1', environmentId: 're-1', zoneId: 'zone-1', records: [{ id: 'record-1', name: 'app.example.com', type: 'CNAME', target: 'app.up.railway.app' }] } });
     const adapterLookup = vi.spyOn(adapterFactory, 'getProviderAdapter');
-    const remove = vi.spyOn(CloudflareAdapter.prototype, 'deleteDnsRecord');
+    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
     expect(await teardownCustomDomain(params)).toMatchObject({ success: false });
     expect(adapterLookup).not.toHaveBeenCalled();
-    expect(remove).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it('detaches only the exact hosting attachment after confirmed engine DNS removal', async () => {
@@ -130,10 +126,10 @@ describe('custom-domain hosting stages', () => {
     const detachCustomDomain = vi.fn(async () => ({ success: true, message: 'absence confirmed' }));
     const adapter = { ...base(), detachCustomDomain };
     vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
-    const remove = vi.spyOn(CloudflareAdapter.prototype, 'deleteDnsRecord');
+    const lookup = vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName');
     expect(await teardownCustomDomain(params)).toMatchObject({ success: true, hostingDetached: true });
     expect(detachCustomDomain).toHaveBeenCalledWith({ projectId: 'rp-1', serviceId: 'rs-1', environmentId: 're-1', domain: 'app.example.com', customDomainId: 'domain-1' });
-    expect(remove).not.toHaveBeenCalled();
+    expect(lookup).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('preserves incomplete historical and unverified pending claims (pending=%s)', async pending => {

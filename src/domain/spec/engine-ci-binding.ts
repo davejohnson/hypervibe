@@ -1,7 +1,8 @@
 import { z } from 'zod';
-import { environmentDeploymentContractHash } from '../services/deployment-contract.service.js';
+import { matchesEnvironmentDeploymentContractHash } from '../services/deployment-contract.service.js';
 import { assertEngineCiIntent, engineCiIntent } from './engine-ci.js';
 import { projectSpecSchema } from './spec.schema.js';
+import { stripRetiredSpecFields } from './retired-spec-fields.js';
 import { azureCiRegistry } from './engine-ci-registry.js';
 import { repoBindingsFileSchema } from './repo-bindings.schema.js';
 
@@ -43,8 +44,8 @@ export function parseEngineCiBinding(value: unknown): EngineCiBinding {
       || a.packageParameter && !new RegExp(`^/hypervibe/${b.environmentId.toLowerCase()}/(?:NODE_AUTH_TOKEN|NPM_TOKEN)$`).test(a.packageParameter)) fail();
     for (const w of Object.values(b.services)) {
       if (w.region !== b.region) fail();
-      // A public web service is an Express Mode service; a private one is an ordinary ECS service.
-      const expected = w.workloadKind === 'web' ? ['ecs-express', 'ecs-service'] : w.workloadKind === 'worker' ? ['ecs-service'] : ['ecs-task'];
+      // A public web service is an Express Mode service; a private one is an ordinary ECS service. Queue-triggered on-demand workers run as ECS tasks.
+      const expected = w.workloadKind === 'web' ? ['ecs-express', 'ecs-service'] : w.workloadKind === 'worker' ? ['ecs-service', 'ecs-task'] : ['ecs-task'];
       if (!expected.includes(w.resourceType)) fail();
       const path = w.resourceType === 'ecs-task' ? `arn:aws:ecs:${scope}:task-definition/${b.prefix}-` : `arn:aws:ecs:${scope}:service/${b.prefix}/${b.prefix}-`;
       if (!w.serviceId.startsWith(path) || /[\s*?]/.test(w.serviceId)) fail();
@@ -74,7 +75,7 @@ export function parseEngineCiBinding(value: unknown): EngineCiBinding {
 /** Admission runs before authentication, uploads or builds. Missing evidence is a neutral no-deploy. */
 export function admitEngineCiRelease(input: { rawSpec: unknown; bindings: unknown; environmentName: string; repository: string; ref: string; sha: string }):
   { status: 'ready'; binding: EngineCiBinding; spec: z.infer<typeof projectSpecSchema> } | { status: 'skipped'; message: string } {
-  const spec = projectSpecSchema.parse(input.rawSpec);
+  const spec = projectSpecSchema.parse(stripRetiredSpecFields(input.rawSpec).document);
   const envelope = input.bindings === undefined ? undefined : repoBindingsFileSchema.parse(input.bindings);
   const value = envelope?.environments?.[input.environmentName]?.platformBindings?.engineCi;
   if (value === undefined || value === null) return { status: 'skipped', message: 'No applied CI binding is recorded. Apply the infrastructure and commit its bindings before enabling releases.' };
@@ -85,7 +86,7 @@ export function admitEngineCiRelease(input: { rawSpec: unknown; bindings: unknow
     || binding.environmentName !== input.environmentName || binding.repository !== intent.repository || binding.branch !== intent.branch
     || input.repository !== binding.repository || input.ref !== `refs/heads/${binding.branch}` || !/^[a-f0-9]{40}$/.test(input.sha)
     || spec.environments[input.environmentName]?.hosting.provider !== binding.provider
-    || environmentDeploymentContractHash(input.rawSpec as Parameters<typeof environmentDeploymentContractHash>[0], input.environmentName) !== binding.appliedContractHash) {
+    || !matchesEnvironmentDeploymentContractHash(binding.appliedContractHash, input.rawSpec as Parameters<typeof matchesEnvironmentDeploymentContractHash>[1], input.environmentName)) {
     throw new Error('The committed deployment contract does not match this applied environment, repository, branch and revision. Run hv_plan and hv_apply before releasing.');
   }
   const services = spec.environments[input.environmentName]!.services;

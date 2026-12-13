@@ -16,11 +16,10 @@ export function environmentName(names: EnvironmentNames | undefined, key: string
 const coordinates = [
   'primaryEnvironment', 'devops.canonicalEnvironment', 'github.canonicalEnvironment', 'collaboration.canonicalEnvironment',
   'github.actions.*.environment',
-  'environments.*.deploy.promoteFrom', 'environments.*.ios.release.promoteFrom',
+  'environments.*.deploy.promoteFrom', 'environments.*.ios.release.promoteFrom', 'environments.*.ios.release.serverEnvironment',
   'environments.*.database.hostEnvironment', 'environments.*.domainTarget.environment',
-  'environments.*.dataMigration.fromEnvironment', 'environments.*.edgeDomain.fromEnvironment', 'environments.*.inboundTestEmail.fromEnvironment',
-  'secrets.*.environments.*', 'secrets.*.credential.database.environment', 'secrets.*.credential.stripeWebhook.environment',
-  'secrets.*.credential.runtimeConsumers.*.environment', 'secrets.*.credential.containerPull.*.environment', 'secrets.*.credential.verification.*.environment',
+  'environments.*.dataMigration.fromEnvironment', 'environments.*.edgeDomain.fromEnvironment',
+  'secrets.*.environments.*',
 ].map(path => path.split('.'));
 
 export function mapSpecEnvironmentNames(document: Record<string, unknown>, map: (name: string) => string): Record<string, unknown> {

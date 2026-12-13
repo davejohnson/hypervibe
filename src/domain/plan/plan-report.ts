@@ -48,10 +48,10 @@ export interface PlanReport {
   hostingProvider?: 'cloudrun' | 'aws' | 'azure' | 'railway';
   siteHostname?: string;
   scope: string;
-  externalInboxMx?: 'publish' | 'recover';
   setupPurpose?: 'google-project-rename' | 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
   bucketCopy?: { storageName: string; sourceBucket: string; targetBucket: string; copyAccount: string };
   bootstrapConnection?: { scope: string; deploymentAccount: string };
+  bootstrapCapabilityAccess?: string[];
   ciReleaseAccess?: string[];
   runtimeObservationAccess?: string[];
   target?: string;
@@ -87,7 +87,7 @@ function display(value: string): string {
 }
 
 // Keep only identifiers used for display and navigation. Native connection objects may carry credentials.
-function displayCloudTarget(target: ReportCloudTarget): ReportCloudTarget {
+export function displayCloudTarget(target: ReportCloudTarget): ReportCloudTarget {
   switch (target.provider) {
     case 'gcp': return { provider: 'gcp', projectId: display(target.projectId) };
     case 'aws': return { provider: 'aws', accountId: display(target.accountId),
@@ -249,11 +249,11 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
     ...(input.billingAccount ? { billingAccount: display(input.billingAccount) } : {}),
     ...(input.createdAt ? { createdAt: input.createdAt } : {}),
     ...(input.approval ? { approval: input.approval } : {}),
-    ...((input.externalInboxMx === 'publish' || input.externalInboxMx === 'recover') && { externalInboxMx: input.externalInboxMx }),
     ...((input.setupPurpose === 'google-project-rename' || input.setupPurpose === 'railway-transfer' || input.setupPurpose === 'railway-transfer-isolation' || input.setupPurpose === 'railway-bucket-copy')
       ? { setupPurpose: input.setupPurpose } : {}),
     ...(bucketCopy && { bucketCopy }),
     ...(input.bootstrapConnection && { bootstrapConnection: { scope: display(input.bootstrapConnection.scope), deploymentAccount: display(input.bootstrapConnection.deploymentAccount) } }),
+    ...(Array.isArray(input.bootstrapCapabilityAccess) && { bootstrapCapabilityAccess: strings(input.bootstrapCapabilityAccess) }),
     ...(Array.isArray(input.runtimeObservationAccess) && { runtimeObservationAccess: strings(input.runtimeObservationAccess) }),
     ...(Array.isArray(input.ciReleaseAccess) && { ciReleaseAccess: strings(input.ciReleaseAccess) }),
     actions, blocked: [...blocked], warnings,

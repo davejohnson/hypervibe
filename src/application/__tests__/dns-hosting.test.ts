@@ -1,14 +1,23 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
+import { createCommandRegistry } from '../commands.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentSpecSchema, projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import type { ObservedState } from '../../domain/ports/observe.port.js';
 import type { IProviderLifecycleAdapter } from '../../domain/ports/provider.port.js';
 import { ConvergeExecutor } from '../../domain/plan/converge.executor.js';
-import { planHostedDns, applyDnsPlan } from '../dns-hosting.js';
+import { planHostedDns, applyDnsPlan, persistDnsPlanBatch } from '../dns-hosting.js';
+import * as dnsModule from '../dns-engine.js';
+import { configurationDigest } from '../../adapters/engine/opentofu/workspace.js';
+import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
+import { matchingRunEngineFiles } from '../../adapters/storage/local-review-engine.js';
+import * as cloudDomain from '../cloud-domain.js';
+import * as cloudEngines from '../cloud-engines.js';
 import { diffEnvironment } from '../../domain/plan/diff.engine.js';
 import { parseHostingBindings } from '../../domain/ports/hosting.port.js';
 import { executePlanApply } from '../apply-plan.js';
@@ -128,6 +137,91 @@ it('completes a requirement the host names relative to the zone, and no other na
 });
 
 describe('hosting DNS saved-plan boundary', () => {
+  it.each([false, true])('keeps a 0.1.53 DNS review tied to its original settings (sibling edit=%s)', async changed => {
+    const f = fixture();
+    f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} } });
+    const store = new SpecStore();
+    const initial = store.replace(f.project, f.spec);
+    // The 0.1.53 envelope did not attest to verification of the serving attachment.
+    const run = f.ctx.repos.runs.create({ projectId: f.project.id, environmentId: f.environment.id, type: 'plan', plan: {
+      kind: 'hv_plan', scope: 'dns-engine', environmentName: 'production', specRevision: 1, observedFingerprint: null,
+      actions: f.actions.map(action => ({ ...action, requiresConfirm: true })),
+      dns: { descriptor: f.descriptor, source: { kind: 'hosting-domain', provider: 'railway', projectId: 'rp-1',
+        environmentId: 're-1', serviceName: 'web', serviceId: 'rs-1', providerDomainId: 'rd-1', domain: 'app.example.com',
+        dnsRequirementsFingerprint: 'f76b019b7112baccc6eedd3154d51de2da7681c7e6cdb9d682baa457c55423d0', remove: false } },
+    } });
+    f.ctx.repos.runs.updateStatus(run.id, 'succeeded');
+    const current = changed ? store.merge(f.project, { environments: { staging: { services: { web: { startCommand: 'npm run staging' } } } } }) : initial;
+    const result = await executePlanApply(f.ctx, { project: f.project, spec: current.spec, specRevision: current.revision,
+      planId: run.id, confirmActions: ['dns:record'] });
+    expect(result).toMatchObject({ kind: 'executed', result: { success: !changed } });
+    expect(dns.execute).toHaveBeenCalledTimes(changed ? 0 : 1);
+  });
+
+  it.each(['staging service', 'production TTL', 'reverted TTL', 'new account', 'staging route', 'adoption', 'shared domain',
+    'lost verification', 'missing approval', 'concurrent edit', 'first edit during observation', 'missing revision'] as const)(
+    'checks the dependencies of an existing DNS approval after a settings edit (%s)', async change => {
+      const f = fixture();
+      const commands = createCommandRegistry(f.ctx);
+      const store = new SpecStore();
+      f.spec.environments.staging = environmentSpecSchema.parse({ hosting: { provider: 'railway' }, services: { web: {} } });
+      const initial = store.replace(f.project, f.spec);
+      const status = f.observed.services[0]!.customDomainStatus!['app.example.com']!;
+      status.providerVerified = true;
+      dns.prepare.mockResolvedValue({ descriptor: f.descriptor, ready: false,
+        actions: f.actions.map(action => ({ ...action, type: 'update', requiresConfirm: true,
+          metadata: { ...action.metadata, ...(change === 'adoption' && { engineAdopt: true }) } })) });
+      const planned = await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: initial.revision, requireVerified: true });
+      if (!planned || 'blocked' in planned) throw Error('Expected a saved DNS plan');
+      expect(planned.confirmActions).toEqual(['dns:record']);
+      const edited = structuredClone(initial.spec);
+      edited.environments.staging.services.web.startCommand = 'npm run staging';
+      if (change === 'staging route') edited.environments.staging.domain = 'staging.example.com';
+      if (change === 'new account') edited.environments.production.dns = {
+        provider: 'cloudflare', zone: { id: 'zone-1', name: 'example.com', accountId: 'account-2' },
+      };
+      if (change === 'production TTL' || change === 'reverted TTL') edited.environments.production.dns!.ttl = 600;
+      if (change !== 'first edit during observation') expect(store.replace(f.project, edited).revision).toBeGreaterThan(initial.revision);
+      if (change === 'reverted TTL') store.replace(f.project, initial.spec);
+      if (change === 'lost verification') status.providerVerified = false;
+      if (change === 'shared domain') f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { edgeDomainShared: { generation: '1' } });
+      if (change === 'missing revision') SqliteAdapter.getInstance().getDb().prepare(
+        'DELETE FROM project_specs WHERE project_id = ? AND revision = ?').run(f.project.id, initial.revision);
+      if (change === 'concurrent edit' || change === 'first edit during observation') {
+        const provider = await f.ctx.adapterFactory.getProviderAdapter('railway', f.project);
+        vi.mocked(provider.adapter!.observe!).mockImplementationOnce(async () => {
+          store.merge(f.project, { environments: { production: { dns: { ttl: 900 } } } });
+          return f.observed;
+        });
+      }
+      const apply = () => commands.execute('hv_apply', { project: f.project.name, planId: planned.planRunId,
+        confirmActions: change === 'missing approval' ? [] : planned.confirmActions });
+      const result = await apply();
+      if (change === 'staging service') {
+        expect(result, JSON.stringify(result.error)).toMatchObject({ ok: true, data: { applied: true } });
+        expect(dns.execute).toHaveBeenCalledWith(expect.objectContaining({ descriptor: f.descriptor }));
+        await apply();
+        expect(dns.execute).toHaveBeenCalledOnce();
+      } else {
+        expect(JSON.stringify(result)).toMatch(change === 'lost verification' ? /no longer verified/
+          : change === 'missing approval' ? /requires explicit confirmation/i : /spec (has )?changed/i);
+        expect(dns.execute).not.toHaveBeenCalled();
+      }
+    });
+
+  it.each(['verification', 'binding'])('rechecks independent hosting DNS before apply after loss of %s', async change => {
+    const f = fixture();
+    const status = f.observed.services[0]!.customDomainStatus!['app.example.com']!;
+    status.providerVerified = true;
+    const planned = await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: 1, requireVerified: true });
+    if (!planned || 'blocked' in planned) throw Error('Expected DNS plan');
+    if (change === 'verification') status.providerVerified = false;
+    else f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'rs-2' } } });
+    expect(await applyDnsPlan(f.ctx, { ...f, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions }))
+      .toMatchObject({ kind: 'blocked', reason: expect.stringContaining(change === 'verification' ? 'no longer verified' : 'service binding changed') });
+    expect(dns.execute).not.toHaveBeenCalled();
+  });
+
   it('stages owned DNS removal without replacing the reviewed service retarget action', async () => {
     const f = retargetFixture();
     expect(f.actions[0]).toMatchObject({ type: 'replace', requiresConfirm: true, metadata: { operation: DOMAIN_RETARGET_OPERATION } });
@@ -490,5 +584,182 @@ describe('hosting DNS saved-plan boundary', () => {
     expect(await planHostedDns(f.ctx, { ...f, environmentName: 'production', specRevision: 1 })).toBeNull();
     expect(absence).not.toHaveBeenCalled();
     expect(dns.prepare).not.toHaveBeenCalled();
+  });
+
+  it('applies batched multi-hostname DNS plans with independent per-hostname source verification and stops cleanly on failure', async () => {
+    const f = fixture();
+    const zone = { provider: 'cloudflare' as const, zoneId: 'a'.repeat(32), zoneName: 'example.com', scope: { accountId: 'b'.repeat(32) } };
+    const dnsSpec = { provider: 'cloudflare' as const, zone: { id: zone.zoneId, name: zone.zoneName, accountId: zone.scope.accountId } };
+    f.spec.environments.production = environmentSpecSchema.parse({
+      hosting: { provider: 'aws', region: 'us-east-1' },
+      services: { web: { workloadKind: 'web' } },
+      domain: 'example.com',
+      dns: dnsSpec,
+      domains: [{ domain: 'www.example.com', dns: dnsSpec }, { domain: 'env.example.com', dns: dnsSpec }],
+    });
+    const hostnames = ['example.com', 'www.example.com', 'env.example.com'] as const;
+    const entries = hostnames.map((hostname, index) => {
+      const owner = dnsModule.cloudDomainDnsOwner('aws', hostname);
+      const planId = `batch-plan-${index + 1}`;
+      const address = `cloudflare_dns_record.host_${index + 1}`;
+      const config = { files: { 'dns.tf.json': { resource: { cloudflare_dns_record: { [`host_${index + 1}`]: { name: hostname } } } } }, resources: {} };
+      const planBytes = Buffer.from(`tfplan-${hostname}`);
+      const state = dnsModule.dnsEngineState(f.environment, 'cloudflare', owner);
+      const planDir = path.join(directory, 'engine', state.provider, state.projectId, state.environmentId, state.partition, 'plans');
+      mkdirSync(planDir, { recursive: true });
+      writeFileSync(path.join(planDir, `${planId}.config.json`), JSON.stringify(config));
+      writeFileSync(path.join(planDir, `${planId}.tfplan`), planBytes);
+      const segment = {
+        id: `opentofu:${planId}`, engine: 'opentofu' as const,
+        planDigest: createHash('sha256').update(planBytes).digest('hex'),
+        configurationDigest: configurationDigest(config),
+        engineVersion: OPENTOFU_VERSION, providerVersions: { cloudflare: '5.18.0' },
+      };
+      return {
+        address,
+        prepared: {
+          ready: false,
+          actions: [{ id: `dns:${address}`, type: 'update' as const, verified: true, requiresConfirm: true,
+            resource: { kind: 'domain' as const, name: `${hostname}. CNAME`, provider: 'dns-cloudflare' },
+            reason: `Point ${hostname} to AWS`, metadata: { operation: 'dnsEngine', engineSegment: { ...segment, addresses: [address] } } }],
+          descriptor: { version: 1 as const, planId, segment, state, zone, owner, domain: hostname,
+            connectionId: 'cf-conn', zoneFingerprint: 'zone-fp', payloadEncrypted: `cipher-${index + 1}` },
+        },
+        source: { kind: 'cloud-domain', provider: 'aws', domain: hostname, operation: 'attach', fingerprint: `fp-${hostname}` },
+      };
+    });
+    const saved = persistDnsPlanBatch(f.ctx, { project: f.project, environment: f.environment, environmentName: 'production', specRevision: 1,
+      entries: entries.map(({ prepared, source }) => ({ prepared, source })) });
+    if ('blocked' in saved) throw Error(saved.blocked.join(' '));
+    expect(saved.actions).toHaveLength(3);
+    expect(saved.confirmActions).toHaveLength(3);
+
+    const storedRun = f.ctx.repos.runs.findById(saved.planRunId)!;
+    expect(matchingRunEngineFiles(directory, f.project.id, storedRun.plan as Record<string, unknown>)).toBe(true);
+    const secondState = entries[1]!.prepared.descriptor.state;
+    const secondPlanPath = path.join(directory, 'engine', secondState.provider, secondState.projectId, secondState.environmentId, secondState.partition, 'plans', `${entries[1]!.prepared.descriptor.planId}.tfplan`);
+    writeFileSync(secondPlanPath, Buffer.from('tampered'));
+    expect(matchingRunEngineFiles(directory, f.project.id, storedRun.plan as Record<string, unknown>)).toBe(false);
+
+    const verified: string[] = [];
+    vi.spyOn(cloudEngines, 'cloudEngineFor').mockReturnValue({ observeDomain: vi.fn() } as unknown as ReturnType<typeof cloudEngines.cloudEngineFor>);
+    vi.spyOn(cloudDomain, 'verifyCloudDomainDns').mockImplementation(async (_ctx, _params, descriptor) => {
+      verified.push(descriptor.domain);
+      return undefined;
+    });
+    const executedDomains: string[] = [];
+    dns.execute.mockImplementation(async ({ descriptor, members }) => {
+      executedDomains.push(descriptor.domain);
+      const address = (members[0]!.metadata!.engineSegment as { addresses: string[] }).addresses[0]!;
+      return { outcomes: { [address]: 'succeeded' }, diagnostics: [] };
+    });
+    const applied = await applyDnsPlan(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: saved.planRunId, confirmActions: saved.confirmActions });
+    expect(applied).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(verified).toEqual(['example.com', 'www.example.com', 'env.example.com']);
+    expect(executedDomains).toEqual(['example.com', 'www.example.com', 'env.example.com']);
+
+    const secondSaved = persistDnsPlanBatch(f.ctx, { project: f.project, environment: f.environment, environmentName: 'production', specRevision: 1,
+      entries: entries.map(({ prepared, source }) => ({ prepared, source })) });
+    if ('blocked' in secondSaved) throw Error(secondSaved.blocked.join(' '));
+    verified.length = 0;
+    executedDomains.length = 0;
+    vi.spyOn(cloudDomain, 'verifyCloudDomainDns').mockImplementation(async (_ctx, _params, descriptor) => {
+      verified.push(descriptor.domain);
+      return descriptor.domain === 'www.example.com' ? 'www.example.com changed after review' : undefined;
+    });
+    const partial = await applyDnsPlan(f.ctx, { project: f.project, spec: f.spec, specRevision: 1, planId: secondSaved.planRunId, confirmActions: secondSaved.confirmActions });
+    expect(partial).toMatchObject({ kind: 'executed', result: { success: false } });
+    expect(verified).toEqual(['example.com', 'www.example.com']);
+    expect(executedDomains).toEqual(['example.com']);
+    if (partial.kind === 'executed') {
+      expect(partial.result.receipts.map(r => r.status)).toEqual(['succeeded', 'failed', 'aborted']);
+    }
+  });
+
+  it('preserves an already-verified legacy Railway domain without environment.dns when the domain action is noop', async () => {
+    const f = fixture();
+    const legacySpec = environmentSpecSchema.parse({
+      hosting: { provider: 'railway' },
+      domain: 'app.example.com',
+      services: { web: {} },
+    });
+    const spec = projectSpecSchema.parse({ version: 1, project: 'dns-hosting', environments: { production: legacySpec } });
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+      provider: 'railway', projectId: 'rp-1', environmentId: 're-1',
+      services: { web: { serviceId: 'rs-1', customDomains: ['app.example.com'] } },
+      domainDns: { name: 'app.example.com', proxied: true, providerDomainId: 'rd-1', serviceName: 'web', serviceId: 'rs-1', environmentId: 're-1' },
+    });
+    f.observed.services[0]!.customDomainStatus!['app.example.com'] = {
+      providerDomainId: 'rd-1',
+      providerVerified: true,
+      dnsConfigured: true,
+      certificateStatus: 'CERTIFICATE_STATUS_TYPE_VALID',
+      dnsRecords: [{ name: 'app.example.com', type: 'DNS_RECORD_TYPE_CNAME', value: 'web.up.railway.app.', purpose: 'DNS_RECORD_PURPOSE_TRAFFIC_ROUTE' }],
+    };
+    const env = f.ctx.repos.environments.findById(f.environment.id)!;
+    const webService = f.ctx.repos.services.create({ projectId: f.project.id, name: 'web', buildConfig: {}, envVarSpec: {} });
+    const diff = diffEnvironment({
+      spec: legacySpec,
+      envName: 'production',
+      observed: f.observed,
+      local: {
+        projectExists: true,
+        environmentExists: true,
+        services: [webService],
+        components: [],
+        bindings: parseHostingBindings(env),
+      },
+      customDomainManagement: 'managed',
+    });
+    const domainAction = diff.actions.find(action => action.id === 'domain:app.example.com');
+    expect(domainAction?.type).toBe('noop');
+
+    dns.prepare.mockResolvedValue({ actions: [], ready: false, blocked: ['Choose the DNS provider and exact zone in environment.dns. Hosting does not choose DNS, and existing records are never adopted by name.'] });
+
+    // 1. Untouched, verified legacy Railway domain without environment.dns must not block ordinary plans.
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions,
+    })).toBeNull();
+    expect(dns.prepare).not.toHaveBeenCalled();
+
+    // 2. Explicit domain adoption still routes through the DNS engine.
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions, adoptTrafficOnly: true,
+    })).toHaveProperty('blocked');
+    expect(dns.prepare).toHaveBeenCalledTimes(1);
+
+    // 3. A non-noop (unverified) domain still routes through the DNS engine.
+    const unverifiedActions: PlanAction[] = diff.actions.map(action =>
+      action.id === 'domain:app.example.com' ? { ...action, type: 'update' } : action);
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: unverifiedActions,
+    })).toHaveProperty('blocked');
+    expect(dns.prepare).toHaveBeenCalledTimes(2);
+
+    // 4. Once environment.dns is declared, the DNS engine still runs even on noop.
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec: f.spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: diff.actions,
+    })).toHaveProperty('blocked');
+    expect(dns.prepare).toHaveBeenCalledTimes(3);
+
+    // 5. Maintenance stage plans omit domain actions and must not trigger DNS planning (with or without environment.dns).
+    const maintenanceActions: PlanAction[] = [
+      {
+        id: 'maintenance:production:edge',
+        type: 'update',
+        resource: { kind: 'maintenance', name: 'app.example.com', provider: 'cloudflare' },
+        verified: true,
+        requiresConfirm: true,
+        reason: 'Serve a verified maintenance response while production is paused',
+        metadata: { operation: 'maintenanceEdgeEnable', environmentName: 'production', hostname: 'app.example.com' },
+      },
+    ];
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: maintenanceActions,
+    })).toBeNull();
+    expect(await planHostedDns(f.ctx, {
+      project: f.project, spec: f.spec, environmentName: 'production', specRevision: 1, observed: f.observed, actions: maintenanceActions,
+    })).toBeNull();
+    expect(dns.prepare).toHaveBeenCalledTimes(3);
   });
 });

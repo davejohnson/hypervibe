@@ -402,9 +402,8 @@ export async function releaseWebService(target: AwsReleaseTarget, name: string, 
   return result;
 }
 
-/** For scheduled work it is the live schedule, including its cluster and
- * unversioned task family, that determines what actually runs. */
-export async function awsReleaseCreationTime(target: AwsReleaseTarget, type: 'ecs-express' | 'ecs-service' | 'ecs-task', resource: string) {
+/** For scheduled jobs and queue-triggered workers, the live schedule anchors the workload identity. */
+export async function awsReleaseCreationTime(target: AwsReleaseTarget, type: 'ecs-express' | 'ecs-service' | 'ecs-task', resource: string, queueWorker = false) {
   const cluster = `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;
   const serviceArn = awsWebServiceArn(target, resource);
   if (type === 'ecs-express') {
@@ -419,8 +418,13 @@ export async function awsReleaseCreationTime(target: AwsReleaseTarget, type: 'ec
   }
   const scheduler = new SchedulerClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
   try {
-    const schedule = await scheduler.send(new GetScheduleCommand({ GroupName: 'default', Name: resource }));
-    const arn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${resource}`;
+    const scheduleName = queueWorker ? `${resource}-fallback` : resource;
+    const schedule = await scheduler.send(new GetScheduleCommand({ GroupName: 'default', Name: scheduleName }));
+    const arn = `arn:aws:scheduler:${target.region}:${target.accountId}:schedule/default/${scheduleName}`;
+    if (queueWorker) {
+      const wakeArn = `arn:aws:states:${target.region}:${target.accountId}:stateMachine:${resource}-wake`;
+      return schedule.Arn === arn && schedule.Target?.Arn === wakeArn ? schedule.CreationDate?.toISOString() : undefined;
+    }
     const family = `arn:aws:ecs:${target.region}:${target.accountId}:task-definition/${resource}`;
     // Identity only. Whether the schedule is switched on does not change which schedule it is.
     return schedule.Arn === arn && schedule.Target?.Arn === cluster && schedule.Target.EcsParameters?.TaskDefinitionArn === family
@@ -471,7 +475,7 @@ export async function activeServiceTask(ecs: ECSClient, cluster: string, service
  * engine-managed settings of the latest revision) and moves the worker to it.
  * Scheduled jobs reference the family, so their next run uses the new revision.
  */
-export async function releaseTask(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, worker: boolean, exact?: { clusterArn: string; taskDefinitionArn: string; serviceArn?: string; expectedCreatedAt?: string }, web?: { startCommand?: string }): Promise<EngineReleaseResult> {
+export async function releaseTask(target: AwsReleaseTarget, name: string, resource: string, imageUri: string, worker: boolean, exact?: { clusterArn: string; taskDefinitionArn: string; serviceArn?: string; expectedCreatedAt?: string; queueWorker?: boolean }, web?: { startCommand?: string }): Promise<EngineReleaseResult> {
   const ecs = ecsClient(target);
   const described = await ecs.send(new DescribeTaskDefinitionCommand({ taskDefinition: exact?.taskDefinitionArn ?? resource, include: ['TAGS'] }));
   const latest = described.taskDefinition;
@@ -496,7 +500,8 @@ export async function releaseTask(target: AwsReleaseTarget, name: string, resour
     ...(described.tags?.length ? { tags: described.tags } : {}),
   };
   const type = worker ? 'ecs-service' : 'ecs-task';
-  const readTime = () => awsReleaseCreationTime(target, type, prior.family).catch(() => undefined);
+  const queueWorker = Boolean(exact?.queueWorker);
+  const readTime = () => awsReleaseCreationTime(target, type, prior.family, queueWorker).catch(() => undefined);
   const createdAt = exact?.expectedCreatedAt ?? (!exact && !worker ? await readTime() : undefined);
   if (exact?.expectedCreatedAt && await readTime() !== createdAt) {
     return { service: name, status: 'unknown', message: 'AWS could not verify the original workload before registering the task revision.' };
@@ -509,7 +514,8 @@ export async function releaseTask(target: AwsReleaseTarget, name: string, resour
     if (createdAt && (await readTime() !== createdAt || await currentAwsReleaseTask(target, exact?.clusterArn ?? target.prefix, prior.family) !== registered)) {
       return { service: name, imageUri, taskDefinitionArn: registered, status: 'unknown', message: 'AWS could not verify the schedule still targets the restored task revision.' };
     }
-    return { service: name, imageUri, taskDefinitionArn: registered, ...(createdAt ? { resourceCreatedAt: createdAt } : {}), status: 'released', message: `Released to scheduled job ${resource}; its next run uses it.` };
+    return { service: name, imageUri, taskDefinitionArn: registered, ...(createdAt ? { resourceCreatedAt: createdAt } : {}), status: 'released',
+      message: queueWorker ? `Released to on-demand worker ${resource}; its next wake uses it.` : `Released to scheduled job ${resource}; its next run uses it.` };
   }
   const serviceArn = exact?.serviceArn ?? awsWebServiceArn(target, resource);
   const cluster = exact?.clusterArn ?? `arn:aws:ecs:${target.region}:${target.accountId}:cluster/${target.prefix}`;

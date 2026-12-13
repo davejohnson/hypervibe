@@ -2,6 +2,7 @@ import { projectStateLineageSchema } from '../../../domain/spec/project-engine-s
 import { createHash } from 'node:crypto';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { execFile, spawn } from 'child_process';
+import fs from 'node:fs';
 import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
 import { OPENTOFU_VERSION } from './versions.js';
 
@@ -246,8 +247,23 @@ export async function transferPrivateState(binary: string, source: PrivateWorksp
   }).catch(() => null);
 }
 
+const verifiedBinaryFingerprints = new Map<string, string>();
+
+function binaryFingerprint(binary: string): string | undefined {
+  try {
+    const stat = fs.statSync(binary);
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Confirms the binary is exactly the pinned release before any lifecycle use. */
 export async function verifyEngineVersion(binary: string, workingDirectory: string): Promise<{ ok: true } | { ok: false; error: string }> {
+  const fingerprint = binaryFingerprint(binary);
+  if (fingerprint && verifiedBinaryFingerprints.get(binary) === fingerprint) {
+    return { ok: true };
+  }
   let result: TofuRunResult;
   try {
     result = await runTofu({ kind: 'version' }, { binary, workingDirectory, env: {}, redact: [], timeoutMs: 30_000 });
@@ -260,6 +276,7 @@ export async function verifyEngineVersion(binary: string, workingDirectory: stri
     if (parsed.terraform_version !== OPENTOFU_VERSION) {
       return { ok: false, error: `OpenTofu ${parsed.terraform_version ?? 'unknown'} is installed; Hypervibe requires exactly ${OPENTOFU_VERSION}.` };
     }
+    if (fingerprint) verifiedBinaryFingerprints.set(binary, fingerprint);
     return { ok: true };
   } catch {
     return { ok: false, error: 'OpenTofu version output was not machine-readable.' };

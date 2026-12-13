@@ -3,15 +3,13 @@ import { build } from 'rolldown';
 
 const root = new URL('../', import.meta.url);
 async function buildWorkers(output) {
-  for (const provider of ['gcs', 's3', 'azure-blob', 'enrollment']) {
-    await build({
-      input: fileURLToPath(new URL('src/ci/' + provider + '-bucket-worker.ts', root)),
-      platform: 'node',
-      resolve: { extensionAlias: { '.js': ['.ts', '.js'] } },
-      output: { format: 'cjs', file: fileURLToPath(new URL(output + '/' + provider + '.cjs', root)),
-        minify: true, codeSplitting: false, comments: { legal: true } },
-    });
-  }
+  await Promise.all(['gcs', 's3', 'azure-blob', 'enrollment'].map((provider) => build({
+    input: fileURLToPath(new URL('src/ci/' + provider + '-bucket-worker.ts', root)),
+    platform: 'node',
+    resolve: { extensionAlias: { '.js': ['.ts', '.js'] } },
+    output: { format: 'cjs', file: fileURLToPath(new URL(output + '/' + provider + '.cjs', root)),
+      minify: true, codeSplitting: false, comments: { legal: true } },
+  })));
 }
 
 // Source-mode tests and packaged execution use the same workers. A build in a

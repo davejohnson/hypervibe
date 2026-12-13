@@ -15,11 +15,11 @@ export function addAwsMonitoring(input: AwsEngineInput, files: EngineConfigurati
     ['aws_cloudwatch_metric_alarm.runtime_database_capacity', input.database?.dedicated ? 'CloudWatch dedicated Aurora writer capacity alarm' : 'CloudWatch shared Aurora writer capacity alarm'],
   ]) map(address, name);
 
-  const services = [...input.services ?? [], ...input.workers ?? []];
-  const jobs = input.jobs ?? [];
+  const services = [...input.services ?? [], ...(input.workers ?? []).filter(worker => !worker.queueOnDemand)];
+  const jobs = [...input.jobs ?? [], ...(input.workers ?? []).filter(worker => worker.queueOnDemand)];
   const buckets = input.storage ?? [];
   const hasWorkloads = Boolean(services.length || jobs.length);
-  if (!(input.nativeMonitoring || input.observation) || !(hasWorkloads || buckets.length || input.database)) return;
+  if (!input.nativeMonitoring || !(hasWorkloads || buckets.length || input.database)) return;
 
   const widgets: unknown[] = [];
   const addWidget = (properties: Record<string, unknown>, type = 'metric') => {

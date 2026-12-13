@@ -29,7 +29,8 @@ export const GCP_PROJECT_REMOVAL_CHECKED = KINDS.map((kind) => kind.label);
  * is reported as `off`, not as empty: resources can outlive the API being turned
  * off. Any other failed, partial or oddly shaped answer is unknown.
  */
-async function readKind(fetchImpl: typeof fetch, token: string, gcpProjectId: string, kind: Kind, ownBucket: string): Promise<Read> {
+async function readKind(fetchImpl: typeof fetch, token: string, gcpProjectId: string, kind: Kind,
+  ignoreBucket: (name: string, entry: Record<string, unknown>) => boolean): Promise<Read> {
   let response: Response;
   try {
     response = await fetchImpl(kind.url(gcpProjectId), { headers: { Authorization: `Bearer ${token}`, 'x-goog-user-project': gcpProjectId } });
@@ -42,9 +43,14 @@ async function readKind(fetchImpl: typeof fetch, token: string, gcpProjectId: st
   if (!response.ok || !body) return { state: 'unknown', reason: `Listing ${kind.label} returned HTTP ${response.status}.` };
   const entries = body[kind.key] ?? [];
   if (!Array.isArray(entries)) return { state: 'unknown', reason: `Google's list of ${kind.label} was not readable.` };
-  const listed = entries.map((entry) => kind.name(entry as Record<string, unknown>));
-  if (listed.some((name) => typeof name !== 'string' || !name)) return { state: 'unknown', reason: `Google listed ${kind.label} without a name.` };
-  const names = (listed as string[]).filter((name) => !(kind.ignore && name === ownBucket));
+  const names: string[] = [];
+  for (const entry of entries) {
+    const record = entry as Record<string, unknown>;
+    const name = kind.name(record);
+    if (typeof name !== 'string' || !name) return { state: 'unknown', reason: `Google listed ${kind.label} without a name.` };
+    if (kind.ignore && ignoreBucket(name, record)) continue;
+    names.push(name);
+  }
   // One name is enough to refuse. Nothing found counts as empty only when Google says the list is whole.
   const metadata = body.metadata as { unreachable?: unknown; continue?: unknown } | undefined;
   const partial = [body.unreachable, metadata?.unreachable, body.warnings].some((value) => Array.isArray(value) && value.length) || body.nextPageToken || metadata?.continue;
@@ -52,11 +58,13 @@ async function readKind(fetchImpl: typeof fetch, token: string, gcpProjectId: st
   return { state: 'known', names };
 }
 
-/** What is still in the project, by kind. `ownBucket`, the build bucket Hypervibe's own setup created, is not counted. */
-export async function readGcpProjectContents(fetchImpl: typeof fetch, token: string, gcpProjectId: string, ownBucket: string): Promise<{ state: 'known'; found: string[]; notChecked: string[] } | { state: 'unknown'; reason: string }> {
+/** What is still in the project, by kind. Hypervibe's own build and project-state buckets for this app are not counted. */
+export async function readGcpProjectContents(fetchImpl: typeof fetch, token: string, gcpProjectId: string,
+  ownBucket: string | ((name: string, entry: Record<string, unknown>) => boolean)): Promise<{ state: 'known'; found: string[]; notChecked: string[] } | { state: 'unknown'; reason: string }> {
+  const ignoreBucket = typeof ownBucket === 'string' ? (name: string) => name === ownBucket : ownBucket;
   const found: string[] = []; const notChecked: string[] = [];
   for (const kind of KINDS) {
-    const read = await readKind(fetchImpl, token, gcpProjectId, kind, ownBucket);
+    const read = await readKind(fetchImpl, token, gcpProjectId, kind, ignoreBucket);
     if (read.state === 'unknown') return read;
     if (read.state === 'off') { notChecked.push(kind.label); continue; }
     if (read.names.length) found.push(`${kind.label}: ${read.names.slice(0, 10).join(', ')}${read.names.length > 10 ? ` and ${read.names.length - 10} more` : ''}`);

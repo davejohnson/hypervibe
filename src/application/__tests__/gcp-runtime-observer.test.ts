@@ -1,10 +1,7 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { ensureGcpRuntimeObserver, gcpObserverNeedsRevocation, planGcpRuntimeObserver } from '../gcp-runtime-observer.js';
 import { runGcpProjectSetup, getGcpProjectSetupContribution } from '../../domain/services/gcp-project-setup.service.js';
-import { getGitHubAdapter } from '../../domain/services/github-ops.service.js';
-import { readGcpProject } from '../../adapters/providers/gcp/gcp-data.client.js';
-import { buildGcpObserverConfiguration, disableGcpObserverConfiguration, retainObserverRemovals, type GoogleObserver } from '../../adapters/providers/gcp/tofu/gcp-observer.config.js';
-import { composeGcpProjectConfiguration } from '../../adapters/providers/gcp/tofu/project-setup-executor.js';
+import { disableGcpObserverConfiguration, observerKey, retainObserverRemovals } from '../../adapters/providers/gcp/tofu/gcp-observer.config.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../../domain/spec/spec.schema.js';
 import type { CommandContext } from '../context.js';
@@ -12,13 +9,11 @@ import type { Project } from '../../domain/entities/project.entity.js';
 
 vi.mock('../../domain/services/gcp-project-setup.service.js', () => ({ runGcpProjectSetup: vi.fn(), getGcpProjectSetupContribution: vi.fn() }));
 vi.mock('../../domain/services/cloud-prepare.execute.js', () => ({ getDefaultAdminAccessToken: vi.fn(async () => 'admin-token') }));
-vi.mock('../../domain/services/github-ops.service.js', () => ({ getGitHubAdapter: vi.fn() }));
-vi.mock('../../adapters/providers/gcp/gcp-data.client.js', () => ({ readGcpProject: vi.fn() }));
 
 const project = { id: 'project-x', name: 'app' } as Project;
-const spec = (enabled = true) => ({ project: 'app', gitRemoteUrl: 'https://github.com/acme/app', environments: { dev: {
+const spec = (enabled = true) => ({ project: 'app', environments: { dev: {
   hosting: { provider: 'cloudrun', region: 'us-central1' }, services: { api: {}, daily: { workloadKind: 'cron' } },
-  ...(enabled ? { runtimeObservation: { branch: 'live' } } : {}),
+  ...(enabled ? { alarms: true } : {}),
 } } }) as unknown as ProjectSpec;
 const setup = vi.mocked(runGcpProjectSetup);
 let previous: EngineConfiguration | undefined;
@@ -35,8 +30,6 @@ beforeEach(() => {
   vi.clearAllMocks();
   previous = undefined;
   scope = { provider: 'cloudrun', projectId: 'hv-test-project', environmentId: 'us-central1', services: { api: { serviceId: 'web-v2' }, daily: { jobName: 'daily-902' } } };
-  vi.mocked(readGcpProject).mockImplementation(async () => Response.json({ name: 'projects/1234', projectId: 'hv-test-project', state: 'ACTIVE' }));
-  vi.mocked(getGitHubAdapter).mockReturnValue({ adapter: { getRepository: async () => ({ id: 99, full_name: 'acme/app', default_branch: 'live' }) } } as unknown as ReturnType<typeof getGitHubAdapter>);
   vi.mocked(getGcpProjectSetupContribution).mockImplementation(() => previous);
   setup.mockImplementation(async (params) => {
     if (params.confirm) previous = params.contribution.configuration;
@@ -44,33 +37,56 @@ beforeEach(() => {
   });
 });
 
-describe('Google runtime observer shared setup', () => {
-  it('previews exact Cloud Run and GitHub access, records only an approved binding, and removes grants on opt-out', async () => {
+describe('Google Cloud Monitoring alarms setup', () => {
+  it('creates service alarms from alarms: true with no GitHub identity, lets the deployment identity read them, and removes them on opt-out', async () => {
     await expect(run(false)).resolves.toBeUndefined();
     expect(setup).not.toHaveBeenCalled();
-    const preview = await run(true);
-    expect(preview).toMatchObject({ status: 'needs_access', accessId: 'runtime-observer', grants: { planId: 'reviewed' } });
+    const owner = { ...project, policies: { cloudPreparation: { cloudrun: { provider: 'cloudrun', version: 'gcp-cloudrun-v2', preparedAt: '2026-12-01T00:00:00.000Z',
+      gcpProjectId: 'hv-test-project', deployServiceAccountEmail: 'hypervibe-deploy@hv-test-project.iam.gserviceaccount.com' } } } } as typeof project;
+    const plan = await ensureGcpRuntimeObserver(context, { project: owner, spec: spec(true), environmentName: 'dev' });
+    expect(plan).toMatchObject({ status: 'needs_access', accessId: 'runtime-observer', grants: { planId: 'reviewed' } });
     expect(record).not.toHaveBeenCalled();
     const input = setup.mock.lastCall![0];
-    expect(input.runtimeObservationAccess!.join(' ')).toContain('logging.logEntries.list across hv-test-project');
-    expect(input.runtimeObservationAccess!.join(' ')).toContain('run.executions.list on projects/hv-test-project/locations/us-central1/jobs/daily-902');
-    const enabled = input.contribution.configuration;
-    const r = resource(enabled);
-    const key = input.contribution.id;
-    expect(r.google_iam_workload_identity_pool_provider![key]!.attribute_condition).toContain("assertion.repository_id == '99' && assertion.repository == 'acme/app' && assertion.workflow_ref == 'acme/app/.github/workflows/hypervibe-observe-dev.yml@refs/heads/live' && assertion.ref == 'refs/heads/live'");
-    expect(r.google_iam_workload_identity_pool_provider![key]!.attribute_condition).toContain("assertion.runner_environment == 'github-hosted' && assertion.run_attempt == '1'");
-    expect(Object.values(r.google_project_iam_custom_role!).map(role => role.permissions)).toEqual([['logging.logEntries.list'], ['run.executions.list']]);
-    expect(Object.values(r.google_cloud_run_v2_job_iam_member!)).toMatchObject([{ name: 'daily-902', location: 'us-central1' }]);
-    await run(true, true);
-    expect(gcpObserverNeedsRevocation(project.id, 'dev', { ...scope, runtimeObserver: undefined })).toBe(true);
-    const binding = scope.runtimeObserver as GoogleObserver;
-    expect(binding.services).toMatchObject({ api: { serviceId: 'projects/hv-test-project/locations/us-central1/services/web-v2' }, daily: { serviceId: 'projects/hv-test-project/locations/us-central1/jobs/daily-902' } });
-    const otherKey = 'observer_0000000000000000';
-    const other = buildGcpObserverConfiguration({ ...binding, environmentName: 'other', gcp: { ...binding.gcp, serviceAccount: 'hv-obs-0000000000000000@hv-test-project.iam.gserviceaccount.com', provider: 'projects/1234/locations/global/workloadIdentityPools/hv-obs-0000000000000000/providers/github' } }, otherKey, '99');
-    expect(() => composeGcpProjectConfiguration({ first: enabled, second: other })).not.toThrow();
+    const graph = JSON.stringify(input.contribution.configuration.files);
+    expect(graph).toContain('api — HTTP 5xx response');
+    expect(graph).toContain('daily — failed execution');
+    expect(graph).toContain('"role":"roles/monitoring.viewer"');
+    expect(graph).toContain('serviceAccount:hypervibe-deploy@hv-test-project.iam.gserviceaccount.com');
+    expect(graph).not.toContain('google_iam_workload_identity_pool');
+    expect(JSON.stringify(input.runtimeObservationAccess)).toContain('No GitHub repository is used');
+    await ensureGcpRuntimeObserver(context, { project: owner, spec: spec(true), environmentName: 'dev', approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' });
+    expect(gcpObserverNeedsRevocation(project.id, 'dev', scope)).toBe(true);
+    await ensureGcpRuntimeObserver(context, { project: owner, spec: spec(false), environmentName: 'dev', approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' });
+    const removed = setup.mock.lastCall![0];
+    expect(JSON.stringify(removed.contribution.configuration.files)).not.toContain('roles/monitoring.viewer');
+    expect(removed.runtimeObservationAccess!.join(' ')).toContain('Remove the read-only Cloud Monitoring access');
+    expect(gcpObserverNeedsRevocation(project.id, 'dev', scope)).toBe(false);
+  });
+
+  it('cleanly disables a legacy GCP observer WIF pool and service account when upgrading or opting out', async () => {
+    const key = observerKey(project.id, 'dev');
+    const file = key.replaceAll('_', '-') + '.tf.json';
+    previous = {
+      files: {
+        [file]: {
+          resource: {
+            google_service_account: { [key]: { project: 'hv-test-project', account_id: 'hv-obs-1234', disabled: false } },
+            google_iam_workload_identity_pool: { [key]: { project: 'hv-test-project', disabled: false } },
+            google_iam_workload_identity_pool_provider: { [key]: { project: 'hv-test-project', disabled: false } },
+            google_service_account_iam_member: { [key]: { role: 'roles/iam.workloadIdentityUser' } },
+            google_project_iam_member: { [key]: { role: 'projects/hv-test-project/roles/' + key + '_logs' } },
+          },
+        },
+      },
+      resources: {
+        ['google_service_account.' + key]: { actionId: 'observer:sa', kind: 'ci', name: 'sa' },
+        ['google_service_account_iam_member.' + key]: { actionId: 'observer:impersonate', kind: 'ci', name: 'impersonate' },
+        ['google_project_iam_member.' + key]: { actionId: 'observer:logs', kind: 'ci', name: 'logs' },
+      },
+    };
+    scope.runtimeObserver = { provider: 'gcp' };
     const off = await run(false);
     expect(off?.status).toBe('needs_access');
-    expect(scope.runtimeObserver).toEqual(binding);
     expect(setup.mock.lastCall![0].allowDestroyAddresses).toContain('google_service_account_iam_member.' + key);
     await run(false, true);
     expect(scope.runtimeObserver).toBeNull();
@@ -79,18 +95,11 @@ describe('Google runtime observer shared setup', () => {
     expect(disabled.google_service_account?.[key]?.disabled).toBe(true);
     expect(disabled.google_iam_workload_identity_pool_provider?.[key]?.disabled).toBe(true);
     expect(Object.keys(disabled).filter(t => t.endsWith('_iam_member'))).toEqual([]);
-    expect(previous!.files['observer-dashboard-' + key.replaceAll('_', '-') + '.tf.json']).toBeUndefined();
     const retry = disableGcpObserverConfiguration(previous!, key);
     expect(retainObserverRemovals(retry, previous, key)).toContain('google_service_account_iam_member.' + key);
-    expect(retry).toEqual(previous);
-    const combined = composeGcpProjectConfiguration({ first: previous!, second: other });
-    expect(Object.keys(combined.resources)).toContain('google_service_account_iam_member.' + otherKey);
   });
 
-  it('rejects unauthorized branch selection, missing native workloads and failed or uncertain access changes without publishing credentials or bindings', async () => {
-    const bad = spec();
-    bad.environments.dev!.runtimeObservation!.branch = 'feature';
-    await expect(ensureGcpRuntimeObserver(context, { project, spec: bad, environmentName: 'dev' })).rejects.toThrow(/current default branch/);
+  it('rejects missing native workloads and failed access changes without publishing bindings', async () => {
     const native = scope.services;
     scope.services = {};
     await expect(run(true)).rejects.toThrow(/applied Cloud Run workload identity/);
@@ -104,7 +113,7 @@ describe('Google runtime observer shared setup', () => {
   });
 });
 
-it('reconciles native dashboards and alerts for an applied resource-only environment without a GitHub collector identity', async () => {
+it('reconciles native dashboards and alerts for an applied resource-only environment', async () => {
   const selected = spec();
   const env = selected.environments.dev!;
   env.services = {};
@@ -117,53 +126,10 @@ it('reconciles native dashboards and alerts for an applied resource-only environ
   const graph = JSON.stringify(input.contribution.configuration.files);
   for (const metric of ['database/cpu/utilization', 'stats/memory/usage_ratio', 'storage.googleapis.com/api/request_count', 'subscription/oldest_unacked_message_age_by_region']) expect(graph).toContain(metric);
   expect(graph).not.toContain('google_iam_workload_identity_pool');
-  expect(getGitHubAdapter).not.toHaveBeenCalled();
   expect(record).not.toHaveBeenCalled();
 });
 
-// Observed live on 2026-12-01: alarms existed only as part of the scheduled GitHub observer, and nothing could read their state.
-it('creates service alarms from the alarms setting alone, with no GitHub identity, and lets the deployment identity read them', async () => {
-  const selected = spec();
-  const env = selected.environments.dev!;
-  delete (env as { runtimeObservation?: unknown }).runtimeObservation;
-  Object.assign(env, { alarms: true });
-  const owner = { ...project, policies: { cloudPreparation: { cloudrun: { provider: 'cloudrun', version: 'gcp-cloudrun-v2', preparedAt: '2026-12-01T00:00:00.000Z',
-    gcpProjectId: 'hv-test-project', deployServiceAccountEmail: 'hypervibe-deploy@hv-test-project.iam.gserviceaccount.com' } } } } as typeof project;
-  const plan = await ensureGcpRuntimeObserver(context, { project: owner, spec: selected, environmentName: 'dev' });
-  expect(plan?.status).toBe('needs_access');
-  const input = setup.mock.lastCall![0];
-  const graph = JSON.stringify(input.contribution.configuration.files);
-  expect(graph).toContain('api — HTTP 5xx response');
-  expect(graph).toContain('daily — failed execution');
-  expect(graph).toContain('"role":"roles/monitoring.viewer"');
-  expect(graph).toContain('serviceAccount:hypervibe-deploy@hv-test-project.iam.gserviceaccount.com');
-  expect(graph).not.toContain('google_iam_workload_identity_pool');
-  expect(JSON.stringify(input.runtimeObservationAccess)).toContain('No GitHub repository is used');
-  expect(getGitHubAdapter).not.toHaveBeenCalled();
-});
-
-// Seen live on 2026-12-01: an environment watched by the GitHub observer had alert policies, but hv_status could not
-// read their state because only the alarms-only path gave the deployment identity read access.
-it('lets the deployment identity read alarms when the GitHub observer is used, and takes that access away on opt-out', async () => {
-  const owner = { ...project, policies: { cloudPreparation: { cloudrun: { provider: 'cloudrun', version: 'gcp-cloudrun-v2', preparedAt: '2026-12-01T00:00:00.000Z',
-    gcpProjectId: 'hv-test-project', deployServiceAccountEmail: 'hypervibe-deploy@hv-test-project.iam.gserviceaccount.com' } } } } as typeof project;
-  const go = (enabled: boolean) => ensureGcpRuntimeObserver(context, { project: owner, spec: spec(enabled), environmentName: 'dev', approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' });
-  await go(true);
-  const input = setup.mock.lastCall![0];
-  const graph = JSON.stringify(input.contribution.configuration.files);
-  expect(graph).toContain('google_iam_workload_identity_pool');
-  expect(graph).toContain('"role":"roles/monitoring.viewer"');
-  expect(graph).toContain('serviceAccount:hypervibe-deploy@hv-test-project.iam.gserviceaccount.com');
-  expect(input.runtimeObservationAccess!.join(' ')).toContain('roles/monitoring.viewer, read-only');
-  await go(false);
-  const removed = setup.mock.lastCall![0];
-  expect(JSON.stringify(removed.contribution.configuration.files)).not.toContain('roles/monitoring.viewer');
-  expect(removed.runtimeObservationAccess!.join(' ')).toContain('Remove the read-only Cloud Monitoring access');
-});
-
-it('retires only its former alert and grant addresses, updates replacement filters, and disables the collector after the last workload', async () => {
-  await run(true, true);
-  const former = scope.runtimeObserver as GoogleObserver;
+it('retires only its former alert addresses and updates replacement filters', async () => {
   const selected = spec();
   const env = selected.environments.dev!;
   env.services = {};
@@ -172,16 +138,8 @@ it('retires only its former alert and grant addresses, updates replacement filte
   scope.engine = { cache: { instanceName: 'redis-one' }, storage: ['photos'] };
   const params = { project, spec: selected, environmentName: 'dev' };
   const approval = { approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' };
-  vi.mocked(getGitHubAdapter).mockClear();
-  await ensureGcpRuntimeObserver(context, params);
-  expect(getGitHubAdapter).not.toHaveBeenCalled();
-  expect(scope.runtimeObserver).toEqual(former);
-  const retire = setup.mock.lastCall![0];
-  expect(retire.allowDestroyAddresses?.filter(a => a.startsWith('google_cloud_run_v2_job_iam_member.'))).toHaveLength(1);
-  const key = retire.contribution.id;
   await ensureGcpRuntimeObserver(context, { ...params, ...approval });
-  expect(scope.runtimeObserver).toBeNull();
-  expect(resource(previous!).google_service_account?.[key]?.disabled).toBe(true);
+  const key = setup.mock.lastCall![0].contribution.id;
   const chart = (config: EngineConfiguration) => config.files['observer-dashboard-' + key.replaceAll('_', '-') + '.tf.json'] as {
     resource: { google_monitoring_alert_policy: Record<string, { display_name: string; conditions: { condition_threshold: { filter: string }[] }[] }> };
   };
@@ -205,14 +163,13 @@ it('retires only its former alert and grant addresses, updates replacement filte
   await expect(ensureGcpRuntimeObserver(context, params)).rejects.toThrow(/unrecognized resource/);
 });
 
-it('changes a job-scoped read grant and alert when a deployed workload changes kind', async () => {
+it('updates alert filters when a deployed workload changes kind', async () => {
   await run(true, true);
   const selected = spec();
   selected.environments.dev!.services.daily!.workloadKind = 'worker';
   scope.services = { api: { serviceId: 'web-v2' }, daily: { workerPoolName: 'daily-worker-1' } };
   await ensureGcpRuntimeObserver(context, { project, spec: selected, environmentName: 'dev' });
   const input = setup.mock.lastCall![0];
-  expect(input.allowDestroyAddresses!.some(a => a.startsWith('google_cloud_run_v2_job_iam_member.'))).toBe(true);
   const desired = JSON.stringify(input.contribution.configuration.files);
   expect(desired).toContain('daily-worker-1');
   expect(desired).toContain('container/completed_probe_count');

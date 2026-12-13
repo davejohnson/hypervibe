@@ -1,9 +1,9 @@
 import { execFile } from 'child_process';
 import crypto from 'crypto';
-import { LOCAL_PAGE_ICON_LINK } from '../../../utils/local-page-icon.js';
-import { listenForSignInCallback, SIGN_IN_CALLBACK_UNAVAILABLE } from '../../../utils/sign-in-callback.js';
-import http from 'http';
-import type { AddressInfo } from 'net';
+import { startLocalWebServer, type LocalWebServer } from '../../../application/local-web-server.js';
+import { requestingAgent } from '../../../application/requesting-agent.js';
+import { escapeHtml, renderDoneCard, renderLocalPage, renderTrustPanel } from '../../../presentation/local-page-shell.js';
+import { SIGN_IN_CALLBACK_UNAVAILABLE } from '../../../utils/sign-in-callback.js';
 import packagedClient from './google-desktop-client.json' with { type: 'json' };
 
 /**
@@ -50,8 +50,21 @@ function openInBrowser(url: string): void {
   execFile(command, [url], () => { /* the URL is also returned for manual opening */ });
 }
 
-const PAGE = (title: string, body: string) => `<!doctype html><meta charset="utf-8">${LOCAL_PAGE_ICON_LINK}<title>${title}</title>
-<body style="font-family:system-ui;max-width:32rem;margin:4rem auto;line-height:1.5"><h1>${title}</h1><p>${body}</p></body>`;
+function renderGoogleCallbackPage(title: string, body: string, done = false) {
+  const panelBody = done
+    ? renderDoneCard({ title, messageHtml: escapeHtml(body) })
+    : `<p class="eyebrow">Google Cloud sign-in</p><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>`;
+  return renderLocalPage({
+    tabTitle: title,
+    mainHtml: `<div class="task-panel">${panelBody}</div>`,
+    afterMainHtml: renderTrustPanel({
+      storedWhere: 'Used once for Google Cloud setup, kept in memory only and never saved',
+      agent: requestingAgent(),
+      checkedAgainst: 'Google',
+    }),
+    referrerMeta: 'no-referrer',
+  });
+}
 
 export interface BrowserSignInOptions {
   client: GoogleOAuthClient;
@@ -62,62 +75,78 @@ export interface BrowserSignInOptions {
   fetchImpl?: typeof fetch;
 }
 
-/** Runs the sign-in and resolves with an access token held only in memory. */
+/** Runs the sign-in on Hypervibe's shared local task server and resolves with an access token held only in memory. */
 export async function signInWithGoogle(options: BrowserSignInOptions): Promise<string> {
   const verifier = crypto.randomBytes(32).toString('base64url');
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
   const state = crypto.randomBytes(16).toString('base64url');
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  return new Promise<string>((resolve, reject) => {
-    let settled = false;
-    const finish = (error: Error | null, token?: string) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      server.close();
-      if (error) reject(error); else resolve(token!);
-    };
-    const server = http.createServer(async (request, response) => {
-      const url = new URL(request.url ?? '/', 'http://127.0.0.1');
-      if (url.pathname !== '/callback') { response.writeHead(404).end(); return; }
-      if (url.searchParams.get('state') !== state) {
-        response.writeHead(400, { 'Content-Type': 'text/html' }).end(PAGE('Sign-in not accepted', 'This response did not come from the sign-in Hypervibe started. You can close this tab.'));
-        return;
-      }
-      const code = url.searchParams.get('code');
-      if (!code) {
-        response.writeHead(200, { 'Content-Type': 'text/html' }).end(PAGE('Sign-in cancelled', 'Nothing was changed. You can close this tab and ask your assistant to try again.'));
-        finish(new Error('Google sign-in was cancelled.'));
-        return;
-      }
-      try {
-        const redirectUri = `http://127.0.0.1:${(server.address() as AddressInfo).port}/callback`;
-        const exchange = await fetchImpl('https://oauth2.googleapis.com/token', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-          body: new URLSearchParams({
-            code, code_verifier: verifier, grant_type: 'authorization_code', redirect_uri: redirectUri,
-            client_id: options.client.clientId,
-            ...(options.client.clientSecret ? { client_secret: options.client.clientSecret } : {}),
-          }),
-        });
-        const body = await exchange.json() as { access_token?: string; error?: string };
-        if (!exchange.ok || !body.access_token) throw new Error(`Google did not complete sign-in (${body.error ?? exchange.status}).`);
-        response.writeHead(200, { 'Content-Type': 'text/html' }).end(PAGE('Signed in', 'Hypervibe can now set up Google Cloud. You can close this tab and return to your assistant.'));
-        finish(null, body.access_token);
-      } catch (error) {
-        response.writeHead(200, { 'Content-Type': 'text/html' }).end(PAGE('Sign-in failed', 'Nothing was changed. You can close this tab and ask your assistant to try again.'));
-        finish(error instanceof Error ? error : new Error(String(error)));
-      }
+  let settled = false;
+  let resolve!: (token: string) => void;
+  let reject!: (error: Error) => void;
+  const result = new Promise<string>((res, rej) => { resolve = res; reject = rej; });
+  let server: LocalWebServer | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const finish = (error: Error | null, token?: string, delayClose = false) => {
+    if (settled) return;
+    settled = true;
+    if (timer) clearTimeout(timer);
+    if (delayClose) setTimeout(() => { void server?.close(); }, 500).unref();
+    else void server?.close();
+    if (error) reject(error); else resolve(token!);
+  };
+
+  try {
+    server = await startLocalWebServer({
+      port: 0,
+      referrerPolicy: 'no-referrer',
+      handle: async (ctx) => {
+        if (ctx.url.pathname !== '/callback') { ctx.sendStatus(404); return; }
+        if (ctx.method !== 'GET') { ctx.sendStatus(405); return; }
+        const send = (status: number, title: string, message: string, done = false) => {
+          const rendered = renderGoogleCallbackPage(title, message, done);
+          ctx.sendHtml(rendered.html, rendered.csp, status);
+        };
+        if (ctx.url.searchParams.get('state') !== state) {
+          send(400, 'Sign-in not accepted', 'This response did not come from the sign-in Hypervibe started. You can close this tab.');
+          return;
+        }
+        const code = ctx.url.searchParams.get('code');
+        if (!code) {
+          send(200, 'Sign-in cancelled', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
+          finish(new Error('Google sign-in was cancelled.'), undefined, true);
+          return;
+        }
+        try {
+          const redirectUri = `${ctx.origin}/callback`;
+          const exchange = await fetchImpl('https://oauth2.googleapis.com/token', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({
+              code, code_verifier: verifier, grant_type: 'authorization_code', redirect_uri: redirectUri,
+              client_id: options.client.clientId,
+              ...(options.client.clientSecret ? { client_secret: options.client.clientSecret } : {}),
+            }),
+          });
+          const body = await exchange.json() as { access_token?: string; error?: string };
+          if (!exchange.ok || !body.access_token) throw new Error(`Google did not complete sign-in (${body.error ?? exchange.status}).`);
+          send(200, 'Signed in', 'Hypervibe can now set up Google Cloud. You can close this tab and return to your assistant.', true);
+          finish(null, body.access_token, true);
+        } catch (error) {
+          send(200, 'Sign-in failed', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
+          finish(error instanceof Error ? error : new Error(String(error)), undefined, true);
+        }
+      },
     });
-    const timer = setTimeout(() => finish(new Error('Google sign-in timed out. Ask your assistant to try again.')), options.timeoutMs ?? 5 * 60 * 1000);
-    void listenForSignInCallback(server).then(port => {
-      if (port === undefined) return finish(new Error(SIGN_IN_CALLBACK_UNAVAILABLE));
-      const redirectUri = `http://127.0.0.1:${port}/callback`;
-      const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge });
-      options.onUrl?.(url);
-      (options.openBrowser ?? openInBrowser)(url);
-    });
-  });
+  } catch {
+    throw new Error(SIGN_IN_CALLBACK_UNAVAILABLE);
+  }
+  timer = setTimeout(() => finish(new Error('Google sign-in timed out. Ask your assistant to try again.')), options.timeoutMs ?? 5 * 60 * 1000);
+  const redirectUri = `${server.origin}/callback`;
+  const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge });
+  options.onUrl?.(url);
+  (options.openBrowser ?? openInBrowser)(url);
+  return result;
 }

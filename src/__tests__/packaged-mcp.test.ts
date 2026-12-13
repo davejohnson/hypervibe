@@ -99,6 +99,14 @@ describe('fresh npm package over stdio', () => {
       }
       cpSync(path.join(root, 'test/fixtures/packaged-google-sign-in.mjs'), path.join(installed, 'test-google-sign-in.mjs'));
       run(process.execPath, ['test-google-sign-in.mjs', clientId, clientSecret], installed);
+      // Inheriting a test-only encryption env var must never alter shipped OpenTofu key derivation settings.
+      const shippedEncryption = run(process.execPath, [
+        '--input-type=module', '-e',
+        'import { encryptionEnvironment } from "./dist/adapters/engine/opentofu/workspace.js"; console.log(encryptionEnvironment("a".repeat(43)).TF_ENCRYPTION);',
+      ], installed, { HYPERVIBE_TEST_FAST_PBKDF2: '1' });
+      expect(shippedEncryption).toContain(`key_provider "pbkdf2" "hypervibe" { passphrase = "${'a'.repeat(43)}" }`);
+      expect(shippedEncryption).not.toContain('iterations');
+      expect(shippedEncryption).not.toContain('sha256');
       const report = JSON.parse(run(process.execPath, [path.join(root, 'scripts/smoke-mcp-package.mjs'), installed]));
       expect(report.kind).toBe('sdk-stdio-contract');
       expect(report.version).toBe(metadata.version);

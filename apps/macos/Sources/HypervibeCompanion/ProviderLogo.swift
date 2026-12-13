@@ -151,7 +151,11 @@ private struct ProviderVisual {
             self.init("SendGrid", background: Color(red: 0.08, green: 0.55, blue: 0.88), foreground: .white, mark: .sendGrid)
         case "stripe":
             self.init("Stripe", background: Color(red: 0.39, green: 0.36, blue: 1), foreground: .white, mark: .letters("S"))
-        case "cloudrun", "cloudsql", "gcp-pubsub":
+        case "aws":
+            self.init("AWS", background: Color(red: 0.14, green: 0.17, blue: 0.21), foreground: .orange, mark: .symbol("cloud.fill"))
+        case "azure":
+            self.init("Azure", background: .blue, foreground: .white, mark: .letters("A"))
+        case "gcp", "cloudrun", "cloudsql", "gcp-pubsub":
             self.init("Google Cloud", background: Color(red: 0.26, green: 0.52, blue: 0.96), foreground: .white, mark: .symbol("cloud.fill"))
         case "database", "postgres":
             self.init("PostgreSQL", background: Color(red: 0.20, green: 0.41, blue: 0.58), foreground: .white, mark: .symbol("cylinder.fill"))

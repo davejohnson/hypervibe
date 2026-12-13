@@ -57,7 +57,7 @@ OpenTofu and has been removed. A replacement must use the managed engine.
 An existing database whose `providerScope` is absent or a valid, nonconflicting
 partial identity may receive one
 confirmed `database-bindings` action. The shared planner uses the native
-`dailyBackups.observe` source, before any managed-program projection. Every
+`observeRecoverySource` adapter read. Every
 scope coordinate must agree with the legacy component or its same-provider
 environment binding. Missing, malformed or conflicting evidence is not authority
 to infer placement, adopt another database or overwrite existing scope.
@@ -148,7 +148,7 @@ hosting providers; adding a provider requires updating that explicit review.
 
 | Database provider | Native model checked | Current Hypervibe recovery implementation |
 | --- | --- | --- |
-| Railway | [Volume backups](https://docs.railway.com/volumes/backups): native restore replaces the original service's volume within its project/environment. Volume deletion removes its backups. | Named native checkpoint; no isolated native-volume restore adapter. The separate [logical retained-set runtime](postgres-logical-backup-runtime.md) restores copied SQL bytes into a fresh local PostgreSQL instance. |
+| Railway | [Volume backups](https://docs.railway.com/volumes/backups): native restore replaces the original service's volume within its project/environment. Volume deletion removes its backups. | Named native checkpoint and native daily volume schedule; no isolated native-volume restore adapter. |
 | Cloud SQL | [BackupRun API](https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1beta4/backupRuns): IDs are scoped to an instance and native statuses distinguish successful, pending and failed backups. [Recovery](https://docs.cloud.google.com/sql/docs/postgres/backup-recovery/restore): PITR creates another instance. | OpenTofu-managed backup/PITR policy; named checkpoints and restore drills are unavailable. |
 | RDS | [Snapshot restore](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_RestoreFromSnapshot.html) creates a new instance. Snapshot identity is not a volume-instance identity; an available instance can still be loading data. | Checkpoint and drill unsupported by Hypervibe. |
 | Azure PostgreSQL | [Backup/restore](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/concepts-backup-restore): PITR creates a server; on-demand backup eligibility depends on tier/storage. [Restore configuration](https://learn.microsoft.com/en-us/azure/postgresql/backup-restore/how-to-restore-full-backup) requires its own checks. | Checkpoint and drill unsupported by Hypervibe. |

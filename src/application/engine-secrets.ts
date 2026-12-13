@@ -1,6 +1,8 @@
+import type { SafeNextCall } from './results.js';
 import { retainedAliasConflict, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { EngineBinding } from './infrastructure-engine.js';
 import { recaptchaInputGuidance } from '../domain/spec/recaptcha.js';
+import { turnstileInputGuidance } from '../domain/spec/turnstile.js';
 import fs from 'fs';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import path from 'path';
@@ -15,9 +17,9 @@ import type { CommandContext } from './context.js';
 import { contextRows } from './local-connect-page.js';
 import { escapeHtml, serveMultiPastePage, type PasteField } from './local-paste-page.js';
 import { checkKnownSecret, keyHintHtml, KNOWN_SECRETS } from './local-secret-page.js';
+import { supportsCloudRuntimeKeylessProvider, WORKLOAD_IDENTITY_PROVIDERS, workloadIdentityProviderForKey, type CloudRuntimeHostingProvider } from '../domain/services/workload-identity-federation.js';
 import { serveRevealPage } from './local-reveal-page.js';
 import { requestingAgent } from './requesting-agent.js';
-import { declaredDotenvCollection } from './declared-dotenv-collection.js';
 
 /**
  * Where an OpenTofu-managed environment keeps its runtime settings: Google
@@ -28,7 +30,7 @@ import { declaredDotenvCollection } from './declared-dotenv-collection.js';
 export interface EngineSecretStore {
   /** "Google Secret Manager", "AWS Parameter Store", "Azure Key Vault" */
   name: string;
-  observe(key: string): Promise<'present' | 'absent' | { unknown: string }>;
+  observe(key: string): Promise<'present' | 'absent' | { unknown: string; nextCall?: SafeNextCall }>;
   /** Saves a value; returns a displayable error on failure. */
   write(key: string, value: string): Promise<string | undefined>;
   /**
@@ -55,9 +57,13 @@ export function withRuntimeInspection<T extends EngineSecretStore>(store: T, nat
   } };
 }
 
-export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
-  const { cloudEngineFor, gcpEngine } = await import('./cloud-engines.js');
-  const store = await (cloudEngineFor(spec, environmentName) ?? gcpEngine).secretStore(ctx, project, spec, environmentName);
+export type SecretStoreBlocked = { blocked: string; nextCall?: SafeNextCall };
+
+export async function engineSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked> {
+  const { cloudEngineFor } = await import('./cloud-engines.js');
+  const engine = cloudEngineFor(spec, environmentName);
+  if (!engine) return { blocked: `No cloud secret store is configured for ${environmentName}. Check its hosting provider with hv_spec.` };
+  const store = await engine.secretStore(ctx, project, spec, environmentName);
   if ('blocked' in store) return store;
   const aliases = databaseEnvAliasKeys(spec.environments[environmentName]!);
   const conflict = (keys: string[]) => {
@@ -85,12 +91,13 @@ export async function engineSecretStore(ctx: CommandContext, project: Project, s
  */
 export function engineOutsideKeys(spec: ProjectSpec, environmentName: string, importedSecrets: string[] = []): string[] {
   const declared = Object.entries(spec.secrets ?? {})
-    .filter(([, secret]) => secret.ownership !== 'hypervibe' && secret.environments.includes(environmentName))
+    .filter(([, secret]) => secret.ownership === 'delegated' && secret.environments.includes(environmentName))
     .map(([key]) => key);
   const environment = spec.environments?.[environmentName];
   // The managed engines supply declared database aliases from the target login, even if an old migration imported the same name.
   const aliases = environment?.services && isEngineManaged(environment) ? databaseEnvAliasKeys(environment) : undefined;
-  return [...new Set([...declared, ...importedSecrets.filter(key => !aliases?.has(key))])].sort();
+  const removed = new Set(environment?.removeEnvVars ?? []);
+  return [...new Set([...declared, ...importedSecrets.filter(key => !aliases?.has(key) && !removed.has(key))])].sort();
 }
 
 /** Outside keys the spec declares required: false: the app runs without them, so a missing value never blocks. */
@@ -121,11 +128,11 @@ export async function presentBuildTokenKey(spec: ProjectSpec, environmentName: s
 }
 
 /** The outside keys with no value yet; unknown stops everything rather than guessing absence. */
-export async function missingOutsideKeys(store: EngineSecretStore, keys: string[]): Promise<{ missing: string[] } | { blocked: string }> {
+export async function missingOutsideKeys(store: EngineSecretStore, keys: string[]): Promise<{ missing: string[] } | SecretStoreBlocked> {
   const missing: string[] = [];
   for (const key of keys) {
     const observed = await store.observe(key);
-    if (typeof observed === 'object') return { blocked: observed.unknown };
+    if (typeof observed === 'object') return { blocked: observed.unknown, ...(observed.nextCall && { nextCall: observed.nextCall }) };
     if (observed === 'absent') missing.push(key);
   }
   return { missing };
@@ -156,7 +163,7 @@ export function localKeyValues(directory: string | undefined, environmentName: s
 export type CollectResult =
   | { status: 'collected'; keys: string[] }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
-  | { status: 'blocked'; message: string };
+  | { status: 'blocked'; message: string; nextCall?: SafeNextCall };
 
 /**
  * Collects outside keys on one local page: each with a link to the issuing
@@ -175,7 +182,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   missingOnly?: boolean;
 }): Promise<CollectResult> {
   const store = params.store ?? await engineSecretStore(ctx, params.project, params.spec, params.environmentName);
-  if ('blocked' in store) return { status: 'blocked', message: store.blocked };
+  if ('blocked' in store) return { status: 'blocked', message: store.blocked, ...(store.nextCall && { nextCall: store.nextCall }) };
   const outside = engineOutsideKeys(params.spec, params.environmentName, params.importedSecrets);
   const unknown = (params.keys ?? []).filter((key) => !outside.includes(key));
   if (unknown.length) {
@@ -188,65 +195,50 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   const missingOnly = !named || params.missingOnly === true;
   if (missingOnly) {
     const missing = await missingOutsideKeys(store, keys);
-    if ('blocked' in missing) return { status: 'blocked', message: missing.blocked };
+    if ('blocked' in missing) return { status: 'blocked', message: missing.blocked, ...(missing.nextCall && { nextCall: missing.nextCall }) };
     keys = missing.missing;
   }
   if (!keys.length) return { status: 'collected', keys: [] };
 
   const environmentSpec = params.spec.environments[params.environmentName]!;
-  const googleKeys = recaptchaInputGuidance(environmentSpec.recaptcha, keys, params.environmentName);
+  const googleKeys = recaptchaInputGuidance(environmentSpec.recaptcha, keys, params.environmentName)
+    ?? turnstileInputGuidance(environmentSpec.turnstile, keys, params.environmentName);
   if (googleKeys) return { status: 'needs_secrets', keys, message: googleKeys };
   const forwardedFrom = Object.values(params.spec.environments)
     .find((other) => (other as { domainTarget?: { environment?: string } }).domainTarget?.environment === params.environmentName)?.domain;
   const domain = (forwardedFrom ?? environmentSpec.domain)?.trim().toLowerCase() ?? params.project.name;
   // Settings issued with a key (a reCAPTCHA site key) go on the same page, right after it.
-  const declaredKeys = keys.filter(key => params.spec.secrets?.[key]?.credential?.source?.startsWith('dotenv:'));
-  const defaults = keys.filter(key => !declaredKeys.includes(key));
-  const local: Record<string, { file: string; value: string }> = defaults.length ? localKeyValues(params.sourceDirectory, params.environmentName, defaults) : {};
-  const destinations = new Map<string, string>();
-  const sourceRows: Array<[string, string]> = [];
-  const declaredSource = (key: string) => declaredDotenvCollection(params.spec, params.environmentName, key, params.sourceDirectory, store, params.importedSecrets);
-  for (const key of declaredKeys) {
-    const selected = declaredSource(key)!;
-    if ('blocked' in selected && (!selected.destination || !missingOnly && keys.length === 1)) {
-      return { status: 'blocked', message: selected.blocked };
-    }
-    const destination = selected.destination!;
-    destinations.set(key, destination);
-    sourceRows.push([key + ' destination', destination]);
-    if ('blocked' in selected) {
-      sourceRows.push([key + ' source', selected.blocked]);
-      continue;
-    }
-    local[key] = selected;
-  }
+  const local: Record<string, { file: string; value: string }> = keys.length ? localKeyValues(params.sourceDirectory, params.environmentName, keys) : {};
   const companionOf = (key: string) => Object.entries(KNOWN_SECRETS).find(([, known]) => known.companions?.some((companion) => companion.key === key));
   const optional = (key: string) => { const declared = params.spec.secrets?.[key]; return Boolean(declared && 'required' in declared && declared.required === false); };
   const fields: PasteField[] = keys.map((key) => {
-    const purpose = params.spec.secrets?.[key]?.credential?.purpose;
-    const fromFile = { ...(purpose ? { description: purpose } : {}),
+    const fromFile = {
       ...(local[key] ? { fromFile: path.resolve(params.sourceDirectory ?? '.', local[key]!.file) } : {}), ...(optional(key) ? { optional: true } : {}) };
     const parent = companionOf(key);
     if (parent) return { id: key, ...fromFile, noteHtml: parent[1].companions!.find((companion) => companion.key === key)!.hintHtml };
     const known = KNOWN_SECRETS[key];
+    const wifProvider = workloadIdentityProviderForKey(key);
+    const hostingProvider = environmentSpec.hosting.provider;
+    const supportsKeyless = Boolean(
+      wifProvider
+      && ['cloudrun', 'aws', 'azure'].includes(hostingProvider)
+      && supportsCloudRuntimeKeylessProvider(wifProvider, hostingProvider as CloudRuntimeHostingProvider)
+    );
+    const wifNoteHtml = supportsKeyless && wifProvider
+      ? wifProvider === 'gemini'
+        ? '<br><strong>Keyless option:</strong> On Google Cloud Run you can call Gemini through Vertex AI with Cloud Run’s native service account by setting <code>ownership: "federated"</code> and <code>provider: "gemini"</code> in <code>hv_spec</code> instead of storing a static key.'
+        : `<br><strong>Keyless option:</strong> You can also configure <a href="${escapeHtml(WORKLOAD_IDENTITY_PROVIDERS[wifProvider].setupUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(WORKLOAD_IDENTITY_PROVIDERS[wifProvider].serviceName)} Workload Identity Federation</a> and record its non-secret IDs in <code>hv_spec</code> with <code>ownership: "federated"</code> instead of storing a static key.`
+      : '';
     return known
-      ? { id: key, ...fromFile, link: { url: known.url, label: `Open ${known.service}'s key page`, hintHtml: keyHintHtml(known), copy: { label: 'Name it', value: `${domain}-${params.environmentName}` } } }
+      ? { id: key, ...fromFile, link: { url: known.url, label: `Open ${known.service}'s key page`, hintHtml: keyHintHtml(known) + wifNoteHtml, copy: { label: 'Name it', value: `${domain}-${params.environmentName}` } } }
       : { id: key, ...fromFile };
   });
   const agent = requestingAgent();
   const collected = await serveMultiPastePage({
-    key: JSON.stringify(['collect', params.project.id, params.environmentName, missingOnly, keys,
-      [...destinations].map(([key, destination]) => [key, local[key]?.file, destination])]), provider: 'secret', scope: params.environmentName,
+    key: JSON.stringify(['collect', params.project.id, params.environmentName, missingOnly, keys]), provider: 'secret', scope: params.environmentName,
     ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}), ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
     accept: async (key, value) => {
-      let fromFile = typeof value === 'object' && 'fromFile' in value ? local[key] : undefined;
-      if (fromFile && destinations.has(key)) {
-        const current = declaredSource(key);
-        if (!current || 'blocked' in current || current.file !== fromFile.file || current.value !== fromFile.value || current.destination !== destinations.get(key)) {
-          return { ok: false, error: 'The declared source or destination changed. Reopen collection to review the current selection.' };
-        }
-        fromFile = current;
-      }
+      const fromFile = typeof value === 'object' && 'fromFile' in value ? local[key] : undefined;
       if (typeof value !== 'string' && !fromFile) return { ok: false, error: 'Paste the value from the service that issued it.' };
       const secret = fromFile ? fromFile.value : value as string;
       const known = KNOWN_SECRETS[key];
@@ -264,7 +256,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
       tabTitle: `Keys for ${params.environmentName}`, eyebrow: 'Add keys',
       titleHtml: `Add ${keys.length} key${keys.length === 1 ? '' : 's'} for ${escapeHtml(params.environmentName)}`,
       leadHtml: `${escapeHtml(agent)} needs ${keys.length === 1 ? 'this key' : 'these keys'} from the services ${escapeHtml(params.project.name)} uses${params.purpose ? ` to ${escapeHtml(params.purpose)}` : ''}. ${Object.keys(local).length ? 'Use a value your .env files already have, or create' : 'Create'} each one, paste it, and save.`,
-      rows: [...contextRows({ agent, project: params.project.name, environment: params.environmentName }), ['Domain', domain], ...sourceRows],
+      rows: [...contextRows({ agent, project: params.project.name, environment: params.environmentName }), ['Domain', domain]],
       fields, agent, storedWhere: `Saved to ${store.name} for ${params.environmentName}`, doneTitle: 'All keys are saved',
     },
   });

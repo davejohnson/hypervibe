@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   toolSuccess,
   toolError,
+  continueWith,
   wrapHandler,
   HvError,
   type ToolEnvelope,
@@ -77,6 +78,12 @@ describe('toolSuccess', () => {
     });
   });
 
+  it('does not show a stop sign when a refused action has a safe next review', () => {
+    const response = toolError('VALIDATION', 'Review a new plan.', continueWith({ command: 'hv_plan', doing: 'preparing a review' }));
+    expect(rendered(response)).toContain('→  AGENT INSTRUCTION');
+    expect(rendered(response)).not.toContain('🛑  AGENT INSTRUCTION');
+  });
+
   it('tells agents to stop when successful tool output contains failed receipts', () => {
     const response = toolSuccess({
       applied: false,
@@ -90,7 +97,7 @@ describe('toolSuccess', () => {
       action: 'stop_and_report',
     });
     expect(rendered(response)).toContain('🛑  AGENT INSTRUCTION');
-    expect(rendered(response)).toContain('Report which stage receipts succeeded');
+    expect(rendered(response)).toContain('what did not happen and what you recommend, then offer to do it');
   });
 
   it('tells agents to ask the user when output contains blockers', () => {

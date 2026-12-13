@@ -22,7 +22,7 @@ export function projectAzureWorkloadBindings(state: unknown, services: Record<st
     const ingress = resource?.ingress as Array<{ fqdn?: string }> | undefined;
     const owner = scope.includeReleaseOwner && workloadOwnerTag(resource?.tags);
     result[name] = { ...(owner ? { ownerEnvironmentId: owner } : {}), serviceId, workloadKind: kind, resourceType: kind === 'cron' ? 'container-job' : 'container-app', region: scope.location,
-      ...(managedEnvironmentId ? { managedEnvironmentId, ...(workspaceId ? { workspaceId } : {}) } : {}), ...(ingress?.[0]?.fqdn ? { url: `https://${ingress[0].fqdn}` } : {}) };
+      ...(managedEnvironmentId ? { managedEnvironmentId, ...(workspaceId ? { workspaceId } : {}) } : {}), ...(kind === 'web' && ingress?.[0]?.fqdn ? { url: `https://${ingress[0].fqdn}` } : {}) };
   }
   return result;
 }

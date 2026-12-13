@@ -1,7 +1,4 @@
-import { retirementLocks, retirementReview } from '../domain/plan/test-inbound-retirement.js';
-import { browserApprovedRunActions } from './browser-approved-run.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
-import { testInboundReview } from '../domain/plan/test-inbound-email.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { CommandContext } from './context.js';
@@ -11,13 +8,14 @@ import type { ProjectSpec, EnvironmentSpec } from '../domain/spec/spec.schema.js
 import type { ObservedState } from '../domain/ports/observe.port.js';
 import type { DnsRecordType } from '../domain/ports/dns.port.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
-import { ConvergeExecutor, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor, dnsPlanEntries, verifiedHostingDns, type DnsPlanEntry, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
-import { normalizeProviderDnsRecord, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
+import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
 import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliation, getDnsBindingIdentity, hasOwnedDnsRecords, importedTrafficClaim, prepareDnsEnginePlan } from './dns-engine.js';
 import { verifyDnsTrafficAbsent } from './dns-absence.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { completeHostingDomainInventory, desiredDomainServiceName, DOMAIN_ADOPT_OPERATION, DOMAIN_RETARGET_OPERATION, observedDomainService } from '../domain/services/domain-attach-policy.js';
+import { isMaintenanceAction } from '../domain/services/maintenance-plan.service.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { DomainHandoffBlocked, handoffReviewSchema } from '../domain/plan/domain-handoff.js';
 import { diffEnvironment } from '../domain/plan/diff.engine.js';
@@ -27,6 +25,42 @@ type PreparedDns = Awaited<ReturnType<typeof prepareDnsEnginePlan>>;
 export interface SavedDnsPlan {
   planRunId: string; environmentName: string; specRevision: number; actions: PlanAction[];
   confirmActions: string[]; warnings: string[];
+}
+
+export interface PreparedDnsEntry {
+  prepared: PreparedDns;
+  source?: Record<string, unknown>;
+}
+
+/** Persist one or more already-prepared DNS artifacts in a single reviewed plan. */
+export function persistDnsPlanBatch(ctx: CommandContext, params: {
+  project: Project; environment: Environment; environmentName: string; specRevision: number;
+  entries: PreparedDnsEntry[];
+}): SavedDnsPlan | { blocked: string[] } {
+  if (!params.entries.length) return { blocked: ['DNS planning did not produce a reviewed artifact.'] };
+  if (params.entries.length === 1) {
+    return persistDnsPlanRun(ctx, { ...params, prepared: params.entries[0]!.prepared, source: params.entries[0]!.source });
+  }
+  const descriptors: DnsPlanEntry[] = [];
+  const actions: PlanAction[] = [];
+  for (const entry of params.entries) {
+    if (entry.prepared.blocked?.length || !entry.prepared.descriptor) {
+      return { blocked: entry.prepared.blocked ?? ['DNS planning did not produce a reviewed artifact.'] };
+    }
+    descriptors.push({ descriptor: entry.prepared.descriptor, ...(entry.source ? { source: entry.source } : {}) });
+    actions.push(...entry.prepared.actions);
+  }
+  const document: PlanRunDocument = {
+    kind: 'hv_plan', scope: 'dns-engine', environmentName: params.environmentName, specRevision: params.specRevision,
+    observedFingerprint: null, actions, dns: { entries: descriptors },
+  };
+  const run = ctx.repos.runs.create({ projectId: params.project.id, environmentId: params.environment.id,
+    type: 'plan', plan: document as unknown as Record<string, unknown> });
+  ctx.repos.runs.updateStatus(run.id, 'succeeded');
+  return { planRunId: run.id, environmentName: params.environmentName, specRevision: params.specRevision,
+    actions: document.actions,
+    confirmActions: document.actions.filter(requiresActionConfirmation).map(action => action.id),
+    warnings: ['DNS changes use the saved OpenTofu plans. Run hv_plan again after apply to continue hosting readiness.'] };
 }
 
 /** Persist the already prepared artifact; applying it never prepares another plan. */
@@ -39,8 +73,6 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
   }
   const document: PlanRunDocument = {
     kind: 'hv_plan', scope: 'dns-engine', environmentName: params.environmentName, specRevision: params.specRevision,
-    ...(params.source?.kind === 'test-inbound-email' && { lockEnvironmentIds: [testInboundReview.parse(params.source.review).sourceId] }),
-    ...(params.source?.kind === 'test-inbound-retirement' && { lockEnvironmentIds: retirementLocks(retirementReview.parse(params.source.review)) }),
     ...(params.source?.kind === 'domain-handoff' && !['release','direct','restore-worker'].includes(String(params.source.stage)) && { lockEnvironmentIds: [handoffReviewSchema.parse(params.source.review).targetId] }),
     observedFingerprint: null, actions: params.prepared.actions,
     dns: { descriptor: params.prepared.descriptor, ...(params.source ? { source: params.source } : {}) },
@@ -54,7 +86,7 @@ export function persistDnsPlanRun(ctx: CommandContext, params: {
     warnings: ['DNS changes use the saved OpenTofu plan. Run hv_plan again after apply to continue hosting readiness.'] };
 }
 
-function hostingSource(environment: Environment, spec: EnvironmentSpec, observed: ObservedState, domain: string): Record<string, unknown> | string {
+function hostingSource(environment: Environment, spec: EnvironmentSpec, observed: ObservedState, domain: string, requireVerified = false): Record<string, unknown> | string {
   const bindings = parseHostingBindings(environment);
   const binding = bindings.domainDns;
   if (!binding || binding.name !== domain || !binding.providerDomainId || !binding.serviceName || !binding.serviceId || !binding.environmentId
@@ -66,6 +98,17 @@ function hostingSource(environment: Environment, spec: EnvironmentSpec, observed
   if (matches.length !== 1 || matches[0]!.externalId !== binding.serviceId || matches[0]!.name !== binding.serviceName
     || matches[0]!.customDomainStatus?.[domain]?.providerDomainId !== binding.providerDomainId
     || binding.environmentId !== observed.environmentId) return 'The exact hosting attachment changed or was not observed. DNS records remain untouched.';
+  if (requireVerified) {
+    const serviceName = desiredDomainServiceName(spec);
+    if (spec.domain !== domain || !serviceName || serviceName !== binding.serviceName
+      || bindings.services?.[serviceName]?.serviceId !== binding.serviceId
+      || !observedDomainService(observed, { ...binding, projectId: bindings.projectId })) {
+      return 'The hosting service binding changed. Review a new DNS plan.';
+    }
+    if (matches[0]!.customDomainStatus?.[domain]?.providerVerified !== true) {
+      return 'The source domain is no longer verified. Review its existing route again.';
+    }
+  }
   const requirements = (matches[0]!.customDomainStatus?.[domain]?.dnsRecords ?? []).map(normalizeProviderDnsRecord)
     .map(record => record ? { name: record.name, type: record.type, value: record.value, purpose: record.purpose } : null)
     .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
@@ -94,12 +137,18 @@ const bindingFingerprint = (environment: Environment) => createHash('sha256')
 /** Called after the ordinary planner's fresh hosting observation, before exposing its plan. */
 export async function planHostedDns(ctx: CommandContext, params: {
   project: Project; spec: Pick<ProjectSpec, 'environments'>; environmentName: string; specRevision: number; observed: ObservedState | null;
-  actions?: PlanAction[]; adoptTrafficOnly?: boolean; verifyOnly?: boolean;
+  actions?: PlanAction[]; adoptTrafficOnly?: boolean; verifyOnly?: boolean; requireVerified?: boolean;
 }): Promise<SavedDnsPlan | { blocked: string[] } | null> {
   const spec = params.spec.environments[params.environmentName];
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  // Forwarding changes the Worker origin. Only an explicit import or its verification may examine source DNS here.
-  if (!spec || !environment || (spec.domainTarget && !params.adoptTrafficOnly)) return null;
+  // Forwarding changes the Worker origin and maintenance stages suppress unrelated reconciliation.
+  // Only an explicit import or its verification may examine source DNS here.
+  if (
+    !spec
+    || !environment
+    || (spec.domainTarget && !params.adoptTrafficOnly)
+    || (!params.adoptTrafficOnly && !params.verifyOnly && params.actions?.some(isMaintenanceAction))
+  ) return null;
   const binding = parseHostingBindings(environment).domainDns;
   const domain = spec.domain ?? binding?.name;
   if (!domain || !binding?.providerDomainId) return null;
@@ -115,6 +164,21 @@ export async function planHostedDns(ctx: CommandContext, params: {
     managed = Boolean(getDnsBindingIdentity(environment));
   } catch { return { blocked: ['The saved DNS ownership is unreadable. Preserve the hosting claim and repair its ownership evidence.'] }; }
   let remove = !spec.domain;
+  // Preserve already-verified legacy hosting domains when the environment has
+  // neither opted into environment.dns nor recorded engine-managed DNS ownership.
+  if (
+    !remove
+    && !retarget
+    && !params.adoptTrafficOnly
+    && !params.verifyOnly
+    && !binding.dnsStagePending
+    && domainAction?.type === 'noop'
+    && !spec.dns
+    && !owned
+    && !managed
+  ) {
+    return null;
+  }
   let retargetSource: Record<string, unknown> | undefined;
   if (retarget) {
     const target = params.observed && retargetDestination(environment, spec, params.observed, domain);
@@ -135,7 +199,7 @@ export async function planHostedDns(ctx: CommandContext, params: {
   if (cancellation && !(binding.dnsStagePending === true && binding.dnsSelection && !binding.zoneId
     && Array.isArray(binding.records) && binding.records.length === 0)) return null;
   if (!params.observed) return { blocked: ['The current hosting attachment could not be observed. DNS remains unchanged.'] };
-  const source = hostingSource(environment, spec, params.observed, domain);
+  const source = hostingSource(environment, spec, params.observed, domain, params.requireVerified);
   if (typeof source === 'string') return { blocked: [source] };
   const importedClaim = importedTrafficClaim(environment, domain);
   if (!remove && !retarget && importedClaim && importedClaim !== binding.providerDomainId) {
@@ -170,21 +234,21 @@ export async function planHostedDns(ctx: CommandContext, params: {
   if (!remove && !requirements?.length) return { blocked: ['The exact hosting attachment has not supplied its DNS requirements yet. Run hv_plan again when the provider has made them available.'] };
   const groups = new Map<string, { key: string; name: string; type: DnsRecordType; values: string[]; ttl: number; proxied?: boolean }>();
   for (const input of remove ? [] : requirements ?? []) {
-    const record = normalizeProviderDnsRecord(input);
+    const record = normalizeProviderDnsRecordForDomain(input, domain, spec.dns?.zone.name);
     if (!record || !['A', 'AAAA', 'CNAME', 'TXT', 'CAA', 'MX'].includes(record.type)) return { blocked: ['The hosting provider returned an unsupported or incomplete DNS requirement.'] };
-    // Railway names its ownership record relative to the zone ("_railway-verify.app"). Complete it only
-    // when the result lies at or under the attached hostname; any other name is left for the zone check.
-    const zoneName = spec.dns?.zone.name.toLowerCase();
-    const completed = zoneName && `${record.name}.${zoneName}`;
-    if (completed && record.name !== zoneName && !record.name.endsWith(`.${zoneName}`)
-      && (completed === domain.toLowerCase() || completed.endsWith(`.${domain.toLowerCase()}`))) record.name = completed;
     const key = `${record.name}\0${record.type}`;
     const existing = groups.get(key);
-    const proxied = providerDnsRecordShouldBeProxied(record, spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);
+    const defaultTrafficProxied = spec.dns?.provider === 'cloudflare'
+      ? (spec.dns.policy?.proxy !== 'off' && spec.domainProxy !== false)
+      : (spec.dns?.policy?.proxy === 'on' || spec.domainProxy === true);
+    const proxied = providerDnsRecordShouldBeProxied(record, defaultTrafficProxied);
+    const purpose = record.purpose?.trim().toUpperCase() ?? '';
+    const isVerification = purpose.includes('VERIFICATION') || (purpose !== '' && !purpose.includes('TRAFFIC'));
     if (existing && existing.proxied !== proxied) return { blocked: ['The hosting provider returned conflicting proxy requirements for one DNS record.'] };
     if (existing) existing.values = [...new Set([...existing.values, record.value])];
     else groups.set(key, { key: `hosting_${createHash('sha256').update(key).digest('hex').slice(0, 20)}`,
-      name: record.name, type: record.type as DnsRecordType, values: [record.value], ttl: spec.dns?.ttl ?? 300, proxied });
+      name: record.name, type: record.type as DnsRecordType, values: [record.value], ttl: spec.dns?.ttl ?? 300, proxied,
+      ...(isVerification ? { purpose: 'verification' as const } : {}) });
   }
   const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: spec,
     owner: HOSTING_DNS_OWNER, domain, records: [...groups.values()], remove,
@@ -209,6 +273,7 @@ export async function planHostedDns(ctx: CommandContext, params: {
     return null;
   }
   return persistDnsPlanRun(ctx, { ...params, environment, prepared, source: { ...source, remove,
+    ...(params.requireVerified && { requireVerified: true }),
     ...(adoptTrafficOnly ? { adoptTrafficOnly: true } : {}), ...(retargetSource ? { retarget: retargetSource } : {}) } });
 }
 
@@ -325,69 +390,62 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
   const executor = new ConvergeExecutor();
   const loaded = executor.loadPlan(params.planId);
   if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const descriptor = loaded.document.dns?.descriptor;
+  const entries = dnsPlanEntries(loaded.document.dns);
   const environmentName = loaded.document.environmentName;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, environmentName);
-  const savedSource = loaded.document.dns?.source;
-  const retiring = savedSource?.kind === 'test-inbound-retirement' && retirementReview.safeParse(savedSource.review).data?.delivery === 'discard';
-  const spec = params.spec.environments[environmentName] ?? (environment && retiring
-    ? (await import('./test-inbound-retirement.js')).retiredInboxEnvironment(environment)?.spec : undefined);
-  if (loaded.document.scope !== 'dns-engine' || !descriptor || !environment || !spec
+  const spec = params.spec.environments[environmentName];
+  if (loaded.document.scope !== 'dns-engine' || !entries.length || !environment || !spec
     || loaded.run.projectId !== params.project.id || loaded.run.environmentId !== environment.id
-    || descriptor.state.projectId !== params.project.id || descriptor.state.environmentId !== dnsEngineState(environment, descriptor.zone.provider, descriptor.owner).environmentId) {
+    || entries.some(({ descriptor }) => descriptor.state.projectId !== params.project.id
+      || descriptor.state.environmentId !== dnsEngineState(environment, descriptor.zone.provider, descriptor.owner).environmentId)) {
     return { kind: 'blocked', reason: 'The saved DNS plan does not match this project and environment. Run hv_plan again.' };
   }
-  const source = loaded.document.dns?.source;
-  if ((descriptor.owner === 'test-inbound-email') !== (source?.kind === 'test-inbound-email' || source?.kind === 'test-inbound-retirement')) {
-    return { kind: 'blocked', reason: 'A dedicated test inbox DNS plan requires its exact recorded source.' };
-  }
-  if (source?.kind === 'test-inbound-email' && source.routeProvenance === 'externally_observed'
-    && !isDeepStrictEqual(browserApprovedRunActions(loaded.run, params.project.id), loaded.document.actions.map(action => action.id))) {
-    return { kind: 'blocked', reviewPlanId: loaded.run.id, reason: 'Open the saved MX review and approve using this externally managed SendGrid route.' };
-  }
-  if (source?.kind === 'hosting-domain') {
-    const adapterResult = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, params.project);
-    if (!adapterResult.success || !adapterResult.adapter?.observe) return { kind: 'blocked', reason: 'The hosting attachment cannot be re-observed before DNS apply.' };
-    let observed: ObservedState;
-    try { observed = await adapterResult.adapter.observe(environment); }
-    catch { return { kind: 'blocked', reason: 'The hosting attachment observation failed. DNS remains unchanged.' }; }
-    const current = hostingSource(environment, spec, observed, descriptor.domain);
-    if (typeof current === 'string' || Object.entries(current).some(([key, value]) => !isDeepStrictEqual(source[key], value))) {
-      return { kind: 'blocked', reason: typeof current === 'string' ? current : 'The hosting attachment changed. Run hv_plan again.' };
-    }
-    if (source.adoptTrafficOnly && observed.services.find(service => service.externalId === source.serviceId)
-      ?.customDomainStatus?.[descriptor.domain]?.providerVerified !== true) return { kind: 'blocked', reason: 'The source domain is no longer verified. Review its existing route again.' };
-    if (source.retarget) {
-      const retarget = source.retarget as Record<string, unknown>;
-      const target = retargetDestination(environment, spec, observed, descriptor.domain);
-      if (!target || !isDeepStrictEqual(retarget.target, target) || retarget.previousBindingFingerprint !== bindingFingerprint(environment)
-        || !['remove', 'adopt'].includes(String(retarget.stage)) || source.remove !== (retarget.stage === 'remove')) {
-        return { kind: 'blocked', reason: 'The old domain snapshot or reviewed retarget destination changed. Run hv_plan again before DNS changes.' };
+  for (const { descriptor, source } of entries) {
+    if (source?.kind === 'hosting-domain') {
+      const adapterResult = await ctx.adapterFactory.getProviderAdapter(spec.hosting.provider, params.project);
+      if (!adapterResult.success || !adapterResult.adapter?.observe) return { kind: 'blocked', reason: 'The hosting attachment cannot be re-observed before DNS apply.' };
+      let observed: ObservedState;
+      try { observed = await adapterResult.adapter.observe(environment); }
+      catch { return { kind: 'blocked', reason: 'The hosting attachment observation failed. DNS remains unchanged.' }; }
+      const current = hostingSource(environment, spec, observed, descriptor.domain, source.requireVerified === true);
+      if (typeof current === 'string' || Object.entries(current).some(([key, value]) => !isDeepStrictEqual(source[key], value))) {
+        return { kind: 'blocked', reason: typeof current === 'string' ? current : 'The hosting attachment changed. Run hv_plan again.' };
       }
-      try {
-        if (retarget.stage === 'remove' && !getDnsBindingIdentity(environment)) {
-          return { kind: 'blocked', reason: 'The reviewed retarget has no saved DNS ownership state. Preserve the hosting claim.' };
+      if (source.adoptTrafficOnly && observed.services.find(service => service.externalId === source.serviceId)
+        ?.customDomainStatus?.[descriptor.domain]?.providerVerified !== true) return { kind: 'blocked', reason: 'The source domain is no longer verified. Review its existing route again.' };
+      if (source.retarget) {
+        const retarget = source.retarget as Record<string, unknown>;
+        const target = retargetDestination(environment, spec, observed, descriptor.domain);
+        if (!target || !isDeepStrictEqual(retarget.target, target) || retarget.previousBindingFingerprint !== bindingFingerprint(environment)
+          || !['remove', 'adopt'].includes(String(retarget.stage)) || source.remove !== (retarget.stage === 'remove')) {
+          return { kind: 'blocked', reason: 'The old domain snapshot or reviewed retarget destination changed. Run hv_plan again before DNS changes.' };
         }
-      } catch { return { kind: 'blocked', reason: 'The saved DNS ownership cannot be read. Preserve the hosting claim.' }; }
-    } else if (source.remove !== !spec.domain) {
-      return { kind: 'blocked', reason: 'The hosting removal intent changed. Run hv_plan again.' };
-    }
-  } else if (source?.kind === 'domain-handoff') {
-    if (descriptor.owner !== (['release','direct','restore-worker'].includes(String(source.stage)) ? 'edge-domain' : HOSTING_DNS_OWNER) || descriptor.domain !== handoffReviewSchema.parse(source.review).hostname) return { kind: 'blocked', reason: 'The DNS transfer does not name the reviewed source record.' };
-  } else if (source?.kind === 'gcp-domain') {
-    const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
-    const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
-    if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
-  } else if (source && source.kind !== 'google-https-frontend' && source.kind !== 'cloud-domain' && source.kind !== 'test-inbound-email' && source.kind !== 'test-inbound-retirement') {
-    const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
-    const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
-    if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
-  } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
-  const checkSource = async () => {
+        try {
+          if (retarget.stage === 'remove' && !getDnsBindingIdentity(environment)) {
+            return { kind: 'blocked', reason: 'The reviewed retarget has no saved DNS ownership state. Preserve the hosting claim.' };
+          }
+        } catch { return { kind: 'blocked', reason: 'The saved DNS ownership cannot be read. Preserve the hosting claim.' }; }
+      } else if (source.remove !== !spec.domain) {
+        return { kind: 'blocked', reason: 'The hosting removal intent changed. Run hv_plan again.' };
+      }
+    } else if (source?.kind === 'domain-handoff') {
+      if (descriptor.owner !== (['release','direct','restore-worker'].includes(String(source.stage)) ? 'edge-domain' : HOSTING_DNS_OWNER) || descriptor.domain !== handoffReviewSchema.parse(source.review).hostname) return { kind: 'blocked', reason: 'The DNS transfer does not name the reviewed source record.' };
+    } else if (source?.kind === 'gcp-domain') {
+      const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
+      const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
+      if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The Cloud Run DNS source could not be verified.' };
+    } else if (source && source.kind !== 'google-https-frontend' && source.kind !== 'cloud-domain') {
+      const { verifyDnsIntegrationSource } = await import('./dns-integrations.js');
+      const verification = await verifyDnsIntegrationSource(ctx, params.project, spec, source);
+      if (!verification.ready) return { kind: 'blocked', reason: verification.reason ?? 'The DNS integration source could not be verified.' };
+    } else if (!source) return { kind: 'blocked', reason: 'The saved DNS plan has no verified originating workflow.' };
+  }
+  const checkSource = async ({ descriptor, source }: DnsPlanEntry) => {
+    if (!source) throw new Error('The saved DNS plan has no verified originating workflow.');
     if (source.kind === 'google-https-frontend') {
       const { checkGoogleHttpsDns } = await import('./google-https-route.js');
       await checkGoogleHttpsDns(ctx, { ...params, environmentName }, descriptor, source);
-    } else if (source.kind === 'gcp-domain' && (source.forwarded || source.retainedAlias)) {
+    } else if (source.kind === 'gcp-domain' && (entries.length > 1 || source.forwarded || source.retainedAlias)) {
       const { verifyGcpDnsSource } = await import('./infrastructure-engine.js');
       const verification = await verifyGcpDnsSource(ctx, params.project, params.spec, source);
       if (!verification.ready) throw new Error(verification.reason ?? 'The reviewed hostname or its Google mapping changed.');
@@ -398,15 +456,6 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       const issue = await verifyCloudDomainDns(ctx, { ...params, environmentName }, descriptor, source, cloudEngineFor(params.spec, environmentName)?.observeDomain);
       if (issue) throw new Error(issue);
     }
-    if (source.kind === 'test-inbound-retirement') {
-      const { verifyRetiringMx } = await import('./test-inbound-retirement.js');
-      await verifyRetiringMx(ctx, { ...params, environmentName }, source, descriptor);
-    }
-    if (source.kind === 'test-inbound-email') {
-      const { verifyTestInboundMx } = await import('./test-inbound-email.js');
-      try { await verifyTestInboundMx(ctx, { ...params, environmentName }, source, descriptor); }
-      catch { throw new Error('The SendGrid route, Google service or exact Cloudflare MX no longer matches this review or could not be verified. Run the test inbox plan again.'); }
-    }
     if (source.kind === 'domain-handoff') {
       const { verifyHandoffDnsSource } = await import('./domain-handoff.js');
       try {
@@ -415,24 +464,35 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       catch (error) { throw new Error(error instanceof DomainHandoffBlocked ? error.message : 'The source, DNS or replacement route could not be verified before applying this handoff.'); }
     }
   };
-  const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision,
+  const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, currentSpec: params.spec,
     confirmActions: params.confirmActions,
     handler: async action => {
-      await checkSource();
-      return action.metadata?.operation === 'dnsOwnershipReconcile' ? executeDnsOwnershipReconciliation({ ctx, project: params.project, environment, descriptor })
-        : { success: false, status: 'blocked', message: 'DNS stages only execute their saved engine segment or exact ownership reconciliation.' };
+      if (action.metadata?.operation !== 'dnsOwnershipReconcile') {
+        return { success: false, status: 'blocked', message: 'DNS stages only execute their saved engine segment or exact ownership reconciliation.' };
+      }
+      const entry = entries.find(item => (entries.length === 1 || action.id === `dns-reconcile:${item.descriptor.owner}`)
+        && action.resource.name === item.descriptor.domain
+        && action.resource.provider === `dns-${item.descriptor.zone.provider}`);
+      if (!entry) return { success: false, status: 'blocked', message: 'The saved DNS ownership reconciliation does not match any reviewed hostname entry.' };
+      await checkSource(entry);
+      const current = ctx.repos.environments.findById(environment.id) ?? environment;
+      return executeDnsOwnershipReconciliation({ ctx, project: params.project, environment: current, descriptor: entry.descriptor });
     },
     segmentHandler: async (segment, members) => {
-      await checkSource();
-      const result = await executeDnsEngineSegment({ ctx, project: params.project, environment, descriptor, segment, members });
-      if (source.kind === 'test-inbound-email' && source.routeProvenance === 'externally_observed' && result.diagnostics.length) {
-        return { ...result, diagnostics: ['Run the test inbox plan again to check the exact MX and the saved DNS attempt.'] };
-      }
-      return result;
+      const entry = entries.find(item => item.descriptor.segment.id === segment.id);
+      if (!entry) return { outcomes: {}, diagnostics: ['The saved DNS segment does not match any reviewed hostname entry.'] };
+      await checkSource(entry);
+      const specRevisions = verifiedHostingDns(loaded.document)
+        ? { reviewed: loaded.document.specRevision, current: params.specRevision } : undefined;
+      // Keep the binding snapshot that passed hosting verification until the attempt is claimed.
+      const current = specRevisions ? environment : ctx.repos.environments.findById(environment.id) ?? environment;
+      return executeDnsEngineSegment({ ctx, project: params.project, environment: current, descriptor: entry.descriptor, segment, members, specRevisions });
     },
   });
+  const single = entries.length === 1 ? entries[0] : undefined;
   const executed = result.success && loaded.document.actions.some(action => action.type !== 'noop');
-  if (executed && source.kind === 'hosting-domain') {
+  if (executed && single?.source?.kind === 'hosting-domain') {
+    const { descriptor, source } = single;
     const current = ctx.repos.environments.findById(environment.id) ?? environment;
     const binding = parseHostingBindings(current).domainDns;
     if (!binding || ['name', 'providerDomainId', 'serviceName', 'serviceId', 'environmentId']

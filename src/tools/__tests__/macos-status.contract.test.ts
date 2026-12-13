@@ -11,8 +11,8 @@ import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repos
 import { CommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
 import * as githubSignIn from '../../application/github-sign-in.js';
+import * as cloudLogin from '../../application/cloud-login.js';
 import * as engine from '../../application/infrastructure-engine.js';
-import * as secrets from '../../application/secret-rotation.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
@@ -41,7 +41,6 @@ it('captures current registered hv_status responses for the companion decoder co
     { service: 'unobserved-worker', mode: 'always-on' },
     { service: 'blocked-worker', mode: 'on-demand', instances: 1, waker: { state: 'FAILED', readError: 'access denied' } },
   ], warnings: ['Worker blocked-worker cannot read pending work.'] });
-  vi.spyOn(secrets, 'secretAges').mockResolvedValue({ blocked: 'No secret-age observation in this contract fixture.' });
   vi.spyOn(PlanService.prototype, 'observeEnvironment').mockResolvedValue({ observed: {
     provider: 'railway', observedAt: '2026-11-17T12:00:00.000Z', projectExists: true, services: [], databases: [],
     partial: false, warnings: [],
@@ -108,6 +107,11 @@ it('captures the other answers the companion refresh decodes', async () => {
     // The dashboard lists what this project needs, not every credential saved on the Mac.
     ctx.repos.connections.create({ provider: 'sendgrid', scope: 'another-project', credentialsEncrypted: getSecretStore().encryptObject({ apiKey: 'synthetic-key' }) });
     captures.connectionNeeds = await commands.execute('hv_connections', { project: project.name, view: 'requirements' });
+    vi.spyOn(cloudLogin, 'readLocalCloudAccounts').mockResolvedValue({
+      aws: { status: 'signed_in', user: 'pat (session for Deploy)', accountId: '123456789012' },
+      azure: { status: 'not_signed_in' }, gcp: { status: 'unknown' },
+    });
+    captures.cloudAccounts = await commands.execute('hv_connections', { view: 'cloud-accounts' });
     captures.catalog = await commands.execute('hv_connections', { repositoryContext: true });
     const origin = 'https://github.com/example/companion-refresh.git';
     execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', origin]);
@@ -169,6 +173,6 @@ it('captures the other answers the companion refresh decodes', async () => {
   if (process.env.HYPERVIBE_UPDATE_COMPANION_FIXTURES === '1') writeFileSync(refreshFixture, serialized);
   expect(serialized, 'Regenerate with HYPERVIBE_UPDATE_COMPANION_FIXTURES=1 npm test -- src/tools/__tests__/macos-status.contract.test.ts, then run the Swift contract tests.').toBe(readFileSync(refreshFixture, 'utf8'));
   expect(serialized).not.toContain('synthetic-token'); expect(serialized).not.toContain('provider-secret-value');
-  expect(captures).toMatchObject({ spec: { ok: true }, runs: { ok: true }, connections: { ok: true }, catalog: { ok: true },
+  expect(captures).toMatchObject({ spec: { ok: true }, runs: { ok: true }, connections: { ok: true }, catalog: { ok: true }, cloudAccounts: { ok: true },
     guidance: { ok: true }, ciDefinitions: { ok: true }, ciUsage: { ok: true, data: { usage: { state: 'reported' } } }, variables: { ok: true }, health: { ok: true }, removed: { ok: true }, ciDeployment: { ok: true } });
 });

@@ -1,14 +1,16 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { execFile, spawnSync } from 'node:child_process';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const version = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8')).version;
 let compiled: string;
-const directories: string[] = [];
 
 beforeAll(() => {
   compiled = mkdtempSync(path.join(tmpdir(), 'hypervibe-macos-smoke-build-'));
@@ -19,7 +21,6 @@ beforeAll(() => {
   });
   expect(result.status, result.stderr || result.stdout).toBe(0);
 }, 100_000);
-afterEach(() => { directories.splice(0).forEach(directory => rmSync(directory, { recursive: true, force: true })); });
 afterAll(() => { if (compiled) rmSync(compiled, { recursive: true, force: true }); });
 
 // The stand-in launcher exercises the real compiled package over stdio on all
@@ -27,7 +28,6 @@ afterAll(() => { if (compiled) rmSync(compiled, { recursive: true, force: true }
 // the responsibility of the real DMG build's invocation of this same smoke.
 function bundle(fault = '') {
   const directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-macos-smoke-'));
-  directories.push(directory);
   const contents = path.join(directory, 'Hypervibe.app/Contents');
   const server = path.join(contents, 'Resources/server');
   const runtime = path.join(contents, 'Resources/runtime');
@@ -65,45 +65,66 @@ child.on('error',()=>process.exit(1));child.on('exit',code=>process.exit(code??1
 `, { mode: 0o700 });
   return {
     directory, server, callerHome, calls,
-    run() {
-      return spawnSync(process.execPath, [path.join(root, 'scripts/smoke-macos-mcp.mjs'),
-        launcher, consumer, path.join(directory, 'state'), version], {
-        cwd: consumer, encoding: 'utf8', timeout: 40_000, maxBuffer: 1024 * 1024,
-        env: { ...process.env, HOME: callerHome, USERPROFILE: callerHome },
-      });
+    async run() {
+      try {
+        const { stdout, stderr } = await execFileAsync(process.execPath, [path.join(root, 'scripts/smoke-macos-mcp.mjs'),
+          launcher, consumer, path.join(directory, 'state'), version], {
+          cwd: consumer, encoding: 'utf8', timeout: 40_000, maxBuffer: 1024 * 1024,
+          env: { ...process.env, HOME: callerHome, USERPROFILE: callerHome },
+        });
+        return { status: 0, stdout, stderr, error: undefined as Error | undefined };
+      } catch (err) {
+        const failure = err as { code?: number | string; stdout?: string; stderr?: string; killed?: boolean; signal?: string; message?: string };
+        return {
+          status: typeof failure.code === 'number' ? failure.code : null,
+          stdout: failure.stdout ?? '',
+          stderr: failure.stderr ?? '',
+          error: typeof failure.code === 'number' ? undefined : new Error(failure.message ?? String(err)),
+        };
+      }
     },
+    cleanup() { rmSync(directory, { recursive: true, force: true }); },
   };
 }
 
 describe('macOS packaged launcher smoke', () => {
-  it.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version', 'wrong-google-registration',
+  it.concurrent.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version', 'wrong-google-registration',
     'missing-guidance', 'missing-form-label', 'false-current-check'])(
-    'rejects %s despite a valid MCP handshake and core tools', fault => {
-      const result = bundle(fault).run();
-      expect(result.error?.message).toBeUndefined();
-      expect(result.status, result.stdout || result.stderr).not.toBe(0);
-      expect(result.stderr).toContain('Bundled Hypervibe MCP smoke failed:');
-      if (fault === 'wrong-google-registration') expect(result.stderr).not.toContain('mismatched-registration');
-      // A refusal is a short sentence (after at most 8 KB of the server's own output). A comparison that fails by writing out
-      // everything it compared takes Node many seconds to put together, which is what timed this case out on busy runners.
-      expect(result.stderr.length).toBeLessThan(16_384);
+    'rejects %s despite a valid MCP handshake and core tools', async fault => {
+      const fixture = bundle(fault);
+      try {
+        const result = await fixture.run();
+        expect(result.error?.message).toBeUndefined();
+        expect(result.status, result.stdout || result.stderr).not.toBe(0);
+        expect(result.stderr).toContain('Bundled Hypervibe MCP smoke failed:');
+        if (fault === 'wrong-google-registration') expect(result.stderr).not.toContain('mismatched-registration');
+        // A refusal is a short sentence (after at most 8 KB of the server's own output). A comparison that fails by writing out
+        // everything it compared takes Node many seconds to put together, which is what timed this case out on busy runners.
+        expect(result.stderr.length).toBeLessThan(16_384);
+      } finally {
+        fixture.cleanup();
+      }
     }, 45_000);
 
-  it('checks and installs the canonical bundled skill through the launcher in an isolated home', () => {
+  it.concurrent('checks and installs the canonical bundled skill through the launcher in an isolated home', async () => {
     const fixture = bundle();
-    const result = fixture.run();
-    expect(result.status, result.stderr || result.stdout).toBe(0);
-    expect(result.stdout).toContain('Bundled Hypervibe MCP smoke passed');
-    const calls = readFileSync(fixture.calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-    const checks = calls.filter(call => call.args.includes('--check'));
-    expect(checks).toHaveLength(2);
-    expect(calls.some(call => call.args.includes('--skill-only') && !call.args.includes('--check'))).toBe(true);
-    for (const call of checks) {
-      expect(call.home).not.toBe(fixture.callerHome);
-      expect(existsSync(call.home)).toBe(false);
+    try {
+      const result = await fixture.run();
+      expect(result.status, result.stderr || result.stdout).toBe(0);
+      expect(result.stdout).toContain('Bundled Hypervibe MCP smoke passed');
+      const calls = readFileSync(fixture.calls, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+      const checks = calls.filter(call => call.args.includes('--check'));
+      expect(checks).toHaveLength(2);
+      expect(calls.some(call => call.args.includes('--skill-only') && !call.args.includes('--check'))).toBe(true);
+      for (const call of checks) {
+        expect(call.home).not.toBe(fixture.callerHome);
+        expect(existsSync(call.home)).toBe(false);
+      }
+      expect(readFileSync(path.join(fixture.callerHome, 'keep.txt'), 'utf8')).toBe('caller-owned configuration\n');
+      expect(existsSync(path.join(fixture.callerHome, '.agents'))).toBe(false);
+      expect(existsSync(path.join(fixture.callerHome, '.codex'))).toBe(false);
+    } finally {
+      fixture.cleanup();
     }
-    expect(readFileSync(path.join(fixture.callerHome, 'keep.txt'), 'utf8')).toBe('caller-owned configuration\n');
-    expect(existsSync(path.join(fixture.callerHome, '.agents'))).toBe(false);
-    expect(existsSync(path.join(fixture.callerHome, '.codex'))).toBe(false);
   }, 45_000);
 });

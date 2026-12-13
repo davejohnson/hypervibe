@@ -307,7 +307,7 @@ describe('database persistence through status, plan, apply and retry', () => {
     expect(f.http.mutations).toEqual([]);
   });
 
-  it.each(['removed-scope', 'changed-scope', 'pending-recovery'] as const)('preserves partial-scope repair veto after %s', async change => {
+  it.each(['removed-scope', 'changed-scope'] as const)('preserves partial-scope repair veto after %s', async change => {
     const f = await legacyReferenceFixture();
     ctx.repos.components.updateBindings(f.component.id, { providerScope: { projectId } });
     const plan = await f.plan();
@@ -317,8 +317,6 @@ describe('database persistence through status, plan, apply and retry', () => {
       ctx.repos.components.update(f.component.id, { bindings });
     }
     if (change === 'changed-scope') ctx.repos.components.updateBindings(f.component.id, { providerScope: { projectId: 'different-project' } });
-    if (change === 'pending-recovery') ctx.repos.components.updateBindings(f.component.id,
-      { credentialAliasRepair: { phase: 'attempted', inspectionEncrypted: 'preserved-local-evidence' } });
     const before = ctx.repos.components.findById(f.component.id);
     const applied = await executePlanApply(ctx, { project: f.project, spec: f.spec, specRevision: plan.specRevision,
       planId: plan.planRunId, confirmActions: [plan.actions[0].id] });
@@ -361,25 +359,17 @@ describe('database persistence through status, plan, apply and retry', () => {
     expect(f.http.contractErrors).toEqual([]);
   });
 
-  it.each(['lost-response', 'missing-volume', 'pending-workflow', 'flattened-aliases'] as const)('retains failed template creation after %s and blocks repeat creates', async failure => {
-    let f: Awaited<ReturnType<typeof newDatabaseFixture>>;
-    f = await newDatabaseFixture(failure === 'lost-response' ? { dropTemplateDeployResponse: true }
+  it.each(['lost-response', 'missing-volume', 'pending-workflow'] as const)('retains failed template creation after %s and blocks repeat creates', async failure => {
+    const f = await newDatabaseFixture(failure === 'lost-response' ? { dropTemplateDeployResponse: true }
       : failure === 'missing-volume' ? { templateWithoutVolume: true }
-        : failure === 'pending-workflow' ? { templateWorkflowStatus: 'Running' }
-          : { responseOverride: request => {
-            if (request.query.includes('query DatabaseTemplateWorkflow')) {
-              const variables = f.http.variables.get(`staging-Postgres/${stagingId}`)!;
-              variables.PGPASSWORD = variables.POSTGRES_PASSWORD;
-            }
-            return undefined;
-          } });
+        : { templateWorkflowStatus: 'Running' });
     const plan = await f.plan();
     const applied = await executePlanApply(ctx, { project: f.project, spec: f.spec, specRevision: plan.specRevision,
       planId: plan.planRunId, confirmActions: plan.actions.map(action => action.id) });
     expect(applied).toMatchObject({ kind: 'executed', result: { success: false } });
     const retained = ctx.repos.components.findByEnvironmentAndType(f.environment.id, 'postgres')!;
     expect(retained.bindings.provisioningIncomplete).toBe(true);
-    if (failure === 'missing-volume' || failure === 'flattened-aliases') expect(retained.externalId).toBe('staging-Postgres');
+    if (failure === 'missing-volume') expect(retained.externalId).toBe('staging-Postgres');
     else expect(retained.bindings.unresolvedMutation).toMatchObject({ operation: 'create' });
     const retry = await f.plan();
     expect(retry.actions.some(action => action.resource.kind === 'database' && action.type === 'create')).toBe(false);

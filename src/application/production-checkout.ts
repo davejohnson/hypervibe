@@ -1,22 +1,40 @@
 import { commandEnvironment } from './command-environment.js';
 import path from 'node:path';
 import { currentWorkspaceDirectories } from '../lib/workspace-context.js';
-import { readPublishedSetup, verifyProductionCheckout } from './production-git.js';
+import { readPublishedSetup, readSpecAtCommit, verifyProductionCheckout } from './production-git.js';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import { productionSource, productionSourceSchema, type ProductionSource } from '../lib/production-source.js';
 import { findRepoRoot, readRepoSpecFile, repoSpecEnabled } from '../domain/spec/repo-spec-file.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
-import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { CommandContext } from './context.js';
-import { matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
+import { environmentBindingsUnchanged, matchesLocalHandoffDnsExport, matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
+import { handoffReviewSchema, type HandoffReview } from '../domain/plan/domain-handoff.js';
+import type { Project } from '../domain/entities/project.entity.js';
 import { HvError } from './results.js';
 import { isDeepStrictEqual } from 'node:util';
 
 type Input = Record<string, unknown>;
 function production(name: unknown, spec?: ProjectSpec): name is string {
   return typeof name === 'string' && (!spec || !!spec.environments[name] && requiresPublishedSource(spec.environments[name].production));
+}
+
+function checkHandoffDnsExport(ctx: CommandContext, root: string, project: Project, spec: ProjectSpec,
+  targetName: string, reviewed?: HandoffReview): ((commit: string) => boolean) | undefined {
+  const intent = spec.environments[targetName]?.edgeDomain;
+  if (!intent) return undefined;
+  const source = ctx.repos.environments.findByProjectAndName(project.id, intent.fromEnvironment);
+  const target = ctx.repos.environments.findByProjectAndName(project.id, targetName);
+  const parsed = handoffReviewSchema.safeParse(source?.platformBindings.domainHandoffRoute);
+  if (!source || !target || !parsed.success) return undefined;
+  const receipt = parsed.data;
+  if (receipt.projectId !== project.id || receipt.sourceId !== source.id || receipt.sourceEnvironment !== source.name
+    || receipt.targetId !== target.id || receipt.targetEnvironment !== target.name || receipt.hostname !== intent.hostname || receipt.targetService !== intent.service
+    || !isDeepStrictEqual(receipt, target.platformBindings.domainHandoffIncoming) || reviewed && !isDeepStrictEqual(receipt, reviewed)) return undefined;
+  return commit => matchesLocalHandoffDnsExport(root, project.name, source, commit,
+    publicPlatformBindings(source, spec.environments[source.name]?.backups, () => ctx.repos.components.findByEnvironmentId(source.id)));
 }
 
 /**
@@ -30,6 +48,26 @@ function onlyMoveDiffers(local: ProjectSpec | undefined, published: ProjectSpec 
   const withoutMove = (spec: ProjectSpec) => ({ ...spec, environments: { ...spec.environments,
     [source]: { ...spec.environments[source], maintenance: undefined, domainTarget: undefined } } });
   return isDeepStrictEqual(withoutMove(local), withoutMove(published));
+}
+
+/** Teardown can proceed past unpublished edits to other environments when the target's own declaration and secrets still match origin. */
+function teardownSpecUnchanged(local: ProjectSpec | undefined, published: ProjectSpec | undefined, environment: string): boolean {
+  if (!local || !published || local.project !== published.project) return false;
+  if (!isDeepStrictEqual(local.environments[environment], published.environments[environment])) return false;
+  const secretsFor = (spec: ProjectSpec) => Object.fromEntries(
+    Object.entries(spec.secrets)
+      .filter(([, secret]) => secret.environments?.includes(environment))
+      .map(([key, secret]) => [key, { ...secret, environments: undefined, ...('githubActions' in secret ? { githubActions: undefined } : {}) }]),
+  );
+  return isDeepStrictEqual(secretsFor(local), secretsFor(published));
+}
+
+function isSharedServerRemovalPlan(plan: Record<string, unknown> | undefined): boolean {
+  if (plan?.scope !== 'infrastructure-engine' || (plan.engine as { serverRemoval?: unknown } | undefined)?.serverRemoval !== true) return false;
+  const actions = plan.actions;
+  if (!Array.isArray(actions) || actions.length !== 1) return false;
+  const metadata = (actions[0] as { metadata?: { operation?: unknown; step?: unknown } } | undefined)?.metadata;
+  return metadata?.operation === 'gcpSharedDatabase' && (metadata.step === 'unprotect-server' || metadata.step === 'remove-server');
 }
 
 function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): unknown[] {
@@ -47,28 +85,9 @@ function targetEnvironments(command: string, input: Input, spec?: ProjectSpec): 
   }
   if (command === 'hv_migrate') return [input.from, input.to];
   if (command === 'hv_plan' && input.scope === 'shared-database' && !input.env) return envs.map(([name]) => name);
-  if (command === 'hv_plan' && input.scope === 'test-inbound-retirement') {
-    const replacement = (input.replacementDelivery as { environment?: string } | undefined)?.environment;
-    return [input.env, replacement, replacement && spec?.environments[replacement]?.inboundTestEmail?.fromEnvironment];
-  }
-  if (command === 'hv_plan' && input.scope === 'test-inbound-email') {
-    const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, input.scope) : undefined;
-    return [name, name && spec?.environments[name]?.inboundTestEmail?.fromEnvironment];
-  }
   if (command === 'hv_plan' && input.scope === 'domain-handoff') {
     const name = spec ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : undefined;
     return [name, name && spec?.environments[name]?.edgeDomain?.fromEnvironment];
-  }
-  if (command === 'hv_plan' && input.scope === 'credentials' && spec) {
-    const slots = Object.values(spec.secrets).filter(slot => slot.credential?.role === input.credential);
-    return [input.env, ...slots.flatMap(slot => {
-      const actions = slot.ownership === 'delegated' ? slot.githubActions : undefined;
-      return [
-        ...slot.environments, ...(actions?.environments ?? []), actions && githubActionsCanonicalEnvironment(spec),
-        slot.credential?.database?.environment, ...(slot.credential?.containerPull ?? []).map(target => target.environment),
-        ...(slot.credential?.runtimeConsumers ?? []).map(target => target.environment), slot.credential?.stripeWebhook?.environment,
-      ];
-    })];
   }
   const requested = typeof input.env === 'string' ? input.env.trim() : undefined;
   if (spec && ['hv_launch', 'hv_deploy', 'hv_rollback'].includes(command)) return [commandEnvironment(spec, requested)];
@@ -85,12 +104,19 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     relatedEnvironments?: readonly string[];
   } = {}): Promise<ProductionSource | null | undefined> {
   if (!sourceCommands.has(command) || input.scope === 'spend'
+    || (command === 'hv_plan' && input.scope === 'shared-database' && input.intent === 'remove')
     || (command === 'hv_migrate' && (input.verifyOnly || input.retirementStatus || input.inspectSource))
     || (command === 'hv_rollback' && input.action === 'preview')
-    || (command === 'hv_secrets' && input.action !== 'rotate' && input.action !== 'collect')) return;
+    || (command === 'hv_secrets' && input.action !== 'collect')) return;
   const saved = typeof input.planId === 'string' ? ctx.repos.runs.findById(input.planId) : null;
   const plan = saved?.plan as Record<string, unknown> | undefined;
-  if (['spend', 'migration-source-version'].includes(String(plan?.scope))) return;
+  if (['spend', 'migration-source-version'].includes(String(plan?.scope))
+    || (command === 'hv_apply' && isSharedServerRemovalPlan(plan))) return;
+  const isTeardown = (command === 'hv_plan' && input.scope === 'teardown')
+    || (command === 'hv_apply' && plan?.scope === 'infrastructure-engine' && (plan.engine as { teardown?: unknown } | undefined)?.teardown === true);
+  const dnsSource = (plan?.dns as { source?: { kind?: unknown; review?: unknown } } | undefined)?.source;
+  const handoff = command === 'hv_apply' ? handoffReviewSchema.safeParse(plan?.scope === 'domain-handoff' ? plan.handoff
+    : plan?.scope === 'dns-engine' && dnsSource?.kind === 'domain-handoff' ? dnsSource.review : undefined).data : undefined;
   const reviewed = plan?.productionSource == null ? undefined : productionSourceSchema.parse(plan.productionSource);
   const project = saved ? ctx.repos.projects.findById(saved.projectId) : typeof input.project === 'string'
     ? ctx.repos.projects.findById(input.project) ?? ctx.repos.projects.findByName(input.project) : null;
@@ -104,10 +130,10 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     }
   }
   const knownTargets = [...savedTargets, input.env, input.from, input.to];
-  const crossEnvironment = ['credentials', 'domain-handoff', 'test-inbound-email', 'test-inbound-retirement', 'shared-database'].includes(String(input.scope));
+  const crossEnvironment = ['credentials', 'domain-handoff', 'shared-database'].includes(String(input.scope));
 
   const roots = new Set((currentWorkspaceDirectories() ?? [process.cwd()]).map(dir => findRepoRoot(dir)));
-  const stored = project ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(project.id)?.document) : undefined;
+  const stored = project ? projectSpecSchema.safeParse(stripRetiredSpecFields(new ProjectSpecRepository().findLatest(project.id)?.document).document) : undefined;
   const recorded = stored?.success ? stored.data : undefined;
   let verified;
   for (const root of roots) {
@@ -123,7 +149,7 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     if (!file && !matchesOrigin) continue;
     const name = matched?.name ?? file?.spec.project;
     if (!name) continue;
-    const storedSpec = !file && matched ? projectSpecSchema.safeParse(new ProjectSpecRepository().findLatest(matched.id)?.document) : undefined;
+    const storedSpec = !file && matched ? projectSpecSchema.safeParse(stripRetiredSpecFields(new ProjectSpecRepository().findLatest(matched.id)?.document).document) : undefined;
     const spec = file?.spec ?? (storedSpec?.success ? storedSpec.data : undefined);
     let selection = input;
     if (resolveDefinition) {
@@ -149,6 +175,9 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     }).map(name => name.trim()))];
     if (!names.length) continue;
     if (saved && !reviewed) throw new HvError('VALIDATION', 'Preview production again to record the current published commit before applying.');
+    const handoffTarget = command === 'hv_plan' && input.scope === 'domain-handoff' && spec
+      ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : handoff?.targetEnvironment;
+    const localHandoffExport = matched && spec && handoffTarget ? checkHandoffDnsExport(ctx, root, matched, spec, handoffTarget, handoff) : undefined;
     for (const environment of names) {
       const checkRelease = command === 'hv_rollback' && matched ? (commit: string) => {
         const env = ctx.repos.environments.findByProjectAndName(matched.id, environment);
@@ -162,7 +191,14 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
       const ownWrites = (now: { repository: string; commit: string }) => admitted && admitted.repository === now.repository && admitted.commit === now.commit
         ? { bindings: true, spec: true }
         : command === 'hv_migrate' ? { bindings: true, spec: onlyMoveDiffers(file?.spec, published?.spec, input.from, input.to) } : {};
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localReleaseExport: checkRelease, ownWrites, moveHint: command === 'hv_apply' || command === 'hv_launch' });
+      const teardownTarget = isTeardown ? {
+        specUnchanged: async (commit: string) => {
+          const committed = commit === published?.defaultCommit ? published.spec : await readSpecAtCommit(root, commit);
+          return teardownSpecUnchanged(file?.spec, committed, environment);
+        },
+        bindingsUnchanged: (commit: string) => environmentBindingsUnchanged(root, name, environment, commit),
+      } : undefined;
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localBindingExport: checkRelease ?? localHandoffExport, ownWrites, teardownTarget, moveHint: command === 'hv_apply' || command === 'hv_launch' });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }

@@ -1,5 +1,7 @@
 import { googleAuthError, googleTokenError } from './google-key-rejection.js';
-import { createPostgresCredentialLifecycle } from '../database/database-credential.js';
+import { googleOperatorToken, parseImpersonationCredential } from './gcp-project-operator.js';
+import { cloudSqlSessionAuth } from './gcp-sql-session-auth.js';
+import { getDefaultAdminAccessToken } from '../../../domain/services/cloud-prepare.execute.js';
 import { environmentResourceName } from '../../../domain/services/resource-names.js';
 import { z } from 'zod';
 import { randomUUID } from 'crypto';
@@ -71,16 +73,6 @@ interface CloudSqlInstance {
   };
 }
 
-interface CloudSqlOperation {
-  name?: string;
-  targetProject?: string;
-  targetId?: string;
-  status?: string;
-  error?: {
-    errors?: Array<{ code?: string; message?: string }>;
-  };
-}
-
 interface CloudSqlInstanceList {
   items?: CloudSqlInstance[];
   nextPageToken?: string;
@@ -109,8 +101,10 @@ interface CloudSqlBackupList {
 interface ServiceAccountCredentials {
   type: string;
   project_id: string;
-  private_key: string;
+  private_key?: string;
   client_email: string;
+  auth_mode?: 'impersonation';
+  service_account_unique_id?: string;
 }
 
 function databaseRuntimeString(
@@ -199,22 +193,6 @@ function projectCloudSqlDatabaseRuntime(
 
 export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase {
   readonly name = 'cloudsql';
-
-  readonly credentialLifecycle = createPostgresCredentialLifecycle(() => this, {
-    rotate: async (_component, target, replacement) => {
-      if (!this.credentials || !replacement) return { state: 'blocked' };
-      const projectId = this.credentials.projectId;
-      const token = await this.getAccessToken();
-      const url = new URL(`https://sqladmin.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/instances/${encodeURIComponent(target.externalId)}/users`);
-      url.searchParams.set('name', target.username);
-      const response = await fetch(url, { method: 'PUT', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: target.username, password: replacement }) });
-      if (!response.ok) return { state: 'unknown' };
-      const operation = await response.json() as { name?: string; targetProject?: string; targetId?: string; status?: string; error?: unknown };
-      if (!operation.name || !/^[A-Za-z0-9_-]+$/.test(operation.name) || operation.targetProject !== projectId || operation.targetId !== target.externalId || operation.error) return { state: 'unknown' };
-      if (operation.status !== 'DONE') await this.waitForOperation(token, operation.name, 'database password update', { targetProject: projectId, targetId: target.externalId });
-      return { state: 'acknowledged', operationId: operation.name };
-    },
-  });
 
   readonly capabilities: DatabaseCapabilities = {
     supportedDatabases: ['postgres'],
@@ -400,10 +378,13 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
     }
 
     const onCredentialRejected = this.onCredentialRejected;
-    const auth = new GoogleAuth({
-      credentials: this.serviceAccountCreds,
-      scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
-    });
+    const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
+    const auth = impersonation && impersonation.project_id === this.credentials.projectId
+      ? cloudSqlSessionAuth(this.serviceAccountCreds as unknown as Record<string, unknown>, await this.getAccessToken())
+      : new GoogleAuth({
+        credentials: this.serviceAccountCreds,
+        scopes: ['https://www.googleapis.com/auth/sqlservice.admin'],
+      });
     const connector = new Connector({ auth });
     const directory = await mkdtemp(path.join(tmpdir(), 'hv-cloudsql-'));
     const socketPath = path.join(directory, '.s.PGSQL.5432');
@@ -784,6 +765,22 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
       throw new Error('No service account credentials');
     }
 
+    const impersonation = parseImpersonationCredential(this.serviceAccountCreds);
+    if (impersonation && impersonation.project_id === this.credentials?.projectId) {
+      const issued = await googleOperatorToken(
+        { deployment: { email: impersonation.client_email, id: impersonation.service_account_unique_id } },
+        await getDefaultAdminAccessToken(),
+        'https://www.googleapis.com/auth/cloud-platform'
+      );
+      this.accessToken = issued.token;
+      this.tokenExpiry = new Date(issued.expiresAt - 60_000);
+      return issued.token;
+    }
+
+    if (!this.serviceAccountCreds.private_key) {
+      throw new Error('No service account credentials');
+    }
+
     const now = Math.floor(Date.now() / 1000);
     const header = { alg: 'RS256', typ: 'JWT' };
     const payload = {
@@ -951,46 +948,6 @@ export class CloudSqlAdapter implements IDatabaseOperations, IObservableDatabase
       PENDING_DELETE: 'stopped',
     };
     return statusMap[state ?? ''] ?? 'unknown';
-  }
-
-  private async waitForOperation(token: string, operationName: string, description: string, expected?: { targetProject: string; targetId: string }): Promise<void> {
-    if (!this.credentials) {
-      throw new Error('Not connected. Call connect() first.');
-    }
-
-    const { projectId } = this.credentials;
-    const operationUrl = operationName.includes('/operations/')
-      ? `https://sqladmin.googleapis.com/v1/${operationName}`
-      : `https://sqladmin.googleapis.com/v1/projects/${projectId}/operations/${encodeURIComponent(operationName)}`;
-    for (let attempt = 0; attempt < 120; attempt++) {
-      const response = await fetch(
-        operationUrl,
-        {
-          headers: { Authorization: `Bearer ${token}` },
-        }
-      );
-
-      if (!response.ok) {
-        const text = await response.text();
-        throw new Error(`Cloud SQL ${description} operation lookup failed: ${response.status} ${text}`);
-      }
-
-      const operation = await response.json() as CloudSqlOperation;
-      if (expected && (operation.name !== operationName || operation.targetProject !== expected.targetProject || operation.targetId !== expected.targetId)) {
-        throw new Error('Cloud SQL operation completion did not match the reviewed database.');
-      }
-      const status = (operation.status ?? '').toUpperCase();
-      if (status === 'DONE') {
-        if (operation.error?.errors?.length) {
-          throw new Error(`Cloud SQL ${description} operation failed: ${operation.error.errors.map((entry) => entry.message ?? entry.code ?? 'unknown').join('; ')}`);
-        }
-        return;
-      }
-
-      await new Promise((resolve) => setTimeout(resolve, 5000));
-    }
-
-    throw new Error(`Cloud SQL ${description} operation did not finish before timeout`);
   }
 
   private sanitizeName(name: string): string {

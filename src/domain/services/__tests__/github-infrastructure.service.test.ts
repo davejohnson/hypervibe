@@ -222,6 +222,59 @@ describe('GitHub infrastructure compiler', () => {
     expect(workflow).not.toContain('Classify pull request changes');
     expect(workflow).not.toContain('hypervibe_changes.outputs.run_expensive');
     expect(workflow).not.toContain('pull-requests: read');
+    expect(workflow).not.toContain('actions/cache@v4');
+  });
+
+  it('emits actions/cache steps for declared check caches and rejects unsafe paths', () => {
+    const spec = projectSpecSchema.parse({
+      version: 1,
+      project: 'cached-check',
+      runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
+      github: {
+        actions: {
+          macos: {
+            kind: 'check',
+            category: 'test',
+            runner: 'macos-latest',
+            changeScope: 'all',
+            runtime: { kind: 'node' },
+            commands: ['swift test --package-path apps/macos'],
+            caches: [{
+              name: 'SwiftPM build',
+              path: 'apps/macos/.build',
+              hashFiles: ['apps/macos/Package.resolved', 'apps/macos/Package.swift'],
+            }],
+            triggers: { pullRequest: true, push: [], manual: true },
+          },
+        },
+      },
+      environments: {},
+    });
+    const workflow = compileManagedGitHubFiles(spec.github!, spec.runtime)
+      .find((file) => file.path.endsWith('hypervibe-macos.yml'))!.content;
+
+    expect(workflow).toContain('uses: actions/cache@v4');
+    expect(workflow).toContain('path: "apps/macos/.build"');
+    expect(workflow).toContain("key: ${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}");
+    expect(workflow).not.toContain('  push:');
+
+    expect(() => projectSpecSchema.parse({
+      version: 1,
+      project: 'unsafe-cache',
+      github: {
+        actions: {
+          bad: {
+            kind: 'check',
+            category: 'test',
+            runtime: { kind: 'node', installCommand: 'npm ci' },
+            commands: ['npm test'],
+            caches: [{ name: 'Bad', path: '../outside', hashFiles: ['package.json'] }],
+            triggers: { pullRequest: true },
+          },
+        },
+      },
+      environments: {},
+    })).toThrow();
   });
 
   it('owns a canonical pull-request template whenever pull requests are required', () => {

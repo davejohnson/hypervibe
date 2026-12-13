@@ -226,6 +226,45 @@ describe('GcpBootstrapClient', () => {
     expect(message).not.toContain('bad-parent');
   });
 
+  it('lists active GCP organizations across pages and skips deleting ones', async () => {
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({
+        organizations: [
+          { name: 'organizations/95406390600', displayName: 'landseaproperty.com', state: 'ACTIVE' },
+          { name: 'organizations/11111111111', displayName: 'old.example', state: 'DELETE_REQUESTED' },
+        ],
+        nextPageToken: 'page-2',
+      }))
+      .mockResolvedValueOnce(Response.json({
+        organizations: [
+          { name: 'organizations/22222222222', state: 'ACTIVE' },
+        ],
+      }));
+    await expect(client(fetchMock as typeof fetch).listActiveOrganizations()).resolves.toEqual([
+      { name: 'organizations/95406390600', orgId: '95406390600', displayName: 'landseaproperty.com' },
+      { name: 'organizations/22222222222', orgId: '22222222222' },
+    ]);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      1,
+      'https://cloudresourcemanager.googleapis.com/v3/organizations:search?pageSize=100',
+      expect.objectContaining({ method: 'GET' })
+    );
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'https://cloudresourcemanager.googleapis.com/v3/organizations:search?pageSize=100&pageToken=page-2',
+      expect.objectContaining({ method: 'GET' })
+    );
+  });
+
+  it('rejects malformed organization records', async () => {
+    const fetchMock = vi.fn(async () => Response.json({
+      organizations: [{ name: 'folders/123', state: 'ACTIVE' }],
+    }));
+    const message = String(await client(fetchMock).listActiveOrganizations().catch(error => error));
+    expect(message).toContain('name');
+    expect(message).toContain('organizations/');
+  });
+
   it.each([
     {}, { billingEnabled: null, billingAccountName: null },
     { billingEnabled: false, billingAccountName: '' },

@@ -131,12 +131,29 @@ Engine and API operations share exact scope, redaction, approvals and result sta
 Generic orchestration routes by capability, not provider-name branches. New plugins
 must declare supported work and fail explicitly for unsupported work.
 
+For a new cloud operation, choose the capability for the thing the user selected.
+Hosting uses the environment's cloud engine. DNS uses the selected zone.
+A saved plan applies to the app spec revision it was reviewed against. After
+a spec edit, including a change of cloud, run `hv_plan` again. Execute a
+current review against its recorded owner and native target. When the selected
+implementation lacks the capability, stop before sign-in, secret collection or
+mutation. A conflicting target requires a fresh review before execution. A
+documented default for a new destination applies only while it is unspecified.
+
+Define the user-visible result once. Put native identity, configuration and
+completion checks in the implementation that owns them. For changes to shared
+routing, exercise the same command on AWS, GCP and Azure in the boundary
+tests. For an unsupported destination, check the blocker and zero calls to
+setup or execution. Link dated live evidence from the
+[support matrix](docs/development/support-matrix.md).
+
 DNS selection is independent of hosting. The four existing-zone DNS backends
 have ordinary CI configuration checks with their actual pinned providers; their
 installed live lifecycle remains unverified. See the
 [DNS evidence record](docs/development/provider-evidence.md#existing-zone-dns-evidence)
-for the precise coverage. Historical direct DNS adapter methods are not invoked
-by managed domain or email record workflows; writes use saved engine plans.
+for the precise coverage. Direct DNS and Email Routing write methods have been
+removed from the Cloudflare adapter; all DNS and Email Routing writes use saved
+OpenTofu engine plans.
 
 ## Engine Runtime And Installation
 
@@ -205,6 +222,11 @@ engine and provider versions, relevant state revision and exact external actions
 The human summary must cover the complete mutation set, including replacement,
 deletion and costs; a friendly summary cannot authorize hidden engine actions.
 
+Resolve the cloud once per operation. Review and apply read the same saved
+target. Hosting, DNS and an app-wide database can have different owners, even
+when their plans are filed under one environment. Each provider verifies its
+live identity and resource against the selected target.
+
 Apply the reviewed artifact, never silently generate and execute a new plan after
 approval. Reject stale inputs, conflicting state or a different dependency set.
 Do not downgrade an unsupported plan shape to an apparently safe summary.
@@ -230,7 +252,7 @@ workflow dispatch or engine run is not a verified deployment.
 - Persist uncertain writes and operation identities before retry. Re-observe exact
   targets; do not replay, recreate or compensate from a guess.
 - Lock the affected environment and engine state for mutations. Coordinate deploy,
-  rollback, secret rotation and data operations with the same ownership boundary;
+  rollback, secret updates and data operations with the same ownership boundary;
   overlapping operations must not invalidate each other's reviewed inputs.
 - Failed, pending, blocked or confirmation-required stages stop dependent work
   unless an explicit bounded continuation applies. Read-only diagnosis does not
@@ -400,6 +422,11 @@ validation, handling, redaction and results once; expose the same structured res
 and safety contract through both. Interface code may parse, prompt and render,
 but it must not call cloud APIs or invoke the engine independently.
 
+Use the shared result defaults for agent instructions. When a specific read or
+review is safe, use `continueWith` and pass only the inputs needed for that step.
+Never carry approvals forward or infer permission from message text or a list
+of suggested commands. Keep partial writes and uncertain outcomes stopped.
+
 Resolve repository and environment context per request. Ambiguous roots or a
 mismatched repository identity fail closed. The agent installer remains a CLI-only
 bootstrap exception: it installs the skill and matching MCP registration before
@@ -429,10 +456,12 @@ which may only shrink:
 - Cloud SDKs are imported, and cloud API hosts are called, only under `src/adapters`.
 - Tools and interfaces do not import provider adapters or per-cloud modules.
 - Nothing new depends on the Railway adapter.
-- Generic code does not add `isAwsEngineEnvironment` / `isAzureEngineEnvironment`
-  branches. It selects a `CloudEngine` from `src/application/cloud-engines.ts`;
-  new per-cloud behavior is a method on that interface (plan, apply, release,
-  secrets, teardown, guided connection, migration).
+- The source check counts calls to `isAwsEngineEnvironment` and
+  `isAzureEngineEnvironment`. Direct provider comparisons and fallback paths
+  need review at the command boundary. For managed hosting, reuse the selected
+  [cloud engine](src/application/cloud-engines.ts). Extend it when a shared
+  caller needs a new operation. Native details of an existing capability stay
+  with its implementation.
 - Copied code stays under the ceiling in `.jscpd.json` (`npm run check:duplication`
   lists the clones). Lower the ceiling as duplication is removed; never raise it.
 - An exported function is not defined in two files. Shared engine helpers live in

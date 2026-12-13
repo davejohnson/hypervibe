@@ -1,4 +1,13 @@
 import { recaptchaInputGuidance, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
+import { turnstileInputGuidance, type TurnstileSpec } from '../domain/spec/turnstile.js';
+import {
+  buildCloudKeylessCredentialGuidance,
+  federatedConflictingRuntimeSecretKeys,
+  supportsCloudRuntimeKeylessProvider,
+  WORKLOAD_IDENTITY_PROVIDERS,
+  workloadIdentityProviderForKey,
+  type CloudRuntimeHostingProvider,
+} from '../domain/services/workload-identity-federation.js';
 import { projectOwnsSharedPartition } from './project-state-partitions.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
@@ -66,12 +75,47 @@ export function forgetTornDownEnvironment(project: Project, spec: ProjectSpec, e
   return removeReleaseWorkflow(root, environmentName) + envFile;
 }
 
+export type CloudProjectRemovalTarget =
+  | { provider: 'cloudrun'; projectName: string; gcpProjectId: string }
+  | { provider: 'aws'; projectName: string; awsAccountId: string }
+  | { provider: 'azure'; projectName: string };
+
+/** The exact `hv_connections` call that removes Hypervibe's cloud project or account setup once no environments remain. */
+export function removeProjectCall(target: CloudProjectRemovalTarget): string {
+  if (target.provider === 'cloudrun') {
+    return `hv_connections provider="cloudrun" action="remove-project" project="${target.projectName}" gcpProjectId="${target.gcpProjectId}" adminAuth="default"`;
+  }
+  if (target.provider === 'aws') {
+    return `hv_connections provider="aws" action="remove-project" project="${target.projectName}" awsAccountId="${target.awsAccountId}"`;
+  }
+  return `hv_connections provider="azure" action="remove-project" project="${target.projectName}"`;
+}
+
+/** One-sentence follow-up appended when the last environment on a cloud provider leaves the spec. */
+export function lastEnvironmentRemovalHint(spec: ProjectSpec, removedEnvironmentName: string, target: CloudProjectRemovalTarget): string {
+  const otherSameCloud = Object.entries(spec.environments).some(([name, env]) =>
+    name !== removedEnvironmentName && env.hosting?.provider === target.provider);
+  if (otherSameCloud) return '';
+  if (target.provider === 'cloudrun') {
+    return ` No other Google Cloud environment remains in the spec. If no shared database server remains in ${target.gcpProjectId}, remove a Hypervibe-created Google project and its setup (image repository, build storage, logs) with ${removeProjectCall(target)}.`;
+  }
+  if (target.provider === 'aws') {
+    return ` No other AWS environment remains in the spec. To remove Hypervibe's setup from AWS account ${target.awsAccountId}, run ${removeProjectCall(target)}.`;
+  }
+  return ` No other Azure environment remains in the spec. To remove Hypervibe's Azure setup (resource group, Key Vault, deploy identity), run ${removeProjectCall(target)}.`;
+}
+
 export function describeFixedWorkerCountChanges(actions: PlanAction[], environment: EnvironmentSpec, countField: string): void {
   for (const action of actions) {
     const worker = environment.services[action.resource.name];
     if (action.type === 'update' && worker?.workloadKind === 'worker' && !worker.onDemand
       && action.diff?.some(change => change.field === countField)) {
-      const effect = worker.workerPaused ? 'pause this worker by setting its instance count to zero' : 'run one instance of this worker';
+      const count = worker.minInstances ?? 1;
+      const effect = worker.workerPaused
+        ? 'pause this worker by setting its instance count to zero'
+        : count === 1
+          ? 'run one instance of this worker'
+          : `run ${count} instances of this worker`;
       action.reason = `Hypervibe will ${effect}. ${action.reason}`;
     }
   }
@@ -149,12 +193,86 @@ export async function openTofuEngine(options: { timeoutMs?: number } = {}): Prom
     binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) });
 }
 
-/** A plan stops on missing outside keys with the one command that collects them all. */
-export function missingOutsideKeysMessage(environmentName: string, keys: string[], recaptcha?: RecaptchaSpec): string {
-  const googleKeys = recaptchaInputGuidance(recaptcha, keys, environmentName);
-  if (googleKeys) return googleKeys;
-  return `${environmentName} needs ${keys.length === 1 ? 'a key' : `${keys.length} keys`} Hypervibe cannot create: ${keys.join(', ')}. `
+export interface CloudKeylessGuidanceContext {
+  hostingProvider: CloudRuntimeHostingProvider;
+  gcpServiceAccountEmail?: string;
+  awsRoleArn?: string;
+  azureTenantId?: string;
+  azureIssuer?: string;
+}
+
+/** A plan stops on missing outside keys with keyless OIDC first (when applicable) or the one command that collects them all. */
+export function missingOutsideKeysMessage(
+  environmentName: string,
+  keys: string[],
+  recaptcha?: RecaptchaSpec,
+  turnstile?: TurnstileSpec,
+  cloudContext?: CloudKeylessGuidanceContext
+): string {
+  const issuedKeys = recaptchaInputGuidance(recaptcha, keys, environmentName) ?? turnstileInputGuidance(turnstile, keys, environmentName);
+  if (issuedKeys) return issuedKeys;
+  const keylessHints: string[] = [];
+  if (cloudContext) {
+    const seenProviders = new Set<string>();
+    for (const key of keys) {
+      const provider = workloadIdentityProviderForKey(key);
+      if (!provider || seenProviders.has(provider) || !supportsCloudRuntimeKeylessProvider(provider, cloudContext.hostingProvider)) continue;
+      seenProviders.add(provider);
+      keylessHints.push(buildCloudKeylessCredentialGuidance({
+        provider,
+        hostingProvider: cloudContext.hostingProvider,
+        environmentName,
+        ...(cloudContext.gcpServiceAccountEmail ? { gcpServiceAccountEmail: cloudContext.gcpServiceAccountEmail } : {}),
+        ...(cloudContext.awsRoleArn ? { awsRoleArn: cloudContext.awsRoleArn } : {}),
+        ...(cloudContext.azureTenantId ? { azureTenantId: cloudContext.azureTenantId } : {}),
+        ...(cloudContext.azureIssuer ? { azureIssuer: cloudContext.azureIssuer } : {}),
+      }).summary);
+    }
+  }
+  const collectFallback = `${environmentName} needs ${keys.length === 1 ? 'a key' : `${keys.length} keys`} Hypervibe cannot create: ${keys.join(', ')}. `
     + `Run hv_secrets action="collect" env="${environmentName}" to add ${keys.length === 1 ? 'it' : 'them all'} on one local page (hv_launch does this itself), then plan again.`;
+  return keylessHints.length ? `${keylessHints.join(' ')} Fallback: ${collectFallback}` : collectFallback;
+}
+
+/**
+ * Checks that no conflicting static OpenAI/Anthropic secret remains in the cloud
+ * secret store (or migration imports) when a federated runtime credential targets
+ * this environment. Static ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN values override
+ * federation in Anthropic SDKs, so an unknown read blocks honestly rather than assuming absence.
+ */
+export async function checkFederatedSecretConflicts(params: {
+  spec: ProjectSpec;
+  environmentName: string;
+  storeName: string;
+  importedSecrets?: readonly string[];
+  observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
+}): Promise<{ blocked: string[] } | undefined> {
+  const conflicts = federatedConflictingRuntimeSecretKeys(params.spec, params.environmentName);
+  if (!conflicts.length) return undefined;
+  const blockers: string[] = [];
+  const imported = new Set(params.importedSecrets ?? []);
+  for (const conflict of conflicts) {
+    const serviceName = WORKLOAD_IDENTITY_PROVIDERS[conflict.provider].serviceName;
+    if (imported.has(conflict.secretKey)) {
+      blockers.push(
+        `Conflicting static secret ${conflict.secretKey} is still imported for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation. ' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC. ' : ''}`
+        + `Remove ${conflict.secretKey} from ${params.storeName} and clear the old import before using keyless federation.`
+      );
+      continue;
+    }
+    const observed = await params.observe(conflict.secretKey);
+    if (typeof observed === 'object') {
+      return { blocked: [`Could not verify whether conflicting static ${serviceName} secret ${conflict.secretKey} exists in ${params.storeName}: ${observed.unknown}`] };
+    }
+    if (observed === 'present') {
+      blockers.push(
+        `Conflicting static secret ${conflict.secretKey} is still present in ${params.storeName} for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation and must be removed first.' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC and must be removed first.' : 'Remove the old static key from the secret store before running keyless.'}`
+      );
+    }
+  }
+  return blockers.length ? { blocked: blockers } : undefined;
 }
 
 /**
@@ -168,11 +286,26 @@ export async function planEngineSecrets(params: {
   generated: string[];
   outside: string[];
   recaptcha?: RecaptchaSpec;
+  turnstile?: TurnstileSpec;
+  spec?: ProjectSpec;
+  storeName?: string;
+  importedSecrets?: readonly string[];
+  cloudContext?: CloudKeylessGuidanceContext;
   /** Outside keys the spec declares required: false. Without a value they never block; they are returned in unset so workloads leave them out. */
   optional?: string[];
   observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
   action: (key: string, stored: boolean) => PlanAction;
 }): Promise<{ actions: PlanAction[]; unset?: string[] } | { blocked: string[]; missingOutsideKeys?: string[] }> {
+  if (params.spec && params.storeName) {
+    const conflict = await checkFederatedSecretConflicts({
+      spec: params.spec,
+      environmentName: params.environmentName,
+      storeName: params.storeName,
+      ...(params.importedSecrets ? { importedSecrets: params.importedSecrets } : {}),
+      observe: params.observe,
+    });
+    if (conflict) return conflict;
+  }
   const missing: string[] = [];
   const unset: string[] = [];
   for (const key of params.outside) {
@@ -180,7 +313,12 @@ export async function planEngineSecrets(params: {
     if (typeof observed === 'object') return { blocked: [observed.unknown] };
     if (observed === 'absent') (params.optional?.includes(key) ? unset : missing).push(key);
   }
-  if (missing.length) return { blocked: [missingOutsideKeysMessage(params.environmentName, missing, params.recaptcha)], missingOutsideKeys: missing };
+  if (missing.length) {
+    return {
+      blocked: [missingOutsideKeysMessage(params.environmentName, missing, params.recaptcha, params.turnstile, params.cloudContext)],
+      missingOutsideKeys: missing,
+    };
+  }
   const actions: PlanAction[] = [];
   for (const key of params.generated) {
     const observed = await params.observe(key);

@@ -179,7 +179,7 @@ struct ProjectDashboardView: View {
                 // The change list carries its own instruction.
                 if !summary.headlineStatesTheIssue,
                     summary.issues.contains(where: { !$0.id.hasSuffix("|changes") }) {
-                    Text("Paste a fix prompt into Claude or Codex to get it sorted.")
+                    Text("Paste a fix prompt into your coding agent to get it sorted.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -293,7 +293,7 @@ struct ProjectDashboardView: View {
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Text("Paste the review prompt into Claude or Codex. Nothing changes until you approve it there.")
+            Text("Paste the review prompt into your coding agent. Nothing changes until you approve it there.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -341,7 +341,7 @@ struct ProjectDashboardView: View {
                     .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             } else if !issue.id.hasSuffix("|changes") {
-                Text("Paste this into Claude or Codex to get it sorted.")
+                Text("Paste this into your coding agent to get it sorted.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -368,7 +368,7 @@ struct ProjectDashboardView: View {
             )
         }
         .controlSize(.small)
-        .help("Copies a request to paste into Claude or Codex:\n\(prompt)")
+        .help("Copies a request to paste into your coding agent:\n\(prompt)")
         .clickTargetCursor()
     }
 

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 
 const environments: Array<{ name: string; platformBindings: Record<string, unknown> }> = [];
 const connections: Array<{ id: string; provider: string; scope: string; credentialsEncrypted: string }> = [];
@@ -25,7 +26,7 @@ const { runGcpProjectRemoval } = await import('../gcp-project-removal.js');
 const { engineStatePaths } = await import('../../adapters/engine/opentofu/workspace.js');
 
 const GCP = 'hv-demo-12345678';
-const project = { id: 'p1', name: 'demo', policies: {} } as never;
+const project = { id: 'p1', name: 'demo', gitRemoteUrl: 'https://github.com/o/r', policies: {} } as never;
 const json = (status: number, body: unknown = {}) => new Response(JSON.stringify(body), { status });
 // Google's own answer for an API that was never switched on in the project.
 const disabled = () => json(403, { error: { status: 'PERMISSION_DENIED', details: [{ reason: 'SERVICE_DISABLED' }] } });
@@ -374,5 +375,57 @@ describe('removing a Google project Hypervibe created', () => {
     const preview = await run(cloud);
     expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({ success: true });
     expect(connections.map((entry) => entry.id)).toEqual(['c3']);
+  });
+
+  it('ignores this project’s deterministic shared state bucket by GCS location or recorded binding', async () => {
+    const ownStateBucket = 'hv-state-' + canonicalJsonSha256(['o/r', 'demo', GCP, 'us-central1']).slice(0, 24);
+
+    // Works via GCS bucket location even when no torn-down environment records remain locally.
+    const byLocation = google({ lists: { 'storage.googleapis.com': json(200, { items: [
+      { name: `${GCP}-hv-build-source`, location: 'US-CENTRAL1' },
+      { name: ownStateBucket, location: 'US-CENTRAL1' },
+    ] }) } });
+    const preview = await run(byLocation);
+    expect(preview).toMatchObject({ success: true, mode: 'preview', previewId: expect.any(String) });
+    untouched(byLocation);
+
+    // Works via the torn-down environment's recorded projectState binding even if location is omitted.
+    environments.push({ name: 'production', platformBindings: {
+      provider: 'cloudrun', projectId: GCP, environmentId: 'us-central1',
+      projectState: {
+        version: 1, project: 'p1', environment: 'env-1', repository: 'o/r', stage: 'active',
+        store: { provider: 'gcp', project: GCP, region: 'us-central1', bucket: ownStateBucket },
+        partitions: [{ environmentId: 'env-1', partition: 'environment' }],
+      },
+    } });
+    const byBinding = google({ lists: { 'storage.googleapis.com': json(200, { items: [{ name: ownStateBucket }] }) } });
+    const bindingPreview = await run(byBinding);
+    expect(bindingPreview).toMatchObject({ success: true, mode: 'preview', previewId: expect.any(String) });
+    untouched(byBinding);
+
+    // Confirming the preview deletes the project and forgets its access.
+    expect(await run(byBinding, { previewId: bindingPreview.previewId, confirm: true })).toMatchObject({ success: true, mode: 'confirm' });
+  });
+
+  it('still blocks foreign hv-state buckets and forged projectState bucket bindings', async () => {
+    const otherAppStateBucket = 'hv-state-' + canonicalJsonSha256(['o/other', 'other', GCP, 'us-central1']).slice(0, 24);
+
+    // Another app's hv-state bucket must still block deletion.
+    const foreignState = google({ lists: { 'storage.googleapis.com': json(200, { items: [{ name: otherAppStateBucket, location: 'US-CENTRAL1' }] }) } });
+    expect(await run(foreignState)).toMatchObject({ success: false, status: 'blocked', found: [`storage buckets: ${otherAppStateBucket}`] });
+    untouched(foreignState);
+
+    // A forged projectState binding pointing at a user data bucket cannot cause it to be ignored.
+    environments.push({ name: 'forged', platformBindings: {
+      provider: 'cloudrun', projectId: GCP, environmentId: 'us-central1',
+      projectState: {
+        version: 1, project: 'p1', environment: 'env-2', repository: 'o/r', stage: 'active',
+        store: { provider: 'gcp', project: GCP, region: 'us-central1', bucket: 'demo-user-uploads' },
+        partitions: [{ environmentId: 'env-2', partition: 'environment' }],
+      },
+    } });
+    const userBucket = google({ lists: { 'storage.googleapis.com': json(200, { items: [{ name: 'demo-user-uploads', location: 'US-CENTRAL1' }] }) } });
+    expect(await run(userBucket)).toMatchObject({ success: false, status: 'blocked', found: ['storage buckets: demo-user-uploads'] });
+    untouched(userBucket);
   });
 });

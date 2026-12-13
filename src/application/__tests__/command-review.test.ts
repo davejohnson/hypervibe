@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { approvalGuidance } from '../command-review.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { approvalGuidance, withCommandReview } from '../command-review.js';
+import { formatCommandResult } from '../presentation.js';
+import { commandSuccess } from '../results.js';
+import * as browserApprovedRun from '../browser-approved-run.js';
+import * as localReviewService from '../local-review-service.js';
+import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
 
 const planId = '6f1c2b1e-8f0a-4c56-9d55-0d1f3a6f6a10';
 
@@ -50,5 +55,33 @@ describe('where a saved plan can be approved', () => {
       expect(guidance.hint).toMatch(/^After browser approval, /);
     }
     expect(approvalGuidance('hv_connections', 'setup-1b2c3d4e-0000-4000-8000-000000000000', {}, { action: 'bootstrap' }, pending)).toBeUndefined();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+  });
+
+  it('surfaces the local review server error instead of silently falling back to a file:// link for browser-only approvals', async () => {
+    const setupId = 'setup-' + planId;
+    vi.stubEnv('VITEST', '');
+    vi.stubEnv('CI', '');
+    vi.spyOn(browserApprovedRun, 'localReviewProfile').mockReturnValue('/tmp/hv-profile');
+    vi.spyOn(LocalReviewCatalog.prototype, 'get').mockReturnValue({
+      id: setupId, planId: setupId, kind: 'plan', title: 'Google Cloud project setup', project: 'demo',
+      status: 'Awaiting approval', details: [], aliases: [], approval: { digest: pending.digest },
+    });
+    vi.spyOn(localReviewService, 'ensureLocalReviewOrigin').mockRejectedValue(
+      new Error('A different Hypervibe build keeps restarting on the local review address 127.0.0.1:47832.'),
+    );
+    const envelope = await withCommandReview('hv_launch', { stopAfter: 'ci-workflow' }, commandSuccess({
+      status: 'needs_access', accessId: 'ci-release', htmlPath: `/tmp/${setupId}.html`,
+      grants: { planId: setupId, htmlPath: `/tmp/${setupId}.html` },
+    }));
+    expect(envelope.ok).toBe(true);
+    expect(envelope.warnings?.join('\n')).toContain('127.0.0.1:47832');
+    const rendered = formatCommandResult('hv_launch', envelope);
+    expect(rendered).toContain('127.0.0.1:47832');
+    expect(rendered).not.toContain(`file:///tmp/${setupId}.html`);
   });
 });

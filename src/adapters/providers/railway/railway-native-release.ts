@@ -80,6 +80,11 @@ function matchesSource(current: AutoDeploy | undefined, expected: NativeReposito
     && normalizeRailwayGitRepo(current.source.repo) === normalizeRailwayGitRepo(expected.repo);
 }
 
+/** True only when this exact instance is verifiably linked to the wanted repository and branch. */
+export async function railwaySourceIsLinked(client: GraphQLClient | null, target: NativeRepositoryTarget): Promise<boolean> {
+  return matchesSource(await readRailwayAutoDeploy(client, target), target);
+}
+
 export async function setRailwayAutoDeploy(client: GraphQLClient | null, request: ServiceAutoDeployUpdate): Promise<Receipt> {
   const current = await readRailwayAutoDeploy(client, request);
   if (!client || !matchesSource(current, request) || typeof request.enabled !== 'boolean') {

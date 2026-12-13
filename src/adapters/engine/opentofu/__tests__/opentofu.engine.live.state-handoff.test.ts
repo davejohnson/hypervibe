@@ -19,7 +19,7 @@ describe('OpenTofu engine (real binary, no cloud writes): moving state between i
   let binary: string;
   beforeAll(() => { engine = live.engine; binary = live.binary; });
 
-  it('plans and applies from a second installation while keeping the other project resource', async () => {
+  it.concurrent('plans and applies from a second installation while keeping the other project resource', async () => {
     // A private local backend stands in for the project-owned backend. Each operator
     // has independent keys and plan files. The built-in resource needs no cloud access.
     const projectDir = fs.mkdtempSync(path.join(dataDir, 'project-'));
@@ -81,7 +81,7 @@ describe('OpenTofu engine (real binary, no cloud writes): moving state between i
     expect(await second.plan({ ...target, auth: missingLineage, configuration: expanded, planId: 'wrong-state' })).toMatchObject({ ok: false, stage: 'project state' });
   }, 300_000);
 
-  it('prevents legacy plans and saved applies from writing a partition after another environment claims it', async () => {
+  it.concurrent('prevents legacy plans and saved applies from writing a partition after another environment claims it', async () => {
     const shared = { ...state, environmentId: 'shared-testing', partition: 'project-shared' } as const;
     let enrolled = false;
     const legacy = new OpenTofuEngine({ binary, cipher, dataDir, projectOwnsSharedPartition: (s: EngineStateIdentity) => enrolled && s.environmentId === shared.environmentId });
@@ -96,7 +96,7 @@ describe('OpenTofu engine (real binary, no cloud writes): moving state between i
     expect(fs.existsSync(engineStatePaths(shared, dataDir).statePath)).toBe(false);
   }, 300_000);
 
-  it('moves an existing reviewed local partition without the original operator key on the new installation', async () => {
+  it.concurrent('moves an existing reviewed local partition without the original operator key on the new installation', async () => {
     const identity: EngineStateIdentity = { ...state, environmentId: 'existing-team' };
     const target = { backend: builtinBackend, state: identity };
     const configuration = config({ retained: { input: 'original' }, retired: { input: '${terraform_data.retained.id}' } });

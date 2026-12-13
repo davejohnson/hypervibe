@@ -1,4 +1,4 @@
-import { grantHostWorker, verifyHostRoles } from './host-worker.js';
+import { grantHostWorker } from './host-worker.js';
 import crypto from 'node:crypto';
 import {
   TENANT_WRITER_LOCK, TenantBusyError, TenantRefusedError, dropTenant, ensureTenant, listTenants, observeTenant, retireTenantLogin, setTenantLoginPassword, tenantNames,
@@ -19,7 +19,7 @@ import { MAINTENANCE_DATABASE, allocationProtectionProblem, findSharedServer, se
  * file decides when each of its calls is allowed and what gets recorded.
  */
 export const SHARED_DATABASE_OPERATION = 'gcpSharedDatabase';
-export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'rotate' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'switch' | 'confirm-moved';
+export type SharedDatabaseStep = 'server' | 'allocate' | 'connections' | 'retire' | 'release' | 'unprotect-server' | 'remove-server' | 'upgrade-server';
 export type SharedDatabaseRecord = NonNullable<GcpDatabaseBinding['database']>;
 
 /** Everything a step needs, saved on its reviewed action. None of it is secret. */
@@ -38,18 +38,10 @@ export interface StepMetadata {
   generation?: number;
   connectionLimit?: number;
   restoreProtection?: true;
+  /** upgrade-server: the PostgreSQL version the whole server moves to. */
+  upgradeTo?: number;
   /** retire: the secret version every service had moved to when this was reviewed. */
   secretVersion?: string;
-  /** The reviewed switch keeps the source paused if a submitted copy fails. */
-  pauseOnCopyFailure?: true;
-  reviewedNotNullLabels?: string[];
-  /**
-   * A move's steps: the environment's own server, both servers' PostgreSQL version, and the secret version holding the
-   * connection the workloads are switched to (`secretVersion` above is the one they run now).
-   */
-  own?: { instanceName: string; secretVersion: string; majorVersion: number };
-  /** server, allocate: set when the environment still has a server of its own and this database is being made for a move onto the shared one. */
-  ownInstance?: string;
 }
 
 export interface ReviewedServerPlan { planId: string; state: EngineStateIdentity; segment: EngineActionSegment }
@@ -132,7 +124,7 @@ export function credentialState(seen: Seen<SeenConnectionSecret>, target: { secr
 }
 
 /** `unsettled`: workloads that could not be found, or whose newest revision is not the one serving. Only a step that deletes data asks. */
-export type RunningSecretVersions = (expected?: import('../../adapters/providers/gcp/gcp-host-move-workloads.js').HostMoveConnection) => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
+export type RunningSecretVersions = () => Promise<{ versions: string[]; unsettled?: string[] } | { blocked: string }>;
 
 export interface StepContext {
   cloud: SharedDatabaseCloud;
@@ -169,20 +161,33 @@ async function applyEnginePlan(context: StepContext): Promise<ActionResult> {
   const reviewed = context.server!;
   const { step, instanceName } = context.metadata;
   // What the saved plan does is read from the plan itself, now, never from how its step was worded.
-  const operation = step === 'server' ? 'create' : step === 'remove-server' ? 'delete' : step === 'allocate' ? 'protect' : 'update';
+  const operation = step === 'server' ? 'create' : step === 'remove-server' ? 'delete' : step === 'allocate' ? 'protect' : step === 'upgrade-server' ? 'upgrade' : 'update';
   let matched = true;
-  const review = serverPlanReview(operation, instanceName, context.scope);
+  const review = serverPlanReview(operation, instanceName, context.scope, context.metadata.upgradeTo);
   const outcome = await context.engine.apply(reviewed.state, reviewed.planId, reviewed.segment, (shown) => (matched = review(shown)));
   if (!matched) {
     return { success: false, status: 'blocked', message: `The saved plan for the app's shared database server would not ${operation} exactly ${instanceName}, the server this step was reviewed for. Nothing was changed. Run hv_plan again.` };
   }
   const states = Object.values(outcome.outcomes);
   if (states.length && states.every((state) => state === 'succeeded')) {
+    if (step === 'upgrade-server') {
+      // Google's own report decides, not the engine's.
+      const listed = await context.cloud.listServers(context.scope.gcpProjectId);
+      const now = listed.state === 'listed' ? listed.servers.find((server) => server.instanceName === instanceName) : undefined;
+      if (!now || now.majorVersion !== context.metadata.upgradeTo || !now.runnable) {
+        return { success: false, status: 'pending', message: `The app's shared database server (${instanceName}) does not report PostgreSQL ${context.metadata.upgradeTo} yet. Run hv_plan again.` };
+      }
+      return { success: true, message: `The app's shared database server (${instanceName}) now runs PostgreSQL ${context.metadata.upgradeTo}. Every environment's database on it was upgraded with it.` };
+    }
     return { success: true, message: step === 'remove-server' ? `The app's shared database server (${instanceName}) was deleted.`
       : step === 'unprotect-server' ? `The app's shared database server (${instanceName}) is ready to be deleted. Plan its removal again to delete it.`
         : `The app's shared database server (${instanceName}) is ready.` };
   }
   const settled = !states.includes('unknown');
+  // Google can take longer over a major upgrade than the engine waits. It carries on by itself.
+  if (step === 'upgrade-server' && !settled) {
+    return { success: false, status: 'pending', message: `Google is still upgrading the app's shared database server (${instanceName}) to PostgreSQL ${context.metadata.upgradeTo}; on the smallest server this took about 45 minutes. Its databases are unavailable until it finishes. Nothing more needs approving: run hv_plan again later, and it shows nothing left to do once the server is ready.` };
+  }
   return { success: false, ...(settled ? {} : { status: 'pending' as const }),
     message: `The change to the app's shared database server was not ${settled ? 'made' : 'confirmed'}: ${outcome.diagnostics.join(' ') || 'the engine gave no reason.'} Run hv_plan again.` };
 }
@@ -192,7 +197,7 @@ async function applyServer(context: StepContext): Promise<ActionResult> {
   if (!reviewed || JSON.stringify(reviewed.state) !== JSON.stringify(sharedServerState(context.scope))) {
     return { success: false, status: 'blocked', message: 'The reviewed plan for the shared database server targets a different app, Google Cloud project or region. Run hv_plan again.' };
   }
-  if (context.metadata.step === 'server' || context.metadata.step === 'allocate') return applyEnginePlan(context);
+  if (context.metadata.step === 'server' || context.metadata.step === 'allocate' || context.metadata.step === 'upgrade-server') return applyEnginePlan(context);
   // Removal. The server's own list is read at the last moment, and the lock every allocation needs is held from that
   // read until the change is made, so no environment's database can arrive in between.
   const server = await runningServer(context.cloud, context.scope, context.metadata.instanceName);
@@ -253,6 +258,9 @@ const recordOf = (context: StepContext, identity: TenantIdentity, state: { activ
 
 async function applyTenantStep(context: StepContext): Promise<ActionResult> {
   const { metadata, cloud, scope } = context;
+  if (!['allocate', 'connections', 'retire', 'release'].includes(metadata.step)) {
+    return { success: false, status: 'blocked', message: 'This database step is no longer available. Run hv_plan again.' };
+  }
   const identity = tenantFor(context.environment, context.binding);
   if (metadata.tenantId !== identity.tenantId || metadata.databaseName !== identity.names.database) {
     return { success: false, status: 'blocked', message: 'The database this plan was reviewed for is not this environment\'s. Run hv_plan again.' };
@@ -298,8 +306,7 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
         }
         if (recorded === 'none') context.record(recordOf(context, identity, { allocation: 'started' }));
       });
-      if (scope.host && scope.moveSource && scope.workerLogin) await verifyHostRoles(tenants.admin, identity, scope.workerLogin);
-      else if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
+      if (scope.host) await grantHostWorker(tenants, identity, scope.workerLogin);
       const current = await credential();
       if (current.ready) {
         context.record(recordOf(context, identity, { activeLogin: current.login! }));
@@ -325,13 +332,6 @@ async function applyTenantStep(context: StepContext): Promise<ActionResult> {
       await ensureTenant(tenants, { ...identity, connectionLimit: limit, allocate: false });
       context.record(recordOf(context, identity, { activeLogin: current.login! }));
       return { success: true, message: `${name}'s database on the app's shared database server now accepts up to ${limit} connections.` };
-    }
-    if (metadata.step === 'rotate') {
-      if (current.retirePending || current.generation >= (metadata.generation ?? 1)) throw blocked(`${name}'s database password was already changed since this plan. Run hv_plan again.`);
-      const next = otherLogin(identity.names, current.login!);
-      await issueCredential(context, server, tenants, identity, next, current.login);
-      context.record(recordOf(context, identity, { activeLogin: next }));
-      return { success: true, message: `A new password for ${name}'s database is published on its second login. The app keeps running on its current login until its services move to the new secret version.` };
     }
     // retire: switch the previous login off, but only if what was reviewed is still true right now.
     if (!current.retirePending || !current.latestVersion) throw blocked(`${name}'s database has no previous login waiting to be switched off. Run hv_plan again.`);
@@ -360,7 +360,7 @@ const NETWORK = new Set(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND',
  * or a value, so none of it is copied.
  */
 export function runStep(context: StepContext): Promise<ActionResult> {
-  return settled(() => (['server', 'unprotect-server', 'remove-server'].includes(context.metadata.step) ? applyServer(context) : applyTenantStep(context)));
+  return settled(() => (['server', 'unprotect-server', 'remove-server', 'upgrade-server'].includes(context.metadata.step) ? applyServer(context) : applyTenantStep(context)));
 }
 
 /** Turns whatever `work` throws into a result, by the rules above. */

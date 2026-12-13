@@ -1,5 +1,4 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { DATABASE_MOVE_FACTS, databaseMoveFactsProblem } from '../database-move-copy.js';
 import { prepareGcpAppDatabasePermissions, verifyGcpAppDatabasePermissions } from '../gcp-app-database-permissions.js';
 import { startPostgres, type LocalPostgres } from './pause-fixtures.js';
 
@@ -52,9 +51,6 @@ describe('dedicated Cloud SQL database permissions on real PostgreSQL', () => {
     await verifyGcpAppDatabasePermissions(app, 'app', worker);
     await prepareGcpAppDatabasePermissions(app, 'app', worker); // Same request, even if both users already converged.
     expect(await acl('postgres')).toEqual(unrelatedBefore);
-    // A move to a shared server cannot re-create all these ACLs. Keep its preflight fail-closed.
-    const facts = Object.values((await app.query(DATABASE_MOVE_FACTS)).rows[0])[0];
-    expect(databaseMoveFactsProblem(facts)).toContain('other role(s)');
     await server.boot.query("CREATE ROLE later_login LOGIN PASSWORD 'synthetic-later'");
     await expect(server.connect('later_login', 'synthetic-later', 'app').then(client => server.close(client))).rejects.toMatchObject({ code: '42501' });
     await server.boot.query("ALTER ROLE app_b PASSWORD 'synthetic-rotated'");

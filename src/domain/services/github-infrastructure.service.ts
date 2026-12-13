@@ -6,8 +6,6 @@ import { reviewGitHubFile } from './github-file-review.js';
 import { PINNED_ACTIONS } from './pinned-actions.js';
 import { createHash } from 'crypto';
 import { readFileSync } from 'node:fs';
-import { parse as parseYaml } from 'yaml';
-import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import type { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js';
@@ -18,30 +16,31 @@ import type { PlanAction } from '../plan/plan.types.js';
 import { hashEnvValue } from '../ports/observe.port.js';
 import type {
   DelegatedSecretSpec,
+  FederatedSecretSpec,
   GitHubAutomationSpec,
   GitHubSpec,
   ProjectRuntimeSpec,
   ProjectSpec,
 } from '../spec/spec.schema.js';
-import { parseHostingBindings } from '../ports/hosting.port.js';
-import { providerRegistry } from '../registry/provider.registry.js';
 import { effectiveGitHubCheckRuntimeVersion } from '../spec/project-runtime.js';
-import { compileEnvironmentTaskWorkflow } from './environment-task-workflow.service.js';
 import {
   githubActionsCanonicalEnvironment,
 } from '../spec/devops-selection.js';
-import { compileDatabaseRestoreDrillFiles } from './database-restore-drill.service.js';
-import { compileManagedBackupFiles } from './managed-backup-workflows.service.js';
-import { isManagedBackupFilePath, managedBackupFilePaths, parseBackupRetirementFiles, type BackupRetirementFile } from './backup-workflow.service.js';
-import { managedBackupTargetSchema } from './managed-backup-target.service.js';
-import { isMonitoredBackupRelease, needsPrivateBackupRunnerUpgrade } from './previous-backup-workflow.js';
-import { missingManagedCiReleaseBindings, resolveReviewedBranchDeployTargets } from './managed-ci-targets.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
 import { getGitHubAdapter } from './github-ops.service.js';
 import {
   delegatedGitHubSecretsForEnvironment,
+  federatedGitHubCredentialsForEnvironment,
   type DelegatedSecretInputRequirement,
 } from './delegated-secret.service.js';
+import {
+  buildAnthropicOidcExchangeScript,
+  buildKeylessCredentialGuidance,
+  buildOpenAiOidcExchangeScript,
+  desiredFederatedVariables,
+  WORKLOAD_IDENTITY_PROVIDERS,
+  workloadIdentityProviderForKey,
+} from './workload-identity-federation.js';
 
 export const GITHUB_INFRASTRUCTURE_OPERATION = 'githubInfrastructurePullRequest';
 export const GITHUB_INFRASTRUCTURE_BRANCH = 'hypervibe/github-infrastructure';
@@ -60,6 +59,21 @@ export const GITHUB_ACTIONS_PR_PERMISSION_ACTION_ID = 'repo:github-actions-pr-pe
 export const GITHUB_COLLABORATION_SETTINGS_ACTION_ID = 'repo:github-collaboration-settings';
 export const GITHUB_DELEGATED_SECRET_OPERATION = 'githubDelegatedSecretSync';
 export const GITHUB_DELEGATED_SECRET_DESTROY_OPERATION = 'githubDelegatedSecretDestroy';
+export const GITHUB_FEDERATED_VARIABLE_OPERATION = 'githubFederatedVariableSync';
+export const GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION = 'githubFederatedConflictSecretDestroy';
+export const GITHUB_AI_OIDC_VERIFY_WORKFLOW = '.github/workflows/hypervibe-verify-ai-oidc.yml';
+
+export type OpenAIWorkflowAuthMode = 'secret' | 'federated';
+
+export interface CompileManagedGitHubFilesOptions {
+  /** Use OIDC workload identity federation instead of secrets.OPENAI_API_KEY in generated Codex workflows. */
+  openaiAuthMode?: OpenAIWorkflowAuthMode;
+  /** Emit an on-demand workflow_dispatch verifier for declared federated AI providers. */
+  federatedVerifyTargets?: {
+    openai?: GitHubSecretTarget[];
+    anthropic?: GitHubSecretTarget[];
+  };
+}
 
 const MANAGED_HEADER = '# Managed by Hypervibe. Change desired state with hv_spec; manual edits will be reconciled.';
 const CODE_AUDIT_NETWORK_PROFILE = 'provider-docs';
@@ -123,7 +137,6 @@ export const GITHUB_AUTOMATION_REGISTRY: Record<GitHubAutomationSpec['kind'], Gi
   autofix: { kind: 'autofix', fileBacked: true, needsOpenAI: true },
   'pull-request-review': { kind: 'pull-request-review', fileBacked: true, needsOpenAI: true },
   'code-audit': { kind: 'code-audit', fileBacked: true, needsOpenAI: true },
-  'environment-task': { kind: 'environment-task', fileBacked: true, needsOpenAI: false },
 };
 
 function sha256(value: string): string {
@@ -197,17 +210,6 @@ function automationReview(
           `Uses ${automation.agent.model} to inspect the repository on its declared schedule.`,
           'Creates GitHub issues for findings instead of changing code automatically.',
         ],
-      };
-    case 'environment-task':
-      return {
-        title: `${name} environment task`,
-        summary: `Adds or updates a manual task for the ${automation.service} service in ${automation.environment}.`,
-        details: [
-          'Runs only from the repository default branch with the reviewed arguments and typed inputs.',
-          'Verifies the exact deployed image and existing provider bindings before running the task.',
-          'Serializes tasks in the same environment and exposes only a safe task receipt.',
-        ],
-        mergeEffect: 'Each explicit dispatch creates, executes, and deletes a temporary workload in the bound environment, with a modest runtime cost.',
       };
   }
 }
@@ -358,6 +360,30 @@ export function githubWorkflowName(id: string): string {
   return `Hypervibe / ${id}`;
 }
 
+function cacheSteps(
+  caches: Extract<GitHubAutomationSpec, { kind: 'check' }>['caches'],
+  condition?: string
+): string[] {
+  if (!caches.length) return [];
+  const conditionLine = condition ? [`        if: ${condition}`] : [];
+  const lines: string[] = [];
+  for (const cache of caches) {
+    const slug = cache.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'cache';
+    const hashArgs = cache.hashFiles.map((file) => `'${file.replace(/'/g, "''")}'`).join(', ');
+    lines.push(
+      `      - name: ${yamlString(`Cache ${cache.name}`)}`,
+      ...conditionLine,
+      '        uses: actions/cache@v4',
+      '        with:',
+      `          path: ${yamlString(cache.path)}`,
+      `          key: \${{ runner.os }}-hv-${slug}-\${{ hashFiles(${hashArgs}) }}`,
+      '          restore-keys: |',
+      `            \${{ runner.os }}-hv-${slug}-`,
+    );
+  }
+  return lines;
+}
+
 function buildCheckWorkflow(
   id: string,
   automation: Extract<GitHubAutomationSpec, { kind: 'check' }>,
@@ -387,6 +413,7 @@ function buildCheckWorkflow(
     '        with:',
     '          persist-credentials: false',
     ...runtimeSteps(automation, projectRuntime, expensiveCondition),
+    ...cacheSteps(automation.caches ?? [], expensiveCondition),
     '      - name: Prepare failure evidence',
     ...(expensiveCondition ? [`        if: ${expensiveCondition}`] : []),
     '        run: mkdir -p hypervibe-failure-evidence',
@@ -489,11 +516,105 @@ function sourceFailureEvidence(github: GitHubSpec, sources: string[]): Record<st
   return required;
 }
 
+function openAiWifStepLines(condition?: string): string[] {
+  return [
+    '      - name: Exchange GitHub OIDC token for OpenAI access',
+    ...(condition ? [`        if: ${condition}`] : []),
+    '        id: openai_wif',
+    '        shell: bash',
+    '        env:',
+    '          OPENAI_WIF_AUDIENCE: ${{ vars.OPENAI_WIF_AUDIENCE }}',
+    '          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}',
+    '          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}',
+    '        run: |',
+    "          node <<'EOF'",
+    ...indentBlock(buildOpenAiOidcExchangeScript(), 10),
+    '          EOF',
+  ];
+}
+
+export function aiOidcVerifyJobId(
+  provider: 'openai' | 'anthropic',
+  target: GitHubSecretTarget
+): string {
+  if (target.scope === 'repository') return `verify_${provider}_repository`;
+  const slug = target.environment.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'env';
+  const hash = createHash('sha256').update(target.environment).digest('hex').slice(0, 8);
+  return `verify_${provider}_env_${slug}_${hash}`;
+}
+
+function buildAiOidcVerifyWorkflow(targets: {
+  openai?: GitHubSecretTarget[];
+  anthropic?: GitHubSecretTarget[];
+}): string {
+  const jobs: string[] = [];
+  const pushJobs = (
+    provider: 'openai' | 'anthropic',
+    providerTargets: GitHubSecretTarget[] | undefined
+  ) => {
+    for (const target of providerTargets ?? []) {
+      const jobId = aiOidcVerifyJobId(provider, target);
+      const envLines = provider === 'openai'
+        ? [
+            '          OPENAI_WIF_AUDIENCE: ${{ vars.OPENAI_WIF_AUDIENCE }}',
+            '          OPENAI_IDENTITY_PROVIDER_ID: ${{ vars.OPENAI_IDENTITY_PROVIDER_ID }}',
+            '          OPENAI_SERVICE_ACCOUNT_ID: ${{ vars.OPENAI_SERVICE_ACCOUNT_ID }}',
+          ]
+        : [
+            '          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}',
+            '          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}',
+            '          ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}',
+            '          ANTHROPIC_WORKSPACE_ID: ${{ vars.ANTHROPIC_WORKSPACE_ID }}',
+            '          ANTHROPIC_WIF_AUDIENCE: ${{ vars.ANTHROPIC_WIF_AUDIENCE }}',
+          ];
+      const script = provider === 'openai'
+        ? buildOpenAiOidcExchangeScript()
+        : buildAnthropicOidcExchangeScript();
+      const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
+      jobs.push(
+        `  ${jobId}:`,
+        '    runs-on: ubuntu-latest',
+        ...(target.scope === 'environment' ? [`    environment: ${yamlString(target.environment)}`] : []),
+        '    permissions:',
+        '      contents: read',
+        '      id-token: write',
+        '    steps:',
+        `      - name: Verify ${label} OIDC token exchange`,
+        `        id: ${provider}_wif`,
+        '        shell: bash',
+        '        env:',
+        ...envLines,
+        '        run: |',
+        "          node <<'EOF'",
+        ...indentBlock(script, 10),
+        '          EOF',
+        ''
+      );
+    }
+  };
+  pushJobs('openai', targets.openai);
+  pushJobs('anthropic', targets.anthropic);
+  return [
+    MANAGED_HEADER,
+    'name: "Hypervibe: Verify AI OIDC federation"',
+    '',
+    'on:',
+    '  workflow_dispatch:',
+    '',
+    'permissions:',
+    '  contents: read',
+    '',
+    'jobs:',
+    ...jobs,
+  ].join('\n');
+}
+
 function buildAutofixWorkflow(
   id: string,
   automation: Extract<GitHubAutomationSpec, { kind: 'autofix' }>,
   github: GitHubSpec,
-  projectRuntime?: ProjectRuntimeSpec
+  projectRuntime?: ProjectRuntimeSpec,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
 ): string {
   const workflowNames = sourceWorkflowNames(github, automation.sources).map(yamlString).join(', ');
   const requiredEvidence = sourceFailureEvidence(github, automation.sources);
@@ -583,6 +704,7 @@ function buildAutofixWorkflow(
     '    permissions:',
     '      actions: read',
     '      contents: read',
+    ...(openaiAuthMode === 'federated' ? ['      id-token: write'] : []),
     '    outputs:',
     '      actionable: ${{ steps.evidence.outputs.actionable }}',
     '      has_patch: ${{ steps.patch.outputs.has_patch }}',
@@ -650,6 +772,9 @@ function buildAutofixWorkflow(
     '              return;',
     '            }',
     '            core.setOutput("actionable", "true");',
+    ...(openaiAuthMode === 'federated'
+      ? openAiWifStepLines("steps.evidence.outputs.actionable == 'true'")
+      : []),
     '      - name: Ask the configured AI agent for a focused fix',
     "        if: steps.evidence.outputs.actionable == 'true'",
     '        id: codex',
@@ -657,7 +782,9 @@ function buildAutofixWorkflow(
     '        with:',
     `          model: ${automation.agent.model}`,
     `          effort: ${automation.agent.effort}`,
-    '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
+    openaiAuthMode === 'federated'
+      ? '          openai-api-key: ${{ steps.openai_wif.outputs.token }}'
+      : '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
     '          permission-profile: ":workspace"',
     '          safety-strategy: drop-sudo',
     '          allow-bots: true',
@@ -779,7 +906,11 @@ function buildAutofixWorkflow(
   ].join('\n');
 }
 
-function buildReviewWorkflow(id: string, automation: Extract<GitHubAutomationSpec, { kind: 'pull-request-review' }>): string {
+function buildReviewWorkflow(
+  id: string,
+  automation: Extract<GitHubAutomationSpec, { kind: 'pull-request-review' }>,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
+): string {
   return [
     MANAGED_HEADER,
     `name: ${yamlString(githubWorkflowName(id))}`,
@@ -797,18 +928,22 @@ function buildReviewWorkflow(id: string, automation: Extract<GitHubAutomationSpe
     '    runs-on: ubuntu-latest',
     '    permissions:',
     '      contents: read',
+    ...(openaiAuthMode === 'federated' ? ['      id-token: write'] : []),
     '    steps:',
     '      - uses: actions/checkout@v7',
     '        with:',
     '          ref: ${{ github.event.pull_request.head.sha }}',
     '          fetch-depth: 0',
     '          persist-credentials: false',
+    ...(openaiAuthMode === 'federated' ? openAiWifStepLines() : []),
     `      - uses: ${PINNED_ACTIONS.codex}`,
     '        id: review',
     '        with:',
     `          model: ${automation.agent.model}`,
     `          effort: ${automation.agent.effort}`,
-    '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
+    openaiAuthMode === 'federated'
+      ? '          openai-api-key: ${{ steps.openai_wif.outputs.token }}'
+      : '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
     '          permission-profile: ":read-only"',
     '          safety-strategy: drop-sudo',
     '          output-file: hypervibe-review.md',
@@ -878,7 +1013,8 @@ function buildAuditPrompt(automation: CodeAuditAutomation, shard?: CodeAuditShar
 function buildAuditJob(
   id: string,
   automation: CodeAuditAutomation,
-  shard?: CodeAuditShard
+  shard?: CodeAuditShard,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
 ): string[] {
   const documentationAccess = automation.documentationDomains.length > 0;
   const outputFile = shard ? `hypervibe-findings-${shard.id}.json` : 'hypervibe-findings.json';
@@ -888,16 +1024,20 @@ function buildAuditJob(
     '    runs-on: ubuntu-latest',
     '    permissions:',
     '      contents: read',
+    ...(openaiAuthMode === 'federated' ? ['      id-token: write'] : []),
     '    steps:',
     '      - uses: actions/checkout@v7',
     '        with:',
     '          persist-credentials: false',
+    ...(openaiAuthMode === 'federated' ? openAiWifStepLines() : []),
     `      - uses: ${PINNED_ACTIONS.codex}`,
     '        id: audit',
     '        with:',
     `          model: ${automation.agent.model}`,
     `          effort: ${automation.agent.effort}`,
-    '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
+    openaiAuthMode === 'federated'
+      ? '          openai-api-key: ${{ steps.openai_wif.outputs.token }}'
+      : '          openai-api-key: ${{ secrets.OPENAI_API_KEY }}',
     `          permission-profile: ${yamlString(documentationAccess ? CODE_AUDIT_NETWORK_PROFILE : ':read-only')}`,
     ...(documentationAccess ? [`          codex-home: ${auditCodexHome(id)}`] : []),
     '          safety-strategy: drop-sudo',
@@ -961,11 +1101,15 @@ function buildAuditCombineJob(id: string, shards: CodeAuditShard[]): string[] {
   ];
 }
 
-function buildAuditWorkflow(id: string, automation: CodeAuditAutomation): string {
+function buildAuditWorkflow(
+  id: string,
+  automation: CodeAuditAutomation,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
+): string {
   const sharded = automation.shards.length > 0;
   const auditJobs = sharded
-    ? automation.shards.flatMap((shard) => buildAuditJob(id, automation, shard))
-    : buildAuditJob(id, automation);
+    ? automation.shards.flatMap((shard) => buildAuditJob(id, automation, shard, openaiAuthMode))
+    : buildAuditJob(id, automation, undefined, openaiAuthMode);
   return [
     MANAGED_HEADER,
     `name: ${yamlString(githubWorkflowName(id))}`,
@@ -1038,14 +1182,14 @@ export function compileGitHubAutomationWorkflow(
   id: string,
   automation: GitHubAutomationSpec,
   github: GitHubSpec,
-  projectRuntime?: ProjectRuntimeSpec
+  projectRuntime?: ProjectRuntimeSpec,
+  openaiAuthMode: OpenAIWorkflowAuthMode = 'secret'
 ): string {
   switch (automation.kind) {
     case 'check': return buildCheckWorkflow(id, automation, projectRuntime);
-    case 'autofix': return buildAutofixWorkflow(id, automation, github, projectRuntime);
-    case 'pull-request-review': return buildReviewWorkflow(id, automation);
-    case 'code-audit': return buildAuditWorkflow(id, automation);
-    case 'environment-task': return compileEnvironmentTaskWorkflow(id, automation);
+    case 'autofix': return buildAutofixWorkflow(id, automation, github, projectRuntime, openaiAuthMode);
+    case 'pull-request-review': return buildReviewWorkflow(id, automation, openaiAuthMode);
+    case 'code-audit': return buildAuditWorkflow(id, automation, openaiAuthMode);
   }
 }
 
@@ -1183,9 +1327,11 @@ export function unresolvedGitHubCheckRuntimeIssues(
 export function compileManagedGitHubFiles(
   github: GitHubSpec,
   projectRuntime?: ProjectRuntimeSpec,
-  databaseRestoreDrillFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
-  repository = github.repository
+  extraManagedFiles: Array<Pick<ManagedGitHubFile, 'path' | 'content' | 'review'>> = [],
+  repository = github.repository,
+  options?: CompileManagedGitHubFilesOptions
 ): ManagedGitHubFile[] {
+  const openaiAuthMode: OpenAIWorkflowAuthMode = options?.openaiAuthMode ?? 'secret';
   const runtimeIssues = unresolvedGitHubCheckRuntimeIssues(github, projectRuntime);
   if (runtimeIssues.length > 0) {
     throw new Error(runtimeIssues.join(' '));
@@ -1231,8 +1377,23 @@ export function compileManagedGitHubFiles(
     }
     files.push(managedFile(
       `.github/workflows/hypervibe-${id}.yml`,
-      compileGitHubAutomationWorkflow(id, automation, github, projectRuntime),
+      compileGitHubAutomationWorkflow(id, automation, github, projectRuntime, openaiAuthMode),
       automationReview(id, automation)
+    ));
+  }
+  const verifyTargets = options?.federatedVerifyTargets;
+  if ((verifyTargets?.openai?.length ?? 0) > 0 || (verifyTargets?.anthropic?.length ?? 0) > 0) {
+    files.push(managedFile(
+      GITHUB_AI_OIDC_VERIFY_WORKFLOW,
+      buildAiOidcVerifyWorkflow(verifyTargets!),
+      {
+        title: 'AI OIDC federation verification workflow',
+        summary: 'Adds a manual workflow_dispatch check that verifies keyless OIDC token exchange with OpenAI and/or Anthropic.',
+        details: [
+          'Grants id-token: write to request a GitHub OIDC token and exchanges it using non-secret GitHub Actions variables.',
+          'Reports plain-language vendor errors on failure and never stores static API keys.',
+        ],
+      }
     ));
   }
   const dependabot = dependabotContent(github);
@@ -1263,7 +1424,7 @@ export function compileManagedGitHubFiles(
     files.push(managedFile('.github/hyperteam/backlog-review.mjs',
       readFileSync(new URL('../../../templates/hyperteam/backlog-review.mjs', import.meta.url), 'utf8'), review));
   }
-  for (const file of databaseRestoreDrillFiles) {
+  for (const file of extraManagedFiles) {
     files.push(managedFile(file.path, file.content, file.review));
   }
 
@@ -1376,10 +1537,6 @@ function infrastructureAction(params: {
   blockedReason?: string;
   billable?: boolean;
   requiresConfirm?: boolean;
-  backupWorkflowPublicationRequired?: boolean;
-  backupEnvironment?: string;
-  retiredManagedFiles?: BackupRetirementFile[];
-  preservedManagedPaths?: string[];
 }): PlanAction {
   return {
     id: GITHUB_INFRASTRUCTURE_ACTION_ID,
@@ -1401,10 +1558,6 @@ function infrastructureAction(params: {
       pullRequestTitle: GITHUB_INFRASTRUCTURE_PR_TITLE,
       desiredFiles: desiredFileMetadata(params.files),
       ...(params.reviewedFileHashes ? { reviewedFileHashes: params.reviewedFileHashes } : {}),
-      ...(params.backupWorkflowPublicationRequired ? { backupWorkflowPublicationRequired: true } : {}),
-      ...(params.backupEnvironment ? { backupEnvironment: params.backupEnvironment } : {}),
-      ...(params.retiredManagedFiles ? { retiredManagedFiles: params.retiredManagedFiles } : {}),
-      ...(params.preservedManagedPaths !== undefined ? { preservedManagedPaths: params.preservedManagedPaths } : {}),
       ...(params.blockedReason ? { blockedReason: params.blockedReason } : {}),
     },
   };
@@ -1438,8 +1591,16 @@ export function githubDelegatedSecretActionId(name: string, target: GitHubSecret
   return `secret:github:${githubSecretTargetKey(target)}:${name}`;
 }
 
+export function githubFederatedVariableActionId(name: string, target: GitHubSecretTarget): string {
+  return `variable:github:${githubSecretTargetKey(target)}:${name}`;
+}
+
+export function githubFederatedConflictDestroyActionId(name: string, target: GitHubSecretTarget): string {
+  return `secret:github:${githubSecretTargetKey(target)}:${name}:conflict-destroy`;
+}
+
 function githubSecretTargets(
-  secret: DelegatedSecretSpec
+  secret: Pick<DelegatedSecretSpec | FederatedSecretSpec, 'githubActions'>
 ): GitHubSecretTarget[] {
   return [
     ...(secret.githubActions?.repository ? [{ scope: 'repository' as const }] : []),
@@ -1482,17 +1643,194 @@ function githubDelegatedSecretActionIds(
   const desired = delegatedGitHubSecretsForEnvironment(spec, environmentName)
     .flatMap(([name, secret]) => githubSecretTargets(secret)
       .map((target) => githubDelegatedSecretActionId(name, target)));
+  const federated = federatedGitHubCredentialsForEnvironment(spec, environmentName)
+    .flatMap(([name, secret]) => githubSecretTargets(secret)
+      .map((target) => githubFederatedVariableActionId(name, target)));
   const desiredIds = new Set(desired);
   const retired = parseGitHubDelegatedBindings(environment)
     .filter((binding) => !desiredIds.has(binding.actionId))
     .map((binding) => `${binding.actionId}:destroy`);
-  return [...new Set([...desired, ...retired])].sort();
+  return [...new Set([...desired, ...federated, ...retired])].sort();
 }
 
 type GitHubSecretObservationAdapter = Pick<
   GitHubAdapter,
-  'listRepositorySecrets' | 'listEnvironmentSecrets'
->;
+  'listRepositorySecrets' | 'listEnvironmentSecrets' | 'getRepositoryVariable' | 'getEnvironmentVariable'
+> & Partial<Pick<GitHubAdapter, 'listWorkflowRuns' | 'listWorkflowRunJobs' | 'getRepository'>>;
+
+type AiOidcVerificationObservation =
+  | { status: 'verified'; runId: number; jobId: number; startedAt: string; completedAt?: string }
+  | { status: 'unverified'; reason: string }
+  | { status: 'unknown'; error: string };
+
+function parseIsoTimestampMs(value: unknown): number | null {
+  if (typeof value !== 'string' || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function parseFederatedVariableSyncTimestamps(environment: Environment | null): Record<string, string> {
+  const github = asObject(environment?.platformBindings?.github);
+  const raw = asObject(github?.federatedVariableSyncedAt);
+  if (!raw) return {};
+  return Object.fromEntries(
+    Object.entries(raw).filter(([, value]) => typeof value === 'string' && value.trim().length > 0)
+  ) as Record<string, string>;
+}
+
+function federatedVariableSyncKey(target: GitHubSecretTarget, slotKey: string): string {
+  return `${githubSecretTargetKey(target)}\0${slotKey}`;
+}
+
+async function resolveExpectedVerifyBranch(params: {
+  spec: ProjectSpec;
+  adapter: Pick<GitHubSecretObservationAdapter, 'getRepository'>;
+  owner: string;
+  repo: string;
+  cache?: { branch?: string | null };
+}): Promise<{ branch: string } | { unknown: string }> {
+  const configured = params.spec.github?.collaboration?.pullRequests?.targetBranch?.trim();
+  if (configured) return { branch: configured };
+  if (params.cache?.branch !== undefined) {
+    return params.cache.branch ? { branch: params.cache.branch } : { unknown: 'Could not determine the repository default branch.' };
+  }
+  if (!params.adapter.getRepository) {
+    return { unknown: 'Could not determine the repository default branch for OIDC verification.' };
+  }
+  try {
+    const info = await params.adapter.getRepository(params.owner, params.repo);
+    const branch = info?.default_branch?.trim() || null;
+    if (params.cache) params.cache.branch = branch;
+    return branch ? { branch } : { unknown: 'GitHub repository metadata did not include a default branch.' };
+  } catch (error) {
+    return { unknown: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function federatedConflictSecretIdentities(
+  spec: ProjectSpec,
+  environmentName: string
+): Set<string> {
+  const identities = new Set<string>();
+  for (const [, slot] of federatedGitHubCredentialsForEnvironment(spec, environmentName)) {
+    const conflicts = WORKLOAD_IDENTITY_PROVIDERS[slot.provider].conflictingSecrets;
+    for (const target of githubSecretTargets(slot)) {
+      const targetKey = githubSecretTargetKey(target);
+      for (const key of conflicts) {
+        identities.add(`${targetKey}\0${key}`);
+      }
+    }
+  }
+  return identities;
+}
+
+async function observeVerifiedAiOidcExchange(params: {
+  adapter: Pick<GitHubSecretObservationAdapter, 'listWorkflowRuns' | 'listWorkflowRunJobs' | 'getRepository'>;
+  spec: ProjectSpec;
+  owner: string;
+  repo: string;
+  provider: 'openai' | 'anthropic';
+  target: GitHubSecretTarget;
+  latestVariableUpdatedAtMs: number | null;
+  branchCache?: { branch?: string | null };
+  runsCache?: { result?: Awaited<ReturnType<GitHubAdapter['listWorkflowRuns']>> | 'not_found' };
+  jobsCache?: Map<number, Awaited<ReturnType<GitHubAdapter['listWorkflowRunJobs']>>>;
+}): Promise<AiOidcVerificationObservation> {
+  const expectedJobId = aiOidcVerifyJobId(params.provider, params.target);
+  const serviceName = WORKLOAD_IDENTITY_PROVIDERS[params.provider].serviceName;
+  if (params.latestVariableUpdatedAtMs === null) {
+    return {
+      status: 'unverified',
+      reason: `Could not verify when the current ${serviceName} OIDC GitHub Actions variables were updated.`,
+    };
+  }
+  const branchResult = await resolveExpectedVerifyBranch({
+    spec: params.spec,
+    adapter: params.adapter,
+    owner: params.owner,
+    repo: params.repo,
+    cache: params.branchCache,
+  });
+  if ('unknown' in branchResult) {
+    return { status: 'unknown', error: branchResult.unknown };
+  }
+  const expectedBranch = branchResult.branch;
+  if (!params.adapter.listWorkflowRuns || !params.adapter.listWorkflowRunJobs) {
+    return {
+      status: 'unknown',
+      error: 'GitHub Actions workflow verification inspection is unavailable.',
+    };
+  }
+  let runsResult = params.runsCache?.result;
+  if (runsResult === undefined) {
+    try {
+      runsResult = await params.adapter.listWorkflowRuns(
+        params.owner,
+        params.repo,
+        GITHUB_AI_OIDC_VERIFY_WORKFLOW,
+        { status: 'completed', per_page: 10 }
+      );
+      if (params.runsCache) params.runsCache.result = runsResult;
+    } catch (error) {
+      if (error instanceof Error && /404|not found/i.test(error.message)) {
+        if (params.runsCache) params.runsCache.result = 'not_found';
+        return {
+          status: 'unverified',
+          reason: `Verification workflow ${GITHUB_AI_OIDC_VERIFY_WORKFLOW} has not run yet.`,
+        };
+      }
+      return {
+        status: 'unknown',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+  if (runsResult === 'not_found') {
+    return {
+      status: 'unverified',
+      reason: `Verification workflow ${GITHUB_AI_OIDC_VERIFY_WORKFLOW} has not run yet.`,
+    };
+  }
+  for (const run of runsResult.workflow_runs ?? []) {
+    if (run.status !== 'completed' || run.event !== 'workflow_dispatch' || run.head_branch !== expectedBranch) {
+      continue;
+    }
+    const runUpdatedMs = parseIsoTimestampMs(run.updated_at) ?? parseIsoTimestampMs(run.created_at);
+    if (runUpdatedMs !== null && runUpdatedMs <= params.latestVariableUpdatedAtMs) continue;
+    let jobsResult = params.jobsCache?.get(run.id);
+    if (!jobsResult) {
+      try {
+        jobsResult = await params.adapter.listWorkflowRunJobs(params.owner, params.repo, run.id, { per_page: 100 });
+        params.jobsCache?.set(run.id, jobsResult);
+      } catch (error) {
+        return {
+          status: 'unknown',
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    }
+    const passingJob = (jobsResult.jobs ?? []).find((job) => {
+      if (job.name !== expectedJobId || job.status !== 'completed' || job.conclusion !== 'success') {
+        return false;
+      }
+      const startedMs = parseIsoTimestampMs(job.started_at);
+      return startedMs !== null && startedMs > params.latestVariableUpdatedAtMs!;
+    });
+    if (passingJob) {
+      return {
+        status: 'verified',
+        runId: run.id,
+        jobId: passingJob.id,
+        startedAt: passingJob.started_at!,
+        ...(passingJob.completed_at ? { completedAt: passingJob.completed_at } : {}),
+      };
+    }
+  }
+  return {
+    status: 'unverified',
+    reason: `No passing workflow_dispatch ${expectedJobId} job in ${GITHUB_AI_OIDC_VERIFY_WORKFLOW} on branch ${expectedBranch} ran after the current ${serviceName} OIDC variables were set.`,
+  };
+}
 
 async function planGitHubDelegatedSecrets(params: {
   adapter: GitHubSecretObservationAdapter;
@@ -1570,8 +1908,19 @@ async function planGitHubDelegatedSecrets(params: {
           : present
             ? `GitHub Actions secret ${name} exists but has not been accepted for ${slot.principal}`
             : `GitHub Actions secret ${name} has not been supplied by ${slot.principal}`;
-        inputRequired.push({ key: name, principal: slot.principal, reason: `${reason} (${targetKey})` });
-        warnings.push(`${reason}. Supply secretRefs["${name}"] when planning the canonical GitHub environment.`);
+        const keylessProvider = workloadIdentityProviderForKey(name);
+        const keylessHint = keylessProvider && keylessProvider !== 'gemini'
+          ? ` ${buildKeylessCredentialGuidance({
+            provider: keylessProvider,
+            repository: `${params.owner}/${params.repo}`,
+            ...(params.spec.github?.collaboration.pullRequests.targetBranch
+              ? { targetBranch: params.spec.github.collaboration.pullRequests.targetBranch }
+              : {}),
+            ...(target.scope === 'environment' ? { environments: [target.environment] } : {}),
+          }).summary}`
+          : '';
+        inputRequired.push({ key: name, principal: slot.principal, reason: `${reason} (${targetKey})${keylessHint}` });
+        warnings.push(`${reason}. Supply secretRefs["${name}"] when planning the canonical GitHub environment.${keylessHint}`);
         if (observation.status === 'unknown') blockedReason = 'github_secret_observation_unknown';
       }
       actions.push({
@@ -1593,12 +1942,20 @@ async function planGitHubDelegatedSecrets(params: {
     }
   }
 
+  const federatedConflicts = federatedConflictSecretIdentities(params.spec, params.environmentName);
   for (const binding of bindings) {
     if (desiredIdentities.has(`${binding.target}\0${binding.name}`)) continue;
     const target: GitHubSecretTarget = binding.target === 'repository'
       ? { scope: 'repository' }
       : { scope: 'environment', environment: binding.target.replace(/^environment:/, '') };
     const observation = await observeTarget(target);
+    // Secrets superseded by keyless OIDC stay intact until verified; if already deleted manually in GitHub, allow local binding cleanup.
+    if (
+      federatedConflicts.has(`${binding.target}\0${binding.name}`)
+      && (observation.status === 'unknown' || observation.names.has(binding.name))
+    ) {
+      continue;
+    }
     actions.push({
       id: `${binding.actionId}:destroy`,
       type: 'destroy',
@@ -1622,169 +1979,208 @@ async function planGitHubDelegatedSecrets(params: {
 export function isGitHubDelegatedSecretAction(action: PlanAction): boolean {
   return action.resource.kind === 'secret'
     && action.resource.provider === 'github'
-    && [GITHUB_DELEGATED_SECRET_OPERATION, GITHUB_DELEGATED_SECRET_DESTROY_OPERATION]
-      .includes(String(action.metadata?.operation));
+    && [
+      GITHUB_DELEGATED_SECRET_OPERATION,
+      GITHUB_DELEGATED_SECRET_DESTROY_OPERATION,
+      GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+    ].includes(String(action.metadata?.operation));
 }
 
-async function environmentTaskPublicationPrerequisites(params: {
-  project: Project;
-  spec: ProjectSpec;
-  adapter: GitHubAdapter;
+export function isGitHubFederatedVariableAction(action: PlanAction): boolean {
+  return action.resource.kind === 'ci'
+    && action.resource.provider === 'github'
+    && action.metadata?.operation === GITHUB_FEDERATED_VARIABLE_OPERATION;
+}
+
+async function planGitHubFederatedCredentials(params: {
+  adapter: GitHubSecretObservationAdapter;
   owner: string;
   repo: string;
-}): Promise<{ verified: boolean; blockedReason?: string; warnings: string[]; paths: Set<string> }> {
-  const tasks = Object.entries(params.spec.github?.actions ?? {})
-    .filter(([, automation]) => automation.enabled && automation.kind === 'environment-task');
-  const result = { verified: true, warnings: [] as string[], paths: new Set<string>(), blockedReason: undefined as string | undefined };
-  if (tasks.length === 0) return result;
-  const environments = new EnvironmentRepository();
-  const secretsByEnvironment = new Map<string, string[] | null>();
-  const block = (code: string, message: string) => {
-    result.blockedReason ??= code;
-    result.warnings.push(message);
+  spec: ProjectSpec;
+  environmentName: string;
+  environment: Environment | null;
+  alreadyPlannedSecretDestroys: Set<string>;
+}): Promise<{ actions: PlanAction[]; warnings: string[] }> {
+  const slots = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName);
+  if (slots.length === 0) return { actions: [], warnings: [] };
+  const repository = `${params.owner}/${params.repo}`;
+  const actions: PlanAction[] = [];
+  const warnings: string[] = [];
+  const syncTimestamps = parseFederatedVariableSyncTimestamps(params.environment);
+  const observedSecrets = new Map<string, { status: 'known'; names: Set<string> } | { status: 'unknown'; error: string }>();
+  const verifyBranchCache: { branch?: string | null } = {};
+  const verifyRunsCache: { result?: Awaited<ReturnType<GitHubAdapter['listWorkflowRuns']>> | 'not_found' } = {};
+  const verifyJobsCache = new Map<number, Awaited<ReturnType<GitHubAdapter['listWorkflowRunJobs']>>>();
+
+  const observeSecrets = async (target: GitHubSecretTarget) => {
+    const key = githubSecretTargetKey(target);
+    const cached = observedSecrets.get(key);
+    if (cached) return cached;
+    try {
+      const names = target.scope === 'repository'
+        ? await params.adapter.listRepositorySecrets(params.owner, params.repo)
+        : await params.adapter.listEnvironmentSecrets(params.owner, params.repo, target.environment);
+      const result = { status: 'known' as const, names: new Set(names) };
+      observedSecrets.set(key, result);
+      return result;
+    } catch (error) {
+      const result = { status: 'unknown' as const, error: error instanceof Error ? error.message : String(error) };
+      observedSecrets.set(key, result);
+      return result;
+    }
   };
-  const targets = resolveReviewedBranchDeployTargets(params.project, params.spec).targets;
-  for (const [id, task] of tasks) {
-    if (task.kind !== 'environment-task') continue;
-    result.paths.add(`.github/workflows/hypervibe-${id}.yml`);
-    const desired = params.spec.environments[task.environment];
-    const metadata = providerRegistry.getMetadata(desired.hosting.provider);
-    const credentialNames = Object.keys(metadata?.orchestration?.ci?.secretCredentialKeys ?? {});
-    if (!metadata?.lifecycle?.hosting?.environmentTasks || credentialNames.length === 0) {
-      block('github_environment_task_unsupported', `Environment task ${id} requires a provider with a reviewed temporary-task and CI credential capability; ${desired.hosting.provider} does not declare both.`);
-      continue;
-    }
-    const environment = environments.findByProjectAndName(params.project.id, task.environment);
-    const bindings = parseHostingBindings(environment);
-    const target = targets.find((candidate) => candidate.environmentName === task.environment);
-    const workflows = Object.entries(asObject(asObject(bindings.ci)?.deployBranch) ?? {});
-    const workflow = workflows.length === 1 ? workflows[0] : undefined;
-    const accepted = asObject(workflow?.[1]);
-    if (!environment || bindings.provider !== desired.hosting.provider
-      || !target?.providerProjectId?.trim() || !target.providerEnvironmentId?.trim()
-      || missingManagedCiReleaseBindings(target).length > 0
-      || Object.entries(desired.services).some(([name, service]) => bindings.services?.[name]?.workloadKind !== service.workloadKind)
-      || !workflow || !/^\.github\/workflows\/[A-Za-z0-9_-]+\.ya?ml$/.test(workflow[0])
-      || !/^[a-f0-9]{64}$/.test(String(accepted?.contentHash ?? ''))
-      || !/^[a-f0-9]{64}$/.test(String(accepted?.inputHash ?? ''))) {
-      block('github_environment_task_binding_missing', `Environment task ${id} requires complete durable ${task.environment} provider scope, service identities, and one accepted managed deployment workflow. Reconcile that environment before publishing the task.`);
-      continue;
-    }
-    if (!secretsByEnvironment.has(task.environment)) {
-      try {
-        secretsByEnvironment.set(task.environment, await params.adapter.listEnvironmentSecrets(params.owner, params.repo, task.environment));
-      } catch {
-        result.verified = false;
-        secretsByEnvironment.set(task.environment, null);
-        block('github_environment_task_secret_observation_unknown', `Cannot observe GitHub environment secret names for task ${id} in ${task.environment}. Restore authorized GitHub access before publication.`);
-      }
-    }
-    const observed = secretsByEnvironment.get(task.environment);
-    if (!observed) continue;
-    const missing = [...credentialNames, 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN']
-      .filter((name) => !observed.includes(name));
-    if (missing.length > 0) block('github_environment_task_secret_missing', `Environment task ${id} requires these existing machine secrets in the exact ${task.environment} GitHub environment: ${missing.join(', ')}. Reconcile its managed deployment credentials; repository-only secrets do not establish environment isolation.`);
-  }
-  return result;
-}
 
-/** Recover historical generated ownership without requiring current backup readiness. */
-function isOwnedBackupProgram(project: string, environment: string, contents: Map<string, string | null>): boolean {
-  const [contractPath, workflowPath] = managedBackupFilePaths(environment);
-  const contractContent = contents.get(contractPath), workflowContent = contents.get(workflowPath);
-  if (!contractContent || !workflowContent?.startsWith('# Managed by Hypervibe. Change desired state with hv_spec.\n')) return false;
-  try {
-    const contract = managedBackupTargetSchema.parse(JSON.parse(contractContent));
-    const workflow = parseYaml(workflowContent);
-    const job = workflow?.jobs?.backup;
-    if (contract.project !== project || contract.environment !== environment || job?.environment !== environment
-      || !Array.isArray(job.steps)) return false;
-    return job.steps.some((step: { env?: Record<string, unknown> }) =>
-      step?.env?.HYPERVIBE_BACKUP_CONTRACT_HASH === canonicalJsonSha256(contract)
-      && step.env.HYPERVIBE_BACKUP_RUNNER_IMAGE === contract.runnerImage);
-  } catch { return false; }
-}
+  for (const [slotKey, slot] of slots) {
+    const providerMeta = WORKLOAD_IDENTITY_PROVIDERS[slot.provider];
+    const desired = desiredFederatedVariables(slot);
+    for (const target of githubSecretTargets(slot)) {
+      const targetKey = githubSecretTargetKey(target);
+      const varActionId = githubFederatedVariableActionId(slotKey, target);
+      const expectedJobId = aiOidcVerifyJobId(slot.provider, target);
+      const diff: NonNullable<PlanAction['diff']> = [];
+      let verified = true;
+      let blockedReason: string | undefined;
+      let latestVariableUpdatedAtMs: number | null = 0;
 
-async function planBackupRepositoryPublication(params: {
-  project: Project; spec: ProjectSpec; environmentName: string; backupEnvironment?: string;
-  repository: string; owner: string; repo: string;
-}) {
-  const environment = params.backupEnvironment!;
-  const empty = { warnings: [] as string[], blocked: [] as GitHubInfrastructureConnectionBlock[], inputRequired: [] as DelegatedSecretInputRequirement[] };
-  if (environment !== params.environmentName || !params.spec.environments[environment]?.backups) {
-    return { ...empty, actions: [], warnings: ['Backup publication requires the selected environment and an explicit backup declaration.'] };
-  }
-  const policy = params.spec.environments[environment].backups;
-  const upgradeReason = 'This pinned helper requires the older backup workflow. Use hv_spec to set backups.runnerImage to the digest from a release with daily-only workflows, then run hv_plan scope="backups" to review the upgrade.';
-  if (policy?.mode === 'daily' && policy.runnerImage && isMonitoredBackupRelease(policy.runnerImage)) {
-    return { ...empty, actions: [], blocked: [{ provider: 'github', reason: upgradeReason, policy: 'hard' as const }] };
-  }
-  const compiled = await compileManagedBackupFiles({ project: params.project, spec: params.spec, environmentName: environment });
-  const warnings = [...compiled.issues];
-  const paths = new Set(managedBackupFilePaths(environment));
-  const adapterResult = getGitHubAdapter(params.repository);
-  let verified = !('error' in adapterResult);
-  let blockedReason = compiled.issues.length ? 'managed_backup_prerequisites_incomplete' : undefined;
-  let retiredManagedFiles: BackupRetirementFile[] | undefined;
-  const reviewedFileHashes: Record<string, string | null> = {};
-  const drift: string[] = [];
-  if ('error' in adapterResult) {
-    blockedReason = 'github_observation_unavailable';
-    warnings.push(adapterResult.error);
-  } else try {
-    for (const required of compiled.requiredSecrets) {
-      const names = await adapterResult.adapter.listEnvironmentSecrets(params.owner, params.repo, environment);
-      const missing = required.names.filter(name => !names.includes(name));
-      if (missing.length) {
-        blockedReason = 'managed_backup_credentials_missing';
-        warnings.push(`Backup publication requires these existing provider credentials in GitHub environment ${environment}: ${missing.join(', ')}.`);
+      const readVar = async (varName: string) => (
+        target.scope === 'repository'
+          ? params.adapter.getRepositoryVariable(params.owner, params.repo, varName)
+          : params.adapter.getEnvironmentVariable(params.owner, params.repo, target.environment, varName)
+      );
+
+      for (const [varName, value] of Object.entries(desired.set)) {
+        try {
+          const current = await readVar(varName);
+          if (current?.value !== value) {
+            diff.push({ field: `var:${varName}`, from: current?.value ?? '(absent)', to: value });
+            latestVariableUpdatedAtMs = null;
+          } else if (latestVariableUpdatedAtMs !== null) {
+            const updatedMs = parseIsoTimestampMs(current.updated_at);
+            latestVariableUpdatedAtMs = updatedMs === null ? null : Math.max(latestVariableUpdatedAtMs, updatedMs);
+          }
+        } catch (error) {
+          verified = false;
+          blockedReason = 'github_variable_observation_unknown';
+          latestVariableUpdatedAtMs = null;
+          warnings.push(`Could not observe GitHub Actions variable ${varName} at ${targetKey}: ${error instanceof Error ? error.message : String(error)}`);
+        }
       }
-    }
-    const manifest = await adapterResult.adapter.getFileContent(params.owner, params.repo, GITHUB_INFRASTRUCTURE_MANIFEST);
-    const previousPaths = parseManifest(manifest, true);
-    const desiredPaths = [...new Set([...previousPaths.filter(path => !paths.has(path)), ...compiled.files.map(file => file.path)])].sort();
-    if (params.spec.environments[environment].backups?.mode === 'disabled') {
-      const contents = new Map<string, string | null>();
-      for (const path of paths) contents.set(path, await adapterResult.adapter.getFileContent(params.owner, params.repo, path));
-      retiredManagedFiles = [...contents].map(([path, content]) => ({ path, hash: content === null ? null : sha256(content) }));
-      const present = retiredManagedFiles.filter(file => file.hash !== null);
-      if (present.some(file => !previousPaths.includes(file.path)) && !isOwnedBackupProgram(params.project.name, environment, contents)) {
+      for (const varName of desired.unset) {
+        try {
+          const current = await readVar(varName);
+          if (current !== null) {
+            diff.push({ field: `var:${varName}`, from: current.value, to: '(unset)' });
+            latestVariableUpdatedAtMs = null;
+          }
+        } catch (error) {
+          verified = false;
+          blockedReason = 'github_variable_observation_unknown';
+          latestVariableUpdatedAtMs = null;
+          warnings.push(`Could not observe GitHub Actions variable ${varName} at ${targetKey}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+
+      const secretObs = await observeSecrets(target);
+      if (secretObs.status === 'unknown') {
         verified = false;
-        blockedReason = 'github_backup_retirement_ownership_unknown';
-        warnings.push('Backup files still exist, but their managed ownership could not be established. Retirement is blocked; no schedule removal has been verified.');
+        blockedReason ??= 'github_secret_observation_unknown';
+        warnings.push(
+          `Could not check whether conflicting static ${providerMeta.serviceName} secrets (${providerMeta.conflictingSecrets.join(', ')}) exist at ${targetKey}: ${secretObs.error}`
+        );
       }
-      drift.push(...present.map(file => file.path));
+
+      const type: PlanAction['type'] = diff.length > 0 || !verified ? 'update' : 'noop';
+      actions.push({
+        id: varActionId,
+        type,
+        resource: { kind: 'ci', name: slotKey, provider: 'github' },
+        verified,
+        reason: type === 'noop'
+          ? `Keyless ${providerMeta.serviceName} OIDC variables are in sync at ${targetKey}`
+          : `Sync keyless ${providerMeta.serviceName} OIDC GitHub Actions variables at ${targetKey}`,
+        ...(diff.length > 0 ? { diff } : {}),
+        metadata: {
+          operation: GITHUB_FEDERATED_VARIABLE_OPERATION,
+          repository,
+          targetScope: target.scope,
+          ...(target.scope === 'environment' ? { targetEnvironment: target.environment } : {}),
+          provider: slot.provider,
+          slotKey,
+          variablesToSet: desired.set,
+          variablesToUnset: desired.unset,
+          ...(blockedReason ? { blockedReason } : {}),
+        },
+      });
+
+      if (secretObs.status === 'known') {
+        const presentConflicts = providerMeta.conflictingSecrets.filter(
+          (conflictKey) => secretObs.names.has(conflictKey) && !params.alreadyPlannedSecretDestroys.has(`${targetKey}\0${conflictKey}`)
+        );
+        if (presentConflicts.length > 0) {
+          if (!verified || diff.length > 0) {
+            for (const conflictKey of presentConflicts) {
+              warnings.push(
+                `Static secret ${conflictKey} is kept intact in GitHub Actions (${targetKey}) until keyless ${providerMeta.serviceName} OIDC variables are synced and ${GITHUB_AI_OIDC_VERIFY_WORKFLOW} job ${expectedJobId} succeeds. Apply variable sync, run that workflow, then re-plan to remove ${conflictKey}.`
+              );
+            }
+          } else {
+            const syncedAtMs = parseIsoTimestampMs(syncTimestamps[federatedVariableSyncKey(target, slotKey)]);
+            const effectiveVarUpdatedAtMs = latestVariableUpdatedAtMs !== null && syncedAtMs !== null
+              ? Math.max(latestVariableUpdatedAtMs, syncedAtMs)
+              : latestVariableUpdatedAtMs;
+            const exchangeCheck = await observeVerifiedAiOidcExchange({
+              adapter: params.adapter,
+              spec: params.spec,
+              owner: params.owner,
+              repo: params.repo,
+              provider: slot.provider,
+              target,
+              latestVariableUpdatedAtMs: effectiveVarUpdatedAtMs,
+              branchCache: verifyBranchCache,
+              runsCache: verifyRunsCache,
+              jobsCache: verifyJobsCache,
+            });
+            if (exchangeCheck.status !== 'verified') {
+              const detail = exchangeCheck.status === 'unknown' ? exchangeCheck.error : exchangeCheck.reason;
+              for (const conflictKey of presentConflicts) {
+                warnings.push(
+                  `Static secret ${conflictKey} is kept intact in GitHub Actions (${targetKey}) because keyless ${providerMeta.serviceName} OIDC token exchange is not yet verified (${detail}). Run ${GITHUB_AI_OIDC_VERIFY_WORKFLOW} job ${expectedJobId} and re-plan to remove ${conflictKey}.`
+                );
+              }
+            } else {
+              for (const conflictKey of presentConflicts) {
+                const conflictReason = slot.provider === 'anthropic'
+                  ? `Static secret ${conflictKey} is still set in GitHub Actions (${targetKey}) and overrides Anthropic workload identity federation; remove it now that ${expectedJobId} succeeded.`
+                  : `Static secret ${conflictKey} is still set in GitHub Actions (${targetKey}) alongside verified keyless OpenAI workload identity federation; remove it to avoid keeping a long-lived key.`;
+                warnings.push(conflictReason);
+                actions.push({
+                  id: githubFederatedConflictDestroyActionId(conflictKey, target),
+                  type: 'destroy',
+                  resource: { kind: 'secret', name: conflictKey, provider: 'github' },
+                  dependsOn: [varActionId],
+                  verified: true,
+                  requiresConfirm: true,
+                  reason: `Remove conflicting GitHub Actions secret ${conflictKey} from ${targetKey} after verified keyless ${providerMeta.serviceName} OIDC token exchange`,
+                  metadata: {
+                    operation: GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION,
+                    repository,
+                    targetScope: target.scope,
+                    ...(target.scope === 'environment' ? { targetEnvironment: target.environment } : {}),
+                    provider: slot.provider,
+                    slotKey,
+                    verifiedRunId: exchangeCheck.runId,
+                    verifiedJobId: exchangeCheck.jobId,
+                    ...(exchangeCheck.completedAt ? { verifiedCompletedAt: exchangeCheck.completedAt } : {}),
+                  },
+                });
+              }
+            }
+          }
+        }
+      }
     }
-    const [contractPath, workflowPath] = managedBackupFilePaths(environment);
-    const published = new Map<string, string | null>();
-    for (const file of compiled.files) {
-      const current = await adapterResult.adapter.getFileContent(params.owner, params.repo, file.path);
-      published.set(file.path, current);
-      reviewedFileHashes[file.path] = current === null ? null : sha256(current);
-      if (current !== file.content) drift.push(file.path);
-    }
-    const currentWorkflow = published.get(workflowPath);
-    if (policy?.mode === 'daily' && policy.runnerImage && currentWorkflow
-      && needsPrivateBackupRunnerUpgrade(policy.runnerImage, currentWorkflow, published.get(contractPath), params.project.name, environment)) {
-      return { ...empty, actions: [], warnings, blocked: [{ provider: 'github', reason: upgradeReason, policy: 'hard' as const }] };
-    }
-    if (JSON.stringify([...previousPaths].sort()) !== JSON.stringify(desiredPaths)) drift.push(GITHUB_INFRASTRUCTURE_MANIFEST);
-  } catch {
-    verified = false;
-    blockedReason = 'github_backup_publication_observation_unknown';
-    warnings.push('Backup publication observations are incomplete; no repository change is authorized.');
   }
-  if (!drift.length && !blockedReason) return { ...empty, actions: [], warnings };
-  const action = infrastructureAction({ repository: params.repository, files: compiled.files,
-    type: 'update', verified, drift,
-    ...(compiled.files.length ? { reviewedFileHashes } : {}),
-    backupEnvironment: environment, backupWorkflowPublicationRequired: drift.length > 0,
-    ...(retiredManagedFiles ? { retiredManagedFiles } : {}),
-    billable: !blockedReason && drift.length > 0 && compiled.files.length > 0,
-    requiresConfirm: !blockedReason && drift.length > 0,
-    ...(blockedReason ? { blockedReason } : {}),
-  });
-  return { ...empty, actions: [action], warnings };
+  return { actions, warnings };
 }
 
 export async function planGitHubInfrastructure(params: {
@@ -1794,8 +2190,6 @@ export async function planGitHubInfrastructure(params: {
   suppliedSecretValues?: Record<string, string>;
   /** Isolated repository file and settings reviews leave delegated secret operations to their own plan. */
   includeDelegatedSecrets?: boolean;
-  /** Explicit backup lifecycle only; ordinary repository changes preserve backup programs. */
-  backupEnvironment?: string;
 }): Promise<{
   actions: PlanAction[];
   warnings: string[];
@@ -1804,13 +2198,11 @@ export async function planGitHubInfrastructure(params: {
 }> {
   const plansInfrastructure = shouldPlanGitHubInfrastructure(params.spec, params.environmentName);
   const plansDelegatedSecrets = params.includeDelegatedSecrets !== false && shouldPlanGitHubDelegatedSecrets(params.spec, params.environmentName);
-  if (!plansInfrastructure && !plansDelegatedSecrets && !params.backupEnvironment) {
+  if (!plansInfrastructure && !plansDelegatedSecrets) {
     return { actions: [], warnings: [], blocked: [], inputRequired: [] };
   }
-  if (!params.backupEnvironment) {
-    const issue = repositoryOwnershipIssue(params.spec, new EnvironmentRepository().findByProjectId(params.project.id), params.environmentName);
-    if (issue) return { actions: [], warnings: [issue], blocked: [], inputRequired: [] };
-  }
+  const issue = repositoryOwnershipIssue(params.spec, new EnvironmentRepository().findByProjectId(params.project.id), params.environmentName);
+  if (issue) return { actions: [], warnings: [issue], blocked: [], inputRequired: [] };
   const repository = resolveGitHubInfrastructureRepository(params.project, params.spec);
   if (!repository) {
     return {
@@ -1823,8 +2215,6 @@ export async function planGitHubInfrastructure(params: {
   const parts = repoParts(repository);
   if (!parts) return { actions: [], warnings: [`Could not parse GitHub repository ${repository}.`], blocked: [], inputRequired: [] };
 
-  if (params.backupEnvironment) return planBackupRepositoryPublication({ ...params, repository, ...parts });
-
   const environment = new EnvironmentRepository().findByProjectAndName(params.project.id, params.environmentName);
   if (!plansInfrastructure && !githubDelegatedSecretActionIds(params.spec, params.environmentName, environment).length) {
     return { actions: [], warnings: [], blocked: [], inputRequired: [] };
@@ -1834,18 +2224,49 @@ export async function planGitHubInfrastructure(params: {
     ? {
         listRepositorySecrets: async () => { throw new Error(adapterResult.error); },
         listEnvironmentSecrets: async () => { throw new Error(adapterResult.error); },
+        getRepositoryVariable: async () => { throw new Error(adapterResult.error); },
+        getEnvironmentVariable: async () => { throw new Error(adapterResult.error); },
       }
     : adapterResult.adapter;
   const delegatedSecrets = params.includeDelegatedSecrets !== false ? await planGitHubDelegatedSecrets({
     adapter: observationAdapter, ...parts, spec: params.spec, environmentName: params.environmentName, environment,
     suppliedValues: params.suppliedSecretValues ?? {},
   }) : { actions: [], warnings: [], inputRequired: [] };
+  const alreadyPlannedSecretDestroys = new Set(
+    delegatedSecrets.actions
+      .filter((action) => action.type === 'destroy' && action.resource.kind === 'secret')
+      .map((action) => {
+        const scope = action.metadata?.targetScope === 'environment'
+          ? `environment:${String(action.metadata?.targetEnvironment ?? '')}`
+          : 'repository';
+        return `${scope}\0${action.resource.name}`;
+      })
+  );
+  const federatedCredentials = params.includeDelegatedSecrets !== false ? await planGitHubFederatedCredentials({
+    adapter: observationAdapter, ...parts, spec: params.spec, environmentName: params.environmentName, environment,
+    alreadyPlannedSecretDestroys,
+  }) : { actions: [], warnings: [] };
+  const combinedCredentialActions = [...delegatedSecrets.actions, ...federatedCredentials.actions];
+  const combinedCredentialWarnings = [...delegatedSecrets.warnings, ...federatedCredentials.warnings];
   if ('error' in adapterResult) {
-    delegatedSecrets.actions = delegatedSecrets.actions.map(action => action.type === 'noop' ? action : {
-      ...action, metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
-    });
+    for (let i = 0; i < combinedCredentialActions.length; i++) {
+      const action = combinedCredentialActions[i]!;
+      if (action.type !== 'noop') {
+        combinedCredentialActions[i] = {
+          ...action,
+          metadata: { ...action.metadata, blockedReason: 'github_connection_unavailable' },
+        };
+      }
+    }
   }
-  if (!plansInfrastructure) return { ...delegatedSecrets, blocked: [] };
+  if (!plansInfrastructure) {
+    return {
+      actions: combinedCredentialActions,
+      warnings: combinedCredentialWarnings,
+      blocked: [],
+      inputRequired: delegatedSecrets.inputRequired,
+    };
+  }
 
   const githubSpec = params.spec.github!;
 
@@ -1866,8 +2287,27 @@ export async function planGitHubInfrastructure(params: {
       inputRequired: [],
     };
   }
-  const restoreDrills = compileDatabaseRestoreDrillFiles({ project: params.project, spec: params.spec });
-  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, restoreDrills.files, repository);
+  const declaredOpenAI = params.spec.secrets?.[OPENAI_ACTIONS_SECRET];
+  const openaiAuthMode: OpenAIWorkflowAuthMode = declaredOpenAI?.ownership === 'federated'
+    && declaredOpenAI.provider === 'openai'
+    && Boolean(declaredOpenAI.githubActions?.repository)
+    ? 'federated'
+    : 'secret';
+  const federatedSlots = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName);
+  const federatedVerifyTargets = federatedSlots.length > 0
+    ? {
+        openai: federatedSlots
+          .filter(([, slot]) => slot.provider === 'openai')
+          .flatMap(([, slot]) => githubSecretTargets(slot)),
+        anthropic: federatedSlots
+          .filter(([, slot]) => slot.provider === 'anthropic')
+          .flatMap(([, slot]) => githubSecretTargets(slot)),
+      }
+    : undefined;
+  let files = compileManagedGitHubFiles(githubSpec, params.spec.runtime, [], repository, {
+    openaiAuthMode,
+    ...(federatedVerifyTargets ? { federatedVerifyTargets } : {}),
+  });
   if ('error' in adapterResult) {
     return {
       actions: [infrastructureAction({
@@ -1877,11 +2317,10 @@ export async function planGitHubInfrastructure(params: {
         verified: false,
         drift: [],
         blockedReason: 'github_observation_unavailable',
-      }), ...delegatedSecrets.actions],
+      }), ...combinedCredentialActions],
       warnings: [
-        ...delegatedSecrets.warnings,
+        ...combinedCredentialWarnings,
         ...artifactContractIssues,
-        ...restoreDrills.issues.map((issue) => issue.message),
         `Cannot observe GitHub infrastructure for ${repository}: ${adapterResult.error}`,
       ],
       blocked: [],
@@ -1889,24 +2328,14 @@ export async function planGitHubInfrastructure(params: {
     };
   }
 
-  const taskPrerequisites = await environmentTaskPublicationPrerequisites({
-    project: params.project, spec: params.spec, adapter: adapterResult.adapter,
-    owner: parts.owner, repo: parts.repo,
-  });
   const warnings: string[] = [
     ...artifactContractIssues,
-    ...restoreDrills.issues.map((issue) => issue.message),
-    ...taskPrerequisites.warnings,
   ];
-  let verified = taskPrerequisites.verified;
-  // Preserve independent backup programs by path. Their contents are neither
-  // desired repository writes nor prerequisites for unrelated reconciliation.
-  const deferredBackupPaths = new Set(Object.keys(params.spec.environments).flatMap(managedBackupFilePaths));
-  const preservedManifestPaths: string[] = [];
+  let verified = true;
   const ownedPaths = new Set<string>();
   let manifestRead: string | null | undefined;
   const reviewedFileHashes: Record<string, string | null> = {};
-  let backupPreservationBlockedReason: string | undefined;
+  let manifestBlockedReason: string | undefined;
   {
     try {
       const content = await adapterResult.adapter.getFileContent(parts.owner, parts.repo, GITHUB_INFRASTRUCTURE_MANIFEST);
@@ -1914,9 +2343,6 @@ export async function planGitHubInfrastructure(params: {
       if (content !== null) {
         for (const filePath of new Set(parseManifest(content, true))) {
           ownedPaths.add(filePath);
-          if (!isManagedBackupFilePath(filePath)) continue;
-          deferredBackupPaths.add(filePath);
-          preservedManifestPaths.push(filePath);
         }
       }
       if (githubSpec.dependencies.majorVersionUpdates !== undefined
@@ -1933,15 +2359,15 @@ export async function planGitHubInfrastructure(params: {
       }
     } catch {
       verified = false;
-      backupPreservationBlockedReason = 'github_backup_preservation_observation_unknown';
+      manifestBlockedReason = 'github_manifest_observation_unknown';
       warnings.push('The managed repository manifest could not be observed safely; repository changes are deferred to preserve existing ownership.');
     }
     files = files.map(file => file.path === GITHUB_INFRASTRUCTURE_MANIFEST
-      ? managedManifestFile(file.content, [...files.map(item => item.path), ...preservedManifestPaths]) : file);
+      ? managedManifestFile(file.content, files.map(item => item.path)) : file);
   }
   const fileDiff: NonNullable<PlanAction['diff']> = [];
   const desiredPaths = new Set(files.map(file => file.path));
-  const retired = [...ownedPaths].filter(path => !desiredPaths.has(path) && !deferredBackupPaths.has(path));
+  const retired = [...ownedPaths].filter(path => !desiredPaths.has(path));
   let unownedFile = false;
   for (const file of [...files, ...retired.map(path => ({path, content: null}))]) {
     try {
@@ -1962,30 +2388,9 @@ export async function planGitHubInfrastructure(params: {
     }
   }
   const drift = fileDiff.map(change => change.field.slice('file:'.length));
-  let restoreDrillBlockedReason: string | undefined = restoreDrills.issues[0]?.code;
-  if (restoreDrills.requiredSecrets.length > 0) {
-    try {
-      const repositorySecrets = await adapterResult.adapter.listRepositorySecrets(parts.owner, parts.repo);
-      const missingSecrets = restoreDrills.requiredSecrets.filter((secret) => !repositorySecrets.includes(secret));
-      if (missingSecrets.length > 0) {
-        restoreDrillBlockedReason = 'github_restore_drill_secret_missing';
-        for (const secret of missingSecrets) {
-          warnings.push(
-            `Database restore drill requires GitHub Actions secret ${secret}. Declare spec.secrets.${secret}.githubActions.repository=true, then plan with secretRefs["${secret}"]="env:${secret}".`
-          );
-        }
-      }
-    } catch (error) {
-      verified = false;
-      restoreDrillBlockedReason = 'github_restore_drill_secret_observation_unknown';
-      warnings.push(`Cannot observe restore-drill GitHub Actions secret names: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  }
   const infrastructureBlockedReason = artifactContractIssues.length > 0
     ? 'github_autofix_artifact_contract_incomplete'
-    : restoreDrillBlockedReason ?? backupPreservationBlockedReason ?? taskPrerequisites.blockedReason ?? (unownedFile ? 'github_repository_file_ownership_unknown' : undefined);
-  const restoreDrillPaths = new Set(restoreDrills.files.map((file) => file.path));
-  const taskWorkflowDrift = drift.some((path) => taskPrerequisites.paths.has(path));
+    : manifestBlockedReason ?? (unownedFile ? 'github_repository_file_ownership_unknown' : undefined);
   const backlogWorkflowDrift = Boolean(githubSpec.backlogReview) && drift.some(path =>
     path === '.github/workflows/hyperteam-backlog.yml' || path === '.github/hyperteam/backlog-review.mjs');
   const patchWorkflowDrift = drift.includes(PATCH_WORKFLOW) && files.some(file => file.path === PATCH_WORKFLOW);
@@ -1995,35 +2400,42 @@ export async function planGitHubInfrastructure(params: {
     type: drift.length > 0 || Boolean(infrastructureBlockedReason) ? 'update' : 'noop',
     verified,
     drift, fileDiff, reviewedFileHashes,
-    billable: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift || taskWorkflowDrift || drift.some((path) => restoreDrillPaths.has(path))),
-    requiresConfirm: !infrastructureBlockedReason && (backlogWorkflowDrift || taskWorkflowDrift || patchWorkflowDrift),
-    preservedManagedPaths: [...deferredBackupPaths].sort(),
+    billable: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift),
+    requiresConfirm: !infrastructureBlockedReason && (backlogWorkflowDrift || patchWorkflowDrift),
     ...(infrastructureBlockedReason ? { blockedReason: infrastructureBlockedReason } : {}),
   });
   const actions: PlanAction[] = [publicationAction];
   const blocked: GitHubInfrastructureConnectionBlock[] = [];
-  // Secret writes and retirement must follow the reviewed files even when a
+  // Secret writes, variable syncs, and retirement must follow the reviewed files even when a
   // full plan moves confirmation-gated publication behind ordinary actions.
-  // Accepted secrets remain noops; secret-only setups have no publication.
-  actions.push(...delegatedSecrets.actions.map((action) => (
+  // Accepted secrets and synced variables remain noops; credential-only setups have no publication.
+  actions.push(...combinedCredentialActions.map((action) => (
     action.type !== 'noop' && publicationAction.type !== 'noop'
       ? { ...action, dependsOn: [GITHUB_INFRASTRUCTURE_ACTION_ID] }
       : action
   )));
-  warnings.push(...delegatedSecrets.warnings);
+  warnings.push(...combinedCredentialWarnings);
 
-  // AI-backed automations read OPENAI_API_KEY like any other user-supplied
-  // API key: a delegated project secret delivered to GitHub Actions.
+  // AI-backed automations prefer keyless OpenAI OIDC federation (vars + id-token: write)
+  // and keep static delegated OPENAI_API_KEY as a fallback.
   if (githubSpecNeedsOpenAI(githubSpec)) {
     const declared = params.spec.secrets?.[OPENAI_ACTIONS_SECRET];
-    const deliveredToActions = Boolean(declared && 'githubActions' in declared && declared.githubActions?.repository);
+    const deliveredToActions = Boolean(
+      declared
+      && (declared.ownership === 'delegated' || (declared.ownership === 'federated' && declared.provider === 'openai'))
+      && declared.githubActions?.repository
+    );
     if (!deliveredToActions) {
+      const guidance = buildKeylessCredentialGuidance({
+        provider: 'openai',
+        repository,
+        targetBranch: githubSpec.collaboration.pullRequests.targetBranch,
+      });
       blocked.push({
         provider: 'github',
         scope: repository,
         policy: 'hard',
-        reason: `Autofix, pull-request review and code-audit automations need ${OPENAI_ACTIONS_SECRET} in GitHub Actions. `
-          + `Declare secrets.${OPENAI_ACTIONS_SECRET} with githubActions.repository=true, then supply the key you create in your OpenAI account as a secretRef when planning.`,
+        reason: `Autofix, pull-request review and code-audit automations need OpenAI access in GitHub Actions. ${guidance.summary}`,
       });
     }
   }
@@ -2685,16 +3097,10 @@ export async function proposeGitHubInfrastructureFiles(params: {
   reviewedFileHashes?: Record<string, string | null>;
   /** Exact previously bound workflow paths this reviewed proposal may retire. */
   retiredManagedPaths?: string[];
-  /** Exact backup paths whose independent lifecycle must survive this proposal. */
-  preservedManagedPaths?: string[];
-  /** Selected backup lifecycle only; paths are derived from its environment. */
-  managedPathScope?: string[];
-  /** Reviewed contents/absence for both files of an explicitly retired program. */
-  retiredManagedFiles?: BackupRetirementFile[];
 }): Promise<GitHubInfrastructureProposalResult> {
   const { repository, desiredFiles } = params;
   const proposalBranch = params.proposalBranch ?? GITHUB_INFRASTRUCTURE_BRANCH;
-  if (desiredFiles.length === 0 && !params.managedPathScope?.length) {
+  if (desiredFiles.length === 0) {
     return { success: false, message: 'GitHub infrastructure plan action is invalid', error: 'Repository or desired files are missing.' };
   }
   const parts = repoParts(repository);
@@ -2763,23 +3169,6 @@ export async function proposeGitHubInfrastructureFiles(params: {
       body: buildGitHubInfrastructurePullRequestBody});
   }
 
-  const retirementChanged = async (ref: string): Promise<boolean> => {
-    try {
-      for (const file of params.retiredManagedFiles ?? []) {
-        const current = await adapter.getFile(parts.owner, parts.repo, file.path, ref);
-        // Absence is also valid after a completed or interrupted prior attempt.
-        if (current !== null && (file.hash === null || sha256(current.content) !== file.hash)) return true;
-      }
-      return false;
-    } catch { return true; }
-  };
-  const retirementBlocked: GitHubInfrastructureProposalResult = {
-    success: false, status: 'blocked',
-    message: 'The backup files changed or could not be observed after review. Re-run hv_plan scope="backups" before removing them.',
-  };
-  // Do this before even creating/updating the proposal branch.
-  if (params.retiredManagedFiles && await retirementChanged(baseBranch)) return retirementBlocked;
-
   const branch = await reconcileGitHubInfrastructureBranch({
     adapter,
     repository,
@@ -2792,16 +3181,8 @@ export async function proposeGitHubInfrastructureFiles(params: {
   if (!branch.success) return branch.result;
   const existingPull = branch.existingPull;
   if (!await matchesReviewedFiles(proposalBranch, true)) {
-    if (existingPull && params.managedPathScope?.length) {
-      return {
-        success: false, status: 'blocked',
-        message: `The open infrastructure pull request ${existingPull.html_url} contains different backup files. Review its changes and preserve any work you want to keep. If this proposal is superseded, close it and delete its ${proposalBranch} branch. Then run hv_plan scope="backups" and apply the new plan.`,
-        data: { repository, pullRequestNumber: existingPull.number, pullRequestUrl: existingPull.html_url },
-      };
-    }
     return staleFiles;
   }
-  if (params.retiredManagedFiles && await retirementChanged(proposalBranch)) return retirementBlocked;
 
   const oldManifest = params.reconcileManifest
     ? await adapter.getFile(
@@ -2812,29 +3193,15 @@ export async function proposeGitHubInfrastructureFiles(params: {
     )
     : null;
   const previousPaths = Array.from(new Set([
-    ...(params.reconcileManifest ? parseManifest(oldManifest?.content ?? null, params.preservedManagedPaths !== undefined || Boolean(params.managedPathScope?.length)) : []),
+    ...(params.reconcileManifest ? parseManifest(oldManifest?.content ?? null, false) : []),
     ...(params.retiredManagedPaths ?? []),
-    ...(params.retiredManagedFiles ?? []).map(file => file.path),
   ])).sort();
-  const preservedPaths = new Set(params.preservedManagedPaths);
-  if (params.preservedManagedPaths !== undefined) {
-    for (const path of previousPaths) if (isManagedBackupFilePath(path)) preservedPaths.add(path);
-  }
-  const managedScope = params.managedPathScope ? new Set(params.managedPathScope) : undefined;
-  const desiredPaths = new Set(managedScope ? [
-    ...previousPaths.filter(path => !managedScope.has(path)),
-    ...desiredFiles.map(file => file.path),
-  ] : [
-    ...desiredFiles.filter(file => !preservedPaths.has(file.path)).map(file => file.path),
-    ...previousPaths.filter(path => preservedPaths.has(path)),
-  ]);
+  const desiredPaths = new Set(desiredFiles.map(file => file.path));
   const changed: string[] = [];
   const removed: string[] = [];
   const fileChanges: GitHubInfrastructureFileChange[] = [];
-  let manifestFile = desiredFiles.find((file) => file.path === GITHUB_INFRASTRUCTURE_MANIFEST);
-  if (managedScope) manifestFile = managedManifestFile(oldManifest?.content ?? null, desiredPaths);
-  else if (manifestFile && preservedPaths.size) manifestFile = managedManifestFile(manifestFile.content, desiredPaths);
-  const contentFiles = desiredFiles.filter((file) => file.path !== GITHUB_INFRASTRUCTURE_MANIFEST && !preservedPaths.has(file.path));
+  const manifestFile = desiredFiles.find((file) => file.path === GITHUB_INFRASTRUCTURE_MANIFEST);
+  const contentFiles = desiredFiles.filter((file) => file.path !== GITHUB_INFRASTRUCTURE_MANIFEST);
   for (const file of contentFiles) {
     const current = await adapter.getFile(parts.owner, parts.repo, file.path, proposalBranch);
     if (current?.content === file.content) continue;
@@ -2856,8 +3223,6 @@ export async function proposeGitHubInfrastructureFiles(params: {
   for (const path of previousPaths.filter((path) => !desiredPaths.has(path))) {
     const current = await adapter.getFile(parts.owner, parts.repo, path, proposalBranch);
     if (!current) continue;
-    const reviewed = params.retiredManagedFiles?.find(file => file.path === path);
-    if (params.retiredManagedFiles && (!reviewed || reviewed.hash !== sha256(current.content))) return retirementBlocked;
     await adapter.deleteFile(
       parts.owner,
       parts.repo,
@@ -2868,17 +3233,6 @@ export async function proposeGitHubInfrastructureFiles(params: {
     );
     removed.push(path);
     fileChanges.push({ operation: 'removed', path });
-  }
-  if (params.retiredManagedFiles) {
-    try {
-      for (const file of params.retiredManagedFiles) {
-        if (await adapter.getFile(parts.owner, parts.repo, file.path, proposalBranch) !== null) {
-          return { success: false, status: 'blocked', message: 'Backup schedule removal is not yet verified on the proposal branch. Re-plan before continuing.' };
-        }
-      }
-    } catch {
-      return { success: false, status: 'blocked', message: 'Backup schedule removal could not be verified on the proposal branch. Re-plan before continuing.' };
-    }
   }
   if (manifestFile) {
     const current = await adapter.getFile(parts.owner, parts.repo, manifestFile.path, proposalBranch);
@@ -2947,24 +3301,12 @@ export async function applyGitHubInfrastructure(params: {
         && typeof record.hash === 'string';
     })
     : [];
-  const backupEnvironment = typeof params.action.metadata?.backupEnvironment === 'string'
-    ? params.action.metadata.backupEnvironment : undefined;
-  const backupPaths = backupEnvironment && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,100}$/.test(backupEnvironment)
-    ? managedBackupFilePaths(backupEnvironment) : undefined;
-  if (!repository || (!backupPaths && desiredFiles.length === 0)
-    || (backupEnvironment !== undefined && (!backupPaths || desiredFiles.some(file => !backupPaths.includes(file.path))))) {
+  if (!repository || desiredFiles.length === 0) {
     return {
       success: false,
       message: 'GitHub infrastructure plan action is invalid',
       error: 'Repository or desired files are missing.',
     };
-  }
-  const retirement = backupEnvironment !== undefined && desiredFiles.length === 0;
-  const retiredManagedFiles = retirement ? parseBackupRetirementFiles(params.action.metadata?.retiredManagedFiles, backupEnvironment) : undefined;
-  if ((retirement && (!retiredManagedFiles || !params.action.verified || params.action.requiresConfirm !== true
-    || params.action.metadata?.blockedReason || params.action.metadata?.backupWorkflowPublicationRequired !== true))
-    || (!retirement && params.action.metadata?.retiredManagedFiles !== undefined)) {
-    return { success: false, status: 'blocked', message: 'Backup retirement requires reviewed file observations. Re-run hv_plan scope="backups".' };
   }
   const targetBranch = typeof params.action.metadata?.targetBranch === 'string'
     ? params.action.metadata.targetBranch
@@ -2978,11 +3320,6 @@ export async function applyGitHubInfrastructure(params: {
     ...(targetBranch ? { targetBranch } : {}),
     reviewedFileHashes: params.action.metadata?.reviewedFileHashes as Record<string, string | null> | undefined,
     reconcileManifest: true,
-    ...(backupPaths ? { managedPathScope: backupPaths } : {}),
-    ...(retiredManagedFiles ? { retiredManagedFiles } : {}),
-    ...(Array.isArray(params.action.metadata?.preservedManagedPaths)
-      ? { preservedManagedPaths: params.action.metadata.preservedManagedPaths.filter((path): path is string => typeof path === 'string') }
-      : {}),
   });
 }
 
@@ -3025,10 +3362,124 @@ export async function applyGitHubDelegatedSecret(params: {
   const operation = params.action.metadata?.operation;
   const existingBinding = bindings.find((binding) => `${binding.target}\0${binding.name}` === identity);
 
+  if (operation === GITHUB_FEDERATED_CONFLICT_SECRET_DESTROY_OPERATION) {
+    const slotKey = typeof params.action.metadata?.slotKey === 'string'
+      ? params.action.metadata.slotKey
+      : undefined;
+    const federatedSlot = slotKey
+      ? federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName)
+        .find(([name, candidate]) => name === slotKey
+          && githubSecretTargets(candidate).some((item) => githubSecretTargetKey(item) === targetKey))
+      : undefined;
+    const stillDelegated = delegatedGitHubSecretsForEnvironment(params.spec, params.environmentName)
+      .some(([name, candidate]) => name === params.action.resource.name
+        && githubSecretTargets(candidate).some((item) => githubSecretTargetKey(item) === targetKey));
+    if (
+      !federatedSlot
+      || stillDelegated
+      || params.action.id !== githubFederatedConflictDestroyActionId(params.action.resource.name, target)
+      || !WORKLOAD_IDENTITY_PROVIDERS[federatedSlot[1].provider].conflictingSecrets.includes(params.action.resource.name)
+    ) {
+      return { success: false, status: 'blocked', message: 'Conflicting GitHub secret deletion authority is stale', error: 'Re-run hv_plan.' };
+    }
+    const desired = desiredFederatedVariables(federatedSlot[1]);
+    let latestVariableUpdatedAtMs: number | null = 0;
+    const readVar = async (varName: string) => (
+      target.scope === 'repository'
+        ? adapter.getRepositoryVariable(parts.owner, parts.repo, varName)
+        : adapter.getEnvironmentVariable(parts.owner, parts.repo, target.environment, varName)
+    );
+    try {
+      for (const [varName, value] of Object.entries(desired.set)) {
+        const current = await readVar(varName);
+        if (current?.value !== value) {
+          return {
+            success: false,
+            status: 'blocked',
+            message: `Keeping GitHub Actions secret ${params.action.resource.name} intact because ${varName} is not synced at ${targetKey}.`,
+            error: 'Sync the keyless OIDC variables, verify token exchange, and re-run hv_plan.',
+          };
+        }
+        const updatedMs = parseIsoTimestampMs(current.updated_at);
+        latestVariableUpdatedAtMs = updatedMs === null || latestVariableUpdatedAtMs === null
+          ? null
+          : Math.max(latestVariableUpdatedAtMs, updatedMs);
+      }
+      for (const varName of desired.unset) {
+        const current = await readVar(varName);
+        if (current !== null) {
+          return {
+            success: false,
+            status: 'blocked',
+            message: `Keeping GitHub Actions secret ${params.action.resource.name} intact because unused variable ${varName} is still set at ${targetKey}.`,
+            error: 'Sync the keyless OIDC variables, verify token exchange, and re-run hv_plan.',
+          };
+        }
+      }
+    } catch (error) {
+      return {
+        success: false,
+        status: 'blocked',
+        message: `Could not verify keyless OIDC variables at ${targetKey} before deleting ${params.action.resource.name}.`,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    const syncTimestamps = parseFederatedVariableSyncTimestamps(environment);
+    const syncedAtMs = parseIsoTimestampMs(syncTimestamps[federatedVariableSyncKey(target, slotKey!)]);
+    const effectiveVarUpdatedAtMs = latestVariableUpdatedAtMs !== null && syncedAtMs !== null
+      ? Math.max(latestVariableUpdatedAtMs, syncedAtMs)
+      : latestVariableUpdatedAtMs;
+    const exchangeCheck = await observeVerifiedAiOidcExchange({
+      adapter,
+      spec: params.spec,
+      owner: parts.owner,
+      repo: parts.repo,
+      provider: federatedSlot[1].provider,
+      target,
+      latestVariableUpdatedAtMs: effectiveVarUpdatedAtMs,
+    });
+    if (exchangeCheck.status !== 'verified') {
+      return {
+        success: false,
+        status: 'blocked',
+        message: `Keeping GitHub Actions secret ${params.action.resource.name} intact until keyless ${WORKLOAD_IDENTITY_PROVIDERS[federatedSlot[1].provider].serviceName} OIDC token exchange succeeds at ${targetKey}.`,
+        error: exchangeCheck.status === 'unknown' ? exchangeCheck.error : exchangeCheck.reason,
+      };
+    }
+    try {
+      if (target.scope === 'repository') {
+        await adapter.deleteSecret(parts.owner, parts.repo, params.action.resource.name);
+      } else {
+        await adapter.deleteEnvironmentSecret(parts.owner, parts.repo, target.environment, params.action.resource.name);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !/404|not found/i.test(error.message)) throw error;
+    }
+    const remaining = target.scope === 'repository'
+      ? await adapter.listRepositorySecrets(parts.owner, parts.repo)
+      : await adapter.listEnvironmentSecrets(parts.owner, parts.repo, target.environment);
+    if (remaining.includes(params.action.resource.name)) {
+      return { success: false, message: `GitHub did not delete conflicting Actions secret ${params.action.resource.name}`, error: 'Provider read-back still contains the secret.' };
+    }
+    if (existingBinding) {
+      const next = bindings.filter((binding) => `${binding.target}\0${binding.name}` !== identity);
+      const github = asObject(environment.platformBindings.github) ?? {};
+      environments.updatePlatformBindings(environment.id, {
+        github: { ...github, delegatedActionsBindings: next },
+      });
+    }
+    return {
+      success: true,
+      message: `Removed conflicting GitHub Actions secret ${params.action.resource.name} from ${targetKey}`,
+      data: { repository, secretName: params.action.resource.name, target: targetKey },
+    };
+  }
+
   if (operation === GITHUB_DELEGATED_SECRET_DESTROY_OPERATION) {
     const bindingActionId = typeof params.action.metadata?.bindingActionId === 'string'
       ? params.action.metadata.bindingActionId
       : undefined;
+    const isFederatedConflict = federatedConflictSecretIdentities(params.spec, params.environmentName).has(identity);
     if (
       !existingBinding
       || existingBinding.actionId !== bindingActionId
@@ -3038,6 +3489,19 @@ export async function applyGitHubDelegatedSecret(params: {
           && githubSecretTargets(slot).some((candidate) => githubSecretTargetKey(candidate) === targetKey))
     ) {
       return { success: false, status: 'blocked', message: 'GitHub secret deletion authority is stale', error: 'Re-run hv_plan.' };
+    }
+    if (isFederatedConflict) {
+      const liveNames = target.scope === 'repository'
+        ? await adapter.listRepositorySecrets(parts.owner, parts.repo)
+        : await adapter.listEnvironmentSecrets(parts.owner, parts.repo, target.environment);
+      if (liveNames.includes(params.action.resource.name)) {
+        return {
+          success: false,
+          status: 'blocked',
+          message: `Keeping GitHub Actions secret ${params.action.resource.name} intact until keyless OIDC token exchange succeeds at ${targetKey}.`,
+          error: 'Re-run hv_plan after the keyless OIDC verification workflow passes.',
+        };
+      }
     }
     try {
       if (target.scope === 'repository') {
@@ -3103,6 +3567,112 @@ export async function applyGitHubDelegatedSecret(params: {
     github: { ...github, delegatedActionsBindings: next },
   });
   return { success: true, message: `Synced GitHub Actions secret ${params.action.resource.name} to ${targetKey}`, data: { repository, secretName: params.action.resource.name, target: targetKey } };
+}
+
+export async function applyGitHubFederatedVariables(params: {
+  project: Project;
+  spec: ProjectSpec;
+  environmentName: string;
+  action: PlanAction;
+}): Promise<{ success: boolean; status?: 'blocked'; message: string; error?: string; data?: Record<string, unknown> }> {
+  if (params.action.type === 'noop') {
+    return { success: true, message: 'GitHub Actions workload identity variables are already in sync' };
+  }
+  if (params.action.verified !== true || params.action.metadata?.blockedReason) {
+    return { success: false, status: 'blocked', message: 'GitHub Actions workload identity state was not fully observed. Plan again before applying.' };
+  }
+  const repository = typeof params.action.metadata?.repository === 'string'
+    ? params.action.metadata.repository
+    : undefined;
+  const parts = repository ? repoParts(repository) : null;
+  const targetScope = params.action.metadata?.targetScope;
+  const targetEnvironment = typeof params.action.metadata?.targetEnvironment === 'string'
+    ? params.action.metadata.targetEnvironment
+    : undefined;
+  const target: GitHubSecretTarget | undefined = targetScope === 'repository'
+    ? { scope: 'repository' }
+    : targetScope === 'environment' && targetEnvironment
+      ? { scope: 'environment', environment: targetEnvironment }
+      : undefined;
+  const slotKey = typeof params.action.metadata?.slotKey === 'string' ? params.action.metadata.slotKey : undefined;
+  if (!repository || !parts || !target || !slotKey || !isGitHubFederatedVariableAction(params.action)) {
+    return { success: false, status: 'blocked', message: 'GitHub federated variable action is invalid', error: 'Repository, target, or slot metadata is missing.' };
+  }
+  const targetKey = githubSecretTargetKey(target);
+  const slot = federatedGitHubCredentialsForEnvironment(params.spec, params.environmentName)
+    .find(([name, candidate]) => name === slotKey
+      && githubSecretTargets(candidate).some((item) => githubSecretTargetKey(item) === targetKey));
+  if (!slot || params.action.id !== githubFederatedVariableActionId(slotKey, target)) {
+    return { success: false, status: 'blocked', message: 'GitHub federated variable authority is stale', error: 'Re-run hv_plan.' };
+  }
+  const desired = desiredFederatedVariables(slot[1]);
+  const plannedSet = asObject(params.action.metadata?.variablesToSet);
+  const plannedUnset = Array.isArray(params.action.metadata?.variablesToUnset)
+    ? params.action.metadata.variablesToUnset.filter((item): item is string => typeof item === 'string')
+    : [];
+  const matchesDesired = plannedSet !== undefined
+    && Object.keys(plannedSet).length === Object.keys(desired.set).length
+    && Object.entries(desired.set).every(([key, value]) => plannedSet[key] === value)
+    && plannedUnset.length === desired.unset.length
+    && desired.unset.every((key) => plannedUnset.includes(key));
+  if (!matchesDesired) {
+    return { success: false, status: 'blocked', message: 'Planned workload identity variables no longer match the current spec', error: 'Re-run hv_plan.' };
+  }
+  const adapterResult = getGitHubAdapter(repository);
+  if ('error' in adapterResult) {
+    return { success: false, status: 'blocked', message: 'GitHub connection is unavailable', error: adapterResult.error };
+  }
+  const adapter = adapterResult.adapter;
+  for (const [varName, value] of Object.entries(desired.set)) {
+    if (target.scope === 'repository') {
+      await adapter.setRepositoryVariable(parts.owner, parts.repo, varName, value);
+    } else {
+      await adapter.setEnvironmentVariable(parts.owner, parts.repo, target.environment, varName, value);
+    }
+    const readBack = target.scope === 'repository'
+      ? await adapter.getRepositoryVariable(parts.owner, parts.repo, varName)
+      : await adapter.getEnvironmentVariable(parts.owner, parts.repo, target.environment, varName);
+    if (readBack?.value !== value) {
+      return { success: false, message: `GitHub did not verify Actions variable ${varName}`, error: 'Provider read-back did not match the expected non-secret value.' };
+    }
+  }
+  for (const varName of desired.unset) {
+    try {
+      if (target.scope === 'repository') {
+        await adapter.deleteRepositoryVariable(parts.owner, parts.repo, varName);
+      } else {
+        await adapter.deleteEnvironmentVariable(parts.owner, parts.repo, target.environment, varName);
+      }
+    } catch (error) {
+      if (!(error instanceof Error) || !/404|not found/i.test(error.message)) throw error;
+    }
+    const remaining = target.scope === 'repository'
+      ? await adapter.getRepositoryVariable(parts.owner, parts.repo, varName)
+      : await adapter.getEnvironmentVariable(parts.owner, parts.repo, target.environment, varName);
+    if (remaining !== null) {
+      return { success: false, message: `GitHub did not unset Actions variable ${varName}`, error: 'Provider read-back still contains the variable.' };
+    }
+  }
+  const environments = new EnvironmentRepository();
+  const environment = environments.findByProjectAndName(params.project.id, params.environmentName);
+  if (environment) {
+    const github = asObject(environment.platformBindings.github) ?? {};
+    const existingSyncs = parseFederatedVariableSyncTimestamps(environment);
+    environments.updatePlatformBindings(environment.id, {
+      github: {
+        ...github,
+        federatedVariableSyncedAt: {
+          ...existingSyncs,
+          [federatedVariableSyncKey(target, slotKey)]: new Date().toISOString(),
+        },
+      },
+    });
+  }
+  return {
+    success: true,
+    message: `Synced keyless ${WORKLOAD_IDENTITY_PROVIDERS[slot[1].provider].serviceName} OIDC variables to ${targetKey}`,
+    data: { repository, target: targetKey, variables: Object.keys(desired.set).sort() },
+  };
 }
 
 export async function applyGitHubNativeSetting(params: {

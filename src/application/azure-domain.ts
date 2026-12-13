@@ -17,8 +17,8 @@ import { dnsHostnameSchema } from '../domain/spec/dns.schema.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { cloudDomainRemovalPending, type CloudDomainObservation } from './cloud-domain.js';
 import { cloudDomainDnsOwner, hasPublishedDomainDns } from './dns-engine.js';
-import { openTofuEngine, recordEnginePlan } from './engine-shared.js';
-import { azureBinding, azureBindingToSave, azureResourceName, resolveAzureEngineContext, type AzureEngineContext, type AzureEngineBinding } from './infrastructure-engine-azure.js';
+import { openTofuEngine } from './engine-shared.js';
+import { azureBinding, azureBindingToSave, azureResourceName, recordAzurePlan, resolveAzureEngineContext, type AzureEngineContext, type AzureEngineBinding } from './infrastructure-engine-azure.js';
 import type { EnginePlanParams } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
@@ -221,9 +221,7 @@ async function planAzureHostname(context: AzureEngineContext, params: EnginePlan
   }
   const review: AzureDomainReview = { scope, fingerprint: read.native.fingerprint, teardown, retiring,
     perHostname: state.environmentId !== azureDomainState(context.state).environmentId, owned: read.owned };
-  return recordEnginePlan({ projectId: params.project.id, environmentId: context.environment.id, environmentName: params.environmentName,
-    specRevision: params.specRevision, actions: planned.actions, warnings: [], engine: { planId, state: context.state, azureDomain: review,
-      azure: { subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix } } });
+  return recordAzurePlan(context, params, planned.actions, [], { planId, azureDomain: review });
 }
 
 export async function applyAzureDomain(ctx: CommandContext, context: AzureEngineContext, params: EnginePlanParams & { planId: string; confirmActions: string[] },

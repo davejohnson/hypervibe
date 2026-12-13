@@ -75,14 +75,13 @@ const inbound = { hostname: mailbox, service: 'web', path: '/receive' };
 const railway = 'https://source-web.up.railway.app';
 const nativeGoogle = 'https://target-web-uc.a.run.app';
 
-function inboundFixture(settings: { declared?: boolean; replacement?: boolean; forwarded?: boolean; data?: boolean; separateService?: boolean } = {}) {
+function inboundFixture(settings: { declared?: boolean; forwarded?: boolean; data?: boolean; separateService?: boolean } = {}) {
   const receiver = { ...inbound, service: settings.separateService ? 'parser' : 'web' };
   const workloads = settings.separateService ? { services: { ...web, parser: { workloadKind: 'web', public: true } } } : {};
   const f = fixture({ ...workloads, ...(settings.data && { database: { provider: 'railway' } }),
     domainProxy: true, dns: { provider: 'cloudflare', zone: { id: 'z', name: domain, accountId: 'account' } }, email: { enabled: true,
     ...(settings.declared !== false && { inbound: receiver }) }, ...(settings.forwarded && desiredRoute) },
-  { ...workloads, ...(settings.separateService && { domainService: 'web', domain: 'target.example.com' }), ...(settings.data && { database: { provider: 'cloudsql' } }), ...(settings.replacement && { production: false, inboundTestEmail: {
-    fromEnvironment: 'production', hostname: testMailbox, service: 'web', path: '/test-receive' } }) });
+  { ...workloads, ...(settings.separateService && { domainService: 'web', domain: 'target.example.com' }), ...(settings.data && { database: { provider: 'cloudsql' } }) });
   const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
   f.ctx.repos.environments.updatePlatformBindings(source.id, { services: { web: { serviceId: 'src', url: railway } },
     email: { inbound: { ...receiver, url: railway + inbound.path } } });
@@ -107,13 +106,11 @@ function inboundFixture(settings: { declared?: boolean; replacement?: boolean; f
 
 it.each([{ declared: true, confirmCutover: false }, { declared: true, confirmCutover: true }, { declared: false, confirmCutover: true }])(
   'protects mail to the original hostname before pause (declared $declared, confirm $confirmCutover)', async ({ declared, confirmCutover }) => {
-    const f = inboundFixture({ declared, replacement: true });
+    const f = inboundFixture({ declared });
     const before = f.spec();
     const result = await f.migrate({ cutover: true, confirmCutover });
     expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
     expect(result).toMatchObject({ message: expect.stringMatching(/Railway/) });
-    expect(result).toMatchObject({ message: expect.stringContaining('scope="test-inbound-email"') });
-    expect(result).toMatchObject({ message: expect.stringContaining(testMailbox) });
     expect(f.spec()).toEqual(before);
     expect(f.apply).not.toHaveBeenCalled();
     expect(f.requests).toEqual(['GET https://api.sendgrid.com/v3/user/webhooks/parse/settings/' + mailbox]);
@@ -139,7 +136,7 @@ it.each([{ status: 403 }, { status: 404 }, { hostname: testMailbox }, { url: nat
     Object.assign(f.sender, change);
     const result = await f.migrate({ cutover: true });
     expect(result).toMatchObject({ status: 'blocked', message: expect.stringContaining(mailbox) });
-    expect(JSON.stringify(result)).not.toMatch(/private-test|synthetic-key|scope="test-inbound-email"/);
+    expect(JSON.stringify(result)).not.toMatch(/private-test|synthetic-key/);
   });
 
 it('preserves an already forwarding web route and reports the unresolved mail handoff on resume', async () => {
@@ -271,24 +268,21 @@ it.each([false, true])('offers cutover with verified file copies and no schedule
   expect(f.apply).not.toHaveBeenCalled();
 });
 
-it.each([{}, { maintenance: { enabled: true, mode: 'application', page: 'active' } }, desiredRoute])(
-  'enforces staging promotion before a new or resumed cutover %#', async (stage) => {
-    const f = fixture({ ...protectedSource, ...stage });
-    f.actions(domainProof, { ...routeProof, type: 'update' });
-    const before = f.spec();
-    const result = await f.migrate({ cutover: true, confirmCutover: true });
-    expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/promot.*staging/i) });
-    expect(f.spec()).toEqual(before);
-    expect(f.apply).not.toHaveBeenCalled();
-  });
+it('offers a cutover review when only the source requires staging promotion', async () => {
+  const f = fixture(protectedSource);
+  f.actions(domainProof);
+  const before = f.spec();
+  expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });
+  expect(f.spec()).toEqual(before);
+  expect(f.apply).not.toHaveBeenCalled();
+});
 
-it('recognizes verified existing target traffic and reports the staging policy without operations', async () => {
+it('recognizes verified existing target traffic with a source staging policy', async () => {
   const f = fixture({ ...protectedSource, ...desiredRoute });
   f.actions(routeProof);
   const before = f.spec();
   const result = await f.migrate({ cutover: true, confirmCutover: true });
   expect(result).toMatchObject({ status: 'cut_over', message: expect.stringMatching(/already.*gcp/i) });
-  expect(result).toMatchObject({ message: expect.stringMatching(/promot.*staging/i) });
   expect(result).toMatchObject({ message: expect.stringMatching(/target writes|writes accepted/i) });
   expect(f.spec()).toEqual(before);
   expect(f.apply).not.toHaveBeenCalled();
@@ -332,7 +326,7 @@ it('keeps production serving if the target address for its public app URL cannot
   expect(f.apply).not.toHaveBeenCalled();
 });
 
-it('allows a temporary target rehearsal while production protections are pending', async () => {
+it('allows a target rehearsal and cutover preview with a source staging policy', async () => {
   const f = fixture(protectedSource);
   const git = (...args: string[]) => execFileSync('git', ['-C', directory, ...args], { encoding: 'utf8' }).trim();
   git('init', '-q');
@@ -347,15 +341,18 @@ it('allows a temporary target rehearsal while production protections are pending
   expect(await f.migrate({ ...input, confirmRelease: review.confirmRelease })).toMatchObject({ status: 'migrated', target: 'gcp' });
   expect(releases().map(([, params]) => params.releaseCommit)).toEqual([revision]);
   expect(PlanService.prototype.plan).not.toHaveBeenCalled();
-  expect(await f.migrate({ ...input, cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/promotion|staging/i) });
+  f.actions(domainProof);
+  expect(await f.migrate({ ...input, cutover: true })).toMatchObject({ status: 'needs_cutover_approval', domain });
   expect(f.apply).not.toHaveBeenCalled();
   expect(f.spec().environments.production!.maintenance?.enabled).not.toBe(true);
 });
 
-it('rejects an unsupported staging guarantee even if the target copies the policy declarations', async () => {
-  const f = fixture(protectedSource, protectedSource);
+it('rejects an unsupported promotion requirement explicitly configured on the target', async () => {
+  const f = fixture({}, { deploy: promotion });
+  f.actions(domainProof);
   const result = await f.migrate({ cutover: true });
   expect(result).toMatchObject({ status: 'blocked', message: expect.stringMatching(/engine.*promotion.*staging/i) });
+  expect(f.apply).not.toHaveBeenCalled();
 });
 
 it.each([{ domain: undefined }, { domain: 'https://app.example.com/other' }, { domainProxy: false }])(
@@ -393,7 +390,7 @@ it.each(['retained', 'requested', 'in progress'] as const)('protects a live targ
 
 it('records a final-copy receipt through the normal stateless cutover and preserves a healthy resume', async () => {
   const native = 'https://web-123-uc.a.run.app';
-  const f = fixture({ envVars: { APP_URL: 'https://' + domain } }, { envVars: { APP_URL: native, API_URL: native + '/api' } });
+  const f = fixture({ ...protectedSource, envVars: { APP_URL: 'https://' + domain } }, { envVars: { APP_URL: native, API_URL: native + '/api' } });
   vi.spyOn(domainTarget, 'observeDomainTarget').mockResolvedValue({ state: 'ready', target: { origin: native, targetFingerprint: 'serving' } });
   const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'production')!;
   const pausedAt = '2026-11-01T00:01:00.000Z';
@@ -423,6 +420,8 @@ it('records a final-copy receipt through the normal stateless cutover and preser
   vi.mocked(commands.createCommandRegistry).mockReturnValue({ get: () => ({ execute: observedSource }) } as never);
   expect(await f.migrate({ cutover: true, confirmCutover: true })).toMatchObject({ status: 'cut_over' });
   expect(f.spec().environments.gcp!.envVars).toMatchObject({ APP_URL: 'https://' + domain, API_URL: native + '/api' });
+  expect(f.spec().environments.production!.deploy?.promoteFrom).toBe('staging');
+  expect(f.spec().environments.gcp!.deploy?.promoteFrom).toBeUndefined();
   const migration = (f.ctx.repos.environments.findById(f.target.id)!.platformBindings.engine as engine.EngineBinding).migration!;
   expect(migration.finalCopy).toMatchObject({ sourceEnvironmentId: source.id, targetEnvironmentId: f.target.id,
     domain, targetService: 'web', copyAttemptId: migration.copyAttempt!.id, copiedAt: migration.copiedAt });
@@ -458,5 +457,27 @@ it.each(['missing', 'incomplete'] as const)('protects a live target when histori
   f.actions({ ...routeProof, verified: false });
   expect(await f.migrate({ cutover: true })).toMatchObject({ status: 'blocked', message: expect.stringMatching(/route|traffic/i) });
   expect(launch.launchEnvironment).not.toHaveBeenCalled();
+  expect(f.apply).not.toHaveBeenCalled();
+});
+
+it('verifies Google Cloud credentials before pausing the source environment during cutover (#1223)', async () => {
+  const f = fixture(protectedSource);
+  f.actions(domainProof);
+  vi.spyOn(engine, 'resolveEngineContext').mockResolvedValue({
+    environment: f.target,
+    gcpProjectId: 'fixture',
+    adapter: {
+      engineAccessToken: async () => {
+        throw new Error('Your Google Cloud login session expired or requires reauthentication. Run `gcloud auth application-default login` in your terminal, then retry.');
+      },
+    },
+  } as never);
+
+  const result = await f.migrate({ cutover: true, confirmCutover: true });
+  expect(result).toMatchObject({
+    status: 'blocked',
+    message: expect.stringMatching(/before pausing production.*gcloud auth application-default login/i),
+  });
+  expect(f.spec().environments.production?.maintenance).toBeUndefined();
   expect(f.apply).not.toHaveBeenCalled();
 });

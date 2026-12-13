@@ -1,7 +1,9 @@
 import { randomUUID } from 'crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
+import { stripRetiredSpecFields } from './retired-spec-fields.js';
 import { primaryWorkspaceDirectory } from '../../lib/workspace-context.js';
 import { isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import {
@@ -187,7 +189,8 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
   } catch {
     throw new Error(`${specPath} is not valid JSON. Fix the file (or intentionally delete it to fall back to the local spec) and retry.`);
   }
-  const parsed = projectSpecSchema.safeParse(document);
+  const stripped = stripRetiredSpecFields(document);
+  const parsed = projectSpecSchema.safeParse(stripped.document);
   if (!parsed.success) {
     const issues = parsed.error.issues
       .slice(0, 5)
@@ -195,7 +198,12 @@ export function readRepoSpecFile(startDir = primaryWorkspaceDirectory()): RepoSp
       .join('; ');
     throw new Error(`${specPath} does not match the project spec schema: ${issues}. Fix the file (or delete it to fall back to the local spec) and retry.`);
   }
-  return { root, path: specPath, document, spec: parsed.data };
+  return {
+    root,
+    path: specPath,
+    document,
+    spec: parsed.data,
+  };
 }
 
 /** Replace just the repository document when ancillary files and release contracts must stay byte-for-byte intact. */
@@ -243,11 +251,13 @@ export function writePreflightedRepoSpecFile(
   const specPath = repoSpecPath(preflight.root);
   // Environments the file names now and the new spec does not: their private files are no longer needed.
   let departed: string[] = [];
+  let unchanged = false;
   try {
     const before = JSON.parse(readFileSync(specPath, 'utf8')) as { environments?: Record<string, unknown> };
+    unchanged = isDeepStrictEqual(before, spec);
     departed = Object.keys(before.environments ?? {}).filter((name) => !(name in spec.environments)).sort();
   } catch { /* no earlier file, or one that cannot be read: nothing is known to have left */ }
-  writeSpecDocument(specPath, spec);
+  if (!unchanged) writeSpecDocument(specPath, spec);
 
   // The spec is already saved, so a file that cannot be removed is skipped, not thrown.
   const removedEnvironmentEnvFiles = departed.flatMap((name) => {

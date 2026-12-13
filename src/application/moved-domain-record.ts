@@ -64,6 +64,9 @@ function projectStore(project: Project, spec: ProjectSpec, environment: Environm
   if (binding.store.provider !== 'gcp') throw new Error('The project state store belongs to a different cloud.');
   // Still on one computer until the reviewed move of its infrastructure records has finished.
   if (binding.stage !== 'active') return undefined;
+  if (hosting.gcpProjectId && binding.store.project !== hosting.gcpProjectId) {
+    throw new Error('The project state store belongs to a different Google project.');
+  }
   // The bucket name comes from a committed file. Accept only the one this repository and cloud project derive.
   withProjectState({ env: {}, redact: [] }, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl),
     { provider: 'gcp', project: binding.store.project, region: binding.store.region }, project.name);
@@ -81,7 +84,8 @@ export const movedDomainRecordDeps = {
   },
   async token(project: Project, environment: Environment, store: GcpStore): Promise<string> {
     const { engineGcpAdapter } = await import('./infrastructure-engine.js');
-    const adapter = await engineGcpAdapter(project, store.project, environment);
+    // projectStore already verified the saved bucket against this repository and environment.
+    const adapter = await engineGcpAdapter(project, { provider: 'cloudrun', gcpProjectId: store.project }, environment);
     if (!adapter) throw new Error('No Google Cloud sign-in for this project.');
     return adapter.engineAccessToken();
   },
@@ -197,7 +201,7 @@ async function publish(ctx: CommandContext, params: Params, target: Environment,
   return { ok: true };
 }
 
-function relevant(params: Params, target: Environment | null): target is Environment {
+export function needsMovedDomainSync(params: Params, target: Environment | null): target is Environment {
   // Only an environment that forwards an address, is meant to, or has shared one before is ever looked up in the store.
   return Boolean(target && (params.spec.environments[params.environmentName]?.edgeDomain || target.platformBindings.edgeDomain !== undefined
     || target.platformBindings.directDomain !== undefined || target.platformBindings[MARKER] !== undefined
@@ -224,7 +228,7 @@ export async function describeMovedDomainRecord(ctx: CommandContext, params: Par
 async function reconcile(ctx: CommandContext, params: Params, choice: SharedRecordChoice | undefined, reportOnly: boolean): Promise<{ blocked?: string; notes: string[]; singleComputer?: string }> {
   const name = params.environmentName;
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, name);
-  if (!relevant(params, target)) return { notes: [] };
+  if (!needsMovedDomainSync(params, target)) return { notes: [] };
   const store = await movedDomainRecordDeps.store(ctx, params.project, params.spec, target);
   if (!store) return { notes: [], ...(target.platformBindings.edgeDomain !== undefined && { singleComputer: `The record of the address forwarded to ${name} is kept only on this computer, because ${name} keeps its infrastructure records on one computer. A teammate's computer cannot see or change it.` }) };
   const unreadable = (reason: string) => reportOnly ? { notes: [`Hypervibe could not read the shared record of the moved address for ${name} from the project's cloud storage. ${reason} What status shows about that address comes from this computer's copy only, and plans for ${name} will stop until the shared record can be read.`] } : ({ notes: [], blocked: `Hypervibe could not read the shared record of the moved address for ${name} from the project's cloud storage. ${reason} It cannot tell whether a teammate has changed that record, so nothing that depends on it will run. Check that this computer is signed in to the project's Google Cloud account and try again.` });
@@ -288,7 +292,7 @@ async function reconcile(ctx: CommandContext, params: Params, choice: SharedReco
  */
 export async function publishMovedDomainRecord(ctx: CommandContext, params: Params): Promise<string | undefined> {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-  if (!relevant(params, target)) return undefined;
+  if (!needsMovedDomainSync(params, target)) return undefined;
   const store = await movedDomainRecordDeps.store(ctx, params.project, params.spec, target);
   if (!store) return undefined;
   const later = `The shared record of the moved address for ${params.environmentName} could not be updated`;

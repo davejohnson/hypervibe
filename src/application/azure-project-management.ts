@@ -32,7 +32,7 @@ export const prepareAzureProjectState: PrepareProjectState = async (ctx, params,
       if (availability !== 'unknown' || !creates.some(address => address === 'azurerm_storage_account.state' || address === 'azurerm_key_vault.state')) return availability;
       // Global account/vault availability is subscription scoped. The normal
       // deployment identity is limited to its resource group.
-      const login = await signInToAzure({ waitMs: 1000, context: { project: params.project.name, repository,
+      const login = await signInToAzure({ context: { project: params.project.name, repository,
         purpose: 'check the two proposed storage and key vault names in your Azure subscription' } });
       if (login.status !== 'signed_in') throw new Error(login.status === 'waiting' ? 'Finish Azure administrator sign-in at ' + login.url : login.message);
       return inspectAzureStateNames(store, tokens, creates, { get: () => login.session.tenantId === tenant ? Promise.resolve(login.session.accessToken) : azureTokenFor(login.session, { tenantId: tenant, scope: ARM_SCOPE }), fetchImpl: fetch });

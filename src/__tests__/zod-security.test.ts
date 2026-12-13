@@ -1,39 +1,45 @@
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { CommandRegistry } from '../application/commands.js';
 import { commandSuccess } from '../application/results.js';
-import { githubEnvironmentTaskAutomationSpecSchema } from '../domain/spec/spec.schema.js';
 import { registerCommandRegistry } from '../interfaces/mcp/adapter.js';
 
-// Reconstructed counterexample from Zod's upstream fix, applied to Hypervibe's
-// actual environment-task schema (whose reviewed argv limit is 16):
+// Reconstructed counterexample from Zod's upstream fix, applied to a bounded
+// command-array schema (limit 16):
 // https://github.com/colinhacks/zod/pull/6652
 // https://github.com/advisories/GHSA-mrhx-c7xc-m3w5
 // A rejected collection must not allocate an issue for every invalid element.
+const boundedTaskSchema = z.object({
+  kind: z.literal('check'),
+  environment: z.string().min(1),
+  service: z.string().min(1),
+  command: z.array(z.string().min(1)).min(1).max(16),
+}).strict();
 const oversizedTask = {
-  kind: 'environment-task', environment: 'staging', service: 'web',
+  kind: 'check', environment: 'staging', service: 'web',
   command: Array.from({ length: 1_024 }, () => 0),
 };
 const validTask = {
-  kind: 'environment-task', environment: 'staging', service: 'web', command: ['node', 'seed.js'],
+  kind: 'check', environment: 'staging', service: 'web', command: ['node', 'seed.js'],
 };
 
 function taskRegistry() {
   const handler = vi.fn(() => commandSuccess({ accepted: true }));
   const registry = new CommandRegistry();
-  // Exercise the shared command and SDK boundaries with the production schema;
-  // this test-only handler never invokes a provider or mutates project state.
-  registry.register('hv_bounded_task_probe', 'Validate an environment task', {
-    task: githubEnvironmentTaskAutomationSpecSchema,
+  // Exercise the shared command and SDK boundaries; this test-only handler
+  // never invokes a provider or mutates project state.
+  registry.register('hv_bounded_task_probe', 'Validate a bounded command list', {
+    task: boundedTaskSchema,
   }, handler);
   return { registry, handler };
 }
 
 describe('bounded Zod validation through application and MCP boundaries', () => {
   it('rejects oversized task argv before creating per-element issues', () => {
-    const parsed = githubEnvironmentTaskAutomationSpecSchema.safeParse(oversizedTask);
+    const parsed = boundedTaskSchema.safeParse(oversizedTask);
     expect(parsed.success).toBe(false);
     if (parsed.success) throw new Error('The existing task argv limit was not enforced');
     expect(parsed.error.issues).toHaveLength(1);

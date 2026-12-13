@@ -1,8 +1,8 @@
 import crypto from 'crypto';
-import http from 'http';
-import type { AddressInfo } from 'net';
-import { escapeHtml, openInBrowser, pageShell } from './local-paste-page.js';
+import { escapeHtml, openInBrowser, renderTaskPage } from './local-paste-page.js';
+import { mountLocalTaskRoute } from './local-web-server.js';
 import { servingMcpClient } from './requesting-agent.js';
+import { renderContextList, type RenderedLocalPage } from '../presentation/local-page-shell.js';
 
 /**
  * A local page where the owner copies one secret Hypervibe keeps for their app.
@@ -29,19 +29,19 @@ export interface LocalRevealResult {
 
 const LIFETIME_MINUTES = 10;
 
-interface ActiveReveal { url: string; result: Promise<LocalRevealResult>; settled?: LocalRevealResult }
+interface ActiveReveal { url: string; result: Promise<LocalRevealResult>; settled?: LocalRevealResult; dispose: () => void }
 const active = new Map<string, ActiveReveal>();
 
-export function renderRevealPage(spec: RevealPageSpec, state: { nonce: string; scriptNonce: string }): string {
-  const rows = `<dl class="context">${spec.rows.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;
+function renderRevealPageView(spec: RevealPageSpec, state: { nonce: string; scriptNonce: string }): RenderedLocalPage {
+  const rows = renderContextList(spec.rows);
   const body = `<p class="eyebrow">Copy a key</p>
 <h1>Copy <span class="nowrap">${escapeHtml(spec.name)}</span></h1>
 <p class="lead">${spec.leadHtml}</p>
 ${rows}
 <p><button type="button" id="copy">Copy to clipboard</button> <button type="button" id="show">Show it</button></p>
 <p id="status" class="muted" role="status"></p>
-<p><code id="value" class="copy" hidden></code></p>
-<script nonce="${state.scriptNonce}">(function(){
+<p><code id="value" class="copy" hidden></code></p>`;
+  const script = `(function(){
 var status=document.getElementById('status'),out=document.getElementById('value');
 function fetchValue(){return fetch(location.pathname,{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'nonce=${state.nonce}'}).then(function(r){if(!r.ok)throw new Error();return r.json();}).then(function(j){return j.value;});}
 function failed(){status.textContent='Hypervibe could not read the key. Close this tab and ask again.';status.className='error';}
@@ -53,13 +53,25 @@ if(window.ClipboardItem&&navigator.clipboard&&navigator.clipboard.write){var blo
 navigator.clipboard.write([new ClipboardItem({'text/plain':blob})]).then(copied).catch(function(){plainCopy().then(copied).catch(failed);});return;}
 plainCopy().then(copied).catch(failed);});
 document.getElementById('show').addEventListener('click',function(){fetchValue().then(function(v){out.textContent=v;out.hidden=false;status.textContent='Shown below. Close this tab when you are done.';}).catch(failed);});
-})();</script>`;
-  return pageShell({ tabTitle: spec.tabTitle, body, agent: spec.agent, storedWhere: spec.readFrom, expiresMinutes: LIFETIME_MINUTES });
+})();`;
+  return renderTaskPage({
+    tabTitle: spec.tabTitle,
+    body,
+    agent: spec.agent,
+    storedWhere: spec.readFrom,
+    extraScripts: [{ code: script, nonce: state.scriptNonce }],
+    connectSrcSelf: true,
+    expiresMinutes: LIFETIME_MINUTES,
+  });
+}
+
+export function renderRevealPage(spec: RevealPageSpec, state: { nonce: string; scriptNonce: string }): string {
+  return renderRevealPageView(spec, state).html;
 }
 
 /**
- * Opens (or reuses) a reveal page and waits up to `waitMs` for the owner to
- * fetch the value. The result says only whether it was viewed.
+ * Opens (or reuses) a reveal page on Hypervibe's shared local task server and waits
+ * up to `waitMs` for the owner to fetch the value. The result says only whether it was viewed.
  */
 export async function serveRevealPage(params: {
   key: string;
@@ -74,44 +86,34 @@ export async function serveRevealPage(params: {
     const nonce = crypto.randomBytes(24).toString('base64url');
     let resolve!: (result: LocalRevealResult) => void;
     const result = new Promise<LocalRevealResult>((done) => { resolve = done; });
-    const created: ActiveReveal = { url: '', result };
-    const server = http.createServer((request, response) => {
-      const port = (server.address() as AddressInfo).port;
-      // Reject DNS-rebinding and cross-site requests: only this exact local origin may talk to the page.
-      if (request.headers.host !== `127.0.0.1:${port}`) { response.writeHead(421).end(); return; }
-      const path = new URL(request.url ?? '/', `http://127.0.0.1:${port}`).pathname;
-      if (path !== `/view/${nonce}`) { response.writeHead(404).end(); return; }
-      if (request.method === 'GET') {
-        const scriptNonce = crypto.randomBytes(16).toString('base64');
-        response.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'X-Frame-Options': 'DENY',
-          'Content-Security-Policy': `default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'nonce-${scriptNonce}'; connect-src 'self'; base-uri 'none'`,
-          'Referrer-Policy': 'same-origin',
-        }).end(renderRevealPage(params.spec, { nonce, scriptNonce }));
-        return;
-      }
-      // Only this page may ask for the value: its exact origin, or the browser's own same-origin marker.
-      const sameOrigin = request.headers.origin === `http://127.0.0.1:${port}`
-        || ((request.headers.origin === undefined || request.headers.origin === 'null') && request.headers['sec-fetch-site'] === 'same-origin');
-      if (request.method !== 'POST' || !sameOrigin) { response.writeHead(403).end(); return; }
-      let raw = '';
-      request.on('data', (chunk: Buffer) => { raw += chunk.toString('utf8'); if (raw.length > 1024) request.destroy(); });
-      request.on('end', async () => {
-        if (new URLSearchParams(raw).get('nonce') !== nonce) { response.writeHead(403).end(); return; }
+    let created: ActiveReveal;
+
+    const mounted = await mountLocalTaskRoute({
+      referrerPolicy: 'same-origin',
+      matches: (url) => url.pathname === `/view/${nonce}`,
+      handle: async (ctx) => {
+        if (ctx.method === 'GET') {
+          const scriptNonce = crypto.randomBytes(16).toString('base64');
+          const rendered = renderRevealPageView(params.spec, { nonce, scriptNonce });
+          ctx.sendHtml(rendered.html, rendered.csp);
+          return;
+        }
+        if (ctx.method !== 'POST' || !ctx.isSameOriginPost()) { ctx.sendStatus(403); return; }
+        const form = await ctx.readForm(1024);
+        if (form?.get('nonce') !== nonce) { ctx.sendStatus(403); return; }
         const read = await params.read().catch(() => ({ error: 'unavailable' }));
-        if ('error' in read) { response.writeHead(502, { 'Cache-Control': 'no-store' }).end(); return; }
-        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify({ value: read.value }));
+        if ('error' in read) { ctx.sendStatus(502); return; }
+        ctx.sendJson({ value: read.value });
         if (!created.settled) {
           created.settled = { status: 'viewed', message: `${params.spec.name} was copied or shown on the local page.` };
           resolve(created.settled);
           // Stay up briefly so "Show it" still works after "Copy", then stop listening.
-          setTimeout(() => { server.close(); active.delete(params.key); }, 30 * 1000).unref();
+          setTimeout(() => { mounted.dispose(); active.delete(params.key); }, 30 * 1000).unref();
         }
-      });
+      },
     });
-    await new Promise<void>((ready) => server.listen(0, '127.0.0.1', ready));
-    created.url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/view/${nonce}`;
-    setTimeout(() => { if (!created.settled) { server.close(); active.delete(params.key); } }, LIFETIME_MINUTES * 60 * 1000).unref();
+    created = { url: `${mounted.origin}/view/${nonce}`, result, dispose: mounted.dispose };
+    setTimeout(() => { if (!created.settled) { mounted.dispose(); active.delete(params.key); } }, LIFETIME_MINUTES * 60 * 1000).unref();
     entry = created;
     active.set(params.key, entry);
     (params.openBrowser ?? openInBrowser)(entry.url);
@@ -128,5 +130,6 @@ export async function serveRevealPage(params: {
 
 /** Test hook: forget open pages so each test starts clean. */
 export function resetRevealPagesForTests(): void {
+  for (const entry of active.values()) entry.dispose();
   active.clear();
 }

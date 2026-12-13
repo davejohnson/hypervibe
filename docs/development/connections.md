@@ -120,10 +120,7 @@ confirmation, and acceptance is durable only after the required consumer checks.
 
 An immutable secret cannot be replaced by confirmation alone. Its first write
 requires the target and every declared conflicting key to be confirmed absent;
-a partial write may be repaired only with the same accepted value. Ordinary
-rotation skips immutable keys by default. An explicit selection, a required
-companion or an unfinished rotation that includes a protected key blocks before
-further changes and preserves the unfinished record for recovery. Changed
+a partial write may be repaired only with the same accepted value. Changed
 policy, conflicting values or unknown observations block. Retirement of a legacy
 encryption key requires an explicit rewrap workflow, not ordinary env deletion.
 
@@ -163,11 +160,8 @@ that environment qualify; a key an outside service issued is read from that
 service. Do not widen this to other secrets, to command output or to injecting
 values into commands an agent runs.
 
-Keep inventory read-only and distinguish value acceptance, deployment activation,
-old-instance retirement, credential authentication and application operation.
-The [credential lifecycle](../credential-lifecycle.md) and
-[scoped secret updates](../scoped-secret-updates.md) define the existing review,
-retry and rollout contracts. [Owner requests](../cloud-credential-requests.md)
+[Scoped secret updates](../scoped-secret-updates.md) define the existing
+secret-only review and rollout contract. [Owner requests](../cloud-credential-requests.md)
 and [one-time import](../cloud-secret-import.md) have separate invitation, import
 and apply authority.
 
@@ -192,6 +186,23 @@ symlinks, wrong environments and unknown output block. It must not pull, refresh
 switch environments, mutate services or rotate credentials; the operator performs
 those actions explicitly and then renews the verified Hypervibe connection.
 
+
+## Google accounts in separate sessions
+
+Two trusted operators or agents on the same computer can select separate
+[Google logins per process](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer).
+An explicit `GOOGLE_APPLICATION_CREDENTIALS` file (including the Google library's
+lowercase spelling) selects the local credential source. If that file cannot
+supply a token, stop and ask for renewal in that session. Opening a browser
+could select a different principal. Keep the ordinary browser flow available
+when there is no explicit file. Keep both spellings and `CLOUDSDK_CONFIG` out
+of app environment imports. A setup retry after authentication always starts
+with a fresh preview. Never include confirmation in the suggested retry.
+
+This selection grants no authority over a project. Continue to verify the
+actual target, connection and access on every operation. It neither overrides
+stored deployment credentials nor isolates agents that can read each other's
+files.
 
 ## Release configuration for Google browser sign-in
 

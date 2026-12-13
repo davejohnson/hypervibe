@@ -140,6 +140,14 @@ struct CurrentCoreStatusContractTests {
     }
 
     @Test
+    func cloudAccountsKeepMissingAndUnconfirmedSignInsSeparate() throws {
+        let accounts = try HypervibeResponseMapper.decodeCloudAccounts(refreshFixture("cloudAccounts"))
+        #expect(accounts.aws == .signedIn(user: "pat (session for Deploy)", accountID: "123456789012"))
+        #expect(accounts.azure == .notSignedIn)
+        #expect(accounts.gcp == .unknown)
+    }
+
+    @Test
     func refreshDecodesTheCurrentSpecRunsAndConnections() throws {
         let topology = try HypervibeResponseMapper.decodeTopology(refreshFixture("spec"))
         #expect(topology.projectName == "companion-refresh")

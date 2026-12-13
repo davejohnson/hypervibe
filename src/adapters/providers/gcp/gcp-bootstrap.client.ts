@@ -1,3 +1,5 @@
+import { probeGcpOrgPolicies, type GcpOrgPreflightParams } from './gcp-org-preflight.js';
+import type { OrgPolicyPreflightReport } from '../../../domain/ports/org-policy.port.js';
 import { observeWorkerAccess, type WorkerAccessTarget, type WorkerAccessPins } from './gcp-worker-access.js';
 import { responseFields } from '../../../lib/provider-response-fields.js';
 
@@ -13,6 +15,7 @@ const PROJECT_ID_PATTERN = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
 const ACCOUNT_ID_PATTERN = PROJECT_ID_PATTERN;
 const SERVICE_NAME_PATTERN = /^[a-z][a-z0-9.-]*\.googleapis\.com$/;
 const PROJECT_NAME_PATTERN = /^projects\/[1-9][0-9]*$/;
+const ORGANIZATION_NAME_PATTERN = /^organizations\/([1-9][0-9]*)$/;
 const PARENT_PATTERN = /^(?:organizations|folders)\/[1-9][0-9]*$/;
 const BILLING_ACCOUNT_NAME_PATTERN = /^billingAccounts\/[A-Za-z0-9-]+$/;
 
@@ -32,6 +35,12 @@ export interface GcpBootstrapProject {
   state: 'ACTIVE' | 'DELETE_REQUESTED' | 'STATE_UNSPECIFIED';
   displayName?: string;
   parent?: string;
+}
+
+export interface GcpBootstrapOrganization {
+  name: string;
+  orgId: string;
+  displayName?: string;
 }
 
 export interface GcpProjectCreateOperation {
@@ -104,7 +113,7 @@ export class GcpBootstrapApiError extends Error {
  * verbatim (which could include request inputs). Only fixed explanations are returned.
  */
 export function explainGcpBootstrapError(operation: string, body: unknown): string | undefined {
-  const error = (body as { error?: { status?: string; details?: Array<Record<string, unknown>> } } | null)?.error;
+  const error = (body as { error?: { status?: string; message?: string; details?: Array<Record<string, unknown>> } } | null)?.error;
   const details = error?.details ?? [];
   const quota = details.find((detail) => detail['@type'] === 'type.googleapis.com/google.rpc.QuotaFailure');
   const violations = (quota?.violations as Array<{ description?: string }> | undefined) ?? [];
@@ -116,6 +125,12 @@ export function explainGcpBootstrapError(operation: string, body: unknown): stri
   }
   if (error?.status === 'PERMISSION_DENIED' && /billing/i.test(operation)) {
     return 'Your Google account cannot link this billing account. Ask its billing administrator for the Billing Account User role, or choose another account.';
+  }
+  if (/service account key/i.test(operation) && (
+    /iam\.disableServiceAccountKeyCreation|Key creation is not allowed/i.test(error?.message ?? '')
+    || details.some((detail) => /iam\.disableServiceAccountKeyCreation|Key creation is not allowed/i.test(JSON.stringify(detail)))
+  )) {
+    return 'Your Google Cloud organization policy (iam.disableServiceAccountKeyCreation) blocks static service-account keys. Sign in with a personal Google account via "gcloud auth application-default login" so Hypervibe can use keyless service-account impersonation instead.';
   }
   return undefined;
 }
@@ -243,6 +258,83 @@ export class GcpBootstrapClient {
       pageToken = payload.nextPageToken;
     }
     throw new Error('GCP billing account pagination exceeded the page limit.');
+  }
+
+  async listActiveOrganizations(): Promise<GcpBootstrapOrganization[]> {
+    const organizations: GcpBootstrapOrganization[] = [];
+    const identities = new Set<string>();
+    const pageTokens = new Set<string>();
+    let pageToken: string | undefined;
+
+    for (let page = 0; page < PAGE_CAP; page += 1) {
+      const suffix = pageToken === undefined
+        ? '?pageSize=100'
+        : `?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`;
+      const payload = this.asRecord(await this.requestJson(
+        `${CLOUD_RESOURCE_MANAGER_BASE}/organizations:search${suffix}`,
+        { method: 'GET' },
+        'organization search'
+      ), 'GCP organization search returned an invalid response.');
+      const values = payload.organizations ?? [];
+      if (!Array.isArray(values)) {
+        throw new Error('GCP organization search: organizations must be a list.');
+      }
+      for (const value of values) {
+        const parsed = this.parseOrganization(value);
+        if (identities.has(parsed.organization.name)) {
+          throw new Error('GCP organization search: organizations[].name must be unique.');
+        }
+        identities.add(parsed.organization.name);
+        if (parsed.state === 'ACTIVE') organizations.push(parsed.organization);
+      }
+
+      if (payload.nextPageToken == null || payload.nextPageToken === '') {
+        return organizations;
+      }
+      if (typeof payload.nextPageToken !== 'string') {
+        throw new Error('GCP organization search: nextPageToken must be text.');
+      }
+      if (pageTokens.has(payload.nextPageToken)) {
+        throw new Error('GCP organization search: nextPageToken must not repeat.');
+      }
+      pageTokens.add(payload.nextPageToken);
+      pageToken = payload.nextPageToken;
+    }
+    throw new Error('GCP organization search pagination exceeded the page limit.');
+  }
+
+  async probeOrgPolicies(
+    params: Omit<GcpOrgPreflightParams, 'accessToken' | 'fetchImpl'>
+  ): Promise<OrgPolicyPreflightReport> {
+    return probeGcpOrgPolicies({
+      ...params,
+      accessToken: this.accessToken,
+      fetchImpl: this.fetchImpl,
+    });
+  }
+
+  async getAuthenticatedUserEmail(): Promise<string | null> {
+    let response: Response;
+    try {
+      response = await this.fetchImpl('https://www.googleapis.com/oauth2/v2/userinfo', {
+        method: 'GET',
+        headers: { Authorization: `Bearer ${this.accessToken}`, Accept: 'application/json' },
+      });
+    } catch {
+      return null;
+    }
+    if (!response.ok) return null;
+    let payload: unknown;
+    try {
+      payload = await response.json();
+    } catch {
+      return null;
+    }
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+    const record = payload as Record<string, unknown>;
+    if (record.verified_email !== true || typeof record.email !== 'string') return null;
+    const email = record.email.trim();
+    return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
   }
 
   async getProjectBillingInfo(projectId: string): Promise<GcpProjectBillingInfo | null> {
@@ -483,6 +575,36 @@ export class GcpBootstrapClient {
       state,
       ...(typeof record.displayName === 'string' ? { displayName: record.displayName } : {}),
       ...(typeof record.parent === 'string' ? { parent: record.parent } : {}),
+    };
+  }
+
+  private parseOrganization(value: unknown): {
+    organization: GcpBootstrapOrganization;
+    state: 'ACTIVE' | 'DELETE_REQUESTED' | 'LIFECYCLE_STATE_UNSPECIFIED' | 'STATE_UNSPECIFIED';
+  } {
+    const record = this.asRecord(value, 'GCP organization search returned an invalid response.');
+    const fields = responseFields('GCP organization search');
+    const name = fields.matches(
+      'name',
+      record.name,
+      ORGANIZATION_NAME_PATTERN,
+      'must have the form organizations/<numeric-id>'
+    );
+    const orgId = ORGANIZATION_NAME_PATTERN.exec(name)![1]!;
+    const state = fields.oneOf(
+      'state',
+      record.state ?? 'ACTIVE',
+      ['ACTIVE', 'DELETE_REQUESTED', 'LIFECYCLE_STATE_UNSPECIFIED', 'STATE_UNSPECIFIED'] as const
+    );
+    return {
+      organization: {
+        name,
+        orgId,
+        ...(typeof record.displayName === 'string' && record.displayName.trim()
+          ? { displayName: record.displayName }
+          : {}),
+      },
+      state,
     };
   }
 

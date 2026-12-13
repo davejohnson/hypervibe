@@ -8,6 +8,7 @@ import { environmentKey, environmentName } from '../domain/spec/environment-name
 import { readRepoSpecFile, writeSpecDocument } from '../domain/spec/repo-spec-file.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
 import { projectSpecSchema } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { HvError } from './results.js';
 import type { CommandContext } from './context.js';
 
@@ -43,7 +44,7 @@ export function renameEnvironment(ctx: CommandContext, project: Project, from: s
     const latest = journal.findLatest(project.id);
     const raw = record(file?.document ?? latest?.document);
     if (!raw) throw new HvError('NOT_FOUND', 'Save this project’s desired state before renaming an environment.');
-    const spec = projectSpecSchema.parse(raw);
+    const spec = projectSpecSchema.parse(stripRetiredSpecFields(raw).document);
     if (file && latest && !isDeepStrictEqual(record(latest.document)?.environmentNames, spec.environmentNames)) {
       throw new HvError('VALIDATION', 'This checkout and the recorded revision use different environment names. Review the current checkout with hv_spec before renaming.');
     }
@@ -67,7 +68,7 @@ export function renameEnvironment(ctx: CommandContext, project: Project, from: s
     const names = { ...spec.environmentNames, [key]: to };
     if (to === key) delete names[key];
     const document = { ...raw, environmentNames: Object.keys(names).length ? names : undefined };
-    const saved = projectSpecSchema.parse(document);
+    const saved = projectSpecSchema.parse(stripRetiredSpecFields(document).document);
     if (file) {
       if (!isDeepStrictEqual(readRepoSpecFile(file.root)?.document, raw)) throw new HvError('VALIDATION', 'The checkout settings changed. Read hv_spec and retry the rename.');
       writeSpecDocument(file.path, document);

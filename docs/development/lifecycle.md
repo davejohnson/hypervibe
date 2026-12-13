@@ -24,6 +24,26 @@ Keep the desired-state loop central: `hv_spec` defines intent, `hv_plan` compute
 
 Lifecycle infrastructure changes belong in spec/plan/apply. Do not hide creates, attaches, purchases, migrations, deploy-source changes, DNS changes, schedules, or destroys inside CI, diagnostics, or helper tools.
 
+When ordinary planning finds a verified, unchanged hosting attachment,
+review its DNS separately before unrelated CI publication. Keep registration,
+maintenance, migration, handoff and attachment changes in their dependency
+order. A missing DNS prerequisite must not block an independent workflow
+publication. On AWS and Azure a serving route can also precede independent
+data resource updates. Keep each saved OpenTofu plan whole. Recheck the
+attachment, verification, DNS requirements and exact provider identities
+when applying the DNS plan. No release or infrastructure update accompanies it.
+
+An approved record update or creation on that verified attachment can survive
+a change to another environment's runtime settings. Compare every saved revision
+since review, including intermediate edits. Preserve the project, the entire
+target environment and sibling routes, service names, visibility and workload
+kinds. Keep the original approval, saved segment, expiry, production commit
+and zone locks. Missing evidence or a change to a dependency requires a fresh
+plan even if the change was reverted. Adoption, removal (including retiring a
+value from a shared record), handoff and replacement still require their exact
+original revision. Check the admitted revision and verified bindings together
+when recording the DNS attempt after provider reads.
+
 ## DG-037
 
 Treat the persisted plan as an authorization boundary. An apply handler may mutate only the resource and operation named by its current non-noop action; dependencies must be explicit plan edges. Never let a service, environment-variable, secret, deploy, or diagnostic action implicitly create, repair, attach, or destroy a database or another unrelated resource.
@@ -146,6 +166,8 @@ Stale-plan fingerprints must include both environment-variable hashes and sorted
 
 ## DG-091
 
+Saving the same validated settings as the latest stored document keeps its revision. Ignore object key order and formatting, preserve list order, and leave an equivalent checkout document untouched. Still check the checkout and prepare local environment files. Every recorded change, including a revert, supersedes the previous review. Applying a saved plan still requires fresh evidence for its targets and dependencies.
+
 Consequential confirmation is part of mutation authority, not a caller-only flag. At apply time, recompute the transition from fresh provider and binding evidence, then require both the persisted `requiresConfirm` marker and the exact caller-confirmed action id before any write.
 
 ## DG-095
@@ -190,7 +212,11 @@ Local edits, inspection and staging can use a feature branch or an older checkou
 
 Record the repository, branch and commit in a checkout-backed production plan. Recheck them when applying the saved plan, including after the checkout has pulled newer work. If the branch advanced, review a fresh plan. Existing checkout-backed plans made before this check also need a fresh preview. Local builds use the admitted commit. Managed production CI checks the branch again as described in [CI](ci.md).
 
-A committed Git revert can restore an earlier desired setup. A new clone can import committed provider bindings offline. When an existing device would replace recorded provider identities, check that the published bindings descend from the version that device imported. A local provider change invalidates that baseline. Matching the recorded values with the published bindings establishes it again. When another teammate has since published a replacement, the device can also verify that its last exported values for that environment appeared as a change in the intervening Git history. Status can inspect recorded workloads when their published resource identities agree. File modification times play no part in choosing which resource to manage.
+A committed Git revert can restore an earlier desired setup. A new clone can import committed provider bindings offline. When an existing device would replace recorded provider identities, check that the published bindings descend from the version that device imported.
+
+Track publication separately for each environment. When a private update leaves the environment’s public values unchanged, keep its previous publication evidence, including any pending export. A change to the exported identities invalidates that baseline even if an older checkout happens to match the new values. Matching the recorded values with the published bindings establishes it again.
+
+When a teammate has since published a replacement, the device can also verify that its last exported values for that environment appeared as a change in Git after both the recorded source and the checkout used for export. If the export was interrupted or those commits cannot be ordered, keep the local identities until publication can be verified. Status can inspect recorded workloads when their published resource identities agree. File modification times play no part in choosing which resource to manage.
 
 Planning and source inspection use the recorded setup and provider identities. Review and record changed checkout inputs with `hv_spec` before planning from them. Migration reviews a new destination or a required target database version before saving that change and preparing local dotenv files. Planning may journal a plan in Hypervibe’s local store.
 
@@ -218,9 +244,7 @@ service configuration is unconverged; deletion may activate a provider revision.
 Deferred code deployment does not prove whether runtime configuration activated.
 Preserve the provider's explicit rollout requirement and exact post-write
 baseline; pending activation keeps status out of sync. An ordinary rollout needs
-a different successful deployment identity. Credential rollouts additionally
-require the selected-key and active-consumer evidence in the
-[credential lifecycle](../credential-lifecycle.md).
+a different successful deployment identity.
 
 ## Existing Railway data resources
 
@@ -231,12 +255,10 @@ confirmed-absent target instance through its reviewed action; do not duplicate
 it or adopt a data instance by name.
 
 Database creation uses the official PostgreSQL template and verifies exact
-service, environment, image, volume and credential-reference evidence. Unknown
+service, environment, image and volume evidence. Unknown
 creation outcomes retain recovery identity and block another create. Missing or
 ambiguous persistence must never trigger replacement, restart or an empty-volume
-repair. Explicit fresh initialization remains confined to the eligibility and
-confirmation boundaries in [database provisioning recovery](../database-provision-recovery.md)
-and [initialization/bootstrap](../database-initialization-bootstrap.md).
+repair.
 
 Railway can detach a datastore volume when its service is deleted. A reviewed
 PostgreSQL or Redis teardown can resume using the bound volume ID after verifying
@@ -284,6 +306,19 @@ declared runtime slots have separate approvals. Verify actual Google settings
 and both runtime values before reporting convergence. See the
 [customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#google-recaptcha-for-a-website).
 
+Cloudflare Turnstile widgets follow the same shape: a separate encrypted local
+OpenTofu partition per app environment, bound to the exact Cloudflare account
+and immutable site key. A widget has no labels, so its locally built name is
+the ownership record. A name or hostname match blocks creation and never
+authorizes adoption. Import an explicitly selected widget in place before
+reviewing its name, mode and hostname changes. Send the widget's other live
+settings back unchanged on an update. Disallow destroy and replacement. Reviews
+read the widget list, which omits secrets. The private read of the secret and
+its installation into the two declared runtime slots have separate approvals.
+Only Google Cloud, AWS and Azure environments are served; Railway is refused
+before any Cloudflare request. See the
+[customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#cloudflare-turnstile-for-a-website).
+
 Stripe price replacement must move declared consumers to the new price before
 confirmed archival of the old one. Customers, subscriptions and test fixtures
 remain application data. Webhook creation must durably account for its one-time
@@ -291,22 +326,26 @@ signing value and exact endpoint: verify consumer delivery before accepting the
 binding, or verify cleanup of that exact new endpoint and retain uncertain state.
 Webhook deletion verifies absence before removing its owned runtime key and
 binding. Existing endpoints are not recreated because a signing value drifted;
-follow the [same-endpoint rotation contract](../stripe-webhook-credential-rotation.md).
+update the signing secret directly via `hv_secrets` or `hv_plan scope="secrets"`.
 A seed consuming new integration configuration waits for those actions and the
 verified exact-source application release.
 
 Email separates runtime metadata, sender authorization, DNS, inbound routes,
-delivery events and forwarding into explicit action authorities. Preserve an
+delivery events and forwarding into explicit action authorities. Cloudflare
+Email Routing (`email.forwarding`) uses its own encrypted OpenTofu state
+partition per environment (`hv_plan scope="email-routing"`), backed by the
+pinned Cloudflare provider for DNS activation, destination addresses, alias
+rules and catch-all. DNS activation and shared account-wide destinations carry
+`prevent_destroy` and are not implicitly deleted; removed alias rules are
+destroyed through OpenTofu after import/adoption. Preserve an
 accepted inbound callback when its domain, service and path are unchanged and
 exact attachment evidence remains valid. Unknown attachment or signing evidence
-blocks route changes. Shared forwarding destinations are not implicitly deleted,
-and an account-level delivery-event webhook has only one environment owner.
+blocks route changes, and an account-level delivery-event webhook has only one environment owner.
 External sender verification remains pending until observed complete. Follow
 [sender readiness](../email-sender-readiness.md),
 [delivery-event signing](../sendgrid-webhook-signing.md) and
 [Inbound Parse signing](../sendgrid-inbound-signing.md); their unsupported security
 transitions must not be replaced with deletion and recreation.
-[Disposable test inboxes](../disposable-inbound-email.md) use separate SendGrid creation and DNS approvals for a new Google staging hostname. An unacknowledged private creation attempt can support a DNS-only browser review if fresh account and exact-route reads agree on the original configuration. Applying or recovering the single MX preserves the unacknowledged attempt. The route stays externally managed. After verified replacement delivery, separate retirement approvals remove the exact old MX and test-only parse setting.
 
 Declared generic webhooks are configuration only; they do not authorize vendor
 API calls. Compose callbacks from the exact public-service binding and a

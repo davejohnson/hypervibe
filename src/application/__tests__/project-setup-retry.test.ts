@@ -240,3 +240,40 @@ it('accepts a store whose only reported difference is its own last-updated time,
   expect(await plan()).toEqual({ blocked: ['native setup graph rejected'] });
   rmSync(dir, { force: true, recursive: true });
 });
+
+it('accepts google_iam_deny_policy empty exception_permissions normalization from null to [] and refuses real rule drift', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'hv-store-deny-norm-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', dir);
+  const state = { provider: 'gcp', projectId: '11111111-1111-4111-8111-111111111111', environmentId: '66666666-6666-4666-8666-666666666666', partition: 'environment' } as const;
+  const environment = { id: state.environmentId, projectId: state.projectId, platformBindings: {} };
+  const label = 'deny-norm-store';
+  const stored = engineStatePaths({ ...state, environmentId: 'project-store-' + canonicalJsonSha256(['gcp', label, 'store']).slice(0, 20), partition: 'project-shared' });
+  mkdirSync(stored.root, { recursive: true });
+  writeFileSync(stored.statePath, 'existing setup state');
+  const policy = 'google_iam_deny_policy.state';
+  const setup = { environment, label, partitions: [state], backend: { provider: 'gcp' }, configuration: { files: {}, resources: { [policy]: {} } },
+    auth: { env: {}, redact: [] }, administrator: async () => ({ env: {}, redact: [] }), available: async () => 'unknown' } as unknown as ProjectStateSetup;
+  const ctx = { repos: { environments: { findByProjectAndName: () => environment, findByProjectId: () => [environment] } } };
+  const params = { project: { id: state.projectId, gitRemoteUrl: 'https://github.com/example/deny-norm' }, environmentName: 'staging',
+    specRevision: 1, spec: { environments: { staging: { hosting: { managementState: 'project' } } } } };
+  const rule = (exceptionPermissions: string[] | null) => [{
+    deny_rule: [{
+      denied_principals: ['principalSet://goog/public:all'],
+      exception_principals: ['principal://iam.googleapis.com/projects/-/serviceAccounts/deploy@p.iam.gserviceaccount.com'],
+      denied_permissions: ['storage.googleapis.com/objects.get'],
+      exception_permissions: exceptionPermissions,
+    }],
+  }];
+  const document = {
+    resource_drift: [{ address: policy, type: 'google_iam_deny_policy', change: { actions: ['update'], before: { name: 'hv-state', rules: rule(null) }, after: { name: 'hv-state', rules: rule([]) } } }],
+    resource_changes: [{ address: policy, mode: 'managed', change: { actions: ['no-op'] } }],
+  };
+  vi.spyOn(engines, 'openTofuEngine').mockResolvedValue({ plan: async (request: { verifyPlannedChanges: (raw: unknown) => boolean }) =>
+    request.verifyPlannedChanges(document) ? { ok: true, blockers: [], actions: [] } : { ok: false, error: 'native setup graph rejected' } } as never);
+  vi.spyOn(engines, 'recordEnginePlan').mockImplementation(input => ({ actions: input.actions } as never));
+  const plan = () => planProjectManagement(ctx as never, params as never, async () => setup);
+  expect(await plan()).toHaveProperty('actions');
+  document.resource_drift[0]!.change.after.rules = rule(['storage.googleapis.com/objects.get']);
+  expect(await plan()).toEqual({ blocked: ['native setup graph rejected'] });
+  rmSync(dir, { force: true, recursive: true });
+});

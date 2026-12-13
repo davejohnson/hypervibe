@@ -5,11 +5,12 @@ import type { CommandContext } from './context.js';
 import { commandError, commandSuccess, HvError, type CommandEnvelope } from './results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { getAppStoreConnectAdapter } from '../domain/services/appstore-ops.service.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
 import { resolveManagedWorkflowContract, workflowFiles, workflowFilesContentHash } from '../domain/services/ci-deploy.service.js';
-import { environmentDeploymentContractHash } from '../domain/services/deployment-contract.service.js';
+import { matchesEnvironmentDeploymentContractHash } from '../domain/services/deployment-contract.service.js';
 import { managedCiReleaseArtifactPrefix, MANAGED_CI_RELEASE_EVIDENCE_VERSION, normalizeCredentialActivation } from '../domain/services/managed-ci-evidence.js';
 import { iosBuildContractFingerprint, IOS_RELEASE_EVIDENCE_VERSION } from '../domain/services/ios-release-evidence.js';
 import { assertCurrentReleaseAttempt, assertSkippedIosReleaseAttempt, assertSameReleaseAttempt, normalizeWorkflowPath } from '../domain/services/ios-release-attempt.js';
@@ -257,7 +258,7 @@ async function historicalSpec(github: GitHubAdapter, owner: string, repo: string
   if (content === null) invalid('The release source has no committed Hypervibe spec.');
   try {
     const raw = JSON.parse(content) as ProjectSpec;
-    const parsed = projectSpecSchema.safeParse(raw);
+    const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(raw).document);
     if (!parsed.success) invalid('The release source spec is invalid.');
     return { raw, spec: parsed.data };
   } catch {
@@ -343,6 +344,9 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
   if (!target?.ios?.release || target.ios.bundleId !== input.appIdentifier) invalid('The target environment does not declare this iOS release.');
   const sourceEnvironment = target.ios.release.promoteFrom ?? input.environment;
   const source = desired.environments[sourceEnvironment];
+  if (target.ios.release.serverEnvironment || source?.ios?.release?.serverEnvironment) {
+    return commandError('UNSUPPORTED', 'Cloud Run server evidence supports TestFlight. App Store review submission requires the existing managed server evidence contract.');
+  }
   const platform = input.platform ?? target.ios.platform;
   if (!source?.ios?.release || source.ios.bundleId !== input.appIdentifier || source.ios.platform !== platform || target.ios.platform !== platform) {
     invalid('Source and target must declare the same app bundle and platform.');
@@ -396,7 +400,7 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
       || server.programFingerprint !== expected.programFingerprint
       || server.target.bindingsFingerprint !== expected.releaseTarget?.bindingsFingerprint
       || canonicalJsonSha256({ scope: server.target.scope, resources }) !== canonicalJsonSha256({ scope: expected.releaseTarget?.scope, resources: expected.releaseTarget?.resources })
-      || server.deploymentContractFingerprint !== environmentDeploymentContractHash(targetHistory.raw, input.environment)
+      || !matchesEnvironmentDeploymentContractHash(server.deploymentContractFingerprint, targetHistory.raw as Record<string, unknown>, input.environment)
       || target.ios.release.services.some((name) => !resources.some((resource) => resource.logicalName === name))) {
     invalid('The target server manifest does not prove the exact reviewed deployment and source contract.');
   }
@@ -414,7 +418,7 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
       if (!original.success || original.data.environment !== sourceEnvironment || original.data.provider !== source.hosting.provider
           || original.data.source.repository !== repository || original.data.source.sha !== mobile.server.sha || originalServer.sha !== mobile.server.sha
           || originalServer.sha256 !== mobile.server.evidenceSha256
-          || original.data.deploymentContractFingerprint !== environmentDeploymentContractHash(sourceHistory.raw, sourceEnvironment)
+          || !matchesEnvironmentDeploymentContractHash(original.data.deploymentContractFingerprint, sourceHistory.raw as Record<string, unknown>, sourceEnvironment)
           || !original.data.target.resources.some((resource) => resource.logicalName === sourceHistory.spec.environments[sourceEnvironment]?.api?.service)) {
         invalid('The original beta server manifest does not match its immutable source and API service.');
       }

@@ -11,7 +11,7 @@ import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import { supportsEdgeMaintenance, supportsEdgeTraffic, supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
 import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 import { observedDomainService, supportsCustomDomainDetach, supportsScopedCustomDomainRead } from '../domain/services/domain-attach-policy.js';
-import { normalizeProviderDnsRecord } from '../domain/services/domain-dns-records.js';
+import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain } from '../domain/services/domain-dns-records.js';
 import { observeEngineDomainIdentity, observeEngineTargetHealth, type EngineDomainIdentity } from '../domain/services/domain-target.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
@@ -152,7 +152,8 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
   const directHost = new URL(route.origin).hostname;
   let sourceHost: string | undefined;
   if (owners.length) {
-    const requirements = status?.dnsRecords?.map(normalizeProviderDnsRecord);
+    const requirements = status?.dnsRecords?.map(record => bindings.provider === 'railway' && record.type === 'TXT' && record.purpose === 'verification'
+      ? normalizeProviderDnsRecordForDomain(record, hostname, dns.zone.zoneName) : normalizeProviderDnsRecord(record));
     const traffic = requirements?.filter(row => row?.name === hostname && row.type === 'CNAME');
     if (traffic?.length !== 1 || !traffic[0] || ![traffic[0].value, directHost].includes(dns.traffic.value)
       || dns.verification.some(record => !requirements?.some(row => row?.type === 'TXT' && row.name === record.name && row.value === record.value))) {

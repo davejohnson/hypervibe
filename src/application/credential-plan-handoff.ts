@@ -6,6 +6,7 @@ import { ProjectSpecRepository } from '../adapters/db/repositories/spec.reposito
 import { planRunDocumentSchema } from '../domain/plan/converge.executor.js';
 import type { DelegatedSecretInputRequirement } from '../domain/services/delegated-secret.service.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { readRepoSpecFile } from '../domain/spec/repo-spec-file.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity, resolveGitHeadCommitSha } from '../lib/git-remote.js';
 
@@ -66,7 +67,7 @@ export function resolveCredentialPlanHandoff(context: CommandContext, input: {
     invalid('The plan belongs to a different environment.');
   }
   const latest = new ProjectSpecRepository().findLatest(run.projectId);
-  const recordedSpec = projectSpecSchema.safeParse(latest?.document);
+  const recordedSpec = projectSpecSchema.safeParse(stripRetiredSpecFields(latest?.document).document);
   const checkoutSpec = readRepoSpecFile(input.root);
   if (!latest || latest.revision !== document.specRevision || !recordedSpec.success
     || !isDeepStrictEqual(recordedSpec.data, input.spec)

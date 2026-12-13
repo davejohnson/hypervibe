@@ -475,200 +475,17 @@ describe('CloudflareAdapter.verify', () => {
   });
 });
 
-describe('CloudflareAdapter.upsertDnsRecord', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it('updates a stale existing record instead of creating a duplicate', async () => {
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const href = String(url);
-      if (href.includes('/dns_records?page=')) {
-        return cfResponse([cfDnsRecord()]);
-      }
-      if (href.includes('/dns_records/record-1') && init?.method === 'PATCH') {
-        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
-        expect(body).toMatchObject({
-          content: 'binlu2a8.up.railway.app',
-          proxied: false,
-        });
-        return cfResponse(cfDnsRecord({
-          content: 'binlu2a8.up.railway.app',
-          modified_on: '2026-07-07T00:01:00.000Z',
-        }));
-      }
-      throw new Error(`unexpected ${init?.method ?? 'GET'} ${href}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const adapter = new CloudflareAdapter();
-    adapter.connect({ apiToken: 'cfut_dns' });
-
-    const result = await adapter.upsertDnsRecord(
-      'zone-1',
-      'staging.hlspropertycare.com',
-      'CNAME',
-      'binlu2a8.up.railway.app',
-      { proxied: false }
-    );
-
-    expect(result.action).toBe('updated');
-    expect(result.record.content).toBe('binlu2a8.up.railway.app');
-    expect(fetchMock.mock.calls.map((call) => (call[1] as RequestInit | undefined)?.method ?? 'GET')).toEqual(['GET', 'PATCH']);
-  });
-
-  it('treats an equivalent existing CNAME as converged without writing', async () => {
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const href = String(url);
-      if (href.includes('/dns_records?page=')) {
-        return cfResponse([cfDnsRecord({
-          name: 'Staging.HLSPropertyCare.com.',
-          content: 'BINLU2A8.UP.RAILWAY.APP.',
-        })]);
-      }
-      throw new Error(`unexpected ${init?.method ?? 'GET'} ${href}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const adapter = new CloudflareAdapter();
-    adapter.connect({ apiToken: 'cfut_dns' });
-
-    const result = await adapter.upsertDnsRecord(
-      'zone-1',
-      'staging.hlspropertycare.com.',
-      'CNAME',
-      'binlu2a8.up.railway.app',
-      { proxied: false }
-    );
-
-    expect(result.action).toBe('updated');
-    expect(result.record.id).toBe('record-1');
-    expect(fetchMock).toHaveBeenCalledOnce();
-  });
-
-  it('recognizes a relative desired name when Cloudflare omits zone_name', async () => {
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const href = String(url);
-      if (href.includes('/dns_records?page=')) {
-        return cfResponse([cfDnsRecord({
-          zone_name: undefined,
-          name: '_railway-verify.apreskeys.com',
-          type: 'TXT',
-          content: 'railway-verify=token',
-        })]);
-      }
-      if (href.endsWith('/zones/zone-1')) {
-        return cfResponse({
-          id: 'zone-1',
-          name: 'apreskeys.com',
-          status: 'active',
-          paused: false,
-          type: 'full',
-          name_servers: [],
-        });
-      }
-      throw new Error(`unexpected ${init?.method ?? 'GET'} ${href}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const adapter = new CloudflareAdapter();
-    adapter.connect({ apiToken: 'cfut_dns' });
-
-    const result = await adapter.upsertDnsRecord(
-      'zone-1',
-      '_railway-verify',
-      'TXT',
-      'railway-verify=token',
-      { proxied: false }
-    );
-
-    expect(result.action).toBe('updated');
-    expect(result.record.id).toBe('record-1');
-    expect(fetchMock.mock.calls.map((call) => (call[1] as RequestInit | undefined)?.method ?? 'GET')).toEqual(['GET', 'GET']);
-  });
-
-  it('recovers when a create races an existing DNS record', async () => {
-    let listCount = 0;
-    const fetchMock = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
-      const href = String(url);
-      if (href.includes('/dns_records?page=')) {
-        listCount += 1;
-        return cfResponse(listCount === 1 ? [] : [cfDnsRecord()]);
-      }
-      if (href.endsWith('/dns_records') && init?.method === 'POST') {
-        return cfResponse(null, {
-          success: false,
-          status: 409,
-          errors: [{ code: 81058, message: 'An identical record already exists.' }],
-        });
-      }
-      if (href.includes('/dns_records/record-1') && init?.method === 'PATCH') {
-        return cfResponse(cfDnsRecord({
-          content: 'binlu2a8.up.railway.app',
-          modified_on: '2026-07-07T00:01:00.000Z',
-        }));
-      }
-      throw new Error(`unexpected ${init?.method ?? 'GET'} ${href}`);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-
-    const adapter = new CloudflareAdapter();
-    adapter.connect({ apiToken: 'cfut_dns' });
-
-    const result = await adapter.upsertDnsRecord(
-      'zone-1',
-      'staging',
-      'CNAME',
-      'binlu2a8.up.railway.app',
-      { proxied: false }
-    );
-
-    expect(result.action).toBe('updated');
-    expect(result.record.content).toBe('binlu2a8.up.railway.app');
-    expect(fetchMock.mock.calls.map((call) => (call[1] as RequestInit | undefined)?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET', 'PATCH']);
-  });
-
-  it('blocks instead of updating an arbitrary duplicate DNS identity', async () => {
-    vi.stubGlobal('fetch', vi.fn(async () => cfResponse([
-      cfDnsRecord({ id: 'record-1' }),
-      cfDnsRecord({ id: 'record-2', content: 'other-target.up.railway.app' }),
-    ])));
-    const adapter = new CloudflareAdapter();
-    adapter.connect({ apiToken: 'cfut_dns' });
-
-    await expect(adapter.upsertDnsRecord(
-      'zone-1',
-      'staging.hlspropertycare.com',
-      'CNAME',
-      'new-target.up.railway.app'
-    )).rejects.toThrow('Multiple Cloudflare CNAME records match');
-  });
-});
-
-describe('CloudflareAdapter.deleteDnsRecord', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
-  });
-
-  it('treats an already-absent record as success and verifies absence', async () => {
-    const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === 'DELETE') {
-        return cfResponse(null, {
-          success: false,
-          status: 404,
-          errors: [{ code: 81044, message: 'DNS record not found.' }],
-        });
-      }
-      return cfResponse([]);
-    });
-    vi.stubGlobal('fetch', fetchMock);
-    const adapter = new CloudflareAdapter();
-    adapter.connect({ apiToken: 'cfut_dns' });
-
-    await expect(adapter.deleteDnsRecord('zone-1', 'missing-record'))
-      .resolves.toEqual({ id: 'missing-record' });
-    expect(fetchMock.mock.calls.map((call) => (call[1] as RequestInit | undefined)?.method ?? 'GET'))
-      .toEqual(['DELETE', 'GET']);
+describe('CloudflareAdapter DNS and Email Routing write boundary', () => {
+  it('exposes no direct DNS record or Email Routing write methods', () => {
+    const adapter = new CloudflareAdapter() as unknown as Record<string, unknown>;
+    for (const method of [
+      'createDnsRecord', 'updateDnsRecord', 'deleteDnsRecord', 'upsertDnsRecord', 'ensureRecords',
+      'createRecord', 'updateRecord', 'deleteRecord', 'upsertRecord',
+      'enableEmailRoutingDns', 'createEmailRoutingAddress', 'deleteEmailRoutingAddress',
+      'createEmailRoutingRule', 'updateEmailRoutingRule', 'deleteEmailRoutingRule', 'updateEmailRoutingCatchAll',
+    ]) {
+      expect(adapter[method]).toBeUndefined();
+    }
   });
 });
 
@@ -698,7 +515,7 @@ describe('CloudflareAdapter Registrar token routing', () => {
         });
       }
       if (href.includes('/dns_records')) {
-        return cfResponse({
+        return cfResponse([{
           id: 'record-1',
           zone_id: 'zone-1',
           zone_name: 'apreskeys.com',
@@ -710,7 +527,7 @@ describe('CloudflareAdapter Registrar token routing', () => {
           ttl: 1,
           created_on: '2026-06-15T00:00:00.000Z',
           modified_on: '2026-06-15T00:00:00.000Z',
-        });
+        }]);
       }
       throw new Error(`unexpected url: ${href}`);
     });
@@ -721,7 +538,7 @@ describe('CloudflareAdapter Registrar token routing', () => {
 
     await adapter.checkRegistrarDomains('account-1', ['apreskeys.com']);
     await adapter.createRegistrarRegistration('account-1', { domainName: 'apreskeys.com', years: 1 });
-    await adapter.createDnsRecord('zone-1', { type: 'CNAME', name: 'apreskeys.com', content: 'target.example.com' });
+    await adapter.listDnsRecords('zone-1');
 
     expect(authorizations).toEqual([
       expect.objectContaining({ authorization: 'Bearer cfut_registrar' }),

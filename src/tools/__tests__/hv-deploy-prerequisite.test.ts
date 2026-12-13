@@ -24,8 +24,8 @@ describe('deployment prerequisite phase reporting', () => {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it.each(['database-checkpoint', 'backup-policy', 'hosting-bindings', 'managed-ci-bindings',
-    'service-volumes', 'backup-program-publication', 'managed-ci-publication', 'managed-ci-credentials', 'api-policy', 'retained-cleanup'] as const)(
+  it.each(['hosting-bindings', 'managed-ci-bindings',
+    'service-volumes', 'managed-ci-publication', 'managed-ci-credentials', 'api-policy', 'retained-cleanup'] as const)(
     'reports successful %s work as pending, with no completed deployment claim', async scope => {
       const ctx = createCommandContext();
       const project = ctx.repos.projects.create({ name: 'prerequisite-app', defaultPlatform: 'railway' });

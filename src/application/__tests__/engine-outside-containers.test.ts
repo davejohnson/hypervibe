@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
 import * as domainPlanning from '../infrastructure-engine-domain.js';
+import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
 import { gcpSecretStore, planGcpTeardown, planInfrastructureEngine, strayStateResources } from '../infrastructure-engine.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -17,6 +18,10 @@ import { launchEnvironment } from '../launch.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
+import { CommandRegistry } from '../commands.js';
+import { createToolContext } from '../context.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { registerHvSecretsTools } from '../../tools/hv-secrets.tools.js';
 vi.mock('../../adapters/providers/gcp/gcp-image-repository.js', async (original) => ({ ...await original<typeof import('../../adapters/providers/gcp/gcp-image-repository.js')>(),
   observeImageRepository: async () => ({ state: 'present' as const }) }));
 
@@ -131,7 +136,7 @@ it('uses the owned native Google secret version when comparing a private runtime
 it('takes a native backup request through the infrastructure planner and checks the previous owner before any relabel', async () => {
   const f = fixture();
   const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
-    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql', automatedBackups: true } },
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql', version: 16, automatedBackups: true } },
   } });
   f.enginePlan.mockImplementation(async ({ configuration, verifyPlannedChanges }) => {
     const address = 'google_sql_database_instance.db';
@@ -334,6 +339,29 @@ describe('outside keys under the engine container boundary', () => {
     expect(f.fetch.mock.calls.every(([, init]) => !init?.method)).toBe(true);
   });
 
+  it('sends the agent straight to a plan, in plain words, when the keys have nowhere to be saved yet', async () => {
+    const f = fixture(); f.setState('absent');
+    f.ctx.repos.projects.update(f.project.id, { gitRemoteUrl: f.project.gitRemoteUrl });
+    new SpecStore().replace(f.project, f.spec);
+    const registry = new CommandRegistry();
+    registerHvSecretsTools(registry, createToolContext());
+    const result = await registry.execute('hv_secrets', { project: f.project.name, env: 'staging', action: 'collect' });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue', message: expect.stringContaining('No decision from the user is needed') }, next: ['hv_plan'],
+      error: { details: { suggestedCall: { command: 'hv_plan', input: { project: f.project.name, env: 'staging', scope: 'infrastructure' } } } } });
+    expect(JSON.stringify(result)).not.toMatch(/secret container|OpenTofu/i);
+    expect(JSON.stringify(result)).toContain('API_KEY');
+  });
+
+  it.each(['unknown', 'foreign'] as const)('still stops for the user when the secret store is %s', async (state) => {
+    const f = fixture(); f.setState(state);
+    f.ctx.repos.projects.update(f.project.id, { gitRemoteUrl: f.project.gitRemoteUrl });
+    new SpecStore().replace(f.project, f.spec);
+    const registry = new CommandRegistry();
+    registerHvSecretsTools(registry, createToolContext());
+    expect(await registry.execute('hv_secrets', { project: f.project.name, env: 'staging', action: 'collect' }))
+      .toMatchObject({ ok: false, agentInstruction: { action: 'stop_and_report' } });
+  });
+
   it('collects only after ownership is verified and rechecks that boundary on observe', async () => {
     const f = fixture(); f.setState('empty');
     const store = await gcpSecretStore(f.ctx, f.project, f.spec, 'staging');
@@ -381,4 +409,39 @@ it.each(['example.com', 'other.org'])('keeps an existing primary DNS owner when 
     [old]: { owner: 'gcp-domain', zone: { zoneName: 'example.com' } }, [next]: { owner: expect.stringMatching(/^gcp-domain-[a-f0-9]+$/), zone: { zoneName } },
   } } });
   expect(f.configurations.at(-1)!.resources['google_cloud_run_domain_mapping.domain_a_example_com']?.name).toBe(old);
+});
+
+it('asks for the Redis version of a cache Google would create, and never for one that exists', async () => {
+  const f = fixture();
+  const cache = (version?: string, region?: string) => projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, cache: { provider: 'memorystore', region, ...(version && { version }) } },
+  } });
+  const reports = (reason: string) => vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(async ({ configuration }) => {
+    f.configurations.push(configuration);
+    return { ok: true, segmentId: 's', planFile: '/not-executed', blockers: [], unmanagedDeletes: [], actions: configuration.resources['google_redis_instance.cache']
+      ? [{ id: 'cache:redis', type: reason.includes('create') ? 'create' as const : 'update' as const, resource: { kind: 'cache', name: 'redis', provider: 'gcp' }, verified: true, reason }] : [] } as never;
+  });
+  vi.spyOn(cloudPrepare, 'isCloudPreparedForCache').mockReturnValue(true);
+  const planned = (version?: string, region?: string) => planInfrastructureEngine(f.ctx, { project: f.project, spec: cache(version, region), specRevision: 1, environmentName: 'staging' });
+  reports('OpenTofu will create google_redis_instance.cache.');
+  const issue = expect.stringMatching(/cache.*europe-west2.*us-central1/i);
+  expect(await planned('8.0', 'europe-west2')).toEqual({ blocked: [issue] });
+  expect(await planned()).toEqual({ blocked: [expect.stringMatching(/^The new cache for staging needs a Redis version, and Hypervibe has no default version\. Agent: do not ask the user to pick\. Find Google's current stable version.*environments\.staging\.cache\.version/)] });
+  expect(await planned('8.0')).not.toHaveProperty('blocked');
+  expect(JSON.stringify(f.configurations.at(-1)!.files)).toContain('"redis_version":"REDIS_8_0"');
+  // An upgrade must not break an unchanged app: a cache that exists without a recorded version plans as before.
+  reports('OpenTofu will update google_redis_instance.cache.');
+  expect(await planned('8.0', 'europe-west2')).toMatchObject({ warnings: expect.arrayContaining([issue]) });
+  expect(await planned()).not.toHaveProperty('blocked');
+  expect(JSON.stringify(f.configurations.at(-1)!.files)).toContain('"redis_version":"REDIS_7_2"');
+});
+
+it('asks for the PostgreSQL version of a new server of its own instead of assuming one', async () => {
+  const f = fixture();
+  const spec = projectSpecSchema.parse({ version: 1, project: f.project.name, environments: {
+    staging: { hosting: { provider: 'cloudrun' }, services: {}, database: { provider: 'cloudsql' } },
+  } });
+  const result = await planInfrastructureEngine(f.ctx, { project: f.project, spec, specRevision: 1, environmentName: 'staging' });
+  expect(result).toEqual({ blocked: [expect.stringMatching(/The new database server for staging needs a PostgreSQL version, and Hypervibe has no default version\. Agent: do not ask the user to pick\. Find Google's current stable version on .*save it as environments\.staging\.database\.version/)] });
+  expect(f.enginePlan).not.toHaveBeenCalled();
 });

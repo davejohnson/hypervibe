@@ -35,6 +35,14 @@ describe('disposable failed release proof', () => {
 
   const failure = (result: unknown, environment = 'fx-example') => ({ ok: false, error: { code: 'PROVIDER_ERROR', details: { environment, results: [result] } } });
   const rejected = { service: 'web', status: 'failed', imageUri: 'example.test/app@sha256:' + 'a'.repeat(64), message: 'The health check failed', health: { status: 503 } };
+  it('accepts Azure’s terminal candidate failure when the previous image is still serving', () => {
+    const result = { ...rejected, message: 'The candidate did not complete rollout. /health returned HTTP 200.', health: { status: 200 },
+      observedServing: { image: 'example.test/app@sha256:' + 'b'.repeat(64) } };
+    expect(() => assertFailedWebRelease(failure(result), 'fx-example', 'azure')).not.toThrow();
+    expect(() => assertFailedWebRelease(failure({ ...result, observedServing: { image: result.imageUri } }), 'fx-example', 'azure')).toThrow();
+    expect(() => assertFailedWebRelease(failure({ ...result, status: 'unknown' }), 'fx-example', 'azure')).toThrow();
+  });
+
   it('requires a terminal web health failure in the selected environment', () => {
     expect(() => assertFailedWebRelease(failure(rejected), 'fx-example')).not.toThrow();
     for (const change of [{ status: 'unknown' }, { service: 'worker' }, { imageUri: undefined }, { health: { status: 403 } }]) {
