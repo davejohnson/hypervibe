@@ -67,7 +67,7 @@ import { commandSuccess, commandError, wrapCommandHandler, HvError, type Command
 import { describeMovedDomainRecord, syncMovedDomainRecord } from '../application/moved-domain-record.js';
 import { planInfrastructureEngine } from '../application/infrastructure-engine.js';
 import { engineBackupStatus } from '../application/engine-backup-status.js';
-import { dailyBucketNames } from '../application/cloud-bucket-backups.js';
+import { dailyBucketBackupGuidance, dailyBucketNames } from '../application/cloud-bucket-backups.js';
 import { hostedDomainAdoptionStatus, planHostedDns, planHostedDomainAdoption } from '../application/dns-hosting.js';
 import { planDomainHandoff, publicEdgeStatus } from '../application/domain-handoff.js';
 import { observeCloudflareWebDomainDrift } from '../application/cloudflare-domain-drift.js';
@@ -1040,10 +1040,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           : { warnings: [] as string[], checks: [] };
         const redirects = scope === 'teardown' ? undefined : redirectReviewStep(plannerParams, domains);
         const review = !pending.length && !waiting.length ? redirects : undefined;
+        const backup = scope !== 'teardown' && selected && dailyBucketBackupGuidance(selected);
         const engineWarnings = [
-          ...(scope !== 'teardown' && selected && dailyBucketNames(selected).length
-            ? [...planned.warnings, 'Review the separate daily file backup job and archive with hv_plan scope="backups" after applying infrastructure. Check the most recent completed copies with hv_status.']
-            : planned.warnings),
+          ...planned.warnings,
+          ...(backup ? [backup] : []),
           ...cloudflareDrift.warnings,
           ...(scope !== 'teardown' && selected?.email.forwarding
             ? ['Review Cloudflare Email Routing with hv_plan scope="email-routing".']

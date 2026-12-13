@@ -273,13 +273,21 @@ database is refused; the copy's own check is its proof. Historical receipts
 record what matched at the time of the copy. Report these limits before
 requesting a maintenance window.
 
-New AWS, Azure and Google Cloud projects use `projectCare` to request native data protection and 15-minute runtime observation for supported resources. Review the regular infrastructure plan for native database backups and monitoring. Review application-bucket archives separately with `hv_plan scope="backups"`. Use `hv_status` to check the latest recovery-point evidence per resource. Report unknown freshness and unsupported isolated restore drills explicitly. When GitHub branch discovery was deferred, connect the repository and retry `hv_spec` with an empty patch.
+On Google Cloud, AWS and Azure, `projectCare` can request native alarms and
+backups. Existing projects opt in. Review alarms and PostgreSQL backups
+(`database.automatedBackups: true`) in the environment's infrastructure plan.
+Check alarms on demand with `hv_status`. They send no notifications. Budget
+emails require a separate `spendWarning`.
 
-For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
-`database.automatedBackups: true` and review the environment's infrastructure
-plan. For uploaded files, set `automatedBackups: true` on each application
-storage entry and review `hv_plan scope="backups"`. The destination settings
-govern ongoing backups. Keep the source archive for earlier recovery points.
+For uploaded files, set `automatedBackups: true` on the buckets the owner
+wants protected. After launch, use `hv_status` in the same environment to check
+the latest database recovery point and the last completed copy for each
+requested bucket. Report unknown freshness. If a file backup is overdue or
+unverified, review the schedule and archive with `hv_plan scope="backups"`
+and get separate approval for changes. A recovery point does not prove a
+successful restore. Scheduled isolated restore drills are unsupported.
+After migration, the destination settings govern ongoing backups.
+Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
