@@ -37,7 +37,7 @@ export class GoogleRecaptcha {
           const result = disabled.safeParse(detail);
           return result.success && [this.project, this.number].some(parent => result.data.metadata.consumer === 'projects/' + parent);
         })) {
-          throw new RecaptchaServiceDisabled(`Google reports that the reCAPTCHA Enterprise API is disabled in ${this.project}. Check that this Google project owns the intended keys. Its API access page is https://console.cloud.google.com/apis/library/recaptchaenterprise.googleapis.com?project=${this.project}. After access is enabled, review the key again.`);
+          throw new RecaptchaServiceDisabled(`The reCAPTCHA API is off in Google project ${this.project}.`);
         }
         throw failed();
       }

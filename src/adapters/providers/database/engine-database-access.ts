@@ -66,7 +66,9 @@ async function resolve(project: Project, environment: Environment, connected: Na
   const response = await azureRest(tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${database.serverId}?api-version=2024-08-01`);
   const properties = object(response.body.properties);
   if (response.status !== 200 || value(response.body, 'id').toLowerCase() !== database.serverId.toLowerCase() || properties.fullyQualifiedDomainName !== database.host) throw new Error('The exact accepted Azure database server could not be verified.');
-  return { provider: 'azure', database, tokens, state: typeof properties.state === 'string' ? properties.state : 'unknown', publicAccess: properties.network && object(properties.network).publicNetworkAccess } as const;
+  return { provider: 'azure', database, tokens, state: typeof properties.state === 'string' ? properties.state : 'unknown',
+    location: value(response.body, 'location').toLowerCase(), geo: object(properties.backup).geoRedundantBackup,
+    publicAccess: properties.network && object(properties.network).publicNetworkAccess } as const;
 }
 
 /** Server observation never claims SQL authentication, database existence or running-workload credential alignment. */
@@ -82,7 +84,10 @@ export async function observeNativeEngineDatabase(project: Project, environment:
         latestAt = await latestAzurePostgresBackup(target.tokens, target.database.serverId).catch(() => undefined);
       }
     }
+    const region = target.provider === 'aws' ? target.database.region : target.location;
     return { provider: target.provider, state: 'present', serverStatus: target.state, database: target.database.name,
+      ...(options?.residency && { serverRegion: /^[a-z][a-z0-9-]{1,40}$/.test(region) ? region : 'unknown',
+        ...(target.provider === 'azure' && { geoRedundantBackup: target.geo === 'Enabled' || target.geo === 'Disabled' ? target.geo : 'unknown' }) }),
       ...(latestAt && { serverRecoveryPointAt: latestAt }),
       externalId: target.provider === 'aws' ? target.database.clusterArn : target.database.serverId, databasePresence: 'unchecked', authentication: 'unchecked' };
   } catch (error) { return { state: 'unknown', authentication: 'unchecked', reason: RejectedCloudCredential.reason(error, 'The accepted database identity or its scoped provider observation could not be verified.') }; }

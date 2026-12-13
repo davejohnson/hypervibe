@@ -200,30 +200,6 @@
       "observedAt": "2026-11-17T12:00:00.000Z",
       "services": [],
       "inSync": false,
-      "backupCoverage": {
-        "policy": {
-          "mode": "disabled",
-          "source": "default",
-          "reason": "No backup policy is requested; existing provider schedules are unchanged.",
-          "resources": []
-        },
-        "resources": [],
-        "complete": true,
-        "backupObserved": "not-applicable",
-        "restoreTested": "not-applicable"
-      },
-      "backupHealth": {
-        "observedAt": "2026-11-17T12:00:00.000Z",
-        "resources": []
-      },
-      "backupReadiness": {
-        "ready": true,
-        "policyReady": true,
-        "recoveryPointReady": true,
-        "restoreReady": true,
-        "resources": [],
-        "gaps": []
-      },
       "restartRequired": false,
       "runtimeConfiguration": {
         "status": "current"
@@ -330,7 +306,7 @@
     },
     "agentInstruction": {
       "action": "stop_and_report",
-      "message": "Stop here. Summarize what worked and what failed, include the actionable error details, and ask the user before retrying or trying an alternate approach."
+      "message": "Explain what blocked the request and what you recommend in a sentence or two. You can read more state. Get the user’s agreement before retrying or changing course. Do not bypass Hypervibe with provider CLIs or APIs."
     },
     "hint": "Synthetic planned provider for interface compatibility. Ready lifecycle providers: railway. You may still connect the provider and use hv_inspect for read-only forensics."
   }

@@ -67,7 +67,7 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
     ...(input.workers ?? []).map(w => ({ ...w, type: 'azurerm_container_app', metric: 'Replicas' })),
     ...(input.jobs ?? []).map(w => ({ ...w, type: 'azurerm_container_app_job', metric: 'Executions' })),
   ];
-  for (const name of new Set([...workloads.map(w => w.logicalName), ...(input.previousObserverServices ?? [])])) {
+  for (const name of new Set(workloads.map(w => w.logicalName))) {
     const address = 'azurerm_monitor_metric_alert.runtime_' + azureKey(name);
     resources[address] = { kind: 'service', name: name + ' workload metric alert', actionId: 'monitor:metric:' + name, billable: true, requiresConfirm: true,
       costAttributes: ['criteria', 'frequency', 'window_size', 'scopes'] };
@@ -76,7 +76,7 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
     resources['azurerm_monitor_metric_alert.storage_availability'] = { kind: 'service', name: 'Blob storage account availability alert',
       actionId: 'monitor:storage-availability', billable: true, requiresConfirm: true, costAttributes: alertCost };
   }
-  const dashboardProject = input.monitoring?.project ?? input.observation?.repository;
+  const dashboardProject = input.monitoring?.project;
   const postgres = input.monitoring?.postgresServerId;
   if (!dashboardProject || !(workloads.length || input.storage?.length || postgres)) return;
   const tags = { 'managed-by': 'hypervibe', 'hv-environment': input.environmentId.toLowerCase() };
@@ -124,7 +124,7 @@ export function addAzureMonitoring(input: AzureEngineInput, files: EngineConfigu
   };
   files['runtime-monitoring.tf.json'] = { resource };
   // The error alert reads the environment's own log workspace. It does not need the scheduled observer.
-  const workspace = input.observation?.workspaceResourceId ?? input.monitoring?.workspaceResourceId;
+  const workspace = input.monitoring?.workspaceResourceId;
   if (!workspace || !workloads.length) return;
   // Seen live on 2026-12-01: on a first launch the shared app environment does not exist yet, and a plan that reads it fails.
   if (input.monitoring?.logsEnvironmentPending) return;

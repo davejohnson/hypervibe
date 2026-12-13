@@ -1,7 +1,7 @@
 import type { Environment } from '../entities/environment.entity.js';
 import type { Project } from '../entities/project.entity.js';
 import type { PlanAction } from '../plan/plan.types.js';
-import type { CodeHostIdentityPort, CiOperationsPort, RepositoryConfigurationPort } from '../ports/devops.port.js';
+import type { CodeHostIdentityPort, CiOperationsPort } from '../ports/devops.port.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import type { CiRollbackFailure, CiRollbackResult } from '../services/ci-rollback.service.js';
 
@@ -69,8 +69,6 @@ export interface CiProviderRegistration {
   connectionProvider: string;
   compatibleCodeProviders: readonly string[];
   create(credentials: unknown, onCredentialRejected?: () => boolean): CiOperationsPort;
-  /** Optional repository configuration facet; does not grant deployment-secret authority. */
-  repositoryConfiguration?: (credentials: unknown, onCredentialRejected?: () => boolean) => RepositoryConfigurationPort;
   lifecycle: CiLifecyclePort;
   /** Redeploys an exact previously verified release through this provider. */
   rollback(params: {

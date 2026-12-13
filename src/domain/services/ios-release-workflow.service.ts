@@ -16,6 +16,7 @@ import {
 
 // Bump for intentional migrations of the generated iOS release contract.
 export const IOS_RELEASE_WORKFLOW_RENDERER_REVISION = 10;
+export const CLOUD_RUN_IOS_RELEASE_RENDERER_REVISION = 11;
 
 export const IOS_RELEASE_REQUIRED_SECRETS = [
   'APP_STORE_CONNECT_KEY_ID',
@@ -46,6 +47,7 @@ const matchSigningStepTemplateUrl = new URL(
   '../../../templates/ios/match-signing-step.yml',
   import.meta.url
 );
+const cloudRunEvidenceUrl = new URL('../../../templates/ios/cloud-run-release-evidence.cjs', import.meta.url);
 const infoPlistValidationTemplateUrl = new URL('../../../templates/ios/validate-info-plist.py', import.meta.url);
 
 function projectRuntimeSetup(target: BranchDeployTarget): string {
@@ -102,10 +104,12 @@ export function buildIosReleaseWorkflow(params: {
   if (!release || release.promoteFrom) return null;
 
   const releaseTarget = params.target.releaseTarget;
-  if (!releaseTarget || !/^[0-9a-f]{64}$/.test(params.target.programFingerprint ?? '')) {
+  const cloudRun = params.target.cloudRunIosRelease;
+  if (!cloudRun && (!releaseTarget || !/^[0-9a-f]{64}$/.test(params.target.programFingerprint ?? ''))) {
     throw new Error(`iOS release for ${params.target.environmentName} requires exact managed server release bindings.`);
   }
-  const boundServices = new Set(releaseTarget.resources.map((resource) => resource.logicalName));
+  const boundServices = new Set(cloudRun?.resources.map(resource => resource.service)
+    ?? releaseTarget!.resources.map(resource => resource.logicalName));
   if (release.services.some((service) => !boundServices.has(service))) {
     throw new Error(`iOS release for ${params.target.environmentName} targets an unbound server service.`);
   }
@@ -114,10 +118,11 @@ export function buildIosReleaseWorkflow(params: {
   const credentialsEnvironment = iosBuildCredentialsEnvironment(params.ios, environmentName);
   const safeEnvironment = environmentName.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
   const workflowPath = iosReleaseWorkflowPath(environmentName);
+  const serverWorkflowName = cloudRun ? 'Hypervibe release (' + cloudRun.environment + ')' : 'Deploy ' + params.providerName + ' (' + environmentName + ')';
   const automaticTrigger = release.trigger === 'after-server-deploy'
     ? [
       '  workflow_run:',
-      '    workflows: [' + JSON.stringify('Deploy ' + params.providerName + ' (' + environmentName + ')') + ']',
+      '    workflows: [' + JSON.stringify(serverWorkflowName) + ']',
       '    types: [completed]',
       '',
     ].join('\n')
@@ -135,6 +140,7 @@ export function buildIosReleaseWorkflow(params: {
 
   const content = renderTemplate(readFileSync(workflowTemplateUrl, 'utf8'), {
     ENVIRONMENT: environmentName,
+    SERVER_ENVIRONMENT: cloudRun?.environment ?? environmentName,
     BUILD_ENVIRONMENT: credentialsEnvironment.toLowerCase() === environmentName.toLowerCase()
       ? environmentName
       : JSON.stringify({ name: credentialsEnvironment, deployment: false }),
@@ -150,8 +156,15 @@ export function buildIosReleaseWorkflow(params: {
     IOS_CONCURRENCY_GROUP: 'hypervibe-ios-' + createHash('sha256').update(params.ios.bundleId).digest('hex').slice(0, 20),
     ENVIRONMENT_JSON: JSON.stringify(environmentName),
     SAFE_ENVIRONMENT: safeEnvironment,
-    SERVER_EVIDENCE_VERSION: String(MANAGED_CI_RELEASE_EVIDENCE_VERSION),
-    EXPECTED_SERVER_RELEASE_JSON: JSON.stringify(JSON.stringify({
+    CLOUD_RUN_EVIDENCE_ENV: cloudRun ? '\n      HYPERVIBE_CLOUD_RUN_EVIDENCE_RUNTIME: ' + JSON.stringify(readFileSync(cloudRunEvidenceUrl).toString('base64')) : '',
+    SERVER_EVIDENCE_FILENAME: cloudRun ? 'hypervibe-release.json' : 'hypervibe-server-release.json',
+    SERVER_EVIDENCE_VERSION: String(cloudRun ? 1 : MANAGED_CI_RELEASE_EVIDENCE_VERSION),
+    EXPECTED_SERVER_RELEASE_JSON: JSON.stringify(JSON.stringify(cloudRun ? {
+      ...cloudRun,
+      artifactName: 'hypervibe-release-' + cloudRun.environment,
+      workflowPath: '.github/workflows/hypervibe-release-' + cloudRun.environment + '.yml',
+      workflowRef: 'refs/heads/' + cloudRun.branch,
+    } : {
       artifactPrefix: managedCiReleaseArtifactPrefix(environmentName),
       provider: params.provider,
       programFingerprint: params.target.programFingerprint,

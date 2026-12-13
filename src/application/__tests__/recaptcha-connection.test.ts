@@ -100,7 +100,8 @@ describe('first-time Google key access on an app hosted by another provider', ()
     }] } }, { status: 403 }));
     const result = await f.add();
     expect(result.ok).toBe(false);
-    expect(result.error?.message).toContain('recaptchaenterprise.googleapis.com?project=captcha-source');
+    expect(result.error?.message).toContain('hv_connections action="prepare" provider="google-recaptcha"');
+    expect(result.error?.message).toContain('scope="sample/app#gcp:captcha-source"');
     expect(JSON.stringify(result)).not.toContain(privateKey);
     expect(await resolveRecaptchaConnection(f.ctx, f.project, projectId)).toHaveProperty('blocked');
   });

@@ -8,6 +8,7 @@ import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { wroteReleaseWorkflow } from '../domain/spec/release-workflow-record.js';
 import { repoBindingsFileSchema } from '../domain/spec/repo-bindings.schema.js';
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { taskDefinitionIdentity } from '../adapters/providers/aws/aws-task-identity.js';
 import { AZURE_IMAGE_REPOSITORY } from '../adapters/providers/azure/azure-release.client.js';
 import { isEngineCiReceiptProducer } from './engine-ci-workflow.js';
@@ -41,7 +42,7 @@ function matchesCloudRunWorkloads(config: ReleaseWorkflowInput, workflow: string
 /** Derive the producing workflow and exact workload/registry identities from its own commit. */
 async function releaseContract(input: { rawSpec: unknown; bindings: unknown; workflow: string; repository: string; branch: string; name: string; sha: string; wasWritten: () => Promise<boolean> }) {
   const { repository, branch, name } = input;
-  const spec = projectSpecSchema.parse(input.rawSpec);
+  const spec = projectSpecSchema.parse(stripRetiredSpecFields(input.rawSpec).document);
   const env = spec.environments[name];
   if (!env || engineCiIntent(spec, name)?.repository !== repository || (env.deploy?.branch ?? 'main') !== branch)
     throw new Error('The source spec points to a different release target.');

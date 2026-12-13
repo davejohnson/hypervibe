@@ -145,7 +145,7 @@ function historicalSetupReport(scope: Scope, value: PlanReport): PlanReport {
     planId:value.planId, project:value.project, scope:'Google Cloud project setup', target:scope.gcpProjectId,
     cloudTarget:{provider:'gcp',projectId:scope.gcpProjectId}, approval:'whole-plan',
     createdAt:typeof value.createdAt === 'string' ? value.createdAt : undefined,
-    setupPurpose:value.setupPurpose, bucketCopy:value.bucketCopy, warnings:value.warnings, blocked:value.blocked, ciReleaseAccess:value.ciReleaseAccess, runtimeObservationAccess:value.runtimeObservationAccess,
+    setupPurpose:value.setupPurpose, bucketCopy:value.bucketCopy, warnings:value.warnings, blocked:value.blocked, bootstrapCapabilityAccess:value.bootstrapCapabilityAccess, ciReleaseAccess:value.ciReleaseAccess, runtimeObservationAccess:value.runtimeObservationAccess,
     billingAccount:typeof value.billingAccount === 'string' && /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/.test(value.billingAccount) ? value.billingAccount : undefined,
     bootstrapConnection:typeof connection.scope === 'string' && typeof connection.deploymentAccount === 'string'
       ? {scope:connection.scope,deploymentAccount:connection.deploymentAccount} : undefined,
@@ -234,6 +234,7 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
         item.status = 'Awaiting approval';
         item.approval = {digest:item.originalDigest!};
       } else item.details.push('This saved setup has no confirmed execution outcome in the local journal.');
+      if (report.bootstrapCapabilityAccess) item.details.push(...report.bootstrapCapabilityAccess);
       if (report.runtimeObservationAccess) item.details.push(...report.runtimeObservationAccess);
       if (report.ciReleaseAccess) item.details.push(...report.ciReleaseAccess);
       if (item.approval && saved && undisclosedCiRelease(saved,scope.gcpProjectId)) {
@@ -261,14 +262,14 @@ export function gcpReviewPlans(root: string, history: ReviewHistory, wanted?: st
   if (wanted && !/^(probe|setup)-/.test(wanted)) return [];
   const result: NativeReviewArtifact[] = [];
   const engine = path.join(root,'engine');
-  for (const gcp of subdirectories(engine,/^gcp$/)) {
+  for (const gcp of subdirectories(engine,/^(gcp|google-recaptcha)$/)) {
     for (const project of subdirectories(gcp,/^[a-z0-9_-]{1,128}$/i)) {
       for (const target of subdirectories(project,/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/)) {
         const shared = path.join(target,'project-shared');
         const directory = path.join(shared,'plans');
         if (!fs.lstatSync(shared,{throwIfNoEntry:false})?.isDirectory() || !fs.lstatSync(directory,{throwIfNoEntry:false})?.isDirectory()) continue;
         const scope = {projectId:path.basename(project),gcpProjectId:path.basename(target)};
-        if (!wanted || wanted.startsWith('probe-')) {
+        if (path.basename(gcp) === 'gcp' && (!wanted || wanted.startsWith('probe-'))) {
           // A broken journal cannot authorize a check. Other projects and setup reports remain readable.
           try { result.push(...probeReviews(directory,scope,wanted)); } catch { /* No verifiable probe rows. */ }
         }

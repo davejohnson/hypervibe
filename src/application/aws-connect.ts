@@ -1,4 +1,6 @@
+import { setupRegion } from '../domain/services/scaling-availability.service.js';
 import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
+import { federatedAwsOutboundAudiences } from '../domain/services/workload-identity-federation.js';
 import type { EngineConnectStep } from './cloud-engines.js';
 import { AwsEngineCredentialsSchema, type AwsEngineCredentials } from '../adapters/providers/aws/aws-engine.adapter.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
@@ -9,6 +11,7 @@ import { ConnectionRepository } from '../adapters/db/repositories/connection.rep
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { type Connection, normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import type { OrgPolicyPreflightReport } from '../domain/ports/org-policy.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -19,22 +22,10 @@ import { ACCOUNT_DEPLOY_ROLE, AwsSetupReviewError, applyAwsSetup, awsAccessCurre
 import { awsEngineAuthentication } from '../adapters/providers/aws/tofu/aws-engine.backend.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 
-/** Closest AWS region to the app's other environments; us-east-1 otherwise (newest services launch there first). */
-export function chooseAwsRegion(spec?: ProjectSpec): string {
-  const regions = Object.values(spec?.environments ?? {}).map((environment) => (environment as { hosting?: { region?: string } }).hosting?.region ?? '');
-  const near: Array<[RegExp, string]> = [
-    [/^(europe-west[0-9]*|eu-west-)/, 'eu-west-1'], [/^(europe-north|europe-central|eu-central|eu-north)/, 'eu-central-1'],
-    [/^(asia-northeast1|ap-northeast-1)/, 'ap-northeast-1'], [/^(asia-southeast|ap-southeast-1)/, 'ap-southeast-1'], [/^(australia|ap-southeast-2)/, 'ap-southeast-2'],
-    [/^(us-west|northamerica-northeast2)/, 'us-west-2'],
-  ];
-  for (const region of regions) for (const [pattern, aws] of near) if (pattern.test(region)) return aws;
-  return 'us-east-1';
-}
-
 export type AwsConnectResult =
   | { status: 'waiting'; url: string; message: string }
   | { status: 'failed'; message: string }
-  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; message: string }
+  | { status: 'needs_approval'; setupPreviewId: string; accountId: string; region: string; signedInAs: string; changes: Array<Pick<AwsSetupChange, 'id' | 'change' | 'state'>>; orgPolicyPreflight?: OrgPolicyPreflightReport; message: string }
   | { status: 'connected'; accountId: string; region: string; roleArn: string; message: string };
 
 function accessDisplay(project: Project, session: AwsSignInSession, plan: AwsSetupPlan, visible: AwsSetupChange[]) {
@@ -101,18 +92,22 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   const access = installed && savedCredentials(installed);
   const regions = installed && !access ? [...new Set(boundAwsTargets(scope, params.project.id).map(target => target.region))] : [];
   const boundRegion = regions.length === 1 ? AwsEngineCredentialsSchema.shape.region.safeParse(regions[0]).data : undefined;
-  const region = access?.region ?? boundRegion ?? chooseAwsRegion(params.spec);
+  const region = access?.region ?? boundRegion ?? setupRegion('aws', params.spec);
+  if (typeof region !== 'string') return { status: 'failed', message: region.blocked };
+  if (!AwsEngineCredentialsSchema.shape.region.safeParse(region).success) return { status: 'failed', message: 'Choose a valid AWS region in hosting.region.' };
   // Access is per account: a new project reuses it without signing in, unless it needs an update.
-  const runtimeObservation = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.runtimeObservation && Object.keys(env.services).length > 0);
   const spendWarnings = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && env.spendWarning);
   const customDomains = Object.values(params.spec?.environments ?? {}).some(env => env.hosting.provider === 'aws' && environmentDomains(env).length > 0);
-  const reused = await reuseAccountAccess(params.project, repo, runtimeObservation, spendWarnings, customDomains);
+  const outboundWebIdentity = Boolean(params.spec && Object.entries(params.spec.environments)
+    .some(([name, env]) => env.hosting.provider === 'aws' && Boolean(federatedAwsOutboundAudiences(params.spec!, name))));
+  const reused = await reuseAccountAccess(params.project, repo, false, spendWarnings, customDomains, outboundWebIdentity);
   if (reused) return reused;
   const planFor = async (session: AwsSignInSession): Promise<ConnectionPlan> => {
     const saved = savedAccountKeys(scope, session, params.project.id);
     const plan = await planAwsSetup(session, { project: params.project.name, region, savedKeys: saved.keys,
       ...(saved.unreadable && { recoverUnreadableConnection: true }),
-      ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }), ...(runtimeObservation && { runtimeObservation }),
+      ...(spendWarnings && { spendWarnings }), ...(customDomains && { customDomains }),
+      ...(params.spec && { spec: params.spec }),
       ...(repo && { repository: repo }) });
     if (!saved.unreadable) return plan;
     plan.changes.push({ id: 'recover-local-connection', state: 'update',
@@ -131,14 +126,21 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
       const display = accessDisplay(params.project, session, plan, visible);
       const reviewId = browserAccessPreview('aws', display);
       return {
-        // The person knows their app, not AWS region codes: the app leads, the region is a small aside.
         titleHtml: `Set up Hypervibe for ${escapeHtml(display.project)}`,
         leadHtml: `Hypervibe creates its own limited access in ${escapeHtml(display.target)} and stops using this sign-in. Setup costs nothing. ${escapeHtml(display.note)} `
-          + `<span class="muted small nowrap" title="The AWS region (a group of data centers) where Hypervibe runs this app. Hypervibe picked it; there is nothing to choose.">Region: ${escapeHtml(display.region)}</span>`,
-        items: display.changes.map((change) => escapeHtml(change.change)),
+          + `<span class="muted small nowrap" title="The default AWS region for environments without their own region.">Default region: ${escapeHtml(display.region)}</span>`,
+        items: [
+          ...(plan.orgPolicyPreflight?.findings ?? []).map((f) => escapeHtml(`Pre-flight warning (${f.policy}): ${f.summary} ${f.remediation}`)),
+          ...display.changes.map((change) => escapeHtml(change.change)),
+        ],
         approveLabel: pending.length ? `Approve and set up (${pending.length} change${pending.length === 1 ? '' : 's'})` : 'Confirm and save access',
         apply: async () => {
-          finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan, repo));
+          try {
+            finished = await runReviewedAccess('browser', reviewId, () => finishSetup(params.project, session, plan, repo));
+          } catch (error) {
+            const message = redactExactValues(error instanceof Error ? error.message : 'AWS setup failed.', [session.secretAccessKey, session.sessionToken].filter(Boolean));
+            finished = { status: 'failed', message };
+          }
           return { ok: finished.status === 'connected', message: finished.message };
         },
       };
@@ -146,13 +148,19 @@ async function connectAccount(params: AwsConnectParams): Promise<AwsConnectResul
   });
   if (signedIn.status !== 'signed_in') return signedIn;
   if (finished) return finished;
+  if (signedIn.applied && !signedIn.applied.ok) {
+    return { status: 'failed', message: redactExactValues(signedIn.applied.message, [signedIn.session.secretAccessKey, signedIn.session.sessionToken].filter(Boolean)) };
+  }
   const plan = await planFor(signedIn.session);
   const display = accessDisplay(params.project, signedIn.session, plan, plan.changes);
-  const approval = reviewChatSetup(params.project, 'aws', plan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
+  // Exclude advisory pre-flight state from the approval fingerprint so transient API/order shifts never block confirmation.
+  const { orgPolicyPreflight: _preflight, ...approvalPlan } = plan;
+  const approval = reviewChatSetup(params.project, 'aws', approvalPlan, display, params.approveAccountId === plan.accountId ? params.setupPreviewId : undefined);
   if (approval.approved) return runReviewedAccess('chat', approval.setupPreviewId, () => finishSetup(params.project, signedIn.session, plan, repo));
   return {
     status: 'needs_approval', setupPreviewId: approval.setupPreviewId, accountId: display.accountId, region: display.region, signedInAs: display.signedInAs,
     changes: display.changes,
+    ...(plan.orgPolicyPreflight ? { orgPolicyPreflight: plan.orgPolicyPreflight } : {}),
     message: (params.approveAccountId ? 'Please review the current setup before approving it. ' : '') + `Signed in to ${display.target}. Approve these ${plan.changes.filter((change) => change.state !== 'ok').length} changes to set up Hypervibe's access (they cost nothing). ${display.note}`,
   };
 }
@@ -167,7 +175,7 @@ export function awsConnectionScope(project: Pick<Project, 'name'>, repo?: string
  * change. Only when exactly one AWS account is connected (otherwise the person
  * picks by signing in to it) and its access is current for this Hypervibe.
  */
-async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false, customDomains = false): Promise<AwsConnectResult | undefined> {
+async function reuseAccountAccess(project: Project, repo?: string, runtimeObservation = false, spendWarnings = false, customDomains = false, outboundWebIdentity = false): Promise<AwsConnectResult | undefined> {
   const repository = new ConnectionRepository();
   const saved = repository.findAllByProvider('aws').filter(entry => entry.status === 'verified').flatMap(connection => {
     const credentials = savedCredentials(connection);
@@ -185,7 +193,7 @@ async function reuseAccountAccess(project: Project, repo?: string, runtimeObserv
   const credentials: AwsEngineCredentials = { ...base, roleArn: `arn:aws:iam::${accountId}:role/hypervibe/${ACCOUNT_DEPLOY_ROLE}` };
   let auth;
   try { auth = await awsEngineAuthentication(credentials); } catch { return undefined; }
-  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings, customDomains);
+  const access = await awsAccessCurrent({ accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! }, accountId, runtimeObservation, spendWarnings, customDomains, outboundWebIdentity);
   if (access !== 'current') return undefined;
   // Save this project's access, and move any project still on a per-project role.
   const targets = [...new Set([scope ?? '', ...saved.filter((entry) => entry.credentials.roleArn !== credentials.roleArn).map((entry) => entry.connection.scope ?? '')])];

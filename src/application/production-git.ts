@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
-import { projectSpecSchema } from '../domain/spec/spec.schema.js';
+import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { ProductionSource } from '../lib/production-source.js';
 import { HvError } from './results.js';
 
@@ -45,13 +46,28 @@ export async function readPublishedSetup(root: string) {
   }
   let document: unknown;
   try { document = JSON.parse(config.out); } catch { /* report a missing or unreadable published setup below */ }
-  const parsed = projectSpecSchema.safeParse(document);
+  const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(document).document);
   if (!parsed.success) throw new HvError('VALIDATION', 'Hypervibe could not read the published project setup. Check .hypervibe/spec.json on the default branch.');
   return { defaultCommit, defaultBranch, spec: parsed.data };
 }
 
+export async function readSpecAtCommit(root: string, commit: string): Promise<ProjectSpec | undefined> {
+  const config = await git(root, ['show', `${commit}:.hypervibe/spec.json`]);
+  if (!config.ok) return undefined;
+  let document: unknown;
+  try { document = JSON.parse(config.out); } catch { return undefined; }
+  const parsed = projectSpecSchema.safeParse(stripRetiredSpecFields(document).document);
+  return parsed.success ? parsed.data : undefined;
+}
+
 export async function verifyProductionCheckout(root: string, project: string, environment: string, reviewed?: ProductionSource,
-  { published, localReleaseExport }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localReleaseExport?: (commit: string) => boolean } = {}): Promise<ProductionSource> {
+  { published, localBindingExport, ownWrites, teardownTarget, moveHint }: { published?: Awaited<ReturnType<typeof readPublishedSetup>>; localBindingExport?: (commit: string) => boolean;
+    /** Files this command, or the command that started it, wrote itself after the checkout was found published and clean. Workflows are never among them. */
+    ownWrites?: (admitted: { repository: string; commit: string }) => { bindings?: boolean; spec?: boolean };
+    /** For teardown, unpublished edits limited to other environments may wait for one combined cleanup PR if the target itself matches origin. */
+    teardownTarget?: { specUnchanged: (commit: string) => boolean | Promise<boolean>; bindingsUnchanged: (commit: string) => boolean };
+    /** Say how a move continues, when the only unpublished file is the one a move writes. */
+    moveHint?: boolean } = {}): Promise<ProductionSource> {
   const { spec, defaultBranch, defaultCommit } = published ?? await readPublishedSetup(root);
   const repository = repositoryIdentity(detectGitRemoteUrl(root));
   if (!repository || !defaultCommit || !defaultBranch || spec?.project !== project || !spec.environments[environment]) {
@@ -77,8 +93,25 @@ export async function verifyProductionCheckout(root: string, project: string, en
     throw new HvError('VALIDATION', 'Production changed since this plan was reviewed. Preview it again before applying.');
   }
   const changes = await git(root, ['status', '--porcelain', '--untracked-files=all', '--', '.hypervibe/spec.json', '.hypervibe/bindings.json', '.github/workflows']);
-  if (!changes.ok || changes.out && !(changes.out === 'M .hypervibe/bindings.json' && localReleaseExport?.(commit))) {
-    throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.`);
+  const own = changes.ok && changes.out ? ownWrites?.({ repository, commit }) : undefined;
+  const written = (line: string) => (own?.bindings && line.trim() === 'M .hypervibe/bindings.json') || (own?.spec && line.trim() === 'M .hypervibe/spec.json');
+  let targetUnchanged = false;
+  if (changes.ok && changes.out && teardownTarget && !/[/\\]|\.\./.test(environment)) {
+    const provider = spec.environments[environment].hosting.provider;
+    const slug = environment.toLowerCase().replace(/[^a-z0-9-]+/g, '-');
+    const [specStatus, bindingsStatus, workflowStatus] = await Promise.all([
+      git(root, ['status', '--porcelain', '--untracked-files=all', '--', '.hypervibe/spec.json']),
+      git(root, ['status', '--porcelain', '--untracked-files=all', '--', '.hypervibe/bindings.json']),
+      git(root, ['status', '--porcelain', '--untracked-files=all', '--', `.github/workflows/hypervibe-release-${environment}.yml`, `.github/workflows/deploy-${provider}-${slug}.yml`]),
+    ]);
+    targetUnchanged = specStatus.ok && bindingsStatus.ok && workflowStatus.ok && !workflowStatus.out
+      && (!specStatus.out || await teardownTarget.specUnchanged(commit))
+      && (!bindingsStatus.out || teardownTarget.bindingsUnchanged(commit));
+  }
+  if (!changes.ok || changes.out && !targetUnchanged && !(changes.out === 'M .hypervibe/bindings.json' && localBindingExport?.(commit)) && !changes.out.split('\n').every(written)) {
+    const move = moveHint && changes.ok && changes.out.trim() === 'M .hypervibe/bindings.json'
+      ? ' If a move between environments wrote these records, continue it with hv_migrate and the same planId instead: it accepts the records it wrote itself.' : '';
+    throw new HvError('VALIDATION', `Publish the changed project setup, bindings or workflows on ${branch} before using them for production.${move}`);
   }
   return { repository, environment, branch, commit };
 }

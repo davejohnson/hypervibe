@@ -78,30 +78,6 @@ reconstructed official REST/API responses through the real serialized clients
 and shared commands in ordinary CI. They are documentation-based semantic
 checks, not pinned-schema certification or live provider evidence.
 
-The [repository-variable contract](github/repository-variables/README.md) pins
-GitHub's numeric repository identity and Actions variable endpoints. The named
-CI-provider comparison covers GitHub Actions, the only registered CI provider.
-Normal acceptance exercises complete bounded inventory, serialized create/update
-acknowledgements, exact stale checks, explicit zero-write adoption, durable
-uncertain-outcome reconciliation, inspection and value-free command responses.
-These offline checks establish neither live permissions nor workflow execution.
-
-The [fresh database bootstrap review](../../docs/database-initialization-bootstrap.md)
-and `database-initialization-bootstrap-provider-matrix.json` cover all registered
-hosting and PostgreSQL providers. Only the Railway/Railway private task pair is
-implemented. Normal tests include the registry roster, pinned GraphQL inspection
-and task transport, executable shell wrapper, durable retry and exact cleanup
-boundaries, plus disposable PostgreSQL authentication and migration programs.
-Configuration, SQL authentication, command exit, cleanup and application operation
-remain separate evidence; these tests do not establish live provider readiness.
-
-The [database password rotation contract](../../docs/database-password-rotation.md)
-describes the registered PostgreSQL credential operations. Normal `npm test` checks port
-coverage, native REST and AWS Query serialization, PostgreSQL wire authentication,
-generated-password recovery and Railway's pinned issuer/alias behavior. Password
-updates, fresh authentication, runtime activation and application health remain
-separate evidence. These offline checks do not claim a live credential rotation.
-
 The [database provisioning review](../../docs/database-provisioning-evidence.md)
 and `database-provisioning-provider-matrix.json` cover every registered database
 provider, including hosting-backed databases. The normal acceptance test checks
@@ -111,25 +87,6 @@ Railway's separate pinned GraphQL/public-template fixtures establish database
 template configuration and volume requirements; RDS retains its existing
 SDK-command lifecycle coverage. These checks do not certify live persistence,
 backup points or restore success.
-
-The same named matrix reviews explicit fresh initialization of an exact existing
-database before adapter implementation. Railway implements the reviewed operation
-with offline contracts; all seven managed-database adapters are unsupported. This is not
-a generic database reset contract. Completion must distinguish attached storage,
-exact deployment, SQL/application readiness and future backup evidence. Registry
-conformance checks actual adapter admission against the reviewed matrix and
-executes shared planning/apply with each unsupported concrete adapter, requiring
-zero provider mutations and unchanged local bindings. Pinned source contracts are
-under `railway/database-initialization`; synthetic transport outcomes and local
-lifecycle checks do not establish a successful live initialization.
-
-Railway initialization also pins a sanitized observation of a volume-attachment
-activation replacing the explicitly acknowledged deployment. Its opaque patch,
-manifest and raw snapshot fields have narrow reconstructed transport coverage;
-the official SDL alone does not validate those nested semantics. Completion keeps
-the original acknowledgment alongside a separately verified activation/operation,
-with shared receipt, retry, bootstrap and seed-generation checks. No SQL or live
-durability claim follows from these fixtures.
 
 `src/application/__tests__/seed-registry-scope.api-contract.test.ts` exercises
 database seed dispatch through real encrypted connection selection and Railway
@@ -159,27 +116,6 @@ actual capability declarations, unsupported planning and emitted rollback recipe
 capabilities. Shared source/point tests check representation; they do not claim
 unimplemented adapters or live recovery. Existing provider transport and lifecycle
 tests remain the executable API boundary for implemented operations.
-
-`daily-backup-provider-matrix.json` records official-source design evidence for
-all eight database, seven hosting/mount and four object-storage providers.
-`daily-backup-provider-contracts.test.ts` checks that roster and the complete
-implemented policy ports against registry flags. Unsupported rows are explicit
-Hypervibe implementation gaps; the matrix does not certify live backup coverage
-or replace the implemented adapters' transport-contract tests. See
-[daily backup defaults](../../docs/default-backup-policy.md).
-
-`managed-recovery-provider-matrix.json` separately reviews the seven hosting
-adapters' private helper execution and all four storage adapters' retained-copy
-transports. Its roster test checks the private helper capability flags and exact
-lockfile SDK versions/integrities. S3/Railway and Azure tests execute their real
-SDK serialization with injected HTTP transports; GCS tests inspect JSON API
-conditions and the raw HTTPS media path, including compressed stored bytes.
-These are documentation-based wire assertions, not checked-in provider schemas
-or live API certification. They cover conditional reads, create-only writes,
-exact conditional deletion, pagination/revision metadata and streamed content.
-Railway's general S3 compatibility claim leaves individual conditional-header
-semantics to isolated live acceptance. Object streaming support does not imply
-that a private database worker can receive every provider's native credentials.
 
 Shared recovery tests exercise completion-last SHA256 readback, isolated restore,
 bounded streaming, joint database/file references, controller cleanup markers

@@ -1,5 +1,3 @@
-import { getSecretStore } from '../../../adapters/secrets/secret-store.js';
-import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
 import { describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { execFileSync } from 'node:child_process';
@@ -548,46 +546,46 @@ describe('repo bindings delegated metadata', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
-});
 
-describe('service instance intent export merge', () => {
-  const intent = { version:1, provider:'railway', target:{projectId:'p',environmentId:'target',sourceEnvironmentId:'source',serviceId:'web'},
-    sourceEnvironmentLocalId:'source-local',sourceBindingSha256:'a'.repeat(64),nativeFingerprint:'b'.repeat(64) };
-  it('never suppresses a same-shaped new recovery using historical evidence alone', () => {
-    const marker={provider:'railway',operation:'create',resourceName:'web',providerScope:{projectId:'p',environmentId:'target'},state:'unresolved'};
-    const digest=canonicalJsonSha256(marker);
-    const history=[{id:'history',digest,recordEncrypted:getSecretStore().encryptObject({marker,target:intent.target,serviceName:'web',disposition:'unresolved-not-retried'})}];
-    expect(mergeRepoPlatformBindings({serviceInstanceCreateHistory:history},{serviceCreateRecovery:{web:marker}}).serviceCreateRecovery).toEqual({web:marker});
-    expect(mergeRepoPlatformBindings({serviceInstanceCreateHistory:history,serviceCreateRecovery:{web:marker},
-      serviceInstanceCreates:{web:{...intent,priorCreateRecoverySha256:digest}}},{serviceCreateRecovery:{web:marker}}).serviceCreateRecovery).toEqual({web:marker});
-  });
-  it('rejects an approval introduced by an untrusted repository even when intent identity matches',()=>{
-    const approval={archiveId:'original',activeMarkerSha256:'d'.repeat(64),planId:'plan',actionId:'service:web',intentSha256:'e'.repeat(64)};
-    expect(()=>mergeRepoPlatformBindings({serviceInstanceCreates:{web:intent}},
-      {serviceInstanceCreates:{web:{...intent,recoveryApproval:approval}}})).toThrow(/cannot introduce or change/);
-    expect(()=>mergeRepoPlatformBindings({},
-      {serviceInstanceCreates:{web:{...intent,recoveryApproval:approval}}})).toThrow(/cannot introduce or change/);
-  });
-  it('requires independent private proof even when local and incoming approval fields match',()=>{
-    const approved={...intent,completed:true,recoveryApproval:{archiveId:'original',activeMarkerSha256:'d'.repeat(64),planId:'plan',actionId:'service:web',intentSha256:'e'.repeat(64)}};
-    expect(()=>mergeRepoPlatformBindings({serviceInstanceCreates:{web:approved},services:{web:{serviceId:'web'}}},
-      {serviceInstanceCreates:{web:approved}})).toThrow(/approval could not be verified/);
-  });
-  it('preserves acknowledged progress when a repository still has the pre-dispatch intent', () => {
-    expect(mergeRepoPlatformBindings({serviceInstanceCreates:{web:{...intent,workflowId:'workflow'}}},
-      {serviceInstanceCreates:{web:intent}}).serviceInstanceCreates).toEqual({web:{...intent,workflowId:'workflow'}});
-  });
-  it('accepts an acknowledged export of the exact same pending attempt', () => {
-    expect(mergeRepoPlatformBindings({serviceInstanceCreates:{web:intent}},
-      {serviceInstanceCreates:{web:{...intent,workflowId:'workflow'}}}).serviceInstanceCreates).toEqual({web:{...intent,workflowId:'workflow'}});
-  });
-  it.each([
-    {...intent,workflowId:'different'},
-    {...intent,workflowId:'workflow',target:{...intent.target,serviceId:'other'}},
-    {...intent,workflowId:'workflow',nativeFingerprint:'c'.repeat(64)},
-    {...intent,workflowId:'workflow',completed:true},
-  ])('rejects conflicting identity or untrusted completion: %j', incoming => {
-    expect(()=>mergeRepoPlatformBindings({serviceInstanceCreates:{web:{...intent,workflowId:'workflow'}}},
-      {serviceInstanceCreates:{web:incoming}})).toThrow(/Conflicting service instance recovery/);
+  it('keeps retired local-only binding keys omitted from public bindings and preserved across repo merges', () => {
+    const exported = {
+      provider: 'cloudrun',
+      projectId: 'hv-app-012345',
+      engine: { kind: 'opentofu', domains: ['staging.example.com'] },
+    };
+    const localWithRetiredKeys = {
+      ...exported,
+      testInboundEmail: { state: 'submitted' },
+      testInboundRetirement: { state: 'done' },
+      'dnsEngine_test-inbound-email': { version: 1, domain: 'checks.staging.example.com' },
+      engine: {
+        ...exported.engine,
+        hostMoveWake: { phase: 'resumed', workers: [] },
+      },
+    };
+
+    const merged = mergeRepoPlatformBindings(localWithRetiredKeys, exported);
+    expect(merged).toEqual(localWithRetiredKeys);
+
+    const root = mkdtempSync(path.join(os.tmpdir(), 'hypervibe-retired-bindings-'));
+    mkdirSync(path.join(root, '.git'));
+    const oldDisable = process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+    const now = new Date('2026-12-11T00:00:00.000Z');
+    const project: Project = { id: 'p-retired', name: 'retired-bindings-app', defaultPlatform: 'cloudrun', policies: {}, createdAt: now, updatedAt: now };
+    const environment: Environment = { id: 'e-retired', projectId: project.id, name: 'gcp', platformBindings: localWithRetiredKeys, createdAt: now, updatedAt: now };
+    mkdirSync(path.join(root, '.hypervibe'), { recursive: true });
+    writeFileSync(path.join(root, '.hypervibe', 'spec.json'), JSON.stringify({
+      version: 1, project: project.name, environments: {},
+    }));
+    try {
+      process.env.HYPERVIBE_DISABLE_REPO_SPEC = '0';
+      const file = writeRepoBindingsForEnvironment(project, environment, root)!;
+      const persisted = JSON.parse(readFileSync(file, 'utf8'));
+      expect(persisted.environments.gcp.platformBindings).toEqual(exported);
+    } finally {
+      if (oldDisable === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC;
+      else process.env.HYPERVIBE_DISABLE_REPO_SPEC = oldDisable;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

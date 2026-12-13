@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { EngineConfiguration } from '../../../../domain/ports/infrastructure-engine.port.js';
-import type { RuntimeObserverBinding } from '../../../../domain/spec/runtime-observation.js';
+import type { MonitoredGcpService } from '../../../../domain/spec/runtime-observation.js';
 
 export interface GcpMetricTarget {
   kind: 'database' | 'cache' | 'queue' | 'storage';
@@ -11,7 +11,7 @@ export interface GcpMetricTarget {
   tenantDatabase?: string;
 }
 
-type DashboardScope = Pick<Extract<RuntimeObserverBinding, { provider: 'gcp' }>, 'repository' | 'environmentName' | 'services'> & { gcp: { projectId: string } };
+type DashboardScope = { repository: string; environmentName: string; services: Record<string, MonitoredGcpService>; gcp: { projectId: string } };
 
 /** Project-owner-reviewed charts and alert policies for one environment’s applied resource identities. */
 export function buildGcpObservationDashboard(binding: DashboardScope, key: string, targets: GcpMetricTarget[] = []): EngineConfiguration {
@@ -24,7 +24,7 @@ export function buildGcpObservationDashboard(binding: DashboardScope, key: strin
   const resources: EngineConfiguration['resources'] = {};
   for (const [name, service] of Object.entries(binding.services).sort(([a], [b]) => a.localeCompare(b))) {
     const job = service.workloadKind === 'cron';
-    const worker = service.workloadKind === 'worker';
+    const worker = service.workloadKind === 'worker' && !service.serviceId.includes('/services/');
     const type = job ? 'cloud_run_job' : worker ? 'cloud_run_worker_pool' : 'cloud_run_revision';
     const label = job ? 'job_name' : worker ? 'worker_pool_name' : 'service_name';
     const nativeName = service.serviceId.split('/').at(-1)!;

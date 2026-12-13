@@ -1,7 +1,8 @@
 import { invalidGoogleSignature } from '../errors/rejected-cloud-credential.js';
+import { isImpersonationDeniedError, parseImpersonationCredential } from './gcp-impersonation.js';
 import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
-import { buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
+import { buildGcpAddonContribution, buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
@@ -10,6 +11,7 @@ import {
   GcpBootstrapClient,
   GcpBootstrapKeyCleanupRequiredError,
   type GcpBillingAccount,
+  type GcpBootstrapOrganization,
   type GcpBootstrapProject,
   type GcpProjectBillingInfo,
   type GcpServiceAccount,
@@ -26,6 +28,14 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import type { Project } from '../entities/project.entity.js';
 import { providerRegistry } from '../registry/provider.registry.js';
+import type { OrgPolicyPreflightReport } from '../ports/org-policy.port.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
+import { SpecStore } from '../spec/spec.store.js';
+import {
+  declaredGcpBootstrapAddons,
+  gcpBootstrapCapabilitySummaryLines,
+  type GcpBootstrapAddon,
+} from './cloud-prepare.js';
 import {
   getDefaultAdminAccessToken,
   isMissingDefaultCredentialsError,
@@ -64,7 +74,11 @@ export type GcpBootstrapClientPort = Pick<GcpBootstrapClient,
   | 'createServiceAccountKey'
   | 'getServiceAccountKey'
   | 'deleteServiceAccountKey'
->;
+> & {
+  listActiveOrganizations?: GcpBootstrapClient['listActiveOrganizations'];
+  getAuthenticatedUserEmail?: GcpBootstrapClient['getAuthenticatedUserEmail'];
+  probeOrgPolicies?: GcpBootstrapClient['probeOrgPolicies'];
+};
 
 export interface GcpBootstrapProviderVerification {
   success: boolean;
@@ -106,6 +120,7 @@ export interface GcpBootstrapResult extends Record<string, unknown> {
   partialProgress?: GcpBootstrapProgress;
   requiresPlanId?: true;
   confirmCall?: Record<string, string | boolean> & { confirm: true; gcpSetupPlanId: string };
+  orgPolicyPreflight?: OrgPolicyPreflightReport;
   projectRecovery?: {
     projectId: string;
     projectNumber: string;
@@ -127,11 +142,14 @@ interface ServiceAccountCredential {
 interface ReusableCredential {
   json: string;
   provider: BootstrapProvider;
+  authMode: 'key' | 'impersonation';
 }
 
 interface BootstrapObservation {
   project: GcpBootstrapProject | null;
   billingAccounts: GcpBillingAccount[];
+  organizations: GcpBootstrapOrganization[];
+  operatorEmail: string | null;
   billing: GcpProjectBillingInfo | null;
   iamServiceState: GcpServiceState | null;
   serviceAccount: GcpServiceAccount | null | undefined;
@@ -167,12 +185,16 @@ export async function runGcpBootstrap(
     environment?: string;
     environmentProjectId?: string;
     gcpProjectDisplayName?: string;
+    gcpOrganizationId?: string;
     scope?: string;
     billingAccountName?: string;
     recoverProjectState?: string;
     gcpSetupPlanId?: string;
     requireBrowserApproval?: boolean;
     region?: string;
+    spec?: ProjectSpec;
+    preflightEnvironment?: string;
+    addons?: readonly GcpBootstrapAddon[];
     confirm?: boolean;
   },
   dependencyOverrides: Partial<GcpBootstrapDependencies> = {}
@@ -265,21 +287,77 @@ export async function runGcpBootstrap(
     adcLoaded = true;
     sensitiveValues.add(accessToken);
     client = dependencies.createClient(accessToken);
+    let preloadedProject: GcpBootstrapProject | null | undefined;
     if (params.gcpProjectDisplayName !== undefined) {
-      if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
-      return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
-        retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+      if (!params.billingAccountName) {
+        if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
+        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+          retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+      }
+      preloadedProject = await client.getProject(projectId.value);
+      if (preloadedProject !== null) {
+        if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
+        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+          retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
+      }
     }
     const observation = await observeBootstrapTarget(
       client,
       scope,
       projectId.value,
       serviceAccountEmail,
-      runtimeServiceAccountEmail
+      runtimeServiceAccountEmail,
+      preloadedProject
     );
 
-    const displayName = observation.project ? observation.project.displayName : defaultProjectDisplayName(params.project.name, projectId.value);
+    const displayName = observation.project
+      ? observation.project.displayName
+      : (params.gcpProjectDisplayName ?? defaultProjectDisplayName(params.project.name, projectId.value));
     if (displayName) target.displayName = displayName;
+
+    const parent = resolveBootstrapParent(observation, params.gcpOrganizationId, Boolean(params.billingAccountName));
+    if (parent.organization) target.organization = parent.organization;
+    const useKeylessImpersonation = Boolean(observation.operatorEmail)
+      && observation.reusableCredential?.authMode !== 'key';
+
+    // Only bundle spec-declared add-ons on brand-new project bootstrap so reconnects and
+    // billing/state recoveries never alter previously approved contributions.
+    const isInitialBootstrap = !observation.project && !params.recoverProjectState;
+    const loadSpecForPreflight = (): ProjectSpec | undefined => {
+      if (params.spec) return params.spec;
+      if (isInitialBootstrap) return new SpecStore().getForInspection(params.project)?.spec;
+      try {
+        return new SpecStore().getForInspection(params.project)?.spec;
+      } catch {
+        // Existing-project billing previews must not fail on an unrecorded checkout spec edit.
+        return undefined;
+      }
+    };
+    const inspectedSpec = loadSpecForPreflight();
+    const resolvedAddons: readonly GcpBootstrapAddon[] = !isInitialBootstrap
+      ? []
+      : params.addons ?? declaredGcpBootstrapAddons(
+          inspectedSpec,
+          params.environment ?? params.preflightEnvironment,
+          params.environmentProjectId
+        );
+    const capabilityBreakdown = gcpBootstrapCapabilitySummaryLines(projectId.value, resolvedAddons, { useKeylessImpersonation });
+    const rawOrgPreflight = mode === 'preview' && typeof client.probeOrgPolicies === 'function'
+      ? await client.probeOrgPolicies({
+          ...(parent.orgId ? { orgId: parent.orgId } : {}),
+          ...(parent.orgId || observation.project ? { projectId: projectId.value } : {}),
+          projectExists: Boolean(observation.project),
+          operatorEmail: observation.operatorEmail,
+          ...(inspectedSpec ? { spec: inspectedSpec } : {}),
+          ...(params.environment ?? params.preflightEnvironment ? { environmentName: params.environment ?? params.preflightEnvironment } : {}),
+          ...(params.region ? { region: params.region } : {}),
+          useKeylessImpersonation,
+        })
+      : undefined;
+    const orgPolicyPreflight = rawOrgPreflight
+      && (rawOrgPreflight.checked.length > 0 || rawOrgPreflight.findings.length > 0 || rawOrgPreflight.mitigations.length > 0 || rawOrgPreflight.unchecked.length > 0)
+      ? rawOrgPreflight
+      : undefined;
 
     let infrastructure: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
     if (params.billingAccountName) {
@@ -297,7 +375,15 @@ export async function runGcpBootstrap(
       }
       const configuration = buildGcpBootstrapConfiguration({ projectId: projectId.value, displayName,
         billingAccountName: params.billingAccountName.trim(), deployServiceAccountEmail: serviceAccountEmail,
-        runtimeServiceAccountEmail, region: params.region });
+        runtimeServiceAccountEmail, region: params.region,
+        ...(parent.orgId ? { orgId: parent.orgId } : {}),
+        ...(parent.folderId ? { folderId: parent.folderId } : {}),
+        ...(useKeylessImpersonation && observation.operatorEmail ? { operatorMember: `user:${observation.operatorEmail}` } : {}) });
+      const extraContributions = resolvedAddons.map((addon) => buildGcpAddonContribution(addon, {
+        projectId: projectId.value,
+        deployServiceAccountEmail: serviceAccountEmail,
+        runtimeServiceAccountEmail,
+      }));
       const projectNumber = observation.project?.name.match(/^projects\/([1-9][0-9]*)$/)?.[1];
       const observedProject = projectNumber && observation.project?.state === 'ACTIVE'
         && observation.billing?.name === `projects/${projectId.value}/billingInfo`
@@ -313,12 +399,15 @@ export async function runGcpBootstrap(
         auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: accessToken, GOOGLE_PROJECT: projectId.value }, redact: [accessToken] },
         ...(params.environmentProjectId ? { authenticationScope: scope } : {}),
         bootstrapConnection: { scope, deploymentAccount: serviceAccountEmail }, reviewAfterVerification: true,
+        ...(capabilityBreakdown.length > 0 ? { bootstrapCapabilityAccess: capabilityBreakdown } : {}),
         ...(params.requireBrowserApproval && { requireBrowserApproval: true }),
         ...(observedUnlinkedProject ? { observedUnlinkedProject } : {}),
         ...(observedLinkedProject ? { observedLinkedProject } : {}),
         ...(params.recoverProjectState ? { recoverProjectState: params.recoverProjectState } : {}),
         ...(params.gcpSetupPlanId ? { gcpSetupPlanId: params.gcpSetupPlanId } : {}),
-        contribution: { id: 'bootstrap', configuration }, confirm: mode === 'confirm' });
+        contribution: { id: 'bootstrap', configuration },
+        ...(extraContributions.length > 0 ? { extraContributions } : {}),
+        confirm: mode === 'confirm' });
       setupReview = infrastructure;
       if (!infrastructure.success) {
         const recovery = infrastructure.projectRecovery;
@@ -356,7 +445,11 @@ export async function runGcpBootstrap(
             name,
             ...(displayName ? { displayName } : {}),
           })),
-        plannedSteps: plannedBootstrapSteps(observation),
+        ...(observation.organizations.length > 0 ? { activeOrganizations: observation.organizations } : {}),
+        ...(parent.needsOrganizationSelection ? { needsOrganizationSelection: true } : {}),
+        plannedSteps: plannedBootstrapSteps(observation, useKeylessImpersonation, resolvedAddons),
+        ...(capabilityBreakdown.length > 0 ? { capabilityBreakdown, bundledAddons: resolvedAddons.map((addon) => addon.id) } : {}),
+        ...(orgPolicyPreflight ? { orgPolicyPreflight } : {}),
         ...(confirmCall ? { requiresPlanId: true, confirmCall } : {}),
         ...(infrastructure ? { planId: infrastructure.planId, htmlPath: infrastructure.htmlPath, actions: infrastructure.actions } : { needsBillingSelection: true }),
         requiresConfirmation: true,
@@ -389,6 +482,9 @@ export async function runGcpBootstrap(
     if (!verifiedProject || !serviceAccount || !runtimeServiceAccount) throw new Error('Google project setup identities could not be verified after OpenTofu apply.');
     assertActiveProject(verifiedProject, projectId.value);
     if (verifiedProject.displayName !== displayName) throw new Error('Google did not verify the planned project display name after apply. Preview the current project before continuing.');
+    if (!observation.project && parent.orgId && verifiedProject.parent !== `organizations/${parent.orgId}`) {
+      throw new Error('Google did not verify the planned project organization after apply. Preview the current project before continuing.');
+    }
     assertActiveServiceAccount(serviceAccount, projectId.value, serviceAccountEmail);
     assertActiveServiceAccount(runtimeServiceAccount, projectId.value, runtimeServiceAccountEmail);
     if (verifiedBilling?.billingAccountName !== billingAccountName || !verifiedBilling.billingEnabled) throw new Error('Google project billing did not converge after OpenTofu apply.');
@@ -397,19 +493,34 @@ export async function runGcpBootstrap(
     progress.iamService = observation.iamServiceState === 'ENABLED' ? 'already-enabled' : 'enabled';
     progress.serviceAccount = observation.serviceAccount ? 'reused' : 'created';
     progress.runtimeServiceAccount = observation.runtimeServiceAccount ? 'reused' : 'created';
-    await dependencies.verifyPreparation(params.project, accessToken, projectId.value, serviceAccountEmail, runtimeServiceAccountEmail, params.region, params.environmentProjectId);
+    if (resolvedAddons.length > 0) {
+      await dependencies.verifyPreparation(params.project, accessToken, projectId.value, serviceAccountEmail, runtimeServiceAccountEmail, params.region, params.environmentProjectId, resolvedAddons);
+    } else {
+      await dependencies.verifyPreparation(params.project, accessToken, projectId.value, serviceAccountEmail, runtimeServiceAccountEmail, params.region, params.environmentProjectId);
+    }
     progress.cloudPreparation = 'succeeded';
 
     let credentialJson: string;
     if (observation.reusableCredential) {
       credentialJson = observation.reusableCredential.json;
-      addCredentialSensitiveValues(
-        credentialJson,
-        projectId.value,
-        serviceAccountEmail,
-        sensitiveValues
-      );
+      if (observation.reusableCredential.authMode === 'key') {
+        addCredentialSensitiveValues(
+          credentialJson,
+          projectId.value,
+          serviceAccountEmail,
+          sensitiveValues
+        );
+      }
       progress.credential = 'reused';
+    } else if (useKeylessImpersonation) {
+      credentialJson = JSON.stringify({
+        type: 'service_account',
+        project_id: projectId.value,
+        client_email: serviceAccountEmail,
+        auth_mode: 'impersonation',
+        service_account_unique_id: serviceAccount.uniqueId,
+      });
+      progress.credential = 'created';
     } else {
       const createdKey = await client.createServiceAccountKey(
         projectId.value,
@@ -447,9 +558,14 @@ export async function runGcpBootstrap(
     };
     const verifiedCredentials = {} as Record<BootstrapProvider, Record<string, unknown>>;
     let propagationRetries = 0;
+    const shouldRetryPropagation = (verification: GcpBootstrapProviderVerification) =>
+      verification.success === false && (
+        (Boolean(createdKeyName) && verification.error === invalidGoogleSignature)
+        || (useKeylessImpersonation && !observation.reusableCredential && isImpersonationDeniedError(verification.error))
+      );
     for (const provider of BOOTSTRAP_PROVIDERS) {
       let verification = await dependencies.verifyProvider(provider, rawCredentials[provider]);
-      while (createdKeyName && verification.success === false && verification.error === invalidGoogleSignature) {
+      while (shouldRetryPropagation(verification)) {
         const delay = NEW_KEY_VERIFICATION_DELAYS_MS[propagationRetries++];
         if (delay === undefined) break;
         await dependencies.sleep(delay);
@@ -484,7 +600,9 @@ export async function runGcpBootstrap(
       authenticationSource: 'application-default',
       credentialSource: observation.reusableCredential
         ? `existing-${observation.reusableCredential.provider}`
-        : 'new-service-account-key',
+        : useKeylessImpersonation
+          ? 'service-account-impersonation'
+          : 'new-service-account-key',
       partialProgress: progress,
     });
 
@@ -577,7 +695,7 @@ export async function runGcpBootstrap(
 function bootstrapPreviewRetry(
   projectName: string,
   gcpProjectId: string,
-  selection: { environment?: string; scope?: string; region?: string; gcpProjectDisplayName?: string }
+  selection: { environment?: string; scope?: string; region?: string; gcpProjectDisplayName?: string; gcpOrganizationId?: string }
 ): {
   retryCall: Record<string, string>;
   retryCommand: string;
@@ -588,6 +706,7 @@ function bootstrapPreviewRetry(
     ...(selection.scope ? { scope: selection.scope } : {}),
     ...(selection.region ? { region: selection.region } : {}),
     ...(selection.gcpProjectDisplayName && { gcpProjectDisplayName: selection.gcpProjectDisplayName }),
+    ...(selection.gcpOrganizationId && { gcpOrganizationId: selection.gcpOrganizationId }),
     provider: 'cloudrun',
     action: 'bootstrap',
     gcpProjectId,
@@ -639,16 +758,21 @@ async function observeBootstrapTarget(
   scope: string,
   projectId: string,
   serviceAccountEmail: string,
-  runtimeServiceAccountEmail: string
+  runtimeServiceAccountEmail: string,
+  preloadedProject?: GcpBootstrapProject | null
 ): Promise<BootstrapObservation> {
-  const [project, billingAccounts] = await Promise.all([
-    client.getProject(projectId),
+  const [project, billingAccounts, operatorEmail] = await Promise.all([
+    preloadedProject !== undefined ? Promise.resolve(preloadedProject) : client.getProject(projectId),
     client.listOpenBillingAccounts(),
+    client.getAuthenticatedUserEmail ? client.getAuthenticatedUserEmail() : Promise.resolve(null),
   ]);
   if (project === null) {
+    const organizations = client.listActiveOrganizations ? await client.listActiveOrganizations() : [];
     return {
       project: null,
       billingAccounts,
+      organizations,
+      operatorEmail,
       billing: null,
       iamServiceState: null,
       serviceAccount: null,
@@ -687,34 +811,91 @@ async function observeBootstrapTarget(
   return {
     project,
     billingAccounts,
+    organizations: [],
+    operatorEmail,
     billing,
     iamServiceState,
     serviceAccount,
     runtimeServiceAccount,
     reusableCredential: serviceAccount
-      ? await findReusableCredential(client, scope, projectId, serviceAccountEmail)
+      ? await findReusableCredential(client, scope, projectId, serviceAccountEmail, serviceAccount.uniqueId)
       : null,
   };
+}
+
+function resolveBootstrapParent(
+  observation: BootstrapObservation,
+  requestedOrgId: string | undefined,
+  requireSelection: boolean
+): { orgId?: string; folderId?: string; organization?: GcpBootstrapOrganization; needsOrganizationSelection?: true } {
+  if (observation.project !== null) {
+    const parent = observation.project.parent;
+    const orgMatch = parent?.match(/^organizations\/([1-9][0-9]*)$/);
+    if (orgMatch) return { orgId: orgMatch[1] };
+    const folderMatch = parent?.match(/^folders\/([1-9][0-9]*)$/);
+    if (folderMatch) return { folderId: folderMatch[1] };
+    return {};
+  }
+  const active = observation.organizations;
+  if (requestedOrgId !== undefined) {
+    const normalized = requestedOrgId.trim().replace(/^organizations\//, '');
+    if (!/^[1-9][0-9]*$/.test(normalized)) {
+      throw new Error('gcpOrganizationId must be a numeric Google Cloud organization ID (or organizations/<id>).');
+    }
+    const matched = active.find((org) => org.orgId === normalized);
+    if (!matched) {
+      throw new Error('The selected gcpOrganizationId is not an active organization visible to Application Default Credentials.');
+    }
+    return { orgId: matched.orgId, organization: matched };
+  }
+  if (active.length === 1) {
+    return { orgId: active[0]!.orgId, organization: active[0]! };
+  }
+  if (active.length > 1) {
+    if (requireSelection) {
+      const list = active.map((org) => org.displayName ? `${org.name} (${org.displayName})` : org.name).join(', ');
+      throw new Error(`Multiple active Google Cloud organizations are visible (${list}). Pass gcpOrganizationId to select which organization should own the new project.`);
+    }
+    return { needsOrganizationSelection: true };
+  }
+  return {};
 }
 
 async function findReusableCredential(
   client: GcpBootstrapClientPort,
   scope: string,
   projectId: string,
-  serviceAccountEmail: string
+  serviceAccountEmail: string,
+  serviceAccountUniqueId?: string
 ): Promise<ReusableCredential | null> {
   for (const provider of BOOTSTRAP_PROVIDERS) {
     const connection = connectionRepo.findByProviderAndScope(provider, scope);
     if (connection?.status !== 'verified') continue;
 
-    let credential: ServiceAccountCredential;
     let json: string;
+    let parsed: unknown;
     try {
       const stored = getSecretStore().decryptObject<Record<string, unknown>>(
         connection.credentialsEncrypted
       );
       if (stored.projectId !== projectId || typeof stored.credentials !== 'string') continue;
       json = stored.credentials;
+      parsed = JSON.parse(json);
+    } catch {
+      continue;
+    }
+    const impersonation = parseImpersonationCredential(parsed);
+    if (impersonation) {
+      if (impersonation.project_id === projectId
+        && impersonation.client_email === serviceAccountEmail
+        && serviceAccountUniqueId !== undefined
+        && impersonation.service_account_unique_id === serviceAccountUniqueId) {
+        return { json, provider, authMode: 'impersonation' };
+      }
+      continue;
+    }
+    let credential: ServiceAccountCredential;
+    try {
       credential = parseExactCredential(json, projectId, serviceAccountEmail);
     } catch {
       // A corrupt or differently scoped identity is not reusable. Confirmed
@@ -723,7 +904,7 @@ async function findReusableCredential(
     }
     const keyName = `projects/${projectId}/serviceAccounts/${serviceAccountEmail}`
       + `/keys/${credential.private_key_id}`;
-    if (await client.getServiceAccountKey(keyName) !== null) return { json, provider };
+    if (await client.getServiceAccountKey(keyName) !== null) return { json, provider, authMode: 'key' };
   }
   return null;
 }
@@ -959,7 +1140,7 @@ function bootstrapTarget(
   projectId: string,
   serviceAccountEmail: string,
   runtimeServiceAccountEmail: string
-): Record<string, string> {
+): Record<string, unknown> {
   return {
     projectId,
     accountId: GCP_BOOTSTRAP_ACCOUNT_ID,
@@ -992,7 +1173,11 @@ function safeObservation(observation: BootstrapObservation): Record<string, unkn
   };
 }
 
-function plannedBootstrapSteps(observation: BootstrapObservation): string[] {
+function plannedBootstrapSteps(
+  observation: BootstrapObservation,
+  useKeylessImpersonation = false,
+  addons: readonly GcpBootstrapAddon[] = []
+): string[] {
   const enableIamBeforeBilling = observation.project !== null
     && observation.iamServiceState !== 'ENABLED';
   return [
@@ -1006,8 +1191,11 @@ function plannedBootstrapSteps(observation: BootstrapObservation): string[] {
     ...(observation.runtimeServiceAccount === undefined
       ? ['ensure-runtime-service-account']
       : observation.runtimeServiceAccount === null ? ['create-runtime-service-account'] : []),
-    ...(observation.reusableCredential === null ? ['create-repository-credential'] : []),
+    ...(observation.reusableCredential === null
+      ? [useKeylessImpersonation ? 'configure-keyless-impersonation' : 'create-repository-credential']
+      : []),
     'prepare-cloud-run-and-cloud-sql-access',
+    ...addons.map((addon) => `prepare-addon-${addon.id}`),
     'verify-both-provider-connections',
     'store-both-repository-connections',
   ];

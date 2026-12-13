@@ -193,6 +193,23 @@ describe('Railway shared Service source boundaries', () => {
     expect(state.errors).toEqual([]);
   });
 
+  it('accepts a connect to the source a shared instance already has, without a global write', async () => {
+    const state = await fixture({ triggers: [trigger(), trigger(securityId)], instanceRepo: 'owner/sequence' });
+    const receipt = await state.adapter.connectServiceToRepo({ serviceId, ...scope, repo: 'owner/sequence', branch: 'security' });
+    expect(receipt).toMatchObject({ success: true, data: { repo: 'owner/sequence', branch: 'security' } });
+    expect(state.mutations).toEqual([]);
+    expect(state.errors).toEqual([]);
+  });
+
+  it.each([
+    ['another branch', { repo: 'owner/sequence', branch: 'main' }],
+    ['another repository', { repo: 'owner/another', branch: 'security' }],
+  ] as const)('still blocks a connect of a shared instance to %s', async (_label, wanted) => {
+    const state = await fixture({ triggers: [trigger(), trigger(securityId)], instanceRepo: 'owner/sequence' });
+    expect((await state.adapter.connectServiceToRepo({ serviceId, ...scope, ...wanted })).success).toBe(false);
+    expect(state.mutations).toEqual([]);
+  });
+
   it.each(['connect', 'disconnect'] as const)('allows global %s only for the exact sole instance', async action => {
     const state = await fixture({ siblings: false, triggers: [], projectEnvironments: [securityId] });
     const receipt = action === 'connect'

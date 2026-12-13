@@ -47,6 +47,21 @@ describe('direct Google HTTPS evidence', () => {
     expect(target?.records).toEqual([{ ...mapping.dnsRecords[0], name: target!.host }]);
   });
 
+  it('accepts only the reviewed public CNAME and its complete address set', async () => {
+    const host = 'www.example.test', target = 'origin.example.test';
+    const cname = { name: host, type: 5, data: target + '.' };
+    const ipv4 = { name: target, type: 1, data: '192.0.2.1' };
+    const required = [{ name: target, key: 'traffic', type: 'A' as const, values: [ipv4.data], ttl: 300 }];
+    const query = vi.spyOn(PublicDnsClient.prototype, 'query').mockImplementation(async (_host, type) => ({
+      status: 'known', code: 0, authenticated: false, answers: type === 1 ? [cname, ipv4] : [cname],
+    }));
+    try {
+      expect(await directAddresses(host, required, target)).toEqual([ipv4.data]);
+      cname.data = 'unrelated.example.test.';
+      expect(await directAddresses(host, required, target)).toEqual([]);
+    } finally { query.mockRestore(); }
+  });
+
   it('accepts equivalent IPv6 spelling and rejects extra or unrelated DNS answers', async () => {
     const host = 'origin.example.test';
     const rows = [{ name: host + '.', type: 1, data: '192.0.2.2' }, { name: host, type: 28, data: '2001:db8::2' }];

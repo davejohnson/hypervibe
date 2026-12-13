@@ -162,11 +162,8 @@ export function createCommandContext(): CommandContext {
       const previous = repos.environments.bindingSource(existing.id);
       const imported = previous?.startsWith('export:') ? null : previous;
       if (unchanged && (imported || readOnly)) continue;
-      // The public export may include data derived from component records.
-      const backups = Object.hasOwn(platformBindings, 'recoveryDatabases')
-        ? readRepoSpecFile(path.dirname(bindings.path))?.spec.environments[envName]?.backups : undefined;
       // The file keeps the task revision it was written with; a release on this computer does not make the two differ.
-      const recorded = keepTaskRevisions(platformBindings, publicPlatformBindings(existing, backups, () => repos.components.findByEnvironmentId(existing.id)));
+      const recorded = keepTaskRevisions(platformBindings, publicPlatformBindings(existing));
       const differs = !isDeepStrictEqual(recorded, platformBindings);
       const sameTargets = differs && sameReleaseTargets(recorded, platformBindings);
       if (readOnly) {

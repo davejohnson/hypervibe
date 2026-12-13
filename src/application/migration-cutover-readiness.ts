@@ -16,6 +16,7 @@ import { environmentSpecSchema, type EnvironmentSpec, type ProjectSpec } from '.
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { verifyAdoptedHostingTraffic } from './dns-hosting.js';
 import { importedTrafficClaim } from './dns-engine.js';
+import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 
 interface CutoverReadiness {
   domain?: string;
@@ -101,14 +102,11 @@ export async function migrationCutoverReadiness(project: Project, environment: E
       problems.push(`The guided copy cannot move service volumes (${[...mountedServices].join(', ')}). Move their data before switching traffic.`);
     }
   }
-  const staging = source.deploy?.promoteFrom;
-  if (staging) {
-    const tests = source.deploy?.promotionTests;
+  const targetPromotion = target.deploy?.promoteFrom;
+  if (targetPromotion && isEngineManaged(target)) {
     const defaults = environmentSpecSchema.parse({ hosting: target.hosting });
-    if (isEngineManaged(target) && commonEngineProblems({ ...defaults, deploy: { strategy: 'branch', promoteFrom: staging, promotionTests: tests } }).length) {
-      problems.push(`The engine for ${to} cannot enforce promotion of the verified release from ${staging}${tests ? ' and its required test workflow' : ''}.`);
-    } else if (target.deploy?.promoteFrom !== staging || tests && target.deploy.promotionTests?.workflow !== tests.workflow) {
-      problems.push(`${to} needs verified release promotion from ${staging}${tests ? ' with the same required test workflow' : ''}.`);
+    if (commonEngineProblems({ ...defaults, deploy: target.deploy }).length) {
+      problems.push(`The engine for ${to} cannot enforce its configured promotion of a verified release from ${targetPromotion}.`);
     }
   }
   const hostname = dnsHostnameSchema.safeParse(source.domain);
@@ -169,6 +167,13 @@ export async function migrationCutoverReadiness(project: Project, environment: E
     action.id === `maintenance:${from}:edge` && action.metadata?.operation === MAINTENANCE_OPERATIONS.edgeEnable
     && dnsHostnameSchema.safeParse(action.metadata.hostname).data === domain);
   if (!alreadyForwarding && !edgeReady && !domainReady) problems.push(domainProblem);
+  if (!alreadyForwarding && !edgeReady && !routingRequested) {
+    const cloudflare = getCloudflareAdapter(domain);
+    if (!('error' in cloudflare) && typeof cloudflare.adapter.checkMaintenanceEdgePrerequisites === 'function') {
+      const edgeCheck = await cloudflare.adapter.checkMaintenanceEdgePrerequisites(domain, cloudflare.scope ?? undefined);
+      if (!edgeCheck.ready) problems.push(edgeCheck.reason);
+    }
+  }
   if (routingRequested && !route) problems.push(`The source plan could not verify the requested traffic route from ${domain} to ${to}.`);
   return { domain, problems, alreadyForwarding, inbound, pauseFingerprint: observedPause(environment, source, domain, plan.actions) };
 }

@@ -19,7 +19,6 @@ import { executePlanApply } from '../../../application/apply-plan.js';
 import { parseDelegatedSecretBindings } from '../../services/delegated-secret.service.js';
 import { hashEnvValue } from '../../ports/observe.port.js';
 import { PlanService } from '../plan.service.js';
-import { dailyBackupEvidence } from '../../../test/backup-fixtures.js';
 
 const FRIEND_KEY = 'sk-ant-api03-plan-secret';
 const databaseRecoverySource = { provider: 'railway', primaryExternalId: 'rail-postgres',
@@ -142,7 +141,7 @@ describe('PlanService delegated secret inputs', () => {
     // Supply provider-port evidence while exercising the real backup gates.
     vi.spyOn(adapterFactory, 'getDatabaseOperations').mockImplementation((...args) => adapterFactory.getDatabaseAdapter(...args));
     vi.spyOn(adapterFactory, 'getDatabaseAdapter').mockResolvedValue({ success: true,
-      adapter: { name: 'railway', dailyBackups: dailyBackupEvidence(databaseRecoverySource) } as never });
+      adapter: { name: 'railway', observeRecoverySource: async () => databaseRecoverySource } as never });
   });
 
   afterEach(() => {
@@ -321,7 +320,7 @@ describe('PlanService delegated secret inputs', () => {
     const provision = vi.fn();
     vi.mocked(adapterFactory.getDatabaseAdapter).mockResolvedValue({
       success: true,
-      adapter: { name: 'railway', provision, dailyBackups: dailyBackupEvidence(databaseRecoverySource) },
+      adapter: { name: 'railway', provision, observeRecoverySource: async () => databaseRecoverySource },
     } as never);
 
     const planned = await new PlanService().plan(project, 'production', {

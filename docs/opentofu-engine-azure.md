@@ -105,12 +105,15 @@ Databases that use the same server must agree on its PostgreSQL version.
       identity cannot give itself or anyone Owner, Contributor or role administration.
 - **Who can run setup:** an Owner (or Contributor plus User Access Administrator) of
   the subscription, in a directory where they may register apps (the default).
-- **Region** follows the app's other environments, otherwise `westus2`. Hypervibe
-  states the choice; it does not ask. The default was `eastus2` until 2026-11-18:
-  that region refused a new pay-as-you-go subscription the smallest database in
-  all four live attempts (`SkuNotAvailable`), and `westus2` accepted it. List
-  prices for that database are the same in both. An existing connection keeps
-  the region it was set up with.
+- **Region.** Azure environments share one network. New setup uses their declared
+  region and checks their allowed regions. For a new app without a region,
+  `hv_spec` can save a nearby region based on the local time zone. Setup falls
+  back to other deployment hints or `westus2`. In four live attempts before 2026-11-18, `eastus2`
+  refused the smallest database for a new subscription (`SkuNotAvailable`).
+  `westus2` accepted it at the same list price.
+  Reconnecting keeps the verified setup group's location, which can differ from
+  the app's region. Blob storage uses the app's region. New plans record that
+  region and require a fresh review if it changes.
 
 ### Why these choices
 
@@ -385,11 +388,11 @@ Prices are list prices for `eastus2` from the
 
 ## Monitoring managed data resources
 
-An environment with `runtimeObservation` gets Azure-native monitoring even when it has no web service, worker or job. Blob containers share one storage account per environment. Its dashboard lists the declared containers, charts account availability and adds one reviewed Azure Monitor alert when the account average falls below 99% over 15 minutes. Azure publishes this metric at account scope. A container rename does not isolate its traffic in Azure Monitor. [Microsoft's Storage account metric definitions](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-storage-storageaccounts-metrics).
+An environment with `alarms: true` gets Azure-native monitoring even when it has no web service, worker or job. Blob containers share one storage account per environment. Its dashboard lists the declared containers, charts account availability and adds one reviewed Azure Monitor alert when the account average falls below 99% over 15 minutes. Azure publishes this metric at account scope. A container rename does not isolate its traffic in Azure Monitor. [Microsoft's Storage account metric definitions](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-storage-storageaccounts-metrics).
 
 Each enrolled environment charts storage usage on its assigned PostgreSQL server. Its plan adds a server alert when maximum storage use reaches 85% in 15 minutes. Databases on the project server share one alert, retained while any enrolled environment uses that server. These thresholds are Hypervibe defaults and Azure Monitor can charge for the alerts. [Microsoft's PostgreSQL Flexible Server metric definitions](https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-dbforpostgresql-flexibleservers-metrics).
 
-Removing `runtimeObservation` while retaining the storage and database declarations retires their native monitoring through reviewed plans. Omitting or renaming a Blob container cannot authorize deleting its contents or its account. The ordinary plan blocks that storage change. Keep the existing name to retain files. Full environment teardown previews the separate data-removal steps. The Azure engine currently provisions no managed queue or cache.
+Turning off `alarms` while retaining the storage and database declarations retires their native monitoring through reviewed plans. Omitting or renaming a Blob container cannot authorize deleting its contents or its account. The ordinary plan blocks that storage change. Keep the existing name to retain files. Full environment teardown previews the separate data-removal steps. The Azure engine currently provisions no managed queue or cache.
 
 ## Teardown
 
@@ -416,6 +419,13 @@ deletes it first. The step applies only to an environment that is `Failed` and
 carries Hypervibe's tags for this project's shared group, and it reads the
 environment again right before deleting. Seen and removed in a live run on
 2026-11-19.
+
+**A stuck teardown.** If Azure leaves the shared Container Apps environment in
+`ScheduledForDelete`, run `hv_plan scope="teardown"` again. Once the workloads
+are gone, Hypervibe can review removing the project’s unused virtual network
+and finishing the app environment deletion. Apply that recovery plan, then plan
+teardown again to finish with a fresh view of what remains. This follows
+[Microsoft’s recovery guidance](https://learn.microsoft.com/en-us/azure/container-apps/troubleshooting#manually-delete-the-vnet-being-used-by-the-azure-container-apps-environment).
 
 **No final snapshot.** Flexible Server has no manual snapshot of one database: a
 dropped database is gone, and the server's automatic backups (7 days) cover it only

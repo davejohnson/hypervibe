@@ -4,7 +4,7 @@ import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { findSavedSetupReport, findTransferAccessProbeReport } from '../adapters/storage/plan-report-files.js';
 
@@ -84,6 +84,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
         ].filter((field): field is string => Boolean(field));
         if (invalid.length > 0) {
           throw new HvError('VALIDATION', 'Audit history does not accept run selectors.', {
+            agentInstruction: CORRECT_CALL,
             details: { invalid },
             hint: 'Use resourceType/resourceId or auditAction to filter audit events.',
           });
@@ -92,7 +93,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
           throw new HvError('VALIDATION', 'resourceType and resourceId must be supplied together for action="audit".');
         }
         if (auditAction && resourceType) {
-          throw new HvError('VALIDATION', 'Choose either auditAction or resourceType/resourceId for action="audit", not both.');
+          throw new HvError('VALIDATION', 'Choose either auditAction or resourceType/resourceId for action="audit", not both.', { agentInstruction: CORRECT_CALL });
         }
         const max = limit ?? 50;
         const events = (resourceType && resourceId

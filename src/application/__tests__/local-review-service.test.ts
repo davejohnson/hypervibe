@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { startLocalReviewServer } from '../local-review-server.js';
-import { currentLocalReviewOrigin, ensureLocalReviewOrigin, localReviewBuild, localReviewSettings, localReviewUrl } from '../local-review-service.js';
+import { currentDiskReviewBuild, currentLocalReviewOrigin, ensureLocalReviewOrigin, localReviewBuild, localReviewSettings, localReviewUrl } from '../local-review-service.js';
 
 let root: string;
 beforeEach(() => {
@@ -143,5 +143,28 @@ describe('a review server left running by another Hypervibe build', () => {
     // Something else (a login item, another session) restarts the old build as soon as it stops.
     await expect(ensureLocalReviewOrigin(async () => { await otherBuild(settings, 'some-other-build'); }))
       .rejects.toThrow('different Hypervibe build');
+  });
+
+  it('detects an in-place rebuild on disk without killing a healthy newer daemon', async () => {
+    const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-build-hash-'));
+    try {
+      const target = path.join(buildDir, 'entry.js');
+      fs.writeFileSync(target, 'export const version = 1;\n');
+      const before = currentDiskReviewBuild(buildDir);
+      fs.writeFileSync(target, 'export const version = 200;\n');
+      const after = currentDiskReviewBuild(buildDir);
+      expect(after).not.toBe(before);
+
+      vi.stubEnv('HYPERVIBE_REVIEW_PORT', String(await freePort()));
+      const settings = localReviewSettings();
+      const rebuilt = await otherBuild(settings, after);
+      const start = vi.fn();
+      await expect(ensureLocalReviewOrigin(start, () => after)).rejects.toThrow(/rebuilt on disk.*reconnect/i);
+      expect(start).not.toHaveBeenCalled();
+      expect(rebuilt.exitCode).toBeNull();
+      expect((await health(settings)).pid).toBe(rebuilt.pid);
+    } finally {
+      fs.rmSync(buildDir, { recursive: true, force: true });
+    }
   });
 });

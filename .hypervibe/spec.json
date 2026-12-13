@@ -5,7 +5,7 @@
   "runtime": {
     "kind": "node",
     "version": "24",
-    "installCommand": "npm install --global npm@11.19.0 && npm ci",
+    "installCommand": "npm install --global npm@11.19.0 && npm ci --no-audit --no-fund",
     "buildCommand": "npm run build"
   },
   "github": {
@@ -120,9 +120,7 @@
         "category": "test",
         "triggers": {
           "pullRequest": true,
-          "push": [
-            "main"
-          ],
+          "push": [],
           "manual": true
         },
         "runtime": {
@@ -130,7 +128,6 @@
         },
         "changeScope": "all",
         "commands": [
-          "npm run typecheck",
           "npm run test:fast -- --shard=1/3"
         ],
         "failureArtifacts": []
@@ -141,9 +138,7 @@
         "category": "test",
         "triggers": {
           "pullRequest": true,
-          "push": [
-            "main"
-          ],
+          "push": [],
           "manual": true
         },
         "runtime": {
@@ -156,6 +151,16 @@
           "npm run build",
           "HYPERVIBE_COMPANION_CONNECTION_FIXTURE=\"$PWD/test/fixtures/companion-connections.mjs\" swift test --package-path apps/macos --filter CurrentCore"
         ],
+        "caches": [
+          {
+            "name": "SwiftPM build",
+            "path": "apps/macos/.build",
+            "hashFiles": [
+              "apps/macos/Package.resolved",
+              "apps/macos/Package.swift"
+            ]
+          }
+        ],
         "failureArtifacts": []
       },
       "acceptance-2": {
@@ -164,9 +169,7 @@
         "category": "test",
         "triggers": {
           "pullRequest": true,
-          "push": [
-            "main"
-          ],
+          "push": [],
           "manual": true
         },
         "runtime": {
@@ -174,6 +177,7 @@
         },
         "changeScope": "all",
         "commands": [
+          "npm run typecheck",
           "npm run test:fast -- --shard=2/3"
         ],
         "failureArtifacts": []
@@ -184,9 +188,7 @@
         "category": "test",
         "triggers": {
           "pullRequest": true,
-          "push": [
-            "main"
-          ],
+          "push": [],
           "manual": true
         },
         "runtime": {
@@ -196,6 +198,22 @@
         "commands": [
           "npm run test:heavy:1"
         ],
+        "caches": [
+          {
+            "name": "OpenTofu test cache",
+            "path": ".build/test-tofu-cache",
+            "hashFiles": [
+              "src/adapters/engine/opentofu/versions.ts",
+              "src/adapters/providers/gcp/tofu/gcp-engine.backend.ts",
+              "src/adapters/providers/gcp/tofu/gcp-setup.backend.ts",
+              "src/adapters/providers/aws/tofu/aws-engine.backend.ts",
+              "src/adapters/providers/azure/tofu/azure-engine.backend.ts",
+              "src/adapters/dns/tofu/provider-pins.ts",
+              "src/adapters/providers/backup-enrollment-witness.ts",
+              "src/adapters/providers/azure/tofu/azure-domain.config.ts"
+            ]
+          }
+        ],
         "failureArtifacts": []
       },
       "acceptance-3": {
@@ -204,9 +222,7 @@
         "category": "test",
         "triggers": {
           "pullRequest": true,
-          "push": [
-            "main"
-          ],
+          "push": [],
           "manual": true
         },
         "runtime": {
@@ -224,9 +240,7 @@
         "category": "test",
         "triggers": {
           "pullRequest": true,
-          "push": [
-            "main"
-          ],
+          "push": [],
           "manual": true
         },
         "runtime": {
@@ -235,6 +249,22 @@
         "changeScope": "all",
         "commands": [
           "npm run test:heavy:2"
+        ],
+        "caches": [
+          {
+            "name": "OpenTofu test cache",
+            "path": ".build/test-tofu-cache",
+            "hashFiles": [
+              "src/adapters/engine/opentofu/versions.ts",
+              "src/adapters/providers/gcp/tofu/gcp-engine.backend.ts",
+              "src/adapters/providers/gcp/tofu/gcp-setup.backend.ts",
+              "src/adapters/providers/aws/tofu/aws-engine.backend.ts",
+              "src/adapters/providers/azure/tofu/azure-engine.backend.ts",
+              "src/adapters/dns/tofu/provider-pins.ts",
+              "src/adapters/providers/backup-enrollment-witness.ts",
+              "src/adapters/providers/azure/tofu/azure-domain.config.ts"
+            ]
+          }
         ],
         "failureArtifacts": []
       }

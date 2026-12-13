@@ -151,3 +151,70 @@ Required CI exercises the pinned provider against a local Google API fixture
 and the shared command workflow with synthetic credentials. It proves the
 review and state transitions against those contracts. It does not establish
 live access, successful assessment traffic, user charges or application rollout.
+
+## Cloudflare Turnstile widgets
+
+The schema of `cloudflare_turnstile_widget` was read from the pinned Cloudflare
+provider (5.19.1) with `tofu providers schema`. `account_id`, `name`, `domains`
+and `mode` are set by configuration. `sitekey` and the sensitive `secret` are
+computed, and the import address is `ACCOUNT_ID/SITEKEY`. On an update the
+provider plans every unset optional setting as unknown, so the configuration
+sends `bot_fight_mode`, `clearance_level` and `region` back from the live
+widget, and the two enterprise-only settings only when they are already on.
+
+Cloudflare's [widget API](https://developers.cloudflare.com/api/resources/turnstile/subresources/widgets/)
+returns the secret from a single-widget read and omits it from the list.
+Reviews use the list. Only the separately approved private read fetches one
+widget.
+
+The pinned provider sends a create again after a server error. This was
+observed against the local fixture: one approved create produced two requests.
+Cloudflare does not deduplicate them, so a lost first answer can leave a second
+widget with the same name. Hypervibe keeps the one the provider recorded, and
+its receipt names how many others to delete. When no answer carries a site key
+it never creates again and asks for the widget by site key. Only a 401 or 403
+on the create request itself counts as nothing created.
+
+The list is read page by page until a page is shorter than the size Cloudflare
+reports, and a total that disagrees with the rows read is refused. A widget
+Hypervibe cannot manage, one with an IP hostname for example, still counts for
+collision checks but cannot be selected.
+
+Required CI exercises the pinned provider against a local Cloudflare API
+fixture and the shared command workflow with synthetic credentials. It proves
+create, a refused create, a repeated create, a create with no usable answer,
+adoption, an update that keeps other settings and private delivery to Google
+Cloud, AWS and Azure runtime slots against those contracts. Railway
+environments are refused before any Cloudflare request.
+Not yet observed against Cloudflare itself: token permission errors, whether
+Cloudflare reorders hostnames or resets settings omitted from an update, and
+whether it accepts an explicit `clearance_level` on every plan. A widget
+existing does not protect a form; the app must render it and verify each
+response on its server.
+
+## Cloudflare Email Routing
+
+The schemas and Go implementations of `cloudflare_email_routing_dns`,
+`cloudflare_email_routing_address`, `cloudflare_email_routing_rule` and
+`cloudflare_email_routing_catch_all` were read from the pinned Cloudflare
+provider (5.19.1) via `tofu providers schema` and the pinned v5.19.1 resource
+source. `cloudflare_email_routing_dns` omits optional `name` (marked
+`no_refresh` in v5.19.1) so import and refresh do not drift, and carries
+`prevent_destroy = true`. Account-wide destination addresses also carry
+`prevent_destroy = true` and are retained once managed so shared destinations
+are never implicitly deleted.
+
+When DNS is not yet enabled or a required destination address has not been
+verified by Cloudflare's confirmation email, `hv_plan scope="email-routing"`
+plans DNS and destination setup first and waits for verified destinations before
+planning forwarding rules and catch-all. Previously bound Railway forwarding
+resources are imported into OpenTofu state with zero live mutations before any
+retired alias rule is removed.
+
+Required CI exercises the pinned Cloudflare 5.19.1 provider against a local
+Cloudflare API fixture through `hv_plan scope="email-routing"` and `hv_apply`.
+It proves DNS activation, destination creation and verification pause, alias
+rule creation/update/destruction, catch-all adoption/update, shared destination
+preservation, converged noop, and zero-write upgrade adoption from legacy
+bindings. Not yet observed against live Cloudflare: real token permission errors
+and live MX/SPF propagation latency.

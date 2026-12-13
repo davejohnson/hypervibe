@@ -59,6 +59,11 @@ export function scopedRecaptchaProject(scope?: string | null): string | undefine
   return match && GCP_PROJECT_ID_PATTERN.test(match[2]!) ? match[2] : undefined;
 }
 
+export function recaptchaApiSetupGuidance(project: string, target: { scope: string } | { environment: string }): string {
+  const selection = 'scope' in target ? 'scope=' + JSON.stringify(target.scope) : 'environment=' + JSON.stringify(target.environment);
+  return `Run hv_connections action="prepare" provider="google-recaptcha" project=${JSON.stringify(project)} ${selection}, then approve the API setup in the browser.`;
+}
+
 export function recaptchaInputGuidance(selected: RecaptchaSpec | undefined, missing: readonly string[], environment: string): string | undefined {
   if (!selected || !missing.some(key => key === selected.siteKeySlot || key === selected.legacySecretSlot)) return;
   return `Google issues the declared reCAPTCHA values for ${environment}. Use hv_plan scope="recaptcha" to verify its website key, then hv_plan scope="recaptcha-install" to review private delivery. Resume the original plan after installation.`;

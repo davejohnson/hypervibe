@@ -10,18 +10,20 @@ import { HYPERVIBE_VERSION } from '../../version.js';
 import { createProcessCliIo, type CliIo } from './io.js';
 
 const CLIENTS = {
+  agy: { name: 'Antigravity', setup: 'https://antigravity.google/docs/cli/' },
   claude: { name: 'Claude Code', setup: 'https://code.claude.com/docs/en/setup' },
   codex: { name: 'Codex', setup: 'https://developers.openai.com/codex/cli' },
   opencode: { name: 'OpenCode', setup: 'https://opencode.ai/docs/' },
 } as const;
 type Client = keyof typeof CLIENTS;
-const HELP = `Usage: hypervibe install <claude|codex|opencode> [--skill-only [--check]]
+const HELP = `Usage: hypervibe install <agy|claude|codex|opencode> [--skill-only [--check]]
 
 Install the Hypervibe operating and architecture skills and MCP across your projects.
 Requires Node.js/npm and the selected client on PATH; no global Hypervibe CLI.
 Existing conflicting settings and skills are left unchanged.
 Run the same command again to upgrade an unchanged installer-owned release.
 
+  npx -y @hypervibe/hypervibe@latest install agy
   npx -y @hypervibe/hypervibe@latest install claude
   npx -y @hypervibe/hypervibe@latest install codex
   npx -y @hypervibe/hypervibe@latest install opencode
@@ -160,6 +162,15 @@ function skillHash(files: Map<string, Buffer>): string {
   for (const [name, content] of files) hash.update(`${name.length}:${name}:${content.length}:`).update(content);
   return hash.digest('hex');
 }
+function skillRoot(client: Client): string {
+  const home = homedir();
+  switch (client) {
+    case 'agy': return path.join(home, '.gemini', 'config', 'skills');
+    case 'claude': return path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'skills');
+    case 'codex': return path.join(home, '.agents', 'skills');
+    case 'opencode': return path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode', 'skills');
+  }
+}
 function prepareSkill(client: Client, name: 'hypervibe' | 'hypervibe-architecture') {
   // This relative layout is identical in src/ and the published dist/ tree.
   let source: Map<string, Buffer>;
@@ -170,10 +181,7 @@ function prepareSkill(client: Client, name: 'hypervibe' | 'hypervibe-architectur
     throw new SkillSourceError(error instanceof InstallError ? error.message : 'The packaged Hypervibe skill could not be read; installation is unavailable.');
   }
   const sourceHash = skillHash(source);
-  const home = homedir();
-  const root = client === 'claude' ? path.join(process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'), 'skills')
-    : client === 'codex' ? path.join(home, '.agents', 'skills')
-      : path.join(process.env.XDG_CONFIG_HOME || path.join(home, '.config'), 'opencode', 'skills');
+  const root = skillRoot(client);
   const destination = path.join(root, name);
   if (statIfPresent(root)?.isSymbolicLink()) fail('The skill directory is a symbolic link; it was left unchanged.');
   const existed = Boolean(statIfPresent(destination));
@@ -332,6 +340,32 @@ function installCodex(command: string[], owner?: McpOwnership): McpInstall {
   if (!matches(getEntry())) fail('Codex did not persist the expected user-level MCP entry. Setup is incomplete.');
   return { ownership: ownership('codex', file, command) };
 }
+function installAntigravity(command: string[], owner?: McpOwnership): McpInstall {
+  const file = path.join(homedir(), '.gemini', 'config', 'mcp_config.json');
+  const previous = readConfig(file);
+  const contents = previous ?? '{}\n';
+  const tree = configTree(contents);
+  objectAt(tree, ['mcpServers']);
+  const keys = ['mcpServers', 'hypervibe'];
+  const existing = objectAt(tree, keys);
+  let updated: string;
+  if (existing) {
+    const entry = getNodeValue(existing);
+    if ((entry.disabled !== undefined && entry.disabled !== false) || 'serverUrl' in entry || 'url' in entry) conflict('agy');
+    const matches = (launch: string[]) => entry.command === launch[0] && sameCommand(entry.args, launch.slice(1));
+    const previousCommand = ownedCommand(owner, 'agy', file, command);
+    if (matches(command)) {
+      return { ownership: previousCommand && sameCommand(previousCommand, command) ? ownership('agy', file, command) : undefined };
+    }
+    if (!previousCommand || !matches(previousCommand)) conflict('agy');
+    const index = command.indexOf(`@hypervibe/hypervibe@${HYPERVIBE_VERSION}`);
+    updated = applyEdits(contents, modify(contents, [...keys, 'args', index - 1], command[index], {}));
+  } else {
+    // Native agy mcp add is an upsert. Edit just this entry to preserve other registrations and settings.
+    updated = applyEdits(contents, modify(contents, keys, { command: command[0], args: command.slice(1) }, {}));
+  }
+  return { ownership: ownership('agy', file, command), rollback: replaceConfig(file, previous, updated) };
+}
 function installOpenCode(command: string[], version: string, owner?: McpOwnership): McpInstall {
   const major = /^(?:opencode\s+)?v?([12])\.\d+\.\d+(?:[-+][\w.-]+)?\s*$/i.exec(version.trim())?.[1];
   if (!major) fail('This OpenCode version is not recognized. The installer supports documented V1 and V2 configuration; existing settings were left unchanged.');
@@ -379,7 +413,7 @@ export async function runInstall(
   const check = args.length === 3 && args[1] === '--skill-only' && args[2] === '--check';
   const skillOnly = check || (args.length === 2 && args[1] === '--skill-only');
   if (!Object.hasOwn(CLIENTS, client) || (args.length !== 1 && !skillOnly)) {
-    io.writeErr(`Hypervibe ${HYPERVIBE_VERSION}: Choose a supported client: claude, codex, or opencode.\n\n${HELP}`);
+    io.writeErr(`Hypervibe ${HYPERVIBE_VERSION}: Choose a supported client: agy, claude, codex, or opencode.\n\n${HELP}`);
     return 2;
   }
   if (check) {
@@ -410,7 +444,8 @@ export async function runInstall(
       // Native Windows needs a command interpreter to launch npx.cmd.
       const launcher = (options.platform ?? process.platform) === 'win32' ? ['cmd', '/c', 'npx'] : ['npx'];
       const command = [...launcher, '-y', `@hypervibe/hypervibe@${HYPERVIBE_VERSION}`, 'mcp'];
-      if (client === 'claude') mcp = installClaude(command, skill.owner);
+      if (client === 'agy') mcp = installAntigravity(command, skill.owner);
+      else if (client === 'claude') mcp = installClaude(command, skill.owner);
       else if (client === 'codex') mcp = installCodex(command, skill.owner);
       else mcp = installOpenCode(command, version, skill.owner);
       mcpReady = true;

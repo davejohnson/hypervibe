@@ -1,6 +1,7 @@
 import { CACHE_ENV_KEYS } from './cache-env.js';
 import { BUILD_TOKEN_KEYS } from './runtime-env-policy.js';
 import type { EnvironmentSpec } from '../spec/spec.schema.js';
+import { isQueueOnDemandWorker, workerWakeEnvNames } from '../spec/worker-mode.js';
 
 export const CLOUD_RUN_RESERVED_ENV = new Set(['PORT', 'K_SERVICE', 'K_REVISION', 'K_CONFIGURATION']);
 const CLOUD_RUN_JOB_ENV = ['CLOUD_RUN_JOB', 'CLOUD_RUN_EXECUTION', 'CLOUD_RUN_TASK_INDEX', 'CLOUD_RUN_TASK_ATTEMPT', 'CLOUD_RUN_TASK_COUNT'];
@@ -45,14 +46,16 @@ export function gcpDatabaseAliasProblems(environment: EnvironmentSpec): string[]
     shared.add(topic);
     shared.add(subscription);
   }
+  for (const key of workerWakeEnvNames(environment)) shared.add(key);
   const releaseService = gcpReleaseServiceName(environment);
-  for (const [service, { databaseEnvAliases, workloadKind }] of Object.entries(environment.services)) {
+  for (const [service, serviceSpec] of Object.entries(environment.services)) {
+    const { databaseEnvAliases, workloadKind } = serviceSpec;
     if (!databaseEnvAliases) continue;
     const reserved = new Set(shared);
     if (workloadKind === 'cron') {
       for (const key of CLOUD_RUN_JOB_ENV) reserved.add(key);
     }
-    if (workloadKind === 'worker') {
+    if (workloadKind === 'worker' && !isQueueOnDemandWorker(serviceSpec)) {
       for (const key of CLOUD_RUN_WORKER_POOL_ENV) reserved.add(key);
     }
     for (const storage of Object.values(environment.storage ?? {})) {

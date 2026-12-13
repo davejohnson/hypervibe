@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, cpSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -28,24 +28,51 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
   const calls = () => existsSync(callsPath)
     ? readFileSync(callsPath, 'utf8').trim().split('\n').map(line => JSON.parse(line)) as Array<{ client: string; args: string[] }>
     : [];
+  const clientNames = ['claude', 'codex', 'opencode', 'agy'];
   const skillPath = (client: string) => path.join(userHome,
-    client === 'claude' ? '.claude/skills' : client === 'codex' ? '.agents/skills' : '.config/opencode/skills', 'hypervibe');
+    client === 'claude' ? '.claude/skills' : client === 'codex' ? '.agents/skills' : client === 'agy' ? '.gemini/config/skills' : '.config/opencode/skills', 'hypervibe');
   const claudeConfig = () => path.join(userHome, '.claude', '.claude.json');
   const codexState = () => path.join(userHome, '.codex', 'config.toml');
   const openCodeConfig = (extension = 'jsonc') => path.join(userHome, '.config/opencode', `opencode.${extension}`);
+  const agyConfig = () => path.join(userHome, '.gemini/config/mcp_config.json');
+  const configPath = (client: string) => client === 'claude' ? claudeConfig() : client === 'codex' ? codexState()
+    : client === 'agy' ? agyConfig() : openCodeConfig('json');
   const writeConfig = (file: string, text: string) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); };
+  const transpiledSources = new Map<string, string>();
+  let compiledBuildDir: string | undefined;
+  const ensureCompiledBuild = () => {
+    if (compiledBuildDir) return compiledBuildDir;
+    const root = fileURLToPath(new URL('../../../../', import.meta.url));
+    const outDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-install-build-'));
+    const compile = spawnSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
+      '-p', path.join(root, 'tsconfig.build.json'), '--noCheck', '--declaration', 'false',
+      '--declarationMap', 'false', '--sourceMap', 'false', '--outDir', outDir,
+    ], { encoding: 'utf8' });
+    expect(compile.status, compile.stderr || compile.stdout).toBe(0);
+    compiledBuildDir = outDir;
+    return outDir;
+  };
+  beforeAll(() => {
+    for (const relative of ['index.ts', 'entrypoint.ts', 'version.ts', 'utils/redact-sensitive-string.ts', 'interfaces/cli/install.ts', 'interfaces/cli/io.ts']) {
+      const source = readFileSync(new URL(`../../../${relative}`, import.meta.url), 'utf8');
+      transpiledSources.set(relative.replace(/\.ts$/, '.js'), ts.transpileModule(source, {
+        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+      }).outputText);
+    }
+  });
+  afterAll(() => {
+    transpiledSources.clear();
+    if (compiledBuildDir) rmSync(compiledBuildDir, { recursive: true, force: true });
+  });
   const packagedExecutable = (version = HYPERVIBE_VERSION) => {
     const packageDirectory = path.join(directory, `package-${version}`);
     const outputDirectory = path.join(packageDirectory, 'dist');
     mkdirSync(outputDirectory, { recursive: true });
     writeFileSync(path.join(packageDirectory, 'package.json'), JSON.stringify({ type: 'module', version }));
-    for (const relative of ['index.ts', 'entrypoint.ts', 'version.ts', 'utils/redact-sensitive-string.ts', 'interfaces/cli/install.ts', 'interfaces/cli/io.ts']) {
-      const source = readFileSync(new URL(`../../../${relative}`, import.meta.url), 'utf8');
-      const outputPath = path.join(outputDirectory, relative.replace(/\.ts$/, '.js'));
+    for (const [relative, outputText] of transpiledSources) {
+      const outputPath = path.join(outputDirectory, relative);
       mkdirSync(path.dirname(outputPath), { recursive: true });
-      writeFileSync(outputPath, ts.transpileModule(source, {
-        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-      }).outputText);
+      writeFileSync(outputPath, outputText);
     }
     cpSync(new URL('../../../../skills', import.meta.url), path.join(packageDirectory, 'skills'), { recursive: true });
     if (version !== HYPERVIBE_VERSION) {
@@ -74,12 +101,11 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
     const fixture = `#!${process.execPath}
 const fs = require('node:fs');
 const path = require('node:path');
-const {parseTOML,getStaticTOMLValue} = require(${JSON.stringify(fileURLToPath(new URL('../../../../node_modules/toml-eslint-parser/lib/index.js', import.meta.url)))});
 const client = path.basename(process.argv[1]);
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.HYPERVIBE_INSTALL_TEST_CALLS, JSON.stringify({client,args})+'\\n');
 if (args[0] === '--version') {
-  process.stdout.write(client === 'opencode' ? process.env.HYPERVIBE_INSTALL_TEST_OPENCODE_VERSION : client === 'codex' ? 'codex-cli 0.164.0' : '2.1.296 (Claude Code)');
+  process.stdout.write(client === 'agy' ? '1.5.27' : client === 'opencode' ? process.env.HYPERVIBE_INSTALL_TEST_OPENCODE_VERSION : client === 'codex' ? 'codex-cli 0.164.0' : '2.1.296 (Claude Code)');
   process.exit(0);
 }
 if (process.env.HYPERVIBE_INSTALL_TEST_RESULT === 'failure') {
@@ -90,7 +116,11 @@ if (process.env.HYPERVIBE_INSTALL_TEST_RESULT === 'failure') {
 const file = client === 'claude' ? path.join(process.env.CLAUDE_CONFIG_DIR,'.claude.json') : path.join(process.env.CODEX_HOME,'config.toml');
 fs.mkdirSync(path.dirname(file),{recursive:true});
 const contents = fs.existsSync(file) ? fs.readFileSync(file,'utf8') : '';
-const config = contents ? client === 'claude' ? JSON.parse(contents) : (getStaticTOMLValue(parseTOML(contents)).mcp_servers || {}) : {};
+const loadToml = () => {
+  const {parseTOML,getStaticTOMLValue} = require(${JSON.stringify(fileURLToPath(new URL('../../../../node_modules/toml-eslint-parser/lib/index.js', import.meta.url)))});
+  return getStaticTOMLValue(parseTOML(contents)).mcp_servers || {};
+};
+const config = contents ? (client === 'claude' ? JSON.parse(contents) : loadToml()) : {};
 if (client === 'codex' && args[1] === 'list') {
   if (process.env.HYPERVIBE_INSTALL_TEST_EDIT_SKILL && contents.includes(${JSON.stringify(`@hypervibe/hypervibe@${HYPERVIBE_VERSION}`)})) {
     fs.appendFileSync(process.env.HYPERVIBE_INSTALL_TEST_EDIT_SKILL,'\\nConcurrent user edit\\n');
@@ -106,7 +136,7 @@ if (client === 'codex' && args[1] === 'list') {
   } else { fs.writeFileSync(file,contents+'\\n[mcp_servers.hypervibe]\\ncommand='+JSON.stringify(entry.command)+'\\nargs='+JSON.stringify(entry.args)+'\\n'); }
 } else { process.exit(3); }
 `;
-    for (const client of ['claude', 'codex', 'opencode']) writeFileSync(path.join(binaryDirectory, client), fixture, { mode: 0o700 });
+    for (const client of clientNames) writeFileSync(path.join(binaryDirectory, client), fixture, { mode: 0o700 });
     vi.stubEnv('PATH', binaryDirectory);
     vi.stubEnv('HOME', userHome);
     vi.stubEnv('USERPROFILE', userHome);
@@ -127,16 +157,13 @@ if (client === 'codex' && args[1] === 'list') {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it('recovers an installer-pinned MCP server only after reinstalling and starting its new command', async () => {
-    installPreviousRelease('opencode');
+  it.each(['opencode', 'agy'])('recovers an installer-pinned %s server only after reinstalling and starting its new command', async target => {
+    installPreviousRelease(target);
     const current = packagedExecutable();
     const root = fileURLToPath(new URL('../../../../', import.meta.url));
-    const compile = spawnSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
-      '-p', path.join(root, 'tsconfig.build.json'), '--noCheck', '--declaration', 'false',
-      '--declarationMap', 'false', '--sourceMap', 'false', '--outDir', path.dirname(current),
-    ], { encoding: 'utf8' });
-    expect(compile.status, compile.stderr || compile.stdout).toBe(0);
-    cpSync(path.dirname(current), path.join(directory, 'package-0.0.1/dist'), { recursive: true });
+    const compiled = ensureCompiledBuild();
+    cpSync(compiled, path.dirname(current), { recursive: true });
+    cpSync(compiled, path.join(directory, 'package-0.0.1/dist'), { recursive: true });
 
     for (const version of ['0.0.1', HYPERVIBE_VERSION]) {
       symlinkSync(path.join(root, 'templates'), path.join(directory, `package-${version}/templates`));
@@ -161,9 +188,9 @@ process.argv.splice(1, 3, entry);
 import(pathToFileURL(entry));
 `, { mode: 0o700 });
     async function startFromRegistration() {
-      const config = JSON.parse(readFileSync(openCodeConfig('json'), 'utf8'));
-      const [command, ...args] = config.mcp.hypervibe.command;
-      const client = new Client({ name: 'opencode', version: '1.2.0' });
+      const config = JSON.parse(readFileSync(configPath(target), 'utf8'));
+      const [command, ...args] = target === 'agy' ? [config.mcpServers.hypervibe.command, ...config.mcpServers.hypervibe.args] : config.mcp.hypervibe.command;
+      const client = new Client({ name: target === 'agy' ? 'antigravity-client' : 'opencode', version: '1.0.0' });
       const transport = new StdioClientTransport({
         command, args, cwd: userHome, stderr: 'pipe',
         env: { PATH: path.dirname(npx), HOME: userHome, HYPERVIBE_DATA_DIR: path.join(directory, 'data') },
@@ -182,7 +209,7 @@ import(pathToFileURL(entry));
     expect(before.structuredContent).toMatchObject({ build: { version: '0.0.1', status: 'stale' }, error: { code: 'STALE_SERVER' } });
     const reconnected = await startFromRegistration();
     expect(reconnected.structuredContent).toMatchObject({ build: { version: '0.0.1', status: 'stale' }, error: { code: 'STALE_SERVER' } });
-    const upgrade = 'npx -y @hypervibe/hypervibe@latest install opencode';
+    const upgrade = `npx -y @hypervibe/hypervibe@latest install ${target}`;
     expect((reconnected.content as { text: string }[])[0].text.split('\n')[0]).toContain(upgrade);
     const [cmd, ...args] = upgrade.split(' ');
     const installation = spawnSync(cmd, args, { cwd: userHome, encoding: 'utf8', env: process.env });
@@ -191,7 +218,7 @@ import(pathToFileURL(entry));
     expect(after.structuredContent).toMatchObject({ build: { version: HYPERVIBE_VERSION, status: 'current' }, error: { code: 'NOT_FOUND' } });
   }, 60_000);
 
-  it.each(['codex'])('checks missing %s skills without writing or invoking a client', async client => {
+  it.each(['codex', 'agy'])('checks missing %s skills without writing or invoking a client', async client => {
     expect(await runInstall([client, '--skill-only', '--check'], { io })).toBe(0);
     expect(JSON.parse(stdout)).toEqual({ schema: 1, client, state: 'missing', packageVersion: HYPERVIBE_VERSION });
     expect(stderr).toBe('');
@@ -199,7 +226,7 @@ import(pathToFileURL(entry));
     expect(existsSync(path.dirname(skillPath(client)))).toBe(false);
   });
 
-  it.each(['claude', 'codex', 'opencode'])('installs the architecture skill alongside the operating skill for %s', async client => {
+  it.each(clientNames)('installs the architecture skill alongside the operating skill for %s', async client => {
     expect(await runInstall([client, '--skill-only'], { io })).toBe(0);
     const architecture = path.join(path.dirname(skillPath(client)), 'hypervibe-architecture');
     const source = new URL('../../../../skills/hypervibe-architecture/SKILL.md', import.meta.url);
@@ -267,7 +294,7 @@ import(pathToFileURL(entry));
     expect(stdout + stderr).not.toContain('synthetic-private-credential');
   });
 
-  it.each(['claude', 'codex', 'opencode'])('installs the packaged skill and exact release MCP for %s without a global Hypervibe command', async client => {
+  it.each(clientNames)('installs the packaged skill and exact release MCP for %s without a global Hypervibe command', async client => {
     expect(await runInstall([client], { io })).toBe(0);
     expect(readFileSync(path.join(skillPath(client), 'SKILL.md'), 'utf8')).toContain('name: hypervibe');
     expect(stdout).toContain('Restart');
@@ -281,15 +308,19 @@ import(pathToFileURL(entry));
     } else if (client === 'codex') {
       expect(calls().find(call => call.args[1] === 'add')?.args).toEqual(['mcp', 'add', 'hypervibe', '--', ...command]);
       expect(calls().filter(call => call.args[1] === 'list')).toHaveLength(2);
+    } else if (client === 'agy') {
+      const config = JSON.parse(readFileSync(agyConfig(), 'utf8'));
+      expect(config.mcpServers.hypervibe).toEqual({ command: command[0], args: command.slice(1) });
+      expect(calls()).toEqual([{ client, args: ['--version'] }]);
     } else {
       const config = JSON.parse(readFileSync(openCodeConfig('json'), 'utf8'));
       expect(config.mcp.hypervibe).toEqual({ type: 'local', command });
     }
   });
 
-  it.each(['claude', 'codex', 'opencode'])('repeats an identical %s install without changing config or skills', async client => {
+  it.each(clientNames)('repeats an identical %s install without changing config or skills', async client => {
     expect(await runInstall([client], { io })).toBe(0);
-    const configFile = client === 'claude' ? claudeConfig() : client === 'codex' ? codexState() : openCodeConfig('json');
+    const configFile = configPath(client);
     const before = readFileSync(configFile, 'utf8');
     const skillBefore = readFileSync(path.join(skillPath(client), 'SKILL.md'), 'utf8');
     const addCalls = calls().filter(call => call.args[1] === 'add').length;
@@ -299,7 +330,7 @@ import(pathToFileURL(entry));
     expect(calls().filter(call => call.args[1] === 'add')).toHaveLength(addCalls);
   });
 
-  it.each(['codex'])('installs only the %s skill for an existing managed MCP without starting a client', async client => {
+  it.each(['codex', 'agy'])('installs only the %s skill for an existing managed MCP without starting a client', async client => {
     vi.stubEnv('PATH', path.join(directory, 'missing'));
     expect(await runInstall([client, '--skill-only'], { io })).toBe(0);
     expect(readFileSync(path.join(skillPath(client), 'SKILL.md'), 'utf8')).toContain('name: hypervibe');
@@ -307,18 +338,19 @@ import(pathToFileURL(entry));
     expect(existsSync(claudeConfig())).toBe(false);
     expect(existsSync(codexState())).toBe(false);
     expect(existsSync(openCodeConfig('json'))).toBe(false);
+    expect(existsSync(agyConfig())).toBe(false);
     expect(stdout).toContain('skill');
   });
 
-  it.each(['claude', 'codex', 'opencode'])('upgrades an owned %s release while preserving user options and environment', async client => {
+  it.each(clientNames)('upgrades an owned %s release while preserving user options and environment', async client => {
     installPreviousRelease(client);
-    const file = client === 'claude' ? claudeConfig() : client === 'codex' ? codexState() : openCodeConfig('json');
+    const file = configPath(client);
     let contents = readFileSync(file, 'utf8');
     if (client === 'codex') contents += 'startup_timeout_sec=45\n[mcp_servers.hypervibe.env]\nCUSTOM="private-value"\n';
     else {
       const config = JSON.parse(contents);
-      const entry = client === 'claude' ? config.mcpServers.hypervibe : config.mcp.hypervibe;
-      entry[client === 'claude' ? 'env' : 'environment'] = { CUSTOM: 'private-value' };
+      const entry = client === 'opencode' ? config.mcp.hypervibe : config.mcpServers.hypervibe;
+      entry[client === 'opencode' ? 'environment' : 'env'] = { CUSTOM: 'private-value' };
       entry.timeout = 45000;
       contents = JSON.stringify(config, null, 2);
     }
@@ -330,33 +362,33 @@ import(pathToFileURL(entry));
     expect(stdout + stderr).not.toContain('private-value');
   });
 
-  it.each(['codex'])('preserves a modified %s skill during a managed upgrade', async client => {
+  it.each(['codex', 'agy'])('preserves a modified %s skill during a managed upgrade', async client => {
     installPreviousRelease(client);
     const skill = path.join(skillPath(client), 'SKILL.md');
     writeFileSync(skill, readFileSync(skill, 'utf8') + '\nMy changes\n');
-    const file = client === 'claude' ? claudeConfig() : client === 'codex' ? codexState() : openCodeConfig('json');
+    const file = configPath(client);
     const before = readFileSync(file, 'utf8');
     expect(await runInstall([client], { io })).toBe(1);
     expect(readFileSync(file, 'utf8')).toBe(before);
     expect(readFileSync(skill, 'utf8')).toContain('My changes');
   });
 
-  it.each(['claude', 'codex', 'opencode'])('never claims a foreign %s server for upgrades from its matching launch command', async client => {
+  it.each(clientNames)('never claims a foreign %s server for upgrades from its matching launch command', async client => {
     installPreviousRelease(client);
     const receiptFile = path.join(skillPath(client), '.hypervibe-install.json');
     const receipt = JSON.parse(readFileSync(receiptFile, 'utf8'));
     delete receipt.mcp;
     writeFileSync(receiptFile, JSON.stringify(receipt));
-    const file = client === 'claude' ? claudeConfig() : client === 'codex' ? codexState() : openCodeConfig('json');
+    const file = configPath(client);
     const before = readFileSync(file, 'utf8');
     expect(await runInstall([client], { io })).toBe(1);
     expect(readFileSync(file, 'utf8')).toBe(before);
     expect(readFileSync(path.join(skillPath(client), 'SKILL.md'), 'utf8')).toContain('previous release');
   });
 
-  it.each(['claude', 'codex', 'opencode'])('preserves a replaced %s launch command even with an old ownership receipt', async client => {
+  it.each(clientNames)('preserves a replaced %s launch command even with an old ownership receipt', async client => {
     installPreviousRelease(client);
-    const file = client === 'claude' ? claudeConfig() : client === 'codex' ? codexState() : openCodeConfig('json');
+    const file = configPath(client);
     const changed = readFileSync(file, 'utf8').replace('"npx"', '"companion-managed-server"');
     writeFileSync(file, changed);
     expect(await runInstall([client], { io })).toBe(1);
@@ -375,7 +407,7 @@ import(pathToFileURL(entry));
     expect(stderr).toContain('skill changed');
   });
 
-  it.each(['codex'])('upgrades only an owned %s skill for an externally managed MCP', async client => {
+  it.each(['codex', 'agy'])('upgrades only an owned %s skill for an externally managed MCP', async client => {
     installPreviousRelease(client, true);
     vi.stubEnv('PATH', path.join(directory, 'missing'));
     expect(await runInstall([client, '--skill-only'], { io })).toBe(0);
@@ -383,11 +415,11 @@ import(pathToFileURL(entry));
     expect(calls()).toEqual([]);
   });
 
-  it.each(['claude', 'codex', 'opencode'])('preserves a conflicting %s server and does not install a misleading skill', async client => {
+  it.each(clientNames)('preserves a conflicting %s server and does not install a misleading skill', async client => {
     const other = { type: 'stdio', command: 'custom-hypervibe', args: [] };
-    const configFile = client === 'claude' ? claudeConfig() : client === 'codex' ? codexState() : openCodeConfig('json');
+    const configFile = configPath(client);
     const contents = client === 'codex' ? '[mcp_servers.hypervibe]\ncommand="custom-hypervibe"\nargs=[]\n'
-      : JSON.stringify(client === 'claude' ? { mcpServers: { hypervibe: other } }
+      : JSON.stringify(client !== 'opencode' ? { mcpServers: { hypervibe: other } }
         : { mcp: { hypervibe: { type: 'local', command: ['custom-hypervibe'] } } });
     writeConfig(configFile, contents);
     expect(await runInstall([client], { io })).toBe(1);
@@ -397,12 +429,23 @@ import(pathToFileURL(entry));
     expect(stderr).toContain('left unchanged');
   });
 
-  it.each(['codex'])('preserves an existing edited %s skill before registering MCP', async client => {
+  it.each(['codex', 'agy'])('preserves an existing edited %s skill before registering MCP', async client => {
     writeConfig(path.join(skillPath(client), 'SKILL.md'), 'user-owned skill');
     expect(await runInstall([client], { io })).toBe(1);
     expect(readFileSync(path.join(skillPath(client), 'SKILL.md'), 'utf8')).toBe('user-owned skill');
     expect(calls().some(call => call.args[1] === 'add')).toBe(false);
     expect(stderr).toContain('skill');
+  });
+
+  it.each([
+    '{"mcpServers":null}', '{"mcpServers":{},"mcpServers":{}}', '{',
+    JSON.stringify({ mcpServers: { hypervibe: { command: command[0], args: command.slice(1), disabled: true } } }),
+    JSON.stringify({ mcpServers: { hypervibe: { command: command[0], args: command.slice(1), serverUrl: 'https://example.com/mcp' } } }),
+  ])('preserves unusable Antigravity settings', async contents => {
+    writeConfig(agyConfig(), contents);
+    expect(await runInstall(['agy'], { io })).toBe(1);
+    expect(readFileSync(agyConfig(), 'utf8')).toBe(contents);
+    expect(existsSync(skillPath('agy'))).toBe(false);
   });
 
   it('preserves OpenCode JSONC comments, trailing commas, permissions, and unrelated MCP entries', async () => {

@@ -20,7 +20,7 @@ export interface DomainContext { adapter: CloudRunAdapter; gcpProjectId: string;
 type Ownership = 'present' | 'absent' | 'api-disabled' | { unknown: string };
 export type DomainMappingObservation = { state: 'absent' } | { state: 'unknown'; reason: string } | {
   state: 'present'; uid: string; namespace: string; domain: string; serviceName: string;
-  ready: boolean; certificate: string; dnsRecords?: DesiredDnsRecord[]; sourceFingerprint: string;
+  ready: boolean; certificate: string; waitingForCertificate?: boolean; dnsRecords?: DesiredDnsRecord[]; sourceFingerprint: string;
 };
 const normalized = (value: string) => value.toLowerCase().replace(/\.$/, '');
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -95,10 +95,15 @@ export async function observeDomainMapping(context: DomainContext, domain: strin
     const certificate = conditions.find(entry => entry.type === 'CertificateProvisioned');
     const currentGeneration = body.metadata.generation !== undefined && body.status?.observedGeneration !== undefined
       && String(body.metadata.generation) === String(body.status.observedGeneration);
-    const ready = currentGeneration && conditions.find(entry => entry.type === 'Ready')?.status === 'True'
+    const readyCondition = conditions.find(entry => entry.type === 'Ready');
+    const ready = currentGeneration && readyCondition?.status === 'True'
       && certificate?.status === 'True';
     const identity = { uid: body.metadata.uid, namespace: body.metadata.namespace, domain, serviceName: body.spec.routeName, dnsRecords };
-    return { state: 'present', ...identity, ready, certificate: certificate?.status === 'True' ? 'issued' : certificate?.reason ?? 'pending',
+    const waitingForCertificate = currentGeneration && readyCondition?.status === 'Unknown'
+      && readyCondition.reason === 'CertificatePending'
+      && (!certificate || certificate.status === 'Unknown' && (!certificate.reason || certificate.reason === 'CertificatePending'))
+      && !conditions.some(condition => condition.status === 'False');
+    return { state: 'present', ...identity, ready, ...(waitingForCertificate && { waitingForCertificate: true }), certificate: certificate?.status === 'True' ? 'issued' : certificate?.reason ?? 'pending',
       sourceFingerprint: hash(identity) };
   } catch { return { state: 'unknown', reason: 'The exact Cloud Run domain mapping could not be observed.' }; }
 }

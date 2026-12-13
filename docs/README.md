@@ -10,7 +10,7 @@ the evidence needed to complete it. It is a target, not a support announcement.
 | --- | --- |
 | What user outcome are we building, and in what order? | [Common cloud journey](development/user-journey.md) |
 | What owns infrastructure, state, approvals and secrets? | [Architecture](../ARCHITECTURE.md) |
-| How should the user experience work? | [Product and audience](development/product.md) |
+| Who do we build for, what is in scope, and how should UX work? | [Product, personas and scope gates](development/product.md) |
 | Which instructions apply to this change? | [Maintainer task routing](../AGENTS.md#read-the-relevant-contracts) |
 | How do we verify cloud behavior? | [Provider evidence rules](development/provider-evidence.md) and [conformance harness](provider-conformance.md) |
 | What can an installed customer use? | [Installed skill](../skills/hypervibe/SKILL.md) and [installation limits](agent-installation.md); check the installed release's schemas and results |

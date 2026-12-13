@@ -76,10 +76,10 @@ function fixture(provider: 'gcp' | 'aws' | 'cloudflare' = 'gcp') {
   const prepare = (records: DesiredDnsRecord[] = [desired], owner = 'domain', remove = false) => prepareDnsEnginePlan({
     ctx, project, environment: fresh(), environmentSpec: spec, domain: name, records, owner, remove,
   }, deps);
-  const execute = async (prepared: DnsPreparedPlan) => {
+  const execute = async (prepared: DnsPreparedPlan, specRevisions?: { reviewed: number; current: number }) => {
     expect(prepared.blocked).toBeUndefined(); expect(prepared.descriptor).toBeDefined();
     const addresses = prepared.actions.flatMap(action => engineSegmentOf(action)?.addresses ?? []);
-    return executeDnsEngineSegment({ ctx, project, environment: fresh(), descriptor: prepared.descriptor!, segment: { ...segment, addresses }, members: prepared.actions }, deps);
+    return executeDnsEngineSegment({ ctx, project, environment: fresh(), descriptor: prepared.descriptor!, segment: { ...segment, addresses }, members: prepared.actions, specRevisions }, deps);
   };
   const observe = (values: string[], nativeId = provider === 'gcp' ? gcpNativeId : `${cfZoneId}/${cfRecordId}`, type: DnsRecordType = 'TXT') => observations.set(`${name}|${type}`,
     { status: 'present', value: [{ nativeId, name: `${name}.`, type, values, ttl: 300, ...(provider === 'cloudflare' ? { proxied: false } : {}) }] });
@@ -674,6 +674,10 @@ describe('DNS shared application authority', () => {
     const configuration = f.plan.mock.calls.at(-1)![0].configuration;
     expect(JSON.stringify(configuration.files)).toContain('later-unrelated-owner-value');
     expect(JSON.stringify(configuration.files)).not.toContain('private-verification-token');
+    f.apply.mockClear();
+    const stopped = await f.execute(removed, { reviewed: 1, current: 2 });
+    expect(stopped.diagnostics.join(' ')).toContain('retire');
+    expect(f.apply).not.toHaveBeenCalled();
   });
   it('blocks retirement when a managed Cloudflare record changed outside the workflow', async () => {
     const f = fixture('cloudflare'); const first = await f.prepare(); const address = engineSegmentOf(first.actions[0])!.addresses[0];

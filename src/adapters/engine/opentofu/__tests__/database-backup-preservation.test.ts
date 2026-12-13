@@ -87,7 +87,7 @@ run "ordinary_plan" {
     expect(result.exitCode, result.output).toBe(0);
   }
 
-  it('preserves unrelated host IAM while creating, refreshing and removing a conditional cross-project connection with the pinned Google provider', async () => {
+  it.concurrent('preserves unrelated host IAM while creating, refreshing and removing a conditional cross-project connection with the pinned Google provider', async () => {
     const project = 'owner-project', consumer = 'child-project', email = 'hypervibe-runtime@child-project.iam.gserviceaccount.com';
     const host = { id: 'owner', name: 'owner', instanceName: 'primary-db', gcpProjectId: project, region: 'us-west1', createdAt: '2026-01-01T00:00:00Z' };
     const target = { projectId: 'app', environmentId: 'staging', consumerProjectId: consumer, region: host.region, hostEnvironment: host,
@@ -138,7 +138,7 @@ run "ordinary_plan" {
     } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
   }, 120_000);
 
-  it.each(['google', 'google-backup', 'aws', 'azure'])('validates an isolated recovery copy with the pinned %s provider', async provider => {
+  it.concurrent.each(['google', 'google-backup', 'aws', 'azure'])('validates an isolated recovery copy with the pinned %s provider', async provider => {
     const config: EngineConfiguration = { files: {}, resources: {} };
     const base = { database: 'app', point: { at: '2026-05-01T12:30:00Z' } };
     const group = '/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/hv-demo';
@@ -317,7 +317,7 @@ run "ordinary_plan" {
     }
   }, 120_000);
 
-  it('supplies a write-only setup password at saved apply and leaves the installed login alone on the next plan', async () => {
+  it.concurrent('supplies a write-only setup password at saved apply and leaves the installed login alone on the next plan', async () => {
     const project = 'demo-project', instance = 'hv-prod-db', region = 'us-central1';
     const generated = dedicatedDatabase({ projectId: project, region, database: { databaseName: 'app', instanceName: instance, setupLogin: true, wireServices: false } });
     // This fixture supplies an existing PostgreSQL instance. Exercise the generated login itself against the real Google provider.
@@ -389,7 +389,7 @@ run "ordinary_plan" {
     }
   }, 300_000);
 
-  it('reviews the backup tier and switch returned by the real Google provider before approving an existing instance', async () => {
+  it.concurrent('reviews the backup tier and switch returned by the real Google provider before approving an existing instance', async () => {
     const name = 'existing-production-db';
     const project = 'demo-project';
     const region = 'us-central1';
@@ -528,7 +528,7 @@ run "ordinary_plan" {
     }
   }, 300_000);
 
-  it('blocks an explicitly chosen Enterprise-only size for an existing Enterprise Plus database', async () => {
+  it.concurrent('blocks an explicitly chosen Enterprise-only size for an existing Enterprise Plus database', async () => {
     const instance = gcpInstance('medium');
     const backup = instance.settings[0].backup_configuration[0];
     // Seed an independently specified existing database; the second run uses the
@@ -547,7 +547,7 @@ run "ordinary_plan" {
 `, {}, true);
   }, 300_000);
 
-  it('preserves 30 existing Cloud SQL backups while allowing a supported Enterprise resize', async () => {
+  it.concurrent('preserves 30 existing Cloud SQL backups while allowing a supported Enterprise resize', async () => {
     const instance = gcpInstance('medium');
     const backup = instance.settings[0].backup_configuration[0];
     backup.backup_retention_settings[0].retained_backups = `\${var.seed ? 30 : ${backup.backup_retention_settings[0].retained_backups}}`;
@@ -564,7 +564,7 @@ run "ordinary_plan" {
 `);
   }, 300_000);
 
-  it('does not replace unreported Cloud SQL retention fields with environment defaults', async () => {
+  it.concurrent('does not replace unreported Cloud SQL retention fields with environment defaults', async () => {
     const instance = gcpInstance();
     const backup = instance.settings[0].backup_configuration[0];
     const retentionSettings = backup.backup_retention_settings[0];
@@ -585,7 +585,7 @@ run "ordinary_plan" {
 `, '', { backup_policy: { value: '${google_sql_database_instance.db.settings[0].backup_configuration[0]}' } });
   }, 300_000);
 
-  it('keeps existing AWS cluster backup retention', async () => {
+  it.concurrent('keeps existing AWS cluster backup retention', async () => {
     const configuration = buildAwsSharedConfiguration({ accountId: '111122223333', region: 'us-west-2', prefix: 'hv-app-shared',
       environmentId: 'shared-testing', database: { engineVersion: '18.6', minCapacity: 0, maxCapacity: 2 } });
     const database = configuration.files['database.tf.json'] as { resource: { aws_rds_cluster: { postgres: Record<string, unknown> } } };
@@ -608,7 +608,7 @@ run "ordinary_plan" {
 `);
   }, 300_000);
 
-  it('keeps existing Azure retention and redundant backups', async () => {
+  it.concurrent('keeps existing Azure retention and redundant backups', async () => {
     const configuration = buildAzureSharedConfiguration(fullSharedInput);
     const database = configuration.files['database.tf.json'] as { resource: { azurerm_postgresql_flexible_server: { postgres: Record<string, unknown> } } };
     const server = structuredClone(database.resource.azurerm_postgresql_flexible_server.postgres);

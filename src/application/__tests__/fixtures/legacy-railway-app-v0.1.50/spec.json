@@ -1,0 +1,78 @@
+{
+  "version": 1,
+  "project": "legacy-railway-app",
+  "gitRemoteUrl": "git@github.com:acme/legacy-railway-app.git",
+  "runtime": {
+    "kind": "node",
+    "version": "24",
+    "installCommand": "npm ci --omit=dev"
+  },
+  "github": {
+    "enabled": false
+  },
+  "environments": {
+    "staging": {
+      "hosting": {
+        "provider": "railway"
+      },
+      "services": {
+        "web": {
+          "workloadKind": "web",
+          "startCommand": "npm start",
+          "healthCheckPath": "/api/health",
+          "public": true
+        },
+        "worker": {
+          "workloadKind": "worker",
+          "startCommand": "npm run worker",
+          "public": false
+        }
+      },
+      "domain": "staging.legacy-app.example.com",
+      "email": {
+        "enabled": true
+      },
+      "envVars": {
+        "NODE_ENV": "production",
+        "APP_BASE_URL": "https://staging.legacy-app.example.com"
+      },
+      "deploy": {
+        "strategy": "branch",
+        "trigger": "ci",
+        "branch": "main"
+      }
+    },
+    "production": {
+      "hosting": {
+        "provider": "railway"
+      },
+      "services": {
+        "web": {
+          "workloadKind": "web",
+          "startCommand": "npm start",
+          "healthCheckPath": "/api/health",
+          "public": true
+        },
+        "worker": {
+          "workloadKind": "worker",
+          "startCommand": "npm run worker",
+          "public": false
+        }
+      },
+      "domain": "legacy-app.example.com",
+      "email": {
+        "enabled": true
+      },
+      "envVars": {
+        "NODE_ENV": "production",
+        "APP_BASE_URL": "https://legacy-app.example.com"
+      },
+      "deploy": {
+        "strategy": "branch",
+        "trigger": "ci",
+        "branch": "main",
+        "promoteFrom": "staging"
+      }
+    }
+  }
+}

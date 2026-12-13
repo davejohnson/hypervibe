@@ -14,7 +14,8 @@ Present costs honestly, including uncertainty. An authorization for one action
 does not authorize another provider resource or a changed plan.
 
 Stop dependent work after a blocked, failed, pending, or confirmation-required
-stage. Report what worked, what stopped, and the next decision. An explicit
+stage. Report what worked, what stopped, and the next decision in a few plain
+sentences. An explicit
 bounded `agentInstruction.action="continue"` permits only the stated work.
 Broad investigation or iteration requires the user's request and still cannot
 bypass resource ownership, confirmation, or secret boundaries.
@@ -68,7 +69,9 @@ Save the value first, then apply it. Non-secret values go in the environment's
 
 The existing Railway rollback workflow refuses the release already running. Do not push a commit, re-run a provider deployment or use
 a provider console to force a restart. If the deploy workflow needs a sync first,
-the tools say so: complete that reviewed `hv_plan`/`hv_apply` before dispatching.
+the tools say so: merge the pull request and run `hv_plan`/`hv_apply` again to
+update the applied deployment contract before dispatching (`redeployCurrent=true`
+restarts the existing image without updating that contract marker).
 
 ### Roll back application code
 
@@ -290,11 +293,15 @@ so Cloudflare can flatten the existing CNAME without deleting the serving record
 
 Use `hv_plan scope="domain-handoff"` on the target. The switch requires a
 current Google-issued certificate for the hostname and a successful HTTPS
-health response when connected directly to Google's addresses. Google labels
-native mappings Preview, discourages them for production, and may need the
-serving DNS changed before it can issue the certificate. If this prevents
-verification, the Worker continues serving and the direct cutover stays blocked.
-Discuss this limitation before choosing native mapping for a production apex.
+health response when connected directly to Google's addresses. Google labels native mappings Preview, discourages them for production, and may
+need the serving DNS changed before it can issue the certificate. If this
+prevents verification, the Worker continues serving and the direct cutover stays
+blocked. For an explicitly non-production environment (`production: false`),
+`hv_plan scope="domain-handoff" allowPendingCertificate=true` reviews moving DNS
+to Google first so Google can issue the certificate; explain that HTTPS can be
+unavailable until Google finishes and that the Worker stays available for
+rollback. Discuss this limitation before choosing native mapping for a
+production apex.
 [Google's requirements and limits](https://docs.cloud.google.com/run/docs/mapping-custom-domains)
 
 After a reviewed in-place DNS switch, Hypervibe waits at least the previous
@@ -331,22 +338,86 @@ any writes made since the switch before proposing a return to the source, and
 never call traffic restoration a data rollback. Verify provider and application
 results for this move; offline tests are not proof of live compatibility.
 
-## Observe an existing environment on a schedule
+## Opt in to a dedicated Google HTTPS load balancer
 
-When the user requests ongoing cloud runtime observation, set
-`runtimeObservation: { "branch": "<default branch>" }` on the selected
+For a public Cloud Run web service, `hv_spec` accepts an environment `googleHttpsLoadBalancer` and an optional app-wide
+`googleRoutingBudgetUsd`.
+The frontend needs a hostname, logical service and an independently selected
+existing DNS zone. For example:
+
+```json
+{
+  "googleRoutingBudgetUsd": 30,
+  "environments": {
+    "production": {
+      "googleHttpsLoadBalancer": {
+        "hostname": "app.example.com",
+        "service": "web",
+        "dns": {
+          "provider": "cloudflare",
+          "zone": { "id": "existing-zone-id", "accountId": "existing-account-id", "name": "example.com" },
+          "policy": { "proxy": "off" }
+        }
+      }
+    }
+  }
+}
+```
+
+Honor the app's ceiling when the owner sets one. Show the cost review for every paid route. Hypervibe models each
+dedicated frontend independently at USD 0.025 per hour for forwarding, about
+USD 18.25 for 730 hours or USD 18.60 for a 31-day month. Processing, transfer,
+the service and other Google charges are additional. The routing budget gates
+the configured fixed estimate. Cloud billing can exceed it with usage. Keep a
+working lower-cost route if the app's ceiling is below these amounts.
+[Google Cloud network pricing](https://cloud.google.com/vpc/network-pricing)
+
+Use `hv_connections provider="cloudrun" action="prepare" frontendAccess="lifecycle"`
+with the selected project and environment to review the Google APIs and the
+deployment identity's project-scoped load-balancing and certificate permissions.
+Use the ordinary target infrastructure plan and apply steps. First Google supplies
+a per-project certificate DNS authorization. The saved DNS plan publishes it and
+Hypervibe waits for public DNS and an issued certificate before preparing the paid
+listener. Traffic uses IPv4, HTTPS on port 443, and the declared regional Cloud
+Run backend. Set `redirectHttp: true` when existing HTTP links should redirect to
+the same hostname over HTTPS. Hypervibe checks that redirect directly at Google
+before moving an existing Worker route. The redirect adds a forwarding rule to the same IP address. Google’s forwarding-rule tier determines any additional cost. The traffic plan checks the live certificate, Google routing chain
+and direct HTTPS. Review any adoption of an existing IPv4 record. Public DNS and
+the application health check both need to verify before the hostname is serving.
+[Google's serverless load balancer](https://docs.cloud.google.com/load-balancing/docs/https/setup-global-ext-https-serverless)
+and [DNS-authorized certificates](https://docs.cloud.google.com/certificate-manager/docs/deploy-google-managed-dns-auth).
+
+When Hypervibe owns the forwarding Worker and its traffic record, select the
+same hostname, public Cloud Run service and DNS zone for the load balancer.
+The infrastructure plan stages Google's address on a separate name while the
+Worker serves. Once Google serves healthy HTTPS directly for the public hostname,
+use the domain-handoff plan to move its existing CNAME. After the previous DNS
+TTL and a healthy public HTTPS response, withdraw the Worker route. Review
+`retireForwarder=true` to remove its unused script. The DNS switch review
+includes instructions to restore the Worker before its route is withdrawn. If
+Google no longer has the HTTPS certificate or listener and still has redirect
+resources, move any remaining traffic to a working route before reviewing
+frontend retirement and recreation.
+
+For a different serving CNAME or IPv6 route, identify its owner and prepare its
+hostname handoff before provisioning the listener. To retire a dedicated
+frontend, first move or release any public traffic that still depends on it. Remove the
+frontend from the spec and apply its reviewed DNS retirement before deleting
+the Google resources. The final ownership check confirms each Google resource is
+gone. The generated configuration and synthetic provider stages are exercised in
+CI. Live provisioning and production traffic require verification in the target
+account.
+
+## Monitor an environment with native cloud alarms
+
+When the user wants cloud monitoring alerts, set `alarms: true` on the selected
 Cloud Run, AWS ECS or Azure Container Apps environment through `hv_spec`.
-Use `hv_launch stopAfter="infrastructure"` to review access, plan and apply
-the observer and native monitoring resources. Plan again after a Google Cloud infrastructure change to review monitoring for its applied targets. An enrolled environment can keep its native storage, database, cache or queue monitoring after the final workload is retired. Show the plan’s coverage gaps and the cloud resource each alert measures. For environments with workloads, GitHub runs a separate
-observer every five minutes by default. Set `intervalMinutes` to 10, 15 or 30 for a lower polling frequency. Explain the runner usage, retained artifacts
-and potential cloud monitoring charges when reviewing costs.
-Commit the resulting spec, applied bindings and generated
-`.github/workflows/hypervibe-observe-<environment>.yml` to the default
-branch. Verify a subsequent scheduled report’s log and job coverage.
-Provider read failures or delayed runs can leave a monitoring gap.
-To retire it, remove the option, apply the reviewed removal and commit the
-binding and workflow changes. Use a released runner that includes the
-observer command before enrolling an application.
+Use `hv_launch stopAfter="infrastructure"` (or `hv_plan` / `hv_apply`) to
+review and apply native dashboards and alert policies. Plan again after a
+Google Cloud infrastructure change to review monitoring for its applied targets.
+`hv_status` reads alarm state on demand with no scheduled GitHub Actions cron.
+Show the plan’s coverage gaps and any cloud monitoring charges when reviewing
+costs. To retire alarms, set `alarms: false` and apply the reviewed removal.
 
 ## Diagnose, inspect, and adopt
 
@@ -424,56 +495,21 @@ or administrative SQL login does not verify application credentials, deployment
 provenance or operation. This exception authorizes no SQL mutations, credential
 rotation, deployment or other infrastructure changes.
 
-Password rotation requires the dedicated reviewed database credential lifecycle
-through `hv_spec`, `hv_plan scope="credentials"`, and exact confirmed `hv_apply`
-actions. Updating an initialization variable alone does not change the actual
-database password. Resume an uncertain attempt with its retained plan and same
-encrypted replacement; do not generate another password or bypass an unsupported
-native capability. Production diagnosis does not authorize rotation, deployment,
-new access paths, session termination or data changes.
+Hypervibe has paused runtime secret age reports and managed password rotation
+on Google Cloud, AWS and Azure. Earlier specs may contain `secretRotation` or
+`database.passwordGeneration`. Hypervibe ignores those fields on upgrade.
+Existing credentials stay in place. For an interrupted change, keep the old
+credential available and use `hv_plan` to review any pending database or
+workload updates. Verify the app with `hv_health` before retiring a key at
+its issuer. A saved review that starts a password rotation requires a new plan.
 
 ## Operational tasks and recovery
-
-For ordinary repository configuration flags, use
-`devops.ci.repositoryVariables` in the existing canonical DevOps selection.
-GitHub Actions supports selected non-secret values on an existing external
-repository. Follow the current
-spec schema, plan the canonical environment, and apply only that persisted plan.
-Existing variables require explicit `adoptExisting: true`; adoption performs no
-provider write, and a different desired value needs another reviewed plan.
-Omission preserves values and local ownership. Never put credentials in these
-plain spec values. Ownership is local, so another workspace needs explicit
-adoption rather than importing a binding as authority.
-
-Inspect a flag through `hv_inspect provider="github" resource="repository-variable"`
-with the exact project or scope and optional name. Readback proves configuration,
-not workflow execution. A retained uncertain write gets a readback-only recovery
-plan; do not clear its journal or repeat the mutation through another tool.
-Verify subsequent scheduled or authorized workflow execution separately.
 
 Use supported Hypervibe commands and current action schemas for one-off database
 or application tasks. Do not temporarily change a release command to run a data
 operation. Preserve the exact environment, provider target, and deployment lock;
 an uncertain previous execution must be reconciled before any repeat that might
 duplicate effects.
-
-For an explicitly discarded database with completed `freshInitialization`, the
-optional `database.freshInitialization.bootstrap: { service, image }` selects a
-declared application service and an exact immutable configured image. The image
-must be independently observed; this review does not claim a successful release
-or a source commit. Preserve the application's existing canonical migration
-release command. Run `hv_plan` and confirm its private authentication action,
-then plan and confirm the separate schema-bootstrap action. Each action creates
-and removes one private temporary task through the supported provider capability.
-No public database access or standalone migration command is needed.
-
-Resume retained attempts through their reviewed plans; never clear recovery
-markers or rerun an uncertain migration manually. Report authentication,
-command exit, task cleanup and application operation separately. A successful
-bootstrap preserves application-deployment requirements and any explicit
-destructive-operation checkpoint. It does not require ordinary rollout to wait
-for backup health. Providers without the exact private task capability remain
-unsupported.
 
 For rollback or restore, inspect existing evidence through the supported
 Hypervibe workflow before proposing the action. Keep source identity, retained
@@ -486,10 +522,41 @@ provider combinations, missing recovery prerequisites, and unknown observations
 remain blockers. Do not reconstruct historical evidence from the current desired
 state or replace a retained baseline to make recovery appear possible.
 
-For destruction, use `hv_destroy` or the supported lifecycle plan and require
-the exact consequential confirmations. Preserve dependencies and stop after
-failed or unknown deletion. Report success only when terminal absence is
-verified; a submitted deletion request is not proof that data is gone.
+For managed-CI environments that need delegated runtime secret updates without
+deploying or changing unrelated infrastructure, use `hv_plan scope="secrets"`
+with `secretRefs`. For isolated removal of retained provider resources adopted
+through `hv_import` cleanup modes (on providers with a cleanup driver), use
+`hv_plan scope="retained-cleanup"` without deploy inputs.
+
+For iOS App Store Connect releases, use `hv_appstore_status` for read-only
+TestFlight builds, beta groups, testers, submission readiness and App ID
+capabilities, and `hv_appstore_submit` to preview and explicitly confirm
+promoting a verified TestFlight build to App Store review after verifying
+compatible deployed server evidence.
+
+For cloud shutdown and destruction, follow the supported order and require exact
+consequential confirmations at each step:
+
+1. Remove each cloud environment with `hv_plan scope="teardown"` (adding
+   `deleteFinalSnapshot=true` on AWS when the user also wants the final database
+   snapshot deleted) and `hv_apply`, then commit and push the removed release
+   workflow and spec/binding updates.
+2. On Google Cloud with `database.placement: "app"`, remove the empty shared
+   database server with `hv_plan scope="shared-database" intent="remove"` and
+   `hv_apply` (two confirmed steps: turn off deletion protection, then delete).
+3. Remove Hypervibe's cloud project/account setup with
+   `hv_connections action="remove-project"` (preview first, then confirm with
+   `previewId` and `confirm=true`): `provider="cloudrun"` with `gcpProjectId`
+   and `adminAuth="default"` (deletes a Hypervibe-created Google project,
+   including its container image repository, build bucket, Hypervibe state
+   bucket and logs), `provider="aws"` with `awsAccountId`, or `provider="azure"`
+   (confirming with `azureSubscriptionId` from the preview).
+4. Use `hv_destroy` only when the user wants to delete **local Hypervibe records**
+   (never touches provider resources).
+
+Preserve dependencies and stop after failed or unknown deletion. Report success
+only when terminal absence is verified; a submitted deletion request is not
+proof that data is gone.
 
 End with the practical outcome, exact public links where available, and any
 failed, skipped, pending, blocked, unsupported, or untested part. A command never

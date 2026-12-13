@@ -101,7 +101,7 @@ export interface LocalCommitReleaseTarget {
   resourceOf(name: string): string;
   /** The canonical cloud resource ID when the deploy API uses a short native name. */
   rollbackResourceOf?(name: string): string | undefined;
-  build(source: LocalCommitSource): Promise<{ image: string; imagesByService?: Record<string, string>; logsUrl?: string } | { error: string; logsUrl?: string; unknown?: boolean }>;
+  build(source: LocalCommitSource): Promise<{ image: string; imagesByService?: Record<string, string>; logsUrl?: string } | { error: string; logsUrl?: string; buildId?: string; unknown?: boolean }>;
   /** Records the built image before any workload switches, so new workloads are created from it. */
   recordImage(image: string, source: LocalCommitSource): void;
   releaseWorkload(workload: { name: string; kind: string; resource: string; image: string }): Promise<EngineReleaseResult>;
@@ -146,7 +146,8 @@ export async function runLocalCommitRelease(params: {
         if (action.id === 'build:image') {
           const built = await target.build(source);
           if ('error' in built) {
-            results.push({ service: 'image', status: built.unknown ? 'unknown' : 'failed', message: built.error, ...(built.logsUrl ? { buildLogsUrl: built.logsUrl } : {}) });
+            results.push({ service: 'image', status: built.unknown ? 'unknown' : 'failed', message: built.error,
+              ...(built.logsUrl && { buildLogsUrl: built.logsUrl }), ...(built.buildId && { buildId: built.buildId }) });
             return { success: false, ...(built.unknown ? { status: 'pending' as const } : {}), message: built.error, error: built.error };
           }
           image = built.image;

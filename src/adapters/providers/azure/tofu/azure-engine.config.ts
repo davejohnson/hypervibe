@@ -1,15 +1,15 @@
 import { directDatabaseAliasEntries } from '../../../../domain/services/database-env.js';
 import type { ServiceSpec } from '../../../../domain/spec/spec.schema.js';
+import { WORKER_WAKE_URL_KEY, workerWakeUrlEnvName } from '../../../../domain/spec/worker-mode.js';
+import { GCP_JOB_NODE_IMAGE } from '../../gcp/gcp-node-image.js';
 import { addAzureRecoveryCopy, type AzureRecoverySource } from './azure-recovery-copy.js';
 import { budgetMapping, type SpendWarning, environmentBudgetName } from '../../../../domain/services/spend-warning.js';
 import { addAzureMonitoring, addAzureDatabaseMonitoring, dedicatedServerAlertMapping } from './azure-monitoring.config.js';
-import type { ObserverFederation } from '../../../../domain/spec/runtime-observation.js';
 import { azureCiRegistry, azureSelectedBuildRegistry, type AzureBuildRegistry } from '../azure-ci-registry.js';
 import { azureBuildTaskContent, azureBuildTaskName } from '../azure-build-task.js';
 import crypto from 'crypto';
 import type { EngineCiIntent } from '../../../../domain/spec/engine-ci.js';
 import { sharedDatabaseServerDefaults } from '../../../../domain/spec/database-defaults.js';
-import { addAzureObserverConfiguration } from './azure-observer.config.js';
 import { addAzureCiConfiguration } from './azure-engine-ci.config.js';
 import type { EngineConfiguration, EngineResourceMapping } from '../../../../domain/ports/infrastructure-engine.port.js';
 
@@ -47,7 +47,7 @@ export interface AzureSharedInput extends AzurePlacement {
   databaseDns?: boolean;
 }
 
-interface AzureServerSettings { version: number; skuName?: string; storageMb?: number; monitorStorage?: true }
+interface AzureServerSettings { version: number; skuName?: string; storageMb?: number; monitorStorage?: true; availability?: 'zonal' | 'regional' }
 interface AzurePrivateServer extends AzureServerSettings {
   name: string;
   subnetId: string;
@@ -56,7 +56,7 @@ interface AzurePrivateServer extends AzureServerSettings {
   deployPrincipalId: string;
 }
 
-export interface AzureSharedNames { server: string; registry: string }
+export interface AzureSharedNames { server: string; registry: string; network: string }
 
 /** The shared Container Apps environment's name; a virtual network can only be chosen when it is created. */
 export const azureAppsEnvironmentName = (sharedPrefix: string): string => `${sharedPrefix}-apps`;
@@ -69,10 +69,8 @@ export interface AzureEngineInput extends AzurePlacement {
   spendWarning?: SpendWarning;
   retireSpendWarning?: boolean;
   ci?: EngineCiIntent;
-  observation?: ObserverFederation & { workspaceResourceId: string };
   /** `logsEnvironmentPending`: the shared app environment is created by this same apply, so the alert that reads its generated name waits for the next plan. */
   monitoring?: { project: string; postgresServerId?: string; workspaceResourceId?: string; logsEnvironmentPending?: boolean };
-  previousObserverServices?: string[];
   kind?: 'environment';
   /** Environment id stamped on owned resources so adoption can prove ownership. */
   environmentId: string;
@@ -93,6 +91,8 @@ export interface AzureEngineInput extends AzurePlacement {
    * own identity, and only those identities may read the secret. Omitted: every workload shares the runtime identity.
    */
   secretServices?: Record<string, string[]>;
+  /** Services that need their own managed identity (for example, service-scoped federated OIDC credentials). */
+  isolatedServices?: string[];
   /** Services that receive storage variables. Read only for a service with its own identity, which gets the storage role only when listed. */
   storageServices?: string[];
   /** Declared, present package token; only the build task can read it. */
@@ -101,6 +101,8 @@ export interface AzureEngineInput extends AzurePlacement {
   buildRegistry?: AzureBuildRegistry;
   /** Role assignments an interrupted apply created but the engine never recorded: address → Azure id, imported instead of recreated. */
   adoptRoleAssignments?: Record<string, string>;
+  /** Workers that previously used queue-triggered on-demand mode and may still own a fallback schedule job in state. */
+  retainedQueueWorkers?: string[];
 }
 
 interface AzureWorkloadInput {
@@ -123,7 +125,9 @@ export interface AzureWebServiceInput extends AzureWorkloadInput {
   targetPort: number;
   healthCheckPath?: string;
   alwaysOn?: boolean;
+  minInstances?: number;
   maxReplicas?: number;
+  concurrency?: number;
 }
 
 export interface AzureWorkerInput extends AzureWorkloadInput {
@@ -132,6 +136,30 @@ export interface AzureWorkerInput extends AzureWorkloadInput {
    * scaler, once a minute, with the waker login in WAKER_SECRET_KEY).
    */
   pendingWorkQuery?: string;
+  /** Scale 0↔1 on private internal HTTP POSTs to /_hypervibe/drain with a 5-minute fallback job. */
+  queueOnDemand?: boolean;
+  /** Container port listening for POST /_hypervibe/drain when queueOnDemand is true (defaults to 8080). */
+  targetPort?: number;
+  /** Minimum/fixed replicas for continuous workers (defaults to 1). */
+  minInstances?: number;
+  /** Maximum replicas for workers (defaults to 1 or minInstances). */
+  maxReplicas?: number;
+}
+
+export const AZURE_WORKER_DRAIN_PATH = '/_hypervibe/drain';
+export const AZURE_WORKER_FALLBACK_CRON = '*/5 * * * *';
+const AZURE_WORKER_FALLBACK_SCRIPT =
+  "fetch(process.env.WORKER_WAKE_URL, { method: 'POST', signal: AbortSignal.timeout(210000) }).then((r) => { if (!r.ok) process.exit(1); }).catch(() => process.exit(1));";
+
+/** Private internal Container Apps Environment wake URL (Envoy short-name service discovery, never public). */
+export function azureWorkerWakeUrl(resourceName: string): string {
+  return `http://${resourceName}${AZURE_WORKER_DRAIN_PATH}`;
+}
+
+/** Container Apps Job name (2-32 chars) for an on-demand worker's 5-minute fallback wake job. */
+export function azureFallbackJobName(resourceName: string): string {
+  if (resourceName.length <= 29) return `${resourceName}-fb`;
+  return `${resourceName.slice(0, 22).replace(/-+$/, '')}-${suffixOf(resourceName, 'fallback')}-fb`;
 }
 
 export interface AzureJobInput extends AzureWorkloadInput {
@@ -166,7 +194,7 @@ const compact = (value: string) => value.replace(/[^a-z0-9]/g, '');
 /** Globally unique names get a short suffix from the subscription, so they are stable and never collide with another tenant's. */
 export function azureSharedNames(input: Pick<AzureSharedInput, 'subscriptionId' | 'prefix' | 'label'>): AzureSharedNames {
   const suffix = suffixOf(input.subscriptionId, input.prefix, input.label);
-  return { server: `${input.prefix.slice(0, 56).replace(/-+$/, '')}-${suffix}`, registry: `${compact(input.prefix).slice(0, 44)}${suffix}` };
+  return { server: `${input.prefix.slice(0, 56).replace(/-+$/, '')}-${suffix}`, registry: `${compact(input.prefix).slice(0, 44)}${suffix}`, network: input.prefix + '-net' };
 }
 
 export function azureStorageAccountName(input: Pick<AzureEngineInput, 'subscriptionId' | 'environmentId' | 'prefix'>): string {
@@ -240,7 +268,7 @@ export function buildAzureSharedConfiguration(input: AzureSharedInput): EngineCo
     // environment can join a network only when it is created, which is why the group shares one.
     'network.tf.json': {
       resource: {
-        azurerm_virtual_network: { main: { name: `${input.prefix}-net`, ...placed, address_space: [AZURE_NETWORK.space] } },
+        azurerm_virtual_network: { main: { name: names.network, ...placed, address_space: [AZURE_NETWORK.space] } },
         azurerm_subnet: {
           apps: subnet('apps', AZURE_NETWORK.apps, { delegation: [{ name: 'apps', service_delegation: [{ name: 'Microsoft.App/environments',
             actions: ['Microsoft.Network/virtualNetworks/subnets/join/action'] }] }] }),
@@ -300,7 +328,10 @@ const sharedDatabaseMapping: EngineResourceMapping = {
 function addAzurePostgresServer(configuration: EngineConfiguration, input: AzurePlacement, server: AzurePrivateServer, tags: Record<string, string>, dnsResources: Record<string, unknown> = {}) {
   if (!Number.isInteger(server.version) || server.version < 13 || server.version > 18) throw new Error(`PostgreSQL ${server.version} is not supported.`);
   const dedicated = Boolean(tags['hv-environment']);
-  const mapping = dedicated ? { ...sharedDatabaseMapping, actionId: 'database:postgres', name: 'dedicated database server' } : sharedDatabaseMapping;
+  const regionalHa = server.availability === 'regional';
+  const mapping = dedicated
+    ? { ...sharedDatabaseMapping, actionId: 'database:postgres', name: 'dedicated database server', costAttributes: [...(sharedDatabaseMapping.costAttributes ?? []), 'high_availability.*.mode'] }
+    : sharedDatabaseMapping;
   for (const address of ['azurerm_postgresql_flexible_server.postgres', 'azurerm_postgresql_flexible_server_active_directory_administrator.deploy', 'azurerm_private_endpoint.postgres']) {
     configuration.resources[address] = mapping;
   }
@@ -315,12 +346,13 @@ function addAzurePostgresServer(configuration: EngineConfiguration, input: Azure
         sku_name: server.skuName ?? sharedDatabaseServerDefaults.azure.skuName,
         storage_mb: server.storageMb ?? sharedDatabaseServerDefaults.azure.storageMb, auto_grow_enabled: true,
         backup_retention_days: 7, geo_redundant_backup_enabled: false,
+        ...(regionalHa ? { high_availability: [{ mode: 'ZoneRedundant' }] } : {}),
         // Never reachable from the internet. Hypervibe creates logins from a job inside the network (runAzureSetupSql).
         public_network_access_enabled: false,
         administrator_login: 'hvadmin', administrator_password_wo: '${ephemeral.random_password.postgres_admin.result}', administrator_password_wo_version: 1,
         authentication: [{ active_directory_auth_enabled: true, password_auth_enabled: true, tenant_id: input.tenantId }],
         // Azure picks the zone; ordinary infrastructure also preserves native backup policy.
-        lifecycle: [{ ignore_changes: ['zone', 'backup_retention_days', 'geo_redundant_backup_enabled'] }],
+        lifecycle: [{ ignore_changes: ['zone', ...(regionalHa ? ['high_availability[0].standby_availability_zone'] : []), 'backup_retention_days', 'geo_redundant_backup_enabled'] }],
       } },
       azurerm_postgresql_flexible_server_active_directory_administrator: { deploy: {
         server_name: '${azurerm_postgresql_flexible_server.postgres.name}', resource_group_name: input.resourceGroup, tenant_id: input.tenantId,
@@ -349,6 +381,15 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   });
 
   const workers = input.workers ?? [];
+  const queueWorkers = workers.filter((worker) => worker.queueOnDemand);
+  const wakeEnv: Record<string, string> = {};
+  for (const worker of queueWorkers) {
+    wakeEnv[workerWakeUrlEnvName(worker.logicalName)] = azureWorkerWakeUrl(worker.resourceName);
+  }
+  if (queueWorkers.length === 1) {
+    wakeEnv[WORKER_WAKE_URL_KEY] = azureWorkerWakeUrl(queueWorkers[0]!.resourceName);
+  }
+  const wakeEnvKeys = Object.keys(wakeEnv);
   const onDemand = workers.some((worker) => worker.pendingWorkQuery);
   const secretKeys = [...new Set([...(input.secretKeys ?? []).filter((key) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)), ...(onDemand ? [WAKER_SECRET_KEY] : [])])];
   const secrets = secretKeys.map((key) => ({ key, name: azureSecretName(key), vaultName: azureVaultSecretName(input.environmentName, key) }));
@@ -363,7 +404,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   for (const key of scopes.keys()) {
     if (key === WAKER_SECRET_KEY || ['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)) throw new Error(`Secret ${key} cannot be limited to named services on Azure.`);
   }
-  const ownIdentity = new Set([...scopes.values()].flat());
+  const ownIdentity = new Set([...[...scopes.values()].flat(), ...(input.isolatedServices ?? [])]);
   const identityOf = (logicalName: string) => ownIdentity.has(logicalName) ? `app_${azureKey(logicalName)}` : 'runtime';
   /** The secrets one workload may read. The shared identity never reads a limited secret, whoever asks. */
   const secretsOf = (logicalName: string, scaleRule: boolean) => ownIdentity.has(logicalName)
@@ -478,7 +519,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   const container = (workload: AzureWorkloadInput, extra: Record<string, unknown> = {}, scaleRule = false) => {
     const runtimeSecrets = secretsOf(workload.logicalName, scaleRule).filter(({ key }) => key !== WAKER_SECRET_KEY);
     const database = runtimeSecrets.find(({ key }) => key === 'DATABASE_URL');
-    const conflicts = Object.keys(workload.env ?? {}).filter((name) => secretKeys.includes(name) || name === 'AZURE_CLIENT_ID');
+    const conflicts = Object.keys(workload.env ?? {}).filter((name) => secretKeys.includes(name) || name === 'AZURE_CLIENT_ID' || wakeEnvKeys.includes(name));
     if (conflicts.length) throw new Error(`${conflicts.join(', ')} ${conflicts.length === 1 ? 'is' : 'are'} set by Hypervibe; remove ${conflicts.length === 1 ? 'it' : 'them'} from envVars.`);
     return {
       name: 'app', image: workload.initialImage, cpu: workload.cpu ?? 0.25, memory: `${workload.memory ?? 0.5}Gi`,
@@ -488,6 +529,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
         ...Object.entries(workload.env ?? {}).filter(([key]) => !['NODE_AUTH_TOKEN', 'NPM_TOKEN'].includes(key)).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value: value.replace(/([$%])\{/g, '$1$1{') })),
         // DefaultAzureCredential picks the runtime identity with this; it is an id, not a secret.
         { name: 'AZURE_CLIENT_ID', value: `\${azurerm_user_assigned_identity.${identityOf(workload.logicalName)}.client_id}` },
+        ...Object.entries(wakeEnv).sort(([a], [b]) => a.localeCompare(b)).map(([name, value]) => ({ name, value })),
         ...runtimeSecrets.map(({ key, name }) => ({ name: key, secret_name: name })),
         ...directDatabaseAliasEntries(database?.name, workload.databaseEnvAliases).map(([name, secret_name]) => ({ name, secret_name })),
       ],
@@ -519,12 +561,15 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     resources[`azurerm_container_app.${key}`] = { actionId: `service:${service.logicalName}`, kind: 'service', name: service.logicalName, billable: true,
       costAttributes: ['template.*.container.*.cpu', 'template.*.container.*.memory', 'template.*.min_replicas', 'template.*.max_replicas'] };
     const probe = service.healthCheckPath ? { path: service.healthCheckPath, port: service.targetPort, transport: 'HTTP' } : undefined;
+    const minReplicas = service.minInstances ?? (service.alwaysOn ? 1 : 0);
+    const maxReplicas = service.maxReplicas ?? Math.max(2, minReplicas);
     apps[key] = {
       name: service.resourceName, revision_mode: 'Single', ...platform(service),
       ingress: [{ external_enabled: service.public, target_port: service.targetPort, transport: 'auto', allow_insecure_connections: false,
         traffic_weight: [{ latest_revision: true, percentage: 100 }] }],
       template: [{
-        min_replicas: service.alwaysOn ? 1 : 0, max_replicas: service.maxReplicas ?? 2,
+        min_replicas: minReplicas, max_replicas: maxReplicas,
+        ...(service.concurrency !== undefined ? { http_scale_rule: [{ name: 'http-concurrency', concurrent_requests: String(service.concurrency) }] } : {}),
         container: [container(service, probe ? { readiness_probe: [probe], startup_probe: [probe] } : {})],
       }],
       // The release path (CI or hv_deploy) owns the image after creation.
@@ -532,17 +577,53 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     };
     outputs[`service_${key}_url`] = { value: `https://\${azurerm_container_app.${key}.ingress[0].fqdn}` };
   }
+  const jobs: Record<string, unknown> = {};
   for (const worker of workers) {
     checkName(worker.resourceName);
     const key = azureKey(worker.logicalName);
-    resources[`azurerm_container_app.${key}`] = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true,
+    const mapping: EngineResourceMapping = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true,
       costAttributes: ['template.*.container.*.cpu', 'template.*.container.*.memory', 'template.*.min_replicas', 'template.*.max_replicas'] };
+    resources[`azurerm_container_app.${key}`] = mapping;
+    if (worker.queueOnDemand) {
+      const fallbackName = azureFallbackJobName(worker.resourceName);
+      checkName(fallbackName);
+      apps[key] = {
+        name: worker.resourceName, revision_mode: 'Single', ...platform(worker),
+        // Internal-only ingress inside the Container Apps Environment VNet; short-name http://<app> routing requires allow_insecure_connections.
+        ingress: [{ external_enabled: false, target_port: worker.targetPort ?? 8080, transport: 'auto', allow_insecure_connections: true,
+          traffic_weight: [{ latest_revision: true, percentage: 100 }] }],
+        template: [{
+          min_replicas: 0, max_replicas: worker.maxReplicas ?? 1,
+          http_scale_rule: [{ name: 'wake', concurrent_requests: '1' }],
+          container: [container(worker)],
+        }],
+        lifecycle: [{ ignore_changes: ['template[0].container[0].image', 'workload_profile_name'] }],
+      };
+      jobs[`${key}_fallback`] = {
+        name: fallbackName, location: input.location, resource_group_name: input.resourceGroup,
+        container_app_environment_id: input.shared.appsEnvironmentId, tags,
+        replica_timeout_in_seconds: 240, replica_retry_limit: 0,
+        schedule_trigger_config: [{ cron_expression: AZURE_WORKER_FALLBACK_CRON, parallelism: 1, replica_completion_count: 1 }],
+        template: [{
+          container: [{
+            name: 'wake', image: GCP_JOB_NODE_IMAGE, cpu: 0.25, memory: '0.5Gi',
+            command: ['node'], args: ['-e', AZURE_WORKER_FALLBACK_SCRIPT],
+            env: [{ name: WORKER_WAKE_URL_KEY, value: azureWorkerWakeUrl(worker.resourceName) }],
+          }],
+        }],
+        depends_on: [`azurerm_container_app.${key}`],
+        lifecycle: [{ ignore_changes: ['workload_profile_name'] }],
+      };
+      resources[`azurerm_container_app_job.${key}_fallback`] = { actionId: `service:${worker.logicalName}`, kind: 'service', name: worker.logicalName, billable: true };
+      continue;
+    }
     apps[key] = {
       name: worker.resourceName, revision_mode: 'Single', ...platform(worker, Boolean(worker.pendingWorkQuery)),
       template: [{
         // On demand: KEDA counts pending work once a minute and starts one replica while it is above zero.
         // The server never pauses on Azure, so counting keeps nothing awake that would otherwise sleep.
-        min_replicas: worker.pendingWorkQuery ? 0 : 1, max_replicas: 1,
+        min_replicas: worker.pendingWorkQuery ? 0 : (worker.minInstances ?? 1),
+        max_replicas: worker.pendingWorkQuery ? (worker.maxReplicas ?? 1) : (worker.maxReplicas ?? Math.max(1, worker.minInstances ?? 1)),
         ...(worker.pendingWorkQuery ? {
           polling_interval_in_seconds: 60, cooldown_period_in_seconds: 300,
           custom_scale_rule: [{ name: 'pending-work', custom_rule_type: 'postgresql',
@@ -554,9 +635,14 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
       lifecycle: [{ ignore_changes: ['template[0].container[0].image', 'workload_profile_name'] }],
     };
   }
+  for (const retained of input.retainedQueueWorkers ?? []) {
+    const address = `azurerm_container_app_job.${azureKey(retained)}_fallback`;
+    if (!(address in resources)) {
+      resources[address] = { actionId: `service:${retained}`, kind: 'service', name: retained, billable: true };
+    }
+  }
   if (Object.keys(apps).length) files['apps.tf.json'] = { resource: { azurerm_container_app: apps }, ...(Object.keys(outputs).length ? { output: outputs } : {}) };
 
-  const jobs: Record<string, unknown> = {};
   for (const job of input.jobs ?? []) {
     checkName(job.resourceName);
     const key = azureKey(job.logicalName);
@@ -573,9 +659,6 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
   }
   if (Object.keys(jobs).length) files['jobs.tf.json'] = { resource: { azurerm_container_app_job: jobs } };
   addAzureCiConfiguration(input, files, resources);
-  if (input.observation || input.previousObserverServices) {
-    addAzureObserverConfiguration(input, files, resources);
-  }
   const warning = input.spendWarning;
   if (warning || input.retireSpendWarning) resources['azurerm_consumption_budget_resource_group.environment'] = budgetMapping(warning, 'in the billing account currency');
   if (warning) files['budget.tf.json'] = { resource: { azurerm_consumption_budget_resource_group: { environment: {
@@ -587,7 +670,7 @@ export function buildAzureEnvironmentConfiguration(input: AzureEngineInput): Eng
     notification: ['Actual', 'Forecasted'].map(threshold_type => ({ threshold_type, threshold: 100,
       operator: 'GreaterThanOrEqualTo', contact_emails: [warning.ownerEmail], enabled: true })),
   } } } };
-  if (input.monitoring || input.observation || input.previousObserverServices) addAzureMonitoring(input, files, resources);
+  if (input.monitoring) addAzureMonitoring(input, files, resources);
 
   files['outputs.tf.json'] = { output: {
     runtime_identity_client_id: { value: '${azurerm_user_assigned_identity.runtime.client_id}' },

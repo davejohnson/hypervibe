@@ -49,8 +49,11 @@ describe('local review catalog', () => {
       } })).toBe(0);
     } finally { vi.unstubAllEnvs(); }
     expect(diagram).toContain('Example / prod / Azure');
-    expect(diagram).toContain('database postgres [unchanged]');
-    expect(diagram).toContain('service web [update]\n  \\-- needs database postgres');
+    expect(diagram).toContain('database postgres');
+    expect(diagram).toContain('UNCHANGED');
+    expect(diagram).toContain('service web');
+    expect(diagram).toContain('UPDATE');
+    expect(diagram).toContain('← needs database postgres');
     expect(diagram).not.toContain('absent');
   });
 
@@ -148,8 +151,33 @@ describe('local review catalog', () => {
     expect(() => catalog.approve(id,digest)).toThrow();
   });
 
-  function savedGoogleSetup() {
-    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir};
+  it('marks a persisted shared-state dns-engine plan awaiting approval instead of review only', () => {
+    const engineId = randomUUID(), configuration = { files: {}, resources: {} }, binary = Buffer.from('encrypted dns plan');
+    const state = { provider: 'dns-cloudflare', projectId: 'p', environmentId: 'e', partition: 'environment' as const };
+    const folder = path.join(dir, 'engine', 'dns-cloudflare', 'p', 'e', 'environment', 'plans');
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, engineId + '.config.json'), JSON.stringify(configuration));
+    fs.writeFileSync(path.join(folder, engineId + '.tfplan'), binary);
+    const baseSegment = { id: 'opentofu:' + engineId, engine: 'opentofu' as const, engineVersion: OPENTOFU_VERSION,
+      planDigest: createHash('sha256').update(binary).digest('hex'), configurationDigest: configurationDigest(configuration),
+      providerVersions: { 'cloudflare/cloudflare': '5.19.1' }, projectStateDigest: 'c'.repeat(64) };
+    const saved = {
+      kind: 'hv_plan', scope: 'dns-engine', environmentName: 'prod', specRevision: 2, observedFingerprint: null,
+      actions: [{ id: 'dns:cloudflare_dns_record.traffic', type: 'destroy', verified: true, requiresConfirm: true,
+        resource: { kind: 'domain', name: 'staging.example.com', provider: 'dns-cloudflare' },
+        reason: 'Stop forwarding staging.example.com, step 1 of 2.',
+        metadata: { operation: 'dnsEngine', engineSegment: { ...baseSegment, addresses: ['cloudflare_dns_record.traffic'] } } }],
+      dns: { descriptor: { version: 1, planId: engineId, segment: baseSegment, state,
+        zone: { provider: 'cloudflare', zoneId: 'a'.repeat(32), zoneName: 'example.com', scope: { accountId: 'b'.repeat(32) } },
+        owner: 'edge-domain', domain: 'staging.example.com', connectionId: 'conn-1', zoneFingerprint: 'fp-1', payloadEncrypted: 'cipher' } },
+    };
+    db.prepare('UPDATE runs SET plan=? WHERE id=?').run(JSON.stringify(saved), id);
+    const catalog = new LocalReviewCatalog(dir);
+    expect(catalog.get(id)).toMatchObject({ status: 'Awaiting approval', approval: { digest: expect.any(String) } });
+  });
+
+  function savedGoogleSetup(provider?: 'gcp' | 'google-recaptcha') {
+    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir,provider};
     const folder = setupPlansDirectory(scope);
     fs.mkdirSync(folder,{recursive:true});
     const planId = 'setup-'+randomUUID(), intent = 'a'.repeat(64), createdAt = new Date().toISOString();
@@ -172,8 +200,8 @@ describe('local review catalog', () => {
     return {scope,folder,planId,intentFile,saved,catalog,reportFile,snapshot};
   }
 
-  it('shows complete permission changes and rechecks the native setup manifest and encrypted plan', () => {
-    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup();
+  it.each(['gcp', 'google-recaptcha'] as const)('rechecks the saved %s setup manifest and native plan', provider => {
+    const {folder,planId,saved,catalog,reportFile,snapshot} = savedGoogleSetup(provider);
     fs.unlinkSync(reportFile); // Older previews have only the native plan.
     expect(catalog.get(planId)?.status).toBe('Awaiting approval');
     fs.writeFileSync(reportFile,snapshot);

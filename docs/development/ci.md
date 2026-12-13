@@ -32,7 +32,21 @@ Evaluate CI conditions only where their required context exists. Execute generat
 
 ## DG-064
 
-Treat a managed GitHub Actions workflow's reviewed content hash plus semantic input hash as its lock. Environment values and generator implementation changes alone must not rewrite a deployed workflow; change the renderer revision for an intentional template migration. When stable provider identities need both workflow publication and runtime updates, publish and re-observe the workflow in its own plan stage before authorizing provider mutations.
+Treat a managed GitHub Actions workflow's reviewed content hash plus semantic input hash as its lock. Environment values and generator implementation changes alone must not rewrite a deployed workflow; change the renderer revision for an intentional template migration. Publish executable changes separately and re-observe the installed files before dependent runtime changes. An already verified DNS attachment can be reviewed independently.
+
+A reviewed revision 9 server workflow can keep its original deployment
+record format when it still matches the exact target, trigger, migration,
+provider and production source checks. Promotion, API and mobile consumers
+of earlier evidence still need a reviewed gate that understands both formats.
+Revision 10 workflows can likewise
+stay pinned. Newly rendered gates can use a narrower marker for forward
+releases. The planner and job share one projection that excludes valid DNS
+TTLs on the environment, aliases, HTTPS load balancer and redirects. Keep
+zone, routing, service, runtime, migration, secret and unknown fields in the
+contract. Recheck the observed workflow and previous marker before writing
+the new format. Until a reviewed workflow update installs this gate, older
+jobs still require their original record. Never project TTLs out of the
+source fingerprint used for release evidence, promotion or rollback.
 
 ## DG-065
 
@@ -99,14 +113,20 @@ files, then creates a fresh branch at that commit. The publication receipt binds
 the repository, environment branch, base, workflow inputs and immutable head.
 Retries reobserve the exact branch and PR even after an unclear response or an
 edited PR description. Closing or merging a PR permits a new proposal from the
-current default branch; the prior branch stays intact. For legacy publications,
-GitHub must confirm the exact repository, head branch and base branch of every
-PR. If an older publisher reused the legacy branch, a complete history of
-distinct closed PRs permits a fresh branch named for the highest PR number.
-Any retained legacy ref must still point to that PR's head commit. An open
-proposal on an earlier successor branch is reused only if the receipt matches.
-Unfinished or unrecognized work there blocks a new publication.
-A changed head, an active legacy PR or unowned work requires owner review.
+current default branch. The prior branch stays intact.
+
+Discover active work from GitHub's matching branch refs and open pull requests,
+including legacy branch names. Follow every page of open reviews. Do not walk
+the chain of deleted branches. A retained tip must match its latest closed proposal,
+an exact active proposal or a verifiable unfinished publication. Check the
+actual repository, branch, base and head. A renamed PR is still the same PR.
+Changed or unrecognized live work must be reviewed before proceeding.
+
+A new proposal uses the current default-branch SHA in its name. Skip occupied
+names and names used by closed proposals on that same base. Never move or
+delete a ref. On loss of the local receipt, the deterministic publication
+commit on this base can prove the full reviewed change. Resume only if that
+exact commit matches the live head and recheck the pull request.
 Review or finish the existing PR and run a fresh publication plan. Publication
 only prepares repository changes for review.
 
@@ -133,6 +153,17 @@ A versioned credential operation needs a provider observation of the version
 adopted by each exact deployment. Current managed workflows cannot establish
 that fact and reject versioned requests before deploying. Railway continues to
 emit native deployment IDs for unversioned operations.
+
+A TestFlight environment can retain its app identity and signing environment
+while declaring `ios.release.serverEnvironment` for a different Cloud Run
+backend. The named backend needs a published Hypervibe branch release workflow
+and applied workload identities. The generated mobile workflow verifies the
+producer at the deployed commit, selects the exact successful run attempt and
+checks the receipt against the recorded Cloud Run resources and image digests.
+It verifies the same evidence again before upload and records the digest of the
+original receipt. Existing deployments keep their v4 evidence contract.
+The Cloud Run receipt mode covers TestFlight builds and distribution. App Store
+review submission and API-version promotion still require their existing proof.
 
 ## DG-128
 
@@ -229,6 +260,18 @@ separate evidence requirements below. Existing Actions runs keep the workflow
 and runner they started with. Install the updated managed workflow on the release
 branch and start a fresh run to use these checks.
 
+For AWS and Azure, ordinary launch keeps a recorded release wrapper when
+its exact bytes still render for the applied policy and its stable runner is
+supported (0.1.54 through the installed 0.1 patch, subject to the binding
+reader floor). Bump the compatibility floor when a prior runner cannot read
+the full project or safely release it. The 0.1.53 runner needs the original
+deployment hash and rejects newer service fields even in other environments.
+To adopt the
+installed runner explicitly, including when using a newer spec feature, prepare
+the CI workflow with `hv_launch` and `stopAfter: ci-workflow`. Review and publish
+the workflow and corresponding bindings together. Receipt recognition for
+rollback does not make an old wrapper suitable for new releases.
+
 Rollback freezes the selected artifact, successful producing run, immutable
 source, target identities and current execution state, then re-observes them
 before dispatch. Pin the latest and source workflow attempts when dispatching.
@@ -265,33 +308,17 @@ that provenance. Preserve app-scoped concurrency and the current
 [API/mobile contract](../api-mobile-releases.md); optional mobile capabilities do
 not become prerequisites for a server deployment.
 
-## Scheduled Cloud Run observations
+## Cloud Monitoring alarms
 
-An environment with Cloud Run workloads and `runtimeObservation.branch` uses
-a dedicated Google service account and Workload Identity Federation pool. The trust condition
-binds the numeric GitHub repository ID, repository name, exact collector
-workflow file, verified default branch, GitHub-hosted runner, event, and
-first run attempt. The collector assumes the account without a stored key.
-Google grants `logging.logEntries.list` at project scope, so this identity
-can read non-private log entries across that Google project. The collector
-queries logs for the applied Cloud Run workloads only. Each bound scheduled
-job grants `run.executions.list` on that job.
+Cloud Run, AWS ECS and Azure Container Apps environments with `alarms: true`
+provision native cloud dashboards and alert policies read on demand by
+`hv_status` with no scheduled GitHub Actions polling workflow.
 
-Use `hv_plan` and `hv_apply` to review and apply Google monitoring changes.
-When infrastructure changes first, run another plan after it settles. The
-monitoring plan uses the applied identities and shows the Google project
-administrator changes. `hv_launch` with `stopAfter: "infrastructure"` also
-walks through these stages. Review the selected grants, dashboard and alert
-policies, then approve the saved plan. Commit the exported workload observer
-binding and generated workflow to the default branch when prompted.
-
-Cloud Monitoring tracks dedicated Cloud SQL instance CPU, Redis memory
-utilization, Pub/Sub subscription backlog age and Cloud Storage server errors.
-On a shared Cloud SQL server, Hypervibe monitors deadlocks for the bound
-tenant database. Server-wide CPU is shared across tenants.
-A resource-only environment gets native monitoring without a GitHub identity.
-After the last workload is removed, the same review revokes collector access
-and retains applicable resource charts. Removing monitoring revokes the
-grants and removes the dashboard and alerts. Hypervibe disables and retains
-previously created accounts, pools and providers so the environment can resume
-monitoring during Google's soft-deleted-name retention period.
+On Google Cloud, use `hv_plan` and `hv_apply` (or `hv_launch` with
+`stopAfter: "infrastructure"`) to review and apply Google monitoring changes
+after infrastructure settles. Cloud Monitoring tracks services, jobs, dedicated
+Cloud SQL instance CPU, shared Cloud SQL tenant deadlocks, Redis memory
+utilization, Pub/Sub subscription backlog age and Cloud Storage server errors,
+and grants the deployment identity read-only `roles/monitoring.viewer` so
+`hv_status` can read alarm state. Turning off `alarms` removes the dashboard,
+alert policies, monitoring viewer grant, and any legacy observer resources.

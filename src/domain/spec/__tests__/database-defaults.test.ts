@@ -41,6 +41,25 @@ describe('host-native database default', () => {
     }
   });
 
+  it('accepts a connection cap only for a database on a shared Cloud SQL server, and only while the environments fit the server', () => {
+    const shared = { provider: 'cloudsql', placement: 'app' };
+    expect(projectSpecSchema.parse(spec('cloudrun', { ...shared, connections: 12 })).environments.production.database?.connections).toBe(12);
+    expect(projectSpecSchema.parse(spec('cloudrun', shared)).environments.production.database).not.toHaveProperty('connections');
+    for (const refused of [spec('cloudrun', { connections: 12 }), spec('cloudrun', { placement: 'dedicated', connections: 12 }),
+      spec('aws', { placement: 'app', connections: 12 }), spec('azure', { connections: 12 }), spec('cloudrun', { ...shared, connections: 21 }), spec('cloudrun', { ...shared, connections: 0 })]) {
+      expect(projectSpecSchema.safeParse(refused).success).toBe(false);
+    }
+    const two = (staging: Record<string, unknown>, production: Record<string, unknown>) => { const base = spec('cloudrun', production);
+      return { ...base, environments: { ...base.environments, staging: { ...base.environments.production, database: { ...shared, ...staging } } } }; };
+    expect(projectSpecSchema.safeParse(two({ connections: 10 }, { ...shared, connections: 10 })).success).toBe(true);
+    expect(projectSpecSchema.safeParse(two({ connections: 12 }, { ...shared, connections: 5 })).success).toBe(true);
+    const over = projectSpecSchema.safeParse(two({ connections: 16 }, shared));
+    expect(over.success).toBe(false);
+    expect(JSON.stringify(over.error?.issues)).toMatch(/would be allowed 21 connections together; the server has room for 20.*placement \\"dedicated\\"/);
+    // An environment with its own server does not count, and unchanged setups with many environments keep working.
+    expect(projectSpecSchema.safeParse(two({ connections: 16 }, { provider: 'cloudsql', placement: 'dedicated' })).success).toBe(true);
+  });
+
   it('accepts a named dedicated database host only for an isolated Cloud SQL tenant', () => {
     const test = (child: Record<string, unknown>, owner: Record<string, unknown> = { appAccess: 'database-only' }) =>
       projectSpecSchema.safeParse({

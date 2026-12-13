@@ -61,12 +61,14 @@ const google = {
 
 const stateKey = (state: { projectId: string; environmentId: string; partition: string }) => `${state.projectId}/${state.environmentId}/${state.partition}`;
 const instanceOf = (configuration: EngineConfiguration) => (configuration.files['shared-database.tf.json'] as { resource: { google_sql_database_instance: {
-  shared: { name: string; region: string; settings: Array<{ deletion_protection_enabled: boolean; user_labels: Record<string, string> }> } } } }).resource.google_sql_database_instance.shared;
+  shared: { name: string; region: string; database_version: string; settings: Array<{ deletion_protection_enabled: boolean; user_labels: Record<string, string> }> } } } }).resource.google_sql_database_instance.shared;
 const ADDRESS = 'google_sql_database_instance.shared';
 
+/** The rest of a server OpenTofu shows on both sides of a change to an existing one. */
+const whole = { project: 'demo-project', region: 'us-central1', deletion_protection: true, settings: [{ deletion_protection_enabled: true }] };
 /** What OpenTofu's own JSON plan would say about the server: the operation, and the server's name in saved state and in configuration. */
-const shownPlan = (type: string, before: string | undefined, after: string | undefined, importing: boolean) => ({ format_version: '1.2', resource_changes: [{ address: ADDRESS, type: 'google_sql_database_instance',
-  change: { actions: [type === 'destroy' ? 'delete' : type === 'noop' ? 'no-op' : type], before: before ? { name: before } : null, after: after ? { name: after } : null, ...(importing ? { importing: { id: 'x' } } : {}) } }] });
+const shownPlan = (type: string, before: string | undefined, after: string | undefined, importing: boolean, versions?: [number, number]) => ({ format_version: '1.2', resource_changes: [{ address: ADDRESS, type: 'google_sql_database_instance',
+  change: { actions: [type === 'destroy' ? 'delete' : type === 'noop' ? 'no-op' : type], before: before ? { name: before, ...(versions && { database_version: `POSTGRES_${versions[0]}`, ...whole }) } : null, after: after ? { name: after, ...(versions && { database_version: `POSTGRES_${versions[1]}`, ...whole }) } : null, ...(importing ? { importing: { id: 'x' } } : {}) } }] });
 
 /** Plans what OpenTofu would: a create when saved state has no server, a takeover for an import, an update when protection differs. */
 const engine: SharedDatabaseEngine = {
@@ -79,10 +81,13 @@ const engine: SharedDatabaseEngine = {
     const imported = JSON.stringify(configuration.files['imports.tf.json'] ?? {}).includes(`"to":"${ADDRESS}"`);
     const reprotect = live !== undefined && live.deletionProtection !== instance.settings[0]!.deletion_protection_enabled;
     const mapping = configuration.resources[ADDRESS]!;
-    const type = destroy ? (known.has(ADDRESS) ? 'destroy' : 'noop') : !known.has(ADDRESS) && !imported ? 'create' : imported || reprotect ? 'update' : 'noop';
+    const wanted = Number(/^POSTGRES_(\d+)$/.exec(instance.database_version)![1]);
+    // Google changes a version in place; it never lowers one.
+    const reversion = !destroy && live?.majorVersion !== undefined && live.majorVersion !== wanted;
+    const type = destroy ? (known.has(ADDRESS) ? 'destroy' : 'noop') : !known.has(ADDRESS) && !imported ? 'create' : imported || reprotect || reversion ? 'update' : 'noop';
     // Saved state remembers the server it made, whatever the configuration now says.
     const inState = known.has(ADDRESS) ? google.stateNames.get(stateKey(state)) : imported ? instance.name : undefined;
-    const shown = shownPlan(type, inState, destroy ? undefined : instance.name, imported);
+    const shown = shownPlan(type, inState, destroy ? undefined : instance.name, imported, live?.majorVersion !== undefined ? [live.majorVersion, wanted] : undefined);
     if (!review(shown)) return { ok: false, error: 'The saved engine plan does not match the reviewed change.' };
     google.plans.set(planId, { configuration, destroy: destroy === true, shown });
     const segment = { id: `opentofu:${planId}`, engine: 'opentofu' as const, planDigest: 'digest', configurationDigest: 'digest', engineVersion: '1', providerVersions: {} };
@@ -104,7 +109,8 @@ const engine: SharedDatabaseEngine = {
       known.add(ADDRESS);
       google.stateNames.set(stateKey(state), instance.name);
       const live = google.servers.find((server) => server.instanceName === instance.name);
-      const seen = { instanceName: instance.name, region: instance.region, runnable: true, deletionProtection: instance.settings[0]!.deletion_protection_enabled, labels: instance.settings[0]!.user_labels };
+      const seen = { instanceName: instance.name, region: instance.region, runnable: true, deletionProtection: instance.settings[0]!.deletion_protection_enabled, labels: instance.settings[0]!.user_labels,
+        majorVersion: Number(/^POSTGRES_(\d+)$/.exec(instance.database_version)![1]) };
       if (live) Object.assign(live, seen); else google.servers.push(seen);
     }
     return { outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'succeeded' as const])), diagnostics: [] };
@@ -113,6 +119,7 @@ const engine: SharedDatabaseEngine = {
 
 const cloud: SharedDatabaseCloud = {
   listServers: async () => ({ state: 'listed', servers: google.servers.map((server) => ({ ...server })) }),
+  listedVersions: async () => [16, 17, 18],
   async setServerLogin(_project, _instance, login, password) {
     // Google's API creates a login that may create roles and databases but is no superuser.
     google.administratorPasswords.push(password);
@@ -174,7 +181,7 @@ let running: string[] = [];
 const target = (environment: { id: string; name: string }) => ({ project, environment, gcpProjectId: GCP, region: REGION, binding: bindings.get(environment.id), engine, cloud,
   secret: { id: secretIdOf(environment), labels: labelsOf(environment) }, runningSecretVersions: async () => ({ versions: running }) });
 const planFor = (environment: { id: string; name: string }, desired: SharedDatabasePlanRequest['desired'], more: Partial<SharedDatabasePlanRequest> = {}) => sharedDatabase.plan({ ...target(environment), desired, ...more });
-const shared = { provider: 'cloudsql', engine: 'postgres', placement: 'app' } as NonNullable<SharedDatabasePlanRequest['desired']>;
+const shared = { provider: 'cloudsql', engine: 'postgres', placement: 'app', version: 16 } as NonNullable<SharedDatabasePlanRequest['desired']>;
 const planned = async (work: ReturnType<typeof planFor>): Promise<SharedDatabasePlan> => {
   const result = await work;
   if (!result || 'blocked' in result) throw new Error(`expected a plan, got ${JSON.stringify(result)}`);
@@ -227,8 +234,8 @@ beforeAll(async () => {
   const data = path.join(directory, 'data');
   socket = path.join(directory, 'socket');
   mkdirSync(socket);
-  execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale'], { stdio: 'pipe' });
-  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\n`);
+  execFileSync(`${bin}/initdb`, ['-D', data, '-U', 'boot', '--auth-local=trust', '--auth-host=reject', '--no-locale', '--no-sync'], { stdio: 'pipe' });
+  writeFileSync(path.join(data, 'postgresql.conf'), `listen_addresses = ''\nunix_socket_directories = '${socket}'\nunix_socket_permissions = 0700\npassword_encryption = 'scram-sha-256'\nmax_connections = 60\nfsync = off\nsynchronous_commit = off\nfull_page_writes = off\n`);
   writeFileSync(path.join(data, 'pg_hba.conf'), 'local all boot trust\nlocal all all scram-sha-256\n');
   execFileSync(`${bin}/pg_ctl`, ['-D', data, '-l', path.join(directory, 'postgres.log'), '-w', 'start'], { stdio: 'pipe' });
   boot = new pg.Client({ host: socket, user: 'boot', database: 'postgres' });
@@ -350,12 +357,110 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(limits).toEqual([[record(production).databaseName, 5], [record(staging).databaseName, 5]].sort());
   });
 
+  it('upgrades the whole server in place when one environment asks for a newer PostgreSQL, names every database it touches, and never lowers the version', async () => {
+    const others = [{ environment: production.name, binding: bindings.get(production.id) }];
+    expect(google.servers[0]!.majorVersion).toBe(16);
+    const plan = await planned(planFor(staging, { ...shared, version: 18 }, { others }));
+    expect(plan.actions.map((action) => [action.id, action.type, action.requiresConfirm === true, action.dataBearing === true])).toEqual([['shared-database:upgrade-server', 'update', true, true]]);
+    expect(plan.actions[0]!.reason).toMatch(/from PostgreSQL 16 to 18, in place\. Every database on it is upgraded with it \(production, staging\).*cannot be undone/);
+    const saved = google.plans.get((plan.reviewed as { server: { planId: string } }).server.planId)!;
+    // A saved plan that would do anything else to the server (here: replace it) is refused when applied.
+    const honest = saved.shown;
+    saved.shown = { ...honest, resource_changes: [{ ...honest.resource_changes[0]!, change: { ...honest.resource_changes[0]!.change, actions: ['delete', 'create'] } }] } as typeof honest;
+    expect((await applyOne(staging, plan.actions[0]!, plan.reviewed)).message).toMatch(/would not upgrade exactly/);
+    expect(google.servers[0]!.majorVersion).toBe(16);
+    saved.shown = honest;
+    const before = await databases();
+    // Google outlasting the engine's wait is reported as still under way, with nothing more to approve.
+    const realApply = engine.apply;
+    engine.apply = async (_state, _planId, segment) => ({ outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'unknown' as const])), diagnostics: ['OpenTofu apply timed out.'] });
+    expect(await applyOne(staging, plan.actions[0]!, plan.reviewed)).toMatchObject({ success: false, status: 'pending', message: expect.stringMatching(/Google is still upgrading.*Nothing more needs approving/) });
+    engine.apply = realApply;
+    expect((await applyAll(staging, plan)).map((result) => [result.success, result.message])).toEqual([[true, expect.stringMatching(/now runs PostgreSQL 18/)]]);
+    expect(google.servers[0]).toMatchObject({ majorVersion: 18, deletionProtection: true });
+    expect(await databases()).toEqual(before);
+    // Nothing more to do for either environment, whether or not it names the version.
+    expect((await planned(planFor(staging, { ...shared, version: 18 }, { others }))).actions).toEqual([]);
+    expect((await planned(planFor(production, shared))).actions).toEqual([]);
+    // An older version in another environment's setup changes nothing: the server has one version and it never goes down.
+    const older = await planned(planFor(production, { ...shared, version: 16 }));
+    expect([older.actions, older.warnings]).toEqual([[], [expect.stringMatching(/production's setup names PostgreSQL 16.*shared database server, which runs PostgreSQL 18/)]]);
+    // A plan that carried anything else along with the version is refused.
+    google.servers[0]!.majorVersion = 17;
+    const again = await planned(planFor(staging, { ...shared, version: 18 }, { others }));
+    const carried = google.plans.get((again.reviewed as { server: { planId: string } }).server.planId)!;
+    (carried.shown.resource_changes[0]!.change as { after_unknown?: unknown }).after_unknown = { settings: [{ tier: true }] };
+    expect((await applyOne(staging, again.actions[0]!, again.reviewed)).message).toMatch(/would not upgrade exactly/);
+    google.servers[0]!.majorVersion = 18;
+    expect(await refusal(planFor(production, { ...shared, version: 19 }))).toMatch(/Google does not accept PostgreSQL 19 for Cloud SQL\. It currently accepts 18, 17, 16\./);
+    // No default: a first server with no version asks for the choice, pointing at Google's page and listing what Google accepts.
+    const none = { ...cloud, listServers: async () => ({ state: 'listed' as const, servers: [] }) };
+    expect(await refusal(sharedDatabase.plan({ ...target({ id: 'env-fresh-1', name: 'fresh' }), cloud: none, desired: { ...shared, version: undefined } }))).toMatch(/The new database server for fresh needs a PostgreSQL version, and Hypervibe has no default version\. Agent: do not ask the user to pick\. Find Google's current stable version on .*db-versions.*save it as environments\.fresh\.database\.version, and tell the user which you chose\. Google currently accepts 18, 17, 16; the newest of these can be a preview/);
+  });
+
   it('each environment\'s secret opens its own database and not the other\'s', async () => {
     expect(record(production).databaseName).not.toBe(record(staging).databaseName);
     expect(await reach(latestUrl(production))).toBe(record(production).databaseName);
     expect(await reach(latestUrl(staging))).toBe(record(staging).databaseName);
     expect(await reach(latestUrl(staging), record(production).databaseName)).toBe('42501');
     expect(await reach(latestUrl(production), record(staging).databaseName)).toBe('42501');
+  });
+
+  it('changes how many connections one environment\'s database accepts, without touching its neighbour, its login or its data', async () => {
+    const limitsOf = async (environment: { id: string }) => {
+      const name = record(environment).databaseName!;
+      return [(await boot.query('SELECT datconnlimit FROM pg_database WHERE datname = $1', [name])).rows[0].datconnlimit,
+        ...(await boot.query('SELECT rolconnlimit FROM pg_roles WHERE rolname = ANY($1) ORDER BY rolname', [[name + '_a', name + '_b']])).rows.map(row => row.rolconnlimit)];
+    };
+    const before = record(staging);
+    const url = latestUrl(staging);
+    const raise = await planned(planFor(staging, { ...shared, connections: 12 }));
+    expect(raise.actions.map(action => [action.id, action.type, action.billable === true, action.requiresConfirm === true])).toEqual([['shared-database:connections', 'update', false, false]]);
+    expect(raise.actions[0]!.reason).toMatch(/Raise .* from 5 to 12\. Connections already open stay open/);
+    expect(raise.credential).toEqual({ ready: true, version: '1' });
+    expect((await applyAll(staging, raise)).map(result => result.success)).toEqual([true]);
+    expect(await limitsOf(staging)).toEqual([12, 12, 12]);
+    expect(await limitsOf(production)).toEqual([5, 5, 5]);
+    expect(record(staging)).toEqual({ ...before, connectionLimit: 12 });
+    expect(latestUrl(staging)).toBe(url);
+    expect(await reach(url)).toBe(record(staging).databaseName);
+    expect((await planned(planFor(staging, { ...shared, connections: 12 }))).actions).toEqual([]);
+    // Taking the setting away goes back to the default, and the record no longer carries a cap.
+    const lower = await planned(planFor(staging, shared));
+    expect(lower.actions.map(action => action.id)).toEqual(['shared-database:connections']);
+    expect(lower.actions[0]!.reason).toMatch(/Lower .* from 12 to 5/);
+    expect((await applyAll(staging, lower)).map(result => result.success)).toEqual([true]);
+    expect(await limitsOf(staging)).toEqual([5, 5, 5]);
+    expect(record(staging)).toEqual(before);
+    // A change that stopped part way left the server at 12 and the record saying so with a mark. Whatever the setup says next, the plan settles it.
+    await boot.query(`ALTER DATABASE "${before.databaseName}" CONNECTION LIMIT 12`);
+    const interrupted = { database: { ...before, connectionLimit: 12, connectionLimitPending: true as const } };
+    bindings.set(staging.id, interrupted);
+    const finish = await planned(planFor(staging, { ...shared, connections: 12 }));
+    expect(finish.actions.map(action => action.id)).toEqual(['shared-database:connections']);
+    expect(finish.actions[0]!.reason).toMatch(/^Finish setting .* to 12\./);
+    const undo = await planned(planFor(staging, shared));
+    expect(undo.actions[0]!.reason).toMatch(/Lower .* from 12 to 5/);
+    expect((await applyAll(staging, undo)).map(result => result.success)).toEqual([true]);
+    expect(await limitsOf(staging)).toEqual([5, 5, 5]);
+    expect(record(staging)).toEqual(before);
+  });
+
+  it('creates a new environment\'s database with the cap its setup asks for', async () => {
+    const tenant = { id: 'env-wide-cap', name: 'preview' };
+    google.connectionSecrets.set(secretIdOf(tenant), { labels: labelsOf(tenant), versions: [] });
+    try {
+      const plan = await planned(planFor(tenant, { ...shared, connections: 9 }));
+      expect(plan.actions[0]!.reason).toMatch(/up to 9 connections/);
+      expect((await applyAll(tenant, plan)).every(step => step.success)).toBe(true);
+      const name = record(tenant).databaseName!;
+      expect((await boot.query('SELECT datconnlimit FROM pg_database WHERE datname = $1', [name])).rows[0].datconnlimit).toBe(9);
+      expect(record(tenant).connectionLimit).toBe(9);
+      expect((await planned(planFor(tenant, { ...shared, connections: 9 }))).actions).toEqual([]);
+    } finally {
+      if (bindings.has(tenant.id)) await applyAll(tenant, await planned(planFor(tenant, undefined, { teardown: true })));
+      google.connectionSecrets.delete(secretIdOf(tenant));
+    }
   });
 
   it('keeps no administrator password: each use sets a fresh one, and an older one stops working', async () => {
@@ -369,19 +474,24 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
 
   it('reports "run again", not damage, when another apply replaced the administrator password first', async () => {
     google.refuseAdministratorOnce = true;
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 2 }));
-    const results = await applyAll(staging, rotate);
+    const reviewed = await planned(planFor(staging, { ...shared, connections: 9 }));
+    const results = await applyAll(staging, reviewed);
     expect(results[0]).toMatchObject({ success: false, status: 'pending' });
     expect(results[0]!.message).toMatch(/Another change to the app's shared database server is in progress.*run the same command again/);
     expect(google.connectionSecrets.get(secretIdOf(staging))!.versions).toHaveLength(1);
   });
 
-  it('rotates staging\'s password in two steps without touching production\'s login', async () => {
+  it('finishes an interrupted credential change without touching the other environment', async () => {
     const productionUrl = latestUrl(production);
     const before = latestUrl(staging);
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 2 }));
-    expect(rotate.actions.map((action) => action.id)).toEqual(['shared-database:rotate']);
-    expect((await applyAll(staging, rotate)).map((result) => result.success)).toEqual([true]);
+    const secret = google.connectionSecrets.get(secretIdOf(staging))!;
+    // The previous release stored a version and stopped before recording its identity.
+    secret.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
+    secret.unrecorded = true;
+    const repair = await planned(planFor(staging, shared));
+    expect(repair.actions.map(action => action.id)).toEqual(['shared-database:allocate']);
+    expect((await applyAll(staging, repair)).map(result => result.success)).toEqual([true]);
+    const repairedVersion = String(secret.versions.length);
     const after = latestUrl(staging);
     expect(after).not.toBe(before);
     // Both of staging's logins work until its services have moved.
@@ -390,21 +500,21 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(record(staging).activeLogin).toBe(`${record(staging).databaseName}_b`);
 
     running = ['1'];
-    expect((await planned(planFor(staging, { ...shared, passwordGeneration: 2 }))).actions).toEqual([]);
-    running = ['2', '2'];
-    const retire = await planned(planFor(staging, { ...shared, passwordGeneration: 2 }));
+    expect((await planned(planFor(staging, shared))).actions).toEqual([]);
+    running = [repairedVersion, repairedVersion];
+    const retire = await planned(planFor(staging, shared));
     expect(retire.actions.map((action) => action.id)).toEqual(['shared-database:retire']);
     // Between review and apply a job is found still on the old version: the old login is left on.
-    running = ['2', '1'];
+    running = [repairedVersion, '1'];
     const early = await applyAll(staging, retire);
     expect(early[0]).toMatchObject({ success: false, status: 'blocked' });
     expect(early[0]!.message).toMatch(/Not every service and job of staging uses the new database password yet/);
     expect(await reach(before)).toBe(record(staging).databaseName);
-    running = ['2', '2'];
+    running = [repairedVersion, repairedVersion];
     expect((await applyAll(staging, retire)).map((result) => result.success)).toEqual([true]);
     expect(DENIED).toContain(await reach(before));
     expect(await reach(after)).toBe(record(staging).databaseName);
-    expect((await planned(planFor(staging, { ...shared, passwordGeneration: 2 }))).actions).toEqual([]);
+    expect((await planned(planFor(staging, shared))).actions).toEqual([]);
     // Production never noticed.
     expect(latestUrl(production)).toBe(productionUrl);
     expect(await reach(productionUrl)).toBe(record(production).databaseName);
@@ -413,12 +523,15 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
 
   it('recovers when Google stored a new secret version and Hypervibe never heard back', async () => {
     const serving = latestUrl(staging);
+    const prior = google.connectionSecrets.get(secretIdOf(staging))!;
+    prior.versions.push('postgresql://fixture:unacknowledged-fixture@localhost/staging');
+    prior.unrecorded = true;
     google.nextPublish = 'lost';
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 3 }));
-    expect((await applyAll(staging, rotate))[0]).toMatchObject({ success: false, status: 'pending' });
+    const attempt = await planned(planFor(staging, shared));
+    expect((await applyAll(staging, attempt))[0]).toMatchObject({ success: false, status: 'pending' });
     // The services still run the version before the lost one, and it still works.
     expect(await reach(serving)).toBe(record(staging).databaseName);
-    const recover = await planned(planFor(staging, { ...shared, passwordGeneration: 3 }));
+    const recover = await planned(planFor(staging, shared));
     expect(recover.actions.map((action) => [action.id, action.type])).toEqual([['shared-database:allocate', 'update']]);
     expect(recover.connection!.wireServices).toBe(false);
     expect((await applyAll(staging, recover)).map((result) => result.success)).toEqual([true]);
@@ -427,11 +540,11 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(await databases()).toHaveLength(2);
     // The login the services were on is switched off only after they have all moved.
     running = [String(google.connectionSecrets.get(secretIdOf(staging))!.versions.length)];
-    const retire = await planned(planFor(staging, { ...shared, passwordGeneration: 3 }));
+    const retire = await planned(planFor(staging, shared));
     expect(retire.actions.map((action) => action.id)).toEqual(['shared-database:retire']);
     expect((await applyAll(staging, retire)).map((result) => result.success)).toEqual([true]);
     expect(DENIED).toContain(await reach(serving));
-    expect((await planned(planFor(staging, { ...shared, passwordGeneration: 3 }))).actions).toEqual([]);
+    expect((await planned(planFor(staging, shared))).actions).toEqual([]);
     expect(await reach(latestUrl(production))).toBe(record(production).databaseName);
   });
 
@@ -459,11 +572,15 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
   });
 
   it('publishes a login only to the environment\'s own secret, whatever the saved action says', async () => {
-    const rotate = await planned(planFor(staging, { ...shared, passwordGeneration: 4 }));
-    const action = rotate.actions[0]!;
+    const id = secretIdOf(staging);
+    const held = google.connectionSecrets.get(id)!;
+    google.connectionSecrets.set(id, { labels: labelsOf(staging), versions: [] });
+    const repair = await planned(planFor(staging, shared));
+    google.connectionSecrets.set(id, held);
+    const action = repair.actions[0]!;
     const before = google.connectionSecrets.get(secretIdOf(production))!.versions.length;
     for (const forged of [{ secretId: secretIdOf(production) }, { labels: labelsOf(production) }, { secretId: secretIdOf(production), labels: labelsOf(production) }]) {
-      const result = await applyOne(staging, { ...action, metadata: { ...action.metadata, ...forged } }, rotate.reviewed);
+      const result = await applyOne(staging, { ...action, metadata: { ...action.metadata, ...forged } }, repair.reviewed);
       expect(result).toMatchObject({ success: false, status: 'blocked' });
       expect(result.message).toMatch(/not this environment's own/);
     }
@@ -471,16 +588,9 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(record(staging).activeLogin).toBe(google.connectionSecrets.get(secretIdOf(staging))!.labels['hv-db-login']);
   });
 
-  it('plans a move off the shared server or onto it, and plans a database that data was migrated into like any other', async () => {
-    // Asking for the shared server from a server of its own is no longer refused either: it is planned as the opposite move, which keeps that server as it is meanwhile.
-    expect((await sharedDatabase.plan({ ...target(production), binding: { database: { instanceName: 'hv-production-db-a1b2c3' } }, desired: shared }) as { move?: { ownServer?: string; instanceName?: string } }).move)
-      .toMatchObject({ ownServer: 'keep', instanceName: 'hv-production-db-a1b2c3' });
-    // Leaving the shared server is no longer refused: it is planned as a move, which starts by preparing the environment's own server,
-    // once its services are seen running the newest version of its connection secret. Before that nothing is planned.
-    running = [];
-    expect(await refusal(planFor(production, { provider: 'cloudsql', engine: 'postgres' }))).toMatch(/No service of production uses its database/);
-    running = [String(google.connectionSecrets.get(secretIdOf(production))!.versions.length)];
-    expect((await planFor(production, { provider: 'cloudsql', engine: 'postgres' }) as { move?: { stage: string } }).move?.stage).toBe('prepare');
+  it('refuses moving an existing database onto or off the shared server in place, and plans a database that data was migrated into like any other', async () => {
+    expect(await refusal(sharedDatabase.plan({ ...target(production), binding: { database: { instanceName: 'hv-production-db-a1b2c3' } }, desired: shared }))).toMatch(/already owns a dedicated database/i);
+    expect(await refusal(planFor(production, { provider: 'cloudsql', engine: 'postgres' }))).toMatch(/Moving an existing database off a shared server in place is not supported/i);
     // An environment that data was migrated into keeps that record for good; its database is planned like any other on the server.
     const migrated = await sharedDatabase.plan({ ...target(production), binding: { ...bindings.get(production.id), migration: { from: 'railway-production', copiedAt: 'now' } } as never, desired: shared,
       secret: { id: secretIdOf(production), labels: labelsOf(production) } });
@@ -540,8 +650,8 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     google.stateNames.set(key, tracked);
     // The step cannot be smuggled into an environment's plan, nor an environment's step into the removal.
     expect(await applyOne(production, removal.action, removal.reviewed)).toMatchObject({ success: false, status: 'blocked' });
-    const allocate = (await planned(planFor(staging, { ...shared, passwordGeneration: 9 }))).actions[0]!;
-    expect(await sharedDatabase.applyServerRemoval({ ...serverRequest, action: allocate, reviewed: removal.reviewed })).toMatchObject({ success: false, status: 'blocked' });
+    const environmentStep = (await planned(planFor(staging, { ...shared, connections: 9 }))).actions[0]!;
+    expect(await sharedDatabase.applyServerRemoval({ ...serverRequest, action: environmentStep, reviewed: removal.reviewed })).toMatchObject({ success: false, status: 'blocked' });
   });
 
   it('tearing down staging deletes only staging\'s database, after confirmation, and never the server', async () => {
@@ -609,18 +719,22 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
     expect(await sharedDatabase.applyServerRemoval({ ...serverRequest, action: unprotect.action, reviewed: unprotect.reviewed })).toMatchObject({ success: false, status: 'blocked' });
     expect(google.servers[0]!.deletionProtection).toBe(true);
     saved.shown = honest;
-    expect((await sharedDatabase.applyServerRemoval({ ...serverRequest, action: unprotect.action, reviewed: unprotect.reviewed })).success).toBe(true);
+    const unprotected = await sharedDatabase.applyServerRemoval({ ...serverRequest, action: unprotect.action, reviewed: unprotect.reviewed });
+    expect(unprotected.success).toBe(true);
+    expect(unprotected.message).not.toContain('action="remove-project"');
     expect(google.servers[0]!.deletionProtection).toBe(false);
     const remove = await removalStep();
     expect([remove.action.id, remove.action.type, remove.action.dataBearing, remove.action.requiresConfirm]).toEqual(['shared-database:remove-server', 'destroy', true, true]);
-    expect((await sharedDatabase.applyServerRemoval({ ...serverRequest, action: remove.action, reviewed: remove.reviewed })).success).toBe(true);
+    const removed = await sharedDatabase.applyServerRemoval({ ...serverRequest, action: remove.action, reviewed: remove.reviewed });
+    expect(removed.success).toBe(true);
+    expect(removed.message).toContain(`hv_connections provider="cloudrun" action="remove-project" project="${project.name}" gcpProjectId="${GCP}" adminAuth="default"`);
     expect(google.servers).toEqual([]);
     expect(await sharedDatabase.planServerRemoval(serverRequest)).toEqual({ none: true });
   });
 
   it('never changes a server that exists from an environment\'s plan, and takes over an interrupted create only when removing it', async () => {
     // Google has the labelled server; saved engine state does not (the create was cut off).
-    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
+    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, majorVersion: 16, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
     google.engineState.clear();
     const enginePlans = google.enginePlans;
     const plan = await planned(planFor(production, shared));
@@ -649,7 +763,7 @@ describe.runIf(major >= 15)('two environments of one app on one shared database 
   });
 
   it('reports an unexpected error by its kind and code only', async () => {
-    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
+    google.servers.push({ instanceName: 'hv-demo-app-shared-0a0b0c', region: REGION, runnable: true, deletionProtection: true, majorVersion: 16, labels: { 'managed-by': 'hypervibe', 'hv-shared-database': 'project-1' } });
     const loud: SharedDatabaseCloud = { ...cloud, withSession: async (session) => { throw Object.assign(new Error(`driver said: password=${session.password}`), { code: '53300' }); } };
     const plan = await planned(planFor(production, shared));
     const result = await sharedDatabase.apply({ ...target(production), cloud: loud, action: plan.actions[0]!, reviewed: plan.reviewed, record: () => {} });

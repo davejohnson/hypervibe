@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { databaseSpecSchema } from '../spec.schema.js';
+import { databaseSpecSchema, environmentSpecSchema } from '../spec.schema.js';
 
 describe('database provider schema', () => {
   it.each([
@@ -60,5 +60,35 @@ describe('database provider schema', () => {
       provider: 'cloudsql',
       resilience: { replicas: { 'Analytics DB': {} } },
     }).success).toBe(false);
+  });
+
+  it('rejects removed database.freshInitialization with clear upgrade guidance', () => {
+    const parsed = environmentSpecSchema.safeParse({
+      hosting: { provider: 'railway' },
+      database: {
+        provider: 'railway',
+        freshInitialization: { id: 'init-1', discardExistingData: true },
+      },
+      services: {
+        web: { startCommand: 'npm start', healthCheckPath: '/health' },
+      },
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => issue.path.join('.') === 'database.freshInitialization'
+        && issue.message.includes('database.freshInitialization has been removed'))).toBe(true);
+    }
+  });
+
+  it('rejects removed database.resilience.checkpoint with clear upgrade guidance', () => {
+    const parsed = databaseSpecSchema.safeParse({
+      provider: 'railway',
+      resilience: { checkpoint: { id: 'pre-release' } },
+    });
+    expect(parsed.success).toBe(false);
+    if (!parsed.success) {
+      expect(parsed.error.issues.some((issue) => issue.path.join('.') === 'resilience.checkpoint'
+        && issue.message.includes('database.resilience.checkpoint has been removed'))).toBe(true);
+    }
   });
 });

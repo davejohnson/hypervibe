@@ -9,6 +9,7 @@ import { fullEnvironmentInput } from '../../adapters/providers/azure/tofu/__test
 import { describe, expect, it, vi } from 'vitest';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { estimateMonthlyCost } from '../launch.js';
+import { continuousWorkerWarnings } from '../environment-costs.js';
 import { cloudEngineFor } from '../cloud-engines.js';
 
 describe('the cost an owner reviews before launch', () => {
@@ -35,6 +36,84 @@ describe('the cost an owner reviews before launch', () => {
     expect(estimate.find(line => line.item.includes('web (always on'))?.estimate).toMatch(/about \$105 per month/);
     expect(estimate.find(line => line.item.includes('scale to zero'))?.item).toContain('1 ');
     expect(estimate.find(line => line.item.includes('scheduled job'))?.item).toContain('1 ');
+  });
+
+  it('prices GCP worker pools using Tier 1 worker-pool rates rather than web-service rates', () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
+      prod: {
+        hosting: { provider: 'cloudrun' },
+        services: {
+          fixed: { workloadKind: 'worker', mode: 'continuous' },
+          polled: { workloadKind: 'worker', mode: 'on-demand', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } },
+        },
+        database: {},
+      },
+    } });
+    const lines = estimateMonthlyCost(spec.environments.prod!);
+    expect(lines.find(line => line.item.startsWith('Worker fixed'))).toMatchObject({
+      fixedMonthlyUsd: 31,
+      estimate: 'about $31 per month',
+    });
+    expect(lines.find(line => line.item.startsWith('Worker polled'))).toMatchObject({
+      fixedMonthlyUsd: 2,
+      estimate: 'about $2 per month for the checks, plus about $0.04 per hour while working',
+    });
+  });
+
+  it('warns about continuous worker monthly cost across GCP, AWS and Azure, with non-prod guidance', () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'sample', environments: {
+      gcpStaging: {
+        production: false,
+        hosting: { provider: 'cloudrun' },
+        services: {
+          legacy: { workloadKind: 'worker' },
+          explicit: { workloadKind: 'worker', mode: 'continuous' },
+          paused: { workloadKind: 'worker', workerPaused: true },
+        },
+      },
+      awsStaging: {
+        production: false,
+        hosting: { provider: 'aws' },
+        services: { worker: { workloadKind: 'worker', mode: 'continuous' } },
+      },
+      azureStaging: {
+        production: false,
+        hosting: { provider: 'azure' },
+        services: { worker: { workloadKind: 'worker', mode: 'continuous' } },
+      },
+      gcpProd: {
+        production: true,
+        hosting: { provider: 'cloudrun' },
+        services: { worker: { workloadKind: 'worker', mode: 'continuous' } },
+      },
+      railway: {
+        hosting: { provider: 'railway' },
+        services: { worker: { workloadKind: 'worker' } },
+      },
+    } });
+    const gcpWarnings = continuousWorkerWarnings(spec.environments.gcpStaging!);
+    expect(gcpWarnings).toHaveLength(2);
+    expect(gcpWarnings[0]).toContain('Worker legacy runs continuously: about $31 per month');
+    expect(gcpWarnings[0]).toContain('non-production environment');
+    expect(gcpWarnings[0]).toContain('Set mode to "continuous"');
+    expect(gcpWarnings[1]).toContain('Worker explicit runs continuously: about $31 per month');
+    expect(gcpWarnings[1]).toContain('non-production environment');
+    expect(gcpWarnings[1]).not.toContain('Set mode to "continuous"');
+
+    const awsWarnings = continuousWorkerWarnings(spec.environments.awsStaging!);
+    expect(awsWarnings).toEqual([expect.stringContaining('about $13 per month')]);
+    expect(awsWarnings[0]).toContain('non-production environment');
+
+    const azureWarnings = continuousWorkerWarnings(spec.environments.azureStaging!);
+    expect(azureWarnings).toEqual([expect.stringContaining('Container Apps replica')]);
+    expect(azureWarnings[0]).toContain('non-production environment');
+    expect(azureWarnings[0]).not.toContain('pause');
+
+    const prodWarnings = continuousWorkerWarnings(spec.environments.gcpProd!);
+    expect(prodWarnings).toEqual([expect.stringContaining('about $31 per month')]);
+    expect(prodWarnings[0]).not.toContain('non-production');
+
+    expect(continuousWorkerWarnings(spec.environments.railway!)).toEqual([]);
   });
 });
 

@@ -1,15 +1,25 @@
+import { allowedRegionIssues, googleHostingRegion } from '../services/scaling-availability.service.js';
 import { recaptchaReservedNames, recaptchaSlotAvailable, recaptchaSpecSchema } from './recaptcha.js';
-import { repositoryEnvironment } from './repository-environment.js';
+import { turnstileSpecSchema } from './turnstile.js';
+import { domainRedirectSpecSchema, resolveDomainRedirectDns, servesHostname } from './domain-redirects.js';
 import { billingExportSchema } from './billing-export.js';
-import { credentialTrackingSchema } from './credential.schema.js';
-import { databaseFreshInitializationIntentSchema } from '../ports/database-fresh-initialization.port.js';
 import { z } from 'zod';
+import { isDeepStrictEqual } from 'node:util';
+import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
 import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
+import {
+  GEMINI_VERTEX_DEFAULT_LOCATION,
+  looksLikeStaticAiApiKey,
+  OPENAI_WIF_DEFAULT_AUDIENCE,
+  reservedFederatedRuntimeEnvKeys,
+  WORKLOAD_IDENTITY_PROVIDERS,
+  type CloudRuntimeHostingProvider,
+} from '../services/workload-identity-federation.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
-import { nativeDatabaseProvider, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
+import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
 import { HEALTH_CHECK_PATH_ERROR, HEALTH_CHECK_PATH_PATTERN } from './health-check-path.js';
 export { dnsSpecSchema, dnsSecurityPolicySchema } from './dns.schema.js';
@@ -100,6 +110,21 @@ export const serviceSpecSchema = z.object({
    * workers are already always on unless onDemand is set.
    */
   alwaysOn: z.boolean().optional(),
+  /**
+   * Minimum warm instances to keep running (0 = scale to zero where supported).
+   * Warm instances incur continuous compute charges; omit to use the cloud default.
+   */
+  minInstances: z.number().int().min(0).max(100).optional(),
+  /** Upper autoscaling ceiling for instances/tasks/replicas. */
+  maxInstances: z.number().int().min(1).max(1000).optional(),
+  /** Maximum concurrent requests handled by a single web instance. */
+  concurrency: z.number().int().min(1).max(1000).optional(),
+  /**
+   * Background workers on Google Cloud, AWS and Azure: "on-demand" scales to
+   * zero when idle; "continuous" keeps one worker running around the clock.
+   * Omitting mode preserves existing behavior (continuous unless onDemand is set).
+   */
+  mode: z.enum(['on-demand', 'continuous']).optional(),
   /** Hold a fixed-size Cloud Run worker pool or ECS worker service at zero configured instances. */
   workerPaused: z.boolean().optional(),
   /**
@@ -148,11 +173,81 @@ export const serviceSpecSchema = z.object({
       path: ['onDemand'],
     });
   }
+  if (service.mode !== undefined && service.workloadKind !== 'worker') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'mode applies only to background workers (workloadKind "worker")',
+      path: ['mode'],
+    });
+  }
+  if (service.mode === 'continuous' && service.onDemand) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'mode "continuous" cannot be combined with onDemand',
+      path: ['mode'],
+    });
+  }
   if (service.workloadKind === 'cron' && !service.startCommand) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
       message: 'cron services require an explicit startCommand; Hypervibe never guesses which application task to run',
       path: ['startCommand'],
+    });
+  }
+  if (service.workloadKind === 'cron' && (service.minInstances !== undefined || service.maxInstances !== undefined || service.concurrency !== undefined)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'cron services do not accept minInstances, maxInstances, or concurrency',
+      path: [service.minInstances !== undefined ? 'minInstances' : service.maxInstances !== undefined ? 'maxInstances' : 'concurrency'],
+    });
+  }
+  if (service.concurrency !== undefined && service.workloadKind !== 'web') {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'concurrency applies only to web services',
+      path: ['concurrency'],
+    });
+  }
+  if (service.minInstances !== undefined && service.maxInstances !== undefined && service.minInstances > service.maxInstances) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances cannot be greater than maxInstances',
+      path: ['minInstances'],
+    });
+  }
+  if (service.alwaysOn === false && service.minInstances !== undefined && service.minInstances > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances > 0 conflicts with alwaysOn: false; omit alwaysOn or set alwaysOn: true',
+      path: ['minInstances'],
+    });
+  }
+  if (service.alwaysOn === true && service.minInstances === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances: 0 conflicts with alwaysOn: true; set alwaysOn: false or omit alwaysOn to scale to zero',
+      path: ['minInstances'],
+    });
+  }
+  if (service.workerPaused === true && service.minInstances !== undefined && service.minInstances > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'minInstances > 0 conflicts with workerPaused: true',
+      path: ['minInstances'],
+    });
+  }
+  if ((service.onDemand || service.mode === 'on-demand') && service.minInstances !== undefined && service.minInstances > 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'on-demand workers scale to zero and cannot set minInstances > 0',
+      path: ['minInstances'],
+    });
+  }
+  if (service.workloadKind === 'worker' && !service.workerPaused && !service.onDemand && service.mode !== 'on-demand' && service.minInstances === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'continuous workers require minInstances >= 1; use mode "on-demand" to scale to zero or workerPaused: true to pause',
+      path: ['minInstances'],
     });
   }
 });
@@ -222,31 +317,9 @@ const databaseBackupPolicySchema = z.object({
   }
 });
 
-const databaseRestoreDrillSchema = z.object({
-  /** Managed GitHub Actions schedule for the isolated restore verification. */
-  schedule: githubScheduleSpecSchema,
-  /** Existing repository secret containing a minimal-role GCP service-account JSON key. */
-  credentialsSecret: z.string().regex(
-    /^[A-Z_][A-Z0-9_]*$/,
-    'restore-drill credentialsSecret must be a valid uppercase GitHub Actions secret name'
-  ).default('HYPERVIBE_CLOUDSQL_DRILL_CREDENTIALS'),
-  /** One read-only SQL statement executed against the restored temporary instance. */
-  verificationQuery: z.string().min(1).max(4096)
-    .refine((value) => !value.includes('${{'), 'verificationQuery cannot contain GitHub expression interpolation')
-    .refine((value) => /^(select|with)\b/i.test(value.trim()), 'verificationQuery must begin with SELECT or WITH')
-    .refine((value) => !value.trim().replace(/;\s*$/, '').includes(';'), 'verificationQuery must contain one SQL statement')
-    .default('SELECT 1'),
-  /** Restore far enough behind now that the PITR log has reached durable storage. */
-  restoreLagMinutes: z.number().int().min(5).max(1440).default(5),
-  /** Failed labeled drill instances remain inspectable until a later run collects them. */
-  retainFailedInstanceDays: z.number().int().min(1).max(14).default(3),
-}).strict();
-
 const databaseResilienceSchema = z.object({
-  /** Named one-use provider snapshot; removing intent never deletes its backup. */
-  checkpoint: z.object({
-    id: z.string().min(1).max(63).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/, 'checkpoint id must be a lowercase slug'),
-  }).strict().optional(),
+  /** Removed: legacy Railway one-use checkpoint snapshots. */
+  checkpoint: z.unknown().optional(),
   /** Zonal uses one zone; regional provisions a synchronous standby. */
   availability: z.enum(['zonal', 'regional']).optional(),
   /** Provider-managed backups and point-in-time recovery retention. */
@@ -259,13 +332,20 @@ const databaseResilienceSchema = z.object({
       tier: z.string().min(1).optional(),
     }).strict()
   ).optional(),
-  /** Scheduled restore into an isolated temporary instance, followed by SQL verification. */
-  restoreDrill: databaseRestoreDrillSchema.optional(),
+  /** Removed: scheduled GitHub Actions restore drills. Use database.automatedBackups and database.restoreCopy. */
+  restoreDrill: z.unknown().optional(),
 }).strict().superRefine((resilience, ctx) => {
-  if (resilience.restoreDrill && !resilience.backups) {
+  if (resilience.checkpoint !== undefined) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      message: 'restoreDrill requires a declared backups policy with point-in-time recovery',
+      message: 'database.resilience.checkpoint has been removed. Use native database.automatedBackups: true on GCP, AWS, or Azure, or create a manual snapshot directly in the provider console.',
+      path: ['checkpoint'],
+    });
+  }
+  if (resilience.restoreDrill !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Scheduled database restoreDrill workflows were removed. Use database.automatedBackups: true and database.restoreCopy for native cloud backups and restores, and delete any .github/workflows/hypervibe-restore-drill-*.yml files.',
       path: ['restoreDrill'],
     });
   }
@@ -304,16 +384,14 @@ export const databaseSpecSchema = z.object({
    */
   seedCommand: z.string().min(1).optional(),
   resilience: databaseResilienceSchema.optional(),
-  /** Keep provider-managed connection aliases tied to its existing issuer password. */
-  credentialAliases: z.object({ mode: z.literal('issuer-references') }).strict().optional(),
-  /** One-use destructive initialization of empty persistence on an exact existing database. */
-  freshInitialization: databaseFreshInitializationIntentSchema.optional(),
-  /** OpenTofu-managed databases: increment to rotate the Hypervibe-owned password with no downtime. */
-  passwordGeneration: z.number().int().positive().optional(),
+  /** Removed: accepted transiently so spec validation emits an upgrade message. */
+  credentialAliases: z.unknown().optional(),
+  /** Removed: accepted transiently so spec validation emits an upgrade message. */
+  freshInitialization: z.unknown().optional(),
   /** Scope the two application logins on a dedicated Cloud SQL instance to the app database. */
   appAccess: z.literal('database-only').optional(),
   /** OpenTofu-managed databases: PostgreSQL major version. Never lower than a migration source. */
-  version: z.number().int().min(13).max(18).optional(),
+  version: z.number().int().min(13).optional(),
   /**
    * Cloud SQL capacity: micro uses shared CPU, small has one dedicated vCPU, medium two and large four.
    * New standalone databases record micro unless the owner selects a size.
@@ -330,6 +408,11 @@ export const databaseSpecSchema = z.object({
    * database on a project server. New dedicated databases retain per-environment settings.
    */
   placement: z.enum(['app', 'dedicated']).optional(),
+  /**
+   * How many connections this environment's database on a shared Cloud SQL server accepts at once
+   * (default 5). An app with a web service, a worker and scheduled jobs usually needs more.
+   */
+  connections: z.number().int().min(1).max(sharedCloudSqlConnections.max).optional(),
   /** Use this app environment's existing dedicated Cloud SQL instance for a new isolated tenant. */
   hostEnvironment: z.string().min(1).optional(),
   /** Enable IAM-authenticated Data API queries on an existing dedicated Cloud SQL host. */
@@ -339,6 +422,8 @@ export const databaseSpecSchema = z.object({
 export const cacheSpecSchema = z.object({
   provider: providerIdSchema,
   engine: z.literal('redis').default('redis'),
+  /** Redis version, for example "7.2". No default: a new cache needs one, and an existing cache keeps what it runs. */
+  version: z.string().regex(/^\d+\.(?:\d+|x)$/, 'Use a Redis version such as "7.2".').optional(),
   /** Provider-native placement. Omitted values preserve an existing cache. */
   region: z.string().trim().min(1).optional(),
   /** Existing provider-native network name or full resource id. */
@@ -551,6 +636,15 @@ const githubAuditShardsSchema = z.array(z.object({
     }
   });
 
+const githubCheckCacheSpecSchema = z.object({
+  name: z.string().trim().min(1).max(80).refine(
+    (value) => !/[\r\n\0]/.test(value),
+    'check cache name must be a single line'
+  ),
+  path: githubFailureArtifactPathSchema,
+  hashFiles: z.array(githubFailureArtifactPathSchema).min(1).max(8),
+}).strict();
+
 export const githubCheckAutomationSpecSchema = z.object({
   kind: z.literal('check'),
   enabled: z.boolean().default(true),
@@ -574,6 +668,7 @@ export const githubCheckAutomationSpecSchema = z.object({
    */
   changeScope: z.enum(['application', 'all']).default('application'),
   commands: z.array(z.string().min(1)).min(1),
+  caches: z.array(githubCheckCacheSpecSchema).max(8).default([]),
   failureArtifacts: z.array(githubFailureArtifactPathSchema).default([]),
 }).strict();
 
@@ -610,55 +705,11 @@ export const githubCodeAuditAutomationSpecSchema = z.object({
   }).strict().prefault({}),
 }).strict();
 
-const githubTaskTextSchema = z.string().max(2_048).refine(
-  (value) => !/[\u0000-\u001f\u007f-\u009f]|\$\{\{/.test(value),
-  'environment-task values cannot contain control characters or GitHub expressions'
-);
-
-const githubTaskInputFields = {
-  flag: z.string().regex(/^--[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/, 'task flags must be lowercase long options'),
-  description: githubTaskTextSchema.refine((value) => value.length > 0, 'task input description is required'),
-  required: z.boolean().optional(),
-};
-
-export const githubEnvironmentTaskInputSchema = z.discriminatedUnion('type', [
-  z.object({
-    type: z.literal('string'),
-    ...githubTaskInputFields,
-    default: githubTaskTextSchema.default(''),
-  }).strict(),
-  z.object({
-    type: z.literal('boolean'),
-    ...githubTaskInputFields,
-    default: z.boolean().default(false),
-  }).strict(),
-]);
-
-export const githubEnvironmentTaskAutomationSpecSchema = z.object({
-  kind: z.literal('environment-task'),
-  enabled: z.boolean().default(true),
-  environment: githubTaskTextSchema.refine((value) => value.length > 0, 'task environment is required'),
-  service: githubTaskTextSchema.refine((value) => value.length > 0, 'task service is required'),
-  /** Fixed argv reviewed in desired state, never a shell command or dispatch input. */
-  command: z.array(githubTaskTextSchema.refine((value) => value.length > 0, 'task arguments cannot be empty')).min(1).max(16),
-  inputs: z.record(
-    z.string().regex(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/, 'task input ids must use lowercase snake_case'),
-    githubEnvironmentTaskInputSchema
-  ).refine((inputs) => Object.keys(inputs).length <= 10, 'environment-task supports at most 10 inputs').default({}),
-  /** Only this bounded machine receipt can be exposed; task logs stay private. */
-  receiptPrefix: z.string().regex(/^[A-Z_][A-Z0-9_]{0,79}:$/, 'task receipt prefix must be an uppercase marker ending in a colon').optional(),
-  /** Reviewed numeric field names; arbitrary application output cannot supply labels. */
-  receiptCountKeys: z.array(z.string().regex(/^[a-z][A-Za-z0-9_]{0,63}$/, 'task receipt count keys must be identifiers'))
-    .max(32).refine((keys) => new Set(keys).size === keys.length, 'task receipt count keys must be unique')
-    .default(['applied', 'skipped']),
-}).strict();
-
 export const githubAutomationSpecSchema = z.discriminatedUnion('kind', [
   githubCheckAutomationSpecSchema,
   githubAutofixAutomationSpecSchema,
   githubPullRequestReviewAutomationSpecSchema,
   githubCodeAuditAutomationSpecSchema,
-  githubEnvironmentTaskAutomationSpecSchema,
 ]);
 
 const githubCollaborationSpecSchema = z.object({
@@ -722,24 +773,6 @@ export const githubSpecSchema = z.object({
   }).strict().prefault({}),
 }).strict().superRefine((github, ctx) => {
   for (const [id, automation] of Object.entries(github.actions)) {
-    if (automation.kind === 'environment-task') {
-      if (automation.receiptPrefix && (!automation.receiptCountKeys.includes('applied') || !automation.receiptCountKeys.includes('skipped'))) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'task application receipts require applied and skipped count keys',
-          path: ['actions', id, 'receiptCountKeys'],
-        });
-      }
-      const flags = new Set<string>();
-      for (const [inputId, input] of Object.entries(automation.inputs)) {
-        if (flags.has(input.flag)) ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          message: 'environment-task input flags must be unique',
-          path: ['actions', id, 'inputs', inputId, 'flag'],
-        });
-        flags.add(input.flag);
-      }
-    }
     if (automation.kind === 'check') {
       const triggers = automation.triggers;
       if (!triggers.manual && !triggers.pullRequest && triggers.push.length === 0 && !triggers.schedule) {
@@ -866,15 +899,20 @@ export const devopsSpecSchema = z.object({
   }).strict(),
   ci: z.object({
     provider: providerIdSchema,
-    /** Ordinary non-secret flags only. Omission preserves provider values and ownership. */
-    repositoryVariables: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,255}$/), z.object({
-      value: z.string().min(1).refine(value => Buffer.byteLength(value, 'utf8') <= 48 * 1024, 'Variable exceeds 48 KiB'),
-      adoptExisting: z.boolean().default(false),
-    }).strict()).refine(values => Object.keys(values).length <= 500, 'Too many repository variables').optional(),
+    /** Removed: non-secret GitHub Actions repository variables journal. */
+    repositoryVariables: z.unknown().optional(),
     runner: z.object({
       mode: z.literal('provider-hosted'),
     }).strict().default({ mode: 'provider-hosted' }),
-  }).strict().optional(),
+  }).strict().superRefine((ci, ctx) => {
+    if (ci.repositoryVariables !== undefined) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['repositoryVariables'],
+        message: 'devops.ci.repositoryVariables has been removed. Store non-secret flags directly in your workflow YAML (env:) or repo config in git, or set them directly with gh variable set.',
+      });
+    }
+  }).optional(),
   /** Environment that owns project-level DevOps lifecycle actions. */
   canonicalEnvironment: z.string().min(1).optional(),
 }).strict();
@@ -900,8 +938,12 @@ export const envFileSpecSchema = z.object({
 const secretServicesSchema = z.array(z.string().min(1)).min(1, 'services must name at least one service; omit it to target every service')
   .refine(names => new Set(names).size === names.length, 'services cannot contain duplicates');
 
+const REMOVED_CREDENTIAL_TRACKING_MESSAGE =
+  'Legacy secrets.*.credential role tracking was removed. Remove credential from the secret declaration. Use hv_secrets action="collect" to supply an outside key.';
+
 export const delegatedSecretSpecSchema = z.object({
-  credential: credentialTrackingSchema.optional(),
+  /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
+  credential: z.unknown().optional(),
   /** Delegated values are supplied explicitly at plan time and never stored in the spec. */
   ownership: z.literal('delegated').default('delegated'),
   /** Non-secret identity that documents who is responsible for supplying and rotating the value. */
@@ -920,9 +962,15 @@ export const delegatedSecretSpecSchema = z.object({
   /** Never replace an accepted live value from a local env file or ordinary envVars input. */
   driftPolicy: z.literal('preserve').default('preserve'),
 }).strict().superRefine((secret, ctx) => {
+  if (secret.credential !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: REMOVED_CREDENTIAL_TRACKING_MESSAGE,
+      path: ['credential'],
+    });
+  }
   if (
     secret.environments.length === 0
-    && !(secret.credential?.kind === 'database-password' && secret.credential.database)
     && !secret.githubActions?.repository
     && (secret.githubActions?.environments.length ?? 0) === 0
   ) {
@@ -961,7 +1009,8 @@ const generatedSecretConflictsSchema = z.array(environmentVariableNameSchema)
   .transform((keys) => [...keys].sort());
 
 export const hypervibeRandomSecretSpecSchema = z.object({
-  credential: credentialTrackingSchema.optional(),
+  /** Removed: legacy credential role tracking (DG-137 rejected with upgrade guidance). */
+  credential: z.unknown().optional(),
   /** Hypervibe generates and owns this value; users never supply it. */
   ownership: z.literal('hypervibe'),
   /** Stable, opinionated generation contract. */
@@ -980,6 +1029,13 @@ export const hypervibeRandomSecretSpecSchema = z.object({
   /** Limit the secret to these services instead of every service in each environment. */
   services: secretServicesSchema.optional(),
 }).strict().superRefine((secret, ctx) => {
+  if (secret.credential !== undefined) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: REMOVED_CREDENTIAL_TRACKING_MESSAGE,
+      path: ['credential'],
+    });
+  }
   if (secret.conflictsWith !== undefined && secret.replacementPolicy !== 'immutable') {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
@@ -991,10 +1047,124 @@ export const hypervibeRandomSecretSpecSchema = z.object({
 
 export const hypervibeSecretSpecSchema = hypervibeRandomSecretSpecSchema;
 
-/** Existing specs default to delegated; Hypervibe ownership is always explicit. */
+const nonSecretFederationIdSchema = z.string().trim().min(1)
+  .refine((value) => !/\s/.test(value), 'federation identifier cannot contain whitespace')
+  .refine(
+    (value) => !looksLikeStaticAiApiKey(value),
+    'Static API keys cannot be stored in federated identifier fields; enter the non-secret provider, rule, or service account ID instead.'
+  );
+
+const openaiFederationConfigSchema = z.object({
+  identityProviderId: nonSecretFederationIdSchema,
+  serviceAccountId: nonSecretFederationIdSchema,
+  audience: nonSecretFederationIdSchema.default(OPENAI_WIF_DEFAULT_AUDIENCE),
+}).strict();
+
+const anthropicFederationConfigSchema = z.object({
+  federationRuleId: nonSecretFederationIdSchema.refine(
+    (value) => value.startsWith('fdrl_'),
+    'Anthropic federationRuleId must start with "fdrl_"'
+  ),
+  organizationId: nonSecretFederationIdSchema,
+  serviceAccountId: nonSecretFederationIdSchema.refine(
+    (value) => value.startsWith('svac_'),
+    'Anthropic serviceAccountId must start with "svac_"'
+  ).optional(),
+  workspaceId: nonSecretFederationIdSchema.refine(
+    (value) => value.startsWith('wrkspc_'),
+    'Anthropic workspaceId must start with "wrkspc_"'
+  ).optional(),
+  audience: nonSecretFederationIdSchema.optional(),
+}).strict();
+
+const geminiFederationConfigSchema = z.object({
+  projectId: nonSecretFederationIdSchema.refine(
+    (value) => GCP_PROJECT_ID_PATTERN.test(value),
+    'Gemini (Vertex AI) projectId must be a valid Google Cloud project ID (6-30 lowercase letters, digits, or hyphens)'
+  ).optional(),
+  location: nonSecretFederationIdSchema.refine(
+    (value) => /^(?:global|[a-z]+-[a-z]+[0-9]+)$/.test(value),
+    'Gemini (Vertex AI) location must be "global" or a Google Cloud region such as "us-central1"'
+  ).default(GEMINI_VERTEX_DEFAULT_LOCATION),
+}).strict();
+
+const federatedCommonFields = {
+  /** Non-secret OIDC federation identifiers; injected as non-secret env vars (cloud runtime) or Actions variables (GitHub). */
+  ownership: z.literal('federated'),
+  /** Cloud runtime environments (Google Cloud, AWS, or Azure; not Railway) that receive these non-secret federation env vars. */
+  environments: z.array(z.string().min(1)).default([]),
+  /** Limit runtime injection to named services instead of every service in each environment. */
+  services: secretServicesSchema.optional(),
+  /** Optional GitHub Actions destinations managed by the canonical GitHub environment plan. */
+  githubActions: z.object({
+    repository: z.boolean().default(false),
+    environments: z.array(z.string().min(1)).default([]),
+  }).strict().optional(),
+};
+
+export const federatedSecretSpecSchema = z.discriminatedUnion('provider', [
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('openai'),
+    federation: openaiFederationConfigSchema,
+  }).strict(),
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('anthropic'),
+    federation: anthropicFederationConfigSchema,
+  }).strict(),
+  z.object({
+    ...federatedCommonFields,
+    provider: z.literal('gemini'),
+    federation: geminiFederationConfigSchema.default({ location: GEMINI_VERTEX_DEFAULT_LOCATION }),
+  }).strict(),
+]).superRefine((secret, ctx) => {
+  const hasGitHubTarget = Boolean(
+    secret.githubActions?.repository || (secret.githubActions?.environments.length ?? 0) > 0
+  );
+  if (secret.environments.length === 0 && !hasGitHubTarget) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'federated credentials require at least one cloud runtime environment or GitHub Actions destination',
+      path: ['environments'],
+    });
+  }
+  if (secret.provider === 'gemini' && hasGitHubTarget) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'Keyless Gemini (Vertex AI) currently supports Google Cloud (Cloud Run) runtime environments only, not GitHub Actions.',
+      path: ['githubActions'],
+    });
+  }
+  if (secret.services && secret.environments.length === 0) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'services limits runtime injection and requires at least one runtime environment',
+      path: ['services'],
+    });
+  }
+  if (new Set(secret.environments).size !== secret.environments.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'federated credential environments cannot contain duplicates',
+      path: ['environments'],
+    });
+  }
+  const githubEnvironments = secret.githubActions?.environments ?? [];
+  if (new Set(githubEnvironments).size !== githubEnvironments.length) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: 'GitHub Actions environment destinations cannot contain duplicates',
+      path: ['githubActions', 'environments'],
+    });
+  }
+});
+
+/** Existing specs default to delegated; Hypervibe and federated ownership are always explicit. */
 export const projectSecretSpecSchema = z.union([
   delegatedSecretSpecSchema,
   hypervibeSecretSpecSchema,
+  federatedSecretSpecSchema,
 ]);
 
 export const migrationsSpecSchema = z.object({
@@ -1101,6 +1271,8 @@ const matchSigningSecretNames = [
 ];
 
 export const iosReleaseSpecSchema = z.object({
+  /** A different environment can host the released backend while this environment retains its mobile identity and signing credentials. */
+  serverEnvironment: z.string().regex(/^[A-Za-z0-9_-]+$/).optional(),
   /** Server services whose successful deployment evidence gates this mobile release. */
   services: z.array(z.string().min(1)).min(1),
   trigger: z.enum(['manual', 'after-server-deploy']).default('after-server-deploy'),
@@ -1657,6 +1829,18 @@ export const emailSpecSchema = z.object({
     }
     seenAliases.add(normalized);
   }
+  const seenForwardingAliases = new Set<string>();
+  for (const alias of Object.keys(email.forwarding?.aliases ?? {})) {
+    const normalized = alias.toLowerCase();
+    if (seenForwardingAliases.has(normalized)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `forwarding email alias "${alias}" is declared more than once`,
+        path: ['forwarding', 'aliases', alias],
+      });
+    }
+    seenForwardingAliases.add(normalized);
+  }
 });
 
 export const EMAIL_MANAGED_ENV_KEYS = [
@@ -1691,11 +1875,17 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** This environment serves the real app. Hypervibe sets the role during setup. */
   production: z.boolean().optional(),
   recaptcha: recaptchaSpecSchema.optional(),
+  turnstile: turnstileSpecSchema.optional(),
   hosting: z.object({
     /** Hosting provider name; validated against the adapter registry at spec_set time. */
     provider: z.string().min(1),
     /** Optional desired placement. Omit to use the provider's sensible default. */
     region: z.string().trim().min(1).optional(),
+    /** Optional data residency allowlist of permitted cloud regions for this environment's compute, storage, and replicas. */
+    allowedRegions: z.array(z.string().trim().min(1)).min(1).max(20).refine(
+      (regions) => new Set(regions).size === regions.length,
+      'allowedRegions entries must be unique',
+    ).optional(),
     /** Keep reviewed infrastructure state in the project's cloud so authorized teammates can operate from a clone. */
     managementState: z.enum(['project', 'local']).optional(),
     /** A dedicated Google Cloud project for this environment. Omit to use the repository connection. */
@@ -1718,26 +1908,19 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     monthlyAmount: z.number().int().positive().max(1_000_000_000),
     ownerEmail: z.email().max(254).refine(value => !/[{}]/.test(value)),
   }).strict().optional(),
-  /** A scheduled, read-only observer for this environment on the repository's default branch. */
-  runtimeObservation: z.object({
-    hostedReview: z.boolean().optional(),
-    intervalMinutes: z.union([z.literal(5), z.literal(10), z.literal(15), z.literal(30)]).optional(),
-    branch: z.string().regex(/^[a-zA-Z0-9_-][a-zA-Z0-9._/-]*$/).refine(branch => !branch.includes('..') && !branch.endsWith('/')),
-  }).strict().optional(),
+  /** Removed: scheduled GitHub Actions runtime observation. Use `alarms: true` for native cloud alarms. */
+  runtimeObservation: z.unknown().optional(),
   /**
    * Cloud alarms and a dashboard for this environment's services, database and storage. They notify nobody: their
-   * state is read on demand by hv_status. No GitHub repository is needed, unlike runtimeObservation, which adds a
-   * scheduled job that reads the environment and includes these alarms.
+   * state is read on demand by hv_status. No GitHub repository or cron workflow is needed.
    */
   alarms: z.boolean().optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),
-      destination: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/).optional(),
-      /** Published Hypervibe helper artifact; a mutable tag cannot authorize recovery work. */
-      runnerImage: z.string().regex(/^[^@\s]+@sha256:[a-f0-9]{64}$/).optional(),
-      fileReferenceQueries: z.array(z.object({ storageName: z.string().regex(/^[a-z][a-z0-9-]{0,60}$/),
-        query: z.string().trim().min(1).max(16000) }).strict()).max(32).optional(),
+      destination: z.unknown().optional(),
+      runnerImage: z.unknown().optional(),
+      fileReferenceQueries: z.unknown().optional(),
     }).strict(),
     z.object({
       mode: z.literal('disabled'), reason: z.string().trim().min(1).max(500),
@@ -1751,7 +1934,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   domain: z.string().min(1).optional(),
   /** Public service for the primary hostname and the default for aliases. Inferred for a single public web service. */
   domainService: z.string().trim().min(1).optional(),
+  /** Optional dedicated Google HTTPS frontend. Creating it needs a separate reviewed engine apply. */
+  googleHttpsLoadBalancer: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), dns: dnsSpecSchema, redirectHttp: z.boolean().optional() }).strict().optional(),
   domains: z.array(z.object({ domain: dnsHostnameSchema, service: z.string().trim().min(1).optional(), dns: dnsSpecSchema.optional() }).strict()).optional(),
+  /** An explicit list replaces the default Cloudflare www redirect. An empty list opts out. */
+  domainRedirects: z.array(domainRedirectSpecSchema).max(20).optional(),
   /** DNS authority is independent of hosting; an exact existing zone is required. */
   dns: dnsSpecSchema.optional(),
   /** Whether Cloudflare proxies the custom-domain traffic record. Disable temporarily when origin certificate validation is stuck. */
@@ -1759,11 +1946,8 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   /** Route this hostname through its owned Cloudflare Worker to a verified service in a separate environment. */
   domainTarget: z.object({ environment: z.string().min(1), service: z.string().min(1) }).strict().optional(),
   /** Continue serving a previously forwarded hostname on its existing Cloudflare Worker. */
-  /** A dedicated new test-mail hostname using an existing environment's DNS and SendGrid authorization. */
-  inboundTestEmail: z.object({
-    hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1),
-    path: z.string().regex(/^\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+$/, 'Enter an absolute callback path without query parameters.'),
-  }).strict().optional(),
+  /** Removed disposable staging test-inbox desired state; kept only to explain removal. */
+  inboundTestEmail: z.unknown().optional(),
   edgeDomain: z.object({ hostname: dnsHostnameSchema, service: z.string().min(1), fromEnvironment: z.string().min(1) }).strict().optional(),
   /** One-time custom-domain replacement revision. A new value plans a confirmation-gated provider delete/recreate. */
   domainRecreateRevision: z.string().min(1).max(100).optional(),
@@ -1803,8 +1987,6 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   ).optional(),
   dataMigration: dataMigrationSpecSchema.optional(),
   maintenance: maintenanceSpecSchema.optional(),
-  /** How often runtime secrets should be replaced; hv_status warns when one is older. Defaults to 90 days. */
-  secretRotation: z.object({ everyDays: z.number().int().min(7).max(730) }).strict().optional(),
   payments: paymentsSpecSchema.optional(),
   /** Kept only to produce an actionable migration error for old specs. */
   autofix: z.unknown().optional(),
@@ -1815,11 +1997,17 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
     ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });
   }
+  for (const issue of allowedRegionIssues(environment)) ctx.addIssue({ code: 'custom', ...issue });
   const restore = environment.database?.restoreCopy;
   if (environment.database?.appAccess && (environment.hosting.provider !== 'cloudrun'
     || environment.database.provider !== 'cloudsql' || environment.database.placement === 'app')) {
     ctx.addIssue({ code: 'custom', path: ['database', 'appAccess'],
       message: 'database.appAccess applies only to a dedicated Cloud SQL database. Remove this field when using a shared server or another provider.' });
+  }
+  if (environment.database?.connections !== undefined && (environment.hosting.provider !== 'cloudrun' || environment.database.provider !== 'cloudsql'
+    || environment.database.placement !== 'app' || environment.database.hostEnvironment)) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'connections'],
+      message: 'database.connections applies only to a database on the app\'s shared Cloud SQL server (placement "app"). A dedicated server, a database hosted on another environment\'s server, AWS and Azure do not take this setting.' });
   }
   if (restore && (environment.hosting.provider === 'railway' ||
     environment.database?.provider !== nativeDatabaseProvider(environment.hosting.provider) ||
@@ -1885,24 +2073,23 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
         message: 'Traffic switching requires a domainTarget, a Cloudflare-proxied domain, and enabled application maintenance. Explicit DNS intent must enable its Cloudflare proxy. Keep the original app paused while routing to its replacement.' });
     }
   }
-  const databaseBootstrap = environment.database?.freshInitialization?.bootstrap;
-  if (databaseBootstrap && !Object.hasOwn(environment.services, databaseBootstrap.service)) {
-    ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization', 'bootstrap', 'service'],
-      message: 'Database bootstrap requires an explicitly declared application service.' });
+  if (environment.database?.freshInitialization !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'freshInitialization'],
+      message: 'database.freshInitialization has been removed. To initialize or replace a database, provision a fresh database or use database.releaseCommand / hv_migrate.' });
+  }
+  if (environment.database?.credentialAliases !== undefined) {
+    ctx.addIssue({ code: 'custom', path: ['database', 'credentialAliases'],
+      message: 'database.credentialAliases has been removed. Remove it from the database declaration.' });
   }
   if (environment.backups?.mode === 'disabled' && environment.backups.retireArchive && environment.storage?.[environment.backups.retireArchive.name]) {
     ctx.addIssue({ code: 'custom', path: ['backups', 'retireArchive'], message: 'Remove the retiring archive from desired storage before requesting deletion.' });
   }
   if (environment.backups?.mode === 'daily') {
-    const destination = environment.backups.destination;
-    if (destination && environment.storage?.[destination]?.purpose !== 'backup') ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['backups', 'destination'], message: 'The backup destination must name separate storage declared with purpose="backup".' });
-    const seen = new Set<string>();
-    for (const [index, reference] of (environment.backups.fileReferenceQueries ?? []).entries()) {
-      if (seen.has(reference.storageName) || !environment.database || !environment.storage?.[reference.storageName]
-        || environment.storage[reference.storageName].purpose === 'backup') ctx.addIssue({ code: z.ZodIssueCode.custom,
-        path: ['backups', 'fileReferenceQueries', index], message: 'Each file reference query requires a database and a unique application storage source.' });
-      seen.add(reference.storageName);
+    for (const field of ['destination', 'runnerImage', 'fileReferenceQueries'] as const) {
+      if (environment.backups[field] !== undefined) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['backups', field],
+          message: `The legacy GitHub Actions backup runner (backups.${field}) was removed. Use native database.automatedBackups: true and storage.<name>.automatedBackups: true, and delete any .github/workflows/hypervibe-backup-*.yml and .hypervibe/backups-*.json files.` });
+      }
     }
   }
   if (environment.autofix !== undefined) {
@@ -2074,7 +2261,7 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }
   if (environment.ios?.release) {
     for (const [index, serviceName] of environment.ios.release.services.entries()) {
-      if (!environment.services[serviceName]) {
+      if (!environment.ios.release.serverEnvironment && !environment.services[serviceName]) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `iOS release gate targets unknown service "${serviceName}"`,
@@ -2094,10 +2281,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     }
   }
   const databaseAliasKeys = new Set<string>();
-  const replicaRuntimeKeys = new Set(environment.database?.resilience
+  const replicaNames = Object.keys(environment.database?.resilience?.replicas ?? {});
+  const replicaRuntimeKeys = new Set(replicaNames.length > 0
     ? [
       'DATABASE_READ_URL',
-      ...Object.keys(environment.database.resilience.replicas ?? {}).map((name) =>
+      ...replicaNames.map((name) =>
         `DATABASE_READ_URL_${name.toUpperCase().replace(/[^A-Z0-9]+/g, '_')}`
       ),
     ]
@@ -2125,8 +2313,23 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
       });
     }
   }
+  if (environment.cache?.version !== undefined && environment.cache.provider !== 'memorystore') {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
+  }
   for (const [serviceName, service] of Object.entries(environment.services)) {
-    if (service.workerPaused !== undefined && (!['cloudrun', 'aws'].includes(environment.hosting.provider) || service.workloadKind !== 'worker' || service.onDemand)) {
+    if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)
+      && (service.minInstances !== undefined || service.maxInstances !== undefined || service.concurrency !== undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['services', serviceName, service.minInstances !== undefined ? 'minInstances' : service.maxInstances !== undefined ? 'maxInstances' : 'concurrency'],
+        message: 'minInstances, maxInstances and concurrency are supported only on Google Cloud, AWS and Azure.',
+      });
+    }
+    if (service.mode !== undefined && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'mode'],
+        message: 'worker mode is supported only on Google Cloud, AWS and Azure.' });
+    }
+    if (service.workerPaused !== undefined && (!['cloudrun', 'aws'].includes(environment.hosting.provider) || service.workloadKind !== 'worker' || service.onDemand || service.mode === 'on-demand')) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'workerPaused'],
         message: 'workerPaused requires a fixed-size Google Cloud or AWS worker. On-demand workers have a separate wake-up mechanism.' });
     }
@@ -2370,11 +2573,15 @@ export const projectSpecFieldsSchema = z.object({
   gitRemoteUrl: z.string().min(1).optional(),
   primaryEnvironment: z.string().min(1).optional(),
   environmentNames: z.record(z.string().min(1), z.string().regex(/^[a-z][a-z0-9-]{0,62}$/)).optional(),
+  /** USD per modeled month for optional Google frontends across this app. */
+  googleRoutingBudgetUsd: z.number().nonnegative().finite().optional(),
   databaseServers: z.object({ aws: awsDatabaseServerSchema.optional(), azure: azureDatabaseServerSchema.optional() }).strict().optional(),
   projectCare: z.object({
-    runtimeObservation: z.boolean(),
+    alarms: z.boolean().optional(),
+    /** @deprecated Accepted for compatibility with older specs; no scheduled GitHub observer is created. */
+    runtimeObservation: z.boolean().optional(),
     backups: z.boolean(),
-    /** Retry branch discovery on the next spec write for these new environments. */
+    /** @deprecated Ignored; cleared on spec write. */
     pendingRuntimeObservation: z.array(z.string().min(1)).optional(),
   }).strict().optional(),
   /** Project-wide build and automation runtime desired state. */
@@ -2401,6 +2608,8 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     }
     usedNames.add(name);
   }
+  const routingProblem = googleRoutingBudgetProblem(spec);
+  if (routingProblem) ctx.addIssue({ code: 'custom', path: ['googleRoutingBudgetUsd'], message: routingProblem });
   if (spec.primaryEnvironment && !Object.hasOwn(spec.environments, spec.primaryEnvironment)) {
     ctx.addIssue({ code: 'custom', path: ['primaryEnvironment'], message: 'The primary environment must exist in the project.' });
   }
@@ -2411,9 +2620,9 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         const otherNames = [...recaptchaReservedNames(env),
           ...Object.keys(spec.secrets).filter(key => key !== env.recaptcha![role] && spec.secrets[key]!.environments.includes(environmentName))];
         if (!recaptchaSlotAvailable(env, env.recaptcha[role], otherNames) || !slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
-          || slot.credential || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          || slot.githubActions?.repository || slot.githubActions?.environments.length) {
           ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', role],
-            message: 'Select a delegated runtime secret for this environment with no tracked credential or GitHub destination.' });
+            message: 'Select a delegated runtime secret for this environment with no GitHub destination.' });
         }
       }
       if (env.recaptcha.existingKey && Object.entries(spec.environments).some(([name, other]) =>
@@ -2421,6 +2630,35 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
         && other.recaptcha.existingKey?.split('/').at(-1) === env.recaptcha!.existingKey!.split('/').at(-1))) {
         ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', 'existingKey'],
           message: 'A reCAPTCHA key may belong to only one app environment.' });
+      }
+    }
+    if (env.turnstile) {
+      const taken = env.recaptcha ? [env.recaptcha.siteKeySlot, env.recaptcha.legacySecretSlot] : [];
+      for (const role of ['siteKeySlot', 'secretKeySlot'] as const) {
+        const slot = spec.secrets[env.turnstile[role]];
+        const otherNames = [...recaptchaReservedNames(env),
+          ...Object.keys(spec.secrets).filter(key => key !== env.turnstile![role] && spec.secrets[key]!.environments.includes(environmentName))];
+        if (!recaptchaSlotAvailable(env, env.turnstile[role], otherNames) || taken.includes(env.turnstile[role]) || !slot || slot.ownership !== 'delegated'
+          || !slot.environments.includes(environmentName) || slot.githubActions?.repository || slot.githubActions?.environments.length) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'turnstile', role],
+            message: 'Select a delegated runtime secret for this environment with no GitHub destination.' });
+        }
+      }
+      if (env.turnstile.existingWidget && Object.entries(spec.environments).some(([name, other]) =>
+        name !== environmentName && other.turnstile?.existingWidget === env.turnstile!.existingWidget)) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'turnstile', 'existingWidget'],
+          message: 'A Turnstile widget may belong to only one app environment.' });
+      }
+    }
+    if (env.database?.connections !== undefined && env.database.placement === 'app' && !env.database.hostEnvironment) {
+      // One server per Google project and region; every environment on it counts, at its own setting or the default.
+      const sharing = Object.entries(spec.environments).filter(([, other]) => other.hosting.provider === 'cloudrun' && other.database?.provider === 'cloudsql'
+        && other.database.placement === 'app' && !other.database.hostEnvironment && (other.hosting.gcpProjectId ?? '') === (env.hosting.gcpProjectId ?? '')
+        && googleHostingRegion(other) === googleHostingRegion(env));
+      const total = sharing.reduce((sum, [, other]) => sum + (other.database!.connections ?? sharedCloudSqlConnections.perEnvironment), 0);
+      if (total > sharedCloudSqlConnections.serverBudget) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'connections'],
+          message: `The environments on this app's shared database server (${sharing.map(([name]) => name).join(', ')}) would be allowed ${total} connections together; the server has room for ${sharedCloudSqlConnections.serverBudget}. Lower database.connections, or give one environment its own server with placement "dedicated" (about the same monthly cost as the shared server).` });
       }
     }
     if (env.database?.allowWorkerQueries && (env.hosting.provider !== 'cloudrun' || env.database.provider !== 'cloudsql'
@@ -2434,7 +2672,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       if (name === environmentName || env.hosting.provider !== 'cloudrun' || database.provider !== 'cloudsql'
         || owner?.hosting.provider !== 'cloudrun' || owner.database?.provider !== 'cloudsql' || owner.database.hostEnvironment
         || owner.database.placement === 'app' || owner.database.appAccess !== 'database-only'
-        || (owner.hosting.region ?? 'us-central1') !== (env.hosting.region ?? 'us-central1')
+        || googleHostingRegion(owner) !== googleHostingRegion(env)
         || database.placement === 'dedicated' || database.appAccess || database.size || database.server || database.deletionProtection !== undefined || database.restoreCopy) {
         ctx.addIssue({
           code: 'custom', path: ['environments', environmentName, 'database', 'hostEnvironment'],
@@ -2448,40 +2686,10 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'database', 'server'],
         message: 'Per-environment server settings belong to a dedicated database on the selected provider. Configure shared servers in databaseServers.' });
     }
-    if (env.runtimeObservation && (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(environmentName)
-      || !['cloudrun', 'aws', 'azure'].includes(env.hosting.provider))) {
+    if (env.runtimeObservation !== undefined) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'runtimeObservation'],
-        message: 'Runtime monitoring requires Cloud Run, AWS or Azure and a lowercase environment name using letters, digits and hyphens.' });
+        message: 'Scheduled runtime observation (runtimeObservation) was removed. Use alarms: true for native cloud alarms and dashboards read on demand by hv_status, and delete any .github/workflows/hypervibe-observe-*.yml workflow files.' });
     }
-  }
-  for (const [key, slot] of Object.entries(spec.secrets)) for (const [index, check] of (slot.credential?.verification ?? []).entries()) {
-    if (!spec.environments[check.environment]?.services[check.service]) ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['secrets', key, 'credential', 'verification', index], message: 'Credential operation checks must target a declared environment and service.' });
-    if (check.kind === 'http-receipt' && check.receiptService && !spec.environments[check.environment]?.services[check.receiptService]) ctx.addIssue({ code: z.ZodIssueCode.custom,
-      path: ['secrets', key, 'credential', 'verification', index, 'receiptService'], message: 'The receipt service must be declared in the checked consumer environment.' });
-    if (check.kind === 'environment-task') {
-      const task = spec.github?.actions[check.task];
-      if (task?.kind !== 'environment-task' || !task.enabled || task.environment !== check.environment || task.service !== check.service
-        || task.inputs[check.operationIdInput]?.type !== 'string' || !task.receiptPrefix || Object.keys(check.requiredCounts).some(name => !task.receiptCountKeys.includes(name))) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['secrets', key, 'credential', 'verification', index],
-          message: 'Credential verification must reference an enabled declared task with matching service, reviewed operation-ID input and numeric receipt counts.' });
-      }
-    }
-  }
-  for (const [id, automation] of Object.entries(spec.github?.actions ?? {})) {
-    if (automation.kind !== 'environment-task') continue;
-    const target = Object.hasOwn(spec.environments, automation.environment)
-      ? spec.environments[automation.environment] : undefined;
-    if (!target) ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'environment-task must name a declared environment',
-      path: ['github', 'actions', id, 'environment'],
-    });
-    else if (!Object.hasOwn(target.services, automation.service)) ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'environment-task must name a declared service in its target environment',
-      path: ['github', 'actions', id, 'service'],
-    });
   }
   const githubActions = spec.devops
     ? spec.devops.code.provider === 'github' && spec.devops.ci?.provider === 'github-actions'
@@ -2491,20 +2699,61 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });
     }
-    if (environment.inboundTestEmail) {
-      const { hostname, service, fromEnvironment } = environment.inboundTestEmail;
-      const owner = spec.environments[fromEnvironment];
-      const web = environment.services[service];
-      const conflicts = Object.entries(spec.environments).some(([name, candidate]) =>
-        candidate.domain?.toLowerCase() === hostname || candidate.email.inbound?.hostname.toLowerCase() === hostname
-        || candidate.edgeDomain?.hostname === hostname || candidate.domains?.some(extra => extra.domain === hostname)
-        || name !== environmentName && candidate.inboundTestEmail?.hostname === hostname);
-      if (environment.production !== false || environment.hosting.provider !== 'cloudrun' || !web || web.workloadKind !== 'web'
-        || web.public === false || environmentName === fromEnvironment || conflicts
-        || owner?.domain && (owner.dns?.provider !== 'cloudflare' || !owner.email.enabled || !hostname.endsWith(`.${owner.domain.toLowerCase().replace(/\.$/, '')}`))) {
-        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
-          message: 'Choose an unused subdomain of a separate email-enabled Cloudflare domain owner and a public nonproduction Cloud Run web service.' });
+    if (environment.domainRedirects?.length) {
+      const seenRedirectSources = new Set<string>();
+      for (const [index, redirect] of environment.domainRedirects.entries()) {
+        if (seenRedirectSources.has(redirect.from)) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Duplicate redirect source hostname "${redirect.from}".` });
+        }
+        seenRedirectSources.add(redirect.from);
+
+        const conflictsWithServing = Object.values(spec.environments).some(other => servesHostname(other, redirect.from));
+        if (conflictsWithServing) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Redirect source "${redirect.from}" cannot also be declared as a serving hostname.` });
+        }
+        const conflictsWithOtherRedirect = Object.entries(spec.environments).some(([otherName, other]) =>
+          otherName !== environmentName && other.domainRedirects?.some(entry => entry.from === redirect.from)
+        );
+        if (conflictsWithOtherRedirect) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Redirect source "${redirect.from}" can belong to only one environment.` });
+        }
+
+        const resolvedDns = resolveDomainRedirectDns(environment, redirect);
+        if (!resolvedDns) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'dns'],
+            message: `Declare Cloudflare DNS for the zone containing "${redirect.from}" (on this redirect or on the environment).` });
+        } else if (resolvedDns.provider !== 'cloudflare') {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'dns'],
+            message: 'Declarative hostname redirects currently require Cloudflare DNS.' });
+        } else if (!dnsHostnameBelongsToZone(redirect.from, resolvedDns.zone.name)) {
+          ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'domainRedirects', index, 'from'],
+            message: `Redirect source "${redirect.from}" must belong to Cloudflare zone "${resolvedDns.zone.name}".` });
+        }
       }
+    }
+    if (environment.googleHttpsLoadBalancer) {
+      const { hostname, service, dns } = environment.googleHttpsLoadBalancer;
+      const web = environment.services[service];
+      const conflict = Object.entries(spec.environments).some(([name, other]) =>
+        (name !== environmentName && (other.domain === hostname || other.domains?.some(alias => alias.domain === hostname)
+          || other.edgeDomain?.hostname === hostname || other.googleHttpsLoadBalancer?.hostname === hostname))
+        || (name === environmentName && other.domains?.some(alias => alias.domain === hostname
+          && (alias.service !== service || !isDeepStrictEqual(alias.dns, dns))))
+        || (name === environmentName && other.domain === hostname));
+      if (environment.hosting.provider !== 'cloudrun' || !web || web.public === false || web.workloadKind !== 'web'
+        || !dnsHostnameBelongsToZone(hostname, dns.zone.name) || dns.policy?.proxy === 'on' || conflict
+        || dns.policy?.tls === 'disabled' || dns.policy?.exposure === 'private' || environment.domainProxy
+        || environment.edgeDomain?.hostname === hostname) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'googleHttpsLoadBalancer'],
+          message: 'Choose one public Cloud Run service and its DNS-only hostname in the selected zone. The hostname can have only one Google frontend.' });
+      }
+    }
+    if (environment.inboundTestEmail !== undefined) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'inboundTestEmail'],
+        message: 'inboundTestEmail (disposable staging test inbox) is no longer managed by Hypervibe. Remove inboundTestEmail from the spec.' });
     }
     if (environment.edgeDomain) {
       const { hostname, service, fromEnvironment } = environment.edgeDomain;
@@ -2537,6 +2786,19 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       if (!spec.runtime) ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'API compatibility checks require an explicit project runtime', path: ['runtime'] });
     }
     const release = environment.ios?.release;
+    if (release?.serverEnvironment) {
+      const server = spec.environments[release.serverEnvironment];
+      if (environment.hosting.provider !== 'railway' || release.serverEnvironment === environmentName || server?.hosting.provider !== 'cloudrun'
+        || server.deploy?.strategy !== 'branch' || server.deploy.trigger === 'native'
+        || release.services.some(service => !Object.hasOwn(server.services, service))) {
+        ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'ios', 'release', 'serverEnvironment'],
+          message: 'Choose a different Google Cloud environment with a managed branch workflow and the listed server services.' });
+      }
+    }
+    if (release?.serverEnvironment && release.promoteFrom) {
+      ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'ios', 'release', 'promoteFrom'],
+        message: 'Cloud Run release evidence can gate a TestFlight build. Promoting an existing mobile build needs the established App Store release evidence.' });
+    }
     if (!release?.promoteFrom) continue;
     const source = spec.environments[release.promoteFrom]?.ios;
     const issue = (message: string) => ctx.addIssue({ code: z.ZodIssueCode.custom, message, path: ['environments', environmentName, 'ios', 'release', 'promoteFrom'] });
@@ -2737,33 +2999,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       path: ['github', 'canonicalEnvironment'],
     });
   }
-  const restoreDrillEnvironments = Object.entries(spec.environments)
-    .filter(([, environment]) => Boolean(environment.database?.resilience?.restoreDrill))
-    .map(([environmentName]) => environmentName);
-  if (restoreDrillEnvironments.length > 0 && (!spec.github || spec.github.enabled === false)) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'database restoreDrill requires enabled top-level github desired state for its managed scheduled workflow',
-      path: ['github'],
-    });
-  }
-  if (restoreDrillEnvironments.length > 1) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      message: 'the first restore-drill slice supports one canonical environment per repository',
-      path: ['environments'],
-    });
-  }
-  if (restoreDrillEnvironments.length === 1) {
-    const canonicalEnvironment = repositoryEnvironment(spec);
-    if (restoreDrillEnvironments[0] !== canonicalEnvironment) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        message: `database restoreDrill must target the GitHub canonical environment "${canonicalEnvironment}" in the first slice`,
-        path: ['environments', restoreDrillEnvironments[0], 'database', 'resilience', 'restoreDrill'],
-      });
-    }
-  }
   const deliveryEventOwners = Object.entries(spec.environments)
     .filter(([, environment]) => Boolean(environment.email.deliveryEvents))
     .map(([environmentName]) => environmentName);
@@ -2775,7 +3010,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     });
   }
   const githubSecretKeys = Object.entries(spec.secrets).flatMap(([key, secret]) =>
-    secret.ownership === 'delegated'
+    (secret.ownership === 'delegated' || secret.ownership === 'federated')
       && (secret.githubActions?.repository || secret.githubActions?.environments.length)
       ? [key]
       : []
@@ -2790,30 +3025,155 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       path: spec.devops ? ['devops', 'ci'] : ['github'],
     });
   }
+  const federatedGitHubOwners = new Map<string, string>();
+  const federatedRuntimeOwners = new Map<string, Array<{ key: string; services?: string[] }>>();
   for (const [key, secret] of Object.entries(spec.secrets)) {
-    const descriptor = secret.credential;
-    if (descriptor?.runtimeConsumers) {
-      const coordinates = new Set<string>();
-      for (const [index, consumer] of descriptor.runtimeConsumers.entries()) {
-        const target = spec.secrets[consumer.variable];
-        const coordinate = JSON.stringify([consumer.environment, consumer.service, consumer.variable]);
-        if (!spec.environments[consumer.environment]?.services[consumer.service]
-          || target?.credential?.role !== descriptor.role
-          || !target.environments.includes(consumer.environment)
-          || consumer.format === 'database-url' && descriptor.kind !== 'database-password'
-          || coordinates.has(coordinate)) {
-          ctx.addIssue({ code: z.ZodIssueCode.custom,
-            message: 'Credential consumers require unique declared environment/service/alias coordinates for this role; database-url format requires a database-password role.',
-            path: ['secrets', key, 'credential', 'runtimeConsumers', index] });
+    if (secret.ownership === 'federated') {
+      if (secret.githubActions?.repository) {
+        const ghKey = `${secret.provider}:repository`;
+        const prior = federatedGitHubOwners.get(ghKey);
+        if (prior) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'githubActions', 'repository'],
+            message: `Only one federated ${secret.provider} credential can target GitHub Actions repository scope (already declared by "${prior}").`,
+          });
+        } else {
+          federatedGitHubOwners.set(ghKey, key);
         }
-        coordinates.add(coordinate);
       }
+      for (const ghEnv of secret.githubActions?.environments ?? []) {
+        const ghKey = `${secret.provider}:env:${ghEnv}`;
+        const prior = federatedGitHubOwners.get(ghKey);
+        if (prior) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'githubActions', 'environments'],
+            message: `Only one federated ${secret.provider} credential can target GitHub Actions environment "${ghEnv}" (already declared by "${prior}").`,
+          });
+        } else {
+          federatedGitHubOwners.set(ghKey, key);
+        }
+      }
+      const seenEnv = new Set<string>();
       for (const environmentName of secret.environments) {
-        if (!descriptor.runtimeConsumers.some(consumer => consumer.environment === environmentName && consumer.variable === key)) {
-          ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Every declared runtime alias/environment needs an explicit consumer when runtimeConsumers is selected.',
-            path: ['secrets', key, 'credential', 'runtimeConsumers'] });
+        if (seenEnv.has(environmentName)) continue;
+        seenEnv.add(environmentName);
+        const environment = spec.environments[environmentName];
+        if (!environment) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `federated credential "${key}" references unknown environment "${environmentName}"`,
+          });
+          continue;
+        }
+        if (secret.provider === 'gemini' && environment.hosting.provider !== 'cloudrun') {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Keyless Gemini (Vertex AI) credential "${key}" supports Google Cloud (Cloud Run) runtime environments only; "${environmentName}" uses hosting provider "${environment.hosting.provider}". Use ownership="delegated" instead.`,
+          });
+          continue;
+        }
+        if (!SECRET_SERVICE_SCOPE_PROVIDERS.includes(environment.hosting.provider)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Federated ${secret.provider} credential "${key}" supports Google Cloud, AWS, and Azure workloads only; "${environmentName}" uses hosting provider "${environment.hosting.provider}", which has no workload identity. Use ownership="delegated" instead.`,
+          });
+          continue;
+        }
+        const hostingProvider = environment.hosting.provider as CloudRuntimeHostingProvider;
+        const runtimeOwnerKey = `${secret.provider}:${environmentName}`;
+        const priorOwners = federatedRuntimeOwners.get(runtimeOwnerKey) ?? [];
+        const overlapping = priorOwners.find((prior) =>
+          !prior.services || !secret.services || prior.services.some((svc) => secret.services!.includes(svc))
+        );
+        if (overlapping) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['secrets', key, 'environments'],
+            message: `Only one federated ${secret.provider} credential can target the same service in "${environmentName}" (conflicts with "${overlapping.key}").`,
+          });
+        }
+        priorOwners.push({ key, ...(secret.services ? { services: secret.services } : {}) });
+        federatedRuntimeOwners.set(runtimeOwnerKey, priorOwners);
+        if (hostingProvider === 'azure') {
+          if (secret.provider === 'anthropic' && !secret.federation.audience) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'audience'],
+              message: `Anthropic workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra app registration ID or api://<app-id>.`,
+            });
+          }
+          if (secret.provider === 'openai' && secret.federation.audience === OPENAI_WIF_DEFAULT_AUDIENCE) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'federation', 'audience'],
+              message: `OpenAI workload identity federation on Azure ("${environmentName}") requires federation.audience set to your Microsoft Entra Application ID URI (for example api://<app-id>), not ${OPENAI_WIF_DEFAULT_AUDIENCE}.`,
+            });
+          }
+        }
+        if (secret.services) {
+          if (secret.provider === 'gemini' && environment.hosting.provider === 'cloudrun') {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', key, 'services'],
+              message: `Gemini (Vertex AI) on Cloud Run ("${environmentName}") uses project-level roles/aiplatform.user on the environment runtime identity, so Hypervibe cannot isolate it to named services yet. Remove "services" or run that service in its own environment.`,
+            });
+          }
+          for (const serviceName of secret.services) {
+            if (!Object.hasOwn(environment.services, serviceName)) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['secrets', key, 'services'],
+                message: `federated credential "${key}" names service "${serviceName}", which environment "${environmentName}" does not declare`,
+              });
+            }
+          }
+          if (environment.hosting.provider === 'cloudrun') {
+            if (environment.hosting.gcpRuntimeSecretGrants) {
+              ctx.addIssue({
+                code: z.ZodIssueCode.custom,
+                path: ['secrets', key, 'services'],
+                message: `federated credential "${key}" is limited to named services, which cannot be combined with gcpRuntimeSecretGrants in "${environmentName}": that setting grants each secret to the shared runtime identity`,
+              });
+            }
+            for (const serviceName of secret.services) {
+              const service = environment.services[serviceName];
+              if (service?.workloadKind === 'worker' && service.onDemand) {
+                ctx.addIssue({
+                  code: z.ZodIssueCode.custom,
+                  path: ['secrets', key, 'services'],
+                  message: `federated credential "${key}" names "${serviceName}", an on-demand worker in "${environmentName}". Its waker must act as the worker's identity, which Hypervibe cannot isolate yet. Name another service or remove onDemand`,
+                });
+              }
+            }
+          }
+        }
+        const injectedVars = reservedFederatedRuntimeEnvKeys(secret, hostingProvider);
+        for (const varName of injectedVars) {
+          if (Object.hasOwn(environment.envVars, varName)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['environments', environmentName, 'envVars', varName],
+              message: `${varName} is injected automatically by federated credential "${key}"; remove it from envVars.`,
+            });
+          }
+        }
+        for (const conflictKey of WORKLOAD_IDENTITY_PROVIDERS[secret.provider].conflictingSecrets) {
+          const conflicting = spec.secrets[conflictKey];
+          if (conflicting && conflicting.ownership !== 'federated' && conflicting.environments.includes(environmentName)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: ['secrets', conflictKey, 'environments'],
+              message: `Static secret "${conflictKey}" cannot target "${environmentName}" alongside federated ${secret.provider} credential "${key}" (static keys conflict with or override workload identity federation).`,
+            });
+          }
         }
       }
+      continue;
     }
     if (isReservedRuntimeEnvKey(key) && secret.environments.length > 0) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, message: RESERVED_RUNTIME_ENV_ERROR, path: ['secrets', key, 'environments'] });
@@ -2823,10 +3183,6 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
       : 'Hypervibe-owned secret';
     const seen = new Set<string>();
     if (secret.services) {
-      if (secret.credential) {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['secrets', key, 'services'],
-          message: `${secretKind} "${key}" cannot combine services with credential tracking; a tracked credential is not limited to named services yet` });
-      }
       for (const environmentName of new Set(secret.environments)) {
         const environment = spec.environments[environmentName];
         if (!environment) continue;
@@ -2966,10 +3322,7 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
           : []),
         ...Object.values(stripe?.webhooks ?? {}).map((webhook) => webhook.envVar),
       ]);
-      const trackedWebhook = secret.ownership === 'delegated' && secret.credential?.kind === 'stripe-webhook'
-        && secret.credential.stripeWebhook?.environment === environmentName
-        && stripe?.webhooks?.[secret.credential.stripeWebhook.webhook]?.envVar === key;
-      if (stripeManagedKeys.has(key) && !trackedWebhook) {
+      if (stripeManagedKeys.has(key)) {
         ctx.addIssue({
           code: z.ZodIssueCode.custom,
           message: `${secretKind} "${key}" cannot also be managed by Stripe environment sync in "${environmentName}"`,
@@ -3024,12 +3377,11 @@ export type EnvFileSpec = z.infer<typeof envFileSpecSchema>;
 export type DelegatedSecretSpec = z.infer<typeof delegatedSecretSpecSchema>;
 export type HypervibeRandomSecretSpec = z.infer<typeof hypervibeRandomSecretSpecSchema>;
 export type HypervibeSecretSpec = z.infer<typeof hypervibeSecretSpecSchema>;
+export type FederatedSecretSpec = z.infer<typeof federatedSecretSpecSchema>;
 export type ProjectSecretSpec = z.infer<typeof projectSecretSpecSchema>;
 export type CollaborationSpec = z.infer<typeof collaborationSpecSchema>;
 export type GitHubScheduleSpec = z.infer<typeof githubScheduleSpecSchema>;
 export type GitHubAutomationSpec = z.infer<typeof githubAutomationSpecSchema>;
-export type GitHubEnvironmentTaskAutomationSpec = z.infer<typeof githubEnvironmentTaskAutomationSpecSchema>;
-export type GitHubEnvironmentTaskInputSpec = z.infer<typeof githubEnvironmentTaskInputSchema>;
 export type GitHubSpec = z.infer<typeof githubSpecSchema>;
 export type DevOpsSpec = z.infer<typeof devopsSpecSchema>;
 export type EnvironmentSpec = z.infer<typeof environmentSpecSchema>;

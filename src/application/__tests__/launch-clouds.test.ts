@@ -31,6 +31,21 @@ const launch = (provider: 'aws' | 'azure' | 'cloudrun', name = 'dev', extra: Rec
 describe('hv_launch on AWS and Azure', () => {
   beforeEach(() => { for (const mock of [gcpBootstrap, connectAzure, resolveAzureConnection, connectAws, resolveAwsEngineContext]) mock.mockReset(); });
 
+  it('stops a new app before billing or sign-in when the requested locations conflict', async () => {
+    const adapter = vi.spyOn(infrastructure, 'engineGcpAdapter').mockResolvedValue(undefined);
+    gcpBootstrap.mockResolvedValue({ success: true, target: { projectId: 'demo-shop' }, openBillingAccounts: [{ name: 'billingAccounts/example' }] });
+    await expect(launch('cloudrun', 'shop', { hosting: { provider: 'cloudrun', allowedRegions: ['northamerica-northeast1'] } }))
+      .resolves.toMatchObject({ status: 'blocked', message: expect.stringContaining('allowedRegions') });
+    resolveAzureConnection.mockReturnValue({ blocked: 'No access' });
+    connectAzure.mockResolvedValue({ status: 'needs_approval', changes: [] });
+    await expect(launch('azure', 'shop', { hosting: { provider: 'azure', region: 'northeurope' },
+      storage: { photos: { type: 'bucket', provider: 'azureblob', region: 'canadaeast', injectInto: ['web'] } } }))
+      .resolves.toMatchObject({ status: 'blocked', message: expect.stringContaining('photos') });
+    adapter.mockRestore();
+    expect(gcpBootstrap).not.toHaveBeenCalled();
+    expect(connectAzure).not.toHaveBeenCalled();
+  });
+
   it('returns the public app address for a new live site after release', async () => {
     resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
     const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ actions: [] } as never);
@@ -48,7 +63,7 @@ describe('hv_launch on AWS and Azure', () => {
     const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue({ unknown: 'Should not need workload OIDC.' });
     const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine').mockResolvedValue({ blocked: ['Reached native infrastructure planning.'] });
     try {
-      const result = await launch('aws', 'dev', { services: {}, runtimeObservation: { branch: 'main' } });
+      const result = await launch('aws', 'dev', { services: {}, alarms: true });
       expect(result).toMatchObject({ status: 'blocked', message: 'Reached native infrastructure planning.' });
       expect(access).not.toHaveBeenCalled();
     } finally { access.mockRestore(); planner.mockRestore(); }
@@ -92,6 +107,42 @@ describe('hv_launch on AWS and Azure', () => {
     expect(gcpBootstrap).not.toHaveBeenCalled();
   });
 
+  it('continues to a separate www plan only when the canonical site is serving', async () => {
+    const { registerHvLaunchTools } = await import('../../tools/hv-launch.tools.js');
+    const { CommandRegistry } = await import('../commands.js');
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const site = environment('aws', { domain: 'example.org',
+      dns: { provider: 'cloudflare', zone: { id: 'zone', accountId: 'owner', name: 'example.org' } } });
+    const saved = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({
+      spec: { environments: { shop: site } }, revision: 1, source: { kind: 'local' },
+    } as never);
+    resolveAwsEngineContext.mockResolvedValue({ credentials: {}, connection: { accountId: '123456789012' } });
+    const access = vi.spyOn(awsSetup, 'awsAccessCurrent').mockResolvedValue('current');
+    const dnsCheck = vi.spyOn(dnsAccess, 'resolveDnsConnection').mockResolvedValue({} as never);
+    const planner = vi.spyOn(infrastructure, 'planInfrastructureEngine');
+    const release = vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [
+      { service: 'web', status: 'released', message: 'verified', url: 'https://service.example.org' },
+    ] } as never);
+    try {
+      const commands = new CommandRegistry();
+      registerHvLaunchTools(commands, Object.assign({}, ctx, { resolveProjectOrThrow: () => project }));
+      for (const status of ['pending', 'serving']) {
+        planner.mockResolvedValue({ actions: [], customDomains: [{ name: 'example.org', status }] } as never);
+        const reply = await commands.execute('hv_launch', { project: 'demo', env: 'shop' });
+        expect(reply.data).toMatchObject({ status: 'live' });
+        if (status === 'pending') {
+          expect(reply.data).not.toHaveProperty('suggestedCall');
+          expect(reply.hint).toContain('pending');
+        } else {
+          expect(reply.data).toMatchObject({ suggestedCall: { command: 'hv_plan',
+            input: { project: 'demo', env: 'shop', scope: 'domain-redirects' } } });
+          expect(reply.agentInstruction?.action).toBe('continue');
+          expect(reply.hint).toContain('www.example.org');
+        }
+      }
+    } finally { saved.mockRestore(); access.mockRestore(); dnsCheck.mockRestore(); planner.mockRestore(); release.mockRestore(); }
+  });
+
   it('shows the role authority and setup cost in the registered AWS launch approval', async () => {
     const { registerHvLaunchTools } = await import('../../tools/hv-launch.tools.js');
     const { CommandRegistry } = await import('../commands.js');
@@ -100,13 +151,15 @@ describe('hv_launch on AWS and Azure', () => {
     resolveAwsEngineContext.mockResolvedValue({ blocked: 'no access' });
     connectAws.mockResolvedValueOnce({ status: 'needs_approval', setupPreviewId, accountId: '123456789012', region: 'us-east-1',
       signedInAs: 'operator', changes: [], message: access });
-    const spec = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({ spec: { environments: { dev: environment('aws') } },
+    const dev = environment('aws', { hosting: { provider: 'aws', region: 'us-east-1', allowedRegions: ['us-east-1'] } });
+    const spec = vi.spyOn(SpecStore.prototype, 'get').mockReturnValue({ spec: { environments: { dev } },
       revision: 1, source: { kind: 'local' } } as never);
     try {
       const commands = new CommandRegistry();
       registerHvLaunchTools(commands, Object.assign({}, ctx, { resolveProjectOrThrow: () => project }));
       const reply = await commands.execute('hv_launch', { project: 'demo', env: 'dev' });
       expect(reply.data).toMatchObject({ status: 'needs_access', access, grants: { setupPreviewId } });
+      expect(reply.warnings).toContainEqual(expect.stringMatching(/dev.*us-east-1.*Parameter Store/));
       expect(reply.hint).toContain(setupPreviewId);
       for (const instruction of [reply.hint, reply.agentInstruction?.message]) {
         expect(instruction).toContain('data.access');

@@ -98,6 +98,52 @@ receipt that installation or login happened. Never export temporary sessions
 into CI/runtime or replay an earlier infrastructure confirmation after login.
 Unknown credential-chain errors do not establish missing authentication.
 
+## Two Google accounts on one computer
+
+Keep the first session running normally. For a second Google operator, start
+a separate Hypervibe process. A named gcloud configuration alone can still
+share [Application Default Credentials](https://docs.cloud.google.com/docs/authentication/application-default-credentials).
+Use an independent [Google CLI directory](https://docs.cloud.google.com/sdk/docs/configurations)
+and select its credential file explicitly. This works for trusted sessions
+under one OS user. Use separate OS users or VMs if the sessions must be
+unable to read each other's files.
+
+On Linux or macOS with gcloud installed, the operator can sign in once in a
+private terminal. Choose the second account in the browser. Keep the code
+and credential file private. Stop if the directory already exists.
+
+```sh
+second="$HOME/.config/gcloud-secondary"
+(umask 077 && mkdir -m 700 "$second" &&
+  CLOUDSDK_CONFIG="$second" gcloud auth application-default login --no-launch-browser)
+```
+
+For a [Codex CLI session](https://developers.openai.com/codex/config-advanced/)
+with an existing `hypervibe` stdio server, run this from the second checkout
+each time. Other clients should pass these same two variables only to the
+second Hypervibe process.
+
+```sh
+second="$HOME/.config/gcloud-secondary"
+test -s "$second/application_default_credentials.json" && codex \
+  -c "mcp_servers.hypervibe.env.CLOUDSDK_CONFIG='$second'" \
+  -c "mcp_servers.hypervibe.env.GOOGLE_APPLICATION_CREDENTIALS='$second/application_default_credentials.json'"
+```
+
+Check the Google account with `hv_connections view="cloud-accounts"` alone
+when available. Verify the intended project and effective connection in the
+preview before approval. Stored deployment identities and CI are unchanged.
+Do not put these settings in the app, a shared agent profile or a repository.
+Older servers including 0.1.53 lack this account check and can offer browser
+sign-in if the selected file fails. Cancel any unexpected sign-in prompt.
+Use a build that stops on an unavailable selected file for unattended work.
+If this login expires, stop work in that session. The operator can renew
+only that login with the following command, then repeat the preview.
+
+```sh
+CLOUDSDK_CONFIG="$HOME/.config/gcloud-secondary" gcloud auth application-default login --no-launch-browser
+```
+
 ## Externally issued credentials
 
 Use the exact credential kind, role, scope, required permissions, setup links,
@@ -127,6 +173,75 @@ does not establish credential validity or authorization.
 If the current user does not control the missing access, offer a value-free
 handoff naming the provider, application/environment scope, and blocked task.
 Do not assume they should be invited to the provider or granted wider access.
+
+## Keyless OpenAI, Anthropic, and Gemini (Vertex AI) access
+
+- **OpenAI & Anthropic (GitHub Actions, Cloud Run, AWS ECS, Azure Container Apps):**
+  offer **keyless Workload Identity Federation (OIDC)** before asking for a static
+  API key (Railway has no workload identity and still uses static secrets).
+- **Gemini on Google Cloud Run (Vertex AI):** no external OIDC setup is needed.
+  Declare `secrets.GEMINI_API_KEY` with `ownership: "federated"`,
+  `provider: "gemini"`, and `federation: { location: "global" }` (or a region
+  like `"us-central1"`). Hypervibe enables `aiplatform.googleapis.com` and grants
+  `roles/aiplatform.user` to the Cloud Run runtime identity during `hv_launch`
+  (or `hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"`),
+  injects `GOOGLE_GENAI_USE_VERTEXAI=true`, `GOOGLE_CLOUD_PROJECT`, and
+  `GOOGLE_CLOUD_LOCATION`, and blocks conflicting static `GEMINI_API_KEY` or
+  `GOOGLE_API_KEY` secrets. (AWS, Azure, Railway, and GitHub Actions use static
+  delegated keys for Gemini.)
+
+For OpenAI and Anthropic OIDC:
+
+0. **One-click automatic setup (GitHub Actions and Google Cloud Run):**
+   - Run `hv_connections provider="openai" action="connect" project="<name>"`
+     (pass `environment="<env>"` for a bootstrapped Cloud Run environment) to
+     open a one-time local `127.0.0.1` page that takes a temporary OpenAI
+     Organization Admin key in memory (never saved to disk), creates the OIDC
+     provider, keyless project service account (immediately deleting its initial
+     static API key), and federation rule, and returns the exact non-secret
+     `specPatch` ready for `hv_spec`.
+   - Run `hv_connections provider="anthropic" action="connect" project="<name>"`
+     for the same automatic setup on Anthropic using a short-lived `org:admin`
+     OAuth token (`ant auth login --profile admin --admin && ant auth print-credentials --profile admin --access-token`; Anthropic rejects Admin API keys on federation endpoints), or fall back to the Console wizard below.
+
+1. Or, for manual setup (including AWS and Azure), give the user the direct vendor setup page and the exact issuer, audience,
+   and identity claims returned by the plan:
+   - OpenAI: `https://platform.openai.com/settings/organization/security/workload-identity-provider`
+   - Anthropic: `https://platform.claude.com/keys/workload-identity`
+   - **GitHub Actions:** issuer `https://token.actions.githubusercontent.com`,
+     trust `repository` (and branch or environment).
+   - **Google Cloud (Cloud Run):** issuer `https://accounts.google.com`, trust
+     the runtime service account `email` and numeric `sub` (`uniqueId`).
+   - **AWS (ECS):** enable account-level IAM Outbound web identity federation
+     (`https://<uuid>.tokens.sts.global.api.aws`) and trust the ECS task role
+     ARN in `sub`. Hypervibe automatically grants `sts:GetWebIdentityToken` on
+     the task role for the declared audience.
+   - **Azure (Container Apps):** issuer
+     `https://login.microsoftonline.com/<tenant-id>/v2.0`, register one Entra
+     app registration + service principal for the audience (`api://<app-id>` for
+     OpenAI or `<app-id>` for Anthropic), and trust the managed identity's
+     `oid`/`sub` and `tid`. Container Apps uses `IDENTITY_ENDPOINT` +
+     `IDENTITY_HEADER`, and Hypervibe sets `AZURE_CLIENT_ID` automatically.
+2. Collect back only the **non-secret** identifiers the vendor returns (never an
+   `sk-...` API key):
+   - OpenAI: `identityProviderId`, `serviceAccountId`, and `audience`.
+   - Anthropic: `federationRuleId` (`fdrl_...`), `organizationId`, optional
+     `serviceAccountId` (`svac_...`), optional `workspaceId` (`wrkspc_...`,
+     required when the rule covers multiple workspaces), and `audience`
+     (required on Azure; defaults to `https://api.anthropic.com` on GitHub Actions, GCP, and AWS).
+3. Record them in `hv_spec` under `secrets.OPENAI_API_KEY` or
+   `secrets.ANTHROPIC_API_KEY` with `ownership: "federated"`, `provider: "openai"`
+   or `"anthropic"`, and `githubActions` and/or cloud `environments` (with
+   optional `services` scoping). Hypervibe injects them as non-secret runtime
+   environment variables or GitHub Actions variables, adds `id-token: write` to
+   generated workflows, and blocks or schedules confirmed removal of any
+   conflicting static secret (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
+   `ANTHROPIC_AUTH_TOKEN`) because static Anthropic keys override federation.
+4. Confirm GitHub Actions federation by running the generated
+   `Hypervibe: Verify AI OIDC federation` manual workflow (`workflow_dispatch`).
+   For Anthropic, remove the wizard's default `event_name == "push"` match
+   condition if present so `workflow_dispatch` runs match, and check the
+   Anthropic History tab (`?tab=history`) if an HTTP 401 occurs.
 
 ## Google reCAPTCHA for a website
 
@@ -186,13 +301,63 @@ same Google project can also supply access.
    private Hypervibe state for subsequent key updates. Removing the declaration
    retains the Google key. Deletion and rotation are outside this workflow.
 
-The existing Google project must have the reCAPTCHA Enterprise API enabled.
+If the Google project needs the reCAPTCHA Enterprise API, preview it with
+`hv_connections action="prepare" provider="google-recaptcha" project="<app>" environment="<environment>"`.
+An exact `scope="owner/repository#gcp:project-id"` also works. This setup
+uses your Google sign-in. Review the selected project and approve its saved plan
+in the browser, then verify the reCAPTCHA connection again.
 Its connected identity needs project read, key read, and permission for each
 requested operation: key listing/creation for a new key, update for domain and
 owner-label changes, and `recaptchaenterprise.keys.retrievelegacysecretkey` for
 private installation. This workflow does not grant IAM roles or enable billing.
 Google can charge for assessment usage. [Google website keys](https://docs.cloud.google.com/recaptcha/docs/create-key-website)
 and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys/retrieveLegacySecretKey).
+
+
+## Cloudflare Turnstile for a website
+
+Use this flow when the app's public forms need a bot check and the environment
+runs on Google Cloud, AWS or Azure. Railway environments are not supported; use
+ordinary delegated secrets there. Cloudflare owns the widget whichever cloud
+hosts the app. Ask which Cloudflare account and
+environment should own it if the repository does not identify them.
+
+1. In `hv_spec`, declare both runtime slots under project `secrets` with
+   `ownership: "delegated"`, their principal and the selected environment.
+   Set that environment's `turnstile` declaration, for example:
+
+   ```json
+   {
+     "cloudflareAccountId": "0123456789abcdef0123456789abcdef",
+     "allowedDomains": ["staging.example.com"],
+     "siteKeySlot": "TURNSTILE_SITE_KEY",
+     "secretKeySlot": "TURNSTILE_SECRET_KEY"
+   }
+   ```
+
+   `mode` defaults to `managed`; `non-interactive` and `invisible` are also
+   accepted. To use a widget that already exists, include its site key as
+   `existingWidget`. Use a separate widget per app environment. Cloudflare
+   allows all subdomains of each named hostname, up to ten hostnames.
+2. Hypervibe uses the verified Cloudflare connection saved for one of the
+   widget's hostnames. If there is none, run
+   `hv_connections provider="cloudflare" action="connect" scope="<hostname>"`.
+   The token needs Account > Turnstile > Edit as well as its DNS permissions;
+   an older DNS-only token must be replaced.
+3. Run `hv_plan scope="turnstile"` for the environment and approve the exact
+   action with `hv_apply`. A new widget takes one step. An existing widget is
+   imported unchanged first; plan again to review its new name, mode and
+   hostnames. Its other settings are kept.
+4. Run `hv_plan scope="turnstile-install"`. Approval permits the private read
+   of the site key and secret and returns a destination plan. Review that plan
+   and approve it separately to store both values in the declared runtime
+   slots. Values never appear in chat, plans or reports.
+5. Release the app through its normal workflow so it picks up the values.
+
+Setup alone is not protection. Confirm the app shows the widget on each
+protected form and verifies every response on its server before saying the
+forms are protected. Hypervibe does not delete a widget; remove one in
+Cloudflare after the app no longer uses it.
 
 ## API key and webhook services
 
@@ -246,44 +411,9 @@ costs. Review any changes to the host instance separately with its owner.
 
 To save a delegated runtime key to a Google Cloud, AWS or Azure environment,
 run `hv_secrets action="collect" project="..." env="..."`. The private page
-offers each missing key. To replace an existing key, include its name with
-`key="INBOX_TOKEN"`. A delegated key can declare a source such as
-`credential.source="dotenv:.env.staging#INBOX_TOKEN"`. The name after
-`#` must match the key, and the file must be a regular dotenv file at the
-project checkout root. Review the filename, key and cloud destination on the
-page, then choose the file value to save it.
-
-For credential adoption or rotation, first inspect `hv_secrets` with an explicit
-environment and `view="inventory"`. Declare a non-secret `credential` descriptor
-on each related `spec.secrets` alias: role, label, purpose, kind, one safe source
-reference, and intended account/sandbox when applicable. Every alias of a role
-must share that descriptor; its environments/GitHub scopes remain explicit.
-Use `hv_plan scope="credentials" credential=<role> intent="adopt"` to review
-value-preserving adoption, or `intent="rotate"` to freeze one replacement.
-Never put values in the spec, URLs, command arguments or conversation.
-
-Apply only the reviewed action IDs, then use managed CI rollout and status/health.
-For pending or uncertain writes, inspect receipts and resume the same plan;
-do not regenerate or replace the input. An uncertainty-specific retry confirmation
-is a separate review decision. Keep configuration, new deployment, authentication,
-business operation and old-instance retirement distinct. Use returned creation
-URLs without changing their supported prefills. The plan states whether each
-cloud stages the value or immediately starts a new revision. Database-password
-roles change native authentication and then synchronize exact issuer/reference
-consumers; never substitute an environment-only edit. For Stripe webhook roles,
-use the returned same-endpoint Dashboard roll instructions and a private source
-for the replacement, preserving account/sandbox and endpoint identity. Leave
-old-key revocation pending until all consumers and application operations have
-evidence. Exact runtime service selections use `credential.runtimeConsumers`.
-
-For credential provenance, drift, or rotation requests, start with
-`hv_secrets project="..." env="..." view="inventory"`. Explain each role's local
-candidates, exact consumers, recorded synchronization, deployment identity and
-missing evidence. The inventory does not adopt or update values. Keep unknown
-rotation dates unknown; a successful deployment or homepage is not proof of
-credential authentication, application operation, or retirement of old instances.
-Use existing `hv_spec` → `hv_plan` → `hv_apply` for reviewed changes, then managed
-rollout and verification. Do not revoke an old credential on one consumer's success.
+offers each missing key (and lets you use a matching value from your local
+`.env` files or paste a new one). To replace an existing key, include its name
+with `key="API_KEY"`. Review and deploy the change to the services that use it.
 
 Declare application-owned opaque secrets with Hypervibe's supported versioned
 generator; users should not invent session keys or copy generated values.

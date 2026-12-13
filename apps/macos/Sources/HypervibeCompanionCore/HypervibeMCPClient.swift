@@ -247,6 +247,24 @@ public actor HypervibeMCPClient {
         }
     }
 
+    public func cloudAccounts(launcher: URL) async throws -> CloudAccounts {
+        // The server opens a database and can renew GitHub access before a command.
+        // This machine-wide check should never open a project's saved connections.
+        let files = FileManager.default
+        let scratch = files.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try files.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer {
+            do { try files.removeItem(at: scratch) }
+            catch { NSLog("Could not remove temporary Hypervibe account check data.") }
+        }
+        return try await withSession(executableURL: launcher, dataDirectory: scratch.path, requiredTools: ["hv_connections"]) { client in
+            let data = try await self.call(
+                client: client, tool: "hv_connections", arguments: ["view": "cloud-accounts"]
+            )
+            return try HypervibeResponseMapper.decodeCloudAccounts(data)
+        }
+    }
+
     public func connectionCatalog(project: CompanionProject) async throws -> ConnectionCatalog {
         try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
             let data = try await self.call(
@@ -580,6 +598,21 @@ public actor HypervibeMCPClient {
 
         let executableURL = URL(fileURLWithPath: project.hypervibeExecutablePath)
             .standardizedFileURL
+        return try await withSession(
+            executableURL: executableURL, arguments: project.hypervibeArguments ?? [],
+            directory: repositoryURL, dataDirectory: project.hypervibeDataDirectory,
+            requiredTools: requiredTools, operation: operation
+        )
+    }
+
+    private func withSession<Result: Sendable>(
+        executableURL: URL,
+        arguments: [String] = [],
+        directory: URL? = nil,
+        dataDirectory: String? = nil,
+        requiredTools: [String],
+        operation: (Client) async throws -> Result
+    ) async throws -> Result {
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
             throw HypervibeClientError.invalidExecutable
         }
@@ -587,11 +620,16 @@ public actor HypervibeMCPClient {
         let process = Process()
         let terminationObservation = ProcessTerminationObservation()
         process.executableURL = executableURL
-        process.arguments = project.hypervibeArguments ?? []
-        process.currentDirectoryURL = repositoryURL
+        process.arguments = arguments
+        process.currentDirectoryURL = directory ?? URL(fileURLWithPath: "/")
         var environment = ProcessInfo.processInfo.environment
         environment.removeValue(forKey: "HYPERVIBE_DATA_DIR")
-        if let dataDirectory = project.hypervibeDataDirectory?
+        if directory == nil {
+            // Finder's PATH normally omits Homebrew, where Azure's default login looks for az.
+            let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+            environment["PATH"] = path + ":/opt/homebrew/bin:/usr/local/bin"
+        }
+        if let dataDirectory = dataDirectory?
             .trimmingCharacters(in: .whitespacesAndNewlines),
             !dataDirectory.isEmpty {
             environment["HYPERVIBE_DATA_DIR"] = dataDirectory

@@ -1,5 +1,6 @@
-import type { MigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
+import { chooseCloudSqlVersion, sharedServerOldestMajor, sharedCloudSqlConnections } from '../../domain/spec/database-defaults.js';
 import crypto from 'node:crypto';
+import { removeProjectCall } from '../engine-shared.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
@@ -8,14 +9,12 @@ import { engineSegmentOf } from '../../domain/ports/infrastructure-engine.port.j
 import type { EnvironmentSpec } from '../../domain/spec/spec.schema.js';
 import { gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, type GcpDatabaseBinding, type GcpDatabaseHost } from '../gcp-database-location.js';
 import { Stop, blocked } from './administrator.js';
-import { applySwitch, applySwitchToShared, cleanupTarget, confirmMoved, planArrived, planCleanup, planMove, planMoveToShared, type DatabaseMove, type MoveStepContext, type OwnDatabasePause } from './move.js';
-import { pauseDatabase, resumeDatabase } from './pause.js';
 import type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 import {
   SERVER_ENGINE_ACTION, allocationProtectionProblem, findSharedServer, serverPlanReview, newSharedServerName, sharedServerConfiguration, sharedServerCost, sharedServerProtection, sharedServerState, type SharedServerScope,
 } from './server.js';
 import {
-  DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, credentialState, recordedAllocation, runStep, settled, tenantFor,
+  DEFAULT_CONNECTION_LIMIT, SHARED_DATABASE_OPERATION, recordedConnectionLimit, credentialState, recordedAllocation, runStep, tenantFor,
   type ReviewedServerPlan, type RunningSecretVersions, type SharedDatabaseRecord, type SharedDatabaseStep, type StepMetadata,
 } from './tenancy.js';
 
@@ -32,7 +31,6 @@ import {
  * (`record`, called by a step whenever that changes).
  */
 export { googleSharedDatabaseCloud } from './google.js';
-export type { DatabaseMove, OwnDatabasePause } from './move.js';
 export type { SharedDatabaseCloud, SharedDatabaseEngine } from './ports.js';
 
 export interface SharedDatabaseRequest {
@@ -49,8 +47,6 @@ export interface SharedDatabaseRequest {
   secret: { id: string; labels: Record<string, string> };
   /** The connection secret version each of the environment's services and jobs runs now. Asked only when a rotation is finishing. */
   runningSecretVersions: RunningSecretVersions;
-  /** Pausing the database on the environment's own server, and undoing that. Only a move onto the shared server asks. */
-  ownDatabasePause?: OwnDatabasePause;
   engine: SharedDatabaseEngine;
   cloud: SharedDatabaseCloud;
 }
@@ -59,6 +55,8 @@ export interface SharedDatabasePlanRequest extends SharedDatabaseRequest {
   /** The environment's database spec; absent when the database is being removed or the environment torn down. */
   desired: EnvironmentSpec['database'];
   teardown?: boolean;
+  /** The app's other environments, so a change to the server itself can name every database it touches. */
+  others?: RecordedEnvironment[];
 }
 
 export interface SharedDatabasePlan {
@@ -70,11 +68,6 @@ export interface SharedDatabasePlan {
   warnings: string[];
   /** Saved with the reviewed plan and handed back, unread, to `apply`. */
   reviewed: Record<string, unknown>;
-  /**
-   * Set when the database is leaving the shared server for one of the environment's own. Everything above is then empty:
-   * the caller plans that server as it would for any environment, keeps the workloads where `move` says, and places the move's steps.
-   */
-  move?: DatabaseMove;
 }
 
 /** What Hypervibe has saved for one of the app's environments. */
@@ -86,20 +79,10 @@ export const sharedServerRemovalCall = (projectName: string): string => `hv_plan
 export interface SharedDatabaseApplyRequest extends SharedDatabaseRequest {
   action: PlanAction;
   reviewed: unknown;
-  copyLease?: MigrationTargetLease;
   /** The app's other environments, so a release can say when it was the last database on the server. */
   others?: RecordedEnvironment[];
   /** Saves the database part of the environment's binding at once: a record, or null to forget it. */
   record(database: SharedDatabaseRecord | null): void;
-}
-
-export interface SharedDatabasePauseRequest extends Pick<SharedDatabaseRequest, 'project' | 'environment' | 'gcpProjectId' | 'region' | 'binding' | 'cloud'> {
-  /**
-   * The environment's own connection secret, and the exact version its services are pinned to. The copy login's URL goes
-   * to the one secret named after it (`databaseCopySecretId`), which must exist, belong to the same environment, and never
-   * be mounted into a service.
-   */
-  secret: { id: string; labels: Record<string, string>; version: string };
 }
 
 export type SharedServerRequest = Pick<SharedDatabaseRequest, 'project' | 'gcpProjectId' | 'region' | 'engine' | 'cloud'> & {
@@ -119,13 +102,6 @@ export interface SharedDatabaseEntry {
    * Planning reads no database: the step itself refuses, at the last moment, while any database is on the server.
    */
   planServerRemoval(request: SharedServerRequest): Promise<SharedServerRemovalPlan | { none: true } | { blocked: string }>;
-  /**
-   * Stops every way the app has into this environment's database and proves nobody is connected; then opens one other
-   * way in, for copying it, whose URL goes to a secret of its own. `resume` undoes it: the connection the services hold works again.
-   * Both can be repeated, in any order. Not part of any plan yet.
-   */
-  pause(request: SharedDatabasePauseRequest): Promise<ActionResult>;
-  resume(request: SharedDatabasePauseRequest): Promise<ActionResult>;
   /** Which database, owned by which role, a copy into this environment may clear and fill; or why none may run now. Reads only the saved record. */
   migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'gcpProjectId' | 'binding'>): { databaseName: string; owner: string } | { blocked: string };
   applyServerRemoval(request: SharedServerRequest & { action: PlanAction; reviewed: unknown }): Promise<ActionResult>;
@@ -143,16 +119,16 @@ const resource = { kind: 'database' as const, name: 'postgres', provider: 'gcp' 
 
 /** The environments whose saved record puts a database on this app's shared server in this Google project and region. */
 function recordedOn(scope: SharedServerScope, environments: RecordedEnvironment[]): string[] {
-  // An environment that moved to its own server still has its old database here until that is deleted.
-  const here = (binding: GcpDatabaseBinding | undefined) => (gcpDatabaseOnSharedServer(binding) ? binding!.database : binding?.database?.movedFrom ?? binding?.database?.moveTo) as { gcpProjectId?: string; region?: string } | undefined;
-  return environments.filter(({ binding }) => { const record = here(binding); return record !== undefined && !('hostEnvironment' in record) && (record.gcpProjectId ?? scope.gcpProjectId) === scope.gcpProjectId && (record.region ?? scope.region) === scope.region; })
-    .map(({ environment }) => environment);
+  return environments.filter(({ binding }) => {
+    const record = gcpDatabaseOnSharedServer(binding) ? binding!.database : undefined;
+    return record !== undefined && !record.hostEnvironment && (record.gcpProjectId ?? scope.gcpProjectId) === scope.gcpProjectId && (record.region ?? scope.region) === scope.region;
+  }).map(({ environment }) => environment);
 }
 const stillRecorded = (names: string[]): string => `${names.join(', ')} still ${names.length === 1 ? 'has its' : 'have their'} database on the app's shared database server. Tear ${names.length === 1 ? 'that environment' : 'those environments'} down, or remove the database from ${names.length === 1 ? 'its' : 'their'} spec and apply, before removing the server. Nothing was changed.`;
-const serverMetadata = (scope: SharedServerScope, step: SharedDatabaseStep, instanceName: string): Record<string, unknown> =>
-  ({ operation: SHARED_DATABASE_OPERATION, step, gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName, databaseName: '', tenantId: '' } satisfies StepMetadata);
+const serverMetadata = (scope: SharedServerScope, step: SharedDatabaseStep, instanceName: string, upgradeTo?: number): Record<string, unknown> =>
+  ({ operation: SHARED_DATABASE_OPERATION, step, gcpProjectId: scope.gcpProjectId, region: scope.region, instanceName, databaseName: '', tenantId: '', ...(upgradeTo && { upgradeTo }) } satisfies StepMetadata);
 
-type ServerChange = 'create' | 'take-over' | 'protect' | 'unprotect' | 'delete';
+type ServerChange = 'create' | 'take-over' | 'protect' | 'unprotect' | 'delete' | 'upgrade';
 
 /** A plan with nothing to do is not a wrong plan; the caller decides what an empty plan means. */
 const hasNoChange = (shown: unknown): boolean => {
@@ -164,13 +140,15 @@ const hasNoChange = (shown: unknown): boolean => {
  * Plans one change to the server through the engine, in the server's own saved state, and accepts the result only
  * when it is exactly that change. Anything else the engine wants to do to the server is refused, never folded in.
  */
-async function planServerChange(request: Pick<SharedDatabaseRequest, 'engine'>, scope: SharedServerScope, instanceName: string, change: ServerChange): Promise<ReviewedServerPlan | undefined> {
+async function planServerChange(request: Pick<SharedDatabaseRequest, 'engine'>, scope: SharedServerScope, instanceName: string, change: ServerChange,
+  /** What Google reports for an existing server (so no other change ever plans a downgrade), or the version an upgrade moves it to. */
+  majorVersion?: number): Promise<ReviewedServerPlan | undefined> {
   const state = sharedServerState(scope);
   const planId = crypto.randomUUID();
   // The engine's plan must be exactly this operation on exactly this server: its saved state may name another one.
   let reviewed = false;
-  const review = serverPlanReview(change === 'take-over' || change === 'unprotect' ? 'update' : change, instanceName, scope);
-  const planned = await request.engine.plan(sharedServerConfiguration({ scope, instanceName, ...(change === 'take-over' ? { adopt: true } : {}), protect: change === 'create' || change === 'protect' }),
+  const review = serverPlanReview(change === 'take-over' || change === 'unprotect' ? 'update' : change, instanceName, scope, majorVersion);
+  const planned = await request.engine.plan(sharedServerConfiguration({ scope, instanceName, ...(change === 'take-over' ? { adopt: true } : {}), ...(majorVersion ? { majorVersion } : {}), protect: change === 'create' || change === 'protect' || change === 'upgrade' }),
     state, planId, (shown) => { reviewed = true; return hasNoChange(shown) || review(shown); }, change === 'delete');
   if (!planned.ok) throw blocked(reviewed ? `${planned.error} The engine's plan was not exactly "${change}" on shared database server ${instanceName}, the one Google lists for this app; its saved state may describe a different server. Nothing was planned.` : planned.error);
   if (planned.blockers.length) throw blocked(planned.blockers.join(' '));
@@ -195,12 +173,13 @@ function migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'g
   try {
     if (!record) return { blocked: `${name}'s database on the app's shared database server is not ready yet. Run hv_migrate again.` };
     if (!gcpDatabaseOnSharedServer(binding)) {
-      return { blocked: `${name} asks for the app's shared database server, but its database is still on a server of its own (${record.instanceName}). Finish that move with hv_plan and hv_apply, or remove "placement", then run hv_migrate again. Nothing was copied.` };
+      return { blocked: `${name} asks for the app's shared database server, but its database is on a server of its own (${record.instanceName}). Keep its current placement or create a fresh environment. Nothing was copied.` };
     }
-    if (record.hostEnvironment) return { blocked: `Migration is not available yet for a database on the app's shared database server (${name}). Nothing was changed.` };
+    if (record.hostEnvironment) return { blocked: `Migration is not available yet for a database on a shared host (${name}). Nothing was changed.` };
     const problem = gcpDatabasePlanBlocker(request.gcpProjectId, binding, environment.id);
     if (problem) return { blocked: `${problem} Nothing was copied.` };
-    if (record.move || record.movedFrom) return { blocked: `${name}'s database is being moved between database servers. Finish that move with hv_plan and hv_apply before copying data into it. Nothing was copied.` };
+    const raw = record as Record<string, unknown>;
+    if (raw.move || raw.movedFrom || raw.moveTo) return { blocked: `${name}'s database has an unfinished legacy move record (being moved between servers). Resolve it before copying data into it. Nothing was copied.` };
     const identity = tenantFor(environment, binding);
     if (recordedAllocation(binding, identity) !== 'finished') return { blocked: `${name}'s database on the app's shared database server is not ready yet. Run hv_migrate again.` };
     return { databaseName: identity.names.database, owner: identity.names.owner };
@@ -216,40 +195,18 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
   const wanted = desired?.placement === 'app' || Boolean(desired?.hostEnvironment);
   if (request.host || desired?.hostEnvironment || binding?.database?.hostEnvironment) {
     const host = request.host?.identity;
-    if (!host || (desired && desired.hostEnvironment !== host.name) || (binding?.database && !isDeepStrictEqual(binding.database.hostEnvironment, host))
-      || binding?.database?.move || binding?.database?.movedFrom || binding?.database?.moveTo) {
+    const current = binding?.database;
+    if (!host || (desired && desired.hostEnvironment !== host.name) || (current && !isDeepStrictEqual(current.hostEnvironment, host))) {
       return { blocked: 'A database host can only be chosen for a new database. Use a fresh environment, or keep the existing database on its recorded host.' };
     }
   }
-  const moving = { environment, binding, scope: scopeOf(request), secret: request.secret, runningSecretVersions: request.runningSecretVersions, cloud };
-  const move = async (work: () => Promise<DatabaseMove>): Promise<SharedDatabasePlan | { blocked: string }> => {
-    try {
-      return { actions: [], credential: { ready: false }, warnings: [], reviewed: {}, move: await work() };
-    } catch (error) {
-      if (error instanceof Stop) return { blocked: error.result.message };
-      throw error;
-    }
-  };
   const record = binding?.database;
-  // The other way: an environment with a server of its own that asks for the shared server, and one that has just arrived on it.
-  if (!bound && record && record.movedFrom === undefined && (wanted || record.moveTo !== undefined)) {
-    if (!wanted) return { blocked: `${environment.name}'s database is being moved onto the app's shared database server. Finish the move first: keep "placement": "app" on its database and run hv_plan and hv_apply until nothing is left.` };
-    const prepared = await plan({ ...request, binding: record.moveTo !== undefined ? { database: record.moveTo as NonNullable<GcpDatabaseBinding['database']> } : undefined });
-    if (!prepared || 'blocked' in prepared) return prepared ?? { blocked: 'Nothing could be planned on the app\'s shared database server.' };
-    return move(() => planMoveToShared({ ...moving, desired: desired!, prepared }));
+  if (!bound && record && wanted) {
+    return { blocked: `${environment.name} already owns a dedicated database (${record.instanceName}). Moving an existing database onto a shared server is not supported; keep its current placement or provision a fresh environment.` };
   }
-  if (bound && record!.movedFrom !== undefined) {
-    if (!desired || !wanted) return { blocked: `${environment.name}'s database was moved onto the app's shared database server, and its own server is still there. Finish the move first: keep "placement": "app" on its database and run hv_plan and hv_apply until that server is deleted.` };
-    const { movedFrom: _left, ...arrived } = record!;
-    const prepared = await plan({ ...request, binding: { ...binding, database: arrived } });
-    if (!prepared || 'blocked' in prepared) return prepared ?? { blocked: 'Nothing could be planned on the app\'s shared database server.' };
-    return move(() => planArrived({ ...moving, desired, prepared }));
+  if (bound && desired && !wanted) {
+    return { blocked: `${environment.name}'s database is on a shared server (${record!.instanceName}). Moving an existing database off a shared server in place is not supported; keep "placement": "app" or provision a fresh environment.` };
   }
-  if (!bound && binding?.database?.movedFrom !== undefined) return move(() => planCleanup({ ...moving, desired: desired ?? undefined, wantsShared: wanted } as Parameters<typeof planCleanup>[0]));
-  if (bound && binding!.database!.move !== undefined && (!desired || wanted)) {
-    return { blocked: `${environment.name}'s database is being moved to a server of its own. Finish the move first: remove "placement" from its database and run hv_plan and hv_apply until nothing is left.` };
-  }
-  if (bound && desired && !wanted) return move(() => planMove({ ...moving, desired }));
   if (!bound && !wanted) return undefined;
   const name = environment.name;
   try {
@@ -292,31 +249,53 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
     const actions: PlanAction[] = [];
     let server: ReviewedServerPlan | undefined;
     const restoreProtection = found.state === 'present' && !scope.host && recorded !== 'finished' && found.server.deletionProtection !== true;
+    const runs = found.state === 'present' ? found.server.majorVersion : undefined;
+    // On the shared server a version means "at least this": the server has one version for every environment and it never goes down.
+    // Which versions exist is Google's to say, asked only when a server is about to be created or upgraded.
+    if (!scope.host && (found.state === 'absent' || (desired.version !== undefined && runs !== undefined && desired.version > runs))) {
+      const listed = (await cloud.listedVersions())?.filter((major) => major >= sharedServerOldestMajor);
+      if (desired.version === undefined) return { blocked: chooseCloudSqlVersion(name, listed) };
+      if (listed && !listed.includes(desired.version)) return { blocked: `Google does not accept PostgreSQL ${desired.version} for Cloud SQL. It currently accepts ${[...listed].sort((a, b) => b - a).join(', ')}.` };
+    }
+    const upgradeTo = !scope.host && found.state === 'present' && desired.version !== undefined && runs !== undefined && desired.version > runs ? desired.version : undefined;
+    if (found.state === 'present' && !scope.host && desired.version !== undefined && runs === undefined) {
+      return { blocked: `Google did not report which PostgreSQL version the app's shared database server (${instanceName}) runs. Run hv_plan again.` };
+    }
     if (found.state === 'absent') {
-      server = await planServerChange(request, scope, instanceName, 'create');
+      server = await planServerChange(request, scope, instanceName, 'create', desired.version);
       if (!server) return { blocked: `Hypervibe's saved state says the app's shared database server exists, but Google lists none in ${scope.gcpProjectId} (${scope.region}). Nothing was planned.` };
       actions.push({ id: 'shared-database:server', type: 'create', resource, verified: true, billable: true, requiresConfirm: true,
         reason: `Create the app's shared database server (${sharedServerCost()}). ${sharedServerProtection()} Each environment that uses it gets its own database on it.`,
         metadata: serverMetadata(scope, 'server', instanceName) });
     } else if (restoreProtection) {
-      server = await planServerChange(request, scope, instanceName, 'protect');
+      server = await planServerChange(request, scope, instanceName, 'protect', runs);
       if (!server) return { blocked: allocationProtectionProblem(found.server, scope)! };
+    } else if (upgradeTo) {
+      if (!found.server.runnable) return { blocked: `The app's shared database server (${instanceName}) is busy with another change. Run hv_plan again when it is ready.` };
+      server = await planServerChange(request, scope, instanceName, 'upgrade', upgradeTo);
+      if (!server) return { blocked: `Google lists the app's shared database server (${instanceName}) on PostgreSQL ${runs}, but Hypervibe's saved state already says ${upgradeTo}. Run hv_plan again.` };
+      const sharing = recordedOn(scope, request.others ?? []);
+      const everyone = [...new Set([...(bound ? [name] : []), ...sharing])].sort();
+      actions.push({ id: 'shared-database:upgrade-server', type: 'update', resource, verified: true, requiresConfirm: true, dataBearing: true,
+        reason: `Upgrade the app's shared database server (${instanceName}) from PostgreSQL ${runs} to ${upgradeTo}, in place. `
+          + `${everyone.length ? `Every database on it is upgraded with it (${everyone.join(', ')}) and is unavailable while Google does this, which took about 45 minutes on the smallest server.` : 'No environment has a database on it yet.'} `
+          + 'Google takes a backup first. This cannot be undone: a server\'s version never goes down.',
+        metadata: serverMetadata(scope, 'upgrade-server', instanceName, upgradeTo) });
     }
 
     const credential = credentialState(await cloud.observeConnectionSecret(request.gcpProjectId, request.secret.id),
       { secretId: request.secret.id, environmentLabel: request.secret.labels['hv-environment'] ?? '', instanceName, names: identity.names });
-    const generation = desired.passwordGeneration ?? 1;
     const secret = { secretId: request.secret.id, labels: request.secret.labels };
     const finished = recorded === 'finished';
+    const limit = desired.connections ?? DEFAULT_CONNECTION_LIMIT;
     if (!finished || !credential.ready) {
-      const limit = DEFAULT_CONNECTION_LIMIT;
       actions.push({ id: 'shared-database:allocate', type: finished ? 'update' : 'create', resource, verified: true,
-        ...(found.state === 'absent' && { dependsOn: ['shared-database:server'] }), ...((scope.host || restoreProtection) && { requiresConfirm: true }),
+        ...(found.state === 'absent' && { dependsOn: ['shared-database:server'] }), ...(actions.some((action) => action.id === 'shared-database:upgrade-server') && { dependsOn: ['shared-database:upgrade-server'] }), ...((scope.host || restoreProtection) && { requiresConfirm: true }),
         reason: restoreProtection
           ? `Keep the existing shared database server, turn on deletion protection, and create the database for ${name}. The other environments keep their data and connections.`
           : finished ? `Give ${name}'s database on the app's shared database server a working login again and store its connection URL in Secret Manager (${request.secret.id}). Its data is not touched.`
           : `Create ${name}'s own database on ${scope.host ? `${scope.host.name}'s existing instance ${instanceName}` : "the app's shared database server"} (up to ${limit} connections), with two logins that take turns, and store its connection URL in Secret Manager (${request.secret.id}). No extra server charge. Passwords never enter OpenTofu.`,
-        metadata: metadata('allocate', instanceName, { ...secret, generation, ...(restoreProtection && { restoreProtection: true }), ...(!finished && { connectionLimit: limit }) }) });
+        metadata: metadata('allocate', instanceName, { ...secret, generation: Math.max(1, credential.generation), ...(restoreProtection && { restoreProtection: true }), ...(!finished && { connectionLimit: limit }) }) });
     } else if (credential.retirePending) {
       const running = await request.runningSecretVersions();
       if ('blocked' in running) return running;
@@ -326,10 +305,13 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
           reason: `Every service now uses ${name}'s new database password; Hypervibe will switch off the previous login. Other environments' logins are not touched.`,
           metadata: metadata('retire', instanceName, { ...secret, secretVersion: credential.latestVersion }) });
       }
-    } else if (credential.generation < generation) {
-      actions.push({ id: 'shared-database:rotate', type: 'update', resource, verified: true,
-        reason: `Rotate ${name}'s database password with no downtime: set a new password on its idle login, then move services to it before switching the old one off. Other environments' logins are not touched.`,
-        metadata: metadata('rotate', instanceName, { ...secret, generation }) });
+    }
+    // An interrupted change is finished or undone here: the record cannot say which cap the server holds.
+    if (!scope.host && finished && credential.ready && (recordedConnectionLimit(binding) !== limit || binding?.database?.connectionLimitPending)) {
+      const before = recordedConnectionLimit(binding);
+      actions.push({ id: 'shared-database:connections', type: 'update', resource, verified: true,
+        reason: `${limit === before ? `Finish setting the number of connections ${name}'s database on the app's shared database server accepts to ${limit}.` : `${limit > before ? 'Raise' : 'Lower'} the number of connections ${name}'s database on the app's shared database server accepts from ${before} to ${limit}.`} Connections already open stay open, and the app does not restart. Other environments' databases are not touched.`,
+        metadata: metadata('connections', instanceName, { ...secret, connectionLimit: limit }) });
     }
     const ready = finished && credential.ready;
     return {
@@ -338,9 +320,10 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
         connectionName: `${scope.gcpProjectId}:${scope.region}:${instanceName}`, wireServices: ready, ...(scope.host && { hostEnvironment: scope.host }),
         workerQuery: { projectId: scope.gcpProjectId, instanceName, databaseName: identity.names.database } },
       credential: { ready, ...(ready && credential.latestVersion ? { version: credential.latestVersion } : {}) },
-      warnings: actions.some((action) => action.id === 'shared-database:allocate' && action.type === 'create')
+      warnings: [...(!scope.host && desired.version !== undefined && runs !== undefined && desired.version < runs
+        ? [`${name}'s setup names PostgreSQL ${desired.version}; its database is on the app's shared database server, which runs PostgreSQL ${runs}.`] : []), ...(actions.some((action) => action.id === 'shared-database:allocate' && action.type === 'create')
         ? scope.host ? [`${name} shares CPU, storage and the backup schedule of ${scope.host.name}'s instance. Removing this tenant deletes its own database and logins.`] : [`${name}'s database shares one server with this app's other environments that use "placement": "app". Their data is separate, but they share the machine: a heavy load or a full disk in one can slow the others, and a restore or a PostgreSQL upgrade covers the whole server. Remove "placement" to give ${name} a server of its own.`]
-        : [],
+        : [])],
       reviewed: { instanceName, ...(scope.host && { host: scope.host }), ...(server ? { server } : {}) } satisfies Reviewed,
     };
   } catch (error) {
@@ -367,13 +350,13 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
     });
     // Google refuses to delete a protected server, so removal is two reviewed steps: protection off, then delete.
     if (found.server.deletionProtection === false) {
-      const removal = await planServerChange(request, scope, instanceName, 'delete');
+      const removal = await planServerChange(request, scope, instanceName, 'delete', found.server.majorVersion);
       if (removal) return step('remove-server', removal, 'destroy', `Delete ${request.project.name}'s shared database server (${instanceName}) and its backups. ${only} This cannot be undone.`);
     }
     // Either still protected, or saved state lost track of the server (an interrupted create): the first step puts both right.
-    const prepare = await planServerChange(request, scope, instanceName, 'unprotect').catch(async (error: unknown) => {
+    const prepare = await planServerChange(request, scope, instanceName, 'unprotect', found.server.majorVersion).catch(async (error: unknown) => {
       if (!(error instanceof Stop)) throw error;
-      return planServerChange(request, scope, instanceName, 'take-over');
+      return planServerChange(request, scope, instanceName, 'take-over', found.server.majorVersion);
     });
     if (!prepare) return { blocked: 'The engine found nothing to change on the shared database server, yet could not plan its deletion. Run the removal again.' };
     return step('unprotect-server', prepare, 'update', `Turn off deletion protection on ${request.project.name}'s shared database server (${instanceName}) so it can be deleted in a second step. ${only}`);
@@ -384,20 +367,21 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
 }
 
 type Applying = Pick<SharedDatabaseApplyRequest, 'action' | 'reviewed' | 'project' | 'gcpProjectId' | 'region' | 'engine' | 'cloud'>
-  & Partial<Pick<SharedDatabaseApplyRequest, 'host' | 'environment' | 'binding' | 'record' | 'runningSecretVersions' | 'secret' | 'ownDatabasePause' | 'copyLease'>>;
+  & Partial<Pick<SharedDatabaseApplyRequest, 'host' | 'environment' | 'binding' | 'record' | 'runningSecretVersions' | 'secret'>>;
 
 async function run(request: Applying, serverSteps: boolean): Promise<ActionResult> {
   const metadata = request.action.metadata as unknown as StepMetadata | undefined;
   const reviewed = request.reviewed as Reviewed | undefined;
   const scope = scopeOf(request);
+  const current = request.binding?.database;
   const removal = metadata?.step === 'unprotect-server' || metadata?.step === 'remove-server';
   if (metadata?.operation !== SHARED_DATABASE_OPERATION || metadata.gcpProjectId !== request.gcpProjectId || metadata.region !== scope.region
     || (metadata.restoreProtection && (metadata.step !== 'allocate' || scope.host || request.action.type !== 'create' || !request.action.requiresConfirm || !reviewed?.server))
     || !isDeepStrictEqual(reviewed?.host, scope.host) || !isDeepStrictEqual(metadata.host, scope.host)
-    || (scope.host && (serverSteps || !['allocate', 'rotate', 'retire', 'release'].includes(metadata.step)
+    || (scope.host && (serverSteps || !['allocate', 'retire', 'release'].includes(metadata.step)
       || metadata.step === 'allocate' && request.action.requiresConfirm !== true
       || metadata.step !== 'allocate' && !request.binding?.database
-      || metadata.instanceName !== scope.host.instanceName || (request.binding?.database && !isDeepStrictEqual(request.binding.database.hostEnvironment, scope.host))))
+      || metadata.instanceName !== scope.host.instanceName || (current && !isDeepStrictEqual(current.hostEnvironment, scope.host))))
     || !reviewed || typeof reviewed !== 'object' || reviewed.instanceName !== metadata.instanceName || removal !== serverSteps) {
     return { success: false, status: 'blocked', message: 'The shared database target changed since this plan. Run hv_plan again.' };
   }
@@ -409,52 +393,17 @@ async function run(request: Applying, serverSteps: boolean): Promise<ActionResul
     metadata.secretId = request.secret.id;
     metadata.labels = request.secret.labels;
   }
-  const record = request.binding?.database;
-  const moveContext = (): MoveStepContext => ({ copyLease: request.copyLease, cloud: request.cloud, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding, secret: request.secret ?? { id: '', labels: {} },
-    runningSecretVersions: request.runningSecretVersions ?? (async () => ({ blocked: 'No workloads to check.' })), metadata, record: request.record ?? (() => {}) });
-  const onShared = gcpDatabaseOnSharedServer(request.binding);
-  if (metadata.step === 'switch') {
-    if (metadata.pauseOnCopyFailure !== true) return { success: false, status: 'blocked',
-      message: 'This saved plan predates a change to database moves. The app now stays paused if a submitted copy fails. Run hv_plan again to review and confirm the move.' };
-    return settled(() => (onShared ? applySwitch(moveContext()) : applySwitchToShared({ ...moveContext(), ownPause: request.ownDatabasePause })));
+  if (metadata.connectionLimit !== undefined ? !Number.isInteger(metadata.connectionLimit) || metadata.connectionLimit < 1 || metadata.connectionLimit > sharedCloudSqlConnections.max || scope.host && metadata.step === 'connections'
+    : metadata.step === 'connections') {
+    return { success: false, status: 'blocked', message: 'The connection cap in this plan is not one the setup can ask for. Nothing was changed. Run hv_plan again.' };
   }
-  if (record && !onShared && record.movedFrom === undefined) {
-    // An environment with a server of its own: the only steps for it here make its database on the shared server, noted beside its own record.
-    if (!['server', 'allocate'].includes(metadata.step) || metadata.ownInstance !== record.instanceName) {
-      return { success: false, status: 'blocked', message: 'This environment\'s database is on a server of its own. Nothing was changed. Run hv_plan again.' };
-    }
-    const save = request.record;
-    request = { ...request, binding: record.moveTo !== undefined ? { database: record.moveTo as NonNullable<GcpDatabaseBinding['database']> } : undefined,
-      record: (made) => save?.({ instanceName: record.instanceName, ...(made ? { moveTo: made } : {}) }) };
-  }
-  if (onShared && record?.movedFrom !== undefined) {
-    // Just arrived from a server of its own: until that server is gone, the only step is the look before it is touched.
-    if (metadata.step !== 'confirm-moved') return { success: false, status: 'blocked', message: 'This environment\'s database was just moved onto the shared server. Nothing was changed. Run hv_plan again.' };
-    return settled(async () => {
-      const { movedFrom: _left, ...arrived } = record;
-      const identity = tenantFor(request.environment ?? { id: '', name: '' }, { database: arrived });
-      const credential = credentialState(await request.cloud.observeConnectionSecret(scope.gcpProjectId, request.secret?.id ?? ''),
-        { secretId: request.secret?.id ?? '', environmentLabel: request.secret?.labels['hv-environment'] ?? '', instanceName: arrived.instanceName, names: identity.names });
-      return confirmMoved(moveContext(), credential.ready ? credential.latestVersion : undefined);
-    });
-  }
-  if (metadata.step === 'confirm-moved') return { success: false, status: 'blocked', message: 'The shared database target changed since this plan. Run hv_plan again.' };
-  // While a database is being moved, the move's own step is the only one that may touch it.
-  if (record?.move !== undefined) return { success: false, status: 'blocked', message: 'This environment\'s database is being moved to a server of its own. Nothing was changed. Run hv_plan again.' };
-  if (record?.movedFrom !== undefined && !gcpDatabaseOnSharedServer(request.binding)) {
-    // The only step left for a database that was moved away is deleting what it left behind.
-    if (metadata.step !== 'release') return { success: false, status: 'blocked', message: 'The shared database target changed since this plan. Run hv_plan again.' };
-    const target = await settled(async () => ({ success: true, message: '', data: await cleanupTarget(moveContext()) }));
-    if (!target.success) return target;
-    const { binding, record: forget } = target.data as Awaited<ReturnType<typeof cleanupTarget>>;
-    request = { ...request, binding, record: forget };
+  if (current && !gcpDatabaseOnSharedServer(request.binding)) {
+    return { success: false, status: 'blocked', message: 'This environment\'s database is on a server of its own. Nothing was changed. Run hv_plan again.' };
   }
   return runStep({ cloud: request.cloud, engine: request.engine, scope, environment: request.environment ?? { id: '', name: '' }, binding: request.binding,
     record: request.record ?? (() => {}), runningSecretVersions: request.runningSecretVersions ?? (async () => ({ blocked: 'No workloads to check.' })),
     metadata, ...(reviewed.server ? { server: reviewed.server } : {}) });
 }
-
-const pauseContext = (request: SharedDatabasePauseRequest) => ({ cloud: request.cloud, scope: scopeOf(request), environment: request.environment, binding: request.binding, secret: request.secret });
 
 export const sharedDatabase: SharedDatabaseEntry = {
   plan,
@@ -470,11 +419,18 @@ export const sharedDatabase: SharedDatabaseEntry = {
     return result;
   },
   planServerRemoval,
-  pause: (request) => pauseDatabase(pauseContext(request)),
-  resume: (request) => resumeDatabase(pauseContext(request)),
   migrationTarget,
   async applyServerRemoval(request) {
     const users = recordedOn(scopeOf(request), request.recorded);
-    return users.length ? { success: false, status: 'blocked', message: stillRecorded(users) } : run(request, true);
+    if (users.length) return { success: false, status: 'blocked', message: stillRecorded(users) };
+    const result = await run(request, true);
+    const metadata = request.action.metadata as unknown as StepMetadata;
+    if (result.success && metadata.step === 'remove-server') {
+      return {
+        ...result,
+        message: `${result.message} If no environments remain in ${request.gcpProjectId}, remove a Hypervibe-created Google project and its remaining setup (image repository, build storage, logs) with ${removeProjectCall({ provider: 'cloudrun', projectName: request.project.name, gcpProjectId: request.gcpProjectId })}.`,
+      };
+    }
+    return result;
   },
 };

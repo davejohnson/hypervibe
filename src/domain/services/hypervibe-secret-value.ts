@@ -30,8 +30,8 @@ export function deriveHypervibeSecretValue(
   const material = deriveMaterial(
     managedSecretDomain,
     projectName,
-    spec.credential ? "credential-role" : environmentName,
-    spec.credential?.role ?? key,
+    environmentName,
+    key,
     spec.generation
   );
   try {

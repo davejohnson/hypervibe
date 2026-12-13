@@ -95,12 +95,16 @@ export function resolveDnsPolicy(input: DnsPolicyInput): DnsPolicyResult {
   if (dns.provider === 'cloudflare' && hasExistingRecords && explicitProxy === undefined && observed.proxy === undefined) {
     block('dns_proxy_unknown', 'The existing traffic record proxy setting could not be verified. Preserve it until the exact record is observed or an explicit proxy setting is reviewed.');
   }
+  const proxySupported = capabilities.proxy ?? dns.provider === 'cloudflare';
+  const defaultProxy = hasExistingRecords
+    ? (observed.proxy ? 'on' : 'off')
+    : (dns.provider === 'cloudflare' && proxySupported ? 'on' : 'off');
   const policy: ResolvedDnsPolicy = {
     exposure: desired.exposure ?? 'public',
     tls: desired.tls ?? 'required',
     dnssec: desired.dnssec ?? 'preserve',
     caa: desired.caa ?? 'preserve',
-    proxy: explicitProxy ?? (observed.proxy ? 'on' : 'off'),
+    proxy: explicitProxy ?? defaultProxy,
     wildcard: desired.wildcard ?? 'deny',
   };
   if (policy.exposure === 'private' && !capabilities.privateZones) {
@@ -109,7 +113,7 @@ export function resolveDnsPolicy(input: DnsPolicyInput): DnsPolicyResult {
   if (policy.tls === 'disabled' && !capabilities.plaintext) {
     block('dns_plaintext_unsupported', 'This custom-domain workflow requires HTTPS. Disabling TLS is not supported.');
   }
-  if (policy.proxy === 'on' && !(capabilities.proxy ?? dns.provider === 'cloudflare')) {
+  if (policy.proxy === 'on' && !proxySupported) {
     block('dns_proxy_unsupported', 'The selected DNS workflow cannot proxy application traffic. Choose an available proxy capability or set the DNS proxy policy to off.');
   }
   if (policy.wildcard === 'allow' && !capabilities.wildcard) {

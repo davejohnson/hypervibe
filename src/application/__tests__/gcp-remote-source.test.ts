@@ -902,3 +902,47 @@ describe('Google release command results and logs', () => {
     expect(f.fetch.mock.calls.some(([url]) => String(url).includes('logging.googleapis.com'))).toBe(false);
   });
 });
+
+describe('GCP queue-triggered on-demand worker release boundary', () => {
+  it('releases a queue-triggered on-demand worker bound as a Cloud Run service without treating it as a legacy worker pool', async () => {
+    const f = fixture('owner/app');
+    const workerUid = 'bb4ed8b7-df82-4e4d-a8d4-4a822da3c87f';
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, {
+      ...env.platformBindings,
+      services: {
+        web: { serviceId: 'web-staging', resourceUid: webUid },
+        queueworker: { serviceId: 'queueworker-staging', resourceUid: workerUid },
+      },
+    });
+    const spec = projectSpecSchema.parse({
+      version: 1, project: f.project.name, gitRemoteUrl: f.project.gitRemoteUrl,
+      environments: {
+        staging: {
+          hosting: { provider: 'cloudrun' },
+          services: {
+            web: {},
+            queueworker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'node worker.js' },
+          },
+        },
+      },
+    });
+    const prevFetch = f.fetch.getMockImplementation()!;
+    f.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('/services/queueworker-staging')) {
+        return Response.json({
+          name: 'projects/demo-project/locations/us-central1/services/queueworker-staging',
+          uid: workerUid, etag: 'worker-etag',
+          labels: { 'managed-by': 'hypervibe', 'hv-service': 'queueworker' },
+        });
+      }
+      return prevFetch(url, init);
+    });
+    const result = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec, environmentName: 'staging', specRevision: 1, revision: sha,
+    });
+    expect(result).not.toHaveProperty('blocked');
+    expect(f.fetch.mock.calls.some(([url]) => String(url).endsWith('/services/queueworker-staging'))).toBe(true);
+    expect(f.fetch.mock.calls.some(([url]) => String(url).includes('/workerPools/'))).toBe(false);
+  });
+});

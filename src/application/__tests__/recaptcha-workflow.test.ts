@@ -45,12 +45,16 @@ it('previews Google retrieval without reading a secret, then privately prepares 
   const native = { name:`projects/${number}/keys/${siteKey}`,displayName:'Existing website',createTime:'2025-11-04T16:30:00Z',
     labels:{'hypervibe-recaptcha-owner':owner}, webSettings:{integrationType:'SCORE',allowedDomains:selected.allowedDomains} };
   let privateReads = 0;
+  let apiEnabled = false;
   vi.stubGlobal('fetch',vi.fn(async (url: string) => {
     if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/' + googleProject) {
       return Response.json({name:'projects/' + number,projectId:googleProject,state:'ACTIVE'});
     }
     const keyUrl = `https://recaptchaenterprise.googleapis.com/v1/projects/${googleProject}/keys/${siteKey}`;
-    if (url === keyUrl) return Response.json(native);
+    if (url === keyUrl) return apiEnabled ? Response.json(native) : Response.json({ error: { details: [{
+      '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'SERVICE_DISABLED',
+      metadata: { service: 'recaptchaenterprise.googleapis.com', consumer: 'projects/' + number },
+    }] } }, { status: 403 });
     if (url === keyUrl + ':retrieveLegacySecretKey') { privateReads++; return Response.json({legacySecretKey:legacySecret}); }
     throw new Error('Unexpected fixture request.');
   }));
@@ -62,6 +66,9 @@ it('previews Google retrieval without reading a secret, then privately prepares 
     nativeSecretId:key=>'arn:aws:ssm:us-west-2:123456789012:parameter/web/staging/'+key,
     inspectValueHash:async key => values.has(key)?hashEnvValue(values.get(key)!):null,
     write:async(key,value)=>{values.set(key,value);return undefined;}});
+  const blocked = await commands.execute('hv_plan', { project, env: 'staging', scope: 'recaptcha-install' });
+  expect(blocked.error?.message).toContain('hv_connections action="prepare" provider="google-recaptcha" project="website" environment="staging"');
+  apiEnabled = true;
   const prepare = await call('hv_plan',{env:'staging',scope:'recaptcha-install'});
   expect(privateReads).toBe(0);
   const denied = await call('hv_apply',{planId:prepare.planId,confirmActions:[]});
@@ -154,12 +161,11 @@ it('checks Google’s numeric parent before reading a key and blocks a saved dec
   }
 });
 
-it('shows the selected API access page only for Google-confirmed service disablement in that project', async () => {
+it('reports service disablement only when Google confirms the selected project', async () => {
   const client = (consumer: string) => new GoogleRecaptcha(googleProject,number,'fixture',
     async ()=>Response.json({error:{message:legacySecret,details:[{'@type':'type.googleapis.com/google.rpc.ErrorInfo',
       reason:'SERVICE_DISABLED',metadata:{consumer,service:'recaptchaenterprise.googleapis.com',activationUrl:'https://untrusted.invalid/'}}]}},{status:403}));
-  await expect(client('projects/'+number).list()).rejects.toThrow(
-    'https://console.cloud.google.com/apis/library/recaptchaenterprise.googleapis.com?project='+googleProject);
+  await expect(client('projects/'+number).list()).rejects.toThrow('The reCAPTCHA API is off in Google project '+googleProject+'.');
   await expect(client('projects/999').list()).rejects.toThrow(/could not verify/);
 });
 

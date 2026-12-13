@@ -1,8 +1,16 @@
 import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
+import { environmentName } from '../domain/spec/environment-names.js';
 import { githubActionsCanonicalEnvironment } from '../domain/spec/devops-selection.js';
 import { collaborationCanonicalEnvironment, repositoryEnvironment, repositoryEnvironmentGuidance } from '../domain/spec/repository-environment.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { HvError } from './results.js';
+import { HvError, type SafeNextCall } from './results.js';
+
+/** Start a new review for this destination without carrying over any approvals. */
+export function infrastructurePlanCall(project: string, spec: ProjectSpec, key: string): SafeNextCall {
+  const env = environmentName(spec.environmentNames, key);
+  return { command: 'hv_plan', input: { project, env, scope: 'infrastructure' },
+    doing: `preparing a plan for ${env} to review` };
+}
 
 /** Launch, release and their checkout checks must choose the same target. */
 export function commandEnvironment(spec: ProjectSpec, requested?: string, scope?: string): string {

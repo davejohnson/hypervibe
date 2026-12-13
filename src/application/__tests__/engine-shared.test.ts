@@ -110,6 +110,18 @@ describe('shared engine plan recording', () => {
     expect(regenerated).not.toContain('replacement.example.com');
   });
 
+  it('returns the cloud account a saved plan changes, for the plan and for its apply', () => {
+    const ctx = createCommandContext();
+    const project = ctx.repos.projects.create({ name: 'Example' });
+    const environment = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
+    const result = recordEnginePlan({ projectId: project.id, environmentId: environment.id, environmentName: environment.name,
+      specRevision: 1, actions, warnings: [], engine: { aws: { accountId: '111122223333', region: 'us-east-1' } } });
+    const cloudTarget = { provider: 'aws', accountId: '111122223333', region: 'us-east-1' };
+    expect(ctx.repos.runs.planReport(result.planRunId)?.cloudTarget).toEqual(cloudTarget);
+    expect(ctx.repos.runs.planCloudTarget(result.planRunId)).toEqual(cloudTarget);
+    expect(ctx.repos.runs.planCloudTarget('missing-plan')).toBeUndefined();
+  });
+
   it.each([
     { gcpProjectId: 'demo-project', aws: { accountId: '111122223333', region: 'us-east-1' } },
     { state: { provider: 'gcp' }, aws: { accountId: '111122223333', region: 'us-east-1' } },

@@ -6,9 +6,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { ensurePrivateDirectory, getDataDir, hardenPrivateFile } from '../adapters/storage/paths.js';
-import { localReviewBuild } from './local-review-build.js';
+import { currentDiskReviewBuild, localReviewBuild } from './local-review-build.js';
 
-export { localReviewBuild };
+export { currentDiskReviewBuild, localReviewBuild };
 
 interface ServiceSettings { port: number; capability: string }
 
@@ -148,12 +148,19 @@ function startDaemon(dataDir: string): () => boolean {
  */
 export async function ensureLocalReviewOrigin(
   start: (dataDir: string) => unknown = startDaemon,
+  diskBuild: () => string = currentDiskReviewBuild,
 ): Promise<string> {
   const dataDir = path.resolve(getDataDir());
   const settings = localReviewSettings(dataDir);
   const found = await serviceState(settings);
   if (found.state === 'running') return baseUrl(settings);
   if (found.state === 'unavailable') throw new Error('Another service is using the local Hypervibe review address.');
+  // If Hypervibe was rebuilt on disk while this process was already running, respawning
+  // would launch the new build and never match this process's startup build. Leave any
+  // healthy newer daemon alone and tell the user to reconnect MCP.
+  if (diskBuild() !== localReviewBuild()) {
+    throw new Error('Hypervibe was rebuilt on disk while this session was running. Reconnect your Hypervibe MCP server (or run "hypervibe reviews" in a terminal) to open live review pages.');
+  }
   if (found.state === 'outdated') await stopOtherBuild(settings, found.pid);
   const started = await start(dataDir);
   const failed = typeof started === 'function' ? started as () => boolean : () => false;

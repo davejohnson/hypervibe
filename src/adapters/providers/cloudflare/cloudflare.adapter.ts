@@ -61,25 +61,6 @@ export interface CloudflareDnsRecord {
   modified_on: string;
 }
 
-export interface CreateDnsRecordInput {
-  type: string;
-  name: string;
-  content: string;
-  ttl?: number;
-  proxied?: boolean;
-  priority?: number;
-  data?: Record<string, unknown>;
-}
-
-export interface UpdateDnsRecordInput {
-  type?: string;
-  name?: string;
-  content?: string;
-  ttl?: number;
-  proxied?: boolean;
-  priority?: number;
-}
-
 export interface CloudflareEmailRoutingAddress {
   id: string;
   email: string;
@@ -191,6 +172,30 @@ export interface RegistrarRegistrationInput {
   years?: number;
 }
 
+export interface CloudflareRedirectRule {
+  id?: string;
+  ref?: string;
+  description?: string;
+  enabled?: boolean;
+  expression: string;
+  action: string;
+  action_parameters?: Record<string, unknown>;
+}
+
+export interface CloudflareRedirectRuleset {
+  id: string;
+  name: string;
+  description?: string;
+  kind: string;
+  phase: string;
+  rules: CloudflareRedirectRule[];
+}
+
+export type DynamicRedirectRulesetObservation =
+  | { status: 'present'; ruleset: CloudflareRedirectRuleset }
+  | { status: 'absent' }
+  | { status: 'forbidden'; message: string };
+
 interface CloudflareResponse<T> {
   success: boolean;
   errors: Array<{ code: number; message: string }>;
@@ -205,7 +210,7 @@ interface CloudflareResponse<T> {
 }
 
 class CloudflareApiError extends Error {
-  constructor(message: string, readonly status?: number) {
+  constructor(message: string, readonly status?: number, readonly providerCodes: number[] = []) {
     super(message);
     this.name = 'CloudflareApiError';
   }
@@ -215,10 +220,6 @@ export class RegistrarPurchaseRejected extends Error {
   constructor(readonly status: number) {
     super('Cloudflare rejected the registration request.');
   }
-}
-
-function isCloudflareNotFound(error: unknown): boolean {
-  return error instanceof CloudflareApiError && error.status === 404;
 }
 
 // Credentials schema for self-registration
@@ -296,36 +297,6 @@ function registrarTokenSetupHelp(domain?: string): string {
 
 function combineWarnings(...warnings: Array<string | undefined>): string | undefined {
   return warnings.filter(Boolean).join(' ');
-}
-
-function normalizeDnsName(value: string): string {
-  return value.trim().toLowerCase().replace(/\.+$/g, '');
-}
-
-function canonicalDnsName(value: string, zoneName?: string): string {
-  const normalized = normalizeDnsName(value);
-  const zone = zoneName ? normalizeDnsName(zoneName) : '';
-  if (!zone || normalized === zone) return normalized;
-  if (normalized === '@') return zone;
-  return normalized.endsWith(`.${zone}`) ? normalized : `${normalized}.${zone}`;
-}
-
-function normalizeDnsContent(type: string, value: string): string {
-  const normalizedType = type.trim().toUpperCase();
-  const trimmed = value.trim();
-  if (normalizedType === 'CNAME') {
-    return trimmed
-      .replace(/^https?:\/\//i, '')
-      .replace(/\/.*$/g, '')
-      .replace(/\.+$/g, '')
-      .toLowerCase();
-  }
-  return trimmed;
-}
-
-function isDuplicateDnsRecordError(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error);
-  return /already exists|identical record/i.test(message);
 }
 
 function escapeMaintenanceHtml(value: string): string {
@@ -417,7 +388,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
   }
 
   private async rawRequest(
-    method: 'GET' | 'PUT',
+    method: 'GET' | 'PUT' | 'DELETE',
     endpoint: string,
     options: { body?: string; contentType?: string } = {}
   ): Promise<Response> {
@@ -432,7 +403,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       signal: AbortSignal.timeout(60_000),
     });
     if (!response.ok) {
-      throw new CloudflareApiError(`Cloudflare API error: HTTP ${response.status}`, response.status);
+      const failure = await response.json().catch(() => undefined) as { success?: boolean; errors?: { code: number }[] } | undefined;
+      const codes = !response.redirected && failure?.success === false && Array.isArray(failure.errors) ? failure.errors.map(e => e.code) : [];
+      throw new CloudflareApiError(`Cloudflare API error: HTTP ${response.status}`, response.status, codes);
     }
     return response;
   }
@@ -449,6 +422,164 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     const html = maintenancePageHtml(page?.appName?.trim() || normalized);
     const source = `const body=${JSON.stringify(html)};addEventListener("fetch",event=>event.respondWith(new Response(body,{status:503,headers:{"Content-Type":"text/html; charset=utf-8","Cache-Control":"no-store","Retry-After":"60","X-Hypervibe-Maintenance":"${contentHash}"}})));`;
     return { name, source, contentHash };
+  }
+
+  async inspectWebDomainProxyAndSsl(
+    hostname: string,
+    zoneScope?: { zoneId: string; zoneName?: string; accountId?: string }
+  ): Promise<{
+    hostname: string;
+    zoneId: string;
+    zoneName: string;
+    accountId: string;
+    dnsUrl: string;
+    sslUrl: string;
+    trafficRecords: Array<{ id: string; name: string; type: string; content: string; proxied: boolean }>;
+    proxied: boolean | null;
+    sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown';
+  }> {
+    const normalizedHost = normalizedEdgeHostname(hostname);
+    const scope = zoneScope?.zoneId
+      ? {
+          zoneId: zoneScope.zoneId,
+          zoneName: zoneScope.zoneName ?? normalizedHost,
+          accountId: zoneScope.accountId ?? 'dash',
+        }
+      : await this.resolveZoneScope(normalizedHost);
+    const zoneName = scope.zoneName ?? normalizedHost;
+    const dnsUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/dns/records`;
+    const sslUrl = `https://dash.cloudflare.com/${scope.accountId}/${zoneName}/ssl-tls`;
+    const parentHost = normalizedHost.includes('.') ? normalizedHost.slice(normalizedHost.indexOf('.') + 1) : undefined;
+    const wildcardHost = parentHost ? `*.${parentHost}` : undefined;
+
+    const records = await this.listRecords(scope.zoneId);
+    const exactTraffic = records.filter((record) =>
+      ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
+      && normalizedEdgeHostname(record.name) === normalizedHost
+    );
+    const wildcardTraffic = exactTraffic.length === 0 && wildcardHost
+      ? records.filter((record) =>
+        ['A', 'AAAA', 'CNAME'].includes(record.type.toUpperCase())
+        && normalizedEdgeHostname(record.name) === wildcardHost
+      )
+      : [];
+    const trafficRecords = (exactTraffic.length > 0 ? exactTraffic : wildcardTraffic).map((record) => ({
+      id: record.id,
+      name: record.name,
+      type: record.type,
+      content: record.content,
+      proxied: Boolean(record.proxied),
+    }));
+    const proxied = trafficRecords.length === 0
+      ? null
+      : trafficRecords.some((record) => record.proxied === true);
+
+    let sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown' = 'unknown';
+    try {
+      const sslSetting = await this.request<{ id?: string; value?: string }>('GET', `/zones/${scope.zoneId}/settings/ssl`);
+      const value = sslSetting.result?.value?.toLowerCase();
+      if (value === 'off' || value === 'flexible' || value === 'full' || value === 'strict') {
+        sslMode = value;
+      }
+    } catch {
+      // Zone Settings:Read is optional on older custom tokens; keep unknown without failing.
+    }
+
+    return {
+      hostname: normalizedHost,
+      zoneId: scope.zoneId,
+      zoneName,
+      accountId: scope.accountId,
+      dnsUrl,
+      sslUrl,
+      trafficRecords,
+      proxied,
+      sslMode,
+    };
+  }
+
+  /**
+   * Read-only pre-flight check before starting a maintenance window or migration cutover:
+   * verifies Workers Routes & Scripts read access, confirms live DNS for the hostname
+   * (exact or wildcard) is proxied through Cloudflare (orange cloud), and confirms
+   * zone SSL/TLS mode is not Flexible/Off.
+   */
+  async checkMaintenanceEdgePrerequisites(
+    hostname: string,
+    connectionScope?: string
+  ): Promise<{ ready: true } | { ready: false; reason: string }> {
+    hostname = normalizedEdgeHostname(hostname);
+    let scope: { zoneId: string; zoneName?: string; accountId: string };
+    try {
+      scope = await this.resolveZoneScope(hostname);
+    } catch (error) {
+      return {
+        ready: false,
+        reason: error instanceof Error ? error.message : `Cloudflare zone could not be resolved for ${hostname}.`,
+      };
+    }
+    const zoneName = scope.zoneName ?? hostname;
+    const staleScopeNote = connectionScope && connectionScope !== zoneName
+      ? ` Also remove the older "${connectionScope}" Cloudflare connection (hv_connections provider="cloudflare" action="remove" scope="${connectionScope}") so it does not shadow "${zoneName}".`
+      : '';
+    const workerPermissionGuidance = `The Cloudflare token for ${hostname} cannot manage Workers. Create a replacement from this pre-filled form (keep Zone > Workers Routes > Edit and Account > Workers Scripts > Edit, and select your account under Account Resources and ${zoneName} under Zone Resources): ${CLOUDFLARE_TOKEN_URLS.user}. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${zoneName}" and retry.${staleScopeNote}`;
+
+    try {
+      await this.listPaginated<{ id: string; pattern: string; script?: string }>(
+        `/zones/${scope.zoneId}/workers/routes`
+      );
+    } catch (error) {
+      const denied = (error instanceof CloudflareApiError && (error.status === 401 || error.status === 403))
+        || /authentication error|unauthorized|forbidden/i.test(error instanceof Error ? error.message : String(error));
+      return {
+        ready: false,
+        reason: denied
+          ? workerPermissionGuidance
+          : `Could not verify Cloudflare Workers Routes access for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+
+    const expected = this.maintenanceScript(hostname);
+    try {
+      await this.rawRequest('GET', `/accounts/${scope.accountId}/workers/scripts/${encodeURIComponent(expected.name)}`);
+    } catch (error) {
+      const scriptAbsent = error instanceof CloudflareApiError
+        && error.status === 404
+        && error.providerCodes.includes(10007);
+      if (!scriptAbsent) {
+        const denied = (error instanceof CloudflareApiError && (error.status === 401 || error.status === 403))
+          || /authentication error|unauthorized|forbidden/i.test(error instanceof Error ? error.message : String(error));
+        return {
+          ready: false,
+          reason: denied
+            ? workerPermissionGuidance
+            : `Could not verify Cloudflare Workers Scripts access for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
+        };
+      }
+    }
+
+    try {
+      const inspection = await this.inspectWebDomainProxyAndSsl(hostname);
+      if (inspection.proxied !== true) {
+        return {
+          ready: false,
+          reason: `Cloudflare DNS for ${hostname} is not proxied through Cloudflare (currently DNS only / gray cloud or no proxied A/AAAA/CNAME record found), so traffic bypasses Cloudflare and cannot use Hypervibe's maintenance page or cutover forwarding. For Hypervibe-managed DNS, set dns.policy.proxy="on" and apply a fresh plan; otherwise inspect and toggle ${hostname} to "Proxied" (orange cloud) at ${inspection.dnsUrl} and confirm SSL/TLS encryption mode is "Full" or "Full (strict)" at ${inspection.sslUrl} before starting the cutover.`,
+        };
+      }
+      if (inspection.sslMode === 'flexible' || inspection.sslMode === 'off') {
+        return {
+          ready: false,
+          reason: `Cloudflare SSL/TLS encryption mode for ${inspection.zoneName} is "${inspection.sslMode}", which breaks HTTPS cutover forwarding. Change SSL/TLS encryption mode to "Full" or "Full (strict)" at ${inspection.sslUrl} before starting the cutover.`,
+        };
+      }
+    } catch (error) {
+      return {
+        ready: false,
+        reason: `Could not verify Cloudflare DNS proxy status for ${hostname}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+
+    return { ready: true };
   }
 
   async observeMaintenanceEdge(
@@ -551,6 +682,9 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
           existing = await (await this.rawRequest('GET', `/accounts/${scope.accountId}/workers/scripts/${encodeURIComponent(expected.name)}`)).text();
         } catch (error) {
           if (!(error instanceof CloudflareApiError) || error.status !== 404) {
+            if (error instanceof CloudflareApiError && error.status === 403) {
+              throw new Error(`The Cloudflare access saved for ${hostname} is not allowed to read Workers in its account. The maintenance page and traffic forwarding need a token with Workers Scripts and Workers Routes edit permission; connect a new token for this domain, then retry. Nothing was written.`);
+            }
             throw new Error(`Whether a Cloudflare Worker named ${expected.name} already exists could not be read. Nothing was written.`);
           }
         }
@@ -704,6 +838,43 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
       const response = await this.rawRequest('GET', `/accounts/${binding.accountId}/workers/scripts/${encodeURIComponent(binding.scriptName)}`);
       return (await response.text()) === expected.source;
     } catch { return false; }
+  }
+
+  async inspectRetiredForwarder(binding: TrafficEdgeBinding): Promise<'owned' | 'absent'> {
+    const expected = this.trafficScript(binding.hostname, binding);
+    const zone = (await this.request<{ id: string; account: { id: string } }>('GET', '/zones/' + binding.zoneId)).result;
+    if (zone.id !== binding.zoneId || zone.account?.id !== binding.accountId || expected.name !== binding.scriptName || expected.contentHash !== binding.contentHash) {
+      throw new Error('The forwarding script or Cloudflare zone differs from the saved identity.');
+    }
+    const workers = '/accounts/' + binding.accountId + '/workers';
+    const script = workers + '/scripts/' + encodeURIComponent(expected.name);
+    let source: Response;
+    try { source = await this.rawRequest('GET', script); }
+    catch (error) { if (error instanceof CloudflareApiError && error.status === 404 && error.providerCodes.includes(10007)) return 'absent'; throw error; }
+    if (await source.text() !== expected.source) throw new Error('The Worker source differs from the forwarding script Hypervibe installed.');
+    const worker = (await this.request<{ name: string; id: string; references: Record<string, unknown> }>('GET', workers + '/workers/' + encodeURIComponent(expected.name))).result;
+    const refs = worker?.references;
+    if (!worker?.id || worker.name !== expected.name || !refs || ['workers', 'domains', 'dispatch_namespace_outbounds', 'durable_objects', 'queues'].some(k => !Array.isArray(refs[k]))
+      || Object.values(refs).some(items => !Array.isArray(items) || items.length !== 0)) throw new Error('Cloudflare reports a caller for this Worker or an incomplete dependency inventory.');
+    // Cloudflare lists all routes attached to this service here, including routes on other zones.
+    const routes = await this.request<unknown[]>('GET', workers + '/services/' + encodeURIComponent(expected.name) + '/environments/production/routes');
+    if (!Array.isArray(routes.result) || routes.result.length || (routes.result_info && routes.result_info.total_count !== 0)) {
+      throw new Error('The forwarding script still has a Cloudflare route or its route inventory is incomplete.');
+    }
+    const settings = (await this.request<{ bindings: unknown[] }>('GET', script + '/settings')).result;
+    const schedules = (await this.request<{ schedules: unknown[] }>('GET', script + '/schedules')).result;
+    const subdomain = (await this.request<{ enabled: boolean; previews_enabled?: boolean }>('GET', script + '/subdomain')).result;
+    if (!Array.isArray(settings?.bindings) || settings.bindings.length || !Array.isArray(schedules?.schedules) || schedules.schedules.length ||
+      subdomain?.enabled !== false || subdomain.previews_enabled !== false) throw new Error('The forwarding Worker still has a hostname, schedule or binding, or Cloudflare could not confirm its settings.');
+    return 'owned';
+  }
+
+  async deleteRetiredForwarder(binding: TrafficEdgeBinding): Promise<void> {
+    if (await this.inspectRetiredForwarder(binding) === 'absent') return;
+    // A non-forced delete lets Cloudflare reject dependencies added by other Workers.
+    const script = '/accounts/' + binding.accountId + '/workers/scripts/' + encodeURIComponent(binding.scriptName);
+    try { await this.rawRequest('DELETE', script + '?force=false'); } catch { /* reconcile a lost response */ }
+    if (await this.inspectRetiredForwarder(binding) !== 'absent') throw new Error('Cloudflare did not confirm deletion of the reviewed script. Its direct Google hostname is still in service.');
   }
 
   async withdrawTrafficRoute(binding: TrafficEdgeBinding): Promise<Receipt> {
@@ -1021,13 +1192,14 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     return zones[0] ?? null;
   }
 
-  async resolveZoneScope(hostname: string): Promise<{ zoneId: string; accountId: string }> {
+  async resolveZoneScope(hostname: string): Promise<{ zoneId: string; zoneName?: string; accountId: string }> {
     const labels = hostname.trim().replace(/\.$/, '').toLowerCase().split('.');
     for (let index = 0; index <= labels.length - 2; index++) {
       const zone = await this.findZoneByName(labels.slice(index).join('.'));
       if (!zone) continue;
       return {
         zoneId: zone.id,
+        zoneName: zone.name,
         accountId: zone.account?.id ?? await this.resolveAccountId(),
       };
     }
@@ -1128,11 +1300,6 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     return response.result;
   }
 
-  async enableEmailRoutingDns(zoneId: string): Promise<CloudflareEmailRoutingDnsSettings> {
-    const response = await this.request<CloudflareEmailRoutingDnsSettings>('POST', `/zones/${zoneId}/email/routing/dns`);
-    return response.result;
-  }
-
   async listEmailRoutingAddresses(accountId: string): Promise<CloudflareEmailRoutingAddress[]> {
     const addresses: CloudflareEmailRoutingAddress[] = [];
     let page = 1;
@@ -1162,23 +1329,6 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     return addresses;
   }
 
-  async createEmailRoutingAddress(accountId: string, email: string): Promise<CloudflareEmailRoutingAddress> {
-    const response = await this.request<CloudflareEmailRoutingAddress>(
-      'POST',
-      `/accounts/${accountId}/email/routing/addresses`,
-      { email }
-    );
-    return response.result;
-  }
-
-  async deleteEmailRoutingAddress(accountId: string, addressId: string): Promise<{ id: string }> {
-    const response = await this.request<{ id: string }>(
-      'DELETE',
-      `/accounts/${accountId}/email/routing/addresses/${addressId}`
-    );
-    return response.result;
-  }
-
   async listEmailRoutingRules(zoneId: string): Promise<CloudflareEmailRoutingRule[]> {
     const rules: CloudflareEmailRoutingRule[] = [];
     let page = 1;
@@ -1203,72 +1353,10 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     return rules;
   }
 
-  async createEmailRoutingRule(
-    zoneId: string,
-    rule: {
-      name?: string;
-      enabled?: boolean;
-      actions: CloudflareEmailRoutingAction[];
-      matchers: CloudflareEmailRoutingMatcher[];
-      priority?: number;
-    }
-  ): Promise<CloudflareEmailRoutingRule> {
-    const response = await this.request<CloudflareEmailRoutingRule>(
-      'POST',
-      `/zones/${zoneId}/email/routing/rules`,
-      rule as Record<string, unknown>
-    );
-    return response.result;
-  }
-
-  async updateEmailRoutingRule(
-    zoneId: string,
-    ruleId: string,
-    rule: {
-      name?: string;
-      enabled?: boolean;
-      actions: CloudflareEmailRoutingAction[];
-      matchers: CloudflareEmailRoutingMatcher[];
-      priority?: number;
-    }
-  ): Promise<CloudflareEmailRoutingRule> {
-    const response = await this.request<CloudflareEmailRoutingRule>(
-      'PUT',
-      `/zones/${zoneId}/email/routing/rules/${ruleId}`,
-      rule as Record<string, unknown>
-    );
-    return response.result;
-  }
-
-  async deleteEmailRoutingRule(zoneId: string, ruleId: string): Promise<{ id: string }> {
-    const response = await this.request<{ id: string }>(
-      'DELETE',
-      `/zones/${zoneId}/email/routing/rules/${ruleId}`
-    );
-    return response.result;
-  }
-
   async getEmailRoutingCatchAll(zoneId: string): Promise<CloudflareEmailRoutingRule> {
     const response = await this.request<CloudflareEmailRoutingRule>(
       'GET',
       `/zones/${zoneId}/email/routing/rules/catch_all`
-    );
-    return response.result;
-  }
-
-  async updateEmailRoutingCatchAll(
-    zoneId: string,
-    rule: {
-      name?: string;
-      enabled: boolean;
-      actions: CloudflareEmailRoutingAction[];
-      matchers: Array<{ type: 'all' }>;
-    }
-  ): Promise<CloudflareEmailRoutingRule> {
-    const response = await this.request<CloudflareEmailRoutingRule>(
-      'PUT',
-      `/zones/${zoneId}/email/routing/rules/catch_all`,
-      rule as Record<string, unknown>
     );
     return response.result;
   }
@@ -1298,246 +1386,40 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
     return records;
   }
 
-  async createDnsRecord(zoneId: string, record: CreateDnsRecordInput): Promise<CloudflareDnsRecord> {
-    const body: Record<string, unknown> = {
-      type: record.type,
-      name: record.name,
-      content: record.content,
-      ttl: record.ttl ?? 1, // 1 = automatic
-      proxied: record.proxied ?? false,
-    };
-
-    if (record.priority !== undefined) {
-      body.priority = record.priority;
-    }
-
-    if (record.data) {
-      body.data = record.data;
-    }
-
-    const response = await this.request<CloudflareDnsRecord>('POST', `/zones/${zoneId}/dns_records`, body);
-    return response.result;
-  }
-
-  async updateDnsRecord(zoneId: string, recordId: string, updates: UpdateDnsRecordInput): Promise<CloudflareDnsRecord> {
-    const response = await this.request<CloudflareDnsRecord>(
-      'PATCH',
-      `/zones/${zoneId}/dns_records/${recordId}`,
-      updates as Record<string, unknown>
-    );
-    return response.result;
-  }
-
-  async deleteDnsRecord(zoneId: string, recordId: string): Promise<{ id: string }> {
-    let deleted = { id: recordId };
+  async getDynamicRedirectRuleset(zoneId: string): Promise<DynamicRedirectRulesetObservation> {
     try {
-      const response = await this.request<{ id: string }>('DELETE', `/zones/${zoneId}/dns_records/${recordId}`);
-      deleted = response.result;
+      const response = await this.request<{
+        id: string;
+        name: string;
+        description?: string;
+        kind: string;
+        phase: string;
+        rules?: CloudflareRedirectRule[];
+      }>('GET', `/zones/${zoneId}/rulesets/phases/http_request_dynamic_redirect/entrypoint`);
+      const r = response.result;
+      return {
+        status: 'present',
+        ruleset: {
+          id: r.id,
+          name: r.name || 'default',
+          ...(r.description !== undefined ? { description: r.description } : {}),
+          kind: r.kind || 'zone',
+          phase: r.phase || 'http_request_dynamic_redirect',
+          rules: Array.isArray(r.rules) ? r.rules : [],
+        },
+      };
     } catch (error) {
-      if (!isCloudflareNotFound(error)) throw error;
-    }
-    if ((await this.listDnsRecords(zoneId)).some((record) => record.id === recordId)) {
-      throw new Error(`Cloudflare DNS record ${recordId} still exists after deletion.`);
-    }
-    return deleted;
-  }
-
-  private dnsRecordMatchesName(
-    record: CloudflareDnsRecord,
-    desiredName: string,
-    fallbackZoneName?: string
-  ): boolean {
-    const zoneName = record.zone_name || fallbackZoneName;
-    return canonicalDnsName(record.name, zoneName) === canonicalDnsName(desiredName, zoneName);
-  }
-
-  private async findDnsRecordByName(
-    zoneId: string,
-    records: CloudflareDnsRecord[],
-    desiredName: string
-  ): Promise<CloudflareDnsRecord | undefined> {
-    const knownZoneName = records.find((record) => record.zone_name)?.zone_name;
-    const zoneName = records.some((record) => !record.zone_name)
-      ? knownZoneName ?? (
-          await this.request<CloudflareZone>('GET', `/zones/${encodeURIComponent(zoneId)}`)
-        ).result.name
-      : undefined;
-    const matches = records.filter((record) => this.dnsRecordMatchesName(record, desiredName, zoneName));
-    if (matches.length > 1) {
-      throw new Error(`Multiple Cloudflare ${matches[0]!.type} records match ${desiredName}; resolve duplicate DNS identities before applying.`);
-    }
-    return matches[0];
-  }
-
-  private dnsRecordNeedsUpdate(
-    record: CloudflareDnsRecord,
-    type: string,
-    content: string,
-    options?: { ttl?: number; proxied?: boolean; priority?: number }
-  ): boolean {
-    if (normalizeDnsContent(type, record.content) !== normalizeDnsContent(type, content)) {
-      return true;
-    }
-    if (options?.ttl !== undefined && record.ttl !== options.ttl) {
-      return true;
-    }
-    if (options?.proxied !== undefined && record.proxied !== options.proxied) {
-      return true;
-    }
-    if (options?.priority !== undefined && record.priority !== options.priority) {
-      return true;
-    }
-    return false;
-  }
-
-  private async finishDnsRecordUpsert(
-    zoneId: string,
-    existing: CloudflareDnsRecord,
-    type: string,
-    content: string,
-    options?: { ttl?: number; proxied?: boolean; priority?: number }
-  ): Promise<{ record: CloudflareDnsRecord; action: 'updated' }> {
-    if (!this.dnsRecordNeedsUpdate(existing, type, content, options)) {
-      return { record: existing, action: 'updated' };
-    }
-
-    const updated = await this.updateDnsRecord(zoneId, existing.id, {
-      content,
-      ttl: options?.ttl,
-      proxied: options?.proxied,
-      priority: options?.priority,
-    });
-    return { record: updated, action: 'updated' };
-  }
-
-  async upsertDnsRecord(
-    zoneId: string,
-    name: string,
-    type: string,
-    content: string,
-    options?: { ttl?: number; proxied?: boolean; priority?: number }
-  ): Promise<{ record: CloudflareDnsRecord; action: 'created' | 'updated' }> {
-    // Find existing record by name and type
-    const records = await this.listDnsRecords(zoneId, type);
-    const existing = await this.findDnsRecordByName(zoneId, records, name);
-
-    if (existing) {
-      return this.finishDnsRecordUpsert(zoneId, existing, type, content, options);
-    }
-
-    try {
-      const created = await this.createDnsRecord(zoneId, {
-        type,
-        name,
-        content,
-        ttl: options?.ttl,
-        proxied: options?.proxied,
-        priority: options?.priority,
-      });
-      return { record: created, action: 'created' };
-    } catch (error) {
-      if (!isDuplicateDnsRecordError(error)) {
-        throw error;
-      }
-
-      const refreshed = await this.listDnsRecords(zoneId, type);
-      const recovered = await this.findDnsRecordByName(zoneId, refreshed, name);
-      if (!recovered) {
-        throw error;
-      }
-      return this.finishDnsRecordUpsert(zoneId, recovered, type, content, options);
-    }
-  }
-
-  /**
-   * Ensure a set of DNS records exist for a name+type combination.
-   * Creates missing records, deletes extra records, leaves matching records unchanged.
-   * Useful for multi-value records such as apex A records.
-   */
-  async ensureRecords(
-    zoneId: string,
-    name: string,
-    type: string,
-    contents: string[],
-    options?: { ttl?: number; proxied?: boolean; pruneExtras?: boolean }
-  ): Promise<{
-    created: string[];
-    deleted: string[];
-    unchanged: string[];
-    records: CloudflareDnsRecord[];
-  }> {
-    // Get existing records for this name+type
-    const allRecords = await this.listDnsRecords(zoneId, type);
-    const existingRecords = allRecords.filter(
-      (r) => r.name === name || r.name === `${name}.${r.zone_name}`
-    );
-
-    const existingContents = new Set(existingRecords.map((r) => r.content));
-    const desiredContents = new Set(contents);
-
-    const created: string[] = [];
-    const deleted: string[] = [];
-    const unchanged: string[] = [];
-
-    // Create missing records
-    for (const content of contents) {
-      if (!existingContents.has(content)) {
-        try {
-          await this.createDnsRecord(zoneId, {
-            type,
-            name,
-            content,
-            ttl: options?.ttl,
-            proxied: options?.proxied,
-          });
-          created.push(content);
-        } catch (error) {
-          // Handle race condition where record was created between list and create
-          if (error instanceof Error && error.message.includes('already exists')) {
-            unchanged.push(content);
-          } else {
-            throw error;
-          }
-        }
-      } else {
-        unchanged.push(content);
-      }
-    }
-
-    // Delete extras only when the caller explicitly owns the complete set.
-    if (options?.pruneExtras !== false) {
-      for (const record of existingRecords) {
-        if (!desiredContents.has(record.content)) {
-          await this.deleteDnsRecord(zoneId, record.id);
-          deleted.push(record.content);
+      if (error instanceof CloudflareApiError) {
+        if (error.status === 404) return { status: 'absent' };
+        if (error.status === 401 || error.status === 403) {
+          return { status: 'forbidden', message: error.message };
         }
       }
+      throw error;
     }
-
-    const refreshed = (await this.listDnsRecords(zoneId, type)).filter(
-      (record) => record.name === name || record.name === `${name}.${record.zone_name}`
-    );
-    const records: CloudflareDnsRecord[] = [];
-    for (const content of desiredContents) {
-      const matches = refreshed.filter((record) => record.content === content);
-      if (matches.length !== 1) {
-        throw new Error(`Cloudflare returned ${matches.length} ${type} records for ${name} with desired value ${content}; refusing an ambiguous record-set binding.`);
-      }
-      const current = matches[0]!;
-      const reconciled = this.dnsRecordNeedsUpdate(current, type, content, options)
-        ? await this.updateDnsRecord(zoneId, current.id, {
-            content,
-            ttl: options?.ttl,
-            proxied: options?.proxied,
-          })
-        : current;
-      records.push(reconciled);
-    }
-
-    return { created, deleted, unchanged, records };
   }
 
-  // IDnsProvider interface methods (wrapping Cloudflare-specific methods)
+  // IDnsProvider read-only interface method; all DNS record writes go through OpenTofu.
 
   async listRecords(zoneId: string, type?: string): Promise<DnsRecord[]> {
     const records = await this.listDnsRecords(zoneId, type);
@@ -1550,58 +1432,6 @@ catch{return new Response("Temporarily unavailable for maintenance\\n",{status:5
       proxied: r.proxied,
       priority: r.priority,
     }));
-  }
-
-  async createRecord(zoneId: string, record: Omit<DnsRecord, 'id'>): Promise<DnsRecord> {
-    const created = await this.createDnsRecord(zoneId, record);
-    return {
-      id: created.id,
-      name: created.name,
-      type: created.type,
-      content: created.content,
-      ttl: created.ttl,
-      proxied: created.proxied,
-      priority: created.priority,
-    };
-  }
-
-  async updateRecord(zoneId: string, recordId: string, updates: Partial<DnsRecord>): Promise<DnsRecord> {
-    const updated = await this.updateDnsRecord(zoneId, recordId, updates);
-    return {
-      id: updated.id,
-      name: updated.name,
-      type: updated.type,
-      content: updated.content,
-      ttl: updated.ttl,
-      proxied: updated.proxied,
-      priority: updated.priority,
-    };
-  }
-
-  async deleteRecord(zoneId: string, recordId: string): Promise<void> {
-    await this.deleteDnsRecord(zoneId, recordId);
-  }
-
-  async upsertRecord(
-    zoneId: string,
-    name: string,
-    type: string,
-    content: string,
-    options?: Partial<DnsRecord>
-  ): Promise<{ record: DnsRecord; action: 'created' | 'updated' }> {
-    const result = await this.upsertDnsRecord(zoneId, name, type, content, options);
-    return {
-      record: {
-        id: result.record.id,
-        name: result.record.name,
-        type: result.record.type,
-        content: result.record.content,
-        ttl: result.record.ttl,
-        proxied: result.record.proxied,
-        priority: result.record.priority,
-      },
-      action: result.action,
-    };
   }
 }
 

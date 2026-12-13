@@ -1,6 +1,5 @@
 import { canonicalJsonSha256 } from '../../../../lib/canonical-json.js';
 import { describe, expect, it } from 'vitest';
-import { chooseAzureLocation } from '../../../../application/azure-connect.js';
 import {
   AZURE_APP_ROLES, AZURE_RESOURCE_PROVIDERS, AZURE_ROLES, appRoleAssignmentCondition, applyAzureSetup, azureCiSetupReady, azureMonitoringSetupReady, deployRoleGrants, githubSubjects, planAzureSetup,
   roleAssignmentName, type AzureSetupPlan,
@@ -13,19 +12,20 @@ const TENANT = '99999999-8888-7777-6666-555555555555';
 const session = (): AzureSignInSession => ({ accessToken: 'arm-home', refreshToken: 'rt', tenantId: TENANT, userObjectId: 'u', username: 'owner@example.com', expiresAt: new Date(Date.now() + 3600_000).toISOString() });
 const json = (status: number, body: unknown = {}) => new Response(status === 204 ? null : JSON.stringify(body), { status });
 
-type Route = [method: string, pattern: RegExp, respond: (body: unknown, url: string) => Response];
+type Route = [method: string, pattern: RegExp, respond: (body: unknown, url: string, headers: Headers) => Response];
 /** A fake Entra + Resource Manager + Graph: routes answer by method and URL; every call is recorded. */
 function fakeAzure(routes: Route[]) {
-  const calls: Array<{ method: string; url: string; body?: unknown }> = [];
+  const calls: Array<{ method: string; url: string; body?: unknown; headers: Headers }> = [];
   const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? 'GET';
     const body = typeof init?.body === 'string' && init.body.startsWith('{') ? JSON.parse(init.body) : init?.body;
-    calls.push({ method, url, body });
+    const headers = new Headers(init?.headers);
+    calls.push({ method, url, body, headers });
     if (url.startsWith('https://login.microsoftonline.com/')) return json(200, { access_token: url.includes(TENANT) && String(init?.body).includes('graph') ? 'graph' : 'arm' });
     const route = routes.find(([m, pattern]) => m === method && pattern.test(url));
     if (!route) throw new Error(`unexpected ${method} ${url}`);
-    return route[2](body, url);
+    return route[2](body, url, headers);
   };
   return { calls, fetchImpl: fetchImpl as typeof fetch };
 }
@@ -82,17 +82,24 @@ describe('Azure setup access', () => {
       { name: 'github-pr-1', subject: 'repo:acme/app:environment:pr-1' }, { name: 'github-test', subject: 'repo:acme/app:environment:test' },
     ]);
   });
-
-  it('picks the region nearest the app\'s other environments', () => {
-    // East US 2 refused a new subscription the default database size in every live attempt; West US 2 did not.
-    expect(chooseAzureLocation(undefined)).toBe('westus2');
-    expect(chooseAzureLocation({ environments: { aws: { hosting: { region: 'us-east-1' } } } } as never)).toBe('westus2');
-    expect(chooseAzureLocation({ environments: { gcp: { hosting: { region: 'europe-west1' } } } } as never)).toBe('westeurope');
-    expect(chooseAzureLocation({ environments: { aws: { hosting: { region: 'us-west-2' } } } } as never)).toBe('westus2');
-  });
 });
 
 describe('Azure setup plan', () => {
+  it.each([true, false])('keeps the verified setup location on reconnect (existing vault %s)', async existing => {
+    const location = 'northeurope';
+    const tags = { 'managed-by': 'hypervibe' };
+    const azure = fakeAzure([
+      ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'Registered' })],
+      ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(200, { id: `/subscriptions/${SUB}/resourceGroups/hv-sample-app`, name: 'hv-sample-app', location, tags })],
+      ['GET', /\/vaults\/hv-sample-app-/, (_body, url) => existing ? json(200, { id: new URL(url).pathname, location: location.toUpperCase(), tags }) : json(404, { error: { code: 'ResourceNotFound' } })],
+      ['GET', /applications\(uniqueName=/, () => json(404)],
+    ]);
+    const plan = await planAzureSetup(session(), { ...target, repository: undefined, location: 'swedencentral' }, azure.fetchImpl);
+    expect(plan.location).toBe(location);
+    expect(plan.changes.find(change => change.id === 'key-vault')?.state).toBe(existing ? 'ok' : 'create');
+    expect(azure.calls.filter(call => call.method !== 'GET' && !call.url.startsWith('https://login.'))).toEqual([]);
+  });
+
   it('lists every change for a fresh subscription without writing anything', async () => {
     const azure = fakeAzure([
       ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'NotRegistered' })],
@@ -112,7 +119,7 @@ describe('Azure setup plan', () => {
     let principalId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const azure = fakeAzure([
       ['GET', /\/providers\/Microsoft\.[A-Za-z]+\?/, () => json(200, { registrationState: 'Registered' })],
-      ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(404)],
+      ['GET', /\/resourceGroups\/hv-sample-app\?/, () => json(404, { error: { code: 'ResourceGroupNotFound' } })],
       ['GET', /applications\(uniqueName=/, () => json(200, { id: TENANT, appId: clientId })],
       ['GET', /servicePrincipals\(appId=/, () => json(200, { id: principalId })],
     ]);
@@ -265,6 +272,7 @@ describe('Azure project state operator connection', () => {
   it('applies the reviewed scopes and gives separate computers separately revocable operator passwords', async () => {
     const ordinaryClient = '3c24fb01-f68d-4059-9108-5482f92d8a25', ordinaryObject = '62812f6b-9d63-4a6b-94d9-709a950e38af', ordinaryPrincipal = '2f9b75d5-528a-4536-ba8c-ea27ac09d8f7';
     let prepared = false;
+    let groupLocation = 'eastus2';
     const stateScope = '/subscriptions/' + SUB + '/resourceGroups/' + group;
     let groupBody: Record<string, unknown> | undefined;
     let application: Record<string, unknown> | undefined;
@@ -283,7 +291,13 @@ describe('Azure project state operator connection', () => {
         groupBody = { ...body as object, id: stateScope, name: group }; return json(201, groupBody);
       }],
       ['GET', /applications\(uniqueName='hypervibe-state-/, () => application ? json(200, application) : graphMissing()],
-      ['PATCH', /applications\(uniqueName='hypervibe-state-/, body => {
+      ['PATCH', /applications\(uniqueName='hypervibe-state-/, (body, _url, headers) => {
+        if (headers.has('if-none-match')) {
+          return json(400, { error: { code: 'Headers_HeaderNotSupported', message: 'Header If-None-Match is not currently supported.' } });
+        }
+        if (headers.get('prefer') !== 'create-if-missing') {
+          return json(404, { error: { code: 'Request_ResourceNotFound', message: 'Resource does not exist.' } });
+        }
         application = { ...body as object, id: objectId, appId: clientId, uniqueName: app, requiredResourceAccess: [] };
         return json(201, application);
       }],
@@ -323,8 +337,8 @@ describe('Azure project state operator connection', () => {
       ['PUT', /\/resourceGroups\/hv-sample-app\?/, () => json(201)],
       ['PUT', /\/vaults\/hv-sample-app-/, () => json(201)],
       ['PATCH', /applications\(uniqueName='hypervibe-deploy-/, () => json(204)],
-      ['GET', /resourceGroups\/hv-sample-app\?/, () => prepared ? json(200, { id: ordinaryScope, name: 'hv-sample-app', location: 'eastus2', tags: { 'managed-by': 'hypervibe' } }) : json(404, { error: { code: 'ResourceGroupNotFound' } })],
-      ['GET', /\/vaults\/hv-sample-app-/, (_body, url) => json(200, { id: new URL(url).pathname, tags: { 'managed-by': 'hypervibe' } })],
+      ['GET', /resourceGroups\/hv-sample-app\?/, () => prepared ? json(200, { id: ordinaryScope, name: 'hv-sample-app', location: groupLocation, tags: { 'managed-by': 'hypervibe' } }) : json(404, { error: { code: 'ResourceGroupNotFound' } })],
+      ['GET', /\/vaults\/hv-sample-app-/, (_body, url) => json(200, { id: new URL(url).pathname, location: 'eastus2', tags: { 'managed-by': 'hypervibe' } })],
       ['GET', /applications\(uniqueName='hypervibe-deploy-/, () => json(200, { id: ordinaryObject, appId: ordinaryClient, uniqueName: 'hypervibe-deploy-sample-app',
         displayName: 'hypervibe-deploy-sample-app', signInAudience: 'AzureADMyOrg', tags: ['hypervibe'] })],
       ['GET', new RegExp(ordinaryClient), () => json(200, { id: ordinaryPrincipal, appId: ordinaryClient, appOwnerOrganizationId: TENANT, servicePrincipalType: 'Application' })],
@@ -349,6 +363,10 @@ describe('Azure project state operator connection', () => {
     };
     const first = await run();
     prepared = true;
+    const reviewed = await planAzureSetup(session(), { ...target, projectState: true }, cloud.fetchImpl);
+    groupLocation = 'westus2';
+    await expect(applyAzureSetup(session(), reviewed, { createSecret: true, fetchImpl: cloud.fetchImpl })).rejects.toThrow(/changed after review/);
+    groupLocation = 'eastus2';
     const start = cloud.calls.length;
     const second = await run();
     const additions = cloud.calls.slice(start).filter(call => call.method !== 'GET' && !call.url.includes('login.microsoftonline.com/'));
@@ -379,5 +397,4 @@ describe('Azure project state operator connection', () => {
     expect(revoked).toEqual(['12345678-1234-4234-8234-123456789001','12345678-1234-4234-8234-123456789002']);
     expect(releasePasswords).toHaveLength(2);
   });
-
 });

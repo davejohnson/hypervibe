@@ -5,7 +5,10 @@ import type { CiLifecyclePort } from '../../../domain/registry/devops.registry.j
 import { acceptManagedCredentialActivation, parseRuntimeRolloutBindings, pendingCredentialOperations } from '../../../domain/services/runtime-rollout.service.js';
 import { getGitHubAdapter, releaseEvidenceValidationRuntime } from '../../../domain/services/github-ops.service.js';
 import { observeManagedWorkflowFiles, resolveManagedWorkflowContract, workflowFilesContentHash } from '../../../domain/services/ci-deploy.service.js';
-import { environmentDeploymentContractHashForApply } from '../../../domain/services/deployment-contract.service.js';
+import {
+  environmentDeploymentContractHashForApply,
+  legacyEnvironmentDeploymentContractHashForApply,
+} from '../../../domain/services/deployment-contract.service.js';
 import { MANAGED_CI_RELEASE_EVIDENCE_FILE, managedCiReleaseArtifactName } from '../../../domain/services/managed-ci-evidence.js';
 import { parseGitHubRepoFromRemote } from '../../../lib/git-remote.js';
 
@@ -99,9 +102,11 @@ export const observeGitHubCredentialRollout: NonNullable<CiLifecyclePort['observ
     if (typeof sha !== 'string' || !/^[a-f0-9]{40}$/.test(sha) || artifact.name !== managedCiReleaseArtifactName(environment.name, sha)) throw new Error('Managed credential release source identity is inconsistent.');
     const module = { exports: {} as { validateReleaseEvidence(evidence: unknown, expected: Record<string, unknown>): unknown } };
     new Function('require', 'module', 'exports', releaseEvidenceValidationRuntime())(createRequire(import.meta.url), module, module.exports);
+    const scopedHash = environmentDeploymentContractHashForApply(params.spec, environment.name);
+    const legacyHash = legacyEnvironmentDeploymentContractHashForApply(params.spec, environment.name);
     module.exports.validateReleaseEvidence(evidence, { label: 'Credential activation', provider: environmentSpec.hosting.provider, environment: environment.name,
       repository: context.repository, sha, target: contract.target.releaseTarget, programFingerprint: contract.target.programFingerprint,
-      deploymentContractFingerprint: environmentDeploymentContractHashForApply(params.spec, environment.name), requireImmutableImage: false });
+      deploymentContractFingerprint: scopedHash, acceptedDeploymentContractFingerprints: [scopedHash, legacyHash], requireImmutableImage: false });
     if (!evidence.credentialActivation) continue;
     const accepted = acceptManagedCredentialActivation({ environment, provider: environmentSpec.hosting.provider, evidence: evidence.credentialActivation, expectedOperations: operations });
     if (accepted.length) new AuditRepository().create({ action: 'credential.activation.deployment-evidence', resourceType: 'environment', resourceId: environment.id,

@@ -10,6 +10,7 @@ import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import * as engineWorkspace from '../../adapters/engine/opentofu/workspace.js';
+import * as applyPlan from '../../application/apply-plan.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
@@ -27,11 +28,6 @@ import { providerRegistry } from '../../domain/registry/provider.registry.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import { registerLifecycleTools } from '../lifecycle.tools.js';
 import { createToolContext } from '../../application/context.js';
-import { CommandRegistry } from '../../application/commands.js';
-import { runCli } from '../../interfaces/cli/run.js';
-import { databaseBootstrapRecoverySchema } from '../../domain/plan/database-bootstrap.contract.js';
-import { databaseInitializationAttemptSchema } from '../../domain/plan/database-initialization.contract.js';
-import { DATABASE_INITIALIZATION_AUTH_COMMAND_HASH } from '../../domain/services/database-initialization-program.js';
 import '../../application/providers.js';
 
 // A synthetic lifecycle owner keeps generic import/cleanup safety independent of clouds.
@@ -146,125 +142,47 @@ async function makeFullClient() {
   };
 }
 
-function databaseRecoveryBinding(kind: 'bootstrap' | 'initialization', complete: boolean) {
-  const scope = { projectId: 'native-project', environmentId: 'native-production' };
-  const target = { provider: 'railway', externalId: 'database-1', providerScope: scope };
-  const fingerprint = 'a'.repeat(64), at = '2026-10-27T01:00:00.000Z';
-  if (kind === 'initialization') return { freshInitialization: databaseInitializationAttemptSchema.parse({
-    metadata: { operation: 'databaseFreshInitialize', componentId: 'database-component', intentId: 'fresh-once', target,
-      configurationFingerprint: fingerprint, bindingsFingerprint: fingerprint, environmentFingerprint: fingerprint },
-    inspectionEncrypted: 'synthetic-encrypted-review', startedAt: at,
-    progress: complete ? { phase: 'complete', storageId: 'new-volume', storageInstanceId: 'new-instance', deploymentId: 'db-deployment' }
-      : { phase: 'storage-attempted' },
-    ...(complete ? { storageBindings: { volumeId: 'new-volume', volumeInstanceId: 'new-instance' }, completed: {
-      intentId: 'fresh-once', target, storageId: 'new-volume', storageInstanceId: 'new-instance', deploymentId: 'db-deployment',
-      configurationFingerprint: fingerprint, verifiedAt: at,
-    } } : {}),
-  }) };
-  const executionIds = { authenticate: '11111111-1111-4111-8111-111111111111', migrate: '22222222-2222-4222-8222-222222222222' };
-  const checkpoint = (mode: 'authenticate' | 'migrate') => ({ version: 1, authorityHash: fingerprint,
-    phase: complete ? 'complete' : 'deployed', taskServiceId: `task-${mode}`, taskInstanceId: `instance-${mode}`, deploymentId: `deployment-${mode}`,
-    ...(complete ? { terminal: { status: 'succeeded', exitCode: 0, result: { version: 1, executionId: executionIds[mode], mode,
-      commandHash: mode === 'authenticate' ? DATABASE_INITIALIZATION_AUTH_COMMAND_HASH : fingerprint,
-      authentication: 'authenticated', migration: mode === 'authenticate' ? 'unchecked' : 'completed',
-      ...(mode === 'migrate' ? { exitCode: 0 } : {}),
-    } } } : {}),
-  });
-  return { databaseBootstrap: databaseBootstrapRecoverySchema.parse({ version: 1,
-    base: { componentId: 'database-component', generationHash: fingerprint, intentId: 'fresh-once', hostingProvider: 'railway',
-      service: 'web', image: `ghcr.io/example/app@sha256:${fingerprint}`, migrationCommandHash: fingerprint,
-      source: { provider: 'railway', primaryExternalId: target.externalId, providerScope: scope,
-        resourceIdentity: { volumeId: 'new-volume', volumeInstanceId: 'new-instance' } },
-      databaseDeploymentId: 'db-deployment', sourceServiceId: 'web-1', sourceInstanceId: 'web-instance', environmentFingerprint: fingerprint,
-      variableReferences: [{ sourceServiceId: target.externalId, variableName: 'DATABASE_URL', targetName: 'DATABASE_URL' }], approvedVariables: {},
-    }, inspectionEncrypted: 'synthetic-encrypted-review', authenticationExecutionId: executionIds.authenticate,
-    migrationExecutionId: executionIds.migrate, authentication: checkpoint('authenticate'),
-    ...(complete ? { migration: checkpoint('migrate'), authenticationVerifiedAt: at, consumedAt: at } : {}),
-  }) };
-}
-
-function makeCliLifecycleClient() {
-  const registry = new CommandRegistry();
-  registerLifecycleTools(registry, createToolContext());
-  return {
-    async call(_name: string, args: Record<string, unknown>) {
-      let stdout = '';
-      await runCli(['destroy', '--input', '-', '--json'], { registry, initialize: false, io: {
-        writeOut: value => { stdout += value; }, writeErr: () => {}, readStdin: async () => JSON.stringify(args),
-        confirm: async () => false, stdinIsTTY: false,
-      } });
-      return JSON.parse(stdout) as Record<string, any>;
-    },
-    async close() {},
-  };
-}
-
-describe('hv_destroy', () => {
-  describe.each(['mcp', 'cli'] as const)('%s database recovery preservation', transport => {
-    it.each(['bootstrap', 'initialization'] as const)('preserves pending and malformed %s records across every local deletion scope', async kind => {
-      const client = transport === 'mcp' ? await makeClient() : makeCliLifecycleClient();
-      try {
-        for (const malformed of [false, true]) {
-          const project = new ProjectRepository().create({ name: `database-recovery-${kind}-${malformed}` });
-          const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: {
-            services: { web: { serviceId: 'web-1' } },
-          } });
-          const service = new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {} });
-          const bindings = malformed ? kind === 'bootstrap' ? { databaseBootstrap: { consumedAt: '2026-10-27T01:00:00.000Z' } }
-            : { freshInitialization: { progress: { phase: 'complete' } } } : databaseRecoveryBinding(kind, false);
-          const component = new ComponentRepository().create({ environmentId: environment.id, type: 'postgres', externalId: 'database-1', bindings });
-          for (const selector of [{ scope: 'service', name: 'web' }, { scope: 'environment', env: 'production' }, { scope: 'project' }]) {
-            const result = await client.call('hv_destroy', { project: project.name, ...selector, confirm: true });
-            expect(result.ok).toBe(false);
-            expect(result.error.code).toBe('VALIDATION');
-            expect(result.error.message).toMatch(/recovery/i);
-          }
-          expect(new ServiceRepository().findById(service.id)).not.toBeNull();
-          expect(new EnvironmentRepository().findById(environment.id)?.platformBindings).toEqual(environment.platformBindings);
-          expect(new ComponentRepository().findById(component.id)?.bindings).toEqual(bindings);
-          expect(new ProjectRepository().findById(project.id)).not.toBeNull();
-        }
-      } finally { await client.close(); }
-    });
-
-    it.each(['bootstrap', 'initialization'] as const)('keeps ordinary confirmed deletion after valid completed %s recovery', async kind => {
-      const project = new ProjectRepository().create({ name: `completed-${kind}` });
-      const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: { services: { web: { serviceId: 'web-1' } } } });
-      new ComponentRepository().create({ environmentId: environment.id, type: 'postgres', externalId: 'database-1', bindings: databaseRecoveryBinding(kind, true) });
-      new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {} });
-      const client = transport === 'mcp' ? await makeClient() : makeCliLifecycleClient();
-      try {
-        for (const selector of [{ scope: 'service', name: 'web' }, { scope: 'environment', env: 'production' }, { scope: 'project' }]) {
-          const preview = await client.call('hv_destroy', { project: project.name, ...selector });
-          expect(preview.error.code).toBe('CONFIRM_REQUIRED');
-          expect((await client.call('hv_destroy', { project: project.name, ...selector, confirm: true })).ok).toBe(true);
-        }
-      } finally { await client.close(); }
-    });
-  });
-
-  it.each(['database', 'aliases', 'credential', 'rollout'])('preserves %s credential recovery during local project, environment and service deletion', async kind => {
-    const project = new ProjectRepository().create({ name: `credential-delete-${kind}` });
-    const environment = new EnvironmentRepository().create({ projectId: project.id, name: 'production', platformBindings: {
-      services: { web: { serviceId: 'web-1' } },
-      ...(kind === 'credential' ? { credentialUpdates: { database: { state: 'pending', planId: 'reviewed-plan' } } } : {}),
-      ...(kind === 'rollout' ? { runtimeRollouts: [{ service: 'web', operationId: 'reviewed-plan' }] } : {}),
-    } });
-    if (kind === 'database' || kind === 'aliases') new ComponentRepository().create({ environmentId: environment.id, type: 'postgres', externalId: 'database-1', bindings: kind === 'database'
-      ? { credentialRotation: { phase: 'database-attempted', planId: 'reviewed-plan' } } : { credentialAliasRepair: { phase: 'attempted' } } });
-    new ServiceRepository().create({ projectId: project.id, name: 'web', buildConfig: {} });
-    const client = await makeClient();
+describe('replies the agent can act on without the user', () => {
+  it('sends an apply of a plan that no longer exists back to planning', async () => {
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const project = new ProjectRepository().create({ name: 'gone-plan', defaultPlatform: 'railway' });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    const client = await makeFullClient();
     try {
-      for (const selector of [{ scope: 'service', name: 'web' }, { scope: 'environment', env: 'production' }, { scope: 'project' }]) {
-        const result = await client.call('hv_destroy', { project: project.name, ...selector, confirm: true });
-        expect(result.ok).toBe(false);
-        expect(result.error.message).toMatch(/credential|activation/i);
-      }
-      expect(new EnvironmentRepository().findById(environment.id)).not.toBeNull();
-      expect(new ProjectRepository().findById(project.id)).not.toBeNull();
+      const result = await client.call('hv_apply', { project: project.name, planId: 'missing-plan' });
+      expect(result).toMatchObject({ ok: false, next: ['hv_plan'],
+        agentInstruction: { action: 'continue', message: expect.stringContaining('hv_plan only reads') } });
     } finally { await client.close(); }
   });
 
+  it.each([
+    ['failed', 'continue'], ['blocked', 'stop_and_report'], ['pending', 'stop_and_report'],
+  ] as const)('after an apply whose action %s, tells the agent to %s', async (status, action) => {
+    const { SpecStore } = await import('../../domain/spec/spec.store.js');
+    const project = new ProjectRepository().create({ name: `apply-${status}`, defaultPlatform: 'railway' });
+    new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} } } } });
+    vi.spyOn(applyPlan, 'executePlanApply').mockResolvedValue({ kind: 'executed', envName: 'staging', actionScopedWarnings: [],
+      result: { success: false, applyRunId: 'run-1', receipts: [{ actionId: 'service:web', status, message: 'synthetic' }] } } as never);
+    const client = await makeFullClient();
+    try {
+      const result = await client.call('hv_apply', { project: project.name, planId: 'plan-1' });
+      expect(result).toMatchObject({ ok: true, data: { applied: false }, agentInstruction: { action } });
+      if (action === 'continue') expect(result.agentInstruction.message).toMatch(/retrying this apply will not help.*hv_plan with the same inputs only reads.*Judge from what the user asked.*what you recommend/s);
+    } finally { await client.close(); }
+  });
+
+  it('sends work on a project without a saved setup to hv_spec', async () => {
+    const project = new ProjectRepository().create({ name: 'no-setup', defaultPlatform: 'railway' });
+    const client = await makeFullClient();
+    try {
+      const result = await client.call('hv_apply', { project: project.name, planId: 'any-plan' });
+      expect(result).toMatchObject({ ok: false, next: ['hv_spec'], agentInstruction: { action: 'continue' },
+        error: { code: 'NOT_FOUND', details: { suggestedCall: { command: 'hv_spec', input: { project: project.name } } } } });
+    } finally { await client.close(); }
+  });
+});
+
+describe('hv_destroy', () => {
   it('reports retained volume drift in status even after volume intent is omitted', async () => {
     const { SpecStore } = await import('../../domain/spec/spec.store.js');
     const project = new ProjectRepository().create({ name: 'volume-status', defaultPlatform: 'railway' });
@@ -2612,13 +2530,6 @@ describe('hv_inspect / hv_import', () => {
     // Import does not opt resources into managed backups or certify recovery.
     // Remaining deployment convergence is independent of that optional policy.
     expect(status.data.inSync).toBe(false);
-    expect(status.data.backupCoverage).toMatchObject({ policy: { mode: 'disabled', source: 'default' }, complete: true,
-      backupObserved: 'not-applicable', restoreTested: 'not-applicable' });
-    expect(status.data.backupReadiness).toMatchObject({ ready: true, resources: [] });
-    expect(status.data.backupCoverage.resources).toEqual(expect.arrayContaining([
-      expect.objectContaining({ resource: expect.objectContaining({ kind: 'database', provider: 'railway' }), state: 'disabled' }),
-      expect.objectContaining({ resource: expect.objectContaining({ kind: 'storage', name: 'uploads' }), state: 'disabled' }),
-    ]));
 
     observe.mockResolvedValue({ ...observed, caches: [] });
     const missingCacheStatus = await t.call('hv_status', {

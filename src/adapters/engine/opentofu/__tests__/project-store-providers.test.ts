@@ -56,7 +56,7 @@ async function applied(provider: string, backend: InfrastructureEngineBackend, c
   return events.find(event => event.type === 'test_state').test_state;
 }
 
-it('validates the isolated Google API stage and the tagged state-only grants with the pinned Google provider', async () => {
+it.concurrent('validates the isolated Google API stage and the tagged state-only grants with the pinned Google provider', async () => {
   const api = googleProjectStateApiConfiguration(google);
   expect(Object.keys(api.resources)).toEqual(['google_project_service.kms']);
   const apiState = await applied('google', gcpEngineBackend, api, {});
@@ -77,7 +77,7 @@ it('validates the isolated Google API stage and the tagged state-only grants wit
   expect(() => googleProjectStoreFromState(google, state, email, number)).toThrow(/verified/);
 }, 600_000);
 
-it('validates the AWS store and restricts state and key material to its project role', async () => {
+it.concurrent('validates the AWS store and restricts state and key material to its project role', async () => {
   const config = awsProjectStoreConfiguration(awsAccount, awsRegion, bucket);
   // GitHub can assume the legacy deploy role. It must not be the principal for state.
   const document = config.files['project-state.tf.json'] as { resource: Record<string, Record<string, Values>> };
@@ -115,7 +115,7 @@ it('validates the AWS store and restricts state and key material to its project 
   expect(() => awsProjectStoreFromState(awsAccount, awsRegion, bucket, state)).toThrow(/verified/);
 }, 600_000);
 
-it('validates a private Azure container and a separate purge-protected RSA key for the operator identity', async () => {
+it.concurrent('validates a private Azure container and a separate purge-protected RSA key for the operator identity', async () => {
   const root = '/subscriptions/' + azure.subscription + '/resourceGroups/' + ('hv-state-' + 'a'.repeat(20)) + '/providers/';
   const account = root + 'Microsoft.Storage/storageAccounts/' + azure.account;
   const vault = root + 'Microsoft.KeyVault/vaults/' + azure.vault;
@@ -130,7 +130,7 @@ it('validates a private Azure container and a separate purge-protected RSA key f
   expect(() => azureProjectStoreFromState(azure, state, principal)).toThrow(/verified/);
 }, 600_000);
 
-it('accepts ephemeral workload credentials with the pinned Azure provider and keeps them out of state', async () => {
+it.concurrent('accepts ephemeral workload credentials with the pinned Azure provider and keeps them out of state', async () => {
   const app = { tenantId: azure.tenant, subscriptionId: azure.subscription, clientId: '55555555-5555-4555-8555-555555555555',
     deployPrincipalId: principal, clientSecret: 'fixture-release-secret', clientSecretExpiresAt: '2099-01-01T00:00:00Z', location: 'eastus', resourceGroup: azure.resourceGroup };
   const group = 'hv-state-' + 'a'.repeat(20);

@@ -36,6 +36,8 @@ describe('runCloudPrepare', () => {
   let tempDir: string;
 
   beforeEach(() => {
+    vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', undefined);
+    vi.stubEnv('google_application_credentials', undefined);
     savedIsolation.mockReset();
     contribution.mockReset();
     setup.mockReset();
@@ -47,12 +49,13 @@ describe('runCloudPrepare', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  function seedProject(runtimeServiceAccountEmail?: string, deployClientId?: string) {
+  function seedProject(runtimeServiceAccountEmail?: string, deployClientId?: string, scope = 'davejohnson/hls-property-care') {
     const projectRepo = new ProjectRepository();
     const connectionRepo = new ConnectionRepository();
     const project = projectRepo.create({
@@ -60,9 +63,9 @@ describe('runCloudPrepare', () => {
       defaultPlatform: 'cloudrun',
       gitRemoteUrl: 'git@github.com:davejohnson/hls-property-care.git',
     });
-    connectionRepo.create({
+    const connection = connectionRepo.create({
       provider: 'cloudrun',
-      scope: 'davejohnson/hls-property-care',
+      scope,
       credentialsEncrypted: getSecretStore().encryptObject({
         projectId: 'hls-property-care',
         runtimeServiceAccountEmail,
@@ -76,6 +79,7 @@ describe('runCloudPrepare', () => {
         }),
       }),
     });
+    if (scope.includes('#gcp:')) connectionRepo.updateStatus(connection.id, 'verified');
     return project;
   }
 
@@ -191,6 +195,44 @@ describe('runCloudPrepare', () => {
     expect(JSON.stringify(authFailure)).not.toMatch(/private-provider-text|setIamPolicy|services.enable|confirm=true/);
     expect(request).toHaveBeenCalledTimes(1);
     expect(setup).not.toHaveBeenCalled();
+  });
+
+  it('keeps setup and worker recovery in the selected Google session', async () => {
+    const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', '/private/session-file.json');
+    vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('invalid_grant private-google-details'));
+    vi.spyOn(googleSignIn, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test-client' });
+    const browser = vi.spyOn(googleSignIn, 'signInWithGoogle').mockResolvedValue('another-account');
+    const fetch = vi.fn().mockRejectedValue(new Error('Unexpected Google request'));
+    vi.stubGlobal('fetch', fetch);
+    for (const workerAccess of [undefined, 'check'] as const) {
+      const result = await runCloudPrepare({ project, provider: 'cloudrun', workerAccess });
+      expect(result.success).toBe(false);
+      expect(JSON.stringify(result)).toContain('GOOGLE_APPLICATION_CREDENTIALS');
+      expect(JSON.stringify(result)).not.toMatch(/gcloud auth application-default|session-file|private-google-details/);
+    }
+    expect(browser).not.toHaveBeenCalled();
+    expect(setup).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('retries a failed Google login as a new preview without transferring approval (selected=%s)', async selected => {
+    const project = seedProject();
+    if (selected) vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', '/private/session-file.json');
+    const failed = await runCloudPrepare({ project, provider: 'cloudrun', region: 'us-west1', confirm: true,
+      adminAuth: 'default', gcpSetupPlanId: 'previous-plan',
+      defaultAdminAccessTokenProvider: async () => { throw new Error('Could not load the default credentials'); } });
+    expect(failed.success).toBe(false);
+    expect(setup).not.toHaveBeenCalled();
+    const { credentialExample, retryCall } = failed.adminCredentialSetup as {
+      credentialExample: string; retryCall: { project: string; provider: string; action: string; region: string };
+    };
+    expect(retryCall).toEqual({ project: project.name, provider: 'cloudrun', action: 'prepare', region: 'us-west1' });
+    expect(credentialExample).toBe(`hv_connections project="${project.name}" provider="cloudrun" action="prepare" region="us-west1"`);
+    const preview = await runCloudPrepare({ ...retryCall, project, defaultAdminAccessTokenProvider: async () => 'renewed' });
+    expect(preview).toMatchObject({ success: true, mode: 'preview', requiresConfirmation: true });
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ confirm: false }));
+    expect(setup.mock.calls[0][0]).not.toHaveProperty('gcpSetupPlanId');
   });
 
   it('recovers a standalone worker check when Google browser sign-in is unconfigured', async () => {
@@ -522,6 +564,20 @@ describe('runCloudPrepare', () => {
     expect(fetch).not.toHaveBeenCalled();
   });
 
+  it('prepares Google HTTPS access as a separate deployment identity contribution', async () => {
+    const project = seedProject(undefined, undefined, 'davejohnson/hls-property-care#gcp:hls-property-care');
+    const input = { project, provider: 'cloudrun', environmentName: 'production', environmentProjectId: 'hls-property-care', frontendAccess: 'lifecycle' as const };
+    const preview = await runCloudPrepare(input);
+    expect(preview.plan).toMatchObject({ frontendAccess: 'lifecycle', enableApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
+      grantRoles: ['roles/certificatemanager.owner','roles/compute.loadBalancerAdmin'], runtimeGrantRoles: [] });
+    for (const extra of [{ environmentProjectId: undefined }, { deployServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL }, { runtimeServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL }, { confirm: true }, { confirm: true, gcpSetupPlanId: 'unused' }]) {
+      const refused = await runCloudPrepare({ ...input, ...extra });
+      expect(refused).toMatchObject({ success: false, error: expect.stringMatching(/browser approval|saved deployment identity/) });
+    }
+    const mixed = await runCloudPrepare({ project, provider: 'cloudrun', frontendAccess: 'lifecycle', queueAccess: 'lifecycle' });
+    expect(mixed).toMatchObject({ success: false });
+  });
+
   it('keeps Memorystore and Pub/Sub preparation independently explicit', async () => {
     const project = seedProject();
 
@@ -712,6 +768,39 @@ describe('runCloudPrepare', () => {
     const project = seedProject();
     const result = await runCloudPrepare({ project, provider: 'cloudrun', queueAccess: 'remove', adminAccessToken: 'private-admin-token' });
     expect(result).toMatchObject({ success: false, error: expect.stringContaining('not owned') });
+    expect(setup).not.toHaveBeenCalled();
+  });
+
+  it('refuses combining vertexAiAccess with queueAccess and previews vertexAiAccess under prepare-vertex-ai', async () => {
+    const withRuntime = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    const combined = await runCloudPrepare({
+      project: withRuntime,
+      provider: 'cloudrun',
+      queueAccess: 'lifecycle',
+      vertexAiAccess: 'user',
+    });
+    expect(combined).toMatchObject({ success: false, error: expect.stringContaining('separate setup operation') });
+    expect(setup).not.toHaveBeenCalled();
+
+    const okPreview = await runCloudPrepare({
+      project: withRuntime,
+      provider: 'cloudrun',
+      vertexAiAccess: 'user',
+    });
+    expect(okPreview.success).toBe(true);
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({
+      contribution: expect.objectContaining({ id: 'prepare-vertex-ai' }),
+    }));
+  });
+
+  it('refuses vertexAiAccess when the GCP connection has no separate runtime identity', async () => {
+    const withoutRuntime = seedProject(undefined);
+    const missingRuntime = await runCloudPrepare({
+      project: withoutRuntime,
+      provider: 'cloudrun',
+      vertexAiAccess: 'user',
+    });
+    expect(missingRuntime).toMatchObject({ success: false, error: expect.stringContaining('separate Cloud Run runtime identity') });
     expect(setup).not.toHaveBeenCalled();
   });
 
