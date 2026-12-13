@@ -171,6 +171,8 @@ This describes implemented GCP commands, not a verified complete journey on ever
 cloud. Full launch, migration and recovery need evidence for the actual installed
 release and requested scope. Never infer support from a command name or a successful
 infrastructure step. `hv_launch` supports Google Cloud, AWS and Azure; follow the cloud-specific stop points below.
+When launch reports `live`, share its `primaryUrl` if present. Tell the owner
+which hostnames still need HTTPS and follow any pending domain step first.
 For an existing cloud environment, `hv_launch stopAfter="ci-workflow"` prepares
 its branch release workflow without deploying the app. Wait for the exact Google
 CI access review in the browser when requested, then review the generated files.

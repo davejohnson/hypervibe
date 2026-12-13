@@ -77,15 +77,24 @@ function fixture(secrets: Record<string, unknown> = {}) {
 }
 
 describe('launch exact saved-plan approval', () => {
-  it('preserves a Google HTTPS frontend’s observed readiness for the default www review', async () => {
+  it.each(['serving', 'pending'] as const)('picks the live link and next step when the Google HTTPS frontend is %s', async status => {
     const f = fixture();
     const hostname = 'example.org';
+    const url = 'https://web.example.run.app';
     f.spec.environments.staging.googleHttpsLoadBalancer = { hostname, service: 'web',
       dns: { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'owner' } } };
     new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
-    f.plan.mockResolvedValue({ actions: [], customDomains: [{ name: hostname, status: 'serving' }] } as never);
-    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released' }] } as never);
+    f.plan.mockResolvedValue({ actions: [], customDomains: [{ name: hostname, status }] } as never);
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', url }] } as never);
     const launched = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
+    const primaryUrl = status === 'serving' ? `https://${hostname}` : url;
+    expect(launched.data).toMatchObject({ status: 'live', primaryUrl, urls: { web: url } });
+    expect(launched.hint).toContain(`live at ${primaryUrl}`);
+    if (status === 'pending') {
+      expect(launched.hint).toContain('HTTPS is still pending');
+      expect(launched.data).not.toHaveProperty('suggestedCall');
+      return;
+    }
     expect(launched.data).toMatchObject({ status: 'live', domains: [{ name: hostname, status: 'serving' }],
       suggestedCall: { command: 'hv_plan', input: { scope: 'domain-redirects' } } });
   });
