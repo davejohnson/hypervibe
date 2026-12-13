@@ -1,4 +1,5 @@
 import { randomUUID } from 'crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'fs';
 import path from 'path';
 import { projectSpecSchema, type ProjectSpec } from './spec.schema.js';
@@ -250,11 +251,13 @@ export function writePreflightedRepoSpecFile(
   const specPath = repoSpecPath(preflight.root);
   // Environments the file names now and the new spec does not: their private files are no longer needed.
   let departed: string[] = [];
+  let unchanged = false;
   try {
     const before = JSON.parse(readFileSync(specPath, 'utf8')) as { environments?: Record<string, unknown> };
+    unchanged = isDeepStrictEqual(before, spec);
     departed = Object.keys(before.environments ?? {}).filter((name) => !(name in spec.environments)).sort();
   } catch { /* no earlier file, or one that cannot be read: nothing is known to have left */ }
-  writeSpecDocument(specPath, spec);
+  if (!unchanged) writeSpecDocument(specPath, spec);
 
   // The spec is already saved, so a file that cannot be removed is skipped, not thrown.
   const removedEnvironmentEnvFiles = departed.flatMap((name) => {

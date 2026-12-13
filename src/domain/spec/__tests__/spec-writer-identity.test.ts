@@ -67,6 +67,15 @@ function readError(projectId: string, revision: number): unknown {
 }
 
 describe('spec writer identity', () => {
+  it('keeps the original writer and revision when a compatible saved document is resubmitted', () => {
+    const project = makeProject();
+    const document = { version: 1, project: project.name, secrets: {}, environments: {} };
+    rawInsert(project.id, 41, document, { version: '0.1.52', schema: '0'.repeat(16) });
+    const before = storedRows(project.id);
+    expect(new SpecStore().replace(project, document).revision).toBe(41);
+    expect(storedRows(project.id)).toEqual(before);
+  });
+
   it('records the writing build with every new revision', () => {
     const project = makeProject();
     const result = new SpecStore().replace(project, spec(project, { enabled: true, mode: 'application', page: 'active' }));

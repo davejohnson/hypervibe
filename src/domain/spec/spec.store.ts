@@ -196,10 +196,6 @@ export interface SpecResult {
   adopted?: boolean;
 }
 
-function sameSpec(a: unknown, b: unknown): boolean {
-  return JSON.stringify(a) === JSON.stringify(b);
-}
-
 function repoSpecMatchesProject(spec: ProjectSpec, project: Project): boolean {
   return spec.project === project.name;
 }
@@ -288,7 +284,7 @@ function parseStoredSpec(
 }
 
 /**
- * Revisioned storage for project specs. Every write creates a new revision —
+ * Revisioned storage for project specs. Each change creates a new revision.
  * hv_plan records the revision it planned against, and hv_apply rejects
  * plans whose revision has been superseded.
  *
@@ -337,7 +333,7 @@ export class SpecStore {
     const stored = parseStoredSpec(latest, project.id);
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
-      if (!sameSpec(stored, repoSpec.spec)) {
+      if (!isDeepStrictEqual(stored, repoSpec.spec)) {
         throw new HvError('VALIDATION', 'Repository desired state differs from its recorded revision. Record the reviewed spec before read-only inspection.', {
           hint: `Review ${repoSpec.path}. To record the checkout setup on this device, run hv_spec project=${JSON.stringify(project.name)} spec={} and repeat the preview.`,
           next: ['hv_spec'],
@@ -365,7 +361,6 @@ export class SpecStore {
     const repoSpec = readRepoSpecFile();
     if (repoSpec && repoSpecMatchesProject(repoSpec.spec, project)) {
       const latest = this.repo.findLatest(project.id);
-      const effective = this.withRepositoryOwner(project.id, structuredClone(repoSpec.spec));
       // A repaired repository document can supersede an invalid or newer-writer historical revision.
       const reader = currentSpecWriter();
       const latestOrder = latest?.writer ? compareReleaseVersions(latest.writer.version, reader.version) : null;
@@ -375,13 +370,14 @@ export class SpecStore {
       const previous = latest && projectSpecSchema.safeParse(
         latestIsStrictlyNewer ? latest.document : stripRetiredSpecFields(latest.document).document
       );
-      if (latest && previous?.success && sameSpec(previous.data, repoSpec.spec)) {
+      if (latest && previous?.success && isDeepStrictEqual(previous.data, repoSpec.spec)) {
         return {
-          spec: effective,
+          spec: this.withRepositoryOwner(project.id, previous.data),
           revision: latest.revision,
           source: { kind: 'repo', path: repoSpec.path },
         };
       }
+      const effective = this.withRepositoryOwner(project.id, structuredClone(repoSpec.spec));
       const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, repoSpec.spec);
       return {
         spec: effective,
@@ -461,7 +457,7 @@ export class SpecStore {
     });
   }
 
-  /** Replace the spec wholesale. Returns the new revision. */
+  /** Replace the spec wholesale. Returns the saved revision. */
   replace(project: Project, spec: unknown): SpecResult {
     let parsed = currentProjectSpecSchema.parse(spec);
     if (parsed.project !== project.name) {
@@ -477,7 +473,13 @@ export class SpecStore {
     parsed = currentProjectSpecSchema.parse(parsed);
     const preflight = preflightRepoSpecWrite(parsed, undefined, project.gitRemoteUrl);
     const written = preflight ? writePreflightedRepoSpecFile(parsed, preflight) : null;
-    const row = this.repo.insert(project.id, (latest?.revision ?? 0) + 1, parsed);
+    // Compare only the latest stored document, after validating and preparing
+    // the checkout. A revert must never revive a superseded approval.
+    const unchanged = latest && isDeepStrictEqual(latest.document, parsed);
+    if (unchanged && this.latestRevision(project.id) !== latest.revision) {
+      throw new HvError('VALIDATION', 'Project settings changed during the save. Read the current settings with hv_spec and retry.');
+    }
+    const row = unchanged ? latest : this.repo.insert(project.id, (latest?.revision ?? 0) + 1, parsed);
     return {
       spec: parsed,
       revision: row.revision,

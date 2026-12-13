@@ -4808,6 +4808,60 @@ describe('hv_plan / hv_status / hv_apply', () => {
     await t.close();
   });
 
+  it('keeps a reviewed plan usable when hv_spec saves the same settings again', async () => {
+    const t = await makeClient();
+    const spec = { project: 'same-settings', environments: { production: {
+      hosting: { provider: 'railway' }, services: { web: { startCommand: 'npm start' } },
+    } } };
+    const saved = await t.call('hv_spec', { spec });
+    expect(saved.ok).toBe(true);
+    verifyRailwayConnection();
+    bindObservedRailwayWeb(new ProjectRepository().findByName(spec.project)!);
+    const plan = await t.call('hv_plan', { project: spec.project, env: 'production' });
+    expect(plan).toMatchObject({ ok: true, data: { pendingActionCount: 0 } });
+    const repeated = await t.call('hv_spec', { project: spec.project, spec: {} });
+    expect(repeated.ok).toBe(true);
+    const applied = await t.call('hv_apply', { project: spec.project, planId: plan.data.planId });
+    expect(applied.ok, JSON.stringify(applied.error)).toBe(true);
+    expect(repeated.data.revision).toBe(saved.data.revision);
+    await t.close();
+  });
+
+  it('keeps the same review when a full replacement only reorders variable names', async () => {
+    const t = await makeClient();
+    const save = (envVars: Record<string, string>) => t.call('hv_spec', { project: 'variable-order', replace: true, spec: {
+      primaryEnvironment: 'staging', projectCare: { alarms: true, backups: true },
+      environments: { staging: { hosting: { provider: 'railway' }, services: { web: {} }, envVars } },
+    } });
+    const initial = await save({ APPLE: 'red', BERRY: 'blue' });
+    expect(initial.ok).toBe(true);
+    verifyRailwayConnection();
+    mockObserved(null);
+    expect((await t.call('hv_plan', { project: 'variable-order', env: 'staging' })).ok).toBe(true);
+    const repeated = await save({ BERRY: 'blue', APPLE: 'red' });
+    expect(repeated, JSON.stringify(repeated.error)).toMatchObject({ ok: true, data: { changed: { fields: [], environments: [] } } });
+    expect(repeated.data.revision).toBe(initial.data.revision);
+    await t.close();
+  });
+
+  it('keeps the earlier approval stale when a settings change is reverted', async () => {
+    const t = await makeClient();
+    await t.call('hv_spec', { spec: SPEC });
+    verifyRailwayConnection();
+    mockObserved(null);
+    const plan = await t.call('hv_plan', { project: SPEC.project, env: 'staging' });
+    expect(plan.ok).toBe(true);
+    for (const command of ['npm run changed', 'npm start']) {
+      const changed = await t.call('hv_spec', {
+        project: SPEC.project, spec: { environments: { staging: { services: { web: { startCommand: command } } } } },
+      });
+      expect(changed.ok).toBe(true);
+    }
+    const applied = await t.call('hv_apply', { project: SPEC.project, planId: plan.data.planId });
+    expect(applied).toMatchObject({ ok: false, error: { message: expect.stringContaining('Re-run hv_plan') } });
+    await t.close();
+  });
+
   it('rejects hv_apply when the spec changed after planning', async () => {
     const t = await makeClient();
     await t.call('hv_spec', { spec: SPEC });
@@ -4942,6 +4996,11 @@ describe('hv_plan / hv_status / hv_apply', () => {
       requiresConfirm: true,
     }));
 
+    if (serviceScoped) {
+      const repeated = await t.call('hv_spec', { project: input.project, spec: { environments: { staging: { envVars: { NODE_ENV: 'staging' } } } } });
+      expect(repeated).toMatchObject({ ok: true, data: { revision: written.data.revision } });
+      expect(deleteEnvVars).not.toHaveBeenCalled();
+    }
     const apply = await t.call('hv_apply', {
       project: 'env-retirement-app',
       planId: plan.data.planId,
