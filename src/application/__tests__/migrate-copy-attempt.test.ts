@@ -16,6 +16,7 @@ import * as access from '../../domain/services/database-access.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../../domain/services/environment-maintenance.service.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { createCommandContext } from '../context.js';
+import { parseCliInvocation } from '../../interfaces/cli/parser.js';
 import * as launch from '../launch.js';
 import * as engine from '../infrastructure-engine.js';
 import * as transfer from '../migration-transfer-gcp.js';
@@ -446,6 +447,144 @@ describe.each(['database', 'files', 'both'] as const)('%s refresh attempts', (ki
     const transfersAfterRecovery = vi.mocked(transfer.runTransferJob).mock.calls.length;
     await expect(f.migrate()).resolves.toMatchObject({ status: 'migrated', dataCopiedAt: f.current().copiedAt });
     expect(transfer.runTransferJob).toHaveBeenCalledTimes(transfersAfterRecovery);
+  });
+});
+
+describe('data-only rehearsals', () => {
+  function rehearsal() {
+    const f = fixture('both');
+    f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: {
+      kind: 'opentofu', database: { instanceName: 'target-db' }, storage: ['files'],
+    } });
+    vi.spyOn(engine, 'planInfrastructureEngine').mockResolvedValue({
+      environmentName: 'target', planRunId: 'fixture', specRevision: 1, actions: [], confirmActions: [], warnings: [],
+    });
+    const command = commands.createCommandRegistry(f.ctx);
+    const run = (copyOnly: string, options = {}) => command.execute('hv_migrate', {
+      project: f.project.id, from: 'source', to: 'target', copyOnly, ...options,
+    });
+    const preview = async () => {
+      const result = await run('preview');
+      const data = result.ok ? result.data : undefined;
+      if (!data || typeof data !== 'object' || !('confirmCopyOnly' in data) || typeof data.confirmCopyOnly !== 'string') {
+        throw new Error('Missing data-only review');
+      }
+      expect(result).toMatchObject({ data: { status: 'needs_copy_approval', storage: ['files'],
+        message: expect.stringMatching(/replace.*without releasing/i) },
+        agentInstruction: { message: expect.stringContaining(`copyOnly="${data.confirmCopyOnly}"`) } });
+      return data.confirmCopyOnly;
+    };
+    return { ...f, run, preview };
+  }
+
+  it('reviews, verifies and records the copy without importing settings or releasing, including on replay', async () => {
+    const f = rehearsal();
+    const approval = await f.preview();
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+    const result = await f.run(approval);
+    expect(result).toMatchObject({ ok: true, data: { status: 'copied', target: 'target',
+      database: { tables: 1, rows: '1', match: true }, storage: [{ name: 'files', files: 2, bytes: 40, match: true }] } });
+    const completed = f.current();
+    expect(completed.copyAttempt?.status).toBe('complete');
+    expect(completed.release).toBeUndefined();
+    expect(await f.run(approval)).toMatchObject({ ok: false, error: { message: expect.stringMatching(/preview/) } });
+    expect(f.current()).toEqual(completed);
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(2);
+    const replacement = await f.preview();
+    expect(replacement).not.toBe(approval);
+    expect(await f.run(replacement)).toMatchObject({ ok: true, data: { status: 'copied' } });
+    expect(await f.run(replacement)).toMatchObject({ ok: false });
+    expect(f.current().copyAttempt?.id).not.toBe(completed.copyAttempt?.id);
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(4);
+    expect(f.ctx.repos.environments.findById(f.target.id)?.platformBindings.engine).not.toHaveProperty('importedSecrets');
+    expect(repoSource.repositorySourceArchive).not.toHaveBeenCalled();
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+  });
+
+  it('rejects other approvals and unsettled infrastructure before starting a transfer', async () => {
+    const f = rehearsal();
+    for (const options of [{ importSecrets: true }, { copyData: true }, { cutover: true }, { confirmRelease: 'abc' }, { verifyOnly: true }]) {
+      expect(await f.run('preview', options)).toMatchObject({ ok: false, error: { message: expect.stringMatching(/copyOnly/) } });
+    }
+    vi.mocked(engine.planInfrastructureEngine).mockResolvedValue({ blocked: ['Storage access unavailable'] });
+    expect(await f.run('preview')).toMatchObject({ ok: false, error: { message: 'Storage access unavailable' } });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+  });
+
+  it('requires an approved refresh after a mismatched file and never queues a release', async () => {
+    const f = rehearsal();
+    const mismatch = { ...successfulStorage, differences: 1 };
+    vi.mocked(transfer.runTransferJob).mockResolvedValueOnce(successfulDatabase).mockResolvedValueOnce(mismatch);
+    const approval = await f.preview();
+    expect(await f.run(approval)).toMatchObject({ ok: false, error: {
+      message: expect.stringMatching(/The copied files in files do not match the source.*partial.*copyOnly="preview"/),
+    } });
+    expect(f.current().copyAttempt?.status).toBe('incomplete');
+    expect(f.current().release).toBeUndefined();
+    expect(await f.run(approval)).toMatchObject({ ok: false, error: { message: expect.stringContaining('copyOnly="preview"') } });
+    expect(await f.preview()).not.toBe(approval);
+    expect(transfer.runTransferJob).toHaveBeenCalledTimes(2);
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+  });
+
+  it('rejects a destination database replacement after the preview', async () => {
+    const f = rehearsal();
+    const approval = await f.preview();
+    f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: {
+      kind: 'opentofu', database: { instanceName: 'other-db' }, storage: ['files'],
+    } });
+    expect(await f.run(approval)).toMatchObject({ ok: false, error: { message: expect.stringContaining('copyOnly="preview"') } });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+
+  it('does not certify a replacement database when a binding changes during the last transfer', async () => {
+    const f = rehearsal();
+    const approval = await f.preview();
+    vi.mocked(transfer.runTransferJob).mockResolvedValueOnce(successfulDatabase).mockImplementationOnce(async () => {
+      f.ctx.repos.environments.updatePlatformBindings(f.target.id, { engine: {
+        kind: 'opentofu', database: { instanceName: 'other-db' }, storage: ['files'], migration: f.current(),
+      } });
+      return successfulStorage;
+    });
+    expect(await f.run(approval)).toMatchObject({ ok: false });
+    expect(f.current().copyAttempt?.status).toBe('incomplete');
+    expect(f.current().copiedAt).toBeUndefined();
+  });
+
+  it('binds the CLI approval to the selected source bucket even when its logical name is unchanged', async () => {
+    const f = rehearsal();
+    const approval = await f.preview();
+    const cli = await parseCliInvocation(commands.createCommandRegistry(f.ctx),
+      ['migrate', '--from', 'source', '--to', 'target', '--copy-only', approval], async () => '');
+    expect(cli.command?.id).toBe('hv_migrate');
+    expect(cli.input).toEqual({ from: 'source', to: 'target', copyOnly: approval });
+    const source = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'source');
+    if (!source) throw new Error('Missing source fixture');
+    f.ctx.repos.environments.updatePlatformBindings(source.id, { storage: {
+      files: { provider: 's3', externalId: 'other-files', instanceScope: { accountId: 'fixture', region: 'us-east-1' } },
+    } });
+    expect(await f.run(approval)).toMatchObject({ ok: false, error: { message: expect.stringContaining('copyOnly="preview"') } });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+
+  it('keeps a pending release separate from a replacement preview', async () => {
+    const f = fixture('database');
+    const before = f.current();
+    vi.spyOn(engine, 'planInfrastructureEngine').mockResolvedValue({
+      environmentName: 'target', planRunId: 'fixture', specRevision: 1, actions: [], confirmActions: [], warnings: [],
+    });
+    expect(await f.migrate({ copyOnly: 'preview' })).toMatchObject({ status: 'needs_copy_approval' });
+    expect(f.current()).toEqual(before);
+    expect(launch.launchEnvironment).not.toHaveBeenCalled();
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
+  });
+
+  it('refuses the first copy while a fixed worker could write to the destination', async () => {
+    const f = rehearsal();
+    new SpecStore().merge(f.project, { environments: { target: { services: { worker: { workloadKind: 'worker', public: false } } } } });
+    expect(await f.run('preview')).toMatchObject({ ok: false, error: { message: expect.stringContaining('workerPaused') } });
+    expect(transfer.runTransferJob).not.toHaveBeenCalled();
   });
 });
 
