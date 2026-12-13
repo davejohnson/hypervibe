@@ -128,6 +128,9 @@ import {
 } from '../services/environment-maintenance.service.js';
 
 export interface PlanOptions {
+  /** An attached domain can have its own approved plan before unrelated service or CI planning. */
+  planAttachedDns?: (input: { spec: ProjectSpec; environmentName: string; specRevision: number; observed: ObservedState; actions: PlanAction[] })
+    => Promise<Pick<EnvironmentPlan, 'planRunId' | 'actions' | 'warnings'> | undefined>;
   /** Restrict the plan to one lifecycle stage. Omission preserves full-plan behavior. */
   scope?: 'full' | 'repository' | 'retained-cleanup' | 'secrets' | 'backups' | 'pause-autodeploy';
   /** Restrict the plan to these spec services (partial deploy); must be a subset of the spec. */
@@ -155,7 +158,7 @@ export interface EnvironmentPlan {
   webhookReadiness?: WebhookReadiness;
   emailSenderReadiness?: EmailSenderReadiness;
   planRunId: string;
-  scope: 'full' | 'repository' | 'secrets' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
+  scope: 'full' | 'dns-engine' | 'repository' | 'secrets' | 'retained-cleanup' | 'managed-ci-bindings' | 'hosting-bindings' | 'service-volumes' | 'database-bindings' | 'managed-ci-publication' | 'managed-ci-credentials' | 'api-policy' | 'pause-autodeploy';
   specRevision: number;
   specSource?: { kind: 'repo'; path: string } | { kind: 'local' };
   environmentName: string;
@@ -2311,6 +2314,23 @@ export class PlanService {
     if (databaseBindingStageActive && serviceFilter) {
       return { error: 'A service-filtered plan cannot skip database binding reconciliation. Run hv_plan without services to review the local scope repair.' };
     }
+    const domainRegistration = await planCloudflareDomainRegistration({ environmentSpec, environment });
+    // A confirmed, unchanged attachment has no dependency on workflow publication.
+    // Retargets, adoption, removal and any unresolved hosting decision stay in the full graph.
+    if (options?.planAttachedDns && scope === 'full' && !providerSafetyStageActive && !databaseBindingStageActive
+      && !domainRegistration.action && !domainRegistration.warnings.length
+      && environmentSpec.domain && environmentSpec.dns && !environmentSpec.domainTarget && observed && !observed.partial) {
+      const domain = diff.actions.find(action => action.resource.kind === 'domain'
+        && action.resource.provider === environmentSpec.hosting.provider && action.resource.name === environmentSpec.domain);
+      if (domain?.type === 'noop' && domain.verified && !domain.dependsOn?.length && !domain.metadata?.blockedReason
+        && !domain.metadata?.operation && observed.services.some(service =>
+          service.customDomainStatus?.[environmentSpec.domain!]?.providerVerified === true)) {
+        const dns = await options.planAttachedDns({ spec: specResult.spec, environmentName, specRevision: specResult.revision,
+          observed, actions: [domain] });
+        if (dns) return { ...dns, scope: 'dns-engine', specRevision: specResult.revision, environmentName,
+          verified: true, observed, unmanaged: [], inputRequired: [], blocked: [] };
+      }
+    }
     const blocked: EnvironmentPlan['blocked'] = maintenanceStageActive
       ? this.providerPreflight(maintenance.providers)
       : dataMigration.pending
@@ -2320,7 +2340,6 @@ export class PlanService {
           ...this.projectPreflight(projectForPlan, specResult.spec, environmentName),
         ];
     const sourceWarnings = await this.checkBranchDeploySource(projectForPlan, environmentSpec);
-    const domainRegistration = await planCloudflareDomainRegistration({ environmentSpec, environment });
 
     if (environmentSpec.domainRegistration?.register && domainRegistration.warnings.length
       && !blocked.some(entry => entry.provider === 'cloudflare')) {

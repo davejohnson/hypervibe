@@ -80,7 +80,13 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
   // Native observations may contain certificate proof. They stay private to this plan invocation.
   const { domainObservations, ...plan } = native;
   const routes = environmentDomains(env);
-  if (!routes.length || plan.actions.some(action => action.type !== 'noop')) return plan;
+  if (!routes.length) return plan;
+  // Separate DNS plans can precede data-only work. Never split the native OpenTofu plan,
+  // or infer a stable endpoint from a pending workload, network or certificate change.
+  const changes = plan.actions.filter(action => action.type !== 'noop');
+  if (changes.some(action => !['database', 'storage', 'cache'].includes(action.resource.kind)
+    || !action.verified || action.metadata?.blockedReason || action.type !== 'update')) return plan;
+  const independent = changes.length > 0;
   const cloud = env.hosting.provider;
   if (cloud !== 'aws' && cloud !== 'azure') return plan;
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
@@ -92,8 +98,9 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
   let suggestedBlocked: string[] | undefined;
   for (const { domain, service } of routes) {
     const observation = domainObservations?.[domain] ?? await observe(ctx, params, domain);
-    if ('blocked' in observation) return { blocked: [observation.blocked] };
+    if ('blocked' in observation) return independent ? plan : { blocked: [observation.blocked] };
     const traffic = observation.records.some(record => record.purpose === 'traffic' && record.name === domain);
+    if (independent && (!traffic || !observation.serving || observation.needsCertificateIssuance)) return plan;
     let dnsReady = true;
     if (observation.records.length) {
       const prepared = await prepareDnsEnginePlan({ ctx, project: params.project, environment, environmentSpec: routeEnvironment(env, domain),
@@ -104,6 +111,7 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
         }),
         ...(!traffic && { retainExistingTypes: ['A', 'AAAA', 'CNAME'] }) });
       if (prepared.blocked) {
+        if (independent) return plan;
         if (prepared.suggestedDns) {
           suggested.push({ hostname: domain, dns: prepared.suggestedDns });
           suggestedBlocked ??= prepared.blocked;
@@ -114,13 +122,15 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
       }
       if (!prepared.ready) {
         dnsReady = false;
-        pending.push({ prepared, source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach', fingerprint: sourceDigest(observation) } });
+        pending.push({ prepared, source: { kind: 'cloud-domain', provider: cloud, domain, operation: 'attach',
+          ...(independent && { requireServing: true }), fingerprint: sourceDigest(observation) } });
       }
     }
     if (!dnsReady) {
       customDomains.push({ name: domain, status: 'pending' });
       continue;
     }
+    if (independent) continue;
     const ready = traffic && observation.serving && !!service && await domainHttpsReady(domain, env.services[service]!.healthCheckPath ?? '/', observation.responseHeader);
     customDomains.push({ name: domain, status: ready ? 'serving' : 'pending' });
   }
@@ -138,7 +148,7 @@ export async function planCloudDomain(ctx: CommandContext, params: EnginePlanPar
       : persistDnsPlanBatch(ctx, { ...params, environment, entries: pending });
     return withDomainReadiness(stage, customDomains, primary);
   }
-  return withDomainReadiness(plan, customDomains, primary);
+  return independent ? plan : withDomainReadiness(plan, customDomains, primary);
 }
 
 /** Validate live DNS requirements inside the approved apply attempt before any provider write. */
@@ -158,7 +168,7 @@ export async function verifyCloudDomainDns(ctx: CommandContext, params: EnginePl
   if (source.operation !== 'attach' || !route?.dns || !isDeepStrictEqual(dnsZoneIdentity(route.dns), descriptor.zone)) return changed;
   const current = await observe(ctx, params, domain);
   if ('blocked' in current) return current.blocked;
-  if (sourceDigest(current) !== source.fingerprint) return changed;
+  if (sourceDigest(current) !== source.fingerprint || source.requireServing && (!current.serving || current.needsCertificateIssuance)) return changed;
   const traffic = current.records.find(r => r.purpose === 'traffic' && r.name === domain);
   if (cloud === 'azure' && current.needsCertificateIssuance && traffic) {
     const cname = traffic.type === 'CNAME' && traffic.values[0];

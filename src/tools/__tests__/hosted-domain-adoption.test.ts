@@ -10,6 +10,7 @@ import { parseEnginePlan, translateEnginePlan } from '../../adapters/engine/open
 import type { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import { createCommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
+import * as dnsEngine from '../../application/dns-engine.js';
 import { readDnsOwnedRecords } from '../../application/dns-engine.js';
 import { migrationCutoverReadiness } from '../../application/migration-cutover-readiness.js';
 import * as engines from '../../application/engine-shared.js';
@@ -107,6 +108,43 @@ async function fixture() {
   const current = () => ctx.repos.environments.findById(environment.id)!;
   return { ctx, project, commands, current, observed, adapter, records, plan, apply, enginePlan, engineApply, state, action: (next: string) => { action = next; } };
 }
+
+it.each(['update', 'blocked', 'unchanged', 'changed claim'] as const)(
+  'plans an attached hostname independently of managed CI (%s)', async scenario => {
+    const f = await fixture();
+    const name = f.project.name;
+    const claim = (await f.plan()).data as { planId: string; confirmActions: string[] };
+    expect(await f.apply(claim.planId, claim.confirmActions)).toMatchObject({ ok: true, data: { applied: true } });
+    const result = await f.commands.execute('hv_spec', { project: name, spec: { environments: {
+      staging: { dns: { ...dns, ttl: 600, policy: { proxy: 'off' }, adoptRecords: [] } },
+    } } });
+    expect(result.ok, JSON.stringify(result.error)).toBe(true);
+    const status = f.observed.services[0]!.customDomainStatus![hostname]!;
+    status.dnsConfigured = true;
+    if (scenario === 'changed claim') status.providerDomainId = 'another-claim';
+    const publish = vi.spyOn(managedCi, 'planManagedCiDeploy').mockResolvedValue({ warnings: [], actions: [{
+      id: 'ci:publish', type: 'update', resource: { kind: 'service', provider: 'github', name: 'publish' },
+      verified: true, reason: 'Publish reviewed workflow', metadata: { workflowPublicationRequired: true },
+    }] });
+    const prepare = vi.spyOn(dnsEngine, 'prepareDnsEnginePlan').mockResolvedValue(scenario === 'update'
+      ? { ready: false, descriptor: { owner: 'hosting-domain' } as never, actions: [{ id: 'dns:record', type: 'update',
+          verified: true, resource: { kind: 'domain', provider: 'dns-cloudflare', name: hostname }, reason: 'Update DNS', requiresConfirm: true }] }
+      : { ready: scenario === 'unchanged', actions: [], ...(scenario === 'blocked' && { blocked: ['Zone unavailable'] }) });
+    const plan = await f.commands.execute('hv_plan', { project: name, env: 'staging' });
+    expect(plan.ok, JSON.stringify(plan.error)).toBe(true);
+    if (scenario === 'update') {
+      expect(plan.data).toMatchObject({ scope: 'dns-engine', actions: [{ id: 'dns:record' }], confirmActions: ['dns:record'] });
+      expect(publish).not.toHaveBeenCalled();
+      expect(prepare.mock.calls[0]![0].records[0]!.ttl).toBe(600);
+      const saved = f.ctx.repos.runs.findById((plan.data as { planId: string }).planId)!;
+      expect(saved.plan).toMatchObject({ scope: 'dns-engine', actions: [{ id: 'dns:record' }],
+        dns: { source: { providerDomainId: 'source-claim', serviceId: 'source-web' } } });
+    } else {
+      expect(plan.data).toMatchObject({ scope: 'managed-ci-publication', actions: [{ id: 'ci:publish' }] });
+      expect(prepare).toHaveBeenCalledTimes(scenario === 'changed claim' ? 0 : 1);
+    }
+    expect(f.engineApply).not.toHaveBeenCalled();
+  });
 
 it('imports a paused source’s verified CNAME while its Worker keeps forwarding to the existing destination', async () => {
   const f = await fixture();
