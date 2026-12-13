@@ -18,7 +18,7 @@ public struct ProjectActivity: Equatable, Sendable {
             guard let name = run.environment, environments.contains(name),
                   let date = run.completedAt ?? run.startedAt else { continue }
             events.append(Event(id: "deploy-\(run.id)", date: date,
-                title: run.status == .succeeded ? "\(name) deployed" : "\(name) deployment · \(run.status.rawValue)",
+                title: "\(name) deploy run \(run.status.rawValue)",
                 url: nil, status: run.status))
         }
         events.sort { $0.date == $1.date ? $0.id < $1.id : $0.date > $1.date }

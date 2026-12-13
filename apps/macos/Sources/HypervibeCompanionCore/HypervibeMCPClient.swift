@@ -201,28 +201,16 @@ public actor HypervibeMCPClient {
             }
 
             // Ancillary reads must never discard a completed service check.
-            var activity = ProjectActivity()
             let names = Set(environments.map(\.name))
-            if topology.hasGitHub {
-                do {
-                    let data = try await self.call(client: client, tool: "hv_ci_status",
-                        arguments: ["project": .string(topology.projectName), "include": ["activity"]])
-                    activity = try HypervibeResponseMapper.decodeActivity(data, environments: names)
-                } catch {
-                    try Task.checkCancellation()
-                    activity.unavailable.append("GitHub activity")
-                }
-            }
-            var runs: [RecentRunSummary] = []
+            let runs: [RecentRunSummary]?
             do {
                 let data = try await self.call(client: client, tool: "hv_runs",
                     arguments: ["action": "list", "project": .string(topology.projectName), "limit": 10])
                 runs = try HypervibeResponseMapper.decodeRuns(data)
             } catch {
                 try Task.checkCancellation()
-                activity.unavailable.append("Local activity")
+                runs = nil
             }
-            activity.includeDeployments(runs, environments: names)
             let connections: [ConnectionNeed]?
             do {
                 let data = try await self.call(client: client, tool: "hv_connections",
@@ -232,13 +220,26 @@ public actor HypervibeMCPClient {
                 try Task.checkCancellation()
                 connections = nil
             }
+            var activity = ProjectActivity()
+            if topology.hasGitHub {
+                do {
+                    let data = try await self.call(client: client, tool: "hv_ci_status",
+                        arguments: ["project": .string(topology.projectName), "include": ["activity"]], timeout: .seconds(5))
+                    activity = try HypervibeResponseMapper.decodeActivity(data, environments: names)
+                } catch {
+                    try Task.checkCancellation()
+                    activity.unavailable.append("GitHub activity")
+                }
+            }
+            if runs == nil { activity.unavailable.append("Local activity") }
+            activity.includeDeployments(runs ?? [], environments: names)
             return CompanionRefresh(
                 snapshot: ProjectSnapshot(
                     projectID: project.id,
                     projectName: topology.projectName,
                     generatedAt: attemptedAt,
                     environments: environments,
-                    recentRuns: runs,
+                    recentRuns: runs ?? [],
                     github: topology.github
                 ),
                 connections: connections ?? [],
@@ -739,13 +740,14 @@ public actor HypervibeMCPClient {
     private func call(
         client: Client,
         tool: String,
-        arguments: [String: Value]?
+        arguments: [String: Value]?,
+        timeout: Duration? = nil
     ) async throws -> Data {
         let request = CallTool.request(
             .init(name: tool, arguments: arguments)
         )
         let result = try await withTimeout(
-            after: toolTimeout,
+            after: min(timeout ?? toolTimeout, toolTimeout),
             operationDescription: "waiting for \(tool)"
         ) {
             let context = try await client.send(request)

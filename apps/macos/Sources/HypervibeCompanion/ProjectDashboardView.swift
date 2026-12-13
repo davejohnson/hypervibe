@@ -90,7 +90,7 @@ struct ProjectDashboardView: View {
                 if expanded {
                     let summary = EnvironmentSummary.evaluate(environment, projectName: snapshot.projectName)
                     if refreshError == nil {
-                        summaryCard(summary, environment: environment, runs: snapshot.recentRuns)
+                        summaryCard(summary, environment: environment)
                         resourcesCard(environment)
                     }
                 }
@@ -147,10 +147,8 @@ struct ProjectDashboardView: View {
 
     private func summaryCard(
         _ summary: EnvironmentSummary,
-        environment: EnvironmentSnapshot,
-        runs: [RecentRunSummary]
+        environment: EnvironmentSnapshot
     ) -> some View {
-        let facts = heroFacts(environment, runs: runs)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 11) {
                 Image(systemName: summary.level.systemImage)
@@ -168,8 +166,9 @@ struct ProjectDashboardView: View {
                             .lineLimit(1)
                             .textSelection(.enabled)
                     }
-                    if !facts.isEmpty {
-                        Text(facts.joined(separator: "  ·  "))
+                    if environment.observation?.health != .stale,
+                       let check = environment.publicEndpointHealth?.first(where: \.ok) {
+                        Text("\(check.service) answered in \(check.latencyMs) ms")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -216,24 +215,6 @@ struct ProjectDashboardView: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .companionCardSurface(cornerRadius: 12)
-    }
-
-    /// Small true things worth a glance: how fast it answered, when it last shipped.
-    private func heroFacts(_ environment: EnvironmentSnapshot, runs: [RecentRunSummary]) -> [String] {
-        var facts: [String] = []
-        // A cached answer from an earlier launch is not how fast it is now.
-        if environment.observation?.health != .stale,
-            let check = environment.publicEndpointHealth?.first(where: \.ok) {
-            facts.append("Answered in \(check.latencyMs) ms")
-        }
-        let deploy = runs.first {
-            $0.environment == environment.name && $0.status == .succeeded
-                && $0.type.localizedCaseInsensitiveContains("deploy")
-        }
-        if let when = deploy?.completedAt ?? deploy?.startedAt {
-            facts.append("Deployed \(when.formatted(.relative(presentation: .named)))")
-        }
-        return facts
     }
 
     /// Limits on what was checked. Shown only when they apply, so the headline

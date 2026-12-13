@@ -16,7 +16,7 @@ struct CloudAccountsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("Sign-ins on this Mac")
+                Text("Default cloud accounts")
                     .font(.title3.weight(.semibold))
                 Spacer()
                 if case .checking = state {

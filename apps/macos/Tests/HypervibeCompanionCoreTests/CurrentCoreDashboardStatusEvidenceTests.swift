@@ -74,6 +74,33 @@ struct CurrentCoreDashboardStatusEvidenceTests {
     }
 
     @Test
+    func missingWorkerAndFailedWorkerEachRaiseOneIssue() throws {
+        let observation = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[
+          {"service":"mail","mode":"always-on","deployment":"failed","activity":"unknown"},
+          {"service":"queue","mode":"always-on","deployment":"failed","activity":"failed"}],
+          "workloads":[
+          {"service":"mail","kind":"worker","deployment":"failed","activity":"unknown","presence":"absent"},
+          {"service":"queue","kind":"worker","deployment":"failed","activity":"failed","presence":"present"}]}}
+        """#)
+        let issues = status(observation).issues
+        #expect(issues.filter { $0.title.contains("mail") }.count == 1)
+        #expect(issues.filter { $0.title.contains("queue") }.count == 1)
+    }
+
+    @Test
+    func failedReadDoesNotReplayAnOldServiceFailure() throws {
+        let previous = try decode(#"""
+        {"ok":true,"data":{"verified":true,"inSync":true,"services":[
+          {"name":"web","status":"failed","url":"https://web.example.com","customDomains":[]}]}}
+        """#)
+        #expect(status(previous).level == .down)
+        let failed = HypervibeResponseMapper.failedObservation(attemptedAt: Date(), previous: previous)
+        #expect(status(failed).level == .attention)
+        #expect(failed.service(named: "web") == nil)
+    }
+
+    @Test
     func idleWebAndDisabledAlarmsAreNotFailures() throws {
         let observation = try decode(#"""
         {"ok":true,"data":{"engine":"opentofu","workers":[],

@@ -227,6 +227,18 @@ struct CurrentCoreStatusContractTests {
     }
 
     @Test
+    func historicalEnvironmentCannotSupplyACurrentDeployment() throws {
+        let answer = Data(#"""
+        {"ok":true,"data":{"runs":[
+          {"id":"old","environment":"live","historicalEnvironment":true,"status":"succeeded","type":"deploy"},
+          {"id":"new","environment":"live","environmentKey":"production","status":"running","type":"deploy"}
+        ]}}
+        """#.utf8)
+        let current = try HypervibeResponseMapper.decodeRuns(answer)
+        #expect(current.map(\.id) == ["new"])
+    }
+
+    @Test
     func recentActivityMatchesOnlyPushCommitsAndEnabledEnvironments() throws {
         let answer = try refreshFixture("activity")
         var activity = try HypervibeResponseMapper.decodeActivity(answer, environments: ["production"])
@@ -235,7 +247,7 @@ struct CurrentCoreStatusContractTests {
             RecentRunSummary(id: $0, environment: $0, type: "deploy", status: .succeeded, startedAt: nil, completedAt: date)
         }, environments: ["production"])
         #expect(activity.events.map(\.title) == [
-            "production release failed", "production release succeeded · PR #12", "production deployed",
+            "production release failed", "production release succeeded · PR #12", "production deploy run succeeded",
             "PR #12 merged by automation-bot", "PR #9 merged"
         ])
         #expect(activity.events.first?.url?.absoluteString == "https://github.com/example/companion-refresh/actions/runs/59")

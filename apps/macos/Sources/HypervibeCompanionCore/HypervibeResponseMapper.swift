@@ -189,7 +189,6 @@ enum HypervibeResponseMapper {
             blockedProviders: previous?.blockedProviders ?? [],
             latestAttemptAt: attemptedAt,
             latestSuccessfulAt: previous?.latestSuccessfulAt,
-            services: previous?.services,
             driftedResources: previous?.driftedResources,
             engine: previous?.engine,
             workers: previous?.workers,
@@ -226,7 +225,7 @@ enum HypervibeResponseMapper {
             throw HypervibeClientError.malformedResponse("hv_runs returned no data.")
         }
 
-        return payload.runs.map { run in
+        return payload.runs.filter { $0.historicalEnvironment != true }.map { run in
             RecentRunSummary(
                 id: run.id,
                 environment: run.environment,
@@ -925,7 +924,9 @@ private struct CloudChecks: Decodable {
 
     var alerts: [String] {
         var messages: [String] = []
-        for row in workloads ?? [] where row.kind != "worker" {
+        for row in workloads ?? [] {
+            // Running worker failures already have their own wake-up and activity details.
+            if row.kind == "worker" && row.activity == "failed" { continue }
             if row.deployment == "failed" { messages.append("\(row.service) deployment failed") }
             else if row.activity == "failed" { messages.append("\(row.service) failed") }
         }
@@ -1106,6 +1107,7 @@ private struct RunsToolData: Decodable {
     struct Run: Decodable {
         let id: String
         let environment: String?
+        let historicalEnvironment: Bool?
         let type: String
         let status: String
         let startedAt: String?

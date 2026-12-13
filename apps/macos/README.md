@@ -26,7 +26,7 @@ The current v0 slice contains:
 - a Health row per enabled environment, with the primary app first. Expand it
   for service details, alerts, deployment options and copyable chat prompts.
   Public checks can work even when the cloud cannot compare settings.
-- how fast the app last answered and when it was last deployed, a live state
+- how fast the app last answered and when deployments ran, a live state
   beside each service, and sections whose whole title row opens them;
 - a plain "update Hypervibe" message when the app's bundled server is older
   than the Hypervibe data on the Mac, instead of an exit code;
