@@ -5,6 +5,7 @@ import { engineBucketName } from '../domain/services/resource-names.js';
 import { unavailableMetrics, type EnvironmentMetricsReport } from '../domain/services/runtime-metrics.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { azureWorkloadSize } from '../domain/services/scaling-availability.service.js';
 import type { CommandContext } from './context.js';
 import type { SpendContext } from './environment-spend.js';
 import { cloudEngineFor } from './cloud-engines.js';
@@ -128,16 +129,13 @@ export async function azureMetrics({ project, environment, spec }: SpendContext)
     const resourceId = rawId?.startsWith('/subscriptions/')
       ? rawId
       : `${group}/providers/Microsoft.App/${collection}/${rawId ?? azureResourceName(layout.prefix, logicalName, legacy)}`;
-    const memoryGi = svc.memory
-      ? parseInt(svc.memory, 10) / (svc.memory.endsWith('Mi') ? 1024 : 1)
-      : undefined;
-    const cpuCores = svc.cpu ? Number(svc.cpu) : memoryGi === undefined ? 0.25 : memoryGi / 2;
+    const { cpu, memory } = azureWorkloadSize(svc);
     return {
       logicalName,
       kind,
       resourceId,
-      cpuCores,
-      memoryGi: memoryGi ?? cpuCores * 2,
+      cpuCores: cpu,
+      memoryGi: memory,
     };
   });
 
