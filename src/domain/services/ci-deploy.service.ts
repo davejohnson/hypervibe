@@ -454,7 +454,7 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
     if (!params.environmentSpec.ios?.release?.serverEnvironment || !(error instanceof Error)) throw error;
     return { ok: false, reason: 'bindings-incomplete', error: error.message };
   }
-  const { targets, migration } = resolved;
+  const { targets } = resolved;
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
     return {
@@ -463,6 +463,7 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
       error: `No GitHub Actions deploy target found for environment "${params.environmentName}".`,
     };
   }
+  const migration = resolved.migrationFor(target);
   const missingBindings = missingManagedCiReleaseBindings(target);
   if (missingBindings.length > 0) {
     return {

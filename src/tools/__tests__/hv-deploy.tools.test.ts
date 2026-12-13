@@ -128,11 +128,11 @@ function seedManagedCiRollbackProject(name: string, branch = 'main', environment
   seedVerifiedConnection('github');
   const resolved = resolveBranchDeployTargets(project);
   const target = resolved.targets.find((candidate) => candidate.environmentName === environmentName)!;
-  const workflow = buildBranchDeployWorkflow('railway', target, resolved.migration);
+  const workflow = buildBranchDeployWorkflow('railway', target, resolved.migrationFor(target));
   const inputHash = githubActionsWorkflowInputHash({
     provider: 'railway',
     target,
-    migration: resolved.migration,
+    migration: resolved.migrationFor(target),
   });
   const workflowRefSha = 'f'.repeat(40);
   const getRef = vi.spyOn(GitHubAdapter.prototype, 'getRef').mockResolvedValue({
@@ -1500,7 +1500,8 @@ describe('hv_rollback', () => {
       release: { services: ['web'], build: { workingDirectory: 'ios', command: 'make ipa', ipaPath: 'build/Demo.ipa' },
         signing: { provider: 'match' }, testflight: { groups: ['beta'] } },
     } } } });
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
+    const migration = migrationFor(targets[0]!);
     const ios = store.get(project)!.spec.environments.production!.ios!;
     const workflow = buildBranchDeployWorkflow('railway', targets[0]!, migration, ios);
     const files = [{ path: workflow.path, content: workflow.content }, ...workflow.companionFiles!];

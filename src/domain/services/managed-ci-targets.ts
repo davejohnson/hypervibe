@@ -236,13 +236,19 @@ function resolveCloudRunIosRelease(project: Project, spec: ProjectSpec, source: 
 export function resolveReviewedBranchDeployTargets(project: Project, spec: ProjectSpec, installedPromotion?: { target: string; source: string }, mobileEnvironment?: string): {
   targets: BranchDeployTarget[];
   desiredBranches: Record<string, string | undefined>;
-  migration: { includeStep: boolean; command?: string; note?: string };
+  migrationFor: (target: BranchDeployTarget) => { includeStep: boolean; command?: string };
   skippedEnvironments: string[];
 } {
   const targetsByEnvironment = new Map<string, BranchDeployTarget>();
   const skippedEnvironments: string[] = [];
   const desiredBranches: Record<string, string | undefined> = {};
-  let migration: { includeStep: boolean; command?: string; note?: string } = { includeStep: false };
+  // The release job reads DATABASE_URL from this target's GitHub environment.
+  const migrationFor = (target: BranchDeployTarget) => {
+    const migration = spec.environments[target.environmentName]!.migrations;
+    return migration?.mode === 'tool' && migration.runInDeploy !== false && migration.command
+      ? { includeStep: true, command: migration.command }
+      : { includeStep: false };
+  };
   const runtime = spec.runtime;
 
   for (const [environmentName, environment] of Object.entries(spec.environments)) {
@@ -360,20 +366,6 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
       resources: bindings.releaseResources,
     });
     targetsByEnvironment.set(environmentName, target);
-
-    if (
-      !migration.includeStep
-      && environment.migrations?.mode === 'tool'
-      && environment.migrations.runInDeploy !== false
-      && environment.migrations.command
-    ) {
-      migration = { includeStep: true, command: environment.migrations.command };
-    } else if (!migration.note && environment.migrations?.mode === 'releaseCommand') {
-      migration = {
-        includeStep: false,
-        note: 'Project uses provider-owned release-command migrations; the hosting deploy runs them before rollout.',
-      };
-    }
   }
 
   for (const target of targetsByEnvironment.values()) {
@@ -389,5 +381,5 @@ export function resolveReviewedBranchDeployTargets(project: Project, spec: Proje
     order.indexOf(left.kind) - order.indexOf(right.kind)
     || left.environmentName.localeCompare(right.environmentName)
   ));
-  return { targets, desiredBranches, migration, skippedEnvironments };
+  return { targets, desiredBranches, migrationFor, skippedEnvironments };
 }

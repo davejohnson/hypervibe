@@ -152,12 +152,7 @@ export function githubActionsServerProgramFingerprint(params: {
   });
 }
 
-export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }, mobileEnvironment?: string): {
-  targets: BranchDeployTarget[];
-  desiredBranches: Record<string, string | undefined>;
-  migration: { includeStep: boolean; command?: string; note?: string };
-  skippedEnvironments: string[];
-} {
+export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }, mobileEnvironment?: string): ReturnType<typeof resolveReviewedBranchDeployTargets> {
   const specRow = projectSpecRepo.findLatest(project.id);
   const parsedSpec = specRow ? projectSpecSchema.safeParse(stripRetiredSpecFields(specRow.document).document) : null;
   if (parsedSpec?.success) {
@@ -180,7 +175,7 @@ export function resolveBranchDeployTargets(project: Project, installedPromotion?
       target.programFingerprint = githubActionsServerProgramFingerprint({
         provider: environment.hosting.provider,
         target,
-        migration: resolved.migration,
+        migration: resolved.migrationFor(target),
       });
       resolving.delete(target.environmentName);
       return target.programFingerprint;

@@ -2322,8 +2322,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
     environmentName: string,
     syncedEnvironmentSecretHashes: Record<string, string> = {}
   ) {
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === environmentName)!;
+    const migration = migrationFor(target);
     const workflow = buildBranchDeployWorkflow('railway', target, migration);
     const files = workflowFiles(workflow);
     const environment = new EnvironmentRepository().findByProjectAndName(project.id, environmentName)!;
@@ -3527,8 +3528,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
     const plan = await t.call('hv_plan', { project: project.name, env: 'production' });
     expect(plan.ok).toBe(true);
     expect(plan.data.scope).toBe('managed-ci-publication');
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
+    const migration = migrationFor(target);
     const acceptedFiles = workflowFiles(buildBranchDeployWorkflow('railway', target, migration));
     const acceptedByPath = new Map(acceptedFiles.map((file) => [file.path, file.content]));
     getFileContent.mockImplementation(async (_owner, _repo, filePath) => acceptedByPath.get(filePath) ?? null);
@@ -4298,8 +4300,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
         services: { web: { serviceId: 'svc-web' } },
       },
     });
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
+    const migration = migrationFor(target);
     const workflow = buildBranchDeployWorkflow('railway', target, migration);
     const environment = envRepo.findByProjectAndName(project.id, 'production')!;
     envRepo.updatePlatformBindings(environment.id, {
@@ -4414,8 +4417,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
         services: { web: { serviceId: 'svc-web' } },
       },
     });
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
+    const migration = migrationFor(target);
     const workflow = buildBranchDeployWorkflow('railway', target, migration);
     const environment = envRepo.findByProjectAndName(project.id, 'production')!;
     envRepo.updatePlatformBindings(environment.id, {
@@ -4503,8 +4507,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
         services: { web: { serviceId: 'svc-web' } },
       },
     });
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((candidate) => candidate.environmentName === 'production')!;
+    const migration = migrationFor(target);
     const workflow = buildBranchDeployWorkflow('railway', target, migration);
     const environment = envRepo.findByProjectAndName(project.id, 'production')!;
     envRepo.updatePlatformBindings(environment.id, {
@@ -4675,8 +4680,9 @@ describe('hv_plan / hv_status / hv_apply', () => {
         },
       },
     });
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const stagingTarget = targets.find((candidate) => candidate.environmentName === 'staging')!;
+    const migration = migrationFor(stagingTarget);
     const stagingWorkflow = buildBranchDeployWorkflow('railway', stagingTarget, migration);
     const stagingEnv = envRepo.findByProjectAndName(project.id, 'staging')!;
     envRepo.updatePlatformBindings(stagingEnv.id, {
