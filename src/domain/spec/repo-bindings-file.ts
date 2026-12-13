@@ -570,30 +570,34 @@ export function environmentBindingsUnchanged(root: string, project: string, envi
   } catch { return false; }
 }
 
-/**
- * The HEAD commit when the working file is exactly what HEAD holds. A local write that leaves the file like that
- * published nothing new, so this device still agrees with HEAD and has nothing waiting to appear in Git.
- */
-export function unchangedBindingExport(file: string): string | null {
-  try {
-    const raw = readExistingBindingsFile(file);
-    return raw === null ? null : bindingSourceCommit({ path: file, document: parseDocument(parseBindingsJson(raw, file), file) });
-  } catch { return null; }
+// The database write and the later file export can be interrupted. Until the
+// checkout is verified, its history cannot prove publication of a new identity.
+export function unverifiedBindingExport(source: string): string {
+  return 'export:pending:' + source.replace(/^export:(pending:)?/, '');
 }
 
-/** A local provider write must appear in Git after this checkout before another device can replace it. */
-export function pendingBindingExport(file: string): string | null {
+/** A stale checkout cannot move the start of a pending export's history backwards. */
+export function pendingBindingExport(file: string, prior: string | null): string | null {
+  if (prior && !prior.startsWith('export:pending:')) return prior;
   const root = path.dirname(path.dirname(file));
   try {
     const base = bindingGit(root, ['rev-parse', '--verify', 'HEAD']);
+    if (prior) {
+      const previous = prior.slice('export:pending:'.length);
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(previous)) return prior;
+      if (previous === base) return `export:${base}`;
+      const common = bindingGit(root, ['merge-base', previous, base]);
+      if (common === base) return `export:${previous}`;
+      if (common !== previous) return prior;
+    }
     return `export:${base}`;
-  } catch { return null; }
+  } catch { return prior; }
 }
 
 export function bindingSourceAdvances(
   file: BindingExport, previous: string, published: string, environment: string, recorded: Record<string, unknown>,
 ): boolean {
-  if (previous === published) return false;
+  if (previous === published || previous.startsWith('export:pending:')) return false;
   try {
     const root = path.dirname(path.dirname(file.path));
     const pending = /^export:([0-9a-f]{40,64})$/.exec(previous);

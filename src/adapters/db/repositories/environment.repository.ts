@@ -6,7 +6,7 @@ import { projectStateBindingSchema } from '../../../domain/spec/project-engine-s
 import { platformBindingsColumnSchema } from '../column.schemas.js';
 import type { Environment, CreateEnvironmentInput } from '../../../domain/entities/environment.entity.js';
 import { ProjectRepository } from './project.repository.js';
-import { pendingBindingExport, unchangedBindingExport, writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindings-file.js';
+import { keepTaskRevisions, pendingBindingExport, publicPlatformBindings, unverifiedBindingExport, writeRepoBindingsForEnvironment } from '../../../domain/spec/repo-bindings-file.js';
 import { ComponentRepository } from './component.repository.js';
 
 export class EnvironmentRepository {
@@ -23,11 +23,10 @@ export class EnvironmentRepository {
 
   /** Database-only CAS. Call syncRepoBindingsForId only after the transaction commits. */
   replacePlatformBindingsIfUnchanged(expected: Environment, bindings: Record<string, unknown>): boolean {
-    const row = getDb().prepare('SELECT platform_bindings FROM environments WHERE id = ?').get(expected.id) as {platform_bindings:string} | undefined;
-    if (!row || !isDeepStrictEqual(parseJsonColumn(platformBindingsColumnSchema, row.platform_bindings,
-      `environments.platform_bindings (${expected.id})`), expected.platformBindings)) return false;
-    return getDb().prepare('UPDATE environments SET platform_bindings = ?, updated_at = ? WHERE id = ? AND platform_bindings = ?')
-      .run(JSON.stringify(bindings), new Date().toISOString(), expected.id, row.platform_bindings).changes === 1;
+    return this.writeEnvironment(expected.id, current =>
+      current.name === expected.name && current.projectId === expected.projectId
+      && isDeepStrictEqual(current.platformBindings, expected.platformBindings) ? { platformBindings: bindings } : null
+    ) !== null;
   }
   create(input: CreateEnvironmentInput): Environment {
     const db = getDb();
@@ -71,43 +70,38 @@ export class EnvironmentRepository {
     return row ? this.mapRow(row) : null;
   }
 
-  update(id: string, updates: Partial<CreateEnvironmentInput>): Environment | null {
+  private writeEnvironment(id: string, change: (current: Environment) => Partial<CreateEnvironmentInput> | null): Environment | null {
     const db = getDb();
-    const existing = this.findById(id);
-    if (!existing) return null;
+    return db.transaction(() => {
+      const current = this.findById(id);
+      if (!current) return null;
+      const updates = change(current);
+      if (!updates) return null;
+      const source = this.bindingSource(id);
+      db.prepare('UPDATE environments SET name = ?, platform_bindings = ?, updated_at = ? WHERE id = ?')
+        .run(updates.name ?? current.name, JSON.stringify(updates.platformBindings ?? current.platformBindings), new Date().toISOString(), id);
+      const updated = this.findById(id);
+      // SQLite invalidates the source on any binding change. Keep the exact prior
+      // evidence (including an unpublished export) when only private facts changed.
+      if (source && updated && current.name !== updated.name) {
+        db.prepare('DELETE FROM environment_binding_sources WHERE environment_id = ?').run(id);
+      } else if (source && updated && !this.bindingSource(id)) {
+        const before = publicPlatformBindings(current);
+        const same = isDeepStrictEqual(before, keepTaskRevisions(before, publicPlatformBindings(updated)));
+        this.rememberBindingSource(id, same ? source : unverifiedBindingExport(source));
+      }
+      return updated;
+    }).immediate();
+  }
 
-    const now = new Date().toISOString();
-    db.prepare(`
-      UPDATE environments
-      SET name = ?, platform_bindings = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      updates.name ?? existing.name,
-      JSON.stringify(updates.platformBindings ?? existing.platformBindings),
-      now,
-      id
-    );
-
-    const updated = this.findById(id);
+  update(id: string, updates: Partial<CreateEnvironmentInput>): Environment | null {
+    const updated = this.writeEnvironment(id, () => updates);
     if (updated) this.syncRepoBindings(updated);
     return updated;
   }
 
   updatePlatformBindings(id: string, bindings: Record<string, unknown>): Environment | null {
-    const db = getDb();
-    const existing = this.findById(id);
-    if (!existing) return null;
-
-    const now = new Date().toISOString();
-    const merged = { ...existing.platformBindings, ...bindings };
-
-    db.prepare(`
-      UPDATE environments
-      SET platform_bindings = ?, updated_at = ?
-      WHERE id = ?
-    `).run(JSON.stringify(merged), now, id);
-
-    const updated = this.findById(id);
+    const updated = this.writeEnvironment(id, current => ({ platformBindings: { ...current.platformBindings, ...bindings } }));
     if (updated) this.syncRepoBindings(updated);
     return updated;
   }
@@ -145,11 +139,12 @@ export class EnvironmentRepository {
       // the SQLite mutation has already retained the exact identity for retry.
       const file = writeRepoBindingsForEnvironment(project, environment, undefined,
         () => new ComponentRepository().findByEnvironmentId(environment.id));
-      if (file && !this.bindingSource(environment.id)) {
-        const receipt = unchangedBindingExport(file) ?? pendingBindingExport(file);
-        if (receipt) getDb().transaction(() => {
-          if (!this.bindingSource(environment.id) && isDeepStrictEqual(this.findById(environment.id)?.platformBindings, environment.platformBindings))
-            this.rememberBindingSource(environment.id, receipt);
+      if (file) {
+        const prior = this.bindingSource(environment.id);
+        const receipt = pendingBindingExport(file, prior);
+        if (receipt && receipt !== prior) getDb().transaction(() => {
+          if (this.bindingSource(environment.id) !== prior || !isDeepStrictEqual(this.findById(environment.id), environment)) return;
+          this.rememberBindingSource(environment.id, receipt);
         }).immediate();
       }
     }
