@@ -1,14 +1,12 @@
-import { POSTGRES_DATABASE_IDENTITY_SQL, parsePostgresDatabaseIdentity } from '../domain/services/postgres-database-identity.js';
-import type { HostRestoreReview } from './gcp-host-restore-rehearsal.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { readGcpProjectLifecycle } from '../adapters/providers/gcp/gcp-project-removal.client.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { openTofuEngine } from './engine-shared.js';
-import { completedDatabaseMigration } from '../domain/services/gcp-database-location.js';
 import { gcpDedicatedDatabaseOwner } from './gcp-database-location.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { ENGINE_DATABASE_URL_KEY, engineSecretId } from '../domain/services/engine-secret-id.js';
 import { readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import { iamDatabaseUser } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
@@ -29,7 +27,19 @@ export interface HostReceipt {
   runtimeServiceAccountEmail: string;
   clientAccounts: string[];
   onDemand: boolean;
-  moveSource?: HostRestoreReview['source'];
+}
+
+/**
+ * Earlier Hypervibe versions recorded a retired `moveSource` block on saved
+ * `databaseHost` receipts after a live Cloud SQL move. Strip only that
+ * retired key when comparing against the current receipt so pre-upgrade
+ * tenants keep planning and releasing while real identity, worker, or
+ * unknown-field mismatches still fail closed.
+ */
+export function normalizeHostReceipt(saved: HostReceipt): HostReceipt {
+  if (!Object.hasOwn(saved, 'moveSource')) return saved;
+  const { moveSource: _retired, ...rest } = saved as HostReceipt & { moveSource?: unknown };
+  return rest;
 }
 /** A confirmed removal holds both projects out of new attachments. After deletion only a verified restoration can use the project. */
 export async function claimDatabaseHostReceipt(ctx: CommandContext, environmentId: string, receipt: HostReceipt, tokens: { consumerToken: string; hostToken: string }): Promise<boolean> {
@@ -52,7 +62,7 @@ export async function claimDatabaseHostReceipt(ctx: CommandContext, environmentI
     const environment = ctx.repos.environments.findById(environmentId);
     if (!environment || environment.platformBindings.projectId !== receipt.consumerProjectId) return false;
     const engine = environment.platformBindings.engine as EngineBinding | undefined;
-    if (engine?.databaseHost) return isDeepStrictEqual(engine.databaseHost, receipt);
+    if (engine?.databaseHost) return isDeepStrictEqual(normalizeHostReceipt(engine.databaseHost), receipt);
     return ctx.repos.environments.replacePlatformBindingsIfUnchanged(environment, {
       ...environment.platformBindings, engine: { ...engine, kind: 'opentofu', databaseHost: receipt },
     });
@@ -71,43 +81,40 @@ export function hostDependants(ctx: CommandContext, project: Project, spec: Proj
   return [...new Set([...recorded, ...Object.entries(spec.environments).filter(([, env]) => env.database?.hostEnvironment === owner.name).map(([name]) => name)])].sort();
 }
 
-export async function freshHostConsumer(context: EngineContext, cloud: SharedDatabaseCloud, moving?: HostRestoreReview['source'], removedInstance?: string): Promise<boolean> {
+export async function freshHostConsumer(context: EngineContext, cloud: SharedDatabaseCloud): Promise<boolean> {
   const engine = await openTofuEngine();
   if ('blocked' in engine) return false;
   const own = await engine.inspectState({
     backend: gcpEngineBackend, state: context.state, auth: context.auth,
     configuration: gcpEngineBackend.buildAuthenticationProbe({ projectId: context.gcpProjectId }),
     project: state => {
-      if (isDeepStrictEqual(state, { format_version: '1.0' })) return !moving && !removedInstance;
+      if (isDeepStrictEqual(state, { format_version: '1.0' })) return true;
       const root = (state as { values?: { root_module?: { resources?: Array<{ type?: string }>; child_modules?: unknown[] } } }).values?.root_module;
       if (!root || typeof root !== 'object' || root.child_modules?.length || root.resources !== undefined && !Array.isArray(root.resources)) return false;
-      if (moving) {
-        const sql = (root.resources ?? []).filter(row => row.type?.startsWith('google_sql_'));
-        const instances = sql.filter(row => row.type === 'google_sql_database_instance');
-        if (instances.length !== 1) return false;
-        return sql.every(row => {
-          const item = row as { address?: string; mode?: string; tainted?: boolean; deposed?: unknown; values?: {
-            project?: string; region?: string; name?: string; instance?: string; connection_name?: string; settings?: { user_labels?: Record<string, string> }[] } };
-          const value = item.values;
-          if (item.mode !== 'managed' || item.tainted || item.deposed || value?.project !== moving.project) return false;
-          return row.type === 'google_sql_database_instance' ? item.address === 'google_sql_database_instance.db' && value.name === moving.instance
-            && value.region === context.region && value.connection_name === moving.connection && gcpDedicatedDatabaseOwner(value.settings?.[0]?.user_labels, context.environment.id)
-            : ['google_sql_user', 'google_sql_database'].includes(row.type!) && value.instance === moving.instance;
-        });
-      }
       return !(root.resources ?? []).some(resource =>
         typeof resource?.type !== 'string' || ['google_sql_database_instance', 'google_sql_database', 'google_sql_user'].includes(resource.type));
     },
   });
   const native = await cloud.listServers(context.gcpProjectId);
-  if (moving) {
-    if (native.state !== 'listed' || !own.ok || !own.present || !own.value) return false;
-    const sources = native.servers.filter(server => server.labels['hv-environment'] === context.environment.id.toLowerCase());
-    return sources.length === 1 && sources[0]!.instanceName === moving.instance && sources[0]!.createdAt === moving.createdAt
-      && sources[0]!.nativeConnectionName === moving.connection && sources[0]!.majorVersion === moving.major && sources[0]!.runnable;
-  }
-  return own.ok && (!own.present ? !removedInstance : own.value) && native.state === 'listed'
-    && !native.servers.some(server => server.instanceName === removedInstance || server.labels['hv-environment'] === context.environment.id.toLowerCase());
+  return own.ok && (!own.present || own.value) && native.state === 'listed'
+    && !native.servers.some(server => server.labels['hv-environment'] === context.environment.id.toLowerCase());
+}
+
+/**
+ * Resolves the hosted-database SQL-waker state for a tenant environment.
+ * Preserves recorded SQL-waker host grants while a tenant transitions from
+ * pendingWorkQuery to a queue-triggered on-demand worker, keeping the tenant DB,
+ * credentials, and rollback path intact without blocking the worker cutover.
+ */
+export function resolveHostSqlWakerState(input: {
+  savedOnDemand?: boolean;
+  removing: boolean;
+  services: ProjectSpec['environments'][string]['services'];
+}): { onDemand: boolean; legacySqlWakerRetained: boolean } {
+  const sqlOnDemand = Object.values(input.services).some(service => service.workloadKind === 'worker' && Boolean(service.onDemand));
+  const legacySqlWakerRetained = Boolean(!input.removing && input.savedOnDemand && !sqlOnDemand && Object.values(input.services).some(isQueueOnDemandWorker));
+  const onDemand = input.removing && input.savedOnDemand !== undefined ? input.savedOnDemand : legacySqlWakerRetained ? true : sqlOnDemand;
+  return { onDemand, legacySqlWakerRetained };
 }
 
 export async function resolveDatabaseHost(ctx: CommandContext, project: Project, spec: ProjectSpec, child: EngineContext, removing: boolean, verifiedScope?: GcpSecretScopeGate) {
@@ -116,20 +123,14 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   const saved = binding?.databaseHost;
   const recorded = binding?.database?.hostEnvironment;
   const desired = !removing && env.database?.hostEnvironment;
-  const sourceBinding = binding?.database && !recorded ? binding.database : undefined;
-  const oldSource = recorded && binding?.database?.movedFrom;
-  if ((oldSource || sourceBinding?.moveTo?.hostEnvironment || saved?.moveSource && sourceBinding) && !desired) {
-    return { blocked: 'Finish the database move and review its source retention before removing the hosting declaration.' };
-  }
   const name = desired || saved?.identity?.name || recorded?.name;
   if (!name) return saved || recorded ? { blocked: changed } : undefined;
   const owner = ctx.repos.environments.findByProjectAndName(project.id, name);
   const declaration = Object.hasOwn(spec.environments, name) ? spec.environments[name] : undefined;
   if ((!removing && !desired) || child.environment.projectId !== project.id || !owner || owner.projectId !== project.id || owner.id === child.environment.id
     || declaration?.database?.appAccess !== 'database-only' || !owner.platformBindings.projectId || declaration.database.hostEnvironment
-    || (sourceBinding && (removing || sourceBinding.placement || sourceBinding.move || sourceBinding.movedFrom || sourceBinding.moveTo && !saved?.moveSource || saved && !saved.moveSource)) || (owner.platformBindings.engine as EngineBinding | undefined)?.database?.moveTo
-    || (owner.platformBindings.engine as EngineBinding | undefined)?.database?.movedFrom) {
-    return { blocked: 'Choose a fresh consumer and a dedicated database-only Cloud SQL host in this app. Existing databases and unfinished moves keep their current bindings.' };
+    || (binding?.database && !recorded)) {
+    return { blocked: 'Choose a fresh consumer and a dedicated database-only Cloud SQL host in this app. Existing databases keep their current bindings.' };
   }
   const ownerContext = await resolveEngineContext(ctx, project, spec, name);
   if ('blocked' in ownerContext) return ownerContext;
@@ -138,59 +139,6 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
     return { blocked: 'Choose a separate Google project and runtime identity for the consumer in the same region as its database host.' };
   }
   const observed = await observeDedicatedCloudSql(project, owner, declaration, ownerContext.adapter);
-  let moveSource = saved?.moveSource;
-  if (oldSource && (!moveSource || oldSource.instanceName !== moveSource.instance)) return { blocked: changed };
-  if (sourceBinding || oldSource) {
-    const expectedInstance = sourceBinding?.instanceName ?? moveSource?.instance;
-    const sourceEnvironment = oldSource ? { ...child.environment, platformBindings: { ...child.environment.platformBindings,
-      engine: { ...binding, database: { instanceName: expectedInstance } } } } : child.environment;
-    // The requested declaration describes the future host. The persisted dedicated binding
-    // identifies the original instance; the declared consumer version is no evidence about it.
-    const source = await observeDedicatedCloudSql(project, sourceEnvironment, {
-      ...env, database: { provider: 'cloudsql', engine: 'postgres' },
-    }, child.adapter);
-    if (!source || !observed) return { blocked: 'Verify the owned dedicated source and destination Cloud SQL instances before rehearsing a database move.' };
-    const sourceLocation = source.database;
-    const hostLocation = observed.database;
-    const versions = `${child.environment.name} runs PostgreSQL ${source.majorVersion}; ${name} runs PostgreSQL ${observed.majorVersion}.`;
-    if (![source, observed].every(item => item.majorVersion >= 15 && item.majorVersion <= 18 && item.createdAt && Number.isFinite(Date.parse(item.createdAt)))
-      || (env.database?.version && env.database.version !== observed.majorVersion)) {
-      return { blocked: versions + ' The rehearsal needs verified instance creation times and PostgreSQL 15 through 18. The requested tenant version must match the host.' };
-    }
-    const migration = binding?.migration;
-    if (env.dataMigration || migration && !completedDatabaseMigration(migration)) {
-      return { blocked: 'Finish the current data migration before moving this database to another host.' };
-    }
-    if (moveSource) {
-      if (sourceLocation.instanceName !== moveSource.instance || source.majorVersion !== moveSource.major || source.createdAt !== moveSource.createdAt
-        || sourceLocation.connectionName !== moveSource.connection || sourceLocation.gcpProjectId !== moveSource.project || binding?.hostRestoreReview?.host.major !== observed.majorVersion
-        || !isDeepStrictEqual(binding.hostRestoreReview.source, moveSource)) return { blocked: changed };
-    } else {
-      const unavailable = { blocked: versions + ' Verify the current source database login and identity before rehearsing its restore.' };
-      const sourceToken = await child.adapter.engineAccessToken();
-      const secret = engineSecretId(child.environment.name, ENGINE_DATABASE_URL_KEY);
-      const current = await observeDatabaseCredential(sourceToken, sourceLocation.gcpProjectId, secret, sourceLocation.instanceName, child.environment.id.toLowerCase());
-      if ('blocked' in current || !current.ready || !current.latestVersion || current.retirePending) return unavailable;
-      const value = await readSecretVersionValue(sourceToken, child.gcpProjectId, secret, current.latestVersion);
-      const login = value.state === 'present' && parseConnectionUrl(value.value);
-      if (!login || login.login !== current.login || login.connectionName !== sourceLocation.connectionName || login.databaseName !== sourceLocation.databaseName) return unavailable;
-      const auth = child.adapter.engineConnection();
-      const databaseIdentity = await withCloudSqlSession(JSON.parse(auth.credentials) as Record<string, unknown>, login.connectionName, login.login, login.password, login.databaseName,
-        async client => parsePostgresDatabaseIdentity((await client.query(POSTGRES_DATABASE_IDENTITY_SQL)).rows[0]?.identity), auth.operatorToken).catch(() => undefined);
-      if (!databaseIdentity) return unavailable;
-      const rehearsal: HostRestoreReview = {
-        source: { project: sourceLocation.gcpProjectId, instance: sourceLocation.instanceName, connection: login.connectionName, createdAt: source.createdAt!, major: source.majorVersion,
-          databaseIdentity, secret, version: current.latestVersion,
-          ...(Object.values(env.services).some(s => s.workloadKind === 'worker' && s.onDemand) && { worker: iamDatabaseUser(child.runtimeServiceAccountEmail) }) },
-        host: { environment: owner.id, project: hostLocation.gcpProjectId, instance: hostLocation.instanceName, createdAt: observed.createdAt!, major: observed.majorVersion },
-        runtime: child.runtimeServiceAccountEmail,
-      };
-      if (!isDeepStrictEqual(binding?.hostRestoreReview, rehearsal)) return { rehearsal };
-      moveSource = rehearsal.source;
-    }
-    const worker = Object.values(env.services).some(s => s.workloadKind === 'worker' && s.onDemand) ? iamDatabaseUser(child.runtimeServiceAccountEmail) : undefined;
-    if (moveSource.worker !== worker) return { blocked: 'The worker identity or mode changed after the restore rehearsal. Verify the original worker configuration before moving.' };
-  }
   if (!observed || !observed.createdAt || !Number.isFinite(Date.parse(observed.createdAt)) || observed.majorVersion < 15
     || desired && env.database?.version && env.database.version !== observed.majorVersion) {
     return {
@@ -251,14 +199,14 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   });
   if ('blocked' in scope && !removing) return { blocked: String(scope.blocked) };
   const accounts = 'identities' in scope ? scope.identities : {};
-  const onDemand = Object.values(env.services).some(service => service.workloadKind === 'worker' && service.onDemand);
+  const { onDemand, legacySqlWakerRetained } = resolveHostSqlWakerState({ savedOnDemand: saved?.onDemand, removing, services: env.services });
   // The release job borrows one of these services' identities.
   const clientAccounts = [...new Set(Object.keys(env.services).map(key => accounts[key] ?? child.runtimeServiceAccountEmail))].sort();
   const receipt: HostReceipt = {
     identity, consumerProjectId: child.gcpProjectId, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail,
-    clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand: removing && saved ? saved.onDemand : onDemand, ...(moveSource && { moveSource })
+    clientAccounts: removing && saved ? saved.clientAccounts : clientAccounts, onDemand,
   };
-  if (saved && !isDeepStrictEqual(receipt, saved)) return { blocked: 'The hosted database has a different set of runtime identities or on-demand workers. Keep its recorded identities until the tenant is released.' };
+  if (saved && !isDeepStrictEqual(receipt, normalizeHostReceipt(saved))) return { blocked: 'The hosted database has a different set of runtime identities or on-demand workers. Keep its recorded identities until the tenant is released.' };
   const accessTarget = {
     projectId: project.id, environmentId: child.environment.id, consumerProjectId: child.gcpProjectId, region: child.region,
     hostEnvironment: identity, runtimeServiceAccountEmail: child.runtimeServiceAccountEmail, clientAccounts: receipt.clientAccounts, onDemand: receipt.onDemand
@@ -267,16 +215,14 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
   const administrator = hostAdministrator(child.environment.id);
   const engine = boundEngine(ownerContext.auth);
   const ownerCloud = googleSharedDatabaseCloud({ token, credentials, operatorToken: auth.operatorToken });
-  const attachment = { identity, administrator, ...(moveSource && { moveSource }), ...(loginTarget.workerEmail && { workerLogin: iamDatabaseUser(loginTarget.workerEmail) }) };
+  const attachment = { identity, administrator, ...(loginTarget.workerEmail && { workerLogin: iamDatabaseUser(loginTarget.workerEmail) }) };
   const cloud = (childCloud: SharedDatabaseCloud): SharedDatabaseCloud => ({
     ...childCloud,
     listServers: async projectId => {
       if (projectId === identity.gcpProjectId) return ownerCloud.listServers(projectId);
-      if (projectId === child.gcpProjectId && moveSource) return childCloud.listServers(projectId);
       return { state: 'unknown', reason: changed };
     },
     withSession: (target, work) => {
-      if (target.connectionName === moveSource?.connection) return childCloud.withSession(target, work);
       if (target.connectionName === location.connectionName) return ownerCloud.withSession(target, work);
       throw new Error(changed);
     },
@@ -289,10 +235,10 @@ export async function resolveDatabaseHost(ctx: CommandContext, project: Project,
       return set === 'done' ? undefined : set;
     },
   });
-  return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud };
+  return { receipt, loginTarget, accessTarget, engine, ownerToken: token, attachment, cloud, ...(legacySqlWakerRetained ? { legacySqlWakerRetained: true as const } : {}) };
 }
 
-export type ResolvedHost = Exclude<Awaited<ReturnType<typeof resolveDatabaseHost>>, undefined | { blocked: string } | { rehearsal: HostRestoreReview }>;
+export type ResolvedHost = Exclude<Awaited<ReturnType<typeof resolveDatabaseHost>>, undefined | { blocked: string }>;
 /** Reconcile host resources separately so failed or interrupted setup/release is reachable even without a tenant database. */
 export async function hostPrerequisite(host: ResolvedHost, childToken: string, removing: boolean, hasDatabase: boolean) {
   const { planDatabaseHostAccess } = await import('./gcp-database-host-access.js');

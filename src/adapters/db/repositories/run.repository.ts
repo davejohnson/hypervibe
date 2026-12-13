@@ -3,7 +3,8 @@ import { legacyApplyOwnerIsGone } from '../legacy-apply-owner.js';
 import { productionSource } from '../../../lib/production-source.js';
 import { randomUUID } from 'crypto';
 import { lstatSync } from 'node:fs';
-import { runPlanReportPath, writeRunPlanReport } from '../../storage/plan-report-files.js';
+import { runPlanReportPath, savedPlanCloudTarget, writeRunPlanReport } from '../../storage/plan-report-files.js';
+import type { ReportCloudTarget } from '../../../domain/plan/plan-report.js';
 import { getDb } from '../sqlite.adapter.js';
 import { parseJsonColumn } from '../json.codec.js';
 import { runPlanColumnSchema, runReceiptsColumnSchema } from '../column.schemas.js';
@@ -311,28 +312,6 @@ export class RunRepository {
     return row && this.findById(row.id)?.receipts.slice().reverse().find(receipt => receipt.step === step && typeof receipt.result?.commitSha === 'string');
   }
 
-  confirmedTestInboxRetirement(projectId: string, environmentId: string) {
-    const row = getDb().prepare(`
-      SELECT a.id FROM runs a, json_each(a.receipts) r
-      WHERE a.project_id = ? AND a.environment_id = ? AND a.type = 'apply'
-        AND json_extract(r.value, '$.step') = 'test-inbound-retired' AND json_extract(r.value, '$.status') = 'success'
-      ORDER BY a.created_at DESC LIMIT 1
-    `).get(projectId, environmentId) as { id: string } | undefined;
-    return row && this.findById(row.id)?.receipts.find(r => r.step === 'test-inbound-retired' && r.status === 'success');
-  }
-
-  latestTestInboxMxConfirmation(projectId: string, environmentId: string, hostname: string): Date | undefined {
-    const row = getDb().prepare(`
-      SELECT a.completed_at FROM runs a JOIN runs p ON p.id = json_extract(a.plan, '$.planRunId')
-      WHERE a.project_id = ? AND a.environment_id = ? AND a.status = 'succeeded' AND a.type = 'apply'
-        AND p.project_id = a.project_id AND p.environment_id = a.environment_id AND p.type = 'plan'
-        AND json_extract(p.plan, '$.scope') = 'dns-engine' AND json_extract(p.plan, '$.dns.source.kind') = 'test-inbound-email'
-        AND json_extract(p.plan, '$.dns.source.review.hostname') = ? AND a.completed_at IS NOT NULL
-      ORDER BY a.completed_at DESC LIMIT 1
-    `).get(projectId, environmentId, hostname) as { completed_at: string } | undefined;
-    return row && new Date(row.completed_at);
-  }
-
   /** Older clients did not retain teardown IDs. Their attempted plans still contain the exact provider IDs. */
   unfinishedGoogleTeardowns(projectId: string, environmentId: string, googleProject: string, region: string): Run[] {
     const rows = getDb().prepare(`
@@ -455,22 +434,37 @@ export class RunRepository {
   }
 
   /** Preserve other plan fields, including frozen inputs, when the command finishes its review. */
-  updatePlanReview(id: string, review: { actions?: PlanAction[]; reviewBlockers: string[] }): void {
+  updatePlanReview(id: string, review: {
+    actions?: PlanAction[];
+    reviewBlockers: string[];
+    dnsBlockers?: Array<{ category: 'prerequisite'; provider: string; reason: string; actionIds?: string[] }>;
+  }): void {
     getDb().transaction(() => {
       const run = this.findById(id);
-      if (run && isSavedPlan(run)) this.updatePlan(id, { ...run.plan, ...review });
+      if (run && isSavedPlan(run)) {
+        this.updatePlan(id, { ...run.plan, ...review });
+      } else if (review.dnsBlockers?.length) {
+        throw new Error(`Saved plan ${id} could not be updated with DNS blockers.`);
+      }
     }).immediate();
   }
 
   /** Read and export one exact saved plan without racing a revision to its actions. */
-  planReport(id: string, regenerate = false): { htmlPath: string } | undefined {
+  planReport(id: string, regenerate = false): { htmlPath: string; cloudTarget?: ReportCloudTarget } | undefined {
     return getDb().transaction(() => {
       const run = this.findById(id);
       if (!run || !isSavedPlan(run)) return undefined;
+      const cloudTarget = savedPlanCloudTarget(run);
       const htmlPath = runPlanReportPath(id);
-      if (!regenerate && lstatSync(htmlPath, { throwIfNoEntry: false })?.isFile()) return { htmlPath };
-      return writeRunPlanReport(run);
+      const saved = !regenerate && lstatSync(htmlPath, { throwIfNoEntry: false })?.isFile() ? { htmlPath } : writeRunPlanReport(run);
+      return { ...saved, ...(cloudTarget && { cloudTarget }) };
     }).immediate();
+  }
+
+  /** The cloud account one saved plan changes, so its apply result can name the same target. */
+  planCloudTarget(id: string): ReportCloudTarget | undefined {
+    const run = this.findById(id);
+    return run && isSavedPlan(run) ? savedPlanCloudTarget(run) : undefined;
   }
 
   private mapRow(row: Record<string, unknown>): Run {

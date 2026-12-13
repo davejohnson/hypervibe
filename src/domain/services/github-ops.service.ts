@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { iosReleaseAttemptRuntimeBase64 } from './ios-release-attempt.js';
 import { productionReleaseSourceStep } from './production-release-source.js';
 import { releaseSourceRuntimeBase64 } from './github-release-source.js';
@@ -12,10 +13,11 @@ import { GitHubAdapter } from '../../adapters/providers/github/github.adapter.js
 import type { GitHubCredentials } from '../../adapters/providers/github/github.adapter.js';
 import type { Project } from '../entities/project.entity.js';
 import { projectSpecSchema, type IosSpec } from '../spec/spec.schema.js';
+import { stripRetiredSpecFields } from '../spec/retired-spec-fields.js';
 import { effectiveRuntimeInstallCommand, type ProjectRuntime } from '../spec/project-runtime.js';
 import { providerRegistry } from '../registry/provider.registry.js';
 import { formatConnectionGuidance } from './connection-guidance.js';
-import { buildIosReleaseWorkflow, IOS_RELEASE_WORKFLOW_RENDERER_REVISION } from './ios-release-workflow.service.js';
+import { buildIosReleaseWorkflow, CLOUD_RUN_IOS_RELEASE_RENDERER_REVISION, IOS_RELEASE_WORKFLOW_RENDERER_REVISION } from './ios-release-workflow.service.js';
 import { resolveReviewedBranchDeployTargets } from './managed-ci-targets.js';
 import {
   MANAGED_CI_DEPLOYMENT_CONTRACT_RUNTIME_SOURCE,
@@ -73,8 +75,8 @@ export type {
   BranchDeployWorkflow,
 };
 
-// Rollback dispatches pin the latest and source workflow attempts.
-export const GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION = 9;
+// Rollback dispatches pin the latest and source workflow attempts; rev 10 scopes deployment contract hashes per environment.
+export const GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION = 10;
 const GITHUB_ACTIONS_PROMOTION_RENDERER_REVISION = 2;
 export const GITHUB_ACTIONS_SERVER_PROGRAM_REVISION = 1;
 
@@ -91,7 +93,7 @@ export function githubActionsWorkflowInputHash(params: {
   target: BranchDeployTarget;
   migration: { includeStep: boolean; command?: string };
   ios?: IosSpec;
-}, productionSourceRevision: 0 | 1 = 1): string {
+}, productionSourceRevision: 0 | 1 = 1, rendererRevision = GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION): string {
   const target = { ...params.target };
   delete target.providerImageUris;
   delete target.programFingerprint;
@@ -99,7 +101,7 @@ export function githubActionsWorkflowInputHash(params: {
   const providerRendererRevision = providerRegistry.getMetadata(params.provider)?.orchestration?.ci?.rendererRevision;
   const ios = params.ios?.release
     ? {
-        rendererRevision: IOS_RELEASE_WORKFLOW_RENDERER_REVISION,
+        rendererRevision: params.target.cloudRunIosRelease ? CLOUD_RUN_IOS_RELEASE_RENDERER_REVISION : IOS_RELEASE_WORKFLOW_RENDERER_REVISION,
         buildContractFingerprint: iosBuildContractFingerprint(params.ios!, params.target.runtime),
         bundleId: params.ios.bundleId,
         release: params.ios.release,
@@ -107,7 +109,7 @@ export function githubActionsWorkflowInputHash(params: {
     : undefined;
   return canonicalJsonSha256({
     version: 1,
-    rendererRevision: GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
+    rendererRevision,
     ...(target.kind === 'production' && productionSourceRevision === 1 ? { productionSourceRevision } : {}),
     ...(providerRendererRevision !== undefined ? { providerRendererRevision } : {}),
     provider: params.provider,
@@ -151,16 +153,11 @@ export function githubActionsServerProgramFingerprint(params: {
   });
 }
 
-export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }): {
-  targets: BranchDeployTarget[];
-  desiredBranches: Record<string, string | undefined>;
-  migration: { includeStep: boolean; command?: string; note?: string };
-  skippedEnvironments: string[];
-} {
+export function resolveBranchDeployTargets(project: Project, installedPromotion?: { target: string; source: string }, mobileEnvironment?: string): ReturnType<typeof resolveReviewedBranchDeployTargets> {
   const specRow = projectSpecRepo.findLatest(project.id);
-  const parsedSpec = specRow ? projectSpecSchema.safeParse(specRow.document) : null;
+  const parsedSpec = specRow ? projectSpecSchema.safeParse(stripRetiredSpecFields(specRow.document).document) : null;
   if (parsedSpec?.success) {
-    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, installedPromotion);
+    const resolved = resolveReviewedBranchDeployTargets(project, parsedSpec.data, installedPromotion, mobileEnvironment);
     const byEnvironment = new Map(resolved.targets.map((target) => [target.environmentName, target]));
     const resolving = new Set<string>();
     const resolveProgram = (target: BranchDeployTarget): string => {
@@ -179,7 +176,7 @@ export function resolveBranchDeployTargets(project: Project, installedPromotion?
       target.programFingerprint = githubActionsServerProgramFingerprint({
         provider: environment.hosting.provider,
         target,
-        migration: resolved.migration,
+        migration: resolved.migrationFor(target),
       });
       resolving.delete(target.environmentName);
       return target.programFingerprint;
@@ -275,6 +272,13 @@ function buildWorkflowTrigger(target: BranchDeployTarget): string {
 ${dispatch}`;
 }
 
+const admissionSource = readFileSync(new URL('../../../templates/managed-ci/deployment-admission.mjs', import.meta.url), 'utf8')
+  .replace('export function deploymentAdmissionSpec', 'function deploymentAdmissionSpec').trim();
+
+export function hasDeploymentAdmissionGate(content: string, environmentName: string): boolean {
+  return content.includes(buildDeploymentContractStep(environmentName));
+}
+
 function buildDeploymentContractStep(environmentName: string): string {
   return `      - name: "Deployment safety gate: verify Hypervibe reconciliation"
         id: deployment_contract
@@ -289,7 +293,7 @@ function buildDeploymentContractStep(environmentName: string): string {
         with:
           script: |
 ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
-            const { deploymentContractFingerprint } = validatorModule.exports;
+            const { deploymentContractFingerprint, legacyDeploymentContractFingerprint } = validatorModule.exports;
             const environmentName = process.env.HYPERVIBE_ENVIRONMENT;
             const appliedHash = (process.env.HYPERVIBE_APPLIED_SPEC_HASH || '').trim();
             const deploySha = (process.env.HYPERVIBE_DEPLOY_SHA || '').trim();
@@ -303,14 +307,18 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               }
               const spec = JSON.parse(Buffer.from(source.data.content, 'base64').toString('utf8'));
               core.setOutput('fingerprint', deploymentContractFingerprint(spec, environmentName));
+              core.setOutput('legacy_fingerprint', legacyDeploymentContractFingerprint(spec, environmentName));
               return;
             }
             const { readFileSync } = require('fs');
             const spec = JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8'));
-            const desiredHash = deploymentContractFingerprint(spec, environmentName);
+${indentWorkflowJavaScript(admissionSource)}
+            const desiredHash = deploymentContractFingerprint(deploymentAdmissionSpec(spec, environmentName), environmentName);
+            const sourceHash = deploymentContractFingerprint(spec, environmentName);
+            const legacyHash = legacyDeploymentContractFingerprint(spec, environmentName);
             core.info('Desired Hypervibe contract hash: ' + desiredHash);
             core.info('Applied Hypervibe contract hash: ' + (appliedHash || '(missing)'));
-            if (!appliedHash || appliedHash !== desiredHash) {
+            if (!appliedHash || (appliedHash !== desiredHash && appliedHash !== sourceHash && appliedHash !== legacyHash)) {
               const annotationTitle = 'Deployment blocked — Hypervibe reconciliation required';
               const cause = !appliedHash
                 ? 'applied hash missing'
@@ -351,7 +359,7 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               core.setFailed(failureMessage);
               return;
             }
-            core.setOutput('fingerprint', desiredHash);
+            core.setOutput('fingerprint', sourceHash);
 `;
 }
 
@@ -518,14 +526,18 @@ function validateReleaseEvidence(evidence, expected) {
     throw new Error(expected.label + ' release evidence does not match the exact reviewed provider, environment, repository, SHA, scope, bindings fingerprint, resources, program, deployment contract provenance, and immutable image');
   };
   try {
+    const acceptedFingerprints = Array.isArray(expected.acceptedDeploymentContractFingerprints)
+      && expected.acceptedDeploymentContractFingerprints.length > 0
+      ? expected.acceptedDeploymentContractFingerprints
+      : [expected.deploymentContractFingerprint];
     if (!exactEvidenceKeys(evidence, ['deploymentContractFingerprint', 'environment', 'programFingerprint', 'provider', 'source', 'target', 'verifiedAt', 'version', ...(evidence && evidence.credentialActivation !== undefined ? ['credentialActivation'] : [])])
         || evidence.version !== ${MANAGED_CI_RELEASE_EVIDENCE_VERSION}
         || evidence.provider !== expected.provider
         || evidence.environment !== expected.environment
         || evidence.programFingerprint !== expected.programFingerprint
-        || !/^[0-9a-f]{64}$/.test(expected.deploymentContractFingerprint || '')
+        || acceptedFingerprints.some((value) => !/^[0-9a-f]{64}$/.test(value || ''))
         || !/^[0-9a-f]{64}$/.test(evidence.deploymentContractFingerprint || '')
-        || evidence.deploymentContractFingerprint !== expected.deploymentContractFingerprint
+        || !acceptedFingerprints.includes(evidence.deploymentContractFingerprint)
         || typeof evidence.verifiedAt !== 'string'
         || Number.isNaN(Date.parse(evidence.verifiedAt))
         || !exactEvidenceKeys(evidence.source, ['repository', 'sha'])
@@ -554,6 +566,7 @@ function validateReleaseEvidence(evidence, expected) {
 
 module.exports = {
   deploymentContractFingerprint,
+  legacyDeploymentContractFingerprint,
   expectedReleaseTarget,
   validateReleaseEvidence,
   credentialActivationForRelease,
@@ -667,6 +680,7 @@ function buildImmutableRollbackEvidenceSteps(
           HYPERVIBE_ROLLBACK_BINDINGS_FINGERPRINT: ${releaseTarget.bindingsFingerprint}
           HYPERVIBE_ROLLBACK_PROGRAM_FINGERPRINT: ${programFingerprint}
           HYPERVIBE_ROLLBACK_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.deployment_contract.outputs.fingerprint }}
+          HYPERVIBE_ROLLBACK_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.deployment_contract.outputs.legacy_fingerprint }}
         with:
           script: |
 ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
@@ -695,6 +709,14 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               target: expectedTarget,
               programFingerprint: process.env.HYPERVIBE_ROLLBACK_PROGRAM_FINGERPRINT,
               deploymentContractFingerprint: process.env.HYPERVIBE_ROLLBACK_DEPLOYMENT_CONTRACT_FINGERPRINT,
+              ...(process.env.HYPERVIBE_ROLLBACK_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT
+                ? {
+                    acceptedDeploymentContractFingerprints: [
+                      process.env.HYPERVIBE_ROLLBACK_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                      process.env.HYPERVIBE_ROLLBACK_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                    ],
+                  }
+                : {}),
               requireImmutableImage: true,
             });
             core.setOutput('image_uri', validated.imageUri);
@@ -833,10 +855,14 @@ function buildPromotionEvidenceStep(
         with:
           script: |
 ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
-            const { deploymentContractFingerprint } = validatorModule.exports;
+            const { deploymentContractFingerprint, legacyDeploymentContractFingerprint } = validatorModule.exports;
             const { readFileSync } = require('fs');
+            const parsedSpec = JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8'));
             core.setOutput('fingerprint', deploymentContractFingerprint(
-              JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8')), process.env.HYPERVIBE_PROMOTE_FROM_ENVIRONMENT
+              parsedSpec, process.env.HYPERVIBE_PROMOTE_FROM_ENVIRONMENT
+            ));
+            core.setOutput('legacy_fingerprint', legacyDeploymentContractFingerprint(
+              parsedSpec, process.env.HYPERVIBE_PROMOTE_FROM_ENVIRONMENT
             ));
       - name: Validate promotion release evidence
         id: promotion_release
@@ -852,6 +878,7 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
           HYPERVIBE_PROMOTION_SERVICES: ${JSON.stringify(JSON.stringify(target.promoteFromServiceNames))}
           HYPERVIBE_PROMOTION_PROGRAM_FINGERPRINT: ${target.promoteFromProgramFingerprint}
           HYPERVIBE_PROMOTION_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.promotion_contract.outputs.fingerprint }}
+          HYPERVIBE_PROMOTION_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT: \${{ steps.promotion_contract.outputs.legacy_fingerprint }}
           HYPERVIBE_PROMOTION_TARGET_SCOPE: ${JSON.stringify(JSON.stringify(sourceReleaseTarget.scope))}
           HYPERVIBE_PROMOTION_RESOURCES: ${JSON.stringify(JSON.stringify(sourceReleaseTarget.resources))}
           HYPERVIBE_PROMOTION_BINDINGS_FINGERPRINT: ${sourceReleaseTarget.bindingsFingerprint}
@@ -883,6 +910,14 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               target: expectedTarget,
               programFingerprint: process.env.HYPERVIBE_PROMOTION_PROGRAM_FINGERPRINT,
               deploymentContractFingerprint: process.env.HYPERVIBE_PROMOTION_DEPLOYMENT_CONTRACT_FINGERPRINT,
+              ...(process.env.HYPERVIBE_PROMOTION_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT
+                ? {
+                    acceptedDeploymentContractFingerprints: [
+                      process.env.HYPERVIBE_PROMOTION_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                      process.env.HYPERVIBE_PROMOTION_LEGACY_DEPLOYMENT_CONTRACT_FINGERPRINT,
+                    ],
+                  }
+                : {}),
               requireImmutableImage: true,
             });
             core.setOutput('image_uri', validated.imageUri);

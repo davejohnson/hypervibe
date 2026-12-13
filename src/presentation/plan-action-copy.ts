@@ -148,6 +148,10 @@ function actionLabel(action: PlanReportAction): string {
   if (title !== name && name.startsWith('serviceAccount:')) {
     return (type === 'create' ? 'Grant' : type === 'destroy' ? 'Remove' : verbs[type]) + ' the “' + title + '” permission';
   }
+  if (action.provider === 'cloudflare-domain-redirects') {
+    const verb = type === 'create' ? 'Configure' : type === 'destroy' ? 'Remove' : type === 'noop' ? 'Keep' : 'Update';
+    return `${verb} Cloudflare hostname redirects for ${name}`;
+  }
   const noun = Object.hasOwn(resourceNames, kind) ? resourceNames[kind] : 'resource';
   const subject = name.toLowerCase().endsWith(' ' + noun) ? 'the ' + name : 'the “' + name + '” ' + noun;
   // One cloud action can cover several components of a named app resource. A deletion inside
@@ -176,11 +180,7 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment' | 'externalInboxMx' | 'cloudTarget'>): { title: string; effect?: string; more?: string[] } {
-  // Mail destinations can contain long hexadecimal labels. Show the exact reviewed URL.
-  if (report?.externalInboxMx && action.reason) {
-    return { title: report.externalInboxMx === 'recover' ? 'Save the MX receipt for ' + action.name : actionLabel(action), effect: action.reason };
-  }
+export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment' | 'cloudTarget'>): { title: string; effect?: string; more?: string[] } {
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
   const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'

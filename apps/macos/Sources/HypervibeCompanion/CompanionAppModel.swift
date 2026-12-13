@@ -248,6 +248,10 @@ final class CompanionAppModel: ObservableObject {
         }
     }
 
+    func cloudAccounts() async throws -> CloudAccounts {
+        try await mcpClient.cloudAccounts(launcher: CompanionDistribution.launcherURL)
+    }
+
     func loadConnectionCatalog(projectID: UUID) async {
         guard let project = projects.first(where: { $0.id == projectID }),
             !loadingConnectionCatalogIDs.contains(projectID) else {
@@ -478,7 +482,8 @@ final class CompanionAppModel: ObservableObject {
                 for host in MCPHost.allCases {
                     try? await mcpHostConfigurator.disconnect(
                         host,
-                        projects: [project]
+                        projects: [project],
+                        launcherURL: CompanionDistribution.launcherURL
                     )
                 }
             }
@@ -528,7 +533,8 @@ final class CompanionAppModel: ObservableObject {
             if mcpHostStatuses[host]?.isFullyConnected == true {
                 try await mcpHostConfigurator.disconnect(
                     host,
-                    projects: projects
+                    projects: projects,
+                    launcherURL: CompanionDistribution.launcherURL
                 )
             } else {
                 try await mcpHostConfigurator.connect(

@@ -386,6 +386,17 @@ describe('GitHub repository infrastructure', () => {
     );
   });
 
+  it('discovers live publication refs and paginates open reviews', async () => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response([]));
+    const adapter = connectedAdapter();
+    await adapter.listMatchingRefs('dave', 'app', 'heads/hypervibe/managed-ci-example');
+    await adapter.listPullRequests('dave', 'app', { state: 'open', page: 2 });
+    expect(request.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://api.github.com/repos/dave/app/git/matching-refs/heads/hypervibe/managed-ci-example',
+      'https://api.github.com/repos/dave/app/pulls?state=open&per_page=100&page=2',
+    ]);
+  });
+
   it('sends branch-scoped file deletion metadata', async () => {
     const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(response(undefined, 204));
 

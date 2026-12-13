@@ -142,30 +142,4 @@ export interface IDnsProvider {
    * List DNS records in a zone, optionally filtered by type
    */
   listRecords(zoneId: string, type?: string): Promise<DnsRecord[]>;
-
-  /**
-   * Create a new DNS record
-   */
-  createRecord(zoneId: string, record: Omit<DnsRecord, 'id'>): Promise<DnsRecord>;
-
-  /**
-   * Update an existing DNS record
-   */
-  updateRecord(zoneId: string, recordId: string, updates: Partial<DnsRecord>): Promise<DnsRecord>;
-
-  /**
-   * Delete a DNS record
-   */
-  deleteRecord(zoneId: string, recordId: string): Promise<void>;
-
-  /**
-   * Create or update a DNS record by name and type
-   */
-  upsertRecord(
-    zoneId: string,
-    name: string,
-    type: string,
-    content: string,
-    options?: Partial<DnsRecord>
-  ): Promise<{ record: DnsRecord; action: 'created' | 'updated' }>;
 }

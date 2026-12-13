@@ -190,4 +190,22 @@ describe('canonical devops desired state', () => {
       }));
     }
   );
+
+  it('rejects removed devops.ci.repositoryVariables with clear upgrade guidance', () => {
+    const result = projectSpecSchema.safeParse({
+      ...base(),
+      devops: {
+        code: { provider: 'github', scope: 'acme/devops-app' },
+        ci: {
+          provider: 'github-actions',
+          repositoryVariables: { PROJECT_HEALTH_ENABLED: { value: 'true' } },
+        },
+      },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues).toContainEqual(expect.objectContaining({
+      path: ['devops', 'ci', 'repositoryVariables'],
+      message: expect.stringContaining('devops.ci.repositoryVariables has been removed'),
+    }));
+  });
 });

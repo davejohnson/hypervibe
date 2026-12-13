@@ -1,11 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
+import { projectStateBindingSchema } from '../../domain/spec/project-engine-state.js';
 import { domainHandoffBlocker } from '../../domain/services/domain-handoff-guard.js';
+import * as google from '../../domain/services/cloud-prepare.execute.js';
 import { handoffReviewSchema, type HandoffReview } from '../../domain/plan/domain-handoff.js';
 import { mergeRepoPlatformBindings } from '../../domain/spec/repo-bindings-file.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
@@ -102,6 +104,49 @@ describe('sharing the record of a moved address between computers', () => {
     const first = await syncMovedDomainRecord(owner.ctx, owner.params);
     return { shared, owner, first, ...mocks };
   }
+
+  it('reads the shared record with the repository key for the same Google project', async () => {
+    const { ctx, params, target } = computer();
+    const admin = vi.spyOn(google, 'getDefaultAdminAccessToken').mockRejectedValue(new Error('No administrator sign-in'));
+    const projectState = projectStateBindingSchema.parse(target.platformBindings.projectState);
+    if (projectState.store.provider !== 'gcp') throw new Error('Expected a Google project state store');
+    const deployment = `deployer@${gcpProject}.iam.gserviceaccount.com`;
+    ctx.repos.environments.updatePlatformBindings(target.id, { projectState: { ...projectState, googleOperator: {
+      deployment: { email: deployment, id: '123456' },
+      runtime: { email: `runtime@${gcpProject}.iam.gserviceaccount.com`, id: '654321' },
+    } } });
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      publicKeyEncoding: { type: 'spki', format: 'pem' } });
+    const connection = ctx.repos.connections.upsert({ provider: 'cloudrun', scope: repository,
+      credentialsEncrypted: ctx.secretStore.encryptObject({ projectId: gcpProject, credentials: JSON.stringify({
+        type: 'service_account', project_id: gcpProject, client_email: deployment, private_key: privateKey,
+      }) }) });
+    ctx.repos.connections.updateStatus(connection.id, 'verified');
+    const name = encodeURIComponent(`hypervibe/v1/records/${params.project.id}/${target.id}/moved-domain.json`);
+    const recordUrl = `https://storage.googleapis.com/storage/v1/b/${projectState.store.bucket}/o/${name}?alt=media`;
+    const provider = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'project-token', expires_in: 3600 });
+      if (url === recordUrl && new Headers(init?.headers).get('Authorization') === 'Bearer project-token') return new Response(null, { status: 404 });
+      throw new Error('Unexpected provider request');
+    });
+    vi.stubGlobal('fetch', provider);
+
+    expect(await syncMovedDomainRecord(ctx, params)).toEqual({ notes: [] });
+    expect(provider.mock.calls.map(([url]) => url)).toEqual(['https://oauth2.googleapis.com/token', recordUrl]);
+    expect(admin).not.toHaveBeenCalled();
+  });
+
+  it('blocks a shared store in a different Google project before reading it', async () => {
+    const { ctx, params } = computer();
+    params.spec.environments.next!.hosting.gcpProjectId = 'other-google-project';
+    const token = vi.spyOn(movedDomainRecordDeps, 'token').mockResolvedValue('project-token');
+    const provider = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal('fetch', provider);
+
+    expect(await syncMovedDomainRecord(ctx, params)).toMatchObject({ blocked: expect.stringContaining('does not match this repository and cloud project') });
+    expect(token).not.toHaveBeenCalled();
+    expect(provider).not.toHaveBeenCalled();
+  });
 
   it('publishes a record that exists only on this computer the next time the environment is planned (upgrade)', async () => {
     const { shared, owner, first, publishDnsState } = await published();

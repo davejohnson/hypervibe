@@ -137,6 +137,12 @@ describe('declarative email schema', () => {
       email: { enabled: true, forwarding: { aliases: { support: 'owner@example.net' } } },
     })).success).toBe(false);
 
+    const dupForwarding = environmentSpecSchema.safeParse(environment({
+      email: { enabled: true, forwarding: { aliases: { Support: 'a@example.net', support: 'b@example.net' } } },
+    }));
+    expect(dupForwarding.success).toBe(false);
+    if (!dupForwarding.success) expect(dupForwarding.error.message).toContain('declared more than once');
+
     const result = projectSpecSchema.safeParse({
       version: 1,
       project: 'email-app',
@@ -147,5 +153,24 @@ describe('declarative email schema', () => {
     });
     expect(result.success).toBe(false);
     if (!result.success) expect(result.error.message).toContain('one account-level delivery-event webhook');
+  });
+
+  it('rejects removed inboundTestEmail with clear removal guidance', () => {
+    const result = projectSpecSchema.safeParse({
+      version: 1,
+      project: 'email-app',
+      environments: {
+        staging: environment({
+          inboundTestEmail: {
+            hostname: 'test.example.com',
+            service: 'api',
+            path: '/mail',
+            fromEnvironment: 'production',
+          },
+        }),
+      },
+    });
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.error.message).toContain('inboundTestEmail (disposable staging test inbox) is no longer managed by Hypervibe');
   });
 });

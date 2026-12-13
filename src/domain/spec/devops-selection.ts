@@ -25,7 +25,7 @@ function legacyGitHubNeedsActions(spec: ProjectSpec): boolean {
   const github = spec.github;
   return usesManagedCi(spec)
     || Object.values(spec.secrets).some((secret) => (
-      secret.ownership === 'delegated'
+      (secret.ownership === 'delegated' || secret.ownership === 'federated')
       && Boolean(secret.githubActions?.repository || secret.githubActions?.environments.length)
     ))
     || Boolean(github && (

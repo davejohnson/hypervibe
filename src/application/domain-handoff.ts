@@ -11,7 +11,7 @@ import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import { supportsEdgeMaintenance, supportsEdgeTraffic, supportsWorkloadMaintenance } from '../domain/ports/maintenance.port.js';
 import { getCloudflareAdapter } from '../domain/services/cloudflare-ops.service.js';
 import { observedDomainService, supportsCustomDomainDetach, supportsScopedCustomDomainRead } from '../domain/services/domain-attach-policy.js';
-import { normalizeProviderDnsRecord } from '../domain/services/domain-dns-records.js';
+import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain } from '../domain/services/domain-dns-records.js';
 import { observeEngineDomainIdentity, observeEngineTargetHealth, type EngineDomainIdentity } from '../domain/services/domain-target.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
@@ -152,7 +152,8 @@ async function inspect(ctx: CommandContext, params: Params, observation: 'owners
   const directHost = new URL(route.origin).hostname;
   let sourceHost: string | undefined;
   if (owners.length) {
-    const requirements = status?.dnsRecords?.map(normalizeProviderDnsRecord);
+    const requirements = status?.dnsRecords?.map(record => bindings.provider === 'railway' && record.type === 'TXT' && record.purpose === 'verification'
+      ? normalizeProviderDnsRecordForDomain(record, hostname, dns.zone.zoneName) : normalizeProviderDnsRecord(record));
     const traffic = requirements?.filter(row => row?.name === hostname && row.type === 'CNAME');
     if (traffic?.length !== 1 || !traffic[0] || ![traffic[0].value, directHost].includes(dns.traffic.value)
       || dns.verification.some(record => !requirements?.some(row => row?.type === 'TXT' && row.name === record.name && row.value === record.value))) {
@@ -306,6 +307,10 @@ async function observeReleaseEdge(edge: HandoffReview['edge']) {
 
 async function inspectRelease(ctx: CommandContext, params: Params) {
   const target = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const paidRoute = params.spec.environments[params.environmentName]?.googleHttpsLoadBalancer;
+  if (paidRoute && handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain).data?.hostname === paidRoute.hostname) {
+    return stop('The Google HTTPS frontend requests the hostname that the recorded Worker is still serving. Keep the DNS record and review the dedicated handoff.');
+  }
   const saved = handoffReviewSchema.safeParse(target?.platformBindings.edgeDomain ?? target?.platformBindings.directDomain);
   if (!target || !saved.success || saved.data.projectId !== params.project.id || saved.data.targetId !== target.id
     || saved.data.targetEnvironment !== target.name || saved.data.edge.hostname !== saved.data.hostname) {
@@ -443,7 +448,7 @@ export async function planDomainHandoff(ctx: CommandContext, params: Params, all
       if (prepared.ready || !dnsStepFits(review, observed.dns, 'direct', prepared.actions)) return stop('The DNS plan did not update the one recorded CNAME in place. The current route is kept.');
       for (const action of prepared.actions) if (action.type === 'update') action.reason = observed.awaitingCertificate
         ? `Point ${review.hostname} to ${dnsStep.googleHost} and disable the Cloudflare proxy so Google can issue the certificate. HTTPS can be unavailable until Google finishes. ${observed.rollback}`
-        : `Point the same DNS record for ${review.hostname} to ${dnsStep.googleHost} and turn off the Cloudflare proxy. Google’s certificate and direct health check passed. Keep the Worker route until public DNS and HTTPS verify.`;
+        : `Point the same DNS record for ${review.hostname} to ${dnsStep.googleHost} and turn off the Cloudflare proxy. Google’s certificate and direct health check passed. Keep the Worker route until public DNS and HTTPS verify. ${observed.rollback}`;
       return persistDnsPlanRun(ctx, { ...params, environment: observed.target, prepared, source: { kind: 'domain-handoff', stage: 'direct', review,
         googleHost: dnsStep.googleHost, mapping: observed.mapping.sourceFingerprint, ...(observed.awaitingCertificate && { allowPendingCertificate: true }) } });
     }

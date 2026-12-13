@@ -30,6 +30,7 @@ import * as setup from '../../domain/services/gcp-project-setup.service.js';
 import * as ciAccess from '../infrastructure-engine-ci.js';
 import * as repository from '../local-repository.js';
 import * as github from '../../domain/services/github-ops.service.js';
+import * as dnsDiscovery from '../../adapters/dns-observation/discover-zone.js';
 import * as dnsHosting from '../dns-hosting.js';
 import * as engineSecrets from '../engine-secrets.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
@@ -76,6 +77,19 @@ function fixture(secrets: Record<string, unknown> = {}) {
 }
 
 describe('launch exact saved-plan approval', () => {
+  it('preserves a Google HTTPS frontend’s observed readiness for the default www review', async () => {
+    const f = fixture();
+    const hostname = 'example.org';
+    f.spec.environments.staging.googleHttpsLoadBalancer = { hostname, service: 'web',
+      dns: { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'owner' } } };
+    new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
+    f.plan.mockResolvedValue({ actions: [], customDomains: [{ name: hostname, status: 'serving' }] } as never);
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released' }] } as never);
+    const launched = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
+    expect(launched.data).toMatchObject({ status: 'live', domains: [{ name: hostname, status: 'serving' }],
+      suggestedCall: { command: 'hv_plan', input: { scope: 'domain-redirects' } } });
+  });
+
   const currentProject = 'example-customer-preview';
   const otherProject = 'example-customer-live';
   const repo = 'example/shop';
@@ -96,6 +110,64 @@ describe('launch exact saved-plan approval', () => {
     const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
     return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
   }
+  it('previews and applies only the reviewed Google release workflow access for an existing app', async () => {
+    const f = ciFixture({ staging: currentProject });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { provider: 'cloudrun', projectId: currentProject,
+      environmentId: 'us-central1', engine: { kind: 'opentofu' }, services: { web: { serviceId: 'running-web' } } });
+    const launch = (inputs: Record<string, unknown>) => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', ...inputs });
+    const planId = 'setup-fixture-ci-review';
+    f.grant.mockResolvedValueOnce({ actions: [], planId } as never);
+    const preview = await launch({stopAfter: 'ci-workflow'});
+    expect(preview.data).toMatchObject({status: 'needs_access', accessId: 'ci-release', grants: {planId}});
+    expect(preview.hint).toContain('browserAccess=ci-release');
+    expect(preview.agentInstruction?.message).toContain('stopAfter=ci-workflow');
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: false,
+      releases: [{ environmentName: 'staging', branch: 'main', autoDeploy: false }] }));
+    expect(f.plan).not.toHaveBeenCalled();
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+    expect((await launch({stopAfter: 'ci-workflow', approveAccess: ['ci-release']})).error?.message).toMatch(/browser approval/i);
+    expect((await launch({approveAccess: ['ci-release']})).error?.message).toMatch(/browser approval/i);
+    expect((await launch({stopAfter: 'infrastructure', browserAccess: 'ci-release', gcpSetupPlanId: planId})).error?.message).toMatch(/stopAfter=ci-workflow/i);
+    const stored = vi.spyOn(LocalReviewCatalog.prototype, 'get').mockReturnValueOnce({report: {ciReleaseAccess: ['reviewed']} } as never);
+    expect((await launch({browserAccess: 'storage', gcpSetupPlanId: planId})).error?.message).toMatch(/browserAccess=ci-release/i);
+    stored.mockRestore();
+    expect(f.grant).toHaveBeenCalledTimes(1);
+
+    f.grant.mockResolvedValueOnce({ provider: ciWorkloadIdentityProvider('987654321'), releaseIdentity: ciReleaseIdentity(currentProject) } as never);
+    // A browser continuation remains setup-only even when the caller leaves out stopAfter.
+    const result = await launch({browserAccess: 'ci-release', gcpSetupPlanId: planId});
+    expect(result.data, JSON.stringify(result)).toMatchObject({status: 'ready', phase: 'ci-workflow', ciWorkflow: {branch: 'main'}});
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({confirm: true, requireBrowserApproval: true, gcpSetupPlanId: planId}));
+    expect(f.plan).not.toHaveBeenCalled();
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+  });
+  it.each(['aws', 'azure'] as const)('offers a review for missing %s workflow bindings and stops on unreadable bindings', async provider => {
+    const f = ciFixture({ staging: null });
+    f.spec.environments.staging.hosting.provider = provider;
+    new ProjectSpecRepository().insert(f.project.id, 3, f.spec);
+    const input = { project: f.project.name, env: 'staging', stopAfter: 'ci-workflow' };
+    expect(await f.commands.execute('hv_launch', input)).toMatchObject({ ok: false, agentInstruction: { action: 'continue' },
+      error: { details: { suggestedCall: { command: 'hv_plan', input: { project: f.project.name, env: 'staging', scope: 'infrastructure' } } } } });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+    f.ctx.repos.environments.updatePlatformBindings(env.id, { engineCi: { provider: 'invalid' } });
+    expect(await f.commands.execute('hv_launch', input)).toMatchObject({ ok: false, agentInstruction: { action: 'stop_and_report' } });
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+  });
+  it.each([false, true])('does not grant release access without correctly bound Cloud Run workloads (wrong kind: %s)', async wrongKind => {
+    const f = ciFixture({ staging: currentProject });
+    if (wrongKind) {
+      const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+      f.ctx.repos.environments.updatePlatformBindings(env.id, { provider: 'cloudrun', projectId: currentProject,
+        environmentId: 'us-central1', engine: { kind: 'opentofu' }, services: { web: { jobName: 'wrong-kind' } } });
+    }
+    const result = await f.commands.execute('hv_launch', {project: f.project.name, env: 'staging', stopAfter: 'ci-workflow'});
+    expect(result.error?.message).toMatch(/complete Cloud Run workload bindings/i);
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue' }, next: ['hv_plan'],
+      error: { details: { suggestedCall: { command: 'hv_plan', input: { project: f.project.name, env: 'staging', scope: 'infrastructure' } } } } });
+    expect(f.grant).not.toHaveBeenCalled();
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+  });
   it.each([true, false])('uses an exact repository connection for undeclared Google project IDs (verified default: %s)', async verified => {
     const f = ciFixture({ staging: currentProject, partner: currentProject, standard: null, storefront: otherProject });
     if (verified) {
@@ -216,11 +288,13 @@ describe('launch exact saved-plan approval', () => {
     registerHvMigrateTools(f.commands, f.ctx);
     const compare = vi.spyOn(migration, 'migrateEnvironment');
     for (const status of ['verified', 'differs', 'blocked'] as const) {
-      compare.mockResolvedValueOnce(status === 'blocked' ? { status, message: 'Private provider diagnostics' }
+      compare.mockResolvedValueOnce(status === 'blocked' ? { status, message: 'Private provider diagnostics',
+        details: { checked: 0 }, nextCall: { command: 'hv_status', input: { project: f.project.name, env: 'staging' }, doing: 'checking the destination' } }
         : { status, target: 'staging', storage: [], message: 'Compared data',
           database: { tables: 2, rows: '10', match: status === 'verified', differences: ['private-table-name'] } });
       const result = await f.commands.execute('hv_migrate', { project: f.project.name, from: 'source', to: 'staging', gcpProjectId: 'example-project', verifyOnly: true });
       const data = (result.data ?? result.error?.details) as { resultRunId: string; reviewUrl: string };
+      if (status === 'blocked') expect(data).toMatchObject({ checked: 0, suggestedCall: { command: 'hv_status' }, resultRunId: expect.any(String) });
       expect(data.reviewUrl).toBe(reviewService.localReviewUrl(base, data.resultRunId));
       const artifact = new LocalReviewCatalog(directory).get(data.resultRunId)!;
       expect(artifact.kind).toBe('result');
@@ -259,10 +333,12 @@ describe('launch exact saved-plan approval', () => {
     expect(browserApprovedRunActions({ ...saved, plan: { ...saved.plan, specRevision: 2 } }, f.project.id)).toBeUndefined();
     expect(f.apply).not.toHaveBeenCalled();
     await f.commands.execute('hv_apply', apply);
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }),
+      expect.objectContaining({ run: expect.objectContaining({ id: saved.id }) }));
     f.apply.mockClear();
     await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', planId: saved.id });
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: saved.id, confirmActions: plan.confirmActions }),
+      expect.objectContaining({ run: expect.objectContaining({ id: saved.id }) }));
   });
   it('can apply a reopened plan once using the exact actions approved in chat', async () => {
     vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
@@ -282,7 +358,8 @@ describe('launch exact saved-plan approval', () => {
     f.apply.mockResolvedValue({ kind: 'executed', envName: 'staging', result: { success: true, applyRunId: 'chat-apply', receipts: [] } });
     const applied = await f.commands.execute('hv_apply', { project: f.project.name, planId: plan.planRunId, confirmActions: confirmation });
     expect(applied).toMatchObject({ ok: true, data: { applied: true } });
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: plan.planRunId, confirmActions: confirmation }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: plan.planRunId, confirmActions: confirmation }),
+      expect.objectContaining({ run: expect.objectContaining({ id: plan.planRunId }) }));
     expect(f.apply).toHaveBeenCalledOnce();
   });
   it('shares a read-only wait that observes an exact browser decision while the agent is working', async () => {
@@ -337,7 +414,8 @@ describe('launch exact saved-plan approval', () => {
       expect(await f.commands.execute('hv_review_wait', { ...waitForApproval, planId: other.planRunId, waitSeconds: 0 }))
         .toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
       await f.commands.execute('hv_apply', { planId: id, project: f.project.name, useBrowserApproval: true });
-      expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: id, confirmActions: saved.confirmActions }));
+      expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: id, confirmActions: saved.confirmActions }),
+        expect.objectContaining({ run: expect.objectContaining({ id }) }));
       new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
       expect(await check()).toMatchObject({ data: { status: 'unavailable' }, agentInstruction: { action: 'stop_and_report' } });
     } finally { await server.close(); }
@@ -499,7 +577,8 @@ describe('launch exact saved-plan approval', () => {
     const f = fixture(); const reviewed = f.saved('reviewed changes'); const different = f.saved('changed cost or dependencies'); f.plan.mockResolvedValue(different);
     const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', planId: reviewed.planRunId, confirmActions: reviewed.confirmActions });
     expect(f.plan).not.toHaveBeenCalled();
-    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }));
+    expect(f.apply).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ planId: reviewed.planRunId, confirmActions: reviewed.confirmActions }),
+      expect.objectContaining({ run: expect.objectContaining({ id: reviewed.planRunId }) }));
     expect(result, JSON.stringify(result)).toMatchObject({ ok: false, error: { message: 'SAVED_APPLY_REACHED' } });
   });
 
@@ -602,6 +681,38 @@ describe('launch exact saved-plan approval', () => {
     expect(sourceApply).toHaveBeenCalledWith({ project: f.project.id, planId: saved.id, confirmActions: [action.id] });
     expect(sourceApply.mock.invocationCallOrder[0]).toBeLessThan(sourcePlan.mock.invocationCallOrder[0]!);
     expect(f.apply).not.toHaveBeenCalled();
+  });
+
+  it('batches DNS zone discovery across multiple hostnames in one needs_dns response', async () => {
+    const f = fixture();
+    const spec = projectSpecSchema.parse({
+      version: 1, project: f.project.name, environments: {
+        staging: {
+          hosting: { provider: 'cloudrun', region: 'us-central1' },
+          services: { web: {} },
+          domain: 'example.com',
+          domains: [{ domain: 'www.example.com' }, { domain: 'env.example.com' }],
+        },
+      },
+    });
+    new ProjectSpecRepository().insert(f.project.id, 2, spec);
+    const zone = { provider: 'cloudflare' as const, zone: { id: 'a'.repeat(32), name: 'example.com', accountId: 'b'.repeat(32) } };
+    const discover = vi.spyOn(dnsDiscovery, 'discoverDnsZone').mockResolvedValue({ dns: zone });
+    const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
+    expect(result, JSON.stringify(result)).toMatchObject({
+      ok: true,
+      data: {
+        status: 'needs_dns',
+        hostname: 'example.com',
+        dns: zone,
+        hostnames: [
+          { hostname: 'example.com', dns: zone },
+          { hostname: 'www.example.com', dns: zone },
+          { hostname: 'env.example.com', dns: zone },
+        ],
+      },
+    });
+    expect(discover).toHaveBeenCalledTimes(3);
   });
 
 });

@@ -775,6 +775,74 @@ it('rejects a runtime service account from a different GCP project', async () =>
     expect(await status('worker-abc')).toMatchObject({ status: 'unknown', reason: expect.stringContaining('absent in region us-west1') });
   });
 
+  it('observes engine-managed Cloud Run jobs directly via jobName without probing services', async () => {
+    const adapter = new CloudRunAdapter();
+    await adapter.connect({
+      projectId: 'gcp-project',
+      region: 'us-central1',
+      credentials: JSON.stringify({
+        type: 'service_account',
+        project_id: 'gcp-project',
+        private_key_id: 'key-id',
+        private_key: 'dummy',
+        client_email: 'deploy@gcp-project.iam.gserviceaccount.com',
+        client_id: 'client-id',
+        auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+        token_uri: 'https://oauth2.googleapis.com/token',
+      }),
+    });
+    (adapter as unknown as { accessToken: string; tokenExpiry: Date }).accessToken = 'token';
+    (adapter as unknown as { accessToken: string; tokenExpiry: Date }).tokenExpiry = new Date(Date.now() + 60_000);
+
+    const environment = {
+      id: 'env-1',
+      name: 'staging-gcp',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'gcp-project',
+        environmentId: 'northamerica-northeast2',
+        services: {
+          cron: { jobName: 'cron-abc', resourceUid: 'uid-1', environmentLabel: 'env-1' },
+        },
+      },
+    };
+    let jobResponse: Record<string, unknown> | null = {
+      name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc',
+      uid: 'uid-1',
+      terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+    };
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      urls.push(url);
+      if (url.endsWith('/jobs/cron-abc')) {
+        return jobResponse ? Response.json(jobResponse) : new Response('', { status: 404 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    }));
+
+    const result = await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc');
+    expect(result).toEqual({ status: 'deployed' });
+    expect(urls).toEqual([
+      'https://run.googleapis.com/v2/projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc',
+    ]);
+
+    // A reconciling job must report deploying, not absent.
+    jobResponse = { name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc', uid: 'uid-1', reconciling: true };
+    expect(await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc'))
+      .toEqual({ status: 'deploying' });
+
+    // A replaced job with a different or missing UID must not report healthy.
+    jobResponse = { name: 'projects/gcp-project/locations/northamerica-northeast2/jobs/cron-abc', uid: 'other-uid', terminalCondition: { state: 'CONDITION_SUCCEEDED' } };
+    expect(await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc'))
+      .toMatchObject({ status: 'unknown', reason: expect.stringContaining('recorded resource identity') });
+
+    // Only a 404 reports the job as absent.
+    jobResponse = null;
+    expect(await adapter.getDeployStatus(environment as unknown as Parameters<typeof adapter.getDeployStatus>[0], 'cron-abc'))
+      .toMatchObject({ status: 'unknown', reason: expect.stringContaining('absent in region northamerica-northeast2') });
+  });
+
   it('explains the required IAM roles when Cloud Logging rejects log view access', async () => {
     const adapter = new CloudRunAdapter();
     await adapter.connect({

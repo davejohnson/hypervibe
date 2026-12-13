@@ -37,13 +37,14 @@ public enum MCPHostSkillError: LocalizedError {
 // Executes only the existing bundled CLI bootstrap, never an MCP session or a
 // provider command. The shared installer owns file/receipt/upgrade semantics.
 struct MCPHostSkillManager: Sendable {
+    let client: String
     var timeoutSeconds: TimeInterval = 10
 
     func status(launcherURL: URL) async -> MCPHostSkillStatus {
         do {
-            let data = try await run(launcherURL, arguments: ["install", "codex", "--skill-only", "--check"])
+            let data = try await run(launcherURL, arguments: ["install", client, "--skill-only", "--check"])
             let receipt = try JSONDecoder().decode(Receipt.self, from: data)
-            guard receipt.schema == 1, receipt.client == "codex",
+            guard receipt.schema == 1, receipt.client == client,
                 receipt.state != .notSupported,
                 Self.validVersion(receipt.packageVersion),
                 receipt.installedVersion.map(Self.validVersion) ?? true else {
@@ -61,7 +62,7 @@ struct MCPHostSkillManager: Sendable {
         if before.state == .modified { throw MCPHostSkillError.modified }
         guard before.needsUpdate else { throw MCPHostSkillError.unavailable }
         do {
-            _ = try await run(launcherURL, arguments: ["install", "codex", "--skill-only"])
+            _ = try await run(launcherURL, arguments: ["install", client, "--skill-only"])
         } catch {
             throw MCPHostSkillError.installationFailed
         }

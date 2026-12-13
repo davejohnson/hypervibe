@@ -13,14 +13,42 @@ import { ListBucketsCommand, S3Client } from '@aws-sdk/client-s3';
 import type { AwsAccess } from '../../src/adapters/providers/aws/aws-engine.client.js';
 import { ARM, AZURE_SCOPES, azureRest, type AzureTokenProvider } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { resourceKey, type NativeFixtureResource } from './lifecycle-live-harness.js';
+import { fixturePreview, type FixturePreview } from './fixture-authorization.js';
 
 export type EngineFixtureCloud = 'aws' | 'azure' | 'gcp';
 
+export function assertFixturePlanPlacement(engine: Record<string, any> | undefined, scope: {
+  cloud: EngineFixtureCloud; nativeProjectId: string; region: string; resourceGroup?: string;
+}): void {
+  const matches = scope.cloud === 'gcp'
+    ? engine?.gcpProjectId === scope.nativeProjectId && engine.region === scope.region
+    : scope.cloud === 'aws'
+      ? engine?.aws?.accountId === scope.nativeProjectId && engine.aws.region === scope.region
+      : engine?.azure?.subscriptionId === scope.nativeProjectId && engine.azure.resourceGroup === scope.resourceGroup;
+  if (!matches) throw new Error('The saved plan targets a different account, region or group from the approved fixture.');
+}
+
+export function isUnappliedGooglePlanConflict(receipts: Array<{ status: string; error?: string; message?: string }>): boolean {
+  const blocked = receipts.filter(receipt => receipt.status !== 'skipped_noop' && receipt.status !== 'aborted');
+  return blocked.length > 0 && blocked.every(receipt => receipt.status === 'blocked' && (receipt.error ?? receipt.message) ===
+    'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.');
+}
+
+export function retryGoogleFixtureUpdate<T extends Record<string, any>>(freshPlan: () => Promise<T>, target: Pick<FixturePreview, 'profile' | 'project' | 'environment'>) {
+  let used = false;
+  return async (previous: T, receipts: Parameters<typeof isUnappliedGooglePlanConflict>[0]): Promise<T | undefined> => {
+    if (used || !isUnappliedGooglePlanConflict(receipts)) return;
+    used = true;
+    const next = await freshPlan();
+    if (JSON.stringify(fixturePreview(previous, target).actions) === JSON.stringify(fixturePreview(next, target).actions)) return next;
+  };
+}
+
 /** What the spec calls each cloud's hosting, database and file storage. */
 const SPEC_NAMES = {
-  aws: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds', placement: 'app' }, storage: 's3' },
+  aws: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds', placement: 'app', version: 17 }, storage: 's3' },
   azure: { hosting: { provider: 'azure', engine: 'opentofu' }, database: { provider: 'azure-postgres', placement: 'app', version: 17 }, storage: 'azureblob' },
-  gcp: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql' }, storage: 'gcs' },
+  gcp: { hosting: { provider: 'cloudrun' }, database: { provider: 'cloudsql', deletionProtection: false, version: 16 }, storage: 'gcs' },
 } as const;
 
 /**
@@ -35,8 +63,6 @@ export function engineFixtureEnvironment(cloud: EngineFixtureCloud, revision: 'c
     production: false,
     hosting: { ...SPEC_NAMES[cloud].hosting, ...(region ? { region } : cloud === 'gcp' ? { region: connectionRegion } : {}) },
     database: SPEC_NAMES[cloud].database,
-    // Google Cloud also gets a cache, so teardown is shown to remove it. The app does not use it.
-    ...(cloud === 'gcp' ? { cache: { provider: 'memorystore', region: region ?? connectionRegion } } : {}),
     storage: { files: { provider: SPEC_NAMES[cloud].storage, type: 'bucket', region: region ?? connectionRegion, injectInto: ['web'] } },
     services: {
       web: { workloadKind: 'web', ...(webStart ? { startCommand: webStart } : {}), healthCheckPath: '/health', public: true },
@@ -45,6 +71,7 @@ export function engineFixtureEnvironment(cloud: EngineFixtureCloud, revision: 'c
         pendingWorkQuery: "SELECT count(*) FROM conformance_jobs WHERE status = 'queued'",
         nextWorkAtQuery: "SELECT min(run_at) FROM conformance_jobs WHERE status = 'queued'",
       } },
+      queueworker: { workloadKind: 'worker', mode: 'on-demand', startCommand: 'node server.mjs queueworker' },
       scheduled: { workloadKind: 'cron', cronSchedule: '*/2 * * * *', startCommand: 'node server.mjs scheduled' },
     },
     email: { enabled: false }, envVars: { CONFORMANCE_APP_REVISION: revision }, deploy: { strategy: 'manual' },
@@ -52,8 +79,8 @@ export function engineFixtureEnvironment(cloud: EngineFixtureCloud, revision: 'c
 }
 
 /** The app's answer must show the revision and recent proof from every workload and from storage. */
-export function engineFixtureResponseProblem(status: number, value: unknown, revision: string, start?: { entrypoint: boolean; startedWith: string | null }): string | undefined {
-  const body = value as { entrypoint?: boolean; startedWith?: string | null; service?: string; revision?: string; database?: boolean; worker?: boolean; onDemand?: boolean; scheduled?: boolean; storage?: boolean } | null;
+export function engineFixtureResponseProblem(status: number, value: unknown, revision: string, start?: { entrypoint: boolean; startedWith: string | null }, requireQueueWorker = true): string | undefined {
+  const body = value as { entrypoint?: boolean; startedWith?: string | null; service?: string; revision?: string; database?: boolean; worker?: boolean; onDemand?: boolean; queueWorker?: boolean; scheduled?: boolean; storage?: boolean } | null;
   if (status !== 200 || body?.service !== 'hypervibe-provider-conformance') return `the web service did not answer as the fixture (HTTP ${status})`;
   if (body.revision !== revision) return `the web service is not serving the ${revision} revision`;
   if (start && (body.entrypoint !== start.entrypoint || (body.startedWith ?? null) !== start.startedWith)) {
@@ -64,6 +91,7 @@ export function engineFixtureResponseProblem(status: number, value: unknown, rev
   if (body.storage !== true) return 'the web service could not write a file to its storage and read it back';
   if (body.scheduled !== true) return 'the scheduled job has not run in the last five minutes';
   if (body.onDemand !== true) return 'the on-demand worker has not finished queued work in the last five minutes';
+  if (requireQueueWorker && body.queueWorker !== true) return 'the queue-triggered on-demand worker has not finished queued work in the last five minutes';
   return undefined;
 }
 
@@ -184,9 +212,10 @@ async function gcpList(access: GcpFixtureAccess, url: string, key: string): Prom
 /**
  * What an environment can create in the fixture's Google project and region: Cloud Run
  * services, jobs and worker pools, database instances, buckets, secrets, schedules,
- * workflows, caches and queues. Images in the project's shared repository are not listed. A failed read throws.
+ * workflows and queues. Older fixtures may also need cache inventory during cleanup.
+ * Images in the project's shared repository are not listed. A failed read throws.
  */
-export async function readGcpInventory(access: GcpFixtureAccess): Promise<NativeFixtureResource[]> {
+export async function readGcpInventory(access: GcpFixtureAccess, includeLegacyCache = false, includeCloudTasks = false): Promise<NativeFixtureResource[]> {
   const place = `projects/${access.projectId}/locations/${access.region}`;
   const kinds: Array<[type: string, url: string, key: string]> = [
     ['run-service', `https://run.googleapis.com/v2/${place}/services`, 'services'],
@@ -197,10 +226,11 @@ export async function readGcpInventory(access: GcpFixtureAccess): Promise<Native
     ['secret', `https://secretmanager.googleapis.com/v1/projects/${access.projectId}/secrets`, 'secrets'],
     ['schedule', `https://cloudscheduler.googleapis.com/v1/${place}/jobs`, 'jobs'],
     ['workflow', `https://workflows.googleapis.com/v1/${place}/workflows`, 'workflows'],
-    ['cache', `https://redis.googleapis.com/v1/${place}/instances`, 'instances'],
     ['queue-topic', `https://pubsub.googleapis.com/v1/projects/${access.projectId}/topics`, 'topics'],
     ['queue-subscription', `https://pubsub.googleapis.com/v1/projects/${access.projectId}/subscriptions`, 'subscriptions'],
   ];
+  if (includeCloudTasks) kinds.push(['cloud-tasks-queue', `https://cloudtasks.googleapis.com/v2/${place}/queues`, 'queues']);
+  if (includeLegacyCache) kinds.push(['cache', `https://redis.googleapis.com/v1/${place}/instances`, 'instances']);
   const found: NativeFixtureResource[] = [];
   for (const [type, url, key] of kinds) {
     for (const entry of await gcpList(access, url, key)) {

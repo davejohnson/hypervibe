@@ -3,7 +3,6 @@ import { SpecStore } from '../spec/spec.store.js';
 import { removedPushDeployNotice } from './workflow-deploy-notice.js';
 import { pendingCredentialOperations } from './runtime-rollout.service.js';
 import { prepareGitHubCredentialRollout, observeGitHubCredentialRollout } from '../../adapters/providers/github/github-credential-activation.js';
-import { acceptedCredentialCiInputs } from './accepted-credential-inputs.js';
 import { createHash } from 'crypto';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { githubPackagePullSetup, githubPackagePullSource } from '../../adapters/providers/github/package-pull.js';
@@ -17,6 +16,8 @@ import type { Project } from '../entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import {
+  GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
+  hasDeploymentAdmissionGate,
   branchDeployWorkflowPath,
   buildBranchDeployWorkflow,
   getGitHubAdapter,
@@ -36,10 +37,17 @@ import { getVerifiedAppStoreConnectCredentials } from './appstore-ops.service.js
 import { proposeGitHubInfrastructureFiles } from './github-infrastructure.service.js';
 import { connectionSetupDetails, formatConnectionGuidance, savedGitHubKeyTooNarrowHint } from './connection-guidance.js';
 import { resolveExternalDatabaseUrl } from './database-ops.service.js';
+import path from 'node:path';
 import {
   APPLIED_SPEC_HASH_OPERATION,
   APPLIED_SPEC_HASH_VARIABLE,
+  deploymentAdmissionHash,
+  deploymentAdmissionHashForApply,
+  environmentDeploymentContractHash,
   environmentDeploymentContractHashForApply,
+  isLegacyContractHashWorkflow,
+  legacyEnvironmentDeploymentContractHash,
+  legacyEnvironmentDeploymentContractHashForApply,
 } from './deployment-contract.service.js';
 import { managedCiReleaseArtifactName } from './managed-ci-evidence.js';
 
@@ -443,7 +451,13 @@ type WorkflowSelection = {
 type WorkflowResolution = { ok: false; reason: 'target-missing' | 'bindings-incomplete'; error: string } | ({ ok: true } & ManagedWorkflowContract);
 
 export function resolveManagedWorkflowContract(params: WorkflowSelection, intent: 'use-installed' | 'publish' | 'rollback' = 'use-installed'): WorkflowResolution {
-  const { targets, migration } = resolveBranchDeployTargets(params.project);
+  let resolved: ReturnType<typeof resolveBranchDeployTargets>;
+  try { resolved = resolveBranchDeployTargets(params.project, undefined, params.environmentName); }
+  catch (error) {
+    if (!params.environmentSpec.ios?.release?.serverEnvironment || !(error instanceof Error)) throw error;
+    return { ok: false, reason: 'bindings-incomplete', error: error.message };
+  }
+  const { targets } = resolved;
   const target = targets.find((candidate) => candidate.environmentName === params.environmentName);
   if (!target) {
     return {
@@ -452,6 +466,7 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
       error: `No GitHub Actions deploy target found for environment "${params.environmentName}".`,
     };
   }
+  const migration = resolved.migrationFor(target);
   const missingBindings = missingManagedCiReleaseBindings(target);
   if (missingBindings.length > 0) {
     return {
@@ -471,24 +486,37 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
     return { ok: true, target: candidate, workflow, inputHash, binding, environment,
       renderedContentHash: workflowFilesContentHash(workflowFiles(workflow)), ...(pinned && { useRecordedContent: true }) };
   };
-  const hash = (candidate: NonNullable<typeof target>, revision: 0 | 1 = 1) =>
-    githubActionsWorkflowInputHash({ provider, target: candidate, migration, ios }, revision);
+  const hash = (candidate: NonNullable<typeof target>, revision: 0 | 1 = 1, rendererRevision = GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION) =>
+    githubActionsWorkflowInputHash({ provider, target: candidate, migration, ios }, revision, rendererRevision);
   const desiredHash = hash(target);
   if (binding?.inputHash && binding.contentHash && binding.inputHash !== desiredHash) {
-    // Historical kind and trigger values are authenticated by the accepted input hash. The caller
+    // Historical kind, trigger and renderer values are authenticated by the accepted input hash. The caller
     // checks the corresponding installed files before using the result for release or rollback.
+    // Revision 9 used the previous marker format. Its exact reviewed workflow can
+    // still run with that format when all current inputs and source checks match.
+    // A v9 consumer cannot verify newer evidence from another release.
+    const consumesEvidence = target.promoteFromEnvironment || target.api || ios?.release;
+    const rendererRevisions = intent === 'publish' && consumesEvidence
+      ? [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION]
+      : [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, 9];
     const roles = params.environmentSpec.production;
     const kinds = roles === true ? ['production'] as const : roles === false
       ? ['custom', 'development', 'test', 'staging'] as const
       : ['production', 'custom', 'development', 'test', 'staging'] as const;
     function accepted(candidate: NonNullable<typeof target>): WorkflowResolution | undefined {
-      for (const kind of kinds) {
-        const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
-        const previous = { ...candidate, kind, autoDeployOnPush };
-        const previousHash = hash(previous);
-        if (previousHash === binding?.inputHash) return compile(previous, previousHash, intent !== 'publish');
-        if (intent === 'rollback' && kind === 'production' && hash(previous, 0) === binding?.inputHash) {
-          return compile(previous, binding.inputHash, true);
+      for (const rendererRev of rendererRevisions) {
+        if (hash(candidate, 1, rendererRev) === binding?.inputHash) {
+          return compile(candidate, binding.inputHash, intent !== 'publish');
+        }
+        if (intent === 'publish' && rendererRev !== GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION) continue;
+        for (const kind of kinds) {
+          const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
+          const previous = { ...candidate, kind, autoDeployOnPush };
+          const previousHash = hash(previous, 1, rendererRev);
+          if (previousHash === binding?.inputHash) return compile(previous, previousHash, intent !== 'publish' || rendererRev !== GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION);
+          if (intent === 'rollback' && kind === 'production' && hash(previous, 0, rendererRev) === binding?.inputHash) {
+            return compile(previous, binding.inputHash, true);
+          }
         }
       }
     }
@@ -503,7 +531,7 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
         let upstream: string | undefined = source.environmentName;
         while (upstream && upstream !== target.environmentName) upstream = promotionSources.get(upstream);
         if (upstream === target.environmentName) continue;
-        const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName });
+        const historical = resolveBranchDeployTargets(params.project, { target: target.environmentName, source: source.environmentName }, params.environmentName);
         const promoted = historical.targets.find(t => t.environmentName === target.environmentName)!;
         const confirmed = accepted(promoted);
         if (confirmed) return confirmed;
@@ -620,14 +648,6 @@ async function resolveManagedWorkflowSecrets(params: {
       params.environmentName
     );
     if (databaseUrlSecret) availableSecrets.push(databaseUrlSecret);
-  }
-  // An explicit accepted role owns these exact destinations. Future CI sync
-  // must not restore an older connection value or pick up a local file edit.
-  for (const tracked of acceptedCredentialCiInputs(params.project, params.repository, params.environmentName)) {
-    if (!params.workflow.requiredSecrets.includes(tracked.name)) continue;
-    availableSecrets = availableSecrets.filter(secret => secret.name !== tracked.name);
-    if (tracked.value !== undefined) availableSecrets.push({ name: tracked.name, value: tracked.value });
-    else providerError = 'A declared credential role has not completed reviewed synchronization. Recover its credential plan before CI synchronization.';
   }
   const availableSecretNames = availableSecrets.map((secret) => secret.name);
   const appStore = appStoreSecretsForGitHubActions(params.environmentSpec);
@@ -1310,8 +1330,11 @@ export async function planGitHubActionsAppliedSpecHash(params: {
     return { warnings };
   }
 
-  const desiredHash = environmentDeploymentContractHashForApply(spec, environmentName);
-  const action = (type: 'update' | 'noop', verified: boolean, reason: string): PlanAction => ({
+  const admissionHash = deploymentAdmissionHashForApply(spec, environmentName);
+  let gateReview: { workflowHash: string; previousHash: string | null } | undefined;
+  const scopedHash = environmentDeploymentContractHashForApply(spec, environmentName);
+  const legacyHash = legacyEnvironmentDeploymentContractHashForApply(spec, environmentName);
+  const action = (type: 'update' | 'noop', verified: boolean, reason: string, desiredHash: string): PlanAction => ({
     id: `ci:github-actions:${environmentName}:applied-spec-hash`,
     type,
     resource: { kind: 'ci', name: `applied-spec-hash:${environmentName}`, provider: 'github' },
@@ -1323,6 +1346,7 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       repository: repo,
       environmentName,
       variableName: APPLIED_SPEC_HASH_VARIABLE,
+      ...(gateReview && { gateReview }),
       desiredHash,
     },
   });
@@ -1334,7 +1358,8 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       action: action(
         'update',
         false,
-        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`
+        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+        scopedHash
       ),
       warnings,
     };
@@ -1347,14 +1372,48 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       environmentName,
       APPLIED_SPEC_HASH_VARIABLE
     );
-    const matches = current?.value === desiredHash;
+    let desiredHash = scopedHash;
+    let verified = true;
+    if (scopedHash !== legacyHash || admissionHash !== scopedHash) {
+      const workflowPath = branchDeployWorkflowPath(environmentSpec.hosting.provider, environmentName);
+      const branch = environmentSpec.deploy?.branch ?? 'main';
+      try {
+        const liveWorkflow = await adapterResult.adapter.getFileContent(owner, repoName, workflowPath, branch);
+        if (admissionHash !== scopedHash) {
+          if (!liveWorkflow || !liveWorkflow.includes('deploymentContractFingerprint')) throw new Error('No supported deployment gate was observed.');
+          gateReview = { workflowHash: sha256(liveWorkflow), previousHash: current?.value ?? null };
+          if (hasDeploymentAdmissionGate(liveWorkflow, environmentName)) desiredHash = admissionHash;
+        }
+        if (typeof liveWorkflow === 'string' && isLegacyContractHashWorkflow(liveWorkflow)) {
+          desiredHash = legacyHash;
+          if (current?.value !== legacyHash) {
+            warnings.push(
+              `Workflow ${workflowPath} is pinned to a previous deployment contract check that includes sibling environments; recording the matching legacy hash so deploys stay unblocked.`
+            );
+          }
+        }
+      } catch (error) {
+        verified = false;
+        // Preserve a working legacy marker rather than overwriting it during a transient workflow-read error.
+        if (current?.value && [admissionHash, scopedHash, legacyHash].includes(current.value)) desiredHash = current.value;
+        warnings.push(
+          `Cannot verify whether workflow ${workflowPath} supports scoped deployment contract hashes: `
+          + (error instanceof Error ? error.message : String(error))
+        );
+      }
+    }
+    const matches = verified && current?.value === desiredHash;
+    const preserveWorkingMarker = !verified && current?.value === desiredHash;
     return {
       action: action(
-        matches ? 'noop' : 'update',
-        true,
+        matches || preserveWorkingMarker ? 'noop' : 'update',
+        verified,
         matches
           ? 'GitHub Actions deployment contract is reconciled'
-          : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`
+          : preserveWorkingMarker
+            ? 'Preserving the existing deployment record while the workflow version cannot be verified'
+            : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+        desiredHash
       ),
       warnings,
     };
@@ -1367,7 +1426,8 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       action: action(
         'update',
         false,
-        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`
+        `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
+        scopedHash
       ),
       warnings,
     };
@@ -1378,6 +1438,8 @@ export async function applyGitHubActionsAppliedSpecHash(params: {
   project: Project;
   environmentName: string;
   desiredHash: string;
+  spec: ProjectSpec;
+  gateReview?: unknown;
 }): Promise<{ success: boolean; message: string; error?: string; data?: Record<string, unknown> }> {
   const { project, environmentName, desiredHash } = params;
   const writer = await verifiedGitHubCiWriter(project);
@@ -1385,6 +1447,20 @@ export async function applyGitHubActionsAppliedSpecHash(params: {
   const { adapter, repository: repo, owner, repo: repoName } = writer;
 
   try {
+    if (deploymentAdmissionHashForApply(params.spec, environmentName) !== environmentDeploymentContractHashForApply(params.spec, environmentName)) {
+      const env = params.spec.environments[environmentName]!;
+      const review = asRecord(params.gateReview);
+      const [workflow, current] = await Promise.all([
+        adapter.getFileContent(owner, repoName, branchDeployWorkflowPath(env.hosting.provider, environmentName), env.deploy?.branch ?? 'main'),
+        adapter.getEnvironmentVariable(owner, repoName, environmentName, APPLIED_SPEC_HASH_VARIABLE),
+      ]);
+      if (!workflow || !review || sha256(workflow) !== review.workflowHash || (current?.value ?? null) !== review.previousHash
+        || desiredHash !== (hasDeploymentAdmissionGate(workflow, environmentName) ? deploymentAdmissionHashForApply
+          : isLegacyContractHashWorkflow(workflow) ? legacyEnvironmentDeploymentContractHashForApply
+          : environmentDeploymentContractHashForApply)(params.spec, environmentName)) {
+        return { success: false, message: 'The reviewed deployment workflow or applied record changed. Run hv_plan again.' };
+      }
+    }
     await adapter.setEnvironmentVariable(
       owner,
       repoName,
@@ -1418,6 +1494,70 @@ export async function applyGitHubActionsAppliedSpecHash(params: {
       desiredHash,
     },
   };
+}
+
+export type ManagedCiAppliedContractMismatch = {
+  environment: string;
+  targetRef: string;
+  appliedHash: string | null;
+  desiredHash: string;
+};
+
+/**
+ * Preflight for hv_ci_trigger: when dispatching a managed GitHub Actions deploy
+ * workflow (non-rollback), detect a definite HYPERVIBE_APPLIED_SPEC_HASH mismatch
+ * before spending a runner on a guaranteed safety-gate failure. Fails open on
+ * observation errors so the workflow gate remains the authoritative boundary.
+ */
+export async function checkManagedCiAppliedContractBeforeTrigger(params: {
+  adapter: GitHubAdapter;
+  owner: string;
+  repo: string;
+  spec: ProjectSpec;
+  definition: string;
+  ref: string;
+  targetCommit?: string;
+  inputs?: Record<string, string>;
+}): Promise<ManagedCiAppliedContractMismatch | null> {
+  if (params.inputs?.rollback === 'true') return null;
+  const requestedBase = path.posix.basename(params.definition.trim());
+  if (!requestedBase) return null;
+
+  const matches = Object.entries(params.spec.environments)
+    .filter(([envName, envSpec]) =>
+      environmentUsesGitHubActionsDeploy(envSpec)
+      && path.posix.basename(branchDeployWorkflowPath(envSpec.hosting.provider, envName)) === requestedBase
+    );
+  if (matches.length !== 1) return null;
+  const [envName, envSpec] = matches[0]!;
+  const workflowPath = branchDeployWorkflowPath(envSpec.hosting.provider, envName);
+  const targetRef = params.inputs?.commit_sha?.trim() || params.targetCommit || params.ref;
+
+  try {
+    const [appliedVar, rawSpec] = await Promise.all([
+      params.adapter.getEnvironmentVariable(params.owner, params.repo, envName, APPLIED_SPEC_HASH_VARIABLE),
+      params.adapter.getFileContent(params.owner, params.repo, '.hypervibe/spec.json', targetRef),
+    ]);
+    if (!rawSpec) return null;
+    const remoteSpec = JSON.parse(rawSpec) as Record<string, unknown>;
+    const scopedHash = environmentDeploymentContractHash(remoteSpec, envName);
+    const legacyHash = legacyEnvironmentDeploymentContractHash(remoteSpec, envName);
+    const appliedHash = appliedVar?.value?.trim() || null;
+    if (appliedHash === scopedHash && scopedHash === legacyHash) return null;
+    const workflowContent = await params.adapter.getFileContent(params.owner, params.repo, workflowPath, params.ref);
+    if (!workflowContent || !workflowContent.includes(APPLIED_SPEC_HASH_VARIABLE)) {
+      return null;
+    }
+    const admission = hasDeploymentAdmissionGate(workflowContent, envName) ? deploymentAdmissionHash(remoteSpec, envName) : undefined;
+    if (admission && appliedHash === admission) return null;
+    const legacyOnly = isLegacyContractHashWorkflow(workflowContent);
+    if (legacyOnly ? appliedHash === legacyHash : (appliedHash === scopedHash || appliedHash === legacyHash)) {
+      return null;
+    }
+    return { environment: envName, targetRef, appliedHash, desiredHash: legacyOnly ? legacyHash : admission ?? scopedHash };
+  } catch {
+    return null;
+  }
 }
 
 async function findVerifiedRelease(params: {

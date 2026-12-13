@@ -80,10 +80,10 @@ describe('declaring the services a secret reaches', () => {
     expect(issues({ SIGNING_KEY: { ...generated, services: ['web'] } }, provider)).toHaveLength(1);
   });
 
-  it('refuses named services on a tracked credential and on a secret with no runtime environment', () => {
+  it('rejects removed legacy credential tracking and named services with no runtime environment', () => {
     const credential = { role: 'source-api', label: 'Source API key', purpose: 'Reads the source system', kind: 'opaque', source: 'env:PRIVATE_INPUT' };
     const tracked = projectSpecSchema.safeParse(document({ SOURCE_KEY: { ...delegated, services: ['catchup'], credential } }));
-    expect(tracked.error?.issues.map(issue => issue.message).filter(message => message.includes('credential tracking'))).toHaveLength(1);
+    expect(tracked.error?.issues.map(issue => issue.message).filter(message => message.includes('credential role tracking'))).toHaveLength(1);
     expect(issues({ SOURCE_KEY: { ownership: 'delegated', principal: 'owner', githubActions: { repository: true }, services: ['catchup'] } }))
       .toContainEqual({ path: 'secrets.SOURCE_KEY.services', message: 'services limits runtime injection and requires at least one runtime environment' });
   });

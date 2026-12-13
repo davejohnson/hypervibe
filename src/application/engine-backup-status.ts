@@ -24,6 +24,7 @@ export async function engineBackupStatus(project: Project, environment: Environm
   const database = point && status !== 'unknown'
     ? { status, source: point.source, kind: point.kind, latestRecoveryPoint: point.latestAt, ...(point.backupRunId && { backupRunId: point.backupRunId }) }
     : { status: 'unknown' };
-  return { ...(spec.database?.automatedBackups && { database: { scope: 'server or cluster', ...database } }),
+  return { ...(spec.database?.automatedBackups && { database: { scope: 'server or cluster', ...database,
+      ...(point?.latestAutomaticBackup && { latestAutomaticBackup: point.latestAutomaticBackup }) } }),
     ...(buckets.length && { buckets }), scheduledIsolatedRestore: 'unsupported' as const };
 }

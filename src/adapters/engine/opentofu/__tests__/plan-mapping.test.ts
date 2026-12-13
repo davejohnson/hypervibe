@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { interpretApplyEvents, parseEnginePlan, translateEnginePlan } from '../plan-mapping.js';
+import { actionCreates, interpretApplyEvents, parseEnginePlan, translateEnginePlan } from '../plan-mapping.js';
 import { buildCloudRunConfiguration, gcpEngineAuthentication } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { redactEngineOutput } from '../runner.js';
 
@@ -111,6 +111,20 @@ describe('engine plan translation', () => {
     ])) });
     expect(actions[0]!.diff).toEqual([{ field: 'google_cloud_run_v2_service.template.0.template.0.containers.0.image' }]);
     expect(JSON.stringify(actions[0]!.diff)).not.toContain('registry');
+  });
+
+  it('tells a resource that would be created from one that is updated, replaced or unchanged', () => {
+    const web = 'google_cloud_run_v2_service.web';
+    const planned = (actions: string[]) => translateEnginePlan({ provider: 'gcp', configuration, segment, parsed: parseEnginePlan(plan([
+      { address: web, type: 'google_cloud_run_v2_service', actions, before: actions[0] === 'create' ? null : { name: 'a' }, after: { name: 'b' } },
+    ])) }).actions[0];
+    expect(actionCreates(planned(['create']), web)).toBe(true);
+    expect(actionCreates(planned(['update']), web)).toBe(false);
+    expect(actionCreates(planned(['delete', 'create']), web)).toBe(false);
+    expect(actionCreates(planned(['no-op']), web)).toBe(false);
+    expect(actionCreates(planned(['create']), 'google_cloud_run_v2_service.we')).toBe(false);
+    expect(actionCreates({ reason: 'OpenTofu will update a.b, create c.d. This removes the existing database copy x.' }, 'c.d')).toBe(true);
+    expect(actionCreates(undefined, web)).toBe(false);
   });
 
   it('requires confirmation for replacement and reports no-ops as noop without a segment', () => {

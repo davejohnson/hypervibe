@@ -37,7 +37,6 @@ export async function applyProjectCareDefaults(
     (!spec.devops || selection?.ci?.provider === 'github-actions') &&
     (!remote || parseGitHubRepoFromRemote(remote)?.toLowerCase() === repository.toLowerCase());
   let branch: Promise<string | undefined> | undefined;
-  const pending: string[] = [];
   for (const [name, env] of Object.entries(spec.environments)) {
     const provider = env.hosting.provider;
     if (!storageProvider[provider]) continue;
@@ -65,21 +64,8 @@ export async function applyProjectCareDefaults(
         }
       }
     }
-    if (githubActions && spec.projectCare?.runtimeObservation && !env.runtimeObservation &&
-        (!prior || !previous?.projectCare?.runtimeObservation || previous.projectCare.pendingRuntimeObservation?.includes(name))) {
-      branch ??= defaultBranch(repository);
-      const ref = await branch;
-      if (ref && /^[A-Za-z0-9_-][A-Za-z0-9._/-]*$/.test(ref) && !ref.includes('..') && !ref.endsWith('/') &&
-          /^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
-        // The existing OIDC planner binds the observer to a committed source remote.
-        spec.gitRemoteUrl ??= 'https://github.com/' + repository + '.git';
-        env.runtimeObservation = { branch: ref, intervalMinutes: 15 };
-      } else if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(name)) {
-        warnings.push(`Runtime observation for ${name} requires a lowercase environment name containing letters, numbers or hyphens.`);
-      } else {
-        pending.push(name);
-        warnings.push(`Runtime observation for ${name} is waiting for the verified GitHub default branch. Connect GitHub and run hv_spec with an empty spec patch to retry.`);
-      }
+    if (spec.projectCare?.alarms && env.alarms === undefined && (!prior || !previous?.projectCare?.alarms)) {
+      env.alarms = true;
     }
     if (!spec.projectCare?.backups || env.backups?.mode === 'disabled') continue;
     const onboarding = !previous?.projectCare?.backups;
@@ -92,8 +78,7 @@ export async function applyProjectCareDefaults(
     }
   }
   if (spec.projectCare) {
-    if (pending.length) spec.projectCare.pendingRuntimeObservation = pending.sort();
-    else delete spec.projectCare.pendingRuntimeObservation;
+    delete spec.projectCare.pendingRuntimeObservation;
   }
   return warnings;
 }

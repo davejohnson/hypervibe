@@ -8,14 +8,14 @@ import type { ProjectSpec } from '../../domain/spec/spec.schema.js';
 
 const SECRET = 'generated-value-that-must-stay-on-the-page';
 
-function request(url: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; body: string }> {
+function request(url: string, options: { method?: string; headers?: Record<string, string>; body?: string } = {}): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
   return new Promise((resolve, reject) => {
     const target = new URL(url);
     const req = http.request({ hostname: '127.0.0.1', port: target.port, path: target.pathname, method: options.method ?? 'GET',
       headers: { host: target.host, ...(options.headers ?? {}) } }, (res) => {
       let body = '';
       res.on('data', (chunk) => { body += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode ?? 0, body }));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
     });
     req.on('error', reject);
     if (options.body) req.write(options.body);
@@ -54,6 +54,9 @@ describe('copying a generated secret on a local page', () => {
     const nonce = url.pathname.split('/').pop()!;
     const page = await request(opened);
     expect(page.status).toBe(200);
+    expect(page.headers['x-content-type-options']).toBe('nosniff');
+    expect(page.headers['cross-origin-resource-policy']).toBe('same-origin');
+    expect(page.headers['content-security-policy']).not.toContain('unsafe-inline');
     expect(page.body).toContain('FLOW_SCRIPT_KEY');
     expect(page.body).not.toContain(SECRET);
 

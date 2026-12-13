@@ -5,7 +5,7 @@ const execute = promisify(execFile);
 
 export async function initializeTestPostgres(initdb: string, data: string, user: string, env = process.env): Promise<void> {
   try {
-    await execute(initdb, ['-D', data, '-U', user, '--auth-local=trust', '--auth-host=reject', '--no-locale'], { env });
+    await execute(initdb, ['-D', data, '-U', user, '--auth-local=trust', '--auth-host=reject', '--no-locale', '--no-sync'], { env });
   } catch (error) {
     if (!(error instanceof Error) || !('stderr' in error) || typeof error.stderr !== 'string' ||
         !error.stderr.includes('could not create shared memory segment: No space left on device')) throw error;

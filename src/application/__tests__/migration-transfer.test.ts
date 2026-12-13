@@ -81,7 +81,7 @@ beforeAll(async () => {
   fixtureDirectory = mkdtempSync('/tmp/hv-migration-');
   await initializeTestPostgres(path.join(bin, 'initdb'), path.join(fixtureDirectory, 'data'), 'hv_admin');
   execFileSync(`${bin}/pg_ctl`, ['-D', path.join(fixtureDirectory, 'data'), '-l', path.join(fixtureDirectory, 'server.log'),
-    '-o', `-k ${fixtureDirectory} -h ""`, '-w', 'start'], { stdio: 'pipe' });
+    '-o', `-k ${fixtureDirectory} -h "" -c fsync=off -c synchronous_commit=off -c full_page_writes=off`, '-w', 'start'], { stdio: 'pipe' });
   admin = `postgresql://hv_admin@${encodeURIComponent(fixtureDirectory)}:5432/postgres`;
 }, 60_000);
 

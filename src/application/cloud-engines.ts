@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { DailyBucketArchive } from '../domain/services/daily-bucket-backup.service.js';
 import type { writeEngineCiWorkflow } from './engine-ci-workflow.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
@@ -9,18 +10,19 @@ import type { EngineCiBinding } from '../domain/spec/engine-ci-binding.js';
 import type { EngineCiReleaseTarget, GitHubOidcContext } from '../domain/ports/engine-ci.port.js';
 import type { EngineRollbackParams, PreparedRollback } from './engine-rollback.js';
 import type { StatelessRestoreInput } from './stateless-rollback.js';
-import type { ActionResult, ConvergeResult } from '../domain/plan/converge.executor.js';
+import type { ActionResult, ConvergeResult, PlanRunDocument } from '../domain/plan/converge.executor.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
-import { isEngineManaged } from '../domain/services/infrastructure-engine-selection.js';
+import { savedEngineTarget } from '../domain/plan/saved-engine-target.js';
 import type { DnsSpec } from '../domain/spec/dns.schema.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
-import type { EngineSecretStore } from './engine-secrets.js';
+import type { EngineSecretStore, SecretStoreBlocked } from './engine-secrets.js';
 import type { EngineReleaseResult, InfrastructurePlanResult } from './infrastructure-engine.js';
 
 export interface EnginePlanParams { project: Project; spec: ProjectSpec; specRevision: number; environmentName: string }
 export interface EngineApplyParams { project: Project; spec: ProjectSpec; specRevision: number; planId: string; confirmActions: string[] }
+export interface ReviewedEngineApply extends EngineApplyParams { document: PlanRunDocument }
 export interface EngineReleaseParams {
   project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
   services?: string[]; revision?: string; sourceDirectory?: string;
@@ -28,8 +30,14 @@ export interface EngineReleaseParams {
   /** Immutable application commit verified at the production command boundary. */
   reviewedCommit?: string;
 }
-export type EnginePlanOutcome = InfrastructurePlanResult | { blocked: string[]; missingOutsideKeys?: string[]; suggestedDns?: DnsSpec; suggestedDnsHostname?: string };
-export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string };
+export type EnginePlanOutcome = InfrastructurePlanResult | {
+  blocked: string[];
+  missingOutsideKeys?: string[];
+  suggestedDns?: DnsSpec;
+  suggestedDnsHostname?: string;
+  suggestedDnsEntries?: Array<{ hostname: string; dns: DnsSpec }>;
+};
+export type EngineApplyOutcome = { kind: 'executed'; envName: string; result: ConvergeResult; warnings?: string[] } | { kind: 'blocked'; reason: string; provider?: string };
 export type EngineReleaseOutcome =
   | { results: EngineReleaseResult[]; applyRunId: string; source?: { kind: string; revision: string; commitSha?: string; uncommittedChangesExcluded?: boolean } }
   | { blocked: string };
@@ -95,6 +103,8 @@ export interface CloudEngine {
   readSpend?(context: SpendContext): Promise<BillingReport>;
   /** Current state of the environment's cloud alarms, read on demand. */
   readAlarms?(context: SpendContext): Promise<import('../domain/services/alarm-report.js').AlarmReport>;
+  /** Recent CPU, memory, traffic, database and storage metrics, read on demand. */
+  readMetrics?(context: SpendContext): Promise<import('../domain/services/runtime-metrics.js').EnvironmentMetricsReport>;
   projectManagement: import('./project-management-state.js').PrepareProjectState;
   plan(ctx: CommandContext, params: EnginePlanParams): Promise<EnginePlanOutcome>;
   observeDomain?(ctx: CommandContext, params: EnginePlanParams, domain: string): Promise<import('./cloud-domain.js').CloudDomainObservation>;
@@ -127,13 +137,11 @@ export interface CloudEngine {
     /** Used when a failed removal gives no reason. */
     failure: string;
   };
-  apply(ctx: CommandContext, params: EngineApplyParams): Promise<EngineApplyOutcome>;
+  apply(ctx: CommandContext, params: ReviewedEngineApply): Promise<EngineApplyOutcome>;
   release(ctx: CommandContext, params: EngineReleaseParams): Promise<EngineReleaseOutcome>;
   /** Generates a repository workflow only after the exact applied CI binding exists. */
   ciWorkflow?(repositoryRoot: string, binding: unknown): Promise<ReturnType<typeof writeEngineCiWorkflow>>;
-  secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }>;
-  /** True when a saved plan document was produced by this engine. */
-  ownsPlan(document: { engine?: Record<string, unknown> }): boolean;
+  secretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | SecretStoreBlocked>;
 }
 
 // Engine modules load on first use: they import shared code from each other's
@@ -144,6 +152,7 @@ const gcp: CloudEngine = {
   id: 'gcp', hostingProvider: 'cloudrun', migration: 'full',
   readSpend: async context => (await import('./gcp-spend.js')).gcpSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).gcpAlarms(context),
+  readMetrics: async context => (await import('./environment-metrics.js')).gcpMetrics(context),
   planSpend: async (ctx, params) => (await import('./gcp-spend.js')).planGcpSpend(ctx, params),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'gcpBillingExportRead') throw new Error('The billing review belongs to a different provider.');
@@ -166,7 +175,6 @@ const gcp: CloudEngine = {
   apply: async (ctx, params) => (await import('./infrastructure-engine.js')).applyGcpInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine.js')).releaseGcpEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine.js')).gcpSecretStore(ctx, project, spec, environmentName),
-  ownsPlan: (document) => typeof document.engine?.gcpProjectId === 'string',
 };
 
 const aws: CloudEngine = {
@@ -191,6 +199,7 @@ const aws: CloudEngine = {
   plan: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsInfrastructureEngine(ctx, params),
   readSpend: async context => (await import('./environment-spend.js')).awsSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).awsAlarms(context),
+  readMetrics: async context => (await import('./environment-metrics.js')).awsMetrics(context),
   planSpend: async (ctx, params) => (await import('./aws-spend.js')).planAwsSpend(ctx, params),
   applySpend: async (ctx, params, review) => {
     if (review.operation !== 'awsCostExplorerRead') throw new Error('The billing review belongs to a different provider.');
@@ -209,7 +218,6 @@ const aws: CloudEngine = {
   release: async (ctx, params) => (await import('./infrastructure-engine-aws-release.js')).releaseAwsEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine-aws.js')).awsSecretStore(ctx, project, environmentName, spec),
   connect: async (params) => (await import('./aws-connect.js')).connectAwsStep(params),
-  ownsPlan: (document) => Boolean(document.engine?.aws),
 };
 
 const azure: CloudEngine = {
@@ -218,6 +226,7 @@ const azure: CloudEngine = {
   id: 'azure', hostingProvider: 'azure',
   readSpend: async context => (await import('./environment-spend.js')).azureSpend(context),
   readAlarms: async context => (await import('./environment-spend.js')).azureAlarms(context),
+  readMetrics: async context => (await import('./environment-metrics.js')).azureMetrics(context),
   openBucketArchive: async (...params) => (await import('./aws-azure-bucket-backups.js')).openAzureBucketArchive(...params),
   planBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).planAzureBucketBackups(ctx, params),
   applyBucketBackups: async (ctx, params) => (await import('./aws-azure-bucket-backups.js')).applyAzureBucketBackups(ctx, params),
@@ -240,7 +249,6 @@ const azure: CloudEngine = {
     usage: 'action="remove-project" with provider="azure" takes project only; to confirm, add the preview\'s subscriptionId as azureSubscriptionId, its previewId and confirm=true.',
     ask: (_id, name) => `Show the user this preview for ${name}: everything in willDelete, everything in willPurge (permanent), what is left behind and every warning. Ask whether to remove Hypervibe's Azure setup. Confirm only after they say yes to exactly this list.`,
   },
-  ownsPlan: (document) => Boolean(document.engine?.azure),
 };
 
 export const cloudEngines: readonly CloudEngine[] = [gcp, aws, azure];
@@ -249,17 +257,41 @@ export const awsEngine = aws;
 
 /** The engine that manages an environment, or undefined when no engine does. */
 export function cloudEngineFor(spec: ProjectSpec, environmentName: string): CloudEngine | undefined {
-  const environment = spec.environments[environmentName];
-  if (!isEngineManaged(environment)) return undefined;
-  return cloudEngines.find((engine) => engine.hostingProvider === environment!.hosting.provider);
+  const provider = spec.environments[environmentName]?.hosting.provider;
+  return cloudEngines.find(engine => engine.hostingProvider === provider);
 }
 
-/**
- * The engine that must apply a saved plan. A plan names its own cloud, so a
- * teardown still resolves after its environment has left the spec.
- */
-export function cloudEngineForPlan(document: { environmentName: string; engine?: Record<string, unknown> }, spec: ProjectSpec): CloudEngine {
-  return [azure, aws].find((engine) => engine.ownsPlan(document)) ?? cloudEngineFor(spec, document.environmentName) ?? gcp;
+/** Only hosting plans depend on today's host. The executor validates the isolated service steps. */
+export function cloudEngineForPlan(document: PlanRunDocument, spec: ProjectSpec, environment: Environment): CloudEngine | undefined {
+  const action = document.actions[0];
+  const review = document.engine as Record<string, unknown>;
+  if (document.scope === 'project-engine-state') {
+    // This isolated storage action carries the provider. A second target would contradict the review.
+    if (Object.keys(review).some(key => key !== 'projectManagement')) return;
+    const host = cloudEngineFor(spec, document.environmentName);
+    return host?.id === action?.resource.provider ? host : undefined;
+  }
+  if (document.scope !== 'infrastructure-engine') return;
+  const { cloudTarget: target, complete } = savedEngineTarget(review);
+  if (!target || !complete) return;
+  const cloud = cloudEngines.find(engine => engine.id === target.provider);
+  if (!cloud) return;
+
+  // An app-wide server only uses the environment to file its review.
+  if (review.serverRemoval === true) {
+    if (cloud.planSharedDatabaseRemoval && action?.resource.provider === cloud.id && !review.state) return cloud;
+    return;
+  }
+  if (!isDeepStrictEqual(review.state, { provider: cloud.id, projectId: environment.projectId,
+    environmentId: environment.id, partition: 'environment' })) return;
+
+  const host = spec.environments[document.environmentName]?.hosting;
+  if (target.provider === 'gcp' && ((host?.gcpProjectId && host.gcpProjectId !== target.projectId)
+    || (host?.region && host.region !== review.region))) return;
+  if (host?.provider === cloud.hostingProvider) return cloud;
+  // The final AWS snapshot can outlive the environment declaration.
+  if (!host && cloud === aws && review.teardown === true && document.actions.length === 1
+    && action?.metadata?.operation === 'awsSnapshotDelete' && action.resource.provider === cloud.id) return cloud;
 }
 
 /** Plans removing the app's shared database server on the cloud that has one. */

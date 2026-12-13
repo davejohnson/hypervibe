@@ -13,7 +13,7 @@ These rules are for developing Hypervibe; the distributed user workflow lives in
 
 ## DG-027
 
-Add the least code needed for the requested behavior. Prefer deleting or extending existing paths over introducing new layers, helpers, configuration, compatibility branches, or abstractions for hypothetical future needs.
+Add the least code needed for the requested behavior. Prefer deleting or extending existing paths over introducing new layers, helpers, configuration, compatibility branches, or abstractions for hypothetical future needs. Never build defensive recovery plumbing, custom local journals, or recurring polling watchdogs that are more complex than the feature itself.
 
 ## DG-028
 
@@ -127,6 +127,18 @@ generated workflows, build configuration and deployed infrastructure.
   output. Testing new code against new output only does not cover an upgrade.
   The unchanged app must keep working, or Hypervibe must detect the old output
   and say what to do before any paid or irreversible step.
+- When retiring a spec field or local-only binding key, keep existing projects
+  and local SQLite databases working without warning or making the user edit
+  files:
+  - Silently drop non-destructive retired spec declarations in
+    `stripRetiredSpecFields` (`src/domain/spec/retired-spec-fields.ts`) on read
+    so status and plans work with zero nagging warnings and the next `hv_spec`
+    write removes them from `.hypervibe/spec.json` automatically (while new
+    `hv_spec` writes introducing retired fields stay rejected).
+  - Never delete a retired key from `LOCAL_ONLY_BINDING_KEYS` in
+    `src/domain/spec/repo-bindings-file.ts`; move it to
+    `RETIRED_LOCAL_ONLY_BINDING_KEYS` so pre-upgrade local databases do not
+    surface phantom public diffs against `.hypervibe/bindings.json`.
 - Clients decode command answers in a fixed shape: the macOS companion,
   hypercloud and installed agents. Every answer a client decodes has a captured
   contract that its own decoder reads in CI
@@ -138,10 +150,15 @@ generated workflows, build configuration and deployed infrastructure.
   instruction from a real starting configuration, such as an installer-written
   one, and shows the block clears. Never refuse rollback or recovery with an
   instruction that has not been tested this way.
-- Every billable or irreversible provider call has tests for three outcomes:
-  success, a definite rejection, and a lost or ambiguous response. Each must
-  leave the user with a next step. A lost response is unknown, not absent, and
-  never permits repeating the call.
+- For genuinely non-idempotent financial purchases or irreversible destructive
+  calls, test success, definite rejection and an interrupted or ambiguous
+  response so Hypervibe stops honestly instead of repeating the call blindly.
+  As a general rule across all provider interactions, keep failure recovery
+  simple: report the unconfirmed outcome and let the next normal read or plan
+  re-observe live provider state (for example, through OpenTofu refresh or a
+  fresh `hv_plan`) rather than building bespoke SQLite attempt journals,
+  two-phase state machines or dedicated reconciliation scopes for routine API
+  writes. See [simple failure recovery by default](product.md#product-decisions-and-scope-gates).
 
 ## DG-138
 

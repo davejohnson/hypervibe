@@ -103,8 +103,9 @@ describe('production promotion full-test gate', () => {
     } });
     const spec = projectSpecSchema.parse(desiredState(tests, packageReadToken));
     new SpecStore().replace(project, spec);
-    const { targets, migration } = resolveBranchDeployTargets(project);
+    const { targets, migrationFor } = resolveBranchDeployTargets(project);
     const target = targets.find((entry) => entry.environmentName === 'production')!;
+    const migration = migrationFor(target);
     const workflow = buildBranchDeployWorkflow("fixture-hosting", target, migration);
     const document = parseDocument(workflow.content, { uniqueKeys: true });
     expect(document.errors).toEqual([]);

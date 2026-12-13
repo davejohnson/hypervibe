@@ -1,4 +1,7 @@
-import { environmentDeploymentContractHashForApply } from './deployment-contract.service.js';
+import {
+  environmentDeploymentContractHashForApply,
+  legacyEnvironmentDeploymentContractHashForApply,
+} from './deployment-contract.service.js';
 import { z } from 'zod';
 import { createRequire } from 'node:module';
 import type { Project } from '../entities/project.entity.js';
@@ -123,11 +126,14 @@ export async function applyScheduleActivation(params: {
       validateReleaseEvidence(evidence: unknown, expected: Record<string, unknown>): { imageUri: string };
     } };
     new Function('require', 'module', 'exports', releaseEvidenceValidationRuntime())(createRequire(import.meta.url), module, module.exports);
+    const scopedHash = environmentDeploymentContractHashForApply(params.spec, params.environmentName);
+    const legacyHash = legacyEnvironmentDeploymentContractHashForApply(params.spec, params.environmentName);
     const validated = module.exports.validateReleaseEvidence(JSON.parse(files[MANAGED_CI_RELEASE_EVIDENCE_FILE]), {
       label: 'Schedule activation', provider: environmentSpec.hosting.provider, environment: params.environmentName,
       repository, sha: metadata.release.targetSha, target: contract.target.releaseTarget,
       programFingerprint: contract.target.programFingerprint,
-      deploymentContractFingerprint: environmentDeploymentContractHashForApply(params.spec, params.environmentName),
+      deploymentContractFingerprint: scopedHash,
+      acceptedDeploymentContractFingerprints: [scopedHash, legacyHash],
       requireImmutableImage: true,
     });
     imageUri = validated.imageUri;

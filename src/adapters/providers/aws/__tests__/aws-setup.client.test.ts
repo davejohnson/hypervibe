@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
-import { awsConnectionScope, chooseAwsRegion, connectAws } from '../../../../application/aws-connect.js';
+import { awsConnectionScope, connectAws } from '../../../../application/aws-connect.js';
 import { ACCOUNT_DEPLOY_ROLE, appBoundaryDocument, awsAccessCurrent, BOUNDARY, deployPolicyDocument, planAwsSetup, trustedGitHubOwners, WEB_INFRASTRUCTURE_POLICY } from '../aws-setup.client.js';
 
 type Statement = { Sid: string; Effect: string; Action: string | string[]; Resource: string | string[]; Condition?: Record<string, Record<string, unknown>> };
@@ -65,12 +65,6 @@ describe('AWS setup', () => {
       'aws:RequestedRegion': 'us-east-1', 'acm:ValidationMethod': 'DNS',
     }, Null: { 'acm:CertificateAuthority': 'true' }, StringEqualsIfExists: { 'acm:Export': 'DISABLED' } });
     expect(JSON.stringify(deployPolicyDocument(account, true, true)).length).toBeLessThanOrEqual(6144);
-  });
-
-  it('picks the AWS region nearest the app\'s other environments', () => {
-    expect(chooseAwsRegion({ environments: { gcp: { hosting: { region: 'us-central1' } } } } as never)).toBe('us-east-1');
-    expect(chooseAwsRegion({ environments: { gcp: { hosting: { region: 'europe-west1' } } } } as never)).toBe('eu-west-1');
-    expect(chooseAwsRegion(undefined)).toBe('us-east-1');
   });
 
   it('shares one deploy role per account: access is saved per GitHub owner, and existing owners stay trusted', () => {
@@ -190,6 +184,23 @@ describe('saved AWS access', () => {
       .mockRejectedValue(new NoSuchEntityException({ $metadata: {}, message: 'Policy missing' }));
     expect(await awsAccessCurrent(session, account)).toHaveProperty('unknown');
     expect(await awsAccessCurrent(session, account)).toBe('outdated');
+  });
+
+  it('keeps unchanged AWS accounts current on upgrade while requiring the updated boundary for outbound web identity', async () => {
+    const legacyBoundary = appBoundaryDocument(false, false);
+    const deploy = deployPolicyDocument(account);
+    vi.spyOn(IAMClient.prototype, 'send').mockImplementation(async command => {
+      if (command instanceof GetPolicyCommand) return { Policy: { DefaultVersionId: 'v1' } };
+      if (command instanceof GetPolicyVersionCommand) {
+        const policy = command.input.PolicyArn?.endsWith('/' + BOUNDARY) ? legacyBoundary : deploy;
+        return { PolicyVersion: { Document: encodeURIComponent(JSON.stringify(policy)) } };
+      }
+      throw new Error('Unexpected IAM request');
+    });
+    // Unchanged apps without outbound web identity are not blocked on upgrade.
+    expect(await awsAccessCurrent(session, account, false, false, false, false)).toBe('current');
+    // Environments using AWS outbound web identity federation require the updated boundary ceiling.
+    expect(await awsAccessCurrent(session, account, false, false, false, true)).toBe('outdated');
   });
 
   it('accepts the account deploy role as well as per-project roles from earlier versions', async () => {

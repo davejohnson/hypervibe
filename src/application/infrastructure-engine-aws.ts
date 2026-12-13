@@ -1,4 +1,5 @@
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
+import { continuousWorkerWarnings } from './environment-costs.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
@@ -7,21 +8,22 @@ import { addAwsCustomDomain } from '../adapters/providers/aws/tofu/aws-custom-do
 import { isDeepStrictEqual } from 'node:util';
 import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
-import { observeObserverRepository } from './observer-repository.js';
 import { workloadNameProblems } from '../domain/services/resource-names.js';
-import type { ObserverRepository } from '../domain/spec/runtime-observation.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
-import { monitorsEnvironment, runtimeObservationIntent } from '../domain/spec/runtime-observation.js';
-import { beginRuntimeObserverApply, clearRuntimeObserver, previousRuntimeObserverServices, recordRuntimeObserver } from './runtime-observer-bindings.js';
+import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
+import { reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { residencyWarnings } from './data-residency.js';
+import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
-import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, openTofuEngine, planEngineSecrets, recordEnginePlan, retainedFileBackupWarning } from './engine-shared.js';
+import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
+import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
@@ -48,14 +50,16 @@ import { awsImageTag, awsLatestTaskImages, awsRequiredDockerfile, usesAwsWebComm
 import { localRepositoryFor } from './local-repository.js';
 import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import { redactEngineOutput } from '../adapters/engine/opentofu/runner.js';
+import { actionCreates } from '../adapters/engine/opentofu/plan-mapping.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import { ConvergeExecutor, type ConvergeResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import type { EngineApplyOutcome, ReviewedEngineApply } from './cloud-engines.js';
+import { ConvergeExecutor, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, sharedDatabaseServerDefaults, sharedPostgresMajor } from '../domain/spec/database-defaults.js';
+import { awsDatabaseServerSettings, boundDatabasePlacement, dedicatedAuroraDefaults, effectiveDatabasePlacement, newServerVersionProblem, sharedDatabaseServerDefaults, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
 import { hasDedicatedAwsCluster, reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -120,7 +124,6 @@ export interface AwsEngineBinding extends AwsDomainBindings {
 export interface AwsEngineContext {
   /** Set when the workloads exist, this computer has no record of their image and AWS could not supply one. */
   imageRecordUnknown?: string;
-  observerRepository?: ObserverRepository;
   connection: Pick<AwsEngineCredentials, 'accountId' | 'region'>;
   auth: EngineAuthentication;
   environment: Environment;
@@ -136,11 +139,6 @@ export interface AwsEngineContext {
   legacyNames: boolean;
   parameterPath: string;
   credentials: { accessKeyId: string; secretAccessKey: string; sessionToken: string };
-}
-
-export function isAwsEngineEnvironment(spec: ProjectSpec, environmentName: string): boolean {
-  const environment = spec.environments[environmentName];
-  return environment?.hosting.provider === 'aws';
 }
 
 export function awsBinding(environment: Environment): AwsEngineBinding {
@@ -176,7 +174,7 @@ function awsStateExists(projectId: string, environmentId: string): boolean {
 
 const awsAccess = (context: Pick<AwsEngineContext, 'connection' | 'credentials'>): AwsAccess => ({ region: context.connection.region, credentials: context.credentials });
 
-export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec):
+export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, options: { teardown?: boolean } = {}):
   (Pick<AwsEngineContext, 'connection' | 'environment'> & { access: { credentials: AwsEngineCredentials; onCredentialRejected: () => boolean } | { bucket: string; repository: string } }) | { blocked: string; placement?: true } {
   const remote = parseGitHubRepoFromRemote(project.gitRemoteUrl ?? undefined);
   const repository = remote?.toLowerCase();
@@ -223,8 +221,9 @@ export function resolveAwsEngineTarget(ctx: CommandContext, project: Project, en
   if (native.imageUri && !native.imageUri.startsWith(`${accountId}.dkr.ecr.${region}.amazonaws.com/`)) {
     return conflict('The saved AWS image belongs to a different account or region. Review the existing placement before continuing.');
   }
-  for (const [name, storage] of Object.entries(desired?.storage ?? {})) {
-    if (storage.region !== region) return conflict(`Storage ${name} requests ${storage.region}, but this AWS environment builds its buckets in ${region}. Choose one region before planning.`);
+  if (desired && !options.teardown) {
+    const residency = reviewRegions(desired, region).blocked;
+    if (residency.length) return conflict(residency.join(' '));
   }
   if (spec && desired?.database && effectiveDatabasePlacement(desired, native) === 'app') {
     for (const name of awsAppDatabaseEnvironments(ctx, project, spec)) {
@@ -265,8 +264,8 @@ function awsTenantName(ctx: CommandContext, environment: Environment, placement:
 }
 
 export async function resolveAwsEngineContext(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec, signal?: AbortSignal,
-  options: { recoverImageRecord?: boolean } = {}): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
-  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec);
+  options: { recoverImageRecord?: boolean; teardown?: boolean } = {}): Promise<AwsEngineContext | { blocked: string; placement?: true; credentialRejected?: true }> {
+  const target = resolveAwsEngineTarget(ctx, project, environmentName, spec, { teardown: options.teardown });
   if ('blocked' in target) return target;
   const { connection, environment } = target;
   let auth: EngineAuthentication;
@@ -347,15 +346,20 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     const targets = [`AWS task definition for "${key}"`, `ECS task family "${native}"`];
     const schedule = (suffix: string) => [`AWS schedule definition for "${key}${suffix.replaceAll('-', '_')}"`, `AWS schedule "${native}${suffix}"`];
     if (service.workloadKind === 'cron') return [...targets, ...schedule('')];
+    if (isQueueOnDemandWorker(service)) return [...targets, ...schedule('-fallback')];
     targets.push(`ECS service "${native}"`);
     if (service.onDemand) targets.push(...schedule('-waker'));
     if (service.onDemand?.nextWorkAtQuery) targets.push(...schedule('-waker-next'));
     return targets;
   }));
+  const wakeReserved = workerWakeEnvNames(environment);
   for (const [name, service] of Object.entries(environment.services)) {
+    if (isQueueOnDemandWorker(service) && !service.startCommand) {
+      problems.push(`Service ${name}: add startCommand so AWS can run the on-demand worker task and drain /_hypervibe/drain before scaling back to zero.`);
+    }
     if (service.databaseEnvAliases) {
       const reserved = ['AWS_CONTAINER_CREDENTIALS_RELATIVE_URI', 'ECS_CONTAINER_METADATA_URI_V4', 'ECS_CONTAINER_METADATA_URI', 'ECS_AGENT_URI',
-        'AWS_EXECUTION_ENV', 'AWS_REGION', 'AWS_DEFAULT_REGION'];
+        'AWS_EXECUTION_ENV', 'AWS_REGION', 'AWS_DEFAULT_REGION', ...wakeReserved];
       if ((service.workloadKind ?? 'web') === 'web') reserved.push('PORT');
       if (Object.values(environment.storage ?? {}).some(storage => storage.injectInto.includes(name))) {
         reserved.push('OBJECT_STORAGE_PROVIDER', 'OBJECT_STORAGE_BUCKET', 'AWS_S3_BUCKET_NAME', 'AWS_ENDPOINT_URL', 'AWS_S3_URL_STYLE');
@@ -364,6 +368,15 @@ export function awsEngineProblems(spec: ProjectSpec, environmentName: string, pr
     }
     if (environment.database && service.onDemand && !service.onDemand.nextWorkAtQuery) {
       problems.push(`Add onDemand.nextWorkAtQuery to ${name} so AWS can wake the worker when its next job is due. Use one SELECT returning the earliest time queued work becomes due.`);
+    }
+    if ((service.workloadKind ?? 'web') === 'web' && service.minInstances === 0) {
+      problems.push(`Service ${name}: AWS ECS Fargate web services run at least 1 task (minInstances must be >= 1; AWS Fargate web services do not scale to zero).`);
+    }
+    if (service.concurrency !== undefined) {
+      problems.push(`Service ${name}: AWS ECS Express scales on average CPU (60% target) rather than per-instance request concurrency. Remove concurrency and tune minInstances/maxInstances instead.`);
+    }
+    if ((((service.workloadKind ?? 'web') === 'web' && service.public === false) || service.workloadKind === 'worker') && service.maxInstances !== undefined) {
+      problems.push(`Service ${name}: fixed AWS ECS Fargate services and workers do not support maxInstances. Use minInstances to set the continuous task count.`);
     }
   }
   for (const [name, storage] of Object.entries(environment.storage ?? {})) {
@@ -377,7 +390,7 @@ export function awsResourceName(prefix: string, service: string): string {
   return `${prefix}-${service}`.slice(0, 60);
 }
 
-export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<AwsEngineContext, 'observerRepository' | 'connection' | 'prefix' | 'parameterPath' | 'environment' | 'shared' | 'database'>, extra: {
+export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<AwsEngineContext, 'connection' | 'prefix' | 'parameterPath' | 'environment' | 'shared' | 'database'>, extra: {
   secretKeys: string[];
   /** The image the plan builds first, when the environment has none yet. */
   image?: string;
@@ -407,8 +420,14 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
       AWS_ENDPOINT_URL: s3Endpoint(context.connection.region), AWS_DEFAULT_REGION: context.connection.region, AWS_S3_URL_STYLE: 'virtual',
     } : {};
     for (const key of Object.keys(storage)) if (key in environmentSpec.envVars) throw new Error(`Environment variable ${key} conflicts with storage ${buckets[0]}.`);
+    const federatedEnv = federatedRuntimeEnvVarsForService(spec, environmentName, service);
+    for (const key of Object.keys(federatedEnv)) {
+      if (key in environmentSpec.envVars || key in storage) {
+        throw new Error(`Environment variable ${key} conflicts with federated credential settings for ${service}.`);
+      }
+    }
     const aliases = environmentSpec.services[service]!.databaseEnvAliases;
-    const env = { ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage };
+    const env = { ...Object.fromEntries(Object.entries(environmentSpec.envVars).filter(([key]) => !isBuildTokenKey(key))), ...storage, ...federatedEnv };
     return { env, ...(aliases && { databaseEnvAliases: aliases }) };
   };
   const point = environmentSpec.database?.restoreCopy;
@@ -417,13 +436,9 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
     || saved.accountId !== context.connection.accountId || saved.region !== context.connection.region)) {
     throw new HvError('VALIDATION', 'Restoring a database requires its existing Aurora cluster and database binding in this AWS account and region.');
   }
-  const previousObserverServices = previousRuntimeObserverServices(context.environment.platformBindings, 'aws');
   return {
     accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix,
-    ...(previousObserverServices ? { previousObserverServices } : {}),
     ...(monitorsEnvironment(environmentSpec) ? { nativeMonitoring: true } : {}),
-    ...(environmentSpec.runtimeObservation && services.length && context.observerRepository
-      ? { observation: { ...runtimeObservationIntent(spec, environmentName)!, ...context.observerRepository } } : {}),
     ...(engineCiIntent(spec, environmentName) ? { ci: engineCiIntent(spec, environmentName) } : {}),
     ...(environmentSpec.spendWarning ? { spendWarning: environmentSpec.spendWarning } : {}),
     environmentId: context.environment.id, parameterPath: context.parameterPath,
@@ -439,19 +454,44 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
       logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? (service.startCommand && webImageUri ? webImageUri : imageUri!), public: service.public ?? true,
       ...(webImageUri && service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
       ...workloadEnv(logicalName), ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
+      ...(service.minInstances !== undefined ? { minInstances: service.minInstances } : {}),
+      ...(service.maxInstances !== undefined ? { maxInstances: service.maxInstances } : {}),
     })),
-    workers: withImage.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => ({
-      ...(service.workerPaused ? { paused: true } : {}),
-      logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
-      ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
-      ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery, ...(service.onDemand.nextWorkAtQuery ? { nextWorkAtQuery: service.onDemand.nextWorkAtQuery } : {}) } : {}),
-    })),
+    workers: withImage.filter(([, service]) => service.workloadKind === 'worker').map(([logicalName, service]) => {
+      const queueOnDemand = isQueueOnDemandWorker(service);
+      return {
+        ...(service.workerPaused ? { paused: true } : {}),
+        ...(service.minInstances !== undefined && !service.workerPaused && !service.onDemand && !queueOnDemand ? { minInstances: service.minInstances } : {}),
+        logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
+        ...(queueOnDemand ? { queueOnDemand: true, ...(service.startCommand ? { startCommand: service.startCommand } : {}) }
+          : service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
+        ...(service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery, ...(service.onDemand.nextWorkAtQuery ? { nextWorkAtQuery: service.onDemand.nextWorkAtQuery } : {}) } : {}),
+      };
+    }),
+    ...(() => {
+      const hasQueueWorker = withImage.some(([, service]) => isQueueOnDemandWorker(service));
+      const dbSettings = environmentSpec.database
+        ? (context.shared.placement === 'dedicated'
+          ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(environmentSpec) }
+          : { ...sharedDatabaseServerDefaults.aws, ...spec.databaseServers?.aws })
+        : undefined;
+      const boundServices = (context.environment.platformBindings as { services?: Record<string, { workloadKind?: string; resourceType?: string }> } | undefined)?.services ?? {};
+      const retainedQueueWorkers = Object.entries(boundServices)
+        .filter(([logicalName, bound]) => bound.workloadKind === 'worker' && bound.resourceType === 'ecs-task'
+          && (!environmentSpec.services[logicalName] || !isQueueOnDemandWorker(environmentSpec.services[logicalName]!)))
+        .map(([logicalName]) => logicalName);
+      return {
+        ...(hasQueueWorker && dbSettings && dbSettings.minCapacity === 0 ? { auroraAutoPauses: true } : {}),
+        ...(retainedQueueWorkers.length ? { retainedQueueWorkers } : {}),
+      };
+    })(),
     jobs: withImage.filter(([, service]) => service.workloadKind === 'cron').map(([logicalName, service]) => ({
       logicalName, resourceName: name(logicalName), initialImageUri: running[logicalName] ?? imageUri!, ...workloadEnv(logicalName),
       schedule: service.cronSchedule!, timeZone: service.timeZone ?? 'UTC', ...(service.startCommand ? { command: ['sh', '-c', service.startCommand] } : {}),
     })),
     secretKeys: extra.secretKeys.filter((key) => !isBuildTokenKey(key)),
     ...(awsSecretScopes(spec, environmentName) ? { secretScopes: awsSecretScopes(spec, environmentName) } : {}),
+    ...(federatedAwsOutboundAudiences(spec, environmentName) ? { outboundWebIdentity: federatedAwsOutboundAudiences(spec, environmentName)! } : {}),
     ...(extra.secretKeys.find((key) => isBuildTokenKey(key) && engineOutsideKeys(spec, environmentName).includes(key)) ? { packageTokenKey: extra.secretKeys.find((key) => isBuildTokenKey(key) && engineOutsideKeys(spec, environmentName).includes(key))! } : {}),
   };
 }
@@ -491,8 +531,8 @@ function awsAppDatabaseEnvironments(ctx: CommandContext, project: Project, spec:
 
 /** Resolve one Aurora version and scaling policy for the server being planned. */
 async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, environments: string[]): Promise<AwsSharedInput | { blocked: string[] }> {
-  const majors = [...new Set(environments.map((name) => spec.environments[name]?.database?.version ?? sharedPostgresMajor))];
-  if (majors.length > 1) return { blocked: [`Environments on the app Aurora cluster must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).`] };
+  const majors = [...new Set(environments.map((name) => spec.environments[name]?.database?.version ?? unrecordedAwsAzureMajor))];
+  if (majors.length > 1) return { blocked: [`Environments on the app Aurora cluster must use the same Postgres version (${environments.join(', ')} use ${majors.join(' and ')}).${unrecordedVersionNote(environments.flatMap((name) => spec.environments[name]?.database ? [[name, spec.environments[name]!.database!.version] as [string, number | undefined]] : []))}`] };
   const major = majors[0]!;
   const engineVersion = await newestAuroraVersion(awsAccess(context), major).catch(() => undefined);
   if (!engineVersion) return { blocked: [`AWS does not offer Aurora PostgreSQL ${major} in ${context.connection.region}, or the versions could not be read.`] };
@@ -500,8 +540,15 @@ async function awsSharedInputFor(context: AwsEngineContext, spec: ProjectSpec, e
   const tlsDefault = await tlsRequiredByDefault(awsAccess(context), engineVersion.split('.')[0]!).catch(() => undefined);
   const settings = context.shared.placement === 'dedicated'
     ? { ...dedicatedAuroraDefaults, ...awsDatabaseServerSettings(spec.environments[context.environment.name]!) } : spec.databaseServers?.aws;
+  const resilience = context.shared.placement === 'dedicated'
+    ? spec.environments[context.environment.name]?.database?.resilience
+    : undefined;
   return { accountId: context.connection.accountId, region: context.connection.region, prefix: context.shared.prefix, environmentId: context.shared.state.environmentId,
-    placement: context.shared.placement, database: { ...sharedDatabaseServerDefaults.aws, ...settings, engineVersion, ...(tlsDefault ? { tlsRequiredByDefault: true } : {}) } };
+    placement: context.shared.placement, database: {
+      ...sharedDatabaseServerDefaults.aws, ...settings, engineVersion,
+      ...(tlsDefault ? { tlsRequiredByDefault: true } : {}),
+      ...(resilience?.availability ? { availability: resilience.availability } : {}),
+    } };
 }
 
 /** The engine configuration for an environment as it stands: what plans compare against and teardown destroys. */
@@ -581,7 +628,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
       (tornDown.databasePlacement || tornDown.database || tornDown.databaseLoginAt || tornDown.sharedDatabase)) {
     return { blocked: ['Restore the recorded Aurora database declaration before planning teardown so the plan includes its data and final snapshot policy.'] };
   }
-  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
+  const context = await resolveAwsEngineContext(ctx, project, environmentName, spec, undefined, { teardown: true });
   if ('blocked' in context) return { blocked: [context.blocked] };
   const access = await awsAccessCurrent(context.credentials, context.connection.accountId, false, false, Boolean(spec.environments[environmentName] && environmentDomains(spec.environments[environmentName]!).length || tornDown.customDomain || tornDown.customDomains?.length));
   if (access === 'outdated') return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
@@ -689,7 +736,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
       ? 'The database\'s final snapshot is deleted too, so its data cannot be restored.'
       : `This environment is the only tenant of the Aurora cluster being removed. It keeps a final snapshot (${context.shared.prefix}-postgres-final) so its data can be restored; it costs a few cents per GB each month. Plan with deleteFinalSnapshot=true to remove it as well.`] : []),
     ...(dropActions.length ? [`${environmentName}'s database is dropped with no snapshot; the shared cluster's backups can restore the whole cluster to a point in the last day.`] : []),
-    `Hypervibe's access to this account stays, for other environments of ${project.name}.`,
+    `Hypervibe's access to this account stays, for other environments of ${project.name}. Once no environments remain in AWS account ${accountId}, remove Hypervibe's setup with ${removeProjectCall({ provider: 'aws', projectName: project.name, awsAccountId: accountId })}.`,
   ];
   return record(actions, warnings, { planId, domainReviews: built.domainReviews, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}) });
 }
@@ -707,12 +754,14 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if (problems.length) return { blocked: problems };
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return { blocked: [context.blocked] };
-  const observerIntent = Object.keys(environmentSpec.services).length ? runtimeObservationIntent(spec, environmentName) : undefined;
-  if (observerIntent) {
-    try { context.observerRepository = await observeObserverRepository(observerIntent); }
-    catch { return { blocked: ['Hypervibe could not verify the GitHub repository ID and default branch for the scheduled observer. Check gitRemoteUrl, the configured branch and the GitHub connection.'] }; }
-  }
-  const setup = await awsAccessCurrent(context.credentials, context.connection.accountId, Boolean(observerIntent), Boolean(environmentSpec.spendWarning), Boolean(environmentDomains(environmentSpec).length || awsBinding(context.environment).customDomain || awsBinding(context.environment).customDomains?.length));
+  const setup = await awsAccessCurrent(
+    context.credentials,
+    context.connection.accountId,
+    false,
+    Boolean(environmentSpec.spendWarning),
+    Boolean(environmentDomains(environmentSpec).length || awsBinding(context.environment).customDomain || awsBinding(context.environment).customDomains?.length),
+    Boolean(federatedAwsOutboundAudiences(spec, environmentName)),
+  );
   if (setup === 'outdated') {
     return { blocked: ['This version of Hypervibe needs a small update to its AWS access (one sign-in, then approve on the page): run hv_connections provider="aws" action="connect".'] };
   }
@@ -728,6 +777,14 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   if (reused) return { blocked: [reused] };
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
+    turnstile: spec.environments[environmentName]?.turnstile,
+    spec,
+    storeName: 'AWS Parameter Store',
+    importedSecrets: aliasReview.imported,
+    cloudContext: {
+      hostingProvider: 'aws',
+      awsRoleArn: `arn:aws:iam::${context.connection.accountId}:role/hypervibe/app/${context.prefix}-runtime`,
+    },
     environmentName, generated, outside: imported, optional: optionalOutsideKeys(spec, environmentName),
     observe: (key) => parameterExists(access, `${context.parameterPath}${key}`),
     action: (key, stored) => {
@@ -785,6 +842,11 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     const sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
     if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
+    // No default version: a cluster AWS would really create needs one recorded by every environment that will use it.
+    if (sharedPlanned.actions.some((action) => actionCreates(action, 'aws_rds_cluster.postgres'))) {
+      const versionProblem = newServerVersionProblem('aws', tenants.flatMap((name) => spec.environments[name]?.database ? [[name, spec.environments[name]!.database!.version] as [string, number | undefined]] : []));
+      if (versionProblem) return { blocked: [versionProblem] };
+    }
     // Creating the cluster takes about 10 minutes, so it runs while the image builds and the
     // environment is created; only the database login waits for it.
     sharedActions = sharedPlanned.actions.map((action) => action.type === 'noop' ? action : { ...action, background: true });
@@ -896,7 +958,9 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const actions = [...aliasReview.actions, ...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...built.forgetDomains, ...laterLoginActions];
   const warnings = [
     `AWS region ${context.connection.region}.`,
+    ...residencyWarnings(spec, environmentName, context.environment),
     ...placement.warnings,
+    ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
     ...(environmentSpec.database ? [`${environmentName} gets its own database and logins on ${context.shared.placement === 'app' ? "the app's shared" : 'its dedicated'} Aurora cluster (${context.shared.clusterIdentifier}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),
@@ -904,25 +968,20 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     ...(!binding.imageUri && !commit && workloads ? ['Hypervibe could not find this project\'s local repository, so the services are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   const result = recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
-    engine: { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), domainReviews: built.domainReviews, observerRepository: context.observerRepository, state: context.state, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}), aws: { accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } } });
+    engine: { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), domainReviews: built.domainReviews, state: context.state, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}), aws: { accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } } });
   return built.domainReviews.length ? { ...result, domainObservations: built.domainObservations } : result;
 }
 
-export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: {
-  project: Project; spec: ProjectSpec; specRevision: number; planId: string; confirmActions: string[];
-}): Promise<{ kind: 'executed'; envName: string; result: ConvergeResult } | { kind: 'blocked'; reason: string }> {
+export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: ReviewedEngineApply): Promise<EngineApplyOutcome> {
   const executor = new ConvergeExecutor();
-  const loaded = executor.loadPlan(params.planId);
-  if ('error' in loaded) return { kind: 'blocked', reason: loaded.error };
-  const document = loaded.document as PlanRunDocument & { engine?: { databaseAliasImports?: string[]; domainReviews?: AwsDomainReview[]; domainReview?: AwsDomainReview; observerRepository?: ObserverRepository; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws?: { accountId: string; region: string; prefix: string } } };
+  const document = params.document as PlanRunDocument & { engine: { teardown?: boolean; databaseAliasImports?: string[]; domainReviews?: AwsDomainReview[]; domainReview?: AwsDomainReview; planId: string; state: EngineStateIdentity; build?: { planId: string; state: EngineStateIdentity }; shared?: { planId: string; state: EngineStateIdentity }; aws: { accountId: string; region: string; prefix: string } } };
   const environmentName = document.environmentName;
   const reviewed = document.engine;
-  const teardown = Boolean((reviewed as { teardown?: boolean } | undefined)?.teardown);
+  const teardown = reviewed.teardown === true;
   const snapshotOnly = teardown && !params.spec.environments[environmentName];
-  if (!reviewed?.aws || (!snapshotOnly && !isAwsEngineEnvironment(params.spec, environmentName))) return { kind: 'blocked', reason: 'This plan is not an AWS engine plan. Re-run hv_plan.' };
-  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec);
+  const context = await resolveAwsEngineContext(ctx, params.project, environmentName, params.spec, undefined, { teardown });
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
-  if (JSON.stringify(reviewed.state) !== JSON.stringify(context.state) || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
+  if (reviewed.state.environmentId !== context.environment.id || (reviewed.build && JSON.stringify(reviewed.build.state) !== JSON.stringify(context.buildState))
     || (reviewed.shared && JSON.stringify(reviewed.shared.state) !== JSON.stringify(context.shared.state))
     || reviewed.aws.accountId !== context.connection.accountId
     || reviewed.aws.region !== context.connection.region || reviewed.aws.prefix !== context.prefix) {
@@ -941,7 +1000,6 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
       return { kind: 'blocked', reason: 'The reviewed image build differs from the images required for these workloads. Run hv_plan again.' };
     }
   }
-  context.observerRepository = reviewed.observerRepository;
   clearEngineCiBinding(ctx, context.environment);
   const engine = await openTofuEngine();
   if ('blocked' in engine) return { kind: 'blocked', reason: engine.blocked };
@@ -965,9 +1023,6 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
     ctx.repos.environments.updatePlatformBindings(current.id, { aws: { ...stored, databaseName: context.database.name,
       ...(!preserveSharedFlag && { databasePlacement: context.shared.placement }) } });
   };
-  const monitorWorkloads = Boolean(environmentSpec?.runtimeObservation && Object.keys(environmentSpec.services).length);
-  const observerServices = monitorWorkloads ? Object.keys(environmentSpec.services) : undefined;
-  let observerApplyStarted = false;
   const result = await executor.execute({
     planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
     handler: async (action) => {
@@ -1033,7 +1088,9 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
               aws: { naming: 2, tornDownAt: new Date().toISOString(), ...(kept ? { finalSnapshot: { identifier: kept, region: context.connection.region } } : {}) } });
             // The environment is gone; removing it from the spec keeps the next plan from recreating it.
             const workflow = forgetTornDownEnvironment(params.project, params.spec, environmentName);
-            if (workflow) return { ...removed, message: `${removed.message ?? ''}${workflow}`.trim() };
+            const projectHint = lastEnvironmentRemovalHint(params.spec, environmentName, { provider: 'aws', projectName: params.project.name, awsAccountId: context.connection.accountId });
+            const suffix = `${workflow}${projectHint}`;
+            if (suffix) return { ...removed, message: `${removed.message ?? ''}${suffix}`.trim() };
           }
           return removed;
         }
@@ -1130,10 +1187,6 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
         // A partially applied cluster must keep its state partition on retry, even before creating its first login.
         reserveDatabase();
       }
-      if (target.planId === reviewed.planId) {
-        beginRuntimeObserverApply(ctx, context.environment, 'aws', observerServices);
-        observerApplyStarted = true;
-      }
       const outcome = await engine.apply({ backend: awsEngineBackend, auth: context.auth, state: target.state, planId: target.planId,
         segment: { ...segment, addresses }, approvedAddresses: addresses });
       if (!teardown && changes.length && addresses.every(address => outcome.outcomes[address] === 'succeeded')) {
@@ -1142,8 +1195,6 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, context.auth.redact)) };
     },
   });
-  // A rejected or stale apply has not changed the cloud. Keep its prior observer evidence intact.
-  if (result.applyRunId && monitorWorkloads && !observerApplyStarted) beginRuntimeObserverApply(ctx, context.environment, 'aws', observerServices);
   // This also repairs pre-diagnostics bindings on an ordinary no-op apply.
   // A teardown owns binding removal separately; never resurrect its identities.
   if (result.applyRunId && !(document.engine as { teardown?: boolean }).teardown) {
@@ -1158,16 +1209,6 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
       },
       project: (state) => projectAwsWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, accountId: context.connection.accountId, region: context.connection.region }) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
-  }
-  if (result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown && monitorWorkloads) {
-    try {
-      await recordRuntimeObserver(ctx, engine, { provider: 'aws', context, spec: params.spec, environmentName });
-    } catch {
-      return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: 'The observer identity or its workloads could not be verified and exported. Run hv_plan and hv_apply again once the workloads exist.' } };
-    }
-  }
-  if (result.success && result.applyRunId && (!monitorWorkloads || (document.engine as { teardown?: boolean }).teardown)) {
-    clearRuntimeObserver(ctx, context.environment);
   }
   await recordEngineCiBindings(ctx, engine, { provider: 'aws', context, spec: params.spec, environmentName,
     succeeded: Boolean(result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown) });

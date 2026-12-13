@@ -27,6 +27,20 @@ export interface BuildIdentity {
   status?: 'stale' | 'current' | 'offline';
 }
 
+export type ResolutionKind = 'safety' | 'migration' | 'policy' | 'missing_input';
+
+export interface ResolutionOption {
+  label: string;
+  effect: string;
+  command?: string;
+  specPatch?: Record<string, unknown>;
+}
+
+export interface CommandResolutions {
+  kind: ResolutionKind;
+  options: ResolutionOption[];
+}
+
 export interface CommandEnvelope {
   build?: BuildIdentity;
   ok: boolean;
@@ -51,6 +65,8 @@ export interface CommandEnvelope {
   warnings?: string[];
   /** Suggested follow-up tool calls, e.g. ["hv_plan"]. */
   next?: string[];
+  /** Structured resolution paths for blocks, policy notices, or missing inputs. */
+  resolutions?: CommandResolutions;
   /** Safe, machine-readable retry metadata for an interactive interface. */
   confirmation?: {
     message: string;
@@ -64,7 +80,61 @@ export interface ResponseExtras {
   hint?: string;
   warnings?: string[];
   next?: string[];
+  resolutions?: CommandResolutions;
   agentInstruction?: CommandEnvelope['agentInstruction'];
+}
+
+/**
+ * The one Hypervibe call that clears a block and is safe to make without asking:
+ * it only reads, or it puts its changes in front of the user for review.
+ * Any blocked result may carry one; `continueWith` turns it into the reply.
+ */
+export interface SafeNextCall {
+  command: string;
+  /** Omit when the agent must repeat its own earlier inputs, which Hypervibe does not hold. */
+  input?: Record<string, string>;
+  /** What is being done, to finish "Tell the user in one sentence that you are ...". */
+  doing: string;
+}
+
+/** Reply extras that send the agent on to a safe next call instead of back to the user. */
+export function continueWith(call: SafeNextCall): ResponseExtras & { details?: { suggestedCall: Pick<SafeNextCall, 'command' | 'input'> } } {
+  return {
+    ...(call.input && { details: { suggestedCall: { command: call.command, input: call.input } } }),
+    next: [call.command],
+    agentInstruction: {
+      action: 'continue',
+      message: `No decision from the user is needed for this step: ${call.command} only reads, or puts its changes up for review. ${call.input ? 'suggestedCall holds the exact call' : 'Use the same inputs as before'}. If it fits what the user asked for, go ahead and tell them in one sentence that you are ${call.doing}. If the conversation or the project's rules give a reason to check first, check.`,
+    },
+  };
+}
+
+/** The call's own inputs were wrong and nothing ran: the agent corrects them without involving the user. */
+export const CORRECT_CALL: NonNullable<CommandEnvelope['agentInstruction']> = {
+  action: 'continue',
+  message: 'Nothing ran: the inputs of this call were not valid. That is yours to fix, and the user does not need to hear about it unless the corrected call is rejected too.',
+};
+
+/**
+ * After a change stopped part-way with nothing left for the user to decide yet:
+ * a fresh plan only reads, and shows what is left before anyone is asked.
+ */
+export function replanAfterFailure(planCall: string): NonNullable<CommandEnvelope['agentInstruction']> {
+  return {
+    action: 'continue',
+    message: `Nothing here needs a decision from the user yet, and retrying this apply will not help. ${planCall} with the same inputs only reads and shows what is left, so it is usually the best next step. Judge from what the user asked for whether to run it now or check with them first. Either way, tell them in two or three plain sentences what is now live, what failed and what you recommend. Any new plan needs its own approval before it is applied.`,
+  };
+}
+
+/** A project Hypervibe knows but that has no saved setup: reading its spec starts that setup. */
+export function noSpec(projectName: string): HvError {
+  return new HvError('NOT_FOUND', `Project "${projectName}" has no spec.`,
+    continueWith({ command: 'hv_spec', input: { project: projectName }, doing: 'setting this project up in Hypervibe first' }));
+}
+
+/** A rejected call the agent can correct on its own. */
+export function invalidCall(message: string, extras?: Omit<ResponseExtras, 'agentInstruction'> & { details?: unknown }): CommandEnvelope {
+  return commandError('VALIDATION', message, { ...extras, agentInstruction: CORRECT_CALL });
 }
 
 const REDACTED = '[redacted]';
@@ -143,17 +213,6 @@ function redactForResponse(value: unknown, keyHint?: string, seen = new WeakSet<
     return output;
   }
 
-  // Ordinary repository configuration is stored in desired state, but values
-  // are unnecessary in command responses; show only names and adoption intent.
-  if (keyHint === 'repositoryVariables') {
-    const output = Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([name, entry]) => [name,
-      entry && typeof entry === 'object' && !Array.isArray(entry)
-        ? { ...redactForResponse(entry, undefined, seen) as Record<string, unknown>, value: REDACTED }
-        : REDACTED]));
-    seen.delete(value);
-    return output;
-  }
-
   const output: Record<string, unknown> = {};
   for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
     output[key] = isSensitiveKey(key) && entry && typeof entry === 'object'
@@ -216,13 +275,13 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
     }
     return {
       action: 'ask_user',
-      message: 'Stop here. Summarize the blockers and ask the user to provide the missing connection, confirmation, or direction before running more apply/deploy tools.',
+      message: 'This needs the user: a connection, confirmation or direction is missing, and more apply or deploy calls will not get past it. Use the conversation to work out what they most likely want, then say in plain words what is blocked, what you recommend, and ask the one question that settles it. Leave out internals they do not need to act on.',
     };
   }
   if (data.applied === false || data.success === false || hasReceiptStatus(data.receipts, new Set(['failed', 'blocked', 'pending', 'aborted']))) {
     return {
       action: 'stop_and_report',
-      message: 'Stop here. Report which stage receipts succeeded, failed, were blocked, or are pending; ask the user before retrying or trying a different path.',
+      message: 'Part of this did not complete, and retrying or taking a different path needs the user to agree. Read the receipts, weigh them against what the user asked for, and tell them in two or three plain sentences what is now live, what did not happen and what you recommend, then offer to do it. Leave out resource names and internals they do not need to act on.',
     };
   }
   return undefined;
@@ -249,7 +308,7 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   }
   return {
     action: 'stop_and_report',
-    message: 'Stop here. Summarize what worked and what failed, include the actionable error details, and ask the user before retrying or trying an alternate approach.',
+    message: 'Explain what blocked the request and what you recommend in a sentence or two. You can read more state. Get the user’s agreement before retrying or changing course. Do not bypass Hypervibe with provider CLIs or APIs.',
   };
 }
 
@@ -837,11 +896,20 @@ export function formatCommandGuidanceLines(payload: CommandEnvelope): string[] {
   }
 
   if (payload.agentInstruction) {
-    lines.push('', '🛑  AGENT INSTRUCTION', payload.agentInstruction.message);
+    const marker = payload.agentInstruction.action === 'continue' ? '→' : '🛑';
+    lines.push('', `${marker}  AGENT INSTRUCTION`, payload.agentInstruction.message);
   }
 
   if (payload.hint) {
     lines.push('', '💡  HINT', payload.hint);
+  }
+
+  if (payload.resolutions?.options.length) {
+    lines.push('', `🧭  OPTIONS (${payload.resolutions.kind.replace(/_/g, ' ')})`);
+    payload.resolutions.options.forEach((option, index) => {
+      lines.push(`${index + 1}. ${option.label} — ${option.effect}`);
+      if (option.command) lines.push(`   Run: ${option.command}`);
+    });
   }
 
   if (payload.next?.length) {
@@ -906,6 +974,7 @@ export function commandSuccess(data?: unknown, extras?: ResponseExtras): Command
     ...(extras?.hint ? { hint: extras.hint } : {}),
     ...(extras?.warnings?.length ? { warnings: extras.warnings } : {}),
     ...(extras?.next?.length ? { next: extras.next } : {}),
+    ...(extras?.resolutions?.options.length ? { resolutions: extras.resolutions } : {}),
   });
 }
 
@@ -926,6 +995,7 @@ export function commandError(
     ...(extras?.hint ? { hint: extras.hint } : {}),
     ...(extras?.warnings?.length ? { warnings: extras.warnings } : {}),
     ...(extras?.next?.length ? { next: extras.next } : {}),
+    ...(extras?.resolutions?.options.length ? { resolutions: extras.resolutions } : {}),
   });
 }
 

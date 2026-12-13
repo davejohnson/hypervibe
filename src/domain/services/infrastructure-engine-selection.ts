@@ -1,6 +1,9 @@
+import { parse } from 'tldts';
+import { requestedDatabasePlacement, sharedServerOldestMajor } from '../spec/database-defaults.js';
+import { servesHostname, type DomainRedirectSpec } from '../spec/domain-redirects.js';
 import { desiredDomainServiceName as domainServiceFor } from './domain-attach-policy.js';
-import { sharedCloudSqlMajor } from '../spec/database-defaults.js';
 import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
 import { secretServiceScopeProblems } from './secret-service-scope.js';
 import { gcpSecretScopeProblems } from './gcp-secret-scope.js';
 import { gcpDatabaseAliasProblems } from './gcp-runtime-env.js';
@@ -20,6 +23,12 @@ export function azureProjectEnvironments(spec: ProjectSpec): string[] {
 const present = (value: unknown): boolean => value !== undefined && value !== null
   && !(typeof value === 'object' && Object.keys(value as object).length === 0);
 
+/** SendGrid email features (anything beyond Cloudflare Email Routing forwarding). */
+export function hasSendGridEmail(email: EnvironmentSpec['email'] | undefined): boolean {
+  if (!email?.enabled) return false;
+  return Boolean(email.sender || email.inbound || email.deliveryEvents || !email.forwarding);
+}
+
 /**
  * Capabilities no OpenTofu engine builds yet. Every cloud refuses them the same way,
  * so declared intent is never silently dropped from a plan. A cloud adds only its own
@@ -34,7 +43,7 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
     ['domainRecreateRevision', environment.domainRecreateRevision],
     ['domainRegistration', environment.hosting.provider === 'cloudrun' ? undefined : environment.domainRegistration], ['webhooks', environment.webhooks], ['ios', environment.ios],
     ['backups', environment.backups?.mode === 'daily' ? environment.backups : undefined],
-    ['email', environment.email?.enabled ? environment.email : undefined],
+    ['email', hasSendGridEmail(environment.email) ? environment.email : undefined],
     ['deploy.trigger="native"', environment.deploy?.trigger === 'native' ? environment.deploy : undefined],
     ['deploy.promoteFrom', environment.deploy?.promoteFrom], ['deploy.promotionTests', environment.deploy?.promotionTests],
   ];
@@ -45,11 +54,23 @@ export function commonEngineProblems(environment: EnvironmentSpec): string[] {
     problems.push('migrations.mode="tool" is not yet supported by the OpenTofu engine'
       + (environment.hosting.provider === 'cloudrun' ? '; use "releaseCommand".' : '.'));
   }
-  for (const field of ['seedCommand', 'resilience', 'credentialAliases', 'freshInitialization'] as const) {
-    if (environment.database?.[field] !== undefined) {
-      problems.push(field === 'seedCommand'
-        ? 'database.seedCommand is not yet supported by the OpenTofu engine: remove it from the spec and have the app seed an empty database when it starts (for example in its migrations).'
-        : `database.${field} is not yet supported by the OpenTofu engine.`);
+  if (environment.database?.seedCommand !== undefined) {
+    problems.push('database.seedCommand is not yet supported by the OpenTofu engine: remove it from the spec and have the app seed an empty database when it starts (for example in its migrations).');
+  }
+  const resilience = environment.database?.resilience;
+  if (resilience) {
+    if (resilience.backups !== undefined) {
+      problems.push('database.resilience.backups is not yet supported by the OpenTofu engine; use database.automatedBackups: true for provider-managed backups and point-in-time recovery.');
+    }
+    const requestedPlacement = requestedDatabasePlacement(environment.database);
+    const isSharedDb = requestedPlacement === 'app'
+      || Boolean(environment.database?.hostEnvironment)
+      || ((environment.hosting.provider === 'aws' || environment.hosting.provider === 'azure') && requestedPlacement !== 'dedicated');
+    if (resilience.availability === 'regional' && isSharedDb) {
+      problems.push('database.resilience.availability="regional" requires a dedicated database (set database.placement="dedicated" on AWS/Azure, or remove placement="app"/hostEnvironment on Google Cloud) so regional HA does not affect shared tenants.');
+    }
+    if (Object.keys(resilience.replicas ?? {}).length) {
+      problems.push('database.resilience.replicas is not yet supported by the OpenTofu engine (managed read-replica connection wiring and promoted-replica protection are not yet implemented).');
     }
   }
   for (const [name, service] of Object.entries(environment.services)) {
@@ -93,7 +114,7 @@ export function sharedDatabaseSpecProblems(spec: ProjectSpec, environmentName: s
     problems.push(`${environmentName} has an on-demand worker that counts pending work in the database. That is not available yet ${onServer}; give ${environmentName} its own database (remove "placement") or run the worker all the time.`);
   }
   if (database.size !== undefined) problems.push(`database.size cannot be set for ${environmentName}: its database is ${onServer}, whose size is not chosen by one environment. Remove "size", or remove "placement" to give ${environmentName} its own database.`);
-  if (!database.hostEnvironment && database.version !== undefined && database.version !== sharedCloudSqlMajor) problems.push(`database.version cannot be set to ${database.version} for ${environmentName}. The shared Cloud SQL server runs PostgreSQL ${sharedCloudSqlMajor}. Choose that version, or give this environment its own database server.`);
+  if (!database.hostEnvironment && database.version !== undefined && database.version < sharedServerOldestMajor) problems.push(`database.version cannot be set to ${database.version} for ${environmentName}. The app's shared database server needs PostgreSQL ${sharedServerOldestMajor} or later.`);
   if (database.deletionProtection === true) problems.push(`database.deletionProtection cannot be turned on for ${environmentName}: ${onServer} only the server is protected, and removing ${environmentName}'s database always asks for confirmation. Remove "deletionProtection", or remove "placement" to give ${environmentName} a protected database of its own.`);
   if (environment!.dataMigration) problems.push(`dataMigration is not available yet for ${environmentName}, whose database is ${onServer}.`);
   return problems;
@@ -149,17 +170,36 @@ export function engineEnvironmentProblems(spec: ProjectSpec, environmentName: st
   if (database) {
     if (database.engine !== 'postgres') problems.push('The OpenTofu engine manages Cloud SQL only with engine "postgres".');
     if (database.provider !== 'cloudsql') problems.push('The OpenTofu engine manages databases only with provider "cloudsql".');
+    if (database.hostEnvironment && environment.hosting.allowedRegions?.length) {
+      const hostRegion = spec.environments[database.hostEnvironment]?.hosting.region;
+      if (hostRegion && !environment.hosting.allowedRegions.includes(hostRegion)) {
+        problems.push(`Database hostEnvironment "${database.hostEnvironment}" runs in "${hostRegion}", which is outside hosting.allowedRegions (${environment.hosting.allowedRegions.join(', ')}).`);
+      }
+    }
   }
   for (const [name, service] of Object.entries(environment.services)) {
     if (service.workloadKind === 'cron' && (!service.cronSchedule || !service.startCommand)) {
       problems.push(`Scheduled job ${name} needs cronSchedule and startCommand (the command each run executes).`);
     }
-    if (service.workloadKind !== 'web' && service.cpu && Number(service.cpu) < 1) {
+    if (service.workloadKind !== 'web' && !isQueueOnDemandWorker(service) && service.cpu && Number(service.cpu) < 1) {
       // Worker pools and jobs keep CPU always allocated, which Cloud Run allows only from 1 vCPU.
       problems.push(`Service ${name}: background workers and scheduled jobs on Cloud Run need at least 1 vCPU (cpu "${service.cpu}" is rejected by Google).`);
     }
+    if (isQueueOnDemandWorker(service) && service.cpu && Number(service.cpu) < 1) {
+      const memory = service.memory ?? '512Mi';
+      const memoryMiB = memory.endsWith('Gi') ? parseInt(memory, 10) * 1024 : parseInt(memory, 10);
+      if (memoryMiB > 512) {
+        problems.push(`Service ${name}: Cloud Run services with more than 512Mi memory (${memory}) need at least 1 vCPU (cpu "${service.cpu}" is rejected by Google).`);
+      }
+    }
     if (service.onDemand && !environment.database) {
       problems.push(`Service ${name}: an on-demand worker counts pending work in the app database, so the environment needs a database.`);
+    }
+    if (service.workloadKind === 'worker' && !isQueueOnDemandWorker(service) && service.maxInstances !== undefined) {
+      problems.push(`Service ${name}: Cloud Run worker pools use fixed manual instance counts and do not support maxInstances. Use minInstances for a continuous worker pool or mode="on-demand" for autoscaling.`);
+    }
+    if ((service.workloadKind ?? 'web') === 'web' && service.concurrency !== undefined && service.concurrency > 1 && service.cpu !== undefined && Number(service.cpu) < 1) {
+      problems.push(`Service ${name}: Cloud Run requires at least 1 vCPU for concurrency > 1 (cpu "${service.cpu}", concurrency ${service.concurrency}).`);
     }
   }
   return problems;
@@ -176,6 +216,36 @@ export function environmentDomains(environment: EnvironmentSpec) {
     ...(environment.domains ?? []).map(({ domain, dns, service }) => ({ domain, dns,
       service: service === undefined ? defaultService : domainServiceFor(environment, service) })),
   ];
+}
+
+/** A dedicated Google frontend also reports HTTPS readiness, outside direct hosting attachments. */
+export function environmentHttpsRoutes(env: EnvironmentSpec) {
+  const routes = environmentDomains(env);
+  const frontend = env.googleHttpsLoadBalancer;
+  if (frontend && !routes.some(route => route.domain === frontend.hostname)) {
+    routes.push({ domain: frontend.hostname, service: frontend.service, dns: frontend.dns });
+  }
+  return routes;
+}
+
+/** Derive from the final routes so moving a domain cannot leave a generated redirect behind. */
+export function environmentDomainRedirects(spec: ProjectSpec, name: string): DomainRedirectSpec[] {
+  const env = spec.environments[name];
+  if (!env) return [];
+  if (env.domainRedirects !== undefined) return env.domainRedirects;
+  if (!isEngineManaged(env)) return [];
+  return environmentHttpsRoutes(env).flatMap(({ domain, dns, service }) => {
+    if (!service || dns?.provider !== 'cloudflare' || dns.zone.name !== domain
+      || dns.policy?.exposure === 'private' || dns.policy?.tls === 'disabled') return [];
+    const root = parse(domain, { allowPrivateDomains: true });
+    const from = `www.${domain}`;
+    if (!root.isIcann || root.domain !== domain || from.length > 253) return [];
+    if (Object.values(spec.environments).some(other => servesHostname(other, from)
+      || servesHostname(other, `*.${domain}`) || (other !== env && servesHostname(other, domain))
+      || other.domainRedirects?.some(rule => rule.from === from))) return [];
+    const { provider, zone, connectionScope } = dns;
+    return [{ from, to: domain, statusCode: 301 as const, dns: { provider, zone, ...(connectionScope && { connectionScope }) } }];
+  });
 }
 
 /** Project one declared hostname for native APIs and DNS planners that operate on a single route. */

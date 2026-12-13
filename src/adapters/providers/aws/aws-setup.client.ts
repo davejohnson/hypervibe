@@ -9,6 +9,9 @@ import {
 } from '@aws-sdk/client-iam';
 import type { AwsSignInSession } from './aws-signin.client.js';
 import { readRolePolicies, sameDocument, tagged } from './aws-setup-iam-reads.js';
+import { probeAwsOrgPolicies } from './aws-org-preflight.js';
+import type { OrgPolicyPreflightReport } from '../../../domain/ports/org-policy.port.js';
+import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
 import { AWS_WEB_INFRASTRUCTURE_ROLE, awsWebInfrastructureRoleArn } from './tofu/aws-engine.config.js';
 
 /**
@@ -56,7 +59,7 @@ export function trustedGitHubOwners(trust: string | undefined): string[] {
 }
 
 /** Services the app's own runtime roles may use (the permissions boundary). */
-export function appBoundaryDocument(runtimeObservation = false): Record<string, unknown> {
+export function appBoundaryDocument(runtimeObservation = false, outboundWebIdentity = true): Record<string, unknown> {
   return {
     Version: '2012-10-17',
     Statement: [
@@ -78,6 +81,8 @@ export function appBoundaryDocument(runtimeObservation = false): Record<string, 
         'codebuild:BatchGetProjects', 'codebuild:StartBuild', 'codebuild:BatchGetBuilds', 'ecr:DescribeImages', 'ecs:DescribeTaskDefinition', 'ecs:RegisterTaskDefinition',
       ] },
       ...(runtimeObservation ? [{ Sid: 'ObservationCeiling', Effect: 'Allow', Resource: '*', Action: ['ecs:ListTasks', 'ecs:DescribeTasks', 'logs:FilterLogEvents'] }] : []),
+      // Outbound OIDC federation (OpenAI/Anthropic): a ceiling only; roles still need explicit audience-scoped grants.
+      ...(outboundWebIdentity ? [{ Sid: 'OutboundWebIdentityCeiling', Effect: 'Allow', Action: 'sts:GetWebIdentityToken', Resource: '*', Condition: { NumericLessThanEquals: { 'sts:DurationSeconds': 900 } } }] : []),
       { Sid: 'CiTaskRevisionTags', Effect: 'Allow', Action: ['ecs:TagResource'], Resource: 'arn:aws:ecs:*:*:task-definition/hv-*:*',
         Condition: { StringEquals: { 'ecs:CreateAction': 'RegisterTaskDefinition' } } },
       // The worker waker reads pending work with its own read-only database login.
@@ -214,6 +219,7 @@ export interface AwsSetupPlan {
   retiringRoles: string[];
   savedKeyReview?: string;
   changes: AwsSetupChange[];
+  orgPolicyPreflight?: OrgPolicyPreflightReport;
   /** True when every change is already in place. */
   ready: boolean;
 }
@@ -304,12 +310,18 @@ async function inspectWebRole(iam: IAMClient, account: string): Promise<{ state:
  * with the deploy role. A newer Hypervibe can need more access (one sign-in to
  * update); planning with older policies would build workloads that fail at runtime.
  */
-export async function awsAccessCurrent(credentials: { accessKeyId: string; secretAccessKey: string; sessionToken: string }, accountId: string, runtimeObservation = false, spendWarnings = false, customDomains = false): Promise<'current' | 'outdated' | { unknown: string }> {
+export async function awsAccessCurrent(credentials: { accessKeyId: string; secretAccessKey: string; sessionToken: string }, accountId: string, runtimeObservation = false, spendWarnings = false, customDomains = false, outboundWebIdentity = false): Promise<'current' | 'outdated' | { unknown: string }> {
   const iam = new IAMClient({ region: 'us-east-1', credentials });
   try {
     const arn = `arn:aws:iam::${accountId}:policy${AWS_PATH}${BOUNDARY}`;
-    const boundary = await policyMatches(iam, arn, appBoundaryDocument(runtimeObservation))
-      || (!runtimeObservation && await policyMatches(iam, arn, appBoundaryDocument(true)));
+    const existingBoundary = await readPolicy(iam, arn);
+    const matchesBoundary = (expected: Record<string, unknown>) => existingBoundary !== undefined && iamDocumentMatches(existingBoundary, expected);
+    const boundary = matchesBoundary(appBoundaryDocument(runtimeObservation, true))
+      || (!runtimeObservation && matchesBoundary(appBoundaryDocument(true, true)))
+      || (!outboundWebIdentity && (
+        matchesBoundary(appBoundaryDocument(runtimeObservation, false))
+        || (!runtimeObservation && matchesBoundary(appBoundaryDocument(true, false)))
+      ));
     const { matches: deploy } = await reviewDeployPolicy(iam, accountId, spendWarnings, customDomains);
     return boundary && deploy ? 'current' : 'outdated';
   } catch (error) {
@@ -397,16 +409,18 @@ async function reviewSavedKeys(iam: IAMClient, account: string, region: string, 
 }
 
 /** Read-only: what setup would create or update in this account. */
-export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; savedKeys?: LocalKey[]; recoverUnreadableConnection?: boolean }): Promise<AwsSetupPlan> {
+export async function planAwsSetup(session: AwsSignInSession, params: { project: string; region: string; repository?: string; runtimeObservation?: boolean; spendWarnings?: boolean; customDomains?: boolean; savedKeys?: LocalKey[]; recoverUnreadableConnection?: boolean; spec?: ProjectSpec; environmentName?: string }): Promise<AwsSetupPlan> {
   const iam = iamClient(session);
   const account = session.accountId;
   const keys = await reviewSavedKeys(iam, account, params.region, params.savedKeys ?? [], !!params.recoverUnreadableConnection);
   const role = ACCOUNT_DEPLOY_ROLE;
   const changes: AwsSetupChange[] = [];
   const arn = `arn:aws:iam::${account}:policy${AWS_PATH}${BOUNDARY}`;
-  const runtimeObservation = params.runtimeObservation === true || await policyMatches(iam, arn, appBoundaryDocument(true)) === true;
-  const boundary = await policyMatches(iam, arn, appBoundaryDocument(runtimeObservation));
-  changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update', change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access)${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
+  const existingBoundary = await readPolicy(iam, arn);
+  const runtimeObservation = params.runtimeObservation === true
+    || (existingBoundary !== undefined && (iamDocumentMatches(existingBoundary, appBoundaryDocument(true, true)) || iamDocumentMatches(existingBoundary, appBoundaryDocument(true, false))));
+  const boundary = existingBoundary === undefined ? undefined : iamDocumentMatches(existingBoundary, appBoundaryDocument(runtimeObservation, true));
+  changes.push({ id: 'boundary', state: boundary === undefined ? 'create' : boundary ? 'ok' : 'update', change: `Policy ${BOUNDARY}: the most any role Hypervibe creates for your app can do (no admin or IAM access); includes a ceiling for short-lived outbound OIDC tokens (sts:GetWebIdentityToken up to 15 minutes) when an app role explicitly declares them${runtimeObservation ? "; includes reading CloudWatch logs and ECS task history for observer roles" : ""}` });
   const { matches: deploy, spendWarnings, customDomains } = await reviewDeployPolicy(iam, account, params.spendWarnings, params.customDomains);
   changes.push({ id: 'deploy-policy', state: deploy === undefined ? 'create' : deploy ? 'ok' : 'update', change: `Policy ${DEPLOY_POLICY}: run your app on Fargate, Aurora/RDS, S3 and schedules, and build its images on CodeBuild; create app roles only within ${BOUNDARY}${spendWarnings ? ". Includes reading this account’s AWS Organizations membership and creating, changing and removing hv-budget-* email warnings in this account" : ""}${customDomains ? ". Includes listing CloudFront distributions in this account and ACM certificates and their tags in us-east-1" : ""}` });
   const webRole = await inspectWebRole(iam, account);
@@ -440,9 +454,21 @@ export async function planAwsSetup(session: AwsSignInSession, params: { project:
   changes.push({ id: 'local-user', state: hasUser ? 'update' : 'create', change: `User ${LOCAL_USER} with one access key: lets this computer use the deploy role and nothing else; stored encrypted here; the key does not expire` });
   if (keys?.revoked.length && !keys.reusable) changes.push({ id: 'replace-deployment-key', state: 'create',
     change: `Replace the revoked deployment key for ${LOCAL_USER} in AWS account ${account} and update its saved connections on this computer.` });
+  const orgPreflight = await probeAwsOrgPolicies({
+    identityArn: session.identityArn,
+    region: params.region,
+    credentials: {
+      accessKeyId: session.accessKeyId,
+      secretAccessKey: session.secretAccessKey,
+      ...(session.sessionToken ? { sessionToken: session.sessionToken } : {}),
+    },
+    ...(params.spec ? { spec: params.spec } : {}),
+    ...(params.environmentName ? { environmentName: params.environmentName } : {}),
+  });
   return {
     ...(keys && { savedKeyReview: keys.digest }),
     accountId: account, region: params.region, signedInAs: session.identityArn, deployRole: role, ...(params.repository ? { repository: params.repository } : {}), githubOwners, ...(runtimeObservation ? { runtimeObservation } : {}), ...(spendWarnings ? { spendWarnings } : {}), ...(customDomains ? { customDomains } : {}), retiringRoles,
+    ...(orgPreflight.checked.length > 0 || orgPreflight.findings.length > 0 || orgPreflight.unchecked.length > 0 ? { orgPolicyPreflight: orgPreflight } : {}),
     ...(webRole.roleId && { webInfrastructureRoleId: webRole.roleId }), changes, ready: changes.every((change) => change.state === 'ok'),
   };
 }

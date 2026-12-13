@@ -9,6 +9,8 @@ import { configurationDigest, engineStatePaths, fileDigest } from '../../../../e
 import { configuredBootstrapProject } from '../project-state-recovery.js';
 import { buildGcpBootstrapConfiguration, executeGcpProjectSetup, gcpSetupBackend, type GcpProjectSetupParams } from '../gcp-setup.backend.js';
 
+import { composeGcpProjectConfiguration } from '../project-setup-executor.js';
+
 const address = 'google_project.hypervibe';
 const projectId = 'fixture-project';
 const projectNumber = '112233445566';
@@ -149,6 +151,15 @@ describe('recovery after a protected Google project was created before billing w
     f.rawChange.before.billing_account = payer;
     f.setNextAction('noop');
     expect((await f.preview({ contribution, observedUnlinkedProject: undefined, observedLinkedProject: linked })).success).toBe(true);
+  });
+
+  it('preserves the current payer in a frontend permission plan without changing the saved bootstrap configuration', () => {
+    const original = bootstrap('222222-333333-444444');
+    const saved = structuredClone(original);
+    const setup = composeGcpProjectConfiguration({ bootstrap: original }, 'prepare-https-frontend');
+    expect(configuredBootstrapProject(setup).lifecycle).toMatchObject({ prevent_destroy: true, ignore_changes: expect.arrayContaining(['billing_account']) });
+    expect(original).toEqual(saved);
+    expect(configuredBootstrapProject(composeGcpProjectConfiguration({ bootstrap: original }, 'bootstrap'))).toEqual(configuredBootstrapProject(saved));
   });
 
   it('offers no payer replacement when a lost first response leaves billing linked or unreadable', async () => {

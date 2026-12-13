@@ -8,7 +8,10 @@ import { parseHostingBindings } from '../ports/hosting.port.js';
 export function forwardedDirectRoute(desired: EnvironmentSpec | undefined, environment: Environment | null) {
   const review = handoffReviewSchema.safeParse(environment?.platformBindings.edgeDomain ?? environment?.platformBindings.directDomain);
   if (!environment || !desired || desired.edgeDomain || !review.success) return;
-  const route = environmentDomains(desired).find(item => item.domain === review.data.hostname);
+  const frontend = desired.googleHttpsLoadBalancer;
+  const paid = frontend?.hostname === review.data.hostname;
+  const route = paid ? { domain: frontend.hostname, service: frontend.service, dns: frontend.dns }
+    : environmentDomains(desired).find(item => item.domain === review.data.hostname);
   if (!route) return;
   const { data } = review;
   if (data.projectId !== environment.projectId || data.targetId !== environment.id || data.targetEnvironment !== environment.name
@@ -18,7 +21,7 @@ export function forwardedDirectRoute(desired: EnvironmentSpec | undefined, envir
     || route.dns.policy?.tls === 'disabled' || route.dns.policy?.exposure === 'private') {
     return { blocked: 'Direct HTTPS must use the recorded Cloudflare zone, DNS-only routing and the same public Cloud Run service.' } as const;
   }
-  return { review: data, route } as const;
+  return { review: data, route, loadBalancer: paid } as const;
 }
 
 export function domainHandoffBlocker(spec: ProjectSpec, name: string, environment: Environment | null, teardown = false): string | undefined {

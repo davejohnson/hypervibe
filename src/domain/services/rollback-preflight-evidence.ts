@@ -45,6 +45,7 @@ export function inspectRollbackEvidence(params: {
   };
   const module = { exports: {} as {
     deploymentContractFingerprint(spec: unknown, environment: string): string;
+    legacyDeploymentContractFingerprint(spec: unknown, environment: string): string;
     validateReleaseEvidence(evidence: unknown, expected: RecordValue): { imageUri: string; resources: unknown[] };
   } };
   // Reuse the trusted generated consumer, never execute downloaded workflow code.
@@ -52,11 +53,14 @@ export function inspectRollbackEvidence(params: {
     createRequire(import.meta.url), module, module.exports,
   );
   if (evidence.version !== 2) {
+    const desiredFingerprint = module.exports.deploymentContractFingerprint(sourceSpec, params.environment);
+    const legacyFingerprint = module.exports.legacyDeploymentContractFingerprint(sourceSpec, params.environment);
     const validated = module.exports.validateReleaseEvidence(evidence, {
       label: 'Rollback', provider: params.provider, environment: params.environment,
       repository: params.repository, sha: params.sha, target: params.target,
       programFingerprint: params.programFingerprint,
-      deploymentContractFingerprint: module.exports.deploymentContractFingerprint(sourceSpec, params.environment),
+      deploymentContractFingerprint: desiredFingerprint,
+      acceptedDeploymentContractFingerprints: [desiredFingerprint, legacyFingerprint],
       requireImmutableImage: true,
     });
     return { ...provenance, evidenceVersion: evidence.version, imageUri: validated.imageUri,

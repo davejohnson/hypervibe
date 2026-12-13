@@ -1,6 +1,9 @@
 import type { Project } from '../entities/project.entity.js';
+import type { ProjectSpec } from '../spec/spec.schema.js';
+import { isQueueOnDemandWorker } from '../spec/worker-mode.js';
 
 export type CloudPrepareProvider = 'cloudrun';
+export const GOOGLE_BUILD_SOURCE_LOCATION = 'US';
 
 export interface CloudPrepareProfile {
   provider: CloudPrepareProvider;
@@ -196,7 +199,28 @@ export const CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES = ['roles/workflows.invoker', '
 /** Changing a worker pool's instance count requires acting as the pool's identity: the runtime identity, on itself only. */
 export const CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES = ['roles/iam.serviceAccountUser'] as const;
 
-export type WorkerPrepareAccess = 'check' | 'lifecycle';
+/**
+ * Queue-triggered on-demand workers: a private Cloud Run service woken by a
+ * Cloud Tasks queue (and a 5-minute Cloud Scheduler fallback). Queue-level
+ * enqueuer and service-level invoker grants live in OpenTofu per resource;
+ * project setup only enables Cloud Tasks and grants queue administration to
+ * the deployment identity. Selected explicitly with workerAccess="queue".
+ */
+export const WORKER_QUEUE_PREPARE_ADDON = {
+  requiredApis: ['cloudtasks.googleapis.com'],
+  requiredRoles: ['roles/cloudtasks.queueAdmin'],
+} as const;
+
+export type WorkerPrepareAccess = 'check' | 'lifecycle' | 'queue';
+
+/** Whether GCP setup granted Cloud Tasks queue access for queue-triggered on-demand workers. */
+export function isCloudPreparedForQueueWorker(project: Pick<Project, 'policies'> | null | undefined, environmentProjectId?: string): boolean {
+  if (!project) return false;
+  const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  return Boolean(record
+    && WORKER_QUEUE_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
+    && WORKER_QUEUE_PREPARE_ADDON.requiredRoles.every((role) => record.requiredRoles.includes(role)));
+}
 
 /** Whether GCP setup granted on-demand worker access (the workerAccess="lifecycle" add-on). */
 export function isCloudPreparedForWorkerWake(project: Pick<Project, 'policies'> | null | undefined, environmentProjectId?: string): boolean {
@@ -257,6 +281,42 @@ export function queuePreparationBlocker(
     && (!record.runtimeServiceAccountEmail
       || CLOUD_RUN_RUNTIME_QUEUE_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role)))) return;
   return 'Hypervibe could not verify Pub/Sub access for this environment. Run hv_launch to review queue access, or preview it with hv_connections provider="cloudrun" action="prepare" queueAccess="lifecycle".';
+}
+
+export const VERTEX_AI_PREPARE_ADDON = {
+  requiredApis: ['aiplatform.googleapis.com'],
+  requiredRoles: [],
+} as const;
+
+export const CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES = ['roles/aiplatform.user'] as const;
+
+export type VertexAiPrepareAccess = 'user';
+
+export function vertexAiPreparationBlocker(
+  project: Pick<Project, 'policies'> | null | undefined,
+  environmentProjectId?: string,
+): string | undefined {
+  if (!isCloudPrepared(project, 'cloudrun', environmentProjectId)) {
+    return 'Hypervibe could not verify the Google Cloud project setup for this environment. Run hv_launch to review that setup.';
+  }
+  if (!project) return;
+  const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  if (
+    record
+    && record.runtimeServiceAccountEmail
+    && VERTEX_AI_PREPARE_ADDON.requiredApis.every((api) => record.requiredApis.includes(api))
+    && CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES.every((role) => (record.runtimeRequiredRoles ?? []).includes(role))
+  ) {
+    return;
+  }
+  return 'Hypervibe could not verify Vertex AI access for keyless Gemini in this environment. Run hv_launch to enable aiplatform.googleapis.com and grant roles/aiplatform.user to the runtime identity, or preview it with hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user".';
+}
+
+export function isCloudPreparedForVertexAi(
+  project: Pick<Project, 'policies'> | null | undefined,
+  environmentProjectId?: string,
+): boolean {
+  return !vertexAiPreparationBlocker(project, environmentProjectId);
 }
 
 export function isCloudPreparedForQueues(project: Pick<Project, 'policies'> | null | undefined, provider: string, environmentProjectId?: string): boolean {
@@ -324,4 +384,180 @@ export function isCloudPreparedForBudgets(project: Pick<Project, 'policies'> | n
   const record = project && getCloudPreparation(project, 'cloudrun', environmentProjectId);
   return Boolean(record?.gcpProjectId && record.requiredRoles.includes(environmentBudgetRole(record.gcpProjectId))
     && BUDGET_APIS.every(api => record.requiredApis.includes(api)));
+}
+
+export type GcpBootstrapAddonId =
+  | 'storage'
+  | 'storage-s3'
+  | 'cache'
+  | 'queues'
+  | 'worker-queue'
+  | 'workers'
+  | 'budgets';
+
+export interface GcpBootstrapAddon {
+  id: GcpBootstrapAddonId;
+  contributionId: string;
+  label: string;
+  apis: string[];
+  deployRoles: string[];
+  runtimeRoles: string[];
+  runtimeSelfRoles: string[];
+  budgetAccess?: true;
+}
+
+/**
+ * Derive only the least-privilege GCP add-on APIs and IAM grants explicitly
+ * declared in the project spec for the target GCP environment/project (#1211).
+ * Undeclared capabilities are strictly withheld.
+ */
+export function declaredGcpBootstrapAddons(
+  spec: ProjectSpec | null | undefined,
+  environmentName?: string,
+  environmentProjectId?: string
+): GcpBootstrapAddon[] {
+  if (!spec) return [];
+  let envs: ProjectSpec['environments'][string][];
+  if (environmentName !== undefined) {
+    const targetEnv = spec.environments[environmentName];
+    if (!targetEnv || targetEnv.hosting.provider !== 'cloudrun') return [];
+    envs = [targetEnv];
+  } else {
+    envs = Object.values(spec.environments).filter((env) => {
+      if (env.hosting.provider !== 'cloudrun') return false;
+      return environmentProjectId !== undefined
+        ? env.hosting.gcpProjectId === environmentProjectId
+        : !env.hosting.gcpProjectId;
+    });
+  }
+  if (envs.length === 0) return [];
+
+  const addons: GcpBootstrapAddon[] = [];
+  if (envs.some((env) => Object.values(env.storage ?? {}).some((s) => s.provider === 'gcs'))) {
+    addons.push({
+      id: 'storage',
+      contributionId: 'prepare-gcs-lifecycle',
+      label: 'Cloud Storage buckets (storage)',
+      apis: [...GCS_PREPARE_ADDONS.lifecycle.requiredApis],
+      deployRoles: [...GCS_PREPARE_ADDONS.lifecycle.requiredRoles],
+      runtimeRoles: [...CLOUD_RUN_RUNTIME_STORAGE_ROLES],
+      runtimeSelfRoles: [],
+    });
+  }
+  if (envs.some((env) => Object.values(env.storage ?? {}).some((s) => s.provider === 'gcs' && s.access === 's3'))) {
+    addons.push({
+      id: 'storage-s3',
+      contributionId: 'prepare-gcs-s3',
+      label: 'S3-compatible storage credentials (storage-s3)',
+      apis: [...GCS_PREPARE_ADDONS.s3.requiredApis],
+      deployRoles: [...GCS_PREPARE_ADDONS.s3.requiredRoles],
+      runtimeRoles: [],
+      runtimeSelfRoles: [],
+    });
+  }
+  if (envs.some((env) => env.cache?.provider === 'memorystore')) {
+    addons.push({
+      id: 'cache',
+      contributionId: 'prepare-memorystore-lifecycle',
+      label: 'Memorystore Redis cache (cache)',
+      apis: [...MEMORYSTORE_PREPARE_ADDONS.lifecycle.requiredApis],
+      deployRoles: [...MEMORYSTORE_PREPARE_ADDONS.lifecycle.requiredRoles],
+      runtimeRoles: [],
+      runtimeSelfRoles: [],
+    });
+  }
+  if (envs.some((env) => Object.keys(env.queues ?? {}).length > 0)) {
+    addons.push({
+      id: 'queues',
+      contributionId: 'prepare-queues',
+      label: 'Pub/Sub queues (queues)',
+      apis: [...QUEUE_PREPARE_ADDON.requiredApis],
+      deployRoles: [...QUEUE_PREPARE_ADDON.requiredRoles],
+      runtimeRoles: [...CLOUD_RUN_RUNTIME_QUEUE_ROLES],
+      runtimeSelfRoles: [],
+    });
+  }
+  if (envs.some((env) => Object.values(env.services).some((s) => isQueueOnDemandWorker(s)))) {
+    addons.push({
+      id: 'worker-queue',
+      contributionId: 'prepare-worker-queue',
+      label: 'On-demand worker wake queues (worker-queue)',
+      apis: [...WORKER_QUEUE_PREPARE_ADDON.requiredApis],
+      deployRoles: [...WORKER_QUEUE_PREPARE_ADDON.requiredRoles],
+      runtimeRoles: [],
+      runtimeSelfRoles: [],
+    });
+  }
+  if (envs.some((env) => Object.values(env.services).some((s) => Boolean(s.onDemand)))) {
+    addons.push({
+      id: 'workers',
+      contributionId: 'prepare-workers',
+      label: 'On-demand scheduled workers (workers)',
+      apis: [...WORKER_WAKE_PREPARE_ADDON.requiredApis],
+      deployRoles: [...WORKER_WAKE_PREPARE_ADDON.requiredRoles],
+      runtimeRoles: [...CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES],
+      runtimeSelfRoles: [...CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES],
+    });
+  }
+  if (envs.some((env) => Boolean(env.spendWarning))) {
+    addons.push({
+      id: 'budgets',
+      contributionId: 'prepare-budgets',
+      label: 'Spend warnings and budget alerts (budgets)',
+      apis: [...BUDGET_APIS],
+      deployRoles: [],
+      runtimeRoles: [],
+      runtimeSelfRoles: [],
+      budgetAccess: true,
+    });
+  }
+  return addons;
+}
+
+/** Human-readable permission breakdown distinguishing base setup from each declared capability. */
+export function gcpBootstrapCapabilitySummaryLines(
+  projectId: string,
+  addons: readonly GcpBootstrapAddon[],
+  options?: { useKeylessImpersonation?: boolean }
+): string[] {
+  if (addons.length === 0) return [];
+  const profile = getCloudPrepareProfile('cloudrun')!;
+  const excluded = new Set<string>([...CLOUD_RUN_RUNTIME_BASE_ROLES, ...CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES]);
+  const baseApis = [
+    ...new Set([
+      ...profile.requiredApis,
+      'storage.googleapis.com',
+      'iam.googleapis.com',
+      ...(options?.useKeylessImpersonation ? ['iamcredentials.googleapis.com'] : []),
+    ]),
+  ];
+  const baseDeployRoles = [...new Set([...profile.requiredRoles.filter((r) => !excluded.has(r)), ...CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES])];
+  const impersonationNote = options?.useKeylessImpersonation ? '; operator impersonation roles/iam.serviceAccountTokenCreator' : '';
+  const lines = [
+    `Base setup (Cloud Run + Cloud SQL): APIs ${baseApis.join(', ')}; deploy roles ${baseDeployRoles.join(', ')}; runtime roles ${CLOUD_RUN_RUNTIME_BASE_ROLES.join(', ')}${impersonationNote}`,
+  ];
+  for (const addon of addons) {
+    const deployRoles = addon.budgetAccess
+      ? [...addon.deployRoles, environmentBudgetRole(projectId)]
+      : addon.deployRoles;
+    const parts: string[] = [];
+    if (addon.apis.length) parts.push(`APIs ${addon.apis.join(', ')}`);
+    if (deployRoles.length) parts.push(`deploy roles ${deployRoles.join(', ')}`);
+    if (addon.runtimeRoles.length) parts.push(`runtime roles ${addon.runtimeRoles.join(', ')}`);
+    if (addon.runtimeSelfRoles.length) parts.push(`runtime self-act roles ${addon.runtimeSelfRoles.join(', ')}`);
+    lines.push(`Declared capability — ${addon.label}: ${parts.join('; ')}`);
+  }
+  return lines;
+}
+
+/** Optional project-scoped preparation for one app's external HTTPS frontend. */
+export const HTTPS_FRONTEND_ACCESS = {
+  requiredApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
+  requiredRoles: ['roles/certificatemanager.owner', 'roles/compute.loadBalancerAdmin'],
+};
+
+export function isCloudPreparedForHttps(project: Pick<Project, 'policies'>, environmentProjectId?: string): boolean {
+  const record = getCloudPreparation(project, 'cloudrun', environmentProjectId);
+  return Boolean(record && HTTPS_FRONTEND_ACCESS.requiredApis.every(api => record.requiredApis.includes(api))
+    && HTTPS_FRONTEND_ACCESS.requiredRoles.every(role => record.requiredRoles.includes(role)));
 }

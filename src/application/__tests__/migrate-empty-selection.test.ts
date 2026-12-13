@@ -12,6 +12,7 @@ import { createCommandContext } from '../context.js';
 import * as engineSecrets from '../engine-secrets.js';
 import * as engine from '../infrastructure-engine.js';
 import * as launch from '../launch.js';
+import * as cutover from '../migration-cutover-readiness.js';
 import * as transfer from '../migration-transfer-gcp.js';
 
 let directory: string;
@@ -27,7 +28,7 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
+function fixture(provider: 'cloudrun' | 'aws' | 'azure' = 'cloudrun', bucket = false) {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'empty-selection', defaultPlatform: 'railway' });
   const services = { web: { workloadKind: 'web' }, worker: { workloadKind: 'worker' } };
@@ -59,7 +60,7 @@ function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
     : { status: 'live', urls: { web: 'https://target.invalid' }, releases: [], infrastructureRounds: 0 });
   const write = vi.spyOn(engine, 'writeSecretVersion').mockResolvedValue(undefined);
   const transferJob = vi.spyOn(transfer, 'runTransferJob');
-  const writeAws = vi.fn(async () => undefined);
+  const writeAws = vi.fn(async (): Promise<string | undefined> => undefined);
   vi.spyOn(engineSecrets, 'engineSecretStore').mockResolvedValue({
     name: 'AWS Parameter Store', observe: async () => 'absent', write: writeAws,
   });
@@ -69,10 +70,85 @@ function fixture(provider: 'cloudrun' | 'aws' = 'cloudrun', bucket = false) {
   const commands = createCommandRegistry(ctx);
   const run = (options = {}) => commands.execute('hv_migrate', { project: project.id, from: 'source', to: 'target', ...options });
   const binding = () => ctx.repos.environments.findById(target.id)!.platformBindings.engine as engine.EngineBinding;
-  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx, archive };
+  return { run, binding, launched, read, token, write, writeAws, transferJob, ctx, archive, project };
 }
 
 describe('hv_migrate empty selections', () => {
+  const targetPlan = { command: 'hv_plan', input: { project: 'empty-selection', env: 'target', scope: 'infrastructure' } };
+
+  it('can review a new AWS destination by its public name before reading settings', async () => {
+    const f = fixture('aws');
+    new SpecStore().merge(f.project, { environmentNames: { other: 'preview' },
+      environments: { other: { hosting: { provider: 'aws' }, services: { web: {} } } } });
+    const result = await f.run({ to: 'preview' });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(result.error?.details).toEqual({ suggestedCall: { command: 'hv_plan', input: { ...targetPlan.input, env: 'preview' } } });
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.writeAws).not.toHaveBeenCalled();
+  });
+
+  it('asks before importing settings, then offers only a review of the AWS destination, including on resume', async () => {
+    const f = fixture('aws');
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { APP_KEY: 'private-fixture' } });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_secret_import' }, agentInstruction: { action: 'ask_user' } });
+    expect(f.writeAws).not.toHaveBeenCalled();
+    for (const input of [{ importSecrets: true }, {}]) {
+      const result = await f.run(input);
+      expect(result).toMatchObject({ ok: true, data: { status: 'settings_ready', secretsImported: 1 },
+        agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+      expect((result.data as { suggestedCall: unknown }).suggestedCall).toEqual(targetPlan);
+      expect(JSON.stringify(result)).not.toContain('private-fixture');
+    }
+    expect(f.writeAws).toHaveBeenCalledOnce();
+    expect(f.binding().importedSecrets).toEqual(['APP_KEY']);
+    expect(f.launched).not.toHaveBeenCalled();
+    expect(f.transferJob).not.toHaveBeenCalled();
+  });
+
+  it('can review the destination when there were no settings to copy', async () => {
+    const f = fixture('aws');
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'settings_ready', secretsImported: 0,
+      suggestedCall: targetPlan }, agentInstruction: { action: 'continue' }, next: ['hv_plan'] });
+    expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();
+  });
+
+  it('stops after a partial settings write and keeps the failure visible', async () => {
+    const f = fixture('aws');
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { A_KEY: 'first', B_KEY: 'second' } });
+    f.writeAws.mockResolvedValueOnce(undefined).mockResolvedValueOnce('Access denied.');
+    const result = await f.run({ importSecrets: true });
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('Access denied') },
+      agentInstruction: { action: 'stop_and_report' } });
+    expect(result.error?.message).toMatch(/retry.*writes all/i);
+    expect(f.writeAws).toHaveBeenCalledTimes(2);
+    expect(f.binding().importedSecrets).toBeUndefined();
+    expect(result.next).not.toContain('hv_plan');
+  });
+
+  it('stops an unsupported Azure migration before setup or reading source settings', async () => {
+    const f = fixture('azure');
+    const result = await f.run();
+    expect(f.launched).not.toHaveBeenCalled();
+    expect(engine.resolveEngineContext).not.toHaveBeenCalled();
+    expect(f.read).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/target.*azure/i) },
+      agentInstruction: { action: 'stop_and_report' } });
+  });
+
+  it.each([{ copyData: true }, { refreshData: true }, { cutover: true }, { confirmCutover: true },
+    { approveAccess: ['gcp-setup'] }, { approveAccess: [] }, { confirmActions: ['reviewed-change'] },
+    { backupReviewId: 'earlier-review' }])(
+    'refuses %j on a settings-only destination before importing secrets', async options => {
+      const f = fixture('aws');
+      const checkRoute = vi.spyOn(cutover, 'protectForwardingTarget');
+      f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { APP_SETTING: 'example' } });
+      const result = await f.run({ ...options, importSecrets: true });
+      expect(f.writeAws).not.toHaveBeenCalled();
+      expect(f.read).not.toHaveBeenCalled();
+      expect(checkRoute).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/settings only/i) } });
+    });
+
   it('releases a target with no transferable settings or data, without a secret token or transfer job', async () => {
     const f = fixture();
     const review = await f.run();
@@ -125,6 +201,51 @@ describe('hv_migrate empty selections', () => {
     expect(JSON.stringify(preview)).not.toContain('canary-value');
   });
 
+  it.each(['cloudrun', 'aws'] as const)('keeps destination verification keys and package tokens out of the runtime import on %s', async provider => {
+    const f = fixture(provider);
+    const delegated = { ownership: 'delegated', environments: ['target'], principal: 'app-owner' };
+    new SpecStore().merge(f.project, {
+      secrets: { SITE_KEY: delegated, SERVER_KEY: delegated, WIDGET_ID: delegated, WIDGET_SECRET: delegated, APP_KEY: delegated },
+      environments: { target: {
+        recaptcha: { googleProjectId: 'fixture-project', allowedDomains: ['app.example.org'], siteKeySlot: 'SITE_KEY', legacySecretSlot: 'SERVER_KEY' },
+        turnstile: { cloudflareAccountId: 'a'.repeat(32), allowedDomains: ['app.example.org'], siteKeySlot: 'WIDGET_ID', secretKeySlot: 'WIDGET_SECRET' },
+      } },
+    });
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: {
+      SITE_KEY: 'old-site', SERVER_KEY: 'old-server', WIDGET_ID: 'old-widget', WIDGET_SECRET: 'old-secret',
+      NODE_AUTH_TOKEN: 'old-build', NPM_TOKEN: 'old-npm', APP_KEY: 'carry-over',
+      ...(provider === 'cloudrun' && { SERVER__KEY: 'same-google-slot' }),
+    } });
+    expect(await f.run()).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['APP_KEY'] } });
+    expect(await f.run({ importSecrets: true })).toMatchObject({ ok: true, data: { secretsImported: 1 } });
+    expect(f.binding().importedSecrets).toEqual(['APP_KEY']);
+    expect(provider === 'cloudrun' ? f.write : f.writeAws).toHaveBeenCalledTimes(1);
+  });
+
+  it('still reports an unresolved name too long for a Google secret without blocking the other settings', async () => {
+    const f = fixture();
+    const unresolved = 'X'.repeat(246);
+    f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { APP_KEY: 'keep' }, unresolvedKeys: [unresolved] });
+    expect(await f.run()).toMatchObject({ ok: true, data: {
+      status: 'needs_secret_import', keys: ['APP_KEY'], message: expect.stringContaining(unresolved),
+    } });
+  });
+
+  it('skips source settings listed in the target environment removeEnvVars', async () => {
+    const f = fixture();
+    const project = f.ctx.repos.projects.findByName('empty-selection')!;
+    new SpecStore().merge(project, { environments: { target: { removeEnvVars: ['STALE_KEY', 'NODE_AUTH_TOKEN'] } } });
+    f.read.mockResolvedValue({
+      success: true,
+      provider: 'railway',
+      variables: { API_KEY: 'keep-me', STALE_KEY: 'drop-me', NODE_AUTH_TOKEN: 'drop-token' },
+    });
+    const preview = await f.run();
+    expect(preview).toMatchObject({ ok: true, data: { status: 'needs_secret_import', keys: ['API_KEY'] } });
+    expect(JSON.stringify(preview)).not.toContain('drop-me');
+    expect(JSON.stringify(preview)).not.toContain('drop-token');
+  });
+
   it('requests approval for a real secret and proceeds to release after approval when no data is selected', async () => {
     const f = fixture();
     f.read.mockResolvedValue({ success: true, provider: 'railway', variables: { API_KEY: 'fixture-value' } });
@@ -146,7 +267,8 @@ describe('hv_migrate empty selections', () => {
     const result = await f.run();
     if (provider === 'cloudrun') expect(result).toMatchObject({ ok: true, data: { status: 'needs_release_approval' } });
     else {
-      expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('hv_deploy') } });
+      expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/hv_plan.*hv_apply.*hv_deploy/) },
+        agentInstruction: { action: 'stop_and_report' } });
       expect(engineSecrets.engineSecretStore).not.toHaveBeenCalled();
     }
     const rendered = (result.warnings ?? []).join(' ');

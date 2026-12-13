@@ -1,4 +1,3 @@
-import type { DatabaseCheckpointSource } from './database-checkpoint.port.js';
 import { createHash } from 'crypto';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Component } from '../entities/component.entity.js';
@@ -121,6 +120,7 @@ export interface ObservedMaintenanceEdge {
 export interface ObservedMaintenanceWorkload {
   state: 'running' | 'suspended' | 'unknown';
   serviceId: string;
+  environmentId?: string;
   workloadKind: string;
   /** Prior trigger/scaling state may differ from currently draining execution state. */
   wasRunning?: boolean;
@@ -206,7 +206,6 @@ export interface ObservedDatabase {
   /** Value-free comparisons; never raw credentials, connection URLs or credential hashes. */
   credentialAlignment?: DatabaseCredentialAlignment;
   resilience?: {
-    checkpointSource?: DatabaseCheckpointSource;
     availability?: 'zonal' | 'regional' | 'unknown';
     backupPolicy?: {
       enabled: boolean;

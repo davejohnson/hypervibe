@@ -4,7 +4,7 @@ import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBa
 import { gcpEngineBackend } from './gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from './gcp-project.backend.js';
 import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_BUILD_IDENTITY_SELF_ROLES, CLOUD_RUN_RUNTIME_BASE_ROLES,
-  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, getCloudPrepareProfile } from '../../../../domain/services/cloud-prepare.js';
+  CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, GOOGLE_BUILD_SOURCE_LOCATION, environmentBudgetRole, getCloudPrepareProfile, type GcpBootstrapAddon } from '../../../../domain/services/cloud-prepare.js';
 
 export {
   composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
@@ -68,6 +68,8 @@ export interface GcpPreparationInput {
   runtimeServiceAccountGrantRoles: string[];
   runtimeSelfGrantRoles?: string[];
   buildIdentityGrantRoles?: string[];
+  /** IAM member (e.g., user:alice@example.com) granted Service Account Token Creator on the deploy account for keyless impersonation. */
+  operatorMember?: string;
   buildSourceBucket?: { name: string; role: string; expiresAfterDays: number };
 }
 export function gcpProjectResourceKey(value: string): string { return value.replace(/[^a-zA-Z0-9_]/g, '_'); }
@@ -123,6 +125,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
     [input.runtimeServiceAccountEmail, deployMember, input.runtimeServiceAccountGrantRoles],
     [input.runtimeServiceAccountEmail, runtimeMember, input.runtimeSelfGrantRoles ?? []],
     [input.deployServiceAccountEmail, deployMember, input.buildIdentityGrantRoles ?? []],
+    ...(input.operatorMember ? [[input.deployServiceAccountEmail, input.operatorMember, ['roles/iam.serviceAccountTokenCreator']] as const] : []),
   ] as const;
   for (const [account, member, roles] of serviceAccountGrants) {
     if (!account || !member) continue;
@@ -131,7 +134,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
     }, `${member} ${role} on ${account}`);
   }
   if (input.buildSourceBucket) {
-    add('google_storage_bucket', 'build_source', { project, name: input.buildSourceBucket.name, location: 'US',
+    add('google_storage_bucket', 'build_source', { project, name: input.buildSourceBucket.name, location: GOOGLE_BUILD_SOURCE_LOCATION,
       uniform_bucket_level_access: true, public_access_prevention: 'enforced', force_destroy: false,
       labels: { 'managed-by': 'hypervibe' }, lifecycle: { prevent_destroy: true },
       lifecycle_rule: [{ action: { type: 'Delete' }, condition: { age: input.buildSourceBucket.expiresAfterDays } }],
@@ -155,15 +158,44 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
   return configuration;
 }
 
+/** Build an independent canonical setup contribution for a spec-declared add-on bundled into initial bootstrap. */
+export function buildGcpAddonContribution(
+  addon: GcpBootstrapAddon,
+  input: { projectId: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string }
+): { id: string; configuration: EngineConfiguration } {
+  const configuration = buildGcpPreparationConfiguration({
+    gcpProjectId: input.projectId,
+    deployServiceAccountEmail: input.deployServiceAccountEmail,
+    runtimeServiceAccountEmail: input.runtimeServiceAccountEmail,
+    enableApis: [...addon.apis],
+    grantRoles: [
+      ...addon.deployRoles,
+      ...(addon.budgetAccess ? [environmentBudgetRole(input.projectId)] : []),
+    ],
+    runtimeGrantRoles: [...addon.runtimeRoles],
+    runtimeServiceAccountGrantRoles: [],
+    ...(addon.runtimeSelfRoles.length ? { runtimeSelfGrantRoles: [...addon.runtimeSelfRoles] } : {}),
+    ...(addon.budgetAccess ? { budgetAccess: true as const } : {}),
+  }, true);
+  return { id: addon.contributionId, configuration };
+}
+
 export function buildGcpBootstrapConfiguration(input: {
-  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string;
+  projectId: string; displayName: string; billingAccountName: string; deployServiceAccountEmail: string; runtimeServiceAccountEmail: string; region?: string; orgId?: string; folderId?: string; operatorMember?: string;
 }): EngineConfiguration {
   const prep = defaultGcpPreparationInput(input.projectId, input.deployServiceAccountEmail, input.runtimeServiceAccountEmail);
   prep.enableApis.push('iam.googleapis.com');
+  if (input.operatorMember) {
+    prep.enableApis.push('iamcredentials.googleapis.com');
+    prep.buildIdentityGrantRoles = [...(prep.buildIdentityGrantRoles ?? []), 'roles/iam.serviceAccountTokenCreator'];
+    prep.operatorMember = input.operatorMember;
+  }
   prep.region = input.region;
   const configuration = buildGcpPreparationConfiguration(prep, true);
   configuration.files['bootstrap.tf.json'] = { resource: {
     google_project: { hypervibe: { project_id: input.projectId, name: input.displayName, billing_account: input.billingAccountName.replace(/^billingAccounts\//, ''),
+      ...(input.orgId ? { org_id: input.orgId } : {}),
+      ...(input.folderId ? { folder_id: input.folderId } : {}),
       auto_create_network: true, deletion_policy: 'PREVENT',
       // Any computer can tell from these that Hypervibe created the project. A project created before they existed is left as it is.
       labels: GCP_CREATED_PROJECT_LABELS, lifecycle: { prevent_destroy: true, ignore_changes: ['labels'] } } },

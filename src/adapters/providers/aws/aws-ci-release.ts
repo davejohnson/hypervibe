@@ -61,7 +61,7 @@ export async function createAwsCiReleaseTarget(binding: EngineCiBinding, context
       await inspect(name); const w = binding.services[name]!;
       const result = await (w.resourceType === 'ecs-express'
         ? releaseWebService(target, name, w.serviceId, image, spec.environments[binding.environmentName]!.services[name]!.healthCheckPath ?? '/', strictHealthCheck(spec.environments[binding.environmentName]!.services[name]!), undefined, spec.environments[binding.environmentName]!.services[name]!.startCommand)
-        : releaseTask(target, name, w.serviceId, image, w.resourceType === 'ecs-service', { clusterArn: w.clusterArn!, taskDefinitionArn: taskDefinitions.get(name)!, ...(w.resourceType === 'ecs-service' ? { serviceArn: w.serviceId } : {}) }));
+        : releaseTask(target, name, w.serviceId, image, w.resourceType === 'ecs-service', { clusterArn: w.clusterArn!, taskDefinitionArn: taskDefinitions.get(name)!, ...(w.resourceType === 'ecs-service' ? { serviceArn: w.serviceId } : {}), ...(w.resourceType === 'ecs-task' && w.workloadKind === 'worker' ? { queueWorker: true } : {}) }));
       if (result.status !== 'released') return result;
       if (w.resourceType === 'ecs-express') return result.health && result.health.status >= 200 && result.health.status < 400 ? result
         : { ...result, status: 'failed', message: 'The released web service did not pass its application HTTP check.' };

@@ -12,6 +12,7 @@ it('reads the retained successful automatic point across pages and dates it from
     .mockResolvedValueOnce(Response.json({ items: [run] }));
   expect(await readCloudSqlBackupRun(read, project, instance, created)).toEqual({ id: run.id, at: '2025-06-01T12:00:00.000Z' });
   expect(read.mock.calls.map(([path, query]) => [path, query.get('pageToken')])).toEqual([['/backupRuns', null], ['/backupRuns', 'older']]);
+  expect(read.mock.calls[0]![1].get('fields')).not.toContain('location');
 });
 
 it.each([

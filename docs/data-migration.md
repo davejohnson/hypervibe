@@ -6,7 +6,7 @@ whole databases and buckets through a separate reviewed Hypervibe plan.
 
 ## Inspect a Railway PostgreSQL source
 
-Use `hypervibe migrate --from production --to rehearsal --inspect-source` to review an inspection of the source PostgreSQL database. The saved action identifies the Railway project, environment, database deployment, image digest, replica and volume. It requires an existing Railway connection with the absolute paths `sshIdentityFile` and `sshKnownHostsFile` for an already registered key and independently trusted host keys.
+Use `hypervibe migrate --from production --to rehearsal --inspect-source` to review an inspection of the source PostgreSQL database. If the source environment already records its PostgreSQL major version in `database.version`, `hv_migrate` uses that recorded version for target sizing and copy tools without requiring SSH inspection (an explicit `--inspect-source` still runs the SSH check). The saved action identifies the Railway project, environment, database deployment, image digest, replica and volume. It requires an existing Railway connection with the absolute paths `sshIdentityFile` and `sshKnownHostsFile` for an already registered key and independently trusted host keys.
 
 To add those paths to a verified Railway connection, put the two fields in a private JSON file. Include `sshProjectId`, the native Railway project UUID, to restrict use of the SSH identity to that project. Attaching just the SSH settings to an existing global or wildcard connection requires this field. It remains optional when replacing a connection’s full credentials, including the API token. Run `hypervibe connections --provider railway --scope <existing-scope> --credentials-ref file:/absolute/path/to/paths.json`. Use `--scope global` for a global connection. Hypervibe preserves the saved API credential, checks the local file ownership and permissions, and saves the paths. The approved inspection checks SSH access to the selected replica.
 
@@ -31,10 +31,13 @@ environment and every table and file matched; the copy took about nine
 minutes and the source kept serving. A first attempt that day failed at the
 restore because the copy used PostgreSQL 18 tools against version 16 servers;
 the tools now follow the two servers' versions. After that failure the
-temporary secret, the job and the export file were all found removed. Not run
-live: the final cutover, a repeat copy over a verified one, an interrupted
-copy, a source and target on different PostgreSQL versions, and a database or
-bucket of any real size.
+temporary secret, the job and the export file were all found removed.
+
+A later production cutover completed the final copy and forwarded the live
+hostname to Google Cloud. The owner confirmed a normal application write
+after the switch. Refreshing a verified copy outside cutover, deliberately
+interrupting a copy, migrating between different PostgreSQL majors, and
+copying large datasets still need live evidence.
 
 Review the maintenance window with `hv_migrate cutover=true`. After approval,
 pass `cutover=true` and `confirmCutover=true`. Hypervibe verifies the Railway
@@ -43,10 +46,28 @@ database and files match. It then finishes the Google Cloud release and
 forwards the hostname. If the release or traffic switch is still pending,
 continue the same cutover. Hypervibe reuses the matched copy while the
 same source pause and destination are in effect. If either changes, the
-next preview describes the replacement copy for approval. Any required
-staging promotion still applies. The guided copy covers PostgreSQL and application
+next preview describes the replacement copy for approval. The cutover uses the
+destination's deployment settings. Each environment's staging promotion policy
+applies to releases to that environment. The guided copy covers PostgreSQL and application
 buckets. A Railway service with a mounted data volume needs its files moved
 separately before cutover.
+
+### Rehearse the copy without releasing the app
+
+For an existing Google Cloud destination, `hv_migrate` with `copyOnly="preview"`
+reviews the source database and application buckets. Both environments must
+already be configured. The destination infrastructure must match the plan.
+Keep destination writers quiet, including scheduled jobs and workers.
+
+The copy replaces destination data and may incur transfer and storage charges.
+Review the temporary access described below. After approval, use the returned
+`confirmCopyOnly` value as `copyOnly` with the same project, source and
+destination. The CLI equivalent is `hypervibe migrate --from SOURCE --to TARGET
+--copy-only preview`, then replace `preview` with the approved value.
+The command stops at `copied` after checking the data. It skips runtime settings,
+code release and routing. A failed copy can leave partial data. Keep traffic on
+the source and review a fresh replacement before retrying. Do the same for a
+refresh. The full migration and cutover options can release code.
 
 ### Publishing the move's records
 

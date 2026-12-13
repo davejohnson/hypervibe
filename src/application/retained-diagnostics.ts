@@ -1,18 +1,6 @@
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
-import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
-import { observeBackupPolicy } from '../domain/services/backup-policy.service.js';
-import { observeBackupHealth } from '../domain/services/backup-health.service.js';
-import { assessBackupReadiness } from '../domain/services/backup-readiness.js';
-
-export async function explicitBackupEvidence(ctx: CommandContext, project: Project, environment: Environment | null, spec: EnvironmentSpec) {
-  const components = environment ? ctx.repos.components.findByEnvironmentId(environment.id) : [];
-  const context = { project, environment, spec, components, adapterFactory: ctx.adapterFactory };
-  const backupCoverage = await observeBackupPolicy(context);
-  const backupHealth = await observeBackupHealth(context);
-  return { backupCoverage, backupHealth, backupReadiness: assessBackupReadiness(backupCoverage, backupHealth) };
-}
 
 export async function retainedDatabaseStatus(ctx: CommandContext, project: Project, environment: Environment | null) {
   if (!environment) return [];

@@ -1,10 +1,16 @@
+import { googleHostingRegion, reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { infrastructurePlanCall } from './command-environment.js';
+import type { SafeNextCall } from './results.js';
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { verifyPublishedGcpWorkflows } from './gcp-ci-published-workflows.js';
 import { approvalToken } from '../domain/plan/converge.executor.js';
 import fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import { retainedEngineWorkflow, runnerNeedsLegacyHash } from './engine-ci-workflow.js';
 import { releaseWorkflowRecord } from '../domain/spec/release-workflow-record.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { desiredDomainServiceName } from '../domain/services/domain-attach-policy.js';
+import type { OrgPolicyPreflightReport } from '../domain/ports/org-policy.port.js';
 import type { CostLine, EnvironmentCostReview } from './environment-costs.js';
 /** True for a step whose engine apply ended without a known result for at least one of its resources. */
 export function unknownEngineOutcome(receipt: { status: string; data?: unknown }): boolean {
@@ -14,7 +20,7 @@ export function unknownEngineOutcome(receipt: { status: string; data?: unknown }
 
 export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, type CostLine } from './environment-costs.js';
 import { browserApprovedRunActions } from './browser-approved-run.js';
-import { environmentDomains, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
+import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { createHash } from 'node:crypto';
 import { strictHealthCheck } from '../domain/services/release-health.js';
@@ -47,17 +53,24 @@ import { connectAws } from './aws-connect.js';
 import { resolveAwsEngineContext } from './infrastructure-engine-aws.js';
 import { resolveAzureConnection } from './infrastructure-engine-azure.js';
 import { awsAccessCurrent } from '../adapters/providers/aws/aws-setup.client.js';
+import { federatedAwsOutboundAudiences } from '../domain/services/workload-identity-federation.js';
 import { azureCiSetupReady, azureMonitoringSetupReady } from '../adapters/providers/azure/azure-setup.client.js';
 import { cloudDomainProblem } from './cloud-domain.js';
 import { cloudEngineFor } from './cloud-engines.js';
 import { engineCiIntent } from '../domain/spec/engine-ci.js';
 import { parseEngineCiBinding } from '../domain/spec/engine-ci-binding.js';
-import { environmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
+import {
+  environmentDeploymentContractHashForApply,
+  legacyEnvironmentDeploymentContractHashForApply,
+  matchesEnvironmentDeploymentContractHashForApply,
+} from '../domain/services/deployment-contract.service.js';
 import { generatedContainerDockerfile } from '../domain/services/generated-container.js';
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { ProjectRuntime } from '../domain/spec/project-runtime.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { declaredGcpBootstrapAddons, isCloudPreparedForBudgets, isCloudPreparedForRegion, isCloudPreparedForCache, isCloudPreparedForQueues, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForVertexAi, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
+import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import {
   applyInfrastructureEngine,
   gcpUnboundStateConflict,
@@ -84,22 +97,22 @@ type LaunchWorkflow = ReturnType<typeof writeReleaseWorkflow> & { branch: string
  * certificate checks) runs without further input.
  */
 export type LaunchResult =
-  | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[] }
+  | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[]; orgPolicyPreflight?: OrgPolicyPreflightReport }
   | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
   | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string }
-  | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; provider?: string; message: string }
+  | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; hostnames?: Array<{ hostname: string; dns: DnsSpec }>; provider?: string; message: string }
   | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[]; costReview?: EnvironmentCostReview }
     & ReturnType<typeof accessChangesForApproval>
-  | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections'] }
+  | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections']; nextCall?: SafeNextCall }
   | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
   /** Returned only when a caller asked to stop after a phase (for example migration). */
-  | { status: 'ready'; phase: 'prepare' | 'infrastructure'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[] }
+  | { status: 'ready'; phase: 'prepare' | 'infrastructure' | 'ci-workflow'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[]; ciWorkflow?: LaunchWorkflow }
   | { status: 'pending'; message: string; receipts: ActionReceipt[]; planId?: string; htmlPath?: string; confirmActions?: string[] }
   | { status: 'live'; primaryUrl?: string; urls: Record<string, string>; releases: EngineReleaseResult[]; domain?: { name: string; status: 'serving' | 'certificate_pending' }; domains?: Array<{ name: string; status: 'serving' | 'certificate_pending' }>; edgeDomain?: PublicEdgeStatus; infrastructureRounds: number;
       ciWorkflow?: LaunchWorkflow };
 
-export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'workers', 'ci-release', 'runtime-observer'] as const;
+export const GCP_REVIEWED_ACCESS = ['gcp-setup', 'gcp-region', 'budgets', 'storage', 'storage-s3', 'memorystore', 'queues', 'vertex-ai', 'workers', 'worker-queue', 'ci-release', 'runtime-observer'] as const;
 export const LAUNCH_ACCESS_IDS = [...GCP_REVIEWED_ACCESS, 'azure-setup', 'aws-setup'] as const;
 export type LaunchAccessId = typeof LAUNCH_ACCESS_IDS[number];
 
@@ -121,6 +134,9 @@ export function neededResourceAccess(environment: EnvironmentSpec): Array<{ id: 
   if (Object.values(environment.storage ?? {}).some((storage) => storage.access === 's3')) needed.push({ id: 'storage-s3', label: 'create S3-style access keys for the app' });
   if (environment.spendWarning) needed.push({ id: 'budgets', label: 'manage budget warnings and their recipients for this Google project' });
   if (environment.cache) needed.push({ id: 'memorystore', label: 'create a private Redis cache' });
+  if (Object.values(environment.services).some((service) => isQueueOnDemandWorker(service))) {
+    needed.push({ id: 'worker-queue', label: 'manage Cloud Tasks wake queues for on-demand background workers' });
+  }
   if (Object.values(environment.services).some((service) => service.onDemand)) needed.push({ id: 'workers', label: 'start and stop background workers when they have work' });
   if (Object.keys(environment.queues ?? {}).length) needed.push({ id: 'queues', label: 'create Pub/Sub queues the app can use' });
   return needed;
@@ -160,16 +176,39 @@ async function runLaunch(ctx: CommandContext, params: {
   /** A migration preview presents every infrastructure change before applying. */
   reviewBeforeApply?: boolean;
   releaseCommit?: string;
-  /** Stop after connecting and granting access, or after infrastructure, instead of releasing code. */
-  stopAfter?: 'prepare' | 'infrastructure';
+  /** Prepare the requested phase without a new release. The CI workflow phase uses existing infrastructure. */
+  stopAfter?: 'prepare' | 'infrastructure' | 'ci-workflow';
   revision?: string;
   sourceDirectory?: string;
 }): Promise<LaunchResult> {
   const environmentSpec = params.spec.environments[params.environmentName];
   if (!environmentSpec) return { status: 'blocked', message: `The spec has no environment "${params.environmentName}".` };
+  if (params.stopAfter === 'ci-workflow') {
+    if (params.browserAccess === 'ci-release' && environmentSpec.hosting.provider !== 'cloudrun') {
+      return { status: 'blocked', message: 'This CI browser approval is only for the reviewed Google Cloud environment.' };
+    }
+    if (!cloudEngineFor(params.spec, params.environmentName) || environmentSpec.deploy?.strategy !== 'branch'
+      || environmentSpec.deploy.trigger === 'native') {
+      return { status: 'blocked', message: 'Preparing a release workflow requires an existing cloud environment with managed branch releases.' };
+    }
+    if (params.planId || params.confirmActions?.length || params.reviewBeforeApply || params.cutoverReleaseId
+      || params.approveAccess?.length || (params.browserAccess && params.browserAccess !== 'ci-release')
+      || Boolean(params.gcpSetupPlanId) !== (params.browserAccess === 'ci-release')) {
+      return { status: 'blocked', message: 'Review the release workflow separately. Continue Google access setup using the exact CI review’s browser approval.' };
+    }
+    if (!ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName)) {
+      return { status: 'blocked', message: 'Apply infrastructure for this environment before preparing its release workflow.',
+        nextCall: infrastructurePlanCall(params.project.name, params.spec, params.environmentName) };
+    }
+    const ciWorkflow = await prepareCiWorkflow(ctx, params);
+    if ('status' in ciWorkflow) return ciWorkflow;
+    return { status: 'ready', phase: 'ci-workflow', infrastructureRounds: 0, ciWorkflow };
+  }
+
   const sharedRecord = await syncMovedDomainRecord(ctx, params);
   if (sharedRecord.blocked) return { status: 'blocked', message: sharedRecord.blocked };
-  const handoff = domainHandoffBlocker(params.spec, params.environmentName, ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName));
+  const existing = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const handoff = domainHandoffBlocker(params.spec, params.environmentName, existing);
   if (handoff) return { status: 'blocked', message: handoff };
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (!engine) {
@@ -182,16 +221,27 @@ async function runLaunch(ctx: CommandContext, params: {
     catch (error) { return { status: 'blocked', message: error instanceof Error ? error.message : 'CI release intent is invalid.' }; }
   }
 
-  const routes = environmentDomains(environmentSpec);
+  const routes = environmentHttpsRoutes(environmentSpec);
   const registrationDomain = environmentSpec.domainRegistration?.register && routes[0]?.domain;
-  const missingDns = routes.find(route => !route.dns && route.domain !== registrationDomain);
-  if (missingDns) {
-    const hostname = missingDns.domain;
+  const missingDns = routes.filter(route => !route.dns && route.domain !== registrationDomain);
+  if (missingDns.length) {
     const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
-    const found = await discoverDnsZone(ctx, hostname, repository ?? undefined);
-    return { status: 'needs_dns', hostname, ...('dns' in found
-      ? { dns: found.dns, message: `The connected DNS zone matches the public delegation for ${hostname}. Save this zone for that hostname and continue launch.` }
-      : found) };
+    const discovered: Array<{ hostname: string; dns: DnsSpec }> = [];
+    for (const { domain: hostname } of missingDns) {
+      const found = await discoverDnsZone(ctx, hostname, repository ?? undefined);
+      if (!('dns' in found)) return { status: 'needs_dns', hostname, ...found };
+      discovered.push({ hostname, dns: found.dns });
+    }
+    const first = discovered[0]!;
+    return {
+      status: 'needs_dns',
+      hostname: first.hostname,
+      dns: first.dns,
+      ...(discovered.length > 1 && { hostnames: discovered }),
+      message: discovered.length > 1
+        ? `The connected DNS zones match the public delegation for ${discovered.map(item => item.hostname).join(', ')}. Save these zones in one hv_spec update and continue launch.`
+        : `The connected DNS zone matches the public delegation for ${first.hostname}. Save this zone for that hostname and continue launch.`,
+    };
   }
   const domainProblem = cloudDomainProblem(environmentSpec);
   if (domainProblem) return { status: 'blocked', message: domainProblem };
@@ -206,7 +256,7 @@ async function runLaunch(ctx: CommandContext, params: {
     const loaded = new ConvergeExecutor().loadPlan(params.planId);
     if ('error' in loaded) return { status: 'blocked', message: loaded.error };
     const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-    if (![ENGINE_PLAN_SCOPE, 'dns-engine', 'domain-registration'].includes(loaded.document.scope ?? '') || loaded.run.projectId !== params.project.id
+    if (![ENGINE_PLAN_SCOPE, 'dns-engine', 'domain-registration', 'project-engine-state'].includes(loaded.document.scope ?? '') || loaded.run.projectId !== params.project.id
       || loaded.document.environmentName !== params.environmentName || !environment || loaded.run.environmentId !== environment.id) {
       return { status: 'blocked', message: 'The saved plan belongs to a different project, environment or lifecycle scope. Review a new hv_launch plan.' };
     }
@@ -221,9 +271,16 @@ async function runLaunch(ctx: CommandContext, params: {
     if (params.confirmActions?.length) {
       const expected = reviewedPlan.actions.filter((action) => reviewedPlan!.confirmActions.includes(action.id)).map(approvalToken).sort();
       if (JSON.stringify([...params.confirmActions].sort()) !== JSON.stringify(expected)) {
-        return { status: 'blocked', message: 'confirmActions must match the exact actions returned for this saved planId. Review that plan before applying it.' };
+        return { status: 'blocked', message: `confirmActions must match the exact actions returned for this saved planId. ${expected.length ? `It asks for: ${expected.join(', ')}.` : 'It asks for none: pass the planId alone.'} Review that plan before applying it.` };
       }
     }
+  }
+
+  // A first launch cannot be retaining a legacy container or cache.
+  const region = environmentSpec.hosting.provider === 'cloudrun' ? googleHostingRegion(environmentSpec) : environmentSpec.hosting.region;
+  if (!existing && region) {
+    const { blocked, warnings } = reviewRegions(environmentSpec, region);
+    if (blocked.length || warnings.length) return { status: 'blocked', message: [...blocked, ...warnings].join(' ') };
   }
 
   // Account selection and infrastructure/access approval are separate authorities.
@@ -271,7 +328,8 @@ async function runLaunch(ctx: CommandContext, params: {
     if ('blocked' in planned) {
       const hostname = planned.suggestedDnsHostname ?? environmentSpec.domain;
       if (planned.suggestedDns && hostname) return { status: 'needs_dns', hostname,
-        dns: planned.suggestedDns, message: planned.blocked.join(' ') };
+        dns: planned.suggestedDns, ...(planned.suggestedDnsEntries && { hostnames: planned.suggestedDnsEntries }),
+        message: planned.blocked.join(' ') };
       return { status: 'blocked', message: planned.blocked.join('\n') };
     }
     const pending = planned.actions.filter(action => action.type !== 'noop');
@@ -301,11 +359,9 @@ async function runLaunch(ctx: CommandContext, params: {
     try {
       const loaded = new ConvergeExecutor().loadPlan(planned.planRunId);
       if ('error' in loaded) return { status: 'blocked', message: loaded.error };
-      const apply = loaded.document.scope === 'dns-engine' ? applyDnsPlan : applyInfrastructureEngine;
-      applied = await apply(ctx, {
-        project: params.project, spec: params.spec, specRevision: params.specRevision,
-        planId: planned.planRunId, confirmActions: planned.confirmActions,
-      });
+      const input = { project: params.project, spec: params.spec, specRevision: params.specRevision,
+        planId: planned.planRunId, confirmActions: planned.confirmActions };
+      applied = loaded.document.scope === 'dns-engine' ? await applyDnsPlan(ctx, input) : await applyInfrastructureEngine(ctx, input, loaded);
     } catch (error) {
       if (!isNetworkError(error)) throw error;
       return { status: 'pending', planId: planned.planRunId, ...ctx.repos.runs.planReport(planned.planRunId), confirmActions: tokens,
@@ -356,15 +412,9 @@ async function runLaunch(ctx: CommandContext, params: {
   // 4. Keyless CI releases on push, when the spec asks for branch deploys.
   let ciWorkflow: LaunchWorkflow | undefined;
   if (environmentSpec.deploy?.strategy === 'branch') {
-    const ci = await ensureCiRelease(ctx, params);
+    const ci = await prepareCiWorkflow(ctx, params);
     if ('status' in ci) return ci;
-    // Record the file as written, so rollback still recognizes it after the template changes.
-    const launched = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
-    const record = launched && releaseWorkflowRecord(launched.platformBindings, fs.readFileSync(ci.path, 'utf8'));
-    if (record) ctx.repos.environments.updatePlatformBindings(launched.id, record);
-    const filesToCommit = ci.changed ? [ci.path] : [];
-    if (record) filesToCommit.push('.hypervibe/bindings.json');
-    ciWorkflow = { ...ci, ...(filesToCommit.length && { filesToCommit }) };
+    ciWorkflow = ci;
   }
   const domains = readiness.map(({ name, status }) => ({ name, status: status === 'serving' ? 'serving' as const : 'certificate_pending' as const }));
   const primary = environmentSpec.domain ? domains[0] : undefined;
@@ -379,7 +429,9 @@ async function runLaunch(ctx: CommandContext, params: {
     ...(primaryUrl && { primaryUrl }),
     urls,
     releases: released.results,
-    ...(primary ? { domain: primary } : {}), ...(environmentSpec.domains?.length ? { domains } : {}), ...(edge && { edgeDomain: edge }),
+    ...(primary ? { domain: primary } : {}),
+    ...(environmentSpec.domains?.length || environmentSpec.googleHttpsLoadBalancer ? { domains } : {}),
+    ...(edge && { edgeDomain: edge }),
     infrastructureRounds: rounds,
     ...(ciWorkflow ? { ciWorkflow } : {}),
   };
@@ -412,7 +464,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   approvedAccess: Set<string>, resourceAccess: Array<{ id: string; label: string }>): Promise<LaunchResult | undefined> {
   // 1. Select billing, then review and approve the exact project setup plan.
   const environmentProjectId = environmentSpec.hosting.gcpProjectId;
-  const region = environmentSpec.hosting.region ?? 'us-central1';
+  const region = googleHostingRegion(environmentSpec);
   const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
   const binding = environment?.platformBindings;
   const boundConflict = gcpEnvironmentBindingConflict(binding, environmentProjectId, region)
@@ -429,7 +481,8 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     if (conflict) return { status: 'blocked', message: conflict };
   }
   if (!adapter) {
-    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project });
+    const bootstrapAddons = declaredGcpBootstrapAddons(params.spec, params.environmentName, environmentProjectId);
+    const preview = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, spec: params.spec, preflightEnvironment: params.environmentName, addons: bootstrapAddons });
     if (!preview.success) return { status: 'blocked', message: String(preview.error ?? 'GCP setup preview failed.'), details: preview };
     const target = (preview as { target?: { projectId?: string } }).target?.projectId;
     const accounts = ((preview as { openBillingAccounts?: Array<{ name: string; displayName?: string }> }).openBillingAccounts ?? []);
@@ -440,17 +493,21 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       if (accounts.length === 0) {
         return { status: 'blocked', message: 'Your Google login cannot see any open billing account. Open https://console.cloud.google.com/billing to create one or get access, then run hv_launch again.' };
       }
+      const bundledIds = new Set(bootstrapAddons.map((addon) => addon.id === 'cache' ? 'memorystore' : addon.id));
+      const remainingResourceAccess = resourceAccess.filter((entry) => !bundledIds.has(entry.id as never));
       return {
         status: 'needs_billing_choice', gcpProjectId: target, openBillingAccounts: accounts,
         plannedSteps: [...((preview as { plannedSteps?: string[] }).plannedSteps ?? []),
-          ...(resourceAccess.length ? [`Grant the access the app's resources need: ${resourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
+          ...(remainingResourceAccess.length ? [`Grant the access the app's resources need: ${remainingResourceAccess.map((entry) => entry.label).join('; ')}`] : [])],
         includedAccess: resourceAccess.map((entry) => entry.id),
+        ...(preview.orgPolicyPreflight ? { orgPolicyPreflight: preview.orgPolicyPreflight } : {}),
       };
     }
     const setupPlanId = !params.browserAccess || params.browserAccess === 'gcp-setup' ? params.gcpSetupPlanId : undefined;
     const browserSetup = Boolean(setupPlanId) && !approvedAccess.has('gcp-setup');
     const setupApproved = approvedAccess.has('gcp-setup') || browserSetup;
-    const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
+    const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, spec: params.spec, preflightEnvironment: params.environmentName, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
+      addons: bootstrapAddons,
       ...(setupPlanId ? { gcpSetupPlanId: setupPlanId } : {}),
       ...(browserSetup && { requireBrowserApproval: true }),
     });
@@ -458,14 +515,19 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       status: 'blocked', message: String(setup.error ?? 'GCP setup failed.'), details: setup,
       next: setup.projectRecovery ? ['hv_connections'] : undefined,
     };
-    if (!setupApproved) return {
-      status: 'needs_access', accessId: 'gcp-setup',
-      access: 'Create the Google Cloud project prerequisites and attach the selected billing account through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.',
-      grants: setup,
-      ...(setup.requiresPlanId === true && typeof setup.planId === 'string' ? {
-        confirmationHint: `Review the remaining setup. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
-      } : {}),
-    };
+    if (!setupApproved) {
+      const addonSummary = bootstrapAddons.length > 0
+        ? ` plus initial permissions for declared capabilities (${bootstrapAddons.map((addon) => addon.label).join(', ')})`
+        : '';
+      return {
+        status: 'needs_access', accessId: 'gcp-setup',
+        access: `Create the Google Cloud project prerequisites, attach the selected billing account${addonSummary} through this reviewed OpenTofu plan. Billing selection does not approve infrastructure or permissions.`,
+        grants: setup,
+        ...((setup.requiresPlanId === true || bootstrapAddons.length > 0) && typeof setup.planId === 'string' ? {
+          confirmationHint: `Review the setup plan. After approval, pass gcpSetupPlanId ${JSON.stringify(setup.planId)} with approveAccess including "gcp-setup".`,
+        } : {}),
+      };
+    }
   }
 
   // A connected project can host several environments in different regions.
@@ -487,6 +549,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   const sharedDatabaseProblems = sharedDatabaseSpecProblems(params.spec, params.environmentName);
   if (sharedDatabaseProblems.length) return { status: 'blocked', message: sharedDatabaseProblems.join(' ') };
 
+  const hasFederatedGemini = Object.values(params.spec.secrets ?? {}).some(
+    (secret) => secret?.ownership === 'federated' && secret.provider === 'gemini' && secret.environments.includes(params.environmentName)
+  );
+  const hostingProjectId = hasFederatedGemini ? (environmentProjectId ?? await scopedGcpProjectId(params.project)) : environmentProjectId;
   // Each access approval applies its saved engine preview; never refresh that
   // preview between the user's approval and application.
   const accessRequests = [
@@ -502,12 +568,18 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     { id: 'memorystore' as const, needed: Boolean(environmentSpec.cache),
       ready: isCloudPreparedForCache, options: { memorystoreAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage a private Redis cache and connect the app to it.' },
+    { id: 'worker-queue' as const, needed: Object.values(environmentSpec.services).some((service) => isQueueOnDemandWorker(service)),
+      ready: isCloudPreparedForQueueWorker, options: { workerAccess: 'queue' as const },
+      description: 'Let Hypervibe manage Cloud Tasks wake queues for on-demand background workers.' },
     { id: 'workers' as const, needed: Object.values(environmentSpec.services).some((service) => service.onDemand),
       ready: isCloudPreparedForWorkerWake, options: { workerAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage the scheduled checks and permissions for workers that run only while they have work.' },
     { id: 'queues' as const, needed: Object.keys(environmentSpec.queues ?? {}).length > 0,
       ready: (project: Project, projectId?: string) => isCloudPreparedForQueues(project, 'cloudrun', projectId), options: { queueAccess: 'lifecycle' as const },
       description: 'Let Hypervibe manage Pub/Sub queues and let the app send and receive messages.' },
+    { id: 'vertex-ai' as const, needed: hasGcpNativeFederatedGemini(params.spec, params.environmentName, hostingProjectId),
+      ready: isCloudPreparedForVertexAi, options: { vertexAiAccess: 'user' as const },
+      description: 'Enable Vertex AI and let this environment’s Cloud Run runtime identity call Gemini models without an API key.' },
   ];
   const storageS3Access = async () => {
     const context = await resolveEngineContext(ctx, params.project, params.spec, params.environmentName);
@@ -545,10 +617,10 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
   const existing = await resolveAwsEngineContext(ctx, params.project, params.environmentName, params.spec);
   if (!('blocked' in existing)) {
     const env = params.spec.environments[params.environmentName];
-    const observation = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
     const customDomains = !!env && environmentDomains(env).length > 0;
-    if (!observation && !env?.spendWarning && !customDomains) return undefined;
-    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, observation, Boolean(env?.spendWarning), customDomains);
+    const outboundWebIdentity = !!env && Boolean(federatedAwsOutboundAudiences(params.spec, params.environmentName));
+    if (!env?.spendWarning && !customDomains && !outboundWebIdentity) return undefined;
+    const readiness = await awsAccessCurrent(existing.credentials, existing.connection.accountId, false, Boolean(env?.spendWarning), customDomains, outboundWebIdentity);
     if (readiness === 'current') return undefined;
     if (typeof readiness === 'object') return { status: 'blocked', message: readiness.unknown };
   } else if (existing.placement) return { status: 'blocked', message: existing.blocked };
@@ -562,7 +634,8 @@ async function prepareAwsLaunch(ctx: CommandContext, params: Parameters<typeof r
     case 'failed': return { status: 'blocked', message: connected.message };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'aws-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, accountId: connected.accountId, region: connected.region, changes: connected.changes,
+          ...(connected.orgPolicyPreflight ? { orgPolicyPreflight: connected.orgPolicyPreflight } : {}) } };
   }
 }
 
@@ -577,9 +650,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
     const env = params.spec.environments[params.environmentName];
     if (env?.deploy?.strategy !== 'branch' && !monitorsEnvironment(env)) return undefined;
     try {
-      const needsCollector = Boolean(env?.runtimeObservation && Object.keys(env.services).length);
       const setupReady = !monitorsEnvironment(env) || await azureMonitoringSetupReady(access.connection, fetch, access.tokens);
-      if (setupReady && (env?.deploy?.strategy !== 'branch' && !needsCollector || await azureCiSetupReady(access.connection, fetch, needsCollector, access.tokens))) return undefined;
+      if (setupReady && (env?.deploy?.strategy !== 'branch' || await azureCiSetupReady(access.connection, fetch, false, access.tokens))) return undefined;
     }
     catch (error) { return { status: 'blocked', message: RejectedCloudCredential.reason(error, 'Azure CI access could not be verified. Retry when Azure can be read; no access change was attempted.') }; }
   }
@@ -597,7 +669,8 @@ async function prepareAzureLaunch(params: Parameters<typeof runLaunch>[1], appro
         subscriptions: connected.subscriptions.map(({ subscriptionId, displayName }) => ({ subscriptionId, displayName })) };
     case 'needs_approval':
       return { status: 'needs_access', accessId: 'azure-setup', access: connected.message,
-        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes } };
+        grants: { setupPreviewId: connected.setupPreviewId, subscriptionId: connected.subscriptionId, subscriptionName: connected.subscriptionName, location: connected.location, changes: connected.changes,
+          ...(connected.orgPolicyPreflight ? { orgPolicyPreflight: connected.orgPolicyPreflight } : {}) } };
   }
 }
 
@@ -636,6 +709,17 @@ export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Rec
   });
 }
 
+async function prepareCiWorkflow(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<LaunchWorkflow | LaunchResult> {
+  const ci = await ensureCiRelease(ctx, params);
+  if ('status' in ci) return ci;
+  const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+  const record = environment && releaseWorkflowRecord(environment.platformBindings, fs.readFileSync(ci.path, 'utf8'));
+  if (record) ctx.repos.environments.updatePlatformBindings(environment.id, record);
+  const filesToCommit = ci.changed ? [ci.path] : [];
+  if (record || ci.filesToCommit?.includes('.hypervibe/bindings.json')) filesToCommit.push('.hypervibe/bindings.json');
+  return { ...ci, ...(filesToCommit.length && { filesToCommit }) };
+}
+
 async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof runLaunch>[1]): Promise<LaunchWorkflow | LaunchResult> {
   const repository = parseGitHubRepoFromRemote(params.project.gitRemoteUrl ?? params.spec.gitRemoteUrl);
   if (!repository) return { status: 'blocked', message: 'CI releases need this project on GitHub (set gitRemoteUrl with hv_spec).' };
@@ -643,18 +727,48 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
   const engine = cloudEngineFor(params.spec, params.environmentName);
   if (engine?.ciWorkflow) {
     const environment = ctx.repos.environments.findByProjectAndName(params.project.id, params.environmentName);
+    if (params.stopAfter === 'ci-workflow' && environment?.platformBindings.engineCi === undefined) {
+      return { status: 'blocked', message: 'The release workflow needs infrastructure and access settings for this environment first.',
+        nextCall: infrastructurePlanCall(params.project.name, params.spec, params.environmentName) };
+    }
     try {
       const binding = parseEngineCiBinding(environment?.platformBindings.engineCi);
       if (binding.provider !== engine.id || binding.environmentName !== params.environmentName || binding.repository !== repository
-        || binding.appliedContractHash !== environmentDeploymentContractHashForApply(params.spec, params.environmentName)) throw new Error('Applied CI binding is stale.');
-      return await engine.ciWorkflow(params.sourceDirectory, binding);
+        || !matchesEnvironmentDeploymentContractHashForApply(binding.appliedContractHash, params.spec, params.environmentName)) throw new Error('Applied CI binding is stale.');
+      const retained = params.stopAfter !== 'ci-workflow' && environment
+        ? retainedEngineWorkflow(params.sourceDirectory, binding, environment.platformBindings) : undefined;
+      const { runnerVersion, ...workflow } = retained ?? await engine.ciWorkflow(params.sourceDirectory, binding);
+      const hash = runnerNeedsLegacyHash(runnerVersion) ? legacyEnvironmentDeploymentContractHashForApply : environmentDeploymentContractHashForApply;
+      const appliedContractHash = hash(params.spec, params.environmentName);
+      if (environment && binding.appliedContractHash !== appliedContractHash) {
+        const latest = ctx.repos.environments.findById(environment.id);
+        if (!isDeepStrictEqual(latest?.platformBindings.engineCi, environment.platformBindings.engineCi)) throw new Error('CI binding changed.');
+        ctx.repos.environments.updatePlatformBindings(environment.id, { engineCi: { ...binding, appliedContractHash } });
+        return { ...workflow, filesToCommit: ['.hypervibe/bindings.json'] };
+      }
+      return workflow;
     }
-    catch { return { status: 'blocked', message: 'CI needs complete applied resource and access bindings. Run hv_plan and hv_apply, then hv_launch again to generate the workflow.' }; }
+    catch { return { status: 'blocked', message: 'Hypervibe could not prepare the release workflow. Check the applied resources and access settings for this environment.' }; }
   }
   const context = await resolveEngineContext(ctx, params.project, params.spec, params.environmentName);
   if ('blocked' in context) return { status: 'blocked', message: context.blocked };
   const environment = ctx.repos.environments.findById(context.environment.id) ?? context.environment;
-  const binding = (environment.platformBindings as { engine?: EngineBinding; services?: Record<string, { serviceId?: string }> });
+  const binding = (environment.platformBindings as { engine?: EngineBinding; services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> });
+  if (params.stopAfter === 'ci-workflow') {
+    const spec = params.spec.environments[params.environmentName]!;
+    const targets = ciReleaseTargets(spec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName: params.environmentName });
+    const matchesKinds = targets.every(target => {
+      const serviceSpec = spec.services[target.name];
+      const kind = serviceSpec?.workloadKind;
+      return target.kind === (kind === 'cron' ? 'jobs' : kind === 'worker' && !isQueueOnDemandWorker(serviceSpec) ? 'workerPools' : 'services');
+    });
+    if (binding.engine?.kind !== 'opentofu' || targets.length !== Object.keys(spec.services).length || !targets.length || !matchesKinds) {
+      return { status: 'blocked', message: 'Apply the environment’s complete Cloud Run workload bindings before preparing its release workflow.',
+        nextCall: infrastructurePlanCall(params.project.name, params.spec, params.environmentName) };
+    }
+    const command = ciReleaseCommand(spec, binding.engine.releaseJob, targets);
+    if (command && 'blocked' in command) return { status: 'blocked', message: command.blocked };
+  }
   let ci = binding.engine?.ci;
   const github = getGitHubAdapter(repository);
   if ('error' in github) return { status: 'blocked', message: github.error };
@@ -669,8 +783,8 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     const access = { projectId: params.project.id, gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
       runtimeServiceAccountEmail: context.runtimeServiceAccountEmail };
     const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases])).digest('hex');
-    if (!ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
-      const browser = browserAccessPlan(params, 'ci-release');
+    const browser = browserAccessPlan(params, 'ci-release');
+    if (browser || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
       const recordedIdentities = releases.flatMap(scope => {
         const member = ctx.repos.environments.findByProjectAndName(params.project.id, scope.environmentName);

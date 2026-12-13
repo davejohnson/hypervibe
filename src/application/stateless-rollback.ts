@@ -49,7 +49,8 @@ export async function rollbackStatelessRelease(ctx: CommandContext, project: Pro
   const evidence = statelessReleaseSchema.safeParse(released.length === 1 ? released[0]!.result?.rollback : null);
   if (!evidence.success) return commandError('VALIDATION', 'This run lacks the original immutable image and verified workload identity needed for rollback.');
   const target = evidence.data;
-  const historical = store.getRevision(project.id, target.specRevision);
+  const prior = store.getHistoricalRevision(project.id, target.specRevision);
+  const historical = prior.status === 'parsed' ? prior.spec : null;
   const workload = (environment.platformBindings.services as Record<string, { serviceId?: string; url?: string }> | undefined)?.[logical];
   if (!historical || target.provider !== engine.id || target.service !== logical || workload?.serviceId !== target.serviceId
     || environmentDeploymentContractHash(historical, name) !== environmentDeploymentContractHash(settings.spec, name)) {

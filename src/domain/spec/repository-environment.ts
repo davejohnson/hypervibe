@@ -35,8 +35,7 @@ export function collaborationCanonicalEnvironment(spec: ProjectSpec): string | u
 function ownsRepositoryState(environment: Environment): boolean {
   const bindings = environment.platformBindings;
   const github = bindings.github;
-  return bindings.repositoryVariableOwnership !== undefined
-    || Boolean(github && typeof github === 'object' && 'delegatedActionsBindings' in github
+  return Boolean(github && typeof github === 'object' && 'delegatedActionsBindings' in github
       && (!Array.isArray(github.delegatedActionsBindings) || github.delegatedActionsBindings.length));
 }
 

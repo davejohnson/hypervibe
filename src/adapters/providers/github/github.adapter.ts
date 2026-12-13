@@ -116,25 +116,6 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     return readGitHubActionsUsage({ token: this.credentials.apiToken, owner, repo, now, fetchImpl: this.fetchApi });
   }
 
-  async inspectRepositoryVariables(scope: string, name: string | undefined, limit: number): Promise<Record<string, unknown>> {
-    const resource = 'repository-variable';
-    try {
-      if (!this.credentials) throw new Error('Unconnected');
-      const { GitHubRepositoryVariablesAdapter } = await import('./github-repository-variables.adapter.js');
-      const variables = new GitHubRepositoryVariablesAdapter(this.credentials, this.onCredentialRejected);
-      const selected = name === undefined ? undefined : variables.normalizeName(name);
-      const observed = await variables.observe(scope);
-      if (observed.state !== 'present') return { resource, observation: 'unknown', variables: [], truncated: false, partial: true,
-        reason: observed.state === 'unknown' ? observed.reason : 'Complete repository-variable inventory could not be verified.' };
-      const matches = selected ? observed.value.variables.filter(variable => variable.name === selected) : observed.value.variables;
-      return { resource, observation: matches.length ? 'present' : 'absent',
-        repositoryId: observed.value.repository.nativeId, repository: observed.value.repository.path,
-        observedAt: observed.value.observedAt, variables: matches.slice(0, limit).map(variable => ({ id: variable.name, ...variable })),
-        truncated: matches.length > limit, partial: false };
-    } catch { return { resource, observation: 'unknown', variables: [], truncated: false, partial: true,
-      reason: 'Repository-variable inspection could not be verified.' }; }
-  }
-
   private async request<T>(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     endpoint: string,
@@ -282,19 +263,8 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     return this.request('GET', `/repos/${owner}/${repo}`);
   }
 
-  async listRepositoryVariablePage(owner: string, repo: string, page: number): Promise<unknown> {
-    return this.request('GET', `/repos/${owner}/${repo}/actions/variables?per_page=30&page=${page}`,
-      undefined, { expectedStatus: 200 });
-  }
-
-  async createRepositoryVariable(owner: string, repo: string, name: string, value: string): Promise<void> {
-    await this.request('POST', `/repos/${owner}/${repo}/actions/variables`, { name, value },
-      { expectedStatus: 201, acceptEmpty201: true });
-  }
-
-  async updateRepositoryVariable(owner: string, repo: string, name: string, value: string): Promise<void> {
-    await this.request('PATCH', `/repos/${owner}/${repo}/actions/variables/${encodeURIComponent(name)}`,
-      { name, value }, { expectedStatus: 204 });
+  async listMatchingRefs(owner: string, repo: string, prefix: string): Promise<Array<{ref: string; object: {sha: string}}>> {
+    return this.request('GET', `/repos/${owner}/${repo}/git/matching-refs/${prefix.split('/').map(encodeURIComponent).join('/')}`);
   }
 
   async getRef(owner: string, repo: string, ref: string): Promise<{ ref: string; object: { sha: string; type?: string } } | null> {
@@ -426,9 +396,10 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   async listPullRequests(
     owner: string,
     repo: string,
-    options: { state?: 'open' | 'closed' | 'all'; head?: string; base?: string } = {}
+    options: { state?: 'open' | 'closed' | 'all'; head?: string; base?: string; page?: number } = {}
   ): Promise<GitHubPullRequestSummary[]> {
     const params = new URLSearchParams({ state: options.state ?? 'open', per_page: String(GITHUB_PULL_REQUEST_PAGE_SIZE) });
+    if (options.page) params.set('page', String(options.page));
     if (options.head) params.set('head', options.head);
     if (options.base) params.set('base', options.base);
     return this.request('GET', `/repos/${owner}/${repo}/pulls?${params.toString()}`);
@@ -824,7 +795,63 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
    * Delete a repository secret.
    */
   async deleteSecret(owner: string, repo: string, secretName: string): Promise<void> {
-    await this.request<void>('DELETE', `/repos/${owner}/${repo}/actions/secrets/${secretName}`);
+    await this.request<void>('DELETE', `/repos/${owner}/${repo}/actions/secrets/${encodeURIComponent(secretName)}`);
+  }
+
+  // ============= Repository Variables =============
+
+  /**
+   * Read an Actions variable scoped to a repository.
+   * Returns null when the variable has not been created yet.
+   */
+  async getRepositoryVariable(
+    owner: string,
+    repo: string,
+    variableName: string
+  ): Promise<GitHubActionsVariable | null> {
+    const variable = encodeURIComponent(variableName);
+    try {
+      return await this.request<GitHubActionsVariable>(
+        'GET',
+        `/repos/${owner}/${repo}/actions/variables/${variable}`
+      );
+    } catch (error) {
+      if (isGitHubNotFound(error)) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Create or update an Actions variable scoped to a repository.
+   */
+  async setRepositoryVariable(
+    owner: string,
+    repo: string,
+    variableName: string,
+    value: string
+  ): Promise<void> {
+    const variable = encodeURIComponent(variableName);
+    const endpoint = `/repos/${owner}/${repo}/actions/variables`;
+    const existing = await this.getRepositoryVariable(owner, repo, variableName);
+    if (existing) {
+      await this.request<void>('PATCH', `${endpoint}/${variable}`, { name: variableName, value });
+      return;
+    }
+    await this.request<void>('POST', endpoint, { name: variableName, value });
+  }
+
+  /**
+   * Delete an Actions variable scoped to a repository.
+   */
+  async deleteRepositoryVariable(
+    owner: string,
+    repo: string,
+    variableName: string
+  ): Promise<void> {
+    const variable = encodeURIComponent(variableName);
+    await this.request<void>('DELETE', `/repos/${owner}/${repo}/actions/variables/${variable}`);
   }
 
   // ============= Environment Variables =============
@@ -881,6 +908,23 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       return;
     }
     await this.request<void>('POST', endpoint, { name: variableName, value });
+  }
+
+  /**
+   * Delete an Actions variable scoped to a GitHub environment.
+   */
+  async deleteEnvironmentVariable(
+    owner: string,
+    repo: string,
+    environmentName: string,
+    variableName: string
+  ): Promise<void> {
+    const environment = encodeURIComponent(environmentName);
+    const variable = encodeURIComponent(variableName);
+    await this.request<void>(
+      'DELETE',
+      `/repos/${owner}/${repo}/environments/${environment}/variables/${variable}`
+    );
   }
 
   // ============= Repository Labels =============
@@ -1298,9 +1342,6 @@ async function inspectGitHubResources(
 ): Promise<Record<string, unknown>> {
   const { owner, repo } = repositoryFromInspectionScope(request.scope);
   const resource = request.resource ?? 'repository';
-  if (resource === 'repository-variable') {
-    return adapter.inspectRepositoryVariables(`${owner}/${repo}`, request.name, request.limit);
-  }
   if (resource === 'repository') {
     return {
       observation: 'present',
@@ -1383,11 +1424,10 @@ providerRegistry.register({
     return adapter.verify();
   }),
   inspection: {
-    resources: ['repository', 'ref', 'branch', 'pull-request', 'branch-protection', 'repository-variable'],
+    resources: ['repository', 'ref', 'branch', 'pull-request', 'branch-protection'],
     defaultResource: 'repository',
     selectors: {
       repository: { mode: 'provider-resource', oneOf: [['scope', 'project']], optional: ['scope', 'project'] },
-      'repository-variable': { mode: 'provider-resource', oneOf: [['scope', 'project']], optional: ['scope', 'project', 'name', 'limit'], list: true, collectionKey: 'variables' },
       ref: { mode: 'provider-resource', oneOf: [['scope', 'project'], ['id', 'name']], optional: ['scope', 'project', 'id', 'name'], mutuallyExclusive: [['id', 'name']] },
       branch: { mode: 'provider-resource', oneOf: [['scope', 'project'], ['id', 'name']], optional: ['scope', 'project', 'id', 'name'], mutuallyExclusive: [['id', 'name']] },
       'pull-request': { mode: 'provider-resource', oneOf: [['scope', 'project']], optional: ['scope', 'project', 'name', 'limit'], list: true, collectionKey: 'pullRequests' },

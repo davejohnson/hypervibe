@@ -42,6 +42,7 @@ function engineRecords(records: FrozenRecord[], ttl: number): DesiredDnsRecord[]
     else groups.set(identity, {
       key: `integration_${createHash('sha256').update(identity).digest('hex').slice(0, 24)}`,
       name: record.name, type: record.type as DnsRecordType, values: [value], ttl,
+      purpose: 'verification',
       ...(['A', 'AAAA', 'CNAME'].includes(record.type) ? { proxied: false } : {}),
     });
   }

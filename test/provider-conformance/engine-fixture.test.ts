@@ -3,7 +3,7 @@ import { awsEngineProblems } from '../../src/application/infrastructure-engine-a
 import { azureEngineProblems } from '../../src/application/infrastructure-engine-azure.js';
 import type { AzureTokenProvider } from '../../src/adapters/providers/azure/azure-ops.client.js';
 import { projectSpecSchema } from '../../src/domain/spec/spec.schema.js';
-import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, probeDatabaseFromHere, readAzureDatabaseExposure,
+import { classifyDatabaseProbe, engineFixtureEnvironment, readGcpDatabaseExposure, readGcpInventory, retryGoogleFixtureUpdate, engineFixtureResponseProblem, engineFixtureSiblingEnvironment, engineFixtureSiblingResponseProblem, isUnappliedGooglePlanConflict, probeDatabaseFromHere, readAzureDatabaseExposure,
   readAzureInventory, sinceBaseline } from './engine-fixture.js';
 import { resourceKey, runDisposableFixture, type FixtureJournal, type NativeFixtureResource } from './lifecycle-live-harness.js';
 import { selectLiveFixtureProfile } from './live-fixture-profiles.js';
@@ -21,12 +21,17 @@ function azure(answers: Record<string, Array<{ status: number; body: unknown }>>
 }
 
 describe('engine fixture desired state', () => {
+  it('declares the disposable Google database removable from the first plan', () => {
+    expect(engineFixtureEnvironment('gcp', 'create', 'us-central1').database).toMatchObject({ deletionProtection: false });
+  });
+
   it.each([['aws', awsEngineProblems], ['azure', azureEngineProblems]] as const)('is a testing environment the %s planner admits', (cloud, problems) => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'fixture', environments: { 'fx-0a1b2c3d': engineFixtureEnvironment(cloud, 'create', cloud === 'aws' ? 'us-east-1' : 'eastus2') } });
     expect(problems(spec, 'fx-0a1b2c3d')).toEqual([]);
     expect(spec.environments['fx-0a1b2c3d']).toMatchObject({ production: false, database: { placement: 'app' } });
     expect(problems({ ...spec, environments: { production: spec.environments['fx-0a1b2c3d']! } }, 'production')).toEqual([]);
-    expect(Object.keys(spec.environments['fx-0a1b2c3d']!.services)).toEqual(['web', 'worker', 'ondemand', 'scheduled']);
+    expect(Object.keys(spec.environments['fx-0a1b2c3d']!.services)).toEqual(['web', 'worker', 'ondemand', 'queueworker', 'scheduled']);
+    expect(spec.environments['fx-0a1b2c3d']!.services.queueworker).toMatchObject({ workloadKind: 'worker', mode: 'on-demand', startCommand: 'node server.mjs queueworker' });
     expect(spec.environments['fx-0a1b2c3d']!.storage!.files).toMatchObject({ region: cloud === 'aws' ? 'us-east-1' : 'eastus2', injectInto: ['web'] });
     expect(spec.environments['fx-0a1b2c3d']!.database).toBeTruthy();
     expect(selectLiveFixtureProfile(`${cloud}-engine`)).toMatchObject({ provider: cloud, path: 'engine-environment' });
@@ -37,7 +42,7 @@ describe('engine fixture desired state', () => {
 });
 
 describe('engine fixture application check', () => {
-  const good = { service: 'hypervibe-provider-conformance', revision: 'update', database: true, worker: true, storage: true, scheduled: true, onDemand: true };
+  const good = { service: 'hypervibe-provider-conformance', revision: 'update', database: true, worker: true, storage: true, scheduled: true, onDemand: true, queueWorker: true };
   it('passes only when the revision and proof from the database, every workload and storage are all shown', () => {
     expect(engineFixtureResponseProblem(200, good, 'update')).toBeUndefined();
     expect(engineFixtureResponseProblem(200, good, 'create')).toMatch(/create revision/);
@@ -46,6 +51,8 @@ describe('engine fixture application check', () => {
     expect(engineFixtureResponseProblem(200, { ...good, storage: false }, 'update')).toMatch(/storage/);
     expect(engineFixtureResponseProblem(200, { ...good, scheduled: undefined }, 'update')).toMatch(/scheduled job/);
     expect(engineFixtureResponseProblem(200, { ...good, onDemand: false }, 'update')).toMatch(/on-demand worker/);
+    expect(engineFixtureResponseProblem(200, { ...good, queueWorker: false }, 'update')).toMatch(/queue-triggered on-demand worker/);
+    expect(engineFixtureResponseProblem(200, { ...good, queueWorker: false }, 'update', undefined, false)).toBeUndefined();
     expect(engineFixtureResponseProblem(503, good, 'update')).toMatch(/HTTP 503/);
     expect(engineFixtureResponseProblem(200, null, 'update')).toMatch(/did not answer as the fixture/);
   });
@@ -144,6 +151,45 @@ describe('leftover inventory', () => {
   });
 });
 
+it('refuses a saved AWS plan for a different approved account or region', async () => {
+  const { assertFixturePlanPlacement } = await import('./engine-fixture.js');
+  const scope = { cloud: 'aws' as const, nativeProjectId: '123456789012', region: 'us-west-2' };
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: '987654321098', region: scope.region } }, scope)).toThrow('approved fixture');
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: 'us-east-1' } }, scope)).toThrow('approved fixture');
+  expect(() => assertFixturePlanPlacement({ aws: { accountId: scope.nativeProjectId, region: scope.region } }, scope)).not.toThrow();
+});
+
+it('allows a fresh Google plan after a known generation conflict with zero applied actions', () => {
+  const conflict = { status: 'blocked', error: 'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.' };
+  expect(isUnappliedGooglePlanConflict([conflict, { status: 'skipped_noop' }, { status: 'aborted' }])).toBe(true);
+  expect(isUnappliedGooglePlanConflict([{ status: 'aborted' }])).toBe(false);
+  for (const status of ['succeeded', 'pending', 'failed']) {
+    expect(isUnappliedGooglePlanConflict([conflict, { status }])).toBe(false);
+  }
+  expect(isUnappliedGooglePlanConflict([conflict, { status: 'blocked', error: 'Missing permissions' }])).toBe(false);
+});
+
+it('refreshes a fixture update once and keeps a changed action out of the retry', async () => {
+  const target = { profile: 'gcp-environment', project: 'fixture', environment: 'testing' };
+  const actions = [{ id: 'service:worker', type: 'update', resource: { kind: 'service', name: 'worker', provider: 'gcp' } }];
+  const reviewed = { data: { planId: 'reviewed', actions } };
+  const fresh = { data: { planId: 'fresh', actions } };
+  const conflict = [{ status: 'blocked', message: 'A service changed since this plan (for example, a release). Nothing was applied; re-run hv_plan so the new state is kept.' }];
+  let count = 0;
+  const retry = retryGoogleFixtureUpdate(async () => { count++; return fresh; }, target);
+  expect(await retry(reviewed, conflict)).toBe(fresh);
+  expect(await retry(fresh, conflict)).toBeUndefined();
+  expect(count).toBe(1);
+  const changed = retryGoogleFixtureUpdate(async () => ({ data: { ...fresh.data, actions: [{ ...actions[0]!, type: 'replace' }] } }), target);
+  expect(await changed(reviewed, conflict)).toBeUndefined();
+});
+
+it('uses the same cache-free fixture on all three clouds', () => {
+  for (const cloud of ['gcp', 'aws', 'azure'] as const) {
+    expect(engineFixtureEnvironment(cloud, 'create', 'test-region')).not.toHaveProperty('cache');
+  }
+});
+
 describe('web start command checks', () => {
   it('leaves the image in charge when no start command is given, and reports how the web service was started', async () => {
     const { engineFixtureEnvironment, engineFixtureResponseProblem, engineFixtureEntrypointDockerfile } = await import('./engine-fixture.js');
@@ -151,7 +197,7 @@ describe('web start command checks', () => {
     expect(services(null).web).not.toHaveProperty('startCommand');
     expect(services().web!.startCommand).toBe('node server.mjs');
     expect(services('node server.mjs gained').web!.startCommand).toBe('node server.mjs gained');
-    const body = { service: 'hypervibe-provider-conformance', revision: 'create', database: true, worker: true, storage: true, scheduled: true, onDemand: true, entrypoint: false, startedWith: 'gained' };
+    const body = { service: 'hypervibe-provider-conformance', revision: 'create', database: true, worker: true, storage: true, scheduled: true, onDemand: true, queueWorker: true, entrypoint: false, startedWith: 'gained' };
     expect(engineFixtureResponseProblem(200, body, 'create', { entrypoint: false, startedWith: 'gained' })).toBeUndefined();
     expect(engineFixtureResponseProblem(200, body, 'create', { entrypoint: true, startedWith: null })).toContain("without the image's entrypoint");
     expect(engineFixtureResponseProblem(200, body, 'create')).toBeUndefined();
@@ -170,6 +216,25 @@ describe('Google Cloud fixture readers', () => {
     const spec = projectSpecSchema.parse({ version: 1, project: 'fixture', environments: {
       one: engineFixtureEnvironment('gcp', 'create', 'us-central1'), two: engineFixtureSiblingEnvironment('gcp') } });
     expect(spec.environments.one).toMatchObject({ hosting: { provider: 'cloudrun', region: 'us-central1' }, database: { provider: 'cloudsql' }, storage: { files: { provider: 'gcs' } } });
+  });
+
+  it('reads Redis and Cloud Tasks inventory only when requested', async () => {
+    const original = globalThis.fetch;
+    const hosts: string[] = [];
+    globalThis.fetch = (async (target: string | URL) => {
+      const host = new URL(target).hostname;
+      hosts.push(host);
+      if (host === 'redis.googleapis.com') return Response.json({ instances: [{ name: 'older-fixture-cache' }] });
+      if (host === 'cloudtasks.googleapis.com') return Response.json({ queues: [{ name: 'projects/p1/locations/us-central1/queues/hv-wake' }] });
+      return Response.json({});
+    }) as typeof fetch;
+    try {
+      expect(await readGcpInventory(access)).toEqual([]);
+      expect(hosts).not.toContain('redis.googleapis.com');
+      expect(hosts).not.toContain('cloudtasks.googleapis.com');
+      expect(await readGcpInventory(access, true, false)).toMatchObject([{ type: 'cache', id: 'older-fixture-cache' }]);
+      expect(await readGcpInventory(access, false, true)).toMatchObject([{ type: 'cloud-tasks-queue', id: 'projects/p1/locations/us-central1/queues/hv-wake' }]);
+    } finally { globalThis.fetch = original; }
   });
 
   it('reports any network allowed to connect, on either environment, and refuses an unreadable or missing answer', async () => {

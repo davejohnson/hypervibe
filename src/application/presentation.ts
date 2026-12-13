@@ -1,3 +1,5 @@
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   formatCommandTable,
   formatCommandDataLines,
@@ -147,6 +149,24 @@ function reviewedPlanActions(values: unknown[], confirmActions: unknown) {
   });
 }
 
+function stripInternalEngineClause(reason: string): string {
+  return reason
+    .replace(/\s*OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/g, '')
+    .trim();
+}
+
+function formatReceiptDisplayMessage(message: string): string {
+  return message
+    .replace(/^OpenTofu applied /, 'Applied ')
+    .replace(/^OpenTofu failed to change /, 'Failed to change ')
+    .replace(/^OpenTofu did not start changes /, 'Did not start changes ');
+}
+
+function clickableReportLink(reportPath: string): string {
+  if (/^(?:https?|file):\/\//i.test(reportPath)) return reportPath;
+  return path.isAbsolute(reportPath) ? pathToFileURL(reportPath).href : reportPath;
+}
+
 function planChangeRows(entries: ReturnType<typeof reviewedPlanActions>, lightTone: boolean): string[] {
   const lines: string[] = [];
   for (const { raw, action, needsApproval } of entries) {
@@ -164,7 +184,10 @@ function planChangeRows(entries: ReturnType<typeof reviewedPlanActions>, lightTo
       for (const file of action.repositoryFiles ?? []) {
         lines.push(`   ${file.path} · ${file.comments.join(' ') || 'Review the changes in the pull request.'}`);
       }
-      if (reason && !effect?.includes(reason) && !more?.includes(reason)) lines.push('   ' + reason);
+      const displayReason = reason && action.type !== 'destroy' && action.type !== 'replace'
+        ? stripInternalEngineClause(reason)
+        : reason;
+      if (displayReason && !effect?.includes(displayReason) && !more?.includes(displayReason)) lines.push('   ' + displayReason);
     } else {
       // Preserve known facts for unfamiliar command versions without interpreting a new operation or diff.
       const verb = type ? `Recorded action “${type}”` : 'Recorded change';
@@ -190,7 +213,8 @@ function receiptRows(receipts: unknown[]): string[] {
     if (!receipt) return `• ${String(value)}`;
     const status = stringValue(receipt.status)?.toLowerCase() ?? 'unknown';
     const actionId = stringValue(receipt.actionId) ?? 'action';
-    const message = stringValue(receipt.error) ?? stringValue(receipt.message);
+    const rawMessage = stringValue(receipt.error) ?? stringValue(receipt.message);
+    const message = rawMessage ? formatReceiptDisplayMessage(rawMessage) : undefined;
     const statusText = isOutcomeOnlyStatus(status) ? '' : ` · ${status}`;
     return `${statusSymbol(status)} ${actionId}${statusText}${message ? ` · ${message}` : ''}`;
   });
@@ -343,7 +367,7 @@ function planPresentation(data: DataRecord, envelope: CommandEnvelope): CommandP
   const lightTone = data.scope === 'full' && data.verified === true && !isBlocked && !actionScopedBlocked.length
     && !envelope.warnings?.length && !arrayValue(data.confirmActions).length && !arrayValue(data.unmanaged).length
     && !emailNotReady && !domainNeedsReview && !webhooksNeedReview
-    && !data.credentialReview && !arrayValue(data.databaseConsumers).length && !data.backupReadiness && !observation
+    && !arrayValue(data.databaseConsumers).length && !observation
     && complete && routinePlanActions(described);
   const emptyTitle = observation ? 'OBSERVATION' : verificationIncomplete ? 'VERIFICATION INCOMPLETE'
     : verifiedIdle ? 'IN SYNC' : 'NO CHANGES PROPOSED';
@@ -972,22 +996,65 @@ const PRESENTERS: Record<string, (data: DataRecord, envelope: CommandEnvelope) =
   hv_logs: logsPresentation,
 };
 
+function formatWarningForDisplay(warning: string): string {
+  return warning
+    .replace(/^Infrastructure is planned by OpenTofu\.\s*/, '')
+    .replace(/^DNS changes use the saved OpenTofu (plans?)\./, 'DNS changes use the saved $1.');
+}
+
+/** Names the cloud account a plan or apply changes, so it is visible in the harness before approval. */
+function cloudTargetLine(value: unknown, name?: string): string | undefined {
+  const target = record(value);
+  const named = (label: string, id: unknown, extra?: unknown) => stringValue(id)
+    && [`Target: ${label} ${name ? `${name} (${stringValue(id)})` : stringValue(id)}`, stringValue(extra)].filter(Boolean).join(' · ');
+  switch (target?.provider) {
+    case 'gcp': return named('Google Cloud project', target.projectId) || undefined;
+    case 'aws': return named('AWS account', target.accountId, target.region) || undefined;
+    case 'azure': return named('Azure subscription', target.subscriptionId,
+      stringValue(target.resourceGroup) && `resource group ${stringValue(target.resourceGroup)}`) || undefined;
+    default: return undefined;
+  }
+}
+
+/** The login on this machine is the person reviewing; Hypervibe's deployment access makes the change. */
+function cloudLoginLine(value: unknown, provider: unknown): string | undefined {
+  const login = record(value);
+  const cloud = provider === 'gcp' ? 'Google Cloud' : provider === 'aws' ? 'AWS' : provider === 'azure' ? 'Azure' : 'cloud';
+  switch (login?.status) {
+    case 'signed_in': return login.reachesTarget === true ? `Signed in: ${stringValue(login.user)}`
+      : `Signed in: ${stringValue(login.user)}. ⚠️ This login cannot open the target; Hypervibe's deployment access makes the change.`;
+    case 'not_signed_in': return `Signed in: no usable ${cloud} login on this machine`;
+    case 'unknown': return `Signed in: could not be checked. ${stringValue(login.reason) ?? ''}`.trimEnd();
+    default: return undefined;
+  }
+}
+
 function renderPresentation(presentation: CommandPresentation, envelope: CommandEnvelope): string {
   const lines = [formatHypervibeHeader(presentation.icon, presentation.title)];
   if (presentation.context) lines.push(presentation.context);
-  if (presentation.summary) lines.push('', presentation.summary);
   const review = record(envelope.data) ?? record(envelope.error?.details);
+  const login = record(review?.cloudLogin);
+  const target = cloudTargetLine(review?.cloudTarget, stringValue(login?.targetName));
+  if (target) lines.push(target);
+  const signedIn = target && cloudLoginLine(login, record(review?.cloudTarget)?.provider);
+  if (signedIn) lines.push(signedIn);
+  if (presentation.summary) lines.push('', presentation.summary);
   const reviewUrl = stringValue(review?.reviewUrl);
-  const reportPath = stringValue(review?.htmlPath);
+  const reviewError = stringValue(review?.reviewError);
+  const reportPath = stringValue(review?.htmlPath) ?? stringValue(record(review?.grants)?.htmlPath);
   if (reviewUrl) lines.push('', stringValue(review?.reviewStatus) ?? 'Open review', reviewUrl);
-  else if (reportPath) lines.push('', 'Open the plan in a browser', reportPath);
+  else if (reviewError) lines.push('', 'Review page unavailable', reviewError);
+  else if (reportPath) lines.push('', 'Open the plan in a browser', clickableReportLink(reportPath));
 
   for (const section of presentation.sections) {
     if (section.lines.length === 0) continue;
     lines.push('', section.title ?? '', '─'.repeat(48), ...section.lines);
   }
 
-  lines.push(...formatCommandGuidanceLines(envelope));
+  const displayEnvelope = envelope.warnings?.length
+    ? { ...envelope, warnings: envelope.warnings.map(formatWarningForDisplay).filter(Boolean) }
+    : envelope;
+  lines.push(...formatCommandGuidanceLines(displayEnvelope));
   return lines.join('\n');
 }
 
@@ -998,15 +1065,21 @@ function renderPresentation(presentation: CommandPresentation, envelope: Command
 export function formatCommandResult(commandId: string, envelope: CommandEnvelope): string {
   const original = envelope;
   const dataWithReview = record(envelope.data) ?? record(envelope.error?.details);
-  if (dataWithReview?.reviewUrl) {
-    // The structured API retains the export path. Human output links to the same review once.
-    const { reviewUrl: _url, reviewStatus: _status, htmlPath: _path, ...publicFields } = dataWithReview;
+  if (dataWithReview?.reviewUrl || dataWithReview?.reviewError) {
+    // The structured API retains the export path. Human output links to the same review once (or explains why it could not open).
+    const { reviewUrl: _url, reviewStatus: _status, reviewError: _error, htmlPath: _path, ...publicFields } = dataWithReview;
     const grants = record(publicFields.grants);
     if (grants?.htmlPath) {
       const { htmlPath: _nestedPath, ...rest } = grants;
       publicFields.grants = rest;
     }
     envelope = envelope.ok ? { ...envelope, data: publicFields } : { ...envelope, error: { ...envelope.error!, details: publicFields } };
+  }
+  // The target has its own line above the summary; keep it out of the generic detail rows.
+  const shown = record(envelope.data);
+  if (envelope.ok && shown?.cloudTarget) {
+    const { cloudTarget: _target, cloudLogin: _login, ...rest } = shown;
+    envelope = { ...envelope, data: rest };
   }
   if (!envelope.ok) {
     const text = renderPresentation(errorPresentation(commandId, envelope), original);

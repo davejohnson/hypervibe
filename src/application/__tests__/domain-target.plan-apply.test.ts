@@ -113,13 +113,9 @@ describe('custom domain desired service plan/apply boundary', () => {
     vi.spyOn(CloudflareAdapter.prototype, 'findZoneByName').mockResolvedValue({
       id: 'zone-id', name: 'example.com', status: 'active', paused: false, type: 'full', name_servers: [],
     });
-    const deleteDns = vi.spyOn(CloudflareAdapter.prototype, 'deleteDnsRecord').mockResolvedValue({ id: 'dns-old' });
     vi.spyOn(CloudflareAdapter.prototype, 'listDnsRecords').mockResolvedValue([{
       id: 'dns-old', name: hostname, type: 'CNAME', content: 'cron.example.net',
     } as never]);
-    const upsertDns = vi.spyOn(CloudflareAdapter.prototype, 'upsertDnsRecord').mockResolvedValue({
-      action: 'created', record: { id: 'dns-new', name: hostname, type: 'CNAME', content: 'web.example.net' } as never,
-    });
     const plan = async () => {
       const result = await new PlanService().plan(project, 'staging', { includeEnvFile: false });
       if ('error' in result) throw new Error(result.error);
@@ -137,7 +133,7 @@ describe('custom domain desired service plan/apply boundary', () => {
       return executePlanApply(ctx, { project, spec: spec.spec, specRevision: spec.revision,
         planId: run.id, confirmActions: confirm ? [action.id] : [] });
     };
-    return { project, environment, spec, observed, attach, detach, deleteDns, upsertDns, plan, apply, adapter };
+    return { project, environment, spec, observed, attach, detach, plan, apply, adapter };
   }
 
   it.each(['retarget', 'verification-pending', 'converged'])('uses the real domain action as the callback prerequisite: %s', async stage => {
@@ -181,7 +177,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     }
     expect(f.attach).not.toHaveBeenCalled();
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.upsertDns).not.toHaveBeenCalled();
   });
 
   async function resolveWithStaleExport(f: ReturnType<typeof fixture>, bindings: Record<string, unknown>) {
@@ -257,7 +252,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     const cleanup = await teardownCustomDomain({ project: f.project, environment: current, domain: hostname });
     expect(cleanup.success).toBe(true);
     expect(f.detach).toHaveBeenCalledTimes(1);
-    expect(f.deleteDns).not.toHaveBeenCalled();
     ctx.repos.environments.updatePlatformBindings(f.environment.id, { domainDns: undefined });
     expect(ctx.repos.environments.findById(f.environment.id)?.platformBindings).not.toHaveProperty('domainDns');
   });
@@ -297,7 +291,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     const result = await setupCustomDomain({ project: f.project, environment: f.environment, domain: hostname });
     expect(result.success).toBe(false);
     expect(f.attach).not.toHaveBeenCalled();
-    expect(f.upsertDns).not.toHaveBeenCalled();
   });
 
   it('never adopts a verified attachment on a bound worker when desired public service is web', async () => {
@@ -322,8 +315,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     });
     expect(f.attach).not.toHaveBeenCalled();
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.deleteDns).not.toHaveBeenCalled();
-    expect(f.upsertDns).not.toHaveBeenCalled();
   });
 
   it.each(['provider', 'project'] as const)('withholds ordinary adoption when the observed %s does not prove ownership', async missing => {
@@ -345,7 +336,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     expect(ctx.repos.environments.findById(f.environment.id)?.platformBindings.domainDns).toEqual(retained);
     expect(f.attach).not.toHaveBeenCalled();
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.upsertDns).not.toHaveBeenCalled();
   });
 
   it('does not accept DNS readiness for a hostname still owned by a different workload', async () => {
@@ -390,7 +380,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     expect(result).toMatchObject({ kind: 'executed', result: { success: false } });
     expect(f.attach).not.toHaveBeenCalled();
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.upsertDns).not.toHaveBeenCalled();
   });
 
   it('blocks a saved retarget if its private DNS ownership is lost after planning', async () => {
@@ -412,11 +401,9 @@ describe('custom domain desired service plan/apply boundary', () => {
     await f.apply(action);
     expect(f.detach).toHaveBeenCalledExactlyOnceWith({ projectId: 'project-id', environmentId: 'staging-id',
       serviceId: 'service-cron', domain: hostname, customDomainId: 'domain-cron' });
-    expect(f.deleteDns).not.toHaveBeenCalled();
     expect(f.attach).toHaveBeenCalledExactlyOnceWith({ projectId: 'project-id', environmentId: 'staging-id',
       serviceId: 'service-web', domain: hostname, dnsZone: 'example.com' });
     expect(f.detach.mock.invocationCallOrder[0]).toBeLessThan(f.attach.mock.invocationCallOrder[0]!);
-    expect(f.upsertDns).not.toHaveBeenCalled();
     expect(ctx.repos.environments.findById(f.environment.id)?.platformBindings).toMatchObject({ domainDns: {
       name: hostname, providerDomainId: 'domain-web', serviceName: 'web', serviceId: 'service-web',
       environmentId: 'staging-id', records: [],
@@ -435,7 +422,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     });
     await f.apply(action);
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.deleteDns).not.toHaveBeenCalled();
     expect(f.attach).not.toHaveBeenCalled();
   });
 
@@ -513,7 +499,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     expect(blocked.action.metadata?.blockedReason).toBe('domain_retarget_unsupported');
     await f.apply(action);
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.deleteDns).not.toHaveBeenCalled();
     expect(f.attach).not.toHaveBeenCalled();
   });
 
@@ -527,7 +512,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     await f.apply({ ...action, metadata: { ...action.metadata, blockedReason: undefined } });
     expect(f.attach).not.toHaveBeenCalled();
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.upsertDns).not.toHaveBeenCalled();
     expect(ctx.repos.environments.findById(f.environment.id)?.platformBindings.domainDns).toEqual(binding);
   });
 
@@ -542,7 +526,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     const { action } = await f.plan();
     await f.apply(action);
     expect(f.attach).toHaveBeenCalledTimes(1);
-    expect(f.upsertDns).not.toHaveBeenCalled();
     expect(ctx.repos.environments.findById(f.environment.id)?.platformBindings.domainDns).toEqual(binding);
   });
 
@@ -565,7 +548,6 @@ describe('custom domain desired service plan/apply boundary', () => {
     const { action } = await f.plan();
     await f.apply({ ...action, ...tamper } as PlanAction);
     expect(f.detach).not.toHaveBeenCalled();
-    expect(f.deleteDns).not.toHaveBeenCalled();
     expect(f.attach).not.toHaveBeenCalled();
   });
 

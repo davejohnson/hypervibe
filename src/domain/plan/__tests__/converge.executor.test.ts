@@ -1018,4 +1018,73 @@ describe('fingerprintObservedState', () => {
     expect(fingerprintObservedState(changedStorageScope)).not.toBe(fingerprintObservedState(scoped));
     expect(fingerprintObservedState(changedCacheConfig)).not.toBe(fingerprintObservedState(scoped));
   });
+
+  it('ignores volatile storage objectCount and sizeBytes while still detecting structural bucket changes', async () => {
+    const atPlanTime: ObservedState = {
+      ...base,
+      storage: [{
+        provider: 'railway',
+        kind: 'object',
+        externalId: 'bucket-pitr',
+        instanceScope: { projectId: 'p1', environmentId: 'e1' },
+        name: 'Postgres-PITR',
+        region: 'sjc',
+        status: 'ready',
+        objectCount: 41434,
+        sizeBytes: 13003766632,
+      }],
+    };
+    const afterWrites: ObservedState = {
+      ...atPlanTime,
+      storage: [{
+        ...atPlanTime.storage![0],
+        objectCount: 41439,
+        sizeBytes: 13005299716,
+      }],
+    };
+    const withoutUsageCounts: ObservedState = {
+      ...atPlanTime,
+      storage: [{
+        provider: 'railway',
+        kind: 'object',
+        externalId: 'bucket-pitr',
+        instanceScope: { projectId: 'p1', environmentId: 'e1' },
+        name: 'Postgres-PITR',
+        region: 'sjc',
+        status: 'ready',
+      }],
+    };
+    const statusChanged: ObservedState = {
+      ...atPlanTime,
+      storage: [{ ...atPlanTime.storage![0], status: 'unknown' }],
+    };
+    const regionChanged: ObservedState = {
+      ...atPlanTime,
+      storage: [{ ...atPlanTime.storage![0], region: 'iad' }],
+    };
+    const bucketRemoved: ObservedState = {
+      ...atPlanTime,
+      storage: [],
+    };
+
+    expect(fingerprintObservedState(afterWrites)).toBe(fingerprintObservedState(atPlanTime));
+    expect(fingerprintObservedState(withoutUsageCounts)).toBe(fingerprintObservedState(atPlanTime));
+    expect(fingerprintObservedState(statusChanged)).not.toBe(fingerprintObservedState(atPlanTime));
+    expect(fingerprintObservedState(regionChanged)).not.toBe(fingerprintObservedState(atPlanTime));
+    expect(fingerprintObservedState(bucketRemoved)).not.toBe(fingerprintObservedState(atPlanTime));
+
+    const planRunId = storePlan(
+      [action({ id: 'service:web', type: 'update' })],
+      { observedFingerprint: fingerprintObservedState(atPlanTime) }
+    );
+    const handler = vi.fn(async () => ({ success: true, message: 'updated web' }));
+    const result = await new ConvergeExecutor().execute({
+      planRunId,
+      currentSpecRevision: 1,
+      freshObservedFingerprint: fingerprintObservedState(afterWrites),
+      handler,
+    });
+    expect(result.success).toBe(true);
+    expect(handler).toHaveBeenCalledTimes(1);
+  });
 });
