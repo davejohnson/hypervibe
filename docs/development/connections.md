@@ -187,6 +187,23 @@ switch environments, mutate services or rotate credentials; the operator perform
 those actions explicitly and then renews the verified Hypervibe connection.
 
 
+## Google accounts in separate sessions
+
+Two trusted operators or agents on the same computer can select separate
+[Google logins per process](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer).
+An explicit `GOOGLE_APPLICATION_CREDENTIALS` file (including the Google library's
+lowercase spelling) selects the local credential source. If that file cannot
+supply a token, stop and ask for renewal in that session. Opening a browser
+could select a different principal. Keep the ordinary browser flow available
+when there is no explicit file. Keep both spellings and `CLOUDSDK_CONFIG` out
+of app environment imports. A setup retry after authentication always starts
+with a fresh preview. Never include confirmation in the suggested retry.
+
+This selection grants no authority over a project. Continue to verify the
+actual target, connection and access on every operation. It neither overrides
+stored deployment credentials nor isolates agents that can read each other's
+files.
+
 ## Release configuration for Google browser sign-in
 
 The release owner registers a **Desktop app** in Hypervibe’s Google Auth Platform project. Configure its consent audience for the intended users and complete any verification Google requires for the cloud-platform, openid and email scopes. Download the desktop client JSON and save it as the repository Actions secret `HYPERVIBE_GOOGLE_DESKTOP_REGISTRATION`. [Google Auth Platform clients](https://console.cloud.google.com/auth/clients) · [Repository Actions secrets](https://github.com/davejohnson/hypervibe/settings/secrets/actions)

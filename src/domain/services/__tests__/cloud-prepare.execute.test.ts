@@ -36,6 +36,8 @@ describe('runCloudPrepare', () => {
   let tempDir: string;
 
   beforeEach(() => {
+    vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', undefined);
+    vi.stubEnv('google_application_credentials', undefined);
     savedIsolation.mockReset();
     contribution.mockReset();
     setup.mockReset();
@@ -47,6 +49,7 @@ describe('runCloudPrepare', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     vi.unstubAllGlobals();
     SqliteAdapter.resetInstance();
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -192,6 +195,44 @@ describe('runCloudPrepare', () => {
     expect(JSON.stringify(authFailure)).not.toMatch(/private-provider-text|setIamPolicy|services.enable|confirm=true/);
     expect(request).toHaveBeenCalledTimes(1);
     expect(setup).not.toHaveBeenCalled();
+  });
+
+  it('keeps setup and worker recovery in the selected Google session', async () => {
+    const project = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
+    vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', '/private/session-file.json');
+    vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('invalid_grant private-google-details'));
+    vi.spyOn(googleSignIn, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test-client' });
+    const browser = vi.spyOn(googleSignIn, 'signInWithGoogle').mockResolvedValue('another-account');
+    const fetch = vi.fn().mockRejectedValue(new Error('Unexpected Google request'));
+    vi.stubGlobal('fetch', fetch);
+    for (const workerAccess of [undefined, 'check'] as const) {
+      const result = await runCloudPrepare({ project, provider: 'cloudrun', workerAccess });
+      expect(result.success).toBe(false);
+      expect(JSON.stringify(result)).toContain('GOOGLE_APPLICATION_CREDENTIALS');
+      expect(JSON.stringify(result)).not.toMatch(/gcloud auth application-default|session-file|private-google-details/);
+    }
+    expect(browser).not.toHaveBeenCalled();
+    expect(setup).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('retries a failed Google login as a new preview without transferring approval (selected=%s)', async selected => {
+    const project = seedProject();
+    if (selected) vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', '/private/session-file.json');
+    const failed = await runCloudPrepare({ project, provider: 'cloudrun', region: 'us-west1', confirm: true,
+      adminAuth: 'default', gcpSetupPlanId: 'previous-plan',
+      defaultAdminAccessTokenProvider: async () => { throw new Error('Could not load the default credentials'); } });
+    expect(failed.success).toBe(false);
+    expect(setup).not.toHaveBeenCalled();
+    const { credentialExample, retryCall } = failed.adminCredentialSetup as {
+      credentialExample: string; retryCall: { project: string; provider: string; action: string; region: string };
+    };
+    expect(retryCall).toEqual({ project: project.name, provider: 'cloudrun', action: 'prepare', region: 'us-west1' });
+    expect(credentialExample).toBe(`hv_connections project="${project.name}" provider="cloudrun" action="prepare" region="us-west1"`);
+    const preview = await runCloudPrepare({ ...retryCall, project, defaultAdminAccessTokenProvider: async () => 'renewed' });
+    expect(preview).toMatchObject({ success: true, mode: 'preview', requiresConfirmation: true });
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ confirm: false }));
+    expect(setup.mock.calls[0][0]).not.toHaveProperty('gcpSetupPlanId');
   });
 
   it('recovers a standalone worker check when Google browser sign-in is unconfigured', async () => {
