@@ -10,7 +10,7 @@ import { applyMigrationSourceVersion } from './migration-version-inspection.js';
 import { applyScheduleActivation } from '../domain/services/schedule-activation.service.js';
 import { classifyPlanBlocks, type PlanBlock } from '../domain/plan/plan-block.js';
 import { applyApiPolicy, planApiPolicy } from '../domain/services/api-policy.js';
-import { matchesEnvironmentDeploymentContractHashForApply } from '../domain/services/deployment-contract.service.js';
+import { matchesGitHubAppliedHash } from '../domain/services/deployment-contract.service.js';
 import { applyDatabaseScopeBinding } from './apply-database-scope-binding.js';
 import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/plan/plan.service.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
@@ -1593,7 +1593,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
         || action.resource.name !== `applied-spec-hash:${envName}`
         || stringField(asRecord(action.metadata), 'repository') !== expectedRepository
         || stringField(asRecord(action.metadata), 'environmentName') !== envName
-        || !matchesEnvironmentDeploymentContractHashForApply(desiredHash, spec, envName)
+        || !matchesGitHubAppliedHash(desiredHash, spec, envName)
       ) {
         return {
           success: false,

@@ -13,7 +13,7 @@ import type {
   BranchDeployProvider,
   BranchDeployTarget,
 } from '../../ports/ci-deploy.port.js';
-import { environmentDeploymentContractHash } from '../deployment-contract.service.js';
+import { deploymentAdmissionHash, environmentDeploymentContractHash } from '../deployment-contract.service.js';
 import { buildBranchDeployWorkflow } from '../github-ops.service.js';
 import { managedCiReleaseTarget } from '../managed-ci-targets.js';
 import {
@@ -160,7 +160,8 @@ type GateResult = {
 async function runGate(
   environmentName: 'staging' | 'production',
   appliedHash?: string,
-  operation = 'deploy'
+  operation = 'deploy',
+  document: unknown = SPEC
 ): Promise<GateResult> {
   const summaryParts: string[] = [];
   const summary = {
@@ -194,7 +195,7 @@ async function runGate(
     summary,
   };
   const generated = workflow('railway', environmentName).content;
-  const readFileSync = vi.fn(() => JSON.stringify(SPEC));
+  const readFileSync = vi.fn(() => JSON.stringify(document));
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hypervibe-contract-gate-'));
   try {
     const validator = installReleaseEvidenceValidator(generated, tempDir);
@@ -233,6 +234,42 @@ async function runGate(
 }
 
 describe('generated deployment-contract safety gate', () => {
+  it('admits a DNS TTL change but keeps source evidence exact and rejects other changes', async () => {
+    const spec = (ttl: number) => ({ ...SPEC, environments: { ...SPEC.environments,
+      production: { ...SPEC.environments.production, domain: 'app.example.org',
+        dns: { provider: 'cloudflare', zone: { name: 'example.org', id: 'zone', accountId: 'account' }, ttl } } } });
+    const before = spec(300), after = spec(600);
+    const applied = deploymentAdmissionHash(before, 'production');
+    expect(applied).toBe(deploymentAdmissionHash(after, 'production'));
+    expect(environmentDeploymentContractHash(before, 'production')).not.toBe(environmentDeploymentContractHash(after, 'production'));
+    expect((await runGate('production', environmentDeploymentContractHash(before, 'production'), 'deploy', after)).core.setFailed).toHaveBeenCalled();
+    const result = await runGate('production', applied, 'deploy', after);
+    expect(result.core.setFailed).not.toHaveBeenCalled();
+    expect(result.core.setOutput).toHaveBeenCalledWith('fingerprint', environmentDeploymentContractHash(after, 'production'));
+    after.environments.production.dns.zone.id = 'different';
+    expect((await runGate('production', applied, 'deploy', after)).core.setFailed).toHaveBeenCalled();
+  });
+
+  it('projects only valid DNS cache settings on known routes and preserves runtime inputs', () => {
+    const env = SPEC.environments.production;
+    const hash = (changes: object) => deploymentAdmissionHash({ ...SPEC, environments: {
+      ...SPEC.environments, production: { ...env, ...changes },
+    } }, 'production');
+    for (const path of ['domains', 'domainRedirects', 'googleHttpsLoadBalancer']) {
+      const hashRoute = (ttl: unknown, changes = {}) => {
+        const route = { dns: { ttl, provider: 'cloudflare' }, service: 'web' };
+        return hash({ [path]: path === 'googleHttpsLoadBalancer' ? route : [route], ...changes });
+      };
+      const before = hashRoute(300);
+      expect(hashRoute(600)).toBe(before);
+      expect(hashRoute('600')).not.toBe(before);
+      for (const change of [{ services: { web: { startCommand: 'other' } } }, { deploy: { branch: 'test' } },
+        { migrations: { mode: 'tool' } }, { hosting: { provider: 'other' } }, { future: { ttl: 600 } }]) {
+        expect(hashRoute(300, change)).not.toBe(before);
+      }
+    }
+  });
+
   it('reports a missing applied hash as a deployment safety block', async () => {
     const result = await runGate('staging');
     const desiredHash = environmentDeploymentContractHash(SPEC, 'staging');

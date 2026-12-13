@@ -32,7 +32,21 @@ Evaluate CI conditions only where their required context exists. Execute generat
 
 ## DG-064
 
-Treat a managed GitHub Actions workflow's reviewed content hash plus semantic input hash as its lock. Environment values and generator implementation changes alone must not rewrite a deployed workflow; change the renderer revision for an intentional template migration. When stable provider identities need both workflow publication and runtime updates, publish and re-observe the workflow in its own plan stage before authorizing provider mutations.
+Treat a managed GitHub Actions workflow's reviewed content hash plus semantic input hash as its lock. Environment values and generator implementation changes alone must not rewrite a deployed workflow; change the renderer revision for an intentional template migration. Publish executable changes separately and re-observe the installed files before dependent runtime changes. An already verified DNS attachment can be reviewed independently.
+
+A reviewed revision 9 server workflow can keep its original deployment
+record format when it still matches the exact target, trigger, migration,
+provider and production source checks. Promotion, API and mobile consumers
+of earlier evidence still need a reviewed gate that understands both formats.
+Revision 10 workflows can likewise
+stay pinned. Newly rendered gates can use a narrower marker for forward
+releases. The planner and job share one projection that excludes valid DNS
+TTLs on the environment, aliases, HTTPS load balancer and redirects. Keep
+zone, routing, service, runtime, migration, secret and unknown fields in the
+contract. Recheck the observed workflow and previous marker before writing
+the new format. Until a reviewed workflow update installs this gate, older
+jobs still require their original record. Never project TTLs out of the
+source fingerprint used for release evidence, promotion or rollback.
 
 ## DG-065
 

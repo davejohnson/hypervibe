@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { iosReleaseAttemptRuntimeBase64 } from './ios-release-attempt.js';
 import { productionReleaseSourceStep } from './production-release-source.js';
 import { releaseSourceRuntimeBase64 } from './github-release-source.js';
@@ -271,6 +272,13 @@ function buildWorkflowTrigger(target: BranchDeployTarget): string {
 ${dispatch}`;
 }
 
+const admissionSource = readFileSync(new URL('../../../templates/managed-ci/deployment-admission.mjs', import.meta.url), 'utf8')
+  .replace('export function deploymentAdmissionSpec', 'function deploymentAdmissionSpec').trim();
+
+export function hasDeploymentAdmissionGate(content: string, environmentName: string): boolean {
+  return content.includes(buildDeploymentContractStep(environmentName));
+}
+
 function buildDeploymentContractStep(environmentName: string): string {
   return `      - name: "Deployment safety gate: verify Hypervibe reconciliation"
         id: deployment_contract
@@ -304,11 +312,13 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
             }
             const { readFileSync } = require('fs');
             const spec = JSON.parse(readFileSync('.hypervibe/spec.json', 'utf8'));
-            const desiredHash = deploymentContractFingerprint(spec, environmentName);
+${indentWorkflowJavaScript(admissionSource)}
+            const desiredHash = deploymentContractFingerprint(deploymentAdmissionSpec(spec, environmentName), environmentName);
+            const sourceHash = deploymentContractFingerprint(spec, environmentName);
             const legacyHash = legacyDeploymentContractFingerprint(spec, environmentName);
             core.info('Desired Hypervibe contract hash: ' + desiredHash);
             core.info('Applied Hypervibe contract hash: ' + (appliedHash || '(missing)'));
-            if (!appliedHash || (appliedHash !== desiredHash && appliedHash !== legacyHash)) {
+            if (!appliedHash || (appliedHash !== desiredHash && appliedHash !== sourceHash && appliedHash !== legacyHash)) {
               const annotationTitle = 'Deployment blocked — Hypervibe reconciliation required';
               const cause = !appliedHash
                 ? 'applied hash missing'
@@ -349,7 +359,7 @@ ${indentWorkflowJavaScript(RELEASE_EVIDENCE_VALIDATION_LOADER)}
               core.setFailed(failureMessage);
               return;
             }
-            core.setOutput('fingerprint', desiredHash);
+            core.setOutput('fingerprint', sourceHash);
 `;
 }
 

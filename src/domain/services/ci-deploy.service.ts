@@ -17,6 +17,7 @@ import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
 import type { PlanAction } from '../plan/plan.types.js';
 import {
   GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION,
+  hasDeploymentAdmissionGate,
   branchDeployWorkflowPath,
   buildBranchDeployWorkflow,
   getGitHubAdapter,
@@ -40,6 +41,8 @@ import path from 'node:path';
 import {
   APPLIED_SPEC_HASH_OPERATION,
   APPLIED_SPEC_HASH_VARIABLE,
+  deploymentAdmissionHash,
+  deploymentAdmissionHashForApply,
   environmentDeploymentContractHash,
   environmentDeploymentContractHashForApply,
   isLegacyContractHashWorkflow,
@@ -489,7 +492,11 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
   if (binding?.inputHash && binding.contentHash && binding.inputHash !== desiredHash) {
     // Historical kind, trigger and renderer values are authenticated by the accepted input hash. The caller
     // checks the corresponding installed files before using the result for release or rollback.
-    const rendererRevisions = intent === 'publish'
+    // Revision 9 used the previous marker format. Its exact reviewed workflow can
+    // still run with that format when all current inputs and source checks match.
+    // A v9 consumer cannot verify newer evidence from another release.
+    const consumesEvidence = target.promoteFromEnvironment || target.api || ios?.release;
+    const rendererRevisions = intent === 'publish' && consumesEvidence
       ? [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION]
       : [GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION, 9];
     const roles = params.environmentSpec.production;
@@ -499,8 +506,9 @@ export function resolveManagedWorkflowContract(params: WorkflowSelection, intent
     function accepted(candidate: NonNullable<typeof target>): WorkflowResolution | undefined {
       for (const rendererRev of rendererRevisions) {
         if (hash(candidate, 1, rendererRev) === binding?.inputHash) {
-          return compile(candidate, binding.inputHash, true);
+          return compile(candidate, binding.inputHash, intent !== 'publish');
         }
+        if (intent === 'publish' && rendererRev !== GITHUB_ACTIONS_WORKFLOW_RENDERER_REVISION) continue;
         for (const kind of kinds) {
           const autoDeployOnPush = params.environmentSpec.deploy?.autoDeploy ?? kind !== 'production';
           const previous = { ...candidate, kind, autoDeployOnPush };
@@ -1322,6 +1330,8 @@ export async function planGitHubActionsAppliedSpecHash(params: {
     return { warnings };
   }
 
+  const admissionHash = deploymentAdmissionHashForApply(spec, environmentName);
+  let gateReview: { workflowHash: string; previousHash: string | null } | undefined;
   const scopedHash = environmentDeploymentContractHashForApply(spec, environmentName);
   const legacyHash = legacyEnvironmentDeploymentContractHashForApply(spec, environmentName);
   const action = (type: 'update' | 'noop', verified: boolean, reason: string, desiredHash: string): PlanAction => ({
@@ -1336,6 +1346,7 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       repository: repo,
       environmentName,
       variableName: APPLIED_SPEC_HASH_VARIABLE,
+      ...(gateReview && { gateReview }),
       desiredHash,
     },
   });
@@ -1363,11 +1374,16 @@ export async function planGitHubActionsAppliedSpecHash(params: {
     );
     let desiredHash = scopedHash;
     let verified = true;
-    if (scopedHash !== legacyHash) {
+    if (scopedHash !== legacyHash || admissionHash !== scopedHash) {
       const workflowPath = branchDeployWorkflowPath(environmentSpec.hosting.provider, environmentName);
       const branch = environmentSpec.deploy?.branch ?? 'main';
       try {
         const liveWorkflow = await adapterResult.adapter.getFileContent(owner, repoName, workflowPath, branch);
+        if (admissionHash !== scopedHash) {
+          if (!liveWorkflow || !liveWorkflow.includes('deploymentContractFingerprint')) throw new Error('No supported deployment gate was observed.');
+          gateReview = { workflowHash: sha256(liveWorkflow), previousHash: current?.value ?? null };
+          if (hasDeploymentAdmissionGate(liveWorkflow, environmentName)) desiredHash = admissionHash;
+        }
         if (typeof liveWorkflow === 'string' && isLegacyContractHashWorkflow(liveWorkflow)) {
           desiredHash = legacyHash;
           if (current?.value !== legacyHash) {
@@ -1379,7 +1395,7 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       } catch (error) {
         verified = false;
         // Preserve a working legacy marker rather than overwriting it during a transient workflow-read error.
-        if (current?.value === legacyHash) desiredHash = legacyHash;
+        if (current?.value && [admissionHash, scopedHash, legacyHash].includes(current.value)) desiredHash = current.value;
         warnings.push(
           `Cannot verify whether workflow ${workflowPath} supports scoped deployment contract hashes: `
           + (error instanceof Error ? error.message : String(error))
@@ -1387,15 +1403,15 @@ export async function planGitHubActionsAppliedSpecHash(params: {
       }
     }
     const matches = verified && current?.value === desiredHash;
-    const preserveWorkingLegacyOnReadError = !verified && current?.value === legacyHash;
+    const preserveWorkingMarker = !verified && current?.value === desiredHash;
     return {
       action: action(
-        matches || preserveWorkingLegacyOnReadError ? 'noop' : 'update',
+        matches || preserveWorkingMarker ? 'noop' : 'update',
         verified,
         matches
           ? 'GitHub Actions deployment contract is reconciled'
-          : preserveWorkingLegacyOnReadError
-            ? 'Preserving existing legacy deployment contract marker while workflow version cannot be verified'
+          : preserveWorkingMarker
+            ? 'Preserving the existing deployment record while the workflow version cannot be verified'
             : `Record the reconciled ${environmentName} deployment contract in GitHub Actions`,
         desiredHash
       ),
@@ -1422,6 +1438,8 @@ export async function applyGitHubActionsAppliedSpecHash(params: {
   project: Project;
   environmentName: string;
   desiredHash: string;
+  spec: ProjectSpec;
+  gateReview?: unknown;
 }): Promise<{ success: boolean; message: string; error?: string; data?: Record<string, unknown> }> {
   const { project, environmentName, desiredHash } = params;
   const writer = await verifiedGitHubCiWriter(project);
@@ -1429,6 +1447,20 @@ export async function applyGitHubActionsAppliedSpecHash(params: {
   const { adapter, repository: repo, owner, repo: repoName } = writer;
 
   try {
+    if (deploymentAdmissionHashForApply(params.spec, environmentName) !== environmentDeploymentContractHashForApply(params.spec, environmentName)) {
+      const env = params.spec.environments[environmentName]!;
+      const review = asRecord(params.gateReview);
+      const [workflow, current] = await Promise.all([
+        adapter.getFileContent(owner, repoName, branchDeployWorkflowPath(env.hosting.provider, environmentName), env.deploy?.branch ?? 'main'),
+        adapter.getEnvironmentVariable(owner, repoName, environmentName, APPLIED_SPEC_HASH_VARIABLE),
+      ]);
+      if (!workflow || !review || sha256(workflow) !== review.workflowHash || (current?.value ?? null) !== review.previousHash
+        || desiredHash !== (hasDeploymentAdmissionGate(workflow, environmentName) ? deploymentAdmissionHashForApply
+          : isLegacyContractHashWorkflow(workflow) ? legacyEnvironmentDeploymentContractHashForApply
+          : environmentDeploymentContractHashForApply)(params.spec, environmentName)) {
+        return { success: false, message: 'The reviewed deployment workflow or applied record changed. Run hv_plan again.' };
+      }
+    }
     await adapter.setEnvironmentVariable(
       owner,
       repoName,
@@ -1516,11 +1548,13 @@ export async function checkManagedCiAppliedContractBeforeTrigger(params: {
     if (!workflowContent || !workflowContent.includes(APPLIED_SPEC_HASH_VARIABLE)) {
       return null;
     }
+    const admission = hasDeploymentAdmissionGate(workflowContent, envName) ? deploymentAdmissionHash(remoteSpec, envName) : undefined;
+    if (admission && appliedHash === admission) return null;
     const legacyOnly = isLegacyContractHashWorkflow(workflowContent);
     if (legacyOnly ? appliedHash === legacyHash : (appliedHash === scopedHash || appliedHash === legacyHash)) {
       return null;
     }
-    return { environment: envName, targetRef, appliedHash, desiredHash: legacyOnly ? legacyHash : scopedHash };
+    return { environment: envName, targetRef, appliedHash, desiredHash: legacyOnly ? legacyHash : admission ?? scopedHash };
   } catch {
     return null;
   }
