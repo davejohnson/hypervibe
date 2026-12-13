@@ -7,7 +7,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { unknownSpend, type BillingReport } from '../domain/services/billing-report.js';
 import type { CloudEngine } from './cloud-engines.js';
 import { alarmReport, alarmsOff, unknownAlarms, type AlarmReport } from '../domain/services/alarm-report.js';
-import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
+import { incidentEmailSuggestions, monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 
 export interface SpendContext { ctx: CommandContext; project: Project; environment: Environment; spec: ProjectSpec; signal: AbortSignal }
 
@@ -47,6 +47,8 @@ export async function statusWithSpend(engine: CloudEngine, ctx: CommandContext, 
   observe: () => Promise<CommandEnvelope>): Promise<CommandEnvelope> {
   const [result, spend, alarms] = await Promise.all([observe(), environmentSpend(engine, ctx, project, spec, environment), environmentAlarms(engine, ctx, project, spec, name, environment)]);
   const desired = spec.environments[name]!;
+  const suggestions = incidentEmailSuggestions(spec, name);
+  if (suggestions.length && !result.error) result.warnings = [...(result.warnings ?? []), ...suggestions];
   const costs = { alarms, spend, costCoverage: 'Provider-attributed environment charges only. Shared and untagged charges are excluded.',
     ...(desired.spendWarning ? { requestedSpendWarning: engine.costReview(desired, name, spec).warning } : {}) };
   return redactCommandEnvelope(result.error
