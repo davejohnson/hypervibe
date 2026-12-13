@@ -24,6 +24,48 @@ function json(body: unknown, status = 200): Response {
 }
 
 describe('GcsStorageAdapter', () => {
+  it('rejects a default sign-in mixed with a deployment identity before getting a token', async () => {
+    const tokenProvider = vi.fn<() => Promise<{ token: string; email: string }>>();
+    const adapter = new GcsStorageAdapter({ tokenProvider });
+    await expect(adapter.connect({ authMode: 'default', credentials: JSON.stringify({
+      type: 'service_account', project_id: 'cloud-project', auth_mode: 'impersonation',
+      client_email: 'deploy@cloud-project.iam.gserviceaccount.com', service_account_unique_id: '123456789',
+    }) })).rejects.toThrow('default');
+    expect(tokenProvider).not.toHaveBeenCalled();
+  });
+
+  it('never treats malformed engine storage as a legacy binding', async () => {
+    const request = vi.fn(async () => json({ items: [] }));
+    const adapter = new GcsStorageAdapter({ fetch: request, tokenProvider: async () => ({ token: 'fixture', email: 'fixture' }) });
+    await adapter.connect({ credentials: serviceAccount });
+    const env = environment();
+    env.platformBindings = { provider: 'cloudrun', projectId: 'another-project', engine: { kind: 'opentofu', storage: null } };
+    await expect(adapter.observe(env, { projectId: 'cloud-project' })).rejects.toThrow('binding');
+    expect(request).not.toHaveBeenCalled();
+  });
+
+  it('keeps keyless management access out of app settings and rejects mixed credentials', async () => {
+    const operator = { type: 'service_account', project_id: 'cloud-project', auth_mode: 'impersonation',
+      client_email: 'deploy@cloud-project.iam.gserviceaccount.com', service_account_unique_id: '123456789' };
+    const adapter = new GcsStorageAdapter();
+    await adapter.connect(operator);
+    const context = { projectId: 'cloud-project' };
+    await expect(adapter.getRuntimeEnv(environment(), context, 'bucket', 'documents', {
+      connectionProvider: 'gcs', hostingProvider: 'railway',
+    })).rejects.toThrow('will not copy');
+    await expect(adapter.connect({ ...operator, private_key: 'unexpected' })).rejects.toThrow('Invalid Google Cloud Storage');
+    await expect(adapter.observe(environment(), context)).rejects.toThrow('Not connected');
+  });
+
+  it('stops before listing buckets outside the bound environment project', async () => {
+    const request = vi.fn<typeof fetch>();
+    const adapter = new GcsStorageAdapter({ fetch: request });
+    await adapter.connect({ credentials: serviceAccount });
+    const env = environment();
+    env.platformBindings = { provider: 'cloudrun', projectId: 'another-project', engine: { kind: 'opentofu', storage: ['documents'] } };
+    await expect(adapter.observe(env, { projectId: 'cloud-project' })).rejects.toThrow('bound environment project');
+    expect(request).not.toHaveBeenCalled();
+  });
 
   it('inventories bounded buckets with durable project scope', async () => {
     const request = vi.fn(async () => json({ items: [
