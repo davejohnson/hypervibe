@@ -8,6 +8,7 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 import type { DomainReadiness } from './infrastructure-engine.js';
 import type { CloudEngine, EnginePlanParams, EnginePlanOutcome } from './cloud-engines.js';
 import type { CommandContext } from './context.js';
+import { teardownSpecBlocker } from './engine-shared.js';
 import { cloudDomainDnsOwner, ownedCloudDnsDomains, prepareDnsEnginePlan, type DesiredDnsRecord, type DnsPlanDescriptor } from './dns-engine.js';
 import { persistDnsPlanBatch, persistDnsPlanRun, type PreparedDnsEntry } from './dns-hosting.js';
 import { domainHttpsReady } from './infrastructure-engine-domain.js';
@@ -161,10 +162,8 @@ export async function verifyCloudDomainDns(ctx: CommandContext, params: EnginePl
   if (!observe || (cloud !== 'aws' && cloud !== 'azure') || cloud !== source.provider || domain !== source.domain
     || descriptor.owner !== cloudDomainDnsOwner(cloud, domain)) return changed;
   const route = environmentDomains(env).find(item => item.domain === domain);
-  if (source.operation === 'teardown' || source.operation === 'remove') {
-    if (source.operation === 'remove' && route) return changed;
-    return;
-  }
+  if (source.operation === 'teardown') return teardownSpecBlocker(params);
+  if (source.operation === 'remove') return route ? changed : undefined;
   if (source.operation !== 'attach' || !route?.dns || !isDeepStrictEqual(dnsZoneIdentity(route.dns), descriptor.zone)) return changed;
   const current = await observe(ctx, params, domain);
   if ('blocked' in current) return current.blocked;

@@ -59,7 +59,7 @@ import {
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment } from './engine-shared.js';
+import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
@@ -1199,6 +1199,8 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   const declared = params.spec.environments[name];
   const handoff = domainHandoffBlocker(params.spec, name, ctx.repos.environments.findByProjectAndName(params.project.id, name), true);
   if (handoff) return { blocked: [handoff] };
+  const blocker = teardownSpecBlocker(params);
+  if (blocker) return { blocked: [blocker] };
   if (!declared) return { blocked: [`Environment ${name} is not in the spec.`] };
   const owner = ctx.repos.environments.findByProjectAndName(params.project.id, name);
   const dependants = owner ? hostDependants(ctx, params.project, params.spec, owner) : [];
@@ -2178,6 +2180,10 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: Eng
   const review = document.engine as { projectManagement?: unknown; teardown?: boolean; serverRemoval?: boolean };
   if (document.scope === 'project-engine-state') {
     return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, name, review.projectManagement, cloud.projectManagement);
+  }
+  if (review.teardown === true) {
+    const blocker = teardownSpecBlocker({ ...params, environmentName: name });
+    if (blocker) return { kind: 'blocked', reason: blocker };
   }
   if (review.serverRemoval !== true && cloud.observeDomain && cloudDomainRemovalPending(environment, declared, review.teardown === true)) {
     return { kind: 'blocked', reason: 'A custom hostname still routes to this environment. Review its DNS removal before changing the hosting resources.' };

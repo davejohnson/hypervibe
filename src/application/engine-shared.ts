@@ -9,6 +9,8 @@ import {
   type CloudRuntimeHostingProvider,
 } from '../domain/services/workload-identity-federation.js';
 import { projectOwnsSharedPartition } from './project-state-partitions.js';
+import { retainInstalledRepositoryOwner } from '../domain/services/spec.service.js';
+import type { EnginePlanParams } from './cloud-engines.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import fs from 'node:fs';
@@ -22,8 +24,9 @@ import { storageEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.back
 import { awsKey } from '../adapters/providers/aws/tofu/aws-engine.config.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
-import { SpecStore } from '../domain/spec/spec.store.js';
+import { currentProjectSpecSchema, type EnvironmentSpec, type ProjectSpec } from '../domain/spec/spec.schema.js';
+import { environmentName } from '../domain/spec/environment-names.js';
+import { deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import { removeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { removeRepoEnvironmentLocalEnv } from '../domain/spec/repo-env-file.js';
 import { localRepositoryFor } from './local-repository.js';
@@ -38,6 +41,26 @@ export function retainedFileBackupWarning(state: EngineStateIdentity, spec: Envi
     entry.isDirectory() && entry.name.startsWith(statePrefix) && fs.existsSync(path.join(projectRoot, entry.name, 'environment', 'terraform.tfstate')));
   if (!retained && !Object.values(spec.storage ?? {}).some(bucket => bucket.automatedBackups)) return [];
   return ['This teardown keeps any daily file backup archive and its separate scheduled job. Archive storage and daily job attempts can continue to incur charges after the source is removed.'];
+}
+
+/** Check the same edit teardown will save, before removing DNS or cloud resources. */
+export function teardownSpecBlocker({ project, spec, environmentName: name }: EnginePlanParams): string | undefined {
+  if (!spec.environments[name]) return; // A retained AWS snapshot can outlive the environment.
+  const remaining = currentProjectSpecSchema.safeParse(deepMergeSpec(spec, specWithoutEnvironment(spec, name)));
+  if (remaining.success) return retainInstalledRepositoryOwner(project.id, remaining.data, spec);
+  const fields = [...remaining.error.issues[0]!.path];
+  const target = environmentName(spec.environmentNames, name);
+  if (fields[0] === 'environments' && typeof fields[1] === 'string') {
+    const owner = environmentName(spec.environmentNames, fields[1]);
+    if (fields[2] === 'domainTarget') {
+      return `${owner} still has a public traffic rule pointing to ${target}. Update the target and maintenance page together with hv_spec, then apply and verify the route before removing ${target}.`;
+    }
+    if (fields[2] === 'dataMigration') {
+      return `${owner} still names ${target} as its migration source. Finish or cancel the migration, then clear dataMigration on ${owner} with hv_spec before removing ${target}.`;
+    }
+    fields[1] = owner;
+  }
+  return `Removing ${target} would leave invalid project settings. Update ${fields.join('.') || 'the project'} with hv_spec and review teardown again.`;
 }
 
 /** A spec patch removing an environment, including from the secrets that target it (a secret targeting only it goes too). */

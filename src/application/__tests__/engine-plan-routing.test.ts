@@ -5,11 +5,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { registerCoreTools } from '../../tools/core.tools.js';
 import { createCommandContext } from '../context.js';
 import { CommandRegistry } from '../commands.js';
-import { recordEnginePlan } from '../engine-shared.js';
+import { recordEnginePlan, specWithoutEnvironment } from '../engine-shared.js';
 import { cloudEngines } from '../cloud-engines.js';
 import { engineSecretStore } from '../engine-secrets.js';
 import * as engine from '../infrastructure-engine.js';
@@ -30,11 +31,17 @@ afterEach(() => {
   rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture(provider: 'aws' | 'cloudrun' | 'azure' | 'railway') {
+function fixture(provider: 'aws' | 'cloudrun' | 'azure' | 'railway', dependency?: 'migration' | 'traffic') {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'engine-plan-routing', defaultPlatform: provider });
+  const bucket = (provider: string, region: string) => ({ files: { provider, region, type: 'bucket', injectInto: [] } });
+  const storage = provider === 'aws' ? bucket('s3', 'us-east-1') : provider === 'azure' ? bucket('azureblob', 'eastus2') : bucket('gcs', 'us-central1');
   const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
-    staging: { hosting: { provider }, services: { web: {} } },
+    staging: { hosting: { provider }, services: { web: {} }, ...(dependency === 'migration' && { storage }) },
+    ...(dependency && { live: { hosting: { provider: 'railway' }, services: { web: {} }, ...(dependency === 'migration'
+      ? { storage: bucket('railway', 'iad'), dataMigration: { id: 'copy', fromEnvironment: 'staging', include: { storage: ['files'] } } }
+      : { domain: 'site.example.org', domainProxy: true, domainTarget: { environment: 'staging', service: 'web' },
+        maintenance: { enabled: true, mode: 'application', page: 'off' } }) } }),
   } });
   new ProjectSpecRepository().insert(project.id, 1, spec);
   const commands = new CommandRegistry();
@@ -50,8 +57,8 @@ describe('saved cloud ownership at hv_apply', () => {
   const aws = { aws: { accountId: '123456789012', region: 'us-east-1', prefix: 'app' } };
   const azure = { azure: { subscriptionId: 'subscription', resourceGroup: 'app', prefix: 'app' } };
 
-  async function dispatch(hosting: Parameters<typeof fixture>[0], target: Record<string, unknown>) {
-    const { ctx, project, commands } = fixture(hosting);
+  async function dispatch(hosting: Parameters<typeof fixture>[0], target: Record<string, unknown>, dependency?: 'migration') {
+    const { ctx, project, commands } = fixture(hosting, dependency);
     const env = ctx.repos.environments.create({ projectId: project.id, name: 'staging' });
     const state = { projectId: project.id, environmentId: env.id, partition: 'environment',
       provider: target.gcpProjectId ? 'gcp' : target.aws ? 'aws' : 'azure' };
@@ -74,6 +81,49 @@ describe('saved cloud ownership at hv_apply', () => {
     expect(fetch).not.toHaveBeenCalled();
     return { reached, result, displayed: ctx.repos.runs.planCloudTarget(plan.id)?.provider };
   }
+
+  it.each([['cloudrun', google], ['aws', aws], ['azure', azure]] as const)(
+    'rechecks a saved %s teardown before dispatch while a migration still needs it', async (host, target) => {
+      const { reached, result } = await dispatch(host, { ...target, teardown: true }, 'migration');
+      expect(reached).toEqual([]);
+      expect(result).toMatchObject({ ok: false, error: { details: { blocked: [{ reason: expect.stringMatching(/live.*migration/i) }] } } });
+    });
+
+  it.each([
+    ['cloudrun', 'migration'], ['aws', 'migration'], ['azure', 'migration'], ['aws', 'traffic'], ['azure', 'traffic'],
+  ] as const)('blocks %s teardown until the %s reference is removed', async (provider, dependency) => {
+    const f = fixture(provider, dependency);
+    f.teardown.mockRestore();
+    const plan = () => f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'teardown' });
+    const reason = dependency === 'traffic' ? /live.*traffic.*staging.*hv_spec/i : /live.*migration.*hv_spec/i;
+    expect(await plan()).toMatchObject({ ok: false, error: { details: { blocked: [expect.stringMatching(reason)] } } });
+    const live = dependency === 'traffic' ? { domainTarget: null, maintenance: { page: 'active' } } : { dataMigration: null };
+    const edited = await f.commands.execute('hv_spec', { project: f.project.name, spec: { environments: { live } } });
+    expect(edited.ok, JSON.stringify(edited)).toBe(true);
+    // Once unblocked, the real planner reaches the cloud connection check in this offline project.
+    expect(await plan()).toMatchObject({ error: { details: { blocked: [expect.stringContaining('hv_connections')] } } });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('protects a recorded repository owner while allowing an unpinned main environment to leave', async () => {
+    const f = fixture('aws');
+    f.teardown.mockRestore();
+    const store = new SpecStore();
+    const { spec } = store.merge(f.project, { github: { canonicalEnvironment: 'staging' },
+      environments: { live: { hosting: { provider: 'aws' }, services: { web: {} } } } });
+    const staging = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging' });
+    const plan = () => f.commands.execute('hv_plan', { project: f.project.name, env: 'staging', scope: 'teardown' });
+    expect(await plan()).toMatchObject({ error: { details: { blocked: [expect.stringContaining('hv_connections')] } } });
+    f.ctx.repos.environments.updatePlatformBindings(staging.id, { github: {
+      delegatedActionsBindings: [{ name: 'CI_TOKEN', target: 'repository', principal: 'github:owner', valueHash: 'a'.repeat(64),
+        actionId: 'secret:github:repository:CI_TOKEN', syncedAt: '2025-01-01' }],
+    } });
+    const reason = /Repository ownership is recorded in "staging"/;
+    expect(() => store.merge(f.project, specWithoutEnvironment(spec, 'staging'))).toThrow(reason);
+    expect(await plan()).toMatchObject({ error: { details: { blocked: [expect.stringMatching(reason)] } } });
+    expect(store.get(f.project)?.spec).toEqual(spec);
+    expect(fetch).not.toHaveBeenCalled();
+  });
 
   it.each([
     ['cloudrun', google, 'gcp'], ['aws', aws, 'aws'], ['azure', azure, 'azure'],

@@ -1,6 +1,6 @@
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
-import { cloudDomainProblem } from './cloud-domain.js';
+import { cloudDomainProblem, planCloudDomainRemoval } from './cloud-domain.js';
 import { applyAzureDomain, azureDomainBindings, planAzureDomain, type AzureDomainBinding, type AzureDomainReview } from './azure-domain.js';
 import type { CloudDomainObservation } from './cloud-domain.js';
 export { observeAzureEngineDomain } from './azure-domain.js';
@@ -24,7 +24,7 @@ import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { forgetTornDownEnvironment, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
+import { forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
@@ -1018,6 +1018,10 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   project: Project; spec: ProjectSpec; specRevision: number; environmentName: string; deleteFinalSnapshot?: boolean;
 }): Promise<InfrastructurePlanResult | { blocked: string[] }> {
   const { project, spec, environmentName } = params;
+  const blocker = teardownSpecBlocker(params);
+  if (blocker) return { blocked: [blocker] };
+  const dns = await planCloudDomainRemoval(ctx, params, true);
+  if (dns) return dns;
   if (!spec.environments[environmentName]) return { blocked: [`${environmentName} is not an environment in the spec.`] };
   if (params.deleteFinalSnapshot) {
     return { blocked: ['Azure Flexible Server has no final snapshot to keep or delete: a dropped database is gone, and the server\'s automatic backups (7 days) cover it only while the server exists. Plan the teardown without deleteFinalSnapshot.'] };
