@@ -130,7 +130,25 @@ it('captures the other answers the companion refresh decodes', async () => {
     expect(connect).toHaveBeenLastCalledWith({ repository });
     connect.mockRestore();
 
+    let canReadMerges = true;
     vi.stubGlobal('fetch', vi.fn(async (url: unknown, init: RequestInit = {}) => {
+      if (String(url).endsWith('/graphql') && !canReadMerges) return Response.json({ errors: [{ message: 'No pull request access.' }] });
+      if (String(url).endsWith('/graphql')) return Response.json({ data: { repository: {
+        nameWithOwner: repository, pullRequests: { nodes: [
+          { number: 12, mergedAt: '2026-11-17T11:00:00Z', mergeCommit: { oid: 'a'.repeat(40) }, mergedBy: { login: 'automation-bot' } },
+          { number: 9, mergedAt: '2026-11-14T10:00:00Z', mergeCommit: null, mergedBy: null },
+        ] },
+      } } });
+      if (String(url).includes('/repos/example/companion-refresh/actions/runs?')) {
+        const run = { id: 56, path: '.github/workflows/hypervibe-release-production.yml', event: 'push', head_sha: 'a'.repeat(40),
+          status: 'completed', conclusion: 'success', updated_at: '2026-11-17T11:05:00Z' };
+        return Response.json({ workflow_runs: [run,
+          { ...run, id: 57, path: '.github/workflows/unit-tests.yml' },
+          { ...run, id: 58, event: 'pull_request' },
+          { ...run, id: 59, event: 'workflow_dispatch', conclusion: 'failure', updated_at: '2026-11-17T11:06:00Z' },
+          { ...run, id: 60, path: '.github/workflows/hypervibe-release-other.yml' },
+        ] });
+      }
       if (init.method === 'POST' && String(url).endsWith('/actions/workflows/101/dispatches')) return new Response(null, { status: 204 });
       if (String(url).startsWith('https://web.example.com')) return new Response('ok', { status: 200 });
       if (String(url).includes('/users/example/settings/billing/usage')) return Response.json({ usageItems: [
@@ -146,9 +164,24 @@ it('captures the other answers the companion refresh decodes', async () => {
     captures.guidance = await commands.execute('hv_connections', { action: 'describe', provider: 'github', repositoryContext: true });
     captures.ciDefinitions = await commands.execute('hv_ci_status', { project: project.name, include: ['definitions'] });
     captures.ciUsage = await commands.execute('hv_ci_status', { project: project.name, include: ['usage'] });
+    captures.activity = await commands.execute('hv_ci_status', { project: project.name, include: ['activity'] });
+    expect(captures.activity).toMatchObject({ ok: true, data: { activity: { repository, merges: [
+      { number: 12, actor: 'automation-bot' }, { number: 9 },
+    ], releases: [
+      { id: 59, environment: 'production', status: 'failed' },
+      { id: 56, environment: 'production', status: 'succeeded', pullRequest: 12 },
+    ] } } });
+    expect(captures.activity).not.toHaveProperty('data.activity.releases.0.pullRequest');
+    canReadMerges = false;
+    captures.partialActivity = await commands.execute('hv_ci_status', { project: project.name, include: ['activity'] });
+    expect(captures.partialActivity).toMatchObject({ ok: true, data: { activity: { merges: null, releases: [{ id: 59 }, { id: 56 }] } } });
+    expect(await commands.execute('hv_ci_status', { project: project.name, include: ['activity'], repo: 'other/project' }))
+      .toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
     vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'cloudrun', variables: { API_KEY: 'provider-secret-value' } });
     captures.variables = await commands.execute('hv_secrets', { project: project.name, env: 'production', service: 'web' });
     captures.health = await commands.execute('hv_health', { project: project.name, env: 'production', service: 'web' });
+    captures.publicHealth = await commands.execute('hv_health', { project: project.name, env: 'production', service: 'web', publicEndpointOnly: true });
+    expect(captures.publicHealth).toMatchObject({ ok: true, data: { service: 'web', check: { ok: true } } });
     // The companion dispatches the saved project's workflow without a local source checkout.
     captures.ciDeployment = await runWithWorkspaceDirectories([], () => commands.execute('hv_ci_trigger', {
       project: project.name, definition: '101', ref: 'main', inputs: { commit_sha: 'a'.repeat(40), environment: 'production' },
