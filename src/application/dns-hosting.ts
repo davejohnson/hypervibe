@@ -8,7 +8,7 @@ import type { ProjectSpec, EnvironmentSpec } from '../domain/spec/spec.schema.js
 import type { ObservedState } from '../domain/ports/observe.port.js';
 import type { DnsRecordType } from '../domain/ports/dns.port.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
-import { ConvergeExecutor, dnsPlanEntries, type DnsPlanEntry, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor, dnsPlanEntries, verifiedHostingDns, type DnsPlanEntry, type PlanRunDocument, type ConvergeResult } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { normalizeProviderDnsRecord, normalizeProviderDnsRecordForDomain, providerDnsRecordShouldBeProxied } from '../domain/services/domain-dns-records.js';
 import { dnsEngineState, executeDnsEngineSegment, executeDnsOwnershipReconciliation, getDnsBindingIdentity, hasOwnedDnsRecords, importedTrafficClaim, prepareDnsEnginePlan } from './dns-engine.js';
@@ -482,7 +482,7 @@ export async function applyDnsPlan(ctx: CommandContext, params: {
       const entry = entries.find(item => item.descriptor.segment.id === segment.id);
       if (!entry) return { outcomes: {}, diagnostics: ['The saved DNS segment does not match any reviewed hostname entry.'] };
       await checkSource(entry);
-      const specRevisions = entry.source?.kind === 'hosting-domain' && entry.source.requireVerified === true
+      const specRevisions = verifiedHostingDns(loaded.document)
         ? { reviewed: loaded.document.specRevision, current: params.specRevision } : undefined;
       // Keep the binding snapshot that passed hosting verification until the attempt is claimed.
       const current = specRevisions ? environment : ctx.repos.environments.findById(environment.id) ?? environment;

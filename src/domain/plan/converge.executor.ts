@@ -1060,18 +1060,21 @@ function hostedDnsInputs(spec: ProjectSpec, target: string) {
   return { ...spec, environments };
 }
 
-export function planSpecIsCurrent({ run, document }: { run: Run; document: PlanRunDocument },
+export function verifiedHostingDns(document: PlanRunDocument) {
+  const entry = document.scope === 'dns-engine' && document.dns && 'source' in document.dns ? document.dns : undefined;
+  return entry?.source?.kind === 'hosting-domain' && entry.source.requireVerified === true ? entry : undefined;
+}
+
+function planSpecIsCurrent({ run, document }: { run: Run; document: PlanRunDocument },
   currentRevision: number, currentSpec?: ProjectSpec): boolean {
-  if (document.scope !== 'dns-engine' || !document.dns || !('source' in document.dns)
-    || document.dns.source?.kind !== 'hosting-domain' || document.dns.source.requireVerified !== true) {
-    return document.specRevision === currentRevision;
-  }
+  const dns = verifiedHostingDns(document);
+  if (!dns) return document.specRevision === currentRevision;
   const store = new SpecStore();
   if (store.latestRevision(run.projectId) !== currentRevision) return false;
   if (document.specRevision === currentRevision) return true;
   if (!currentSpec || document.specRevision < 1 || document.specRevision > currentRevision) return false;
-  const { source, descriptor } = document.dns;
-  if (descriptor.owner !== 'hosting-domain' || source.remove !== false || source.retarget || source.adoptTrafficOnly
+  const { source, descriptor } = dns;
+  if (descriptor.owner !== 'hosting-domain' || source?.remove !== false || source.retarget || source.adoptTrafficOnly
     || currentSpec.environments[document.environmentName]?.domain !== descriptor.domain
     || document.actions.some(action => !action.verified || action.billable || action.dataBearing
       || action.metadata?.operation !== 'dnsEngine' || action.metadata.engineAdopt || engineSegmentOf(action)?.operations

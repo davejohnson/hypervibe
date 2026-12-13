@@ -158,7 +158,7 @@ describe('hosting DNS saved-plan boundary', () => {
     expect(dns.execute).toHaveBeenCalledTimes(changed ? 0 : 1);
   });
 
-  it.each(['staging service', 'production TTL', 'reverted TTL', 'new account', 'staging route', 'adoption',
+  it.each(['staging service', 'production TTL', 'reverted TTL', 'new account', 'staging route', 'adoption', 'shared domain',
     'lost verification', 'missing approval', 'concurrent edit', 'first edit during observation', 'missing revision'] as const)(
     'checks the dependencies of an existing DNS approval after a settings edit (%s)', async change => {
       const f = fixture();
@@ -184,6 +184,7 @@ describe('hosting DNS saved-plan boundary', () => {
       if (change !== 'first edit during observation') expect(store.replace(f.project, edited).revision).toBeGreaterThan(initial.revision);
       if (change === 'reverted TTL') store.replace(f.project, initial.spec);
       if (change === 'lost verification') status.providerVerified = false;
+      if (change === 'shared domain') f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { edgeDomainShared: { generation: '1' } });
       if (change === 'missing revision') SqliteAdapter.getInstance().getDb().prepare(
         'DELETE FROM project_specs WHERE project_id = ? AND revision = ?').run(f.project.id, initial.revision);
       if (change === 'concurrent edit' || change === 'first edit during observation') {
