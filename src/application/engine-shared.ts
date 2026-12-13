@@ -1,5 +1,6 @@
 import { recaptchaInputGuidance, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
 import { turnstileInputGuidance, type TurnstileSpec } from '../domain/spec/turnstile.js';
+import { isOnDemandWorker } from '../domain/spec/worker-mode.js';
 import {
   buildCloudKeylessCredentialGuidance,
   federatedConflictingRuntimeSecretKeys,
@@ -108,7 +109,7 @@ export function lastEnvironmentRemovalHint(spec: ProjectSpec, removedEnvironment
 export function describeFixedWorkerCountChanges(actions: PlanAction[], environment: EnvironmentSpec, countField: string): void {
   for (const action of actions) {
     const worker = environment.services[action.resource.name];
-    if (action.type === 'update' && worker?.workloadKind === 'worker' && !worker.onDemand
+    if (action.type === 'update' && worker?.workloadKind === 'worker' && !isOnDemandWorker(worker)
       && action.diff?.some(change => change.field === countField)) {
       const count = worker.minInstances ?? 1;
       const effect = worker.workerPaused

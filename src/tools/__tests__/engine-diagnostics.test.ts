@@ -112,6 +112,26 @@ it.each(['aws', 'azure'] as const)('shows observed workload counts and keeps unb
   ]), workers: [expect.objectContaining({ service: 'missing', activity: 'unknown', mode: provider === 'aws' ? 'pause-requested' : 'always-on' })] } });
 });
 
+it.each(['aws', 'azure'] as const)('shows both on-demand modes independently of observed activity on %s', async provider => {
+  const project = new ProjectRepository().create({ name: 'worker-modes', defaultPlatform: provider });
+  new SpecStore().replace(project, { version: 1, project: project.name, environments: { staging: {
+    hosting: { provider }, database: {}, services: {
+      continuous: { workloadKind: 'worker', mode: 'continuous' },
+      polled: { workloadKind: 'worker', onDemand: { pendingWorkQuery: 'SELECT count(*) FROM jobs' } },
+      queued: { workloadKind: 'worker', mode: 'on-demand' },
+    },
+  } } });
+  const registry = new CommandRegistry();
+  registerCoreTools(registry, createToolContext());
+  expect(await registry.execute('hv_status', { project: project.name, env: 'staging' })).toMatchObject({
+    ok: true, data: { workers: [
+      { service: 'continuous', mode: 'always-on', activity: 'unknown' },
+      { service: 'polled', mode: 'on-demand', activity: 'unknown' },
+      { service: 'queued', mode: 'on-demand', activity: 'unknown' },
+    ] },
+  });
+});
+
 it.each([0, 1])('shows a requested AWS pause with %i tasks still running', async running => {
   const { project, environment } = fixture('aws');
   const definition = `arn:aws:ecs:eu-west-1:${account}:task-definition/exact-staging-web:1`;

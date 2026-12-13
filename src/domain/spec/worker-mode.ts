@@ -1,6 +1,6 @@
 import type { EnvironmentSpec } from './spec.schema.js';
 
-type WorkerShape = Pick<EnvironmentSpec['services'][string], 'workloadKind' | 'mode' | 'onDemand'>;
+type WorkerShape = Pick<EnvironmentSpec['services'][string], 'workloadKind' | 'mode' | 'onDemand' | 'workerPaused'>;
 
 /** Worker woken via a cloud task/message queue and bounded HTTP drain (no SQL polling query). */
 export function isQueueOnDemandWorker(service: WorkerShape | undefined): boolean {
@@ -15,6 +15,11 @@ export function isSqlOnDemandWorker(service: WorkerShape | undefined): boolean {
 /** Any worker that scales to zero when idle (queue-triggered or legacy SQL-polled). */
 export function isOnDemandWorker(service: WorkerShape | undefined): boolean {
   return isQueueOnDemandWorker(service) || isSqlOnDemandWorker(service);
+}
+
+/** A pause is a request. Only a live observation can tell us whether work has stopped. */
+export function configuredWorkerMode(service: WorkerShape) {
+  return service.workerPaused ? 'pause-requested' : isOnDemandWorker(service) ? 'on-demand' : 'always-on';
 }
 
 export const WORKER_WAKE_URL_KEY = 'WORKER_WAKE_URL';
