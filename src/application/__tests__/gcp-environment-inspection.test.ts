@@ -127,6 +127,33 @@ it('never falls back to a personal token when keyless bucket inspection is denie
   expect(JSON.stringify(result)).not.toContain('personal-test-token');
 });
 
+it.each([
+  ['PAUSED', 'complete', 'PAUSED'],
+  ['ENABLED', 'complete', 'ENABLED'],
+  [undefined, 'complete', 'unknown'],
+  ['unexpected-private-value', 'complete', 'unknown'],
+  ['PAUSED', 'unknown', 'unknown'],
+] as const)('separates a ready Cloud Run job from its %s trigger with %s coverage', async (schedulerState, services, expected) => {
+  const { read, inspect } = fixture(selected);
+  const common = { customDomains: [], config: {}, envVarKeys: [], envVarHashes: {} };
+  read.mockResolvedValueOnce({
+    provider: 'cloudrun', observedAt: new Date().toISOString(), projectExists: true, projectId: selected,
+    completeness: { services }, partial: services === 'unknown', warnings: [], databases: [],
+    services: [
+      { ...common, name: 'daily', externalId: 'daily-job', workloadKind: 'cron', status: 'running',
+        maintenance: { state: 'unknown', providerState: { schedulerState, privateDetail: 'do-not-emit' } } },
+      { ...common, name: 'web', externalId: 'web', workloadKind: 'web', status: 'running' },
+    ],
+  });
+  const result = await inspect('production');
+  expect(result).toMatchObject({ ok: true, data: { observed: { services: [
+    { name: 'daily', status: 'running', schedulerState: expected },
+    { name: 'web' },
+  ] } } });
+  expect(result).not.toHaveProperty('data.observed.services.1.schedulerState');
+  expect(JSON.stringify(result)).not.toMatch(/do-not-emit|unexpected-private-value|providerState/);
+});
+
 it('inspects two Cloud Run environments through their respective Google projects', async () => {
   const { inspect } = fixture(selected);
   expect(await inspect('staging')).toMatchObject({ ok: true, data: { observed: { projectId: defaultId } } });
