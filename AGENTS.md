@@ -4,9 +4,12 @@
 
 Handle routine work directly. Give optional agents a bounded task and only the
 context it needs. End the review when findings are in. Preserve required
-independent reviews.
-Read only the sections relevant to the task. Reuse
-evidence until the code, requirements or conditions change.
+independent reviews. Read only the sections relevant to the task.
+
+In Hypervibe and in your own work, check each fact once where it affects a
+decision. Reuse the evidence unless a change in code, requirements or live
+state could affect the next action. Remove redundant checks. Do not build
+chains of checks that verify one another.
 
 <a id="non-negotiable-boundaries"></a>
 
