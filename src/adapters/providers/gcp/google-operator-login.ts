@@ -26,17 +26,19 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number) => Pro
     for (const [name, value] of Object.entries(process.env)) {
       if (/^(PATH|HOME|USER|LANG|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SYSTEMROOT|APPDATA|LOCALAPPDATA|TEMP|TMP)$/i.test(name)) env[name] = value;
     }
-    const client = new UserRefreshClient();
+    const incomplete = new Error('Google sign-in did not finish. Ask to sign in again on the computer running Hypervibe.');
     try {
       await promisify(execFile)('gcloud', ['auth', 'application-default', 'login', '--launch-browser', '--disable-quota-project', '--quiet'],
         { env, cwd: dir, timeout: 300_000 });
-      client.fromJSON(JSON.parse(await readFile(join(dir, 'application_default_credentials.json'), 'utf8')));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error('Use a Hypervibe build with Google browser sign-in configured or install the Google Cloud CLI, then ask to sign in again.');
       }
-      throw new Error('Google sign-in did not finish. Ask to sign in again on the computer running Hypervibe.');
+      throw incomplete;
     }
+    const client = new UserRefreshClient();
+    try { client.fromJSON(JSON.parse(await readFile(join(dir, 'application_default_credentials.json'), 'utf8'))); }
+    catch { throw incomplete; }
     const { token } = await client.getAccessToken().catch(() => { throw new Error('Google could not complete sign-in. Please try again.'); });
     if (!token) throw new Error('Google did not supply an access token. Please sign in again.');
     await accept(token, ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000);

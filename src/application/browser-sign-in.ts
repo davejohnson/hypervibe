@@ -31,10 +31,10 @@ export interface BrowserSignInReview {
 /** One cloud's live sign-in, held by that cloud's module for the life of the process. */
 export interface BrowserSignInState<TSession> {
   current?: TSession | undefined;
-  pending?: { url: string; result: Promise<BrowserSignInResult<TSession>> } | undefined;
+  pending?: Promise<{ url: string; result: Promise<BrowserSignInResult<TSession>> } | { status: 'failed'; message: string }>;
 }
 
-export type RememberLogin = (identity: string) => OperatorLogin;
+export type RememberLogin = { key: string; save: (identity: string) => OperatorLogin };
 
 export class ProjectSignIns<T extends { expiresAt: string }> {
   private sessions = new Map<string, BrowserSignInState<T>>();
@@ -42,16 +42,21 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
 
   forProject(project?: string, remember?: RememberLogin) {
     const login = remember ? undefined : operatorLogin(this.provider, project);
-    const key = login?.key ?? JSON.stringify([project]);
-    const held: BrowserSignInState<T> = remember ? {} : this.sessions.get(key) ?? {};
-    if (!remember) this.sessions.set(key, held);
+    // Choosing a new account must not reuse an existing sign-in or a pending setup review.
+    const key = remember ? 'choose:' + remember.key : login?.key ?? JSON.stringify([project]);
+    const held: BrowserSignInState<T> = this.sessions.get(key) ?? {};
+    this.sessions.set(key, held);
     return {
       held, isCurrent: login?.isCurrent,
       accept: (session: T) => {
         if (!remember && !login?.identity) return;
         const identity = this.identity(session);
         requireSameOperator(login?.identity, identity, this.provider);
-        if (remember) this.sessions.set(remember(identity).key, held);
+        if (remember) {
+          const saved = remember.save(identity);
+          this.sessions.delete(key);
+          this.sessions.set(saved.key, held);
+        }
       },
     };
   }
@@ -121,7 +126,9 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
 }): Promise<BrowserSignInResult<TSession>> {
   type Result = BrowserSignInResult<TSession>;
   if (held.current && Date.parse(held.current.expiresAt) - Date.now() > cloud.reuseMarginMs) return { status: 'signed_in', session: held.current };
-  if (!held.pending) {
+  // Publish the pending attempt before the listener binds so concurrent retries share it.
+  const attempt = held.pending ??= openPage();
+  async function openPage(): Promise<{ url: string; result: Promise<Result> } | { status: 'failed'; message: string }> {
     const nonce = crypto.randomBytes(24).toString('base64url');
     const state = cloud.newState();
     const verifier = base64url(crypto.randomBytes(48));
@@ -136,7 +143,7 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
     let exchanging = false;
     let server: LocalWebServer | undefined;
     const close = (outcome: Result) => {
-      if (held.pending?.result === result) held.pending = undefined;
+      if (held.pending === attempt) held.pending = undefined;
       settle(outcome);
       setTimeout(() => { void server?.close(); }, 2000).unref();
     };
@@ -165,7 +172,7 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
             ctx.sendHtml(rendered.html, rendered.csp, status);
           };
           const stalePage = () => {
-            if (held.pending?.result === result && (!params.isCurrent || params.isCurrent())) return false;
+            if (held.pending === attempt && (!params.isCurrent || params.isCurrent())) return false;
             const message = 'This sign-in expired or your account choice changed. Ask for a fresh preview.';
             sendPage(409, '<h1>Start again</h1><p>' + message + '</p>');
             close({ status: 'failed', message });
@@ -212,7 +219,7 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
               return;
             }
             if (exchanging) { ctx.sendStatus(409); return; }
-            if (held.pending?.result !== result) { ctx.sendStatus(409); return; }
+            if (held.pending !== attempt) { ctx.sendStatus(409); return; }
             exchanging = true;
             try {
               const session = await cloud.exchange({ code: ctx.url.searchParams.get('code')!, verifier, redirectUri });
@@ -252,14 +259,18 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
     const url = `${server.origin}/connect/${nonce}`;
     // Unapproved after sign-in: report the session so the agent can ask in chat instead.
     setTimeout(() => {
-      if (held.pending?.result === result && (!finished || (review && !applying))) {
+      if (held.pending === attempt && (!finished || (review && !applying))) {
         close(finished ?? { status: 'failed', message: `The ${cloud.cloud} sign-in page expired.` });
       }
     }, 30 * 60 * 1000).unref();
-    held.pending = { url, result };
     (params.openBrowser ?? openInBrowser)(params.direct ? url.replace('/connect/', '/start/') : url);
+    return { url, result };
   }
-  const pending = held.pending;
+  const pending = await attempt;
+  if ('status' in pending) {
+    if (held.pending === attempt) held.pending = undefined;
+    return pending;
+  }
   const waited = await Promise.race([pending.result, new Promise<undefined>((done) => setTimeout(() => done(undefined), params.waitMs ?? (servingMcpClient() ? 4 * 60 * 1000 : 30 * 60 * 1000)).unref())]);
   return waited ?? { status: 'waiting', url: pending.url, message: `${/^[AEIOU]/.test(cloud.cloud) ? 'An' : 'A'} ${cloud.cloud} sign-in page is open in your browser (${pending.url}). Sign in there, then ${requestingAgent()} continues.` };
 }

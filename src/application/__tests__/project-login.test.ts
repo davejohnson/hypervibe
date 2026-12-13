@@ -1,3 +1,5 @@
+import * as awsLogin from '../aws-sign-in.js';
+import * as azureLogin from '../azure-sign-in.js';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -184,4 +186,41 @@ it('keeps the first completed choice if an older browser tab finishes later', as
   finish();
   expect((await old).ok).toBe(false);
   expect(await token(shop.name)).toBe('token-alice-first');
+});
+
+it.each(['aws', 'azure'])('picks up the pending %s login when the agent retries', async provider => {
+  const { login, shop, blog } = fixture();
+  const options = { openBrowser: vi.fn(), waitMs: 1 };
+  const aws = awsLogin.signInToAws;
+  const azure = azureLogin.signInToAzure;
+  vi.spyOn(awsLogin, 'signInToAws').mockImplementation(params => aws({ ...params, ...options }));
+  vi.spyOn(azureLogin, 'signInToAzure').mockImplementation(params => azure({ ...params, ...options }));
+  const first = await login(shop.name, { provider });
+  expect(first).toMatchObject({ ok: true, data: { status: 'waiting' } });
+  const other = await login(blog.name, { provider });
+  expect(other.data).not.toEqual(first.data);
+  expect((await login(shop.id, { provider })).data).toEqual(first.data);
+  expect(options.openBrowser).toHaveBeenCalledTimes(2);
+});
+
+it('recovers an unreadable project choice through a fresh login without using another account', async () => {
+  const { ctx, shop, token, login, answer, browser } = fixture();
+  ctx.repos.projects.updatePolicies(shop.id, () => ({ 'localLogin.cloudrun': 'corrupt' }));
+  await expect(token(shop.name)).rejects.toThrow(/action="login"/);
+  expect(browser).not.toHaveBeenCalled();
+  answer('alice');
+  expect((await login(shop.id)).ok).toBe(true);
+  expect(await token(shop.name)).toBe('token-alice-first');
+});
+
+it.skipIf(process.platform === 'win32')('distinguishes missing gcloud from a sign-in that did not produce credentials', async () => {
+  const { shop, login } = fixture();
+  vi.mocked(google.configuredGoogleOAuthClient).mockReturnValue(undefined);
+  vi.stubEnv('PATH', directory);
+  expect(JSON.stringify(await login(shop.id))).toContain('install the Google Cloud CLI');
+  writeFileSync(join(directory, 'gcloud'), '#!/bin/sh\nexit 0\n', { mode: 0o700 });
+  const failed = await login(shop.id);
+  expect(failed.ok).toBe(false);
+  expect(JSON.stringify(failed)).toContain('sign-in did not finish');
+  expect(JSON.stringify(failed)).not.toContain('install the Google Cloud CLI');
 });

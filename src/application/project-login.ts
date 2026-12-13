@@ -13,11 +13,14 @@ function choice(ctx: CommandContext, project: Project, provider: LoginProvider):
   const saved = project.policies['localLogin.' + provider];
   const key = JSON.stringify([project.id, provider, saved]);
   if (saved === undefined) return { project: project.name, key };
-  const parsed = typeof saved === 'string' && preference.safeParse(ctx.secretStore.decryptObject(saved));
-  if (!parsed || !parsed.success || parsed.data.projectId !== project.id || parsed.data.provider !== provider) {
-    throw new Error('Choose your account for this project again with hv_connections action="login".');
-  }
-  return { project: project.name, key, identity: parsed.data.identity };
+  const store = ctx.secretStore;
+  const recovery = new Error(`Choose your account for this project again with hv_connections action="login" provider="${provider}" project=${JSON.stringify(project.name)}.`);
+  if (typeof saved !== 'string') throw recovery;
+  let account;
+  try { account = preference.parse(store.decryptObject(saved)); }
+  catch { throw recovery; }
+  if (account.projectId !== project.id || account.provider !== provider) throw recovery;
+  return { project: project.name, key, identity: account.identity };
 }
 
 /** Resolve lazily. A command using saved deployment access needs no personal login. */
@@ -62,7 +65,7 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
 /** Sign-in cannot bootstrap, grant access, change a target or replay an approval. */
 export async function chooseProjectLogin(ctx: CommandContext, project: Project, provider: LoginProvider) {
   const field = 'localLogin.' + provider;
-  const remember = (identity: string) => {
+  const save = (identity: string) => {
     const saved = ctx.secretStore.encryptObject({ projectId: project.id, provider, identity });
     ctx.repos.projects.updatePolicies(project.id, current => {
       if (current.policies[field] !== project.policies[field]) throw new Error('Another sign-in finished first. Choose your account again.');
@@ -72,7 +75,8 @@ export async function chooseProjectLogin(ctx: CommandContext, project: Project, 
   };
   const context = { project: project.name };
   const done = (account: string) => commandSuccess({ project: project.name, provider, account, status: 'signed_in' });
-  if (provider === 'cloudrun') return done(await chooseGoogleLogin(project.name, remember));
+  if (provider === 'cloudrun') return done(await chooseGoogleLogin(project.name, save));
+  const remember = { key: JSON.stringify([project.id, provider, project.policies[field]]), save };
   const result = provider === 'aws'
     ? await signInToAws({ region: 'us-east-1', context, remember })
     : await signInToAzure({ context, remember });
