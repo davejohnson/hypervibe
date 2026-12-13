@@ -17,6 +17,39 @@ struct CurrentCoreDashboardStatusEvidenceTests {
     }
 
     @Test
+    func respondingSiteDoesNotHideAFailedReleaseAlarmOrOverdueBackup() throws {
+        let observation = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[],
+          "workloads":[{"service":"web","kind":"web","deployment":"failed","activity":"running"}],
+          "alarms":{"state":"reported","firing":1,"alarms":[{"name":"high-errors","state":"firing"}]},
+          "nativeBackups":{"buckets":[{"storageName":"invoices","status":"overdue"}]}}}
+        """#)
+        let address = try #require(URL(string: "https://shop.example.com"))
+        let environment = EnvironmentSnapshot(name: "production", specRevision: 1, resources: [
+            ResourceSummary(id: "service:web", kind: .service, name: "web", desiredProvider: "aws", workloadKind: "web", isPublic: true)
+        ], observation: observation, publicEndpointHealth: [
+            PublicEndpointHealth(service: "web", url: address, ok: true, status: 200, latencyMs: 34, checkedAt: Date())
+        ])
+        let result = EnvironmentStatus.evaluate(environment, projectName: "shop")
+        #expect(result.level == .attention)
+        #expect(result.issues.count == 3)
+        #expect(result.issues.contains { $0.title.contains("web") })
+        #expect(result.issues.contains { $0.title.contains("high-errors") })
+        #expect(result.issues.contains { $0.title.contains("invoices") })
+        #expect(environment.appURL == address)
+    }
+
+    @Test
+    func idleWebAndDisabledAlarmsAreNotFailures() throws {
+        let observation = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[],
+          "workloads":[{"service":"web","kind":"web","deployment":"ready","activity":"idle","running":0}],
+          "alarms":{"state":"off"},"nativeBackups":{"database":{"status":"current"}}}}
+        """#)
+        #expect(status(observation).issues.isEmpty)
+    }
+
+    @Test
     func partialBackupEvidenceIsShownAndNeverHealthy() throws {
         // A partial answer has no inSync at all.
         let observation = try decode(#"""

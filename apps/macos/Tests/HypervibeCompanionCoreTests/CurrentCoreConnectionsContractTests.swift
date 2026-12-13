@@ -17,7 +17,7 @@ struct CurrentCoreConnectionsContractTests {
         #expect(accounts.gcp == .signedIn(user: "ci@example.iam.gserviceaccount.com", accountID: nil))
     }
 
-    @Test(arguments: ["refresh", "catalog", "browser-github"])
+    @Test(arguments: ["refresh", "catalog", "browser-github", "public-health"])
     func savedConnectionsFromTheCurrentServer(_ operation: String) async throws {
         let fixture = try #require(ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -30,11 +30,19 @@ struct CurrentCoreConnectionsContractTests {
             hypervibeExecutablePath: "/usr/bin/env",
             hypervibeArguments: ["node", fixture, operation],
             hypervibeDataDirectory: root.appendingPathComponent("data").path,
-            enabledEnvironments: []
+            enabledEnvironments: operation == "public-health" ? ["staging"] : []
         )
         let client = HypervibeMCPClient(clientVersion: "integration-test")
         let saved = ConnectionSummary(provider: "github", scope: "example/companion-contract",
                                       status: .pending, lastVerifiedAt: nil)
+        if operation == "public-health" {
+            let refresh = try await client.refresh(project: project)
+            let staging = try #require(refresh.snapshot.environments.first)
+            #expect(staging.publicEndpointHealth?.map(\.service) == ["web"])
+            #expect(staging.appURL?.absoluteString == "https://web.example.com")
+            #expect(staging.publicEndpointHealth?.first?.status == 200)
+            return
+        }
         if operation == "refresh" {
             let refresh = try await client.refresh(project: project)
             #expect(refresh.snapshot.projectName == "companion-contract")
