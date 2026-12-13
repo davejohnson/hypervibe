@@ -12,6 +12,7 @@ import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import type { Component } from '../domain/entities/component.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { HostingObservationContext, ObservedState } from '../domain/ports/observe.port.js';
+import { supportsStorageOperations } from '../domain/ports/storage.port.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { parseHostingBindings } from '../domain/ports/hosting.port.js';
@@ -741,7 +742,7 @@ export async function inspectProvider(
     }
 
     if (environment) {
-      const standardResource = input.resource;
+      const standardResource = input.resource ?? (providerName === 'gcs' ? 'storage' : undefined);
       const observe = adapter.observe;
       let acceptedSpec: EnvironmentSpec | undefined;
       try { acceptedSpec = project ? new SpecStore().getForInspection(project)?.spec.environments[environment.name] : undefined; }
@@ -882,12 +883,21 @@ export async function inspectProvider(
       }
 
       if (standardResource === 'storage' && typeof observe === 'function') {
-        const observed = await (observe as (environment: Environment, context?: HostingObservationContext) => Promise<ObservedState>)
-          .call(resolved.adapter, environment, observationContext);
-        const storage = (observed.storage ?? [])
+        let observed: Pick<ObservedState, 'storage' | 'completeness' | 'partial' | 'warnings'>;
+        const storageAdapter = resolved.adapter;
+        if (providerName === 'gcs' && project && supportsStorageOperations(storageAdapter)
+          && storageAdapter.resolveObservationContext) {
+          const scope = await storageAdapter.resolveObservationContext(project.name, environment, acceptedSpec?.hosting.region ?? '');
+          if (!scope.receipt.success || !scope.context) throw new HvError('PROVIDER_ERROR', scope.receipt.error ?? scope.receipt.message);
+          observed = { storage: await storageAdapter.observe(environment, scope.context), completeness: { storage: 'complete' }, partial: false, warnings: [] };
+        } else {
+          observed = await (observe as (environment: Environment, context?: HostingObservationContext) => Promise<ObservedState>)
+            .call(resolved.adapter, environment, observationContext);
+        }
+        const matched = (observed.storage ?? [])
           .filter((item) => !input.id || item.externalId === input.id)
-          .filter((item) => !input.name || item.name === input.name)
-          .slice(0, limit);
+          .filter((item) => !input.name || item.name === input.name);
+        const storage = matched.slice(0, limit);
         return {
           provider: providerName,
           category: registered.metadata.category,
@@ -896,8 +906,8 @@ export async function inspectProvider(
           environment: environment.name,
           observed: {
             storage,
-            completeness: observed.completeness?.storage ?? 'unknown',
-            partial: observed.partial,
+            completeness: matched.length > limit ? 'partial' : observed.completeness?.storage ?? 'unknown',
+            partial: matched.length > limit || observed.partial,
             warnings: observed.warnings,
           },
         };

@@ -1,4 +1,7 @@
 import { googleAuthError } from './google-key-rejection.js';
+import { googleOperatorToken, parseImpersonationCredential, type GcpImpersonationCredential } from './gcp-project-operator.js';
+import { getDefaultAdminAccessToken } from '../../../domain/services/cloud-prepare.execute.js';
+import { engineBucketName } from '../../../domain/services/resource-names.js';
 import { GoogleAuth } from 'google-auth-library';
 import { z } from 'zod';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
@@ -33,6 +36,9 @@ const GcsStorageAuthenticationSchema = z.object({
   credentials: z.string().min(1, 'GCP service account JSON is required').optional(),
   runtimeServiceAccountEmail: z.string().trim().email().optional(),
 }).strict().superRefine((value, ctx) => {
+  if (value.authMode === 'default' && value.credentials) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['credentials'], message: 'Do not mix default sign-in with explicit credentials.' });
+  }
   if (value.authMode === 'default' || value.credentials) return;
   ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['credentials'], message: 'GCP service account JSON is required' });
 });
@@ -100,6 +106,7 @@ export class GcsStorageAdapter implements IStorageOperations {
 
   private credentials: GcsStorageCredentials | null = null;
   private serviceAccount: ServiceAccount | null = null;
+  private operator: GcpImpersonationCredential | null = null;
   private projectId: string | null = null;
   private token: string | null = null;
   private tokenExpiresAt = 0;
@@ -124,28 +131,37 @@ export class GcsStorageAdapter implements IStorageOperations {
   }
 
   async connect(credentials: unknown, onCredentialRejected?: () => boolean): Promise<void> {
+    await this.disconnect();
     this.onCredentialRejected = onCredentialRejected;
-    this.credentials = GcsStorageCredentialsSchema.parse(credentials);
-    this.projectId = null;
-    if (this.credentials.authMode === 'default') {
-      this.serviceAccount = null;
+    const connection = GcsStorageCredentialsSchema.parse(credentials);
+    if (connection.authMode === 'default') {
+      this.credentials = connection;
       return;
     }
     let parsed: unknown;
     try {
-      parsed = JSON.parse(this.credentials.credentials!);
+      parsed = JSON.parse(connection.credentials!);
     } catch {
       throw new Error('GCP service account credentials must be valid JSON.');
     }
-    this.serviceAccount = ServiceAccountSchema.parse(parsed);
-    const runtimePrincipal = this.credentials.runtimeServiceAccountEmail;
-    if (runtimePrincipal && (runtimePrincipal === this.serviceAccount.client_email
-      || !runtimePrincipal.endsWith(`@${this.serviceAccount.project_id}.iam.gserviceaccount.com`))) {
+    const operator = parseImpersonationCredential(parsed);
+    if (!operator && parsed && typeof parsed === 'object' && 'auth_mode' in parsed && parsed.auth_mode === 'impersonation') {
+      throw new Error('Invalid Google Cloud Storage deployment identity.');
+    }
+    const identity = operator ?? ServiceAccountSchema.parse(parsed);
+    const runtimePrincipal = connection.runtimeServiceAccountEmail;
+    if (runtimePrincipal && (runtimePrincipal === identity.client_email
+      || !runtimePrincipal.endsWith(`@${identity.project_id}.iam.gserviceaccount.com`))) {
       throw new Error('GCS runtime identity must be distinct from the management identity and belong to the connected GCP project.');
     }
+    this.credentials = connection;
+    this.operator = operator;
+    this.serviceAccount = 'private_key' in identity ? identity : null;
+    this.projectId = identity.project_id;
   }
 
   async disconnect(): Promise<void> {
+    this.operator = null;
     this.credentials = null;
     this.serviceAccount = null;
     this.token = null;
@@ -159,7 +175,7 @@ export class GcsStorageAdapter implements IStorageOperations {
       const projectId = await this.connectedProjectId();
       const response = await this.authorized(`${STORAGE_API}/storage/v1/b?project=${encodeURIComponent(projectId)}&maxResults=1`);
       if (!response.ok) return { success: false, error: (await responseError(response)).message };
-      return { success: true, email: this.serviceAccount?.client_email ?? `Google ADC (${projectId})` };
+      return { success: true, email: this.operator?.client_email ?? this.serviceAccount?.client_email ?? `Google ADC (${projectId})` };
     } catch (error) {
       return { success: false, error: errorMessage(error) };
     }
@@ -212,6 +228,13 @@ export class GcsStorageAdapter implements IStorageOperations {
     await this.assertContext(context);
     if (target && !target.externalId) throw new Error('Exact GCS observation requires a bucket identity.');
     const observed: ObservedStorage[] = [];
+    const binding = z.object({ kind: z.literal('opentofu'), storage: z.array(z.string()).optional() })
+      .optional().safeParse(environment.platformBindings.engine);
+    if (!binding.success) throw new Error('Google Cloud Storage has an invalid engine binding.');
+    const engine = binding.data;
+    if (engine && (environment.platformBindings.provider !== 'cloudrun' || environment.platformBindings.projectId !== context.projectId)) {
+      throw new Error('Google Cloud Storage does not match the bound environment project.');
+    }
     const seenPageTokens = new Set<string>();
     let pageToken: string | undefined;
     do {
@@ -233,9 +256,14 @@ export class GcsStorageAdapter implements IStorageOperations {
             instanceScope: { ...context }, name: bucket.name, region: bucket.location?.toLowerCase(), status: 'ready' });
           continue;
         }
-        if (!bucket.name || bucket.labels?.[ENVIRONMENT_LABEL] !== environment.id) continue;
-        const name = bucket.labels[STORAGE_NAME_LABEL];
+        if (!bucket.name || !bucket.labels) continue;
+        const name = engine ? bucket.labels['hv-storage'] : bucket.labels[STORAGE_NAME_LABEL];
         if (!name) continue;
+        if (engine) {
+          if (!engine.storage?.includes(name)
+            || bucket.labels['managed-by'] !== 'hypervibe' || bucket.labels['hv-environment'] !== environment.id.toLowerCase()
+            || bucket.name !== engineBucketName(context.projectId, environment.name, name)) continue;
+        } else if (bucket.labels[ENVIRONMENT_LABEL] !== environment.id) continue;
         const usage = await this.usage(bucket.name);
         observed.push({
           provider: this.name,
@@ -249,8 +277,8 @@ export class GcsStorageAdapter implements IStorageOperations {
         });
       }
       pageToken = body.nextPageToken;
-      if (target && pageToken) {
-        if (seenPageTokens.has(pageToken) || seenPageTokens.size >= 100) throw new Error('Exact GCS observation pagination is incomplete.');
+      if (pageToken) {
+        if (seenPageTokens.has(pageToken) || seenPageTokens.size >= 100) throw new Error('GCS observation pagination is incomplete.');
         seenPageTokens.add(pageToken);
       }
     } while (pageToken);
@@ -321,7 +349,7 @@ export class GcsStorageAdapter implements IStorageOperations {
       const configuredPrincipal = this.connectedCredentials().runtimeServiceAccountEmail;
       if (identity?.provider !== 'gcp' || identity.scope.projectId !== context.projectId
         || !identity.principal.endsWith(`@${context.projectId}.iam.gserviceaccount.com`)
-        || identity.principal === this.serviceAccount?.client_email
+        || identity.principal === this.serviceAccount?.client_email || identity.principal === this.operator?.client_email
         || (configuredPrincipal && configuredPrincipal !== identity.principal)) {
         throw new Error('GCS runtime access requires the exact distinct Cloud Run workload identity and GCP project scope.');
       }
@@ -376,7 +404,10 @@ export class GcsStorageAdapter implements IStorageOperations {
   private async accessToken(): Promise<string> {
     if (!this.token || Date.now() >= this.tokenExpiresAt - 60_000) {
       const rejected = this.serviceAccount ? this.onCredentialRejected : undefined;
-      const result = await this.tokenProvider(this.connectedCredentials(), this.serviceAccount).catch(error => { throw googleAuthError(error, rejected); });
+      const result = this.operator
+        ? await googleOperatorToken({ deployment: { email: this.operator.client_email, id: this.operator.service_account_unique_id } },
+          await getDefaultAdminAccessToken(), 'https://www.googleapis.com/auth/cloud-platform')
+        : await this.tokenProvider(this.connectedCredentials(), this.serviceAccount).catch(error => { throw googleAuthError(error, rejected); });
       this.token = result.token;
       this.tokenExpiresAt = result.expiresAt ?? Date.now() + 50 * 60 * 1_000;
     }
