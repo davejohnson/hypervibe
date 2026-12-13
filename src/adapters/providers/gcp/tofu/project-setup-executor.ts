@@ -686,7 +686,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           !matchesBucketCopyActions(planned.actions, bucketJob, bucketReview.evidence))) {
         return fail('The plan must contain only the reviewed copy job and its two bucket permissions, or their verified no-ops.');
       }
-      const allowed = new Set([...Object.keys(params.contribution.configuration.resources), ...Object.keys(previous?.resources ?? {})]);
+      // Add-ons bundled into this setup are reviewed and approved with it, so their resources are expected too.
+      const allowed = new Set([params.contribution, ...(params.extraContributions ?? [])].flatMap(item =>
+        [...Object.keys(item.configuration.resources), ...Object.keys(existing.contributions[item.id]?.resources ?? {})]));
       const destroy = new Set(params.allowDestroyAddresses ?? []);
       const replace = new Set(params.allowReplaceAddresses ?? []);
       const imports = new Set(params.allowImportAddresses ?? []);
