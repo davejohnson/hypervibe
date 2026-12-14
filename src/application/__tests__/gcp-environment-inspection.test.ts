@@ -107,12 +107,16 @@ it('inspects keyless bucket usage only for the selected Google project and bound
       { name: bucket, location: 'US-CENTRAL1', labels },
     ] });
     listed.push(url.pathname);
-    return Response.json({ items: [{ name: 'confidential.pdf', size: '57' }] });
+    const sizes = url.searchParams.get('pageToken') === 'more' ? [11, 93, 0, 72] : [57, 93, 2, 38];
+    return Response.json({
+      items: sizes.map((size, i) => ({ name: 'confidential-' + listed.length + '-' + i, size: String(size) })),
+      nextPageToken: listed.length === 1 ? 'more' : undefined,
+    });
   });
   const result = await storage();
   expect(result).toMatchObject({ ok: true, data: { observed: { completeness: 'complete',
-    storage: [{ name: 'documents', objectCount: 1, sizeBytes: 57, region: 'us-central1' }] } } });
-  expect(listed).toEqual(['/storage/v1/b/' + bucket + '/o']);
+    storage: [{ name: 'documents', objectCount: 8, sizeBytes: 366, region: 'us-central1', largestObjectSizesBytes: [93, 93, 72, 57, 38] }] } } });
+  expect(listed).toEqual(Array(2).fill('/storage/v1/b/' + bucket + '/o'));
   expect(JSON.stringify(result)).not.toMatch(/confidential|test-token/);
 });
 

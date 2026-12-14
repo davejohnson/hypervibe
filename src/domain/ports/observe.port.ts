@@ -254,6 +254,8 @@ export interface ObservedStorage {
   status: string;
   objectCount?: number;
   sizeBytes?: number;
+  /** Up to five object sizes in descending order, only for measured inventories. */
+  largestObjectSizesBytes?: number[];
 }
 
 export interface DatabaseTeardownVolumeObservation {

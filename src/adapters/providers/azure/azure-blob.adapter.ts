@@ -3,6 +3,7 @@ import type { StoragePipelineOptions } from '@azure/storage-blob';
 import { AzureSdkBlobDataPlane } from './azure-blob-data-plane.js';
 import { z } from 'zod';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
+import { StorageUsage } from '../../../domain/services/storage-usage.js';
 import type { ObservedStorage } from '../../../domain/ports/observe.port.js';
 import type { VerifyResult } from '../../../domain/ports/provider.port.js';
 import type {
@@ -331,7 +332,8 @@ export class AzureBlobStorageAdapter implements IStorageOperations {
       const key = await this.controlPlane().listKeys(account);
       const plane = this.dataPlaneFactory(account.name, key, container.name);
       try {
-        const objects = await plane.list();
+        const usage = new StorageUsage();
+        for (const object of await plane.list()) usage.add(object.size);
         observed.push({
           provider: this.name,
           kind: 'object',
@@ -340,8 +342,7 @@ export class AzureBlobStorageAdapter implements IStorageOperations {
           name,
           region: account.location,
           status: 'ready',
-          objectCount: objects.length,
-          sizeBytes: objects.reduce((total, object) => total + object.size, 0),
+          ...usage,
         });
       } finally {
         plane.destroy();

@@ -139,7 +139,7 @@ describe('S3StorageAdapter', () => {
     await expect(adapter.observe(environment(), context)).resolves.toEqual([expect.objectContaining({
       provider: 's3', externalId: 'managed-bucket', name: 'documents', region: 'us-west-2',
       instanceScope: expect.objectContaining({ accountId: '123456789012', region: 'us-west-2' }),
-      objectCount: 1, sizeBytes: 42,
+      objectCount: 1, sizeBytes: 42, largestObjectSizesBytes: [42],
     })]);
   });
 

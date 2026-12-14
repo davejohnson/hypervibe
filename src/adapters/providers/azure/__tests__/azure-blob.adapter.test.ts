@@ -164,7 +164,7 @@ describe('AzureBlobStorageAdapter', () => {
     )).context!;
 
     await expect(adapter.observe(environment(), context)).resolves.toEqual([expect.objectContaining({
-      provider: 'azureblob', name: 'documents', region: 'westus2', objectCount: 1, sizeBytes: 42,
+      provider: 'azureblob', name: 'documents', region: 'westus2', objectCount: 1, sizeBytes: 42, largestObjectSizesBytes: [42],
       instanceScope: expect.objectContaining({ subscriptionId: credentials.subscriptionId, resourceGroup: 'friend-app-production' }),
     })]);
   });

@@ -155,7 +155,7 @@ describe('GcsStorageAdapter', () => {
     await expect(adapter.observe(environment(), context)).resolves.toEqual([expect.objectContaining({
       provider: 'gcs', externalId: 'managed', name: 'documents', region: 'us-central1',
       instanceScope: expect.objectContaining({ projectId: 'cloud-project' }),
-      objectCount: 1, sizeBytes: 42,
+      objectCount: 1, sizeBytes: 42, largestObjectSizesBytes: [42],
     })]);
   });
 

@@ -5,6 +5,7 @@ import { engineBucketName } from '../../../domain/services/resource-names.js';
 import { GoogleAuth } from 'google-auth-library';
 import { z } from 'zod';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
+import { StorageUsage } from '../../../domain/services/storage-usage.js';
 import type { ObservedStorage } from '../../../domain/ports/observe.port.js';
 import type { VerifyResult } from '../../../domain/ports/provider.port.js';
 import type {
@@ -435,13 +436,11 @@ export class GcsStorageAdapter implements IStorageOperations {
     return bucket;
   }
 
-  private async usage(bucket: string): Promise<{ objectCount: number; sizeBytes: number }> {
+  private async usage(bucket: string): Promise<StorageUsage> {
     const transfer = new GcsObjectClient(bucket, this.request, () => this.accessToken());
-    const objects = await transfer.list();
-    return {
-      objectCount: objects.length,
-      sizeBytes: objects.reduce((total, object) => total + object.size, 0),
-    };
+    const usage = new StorageUsage();
+    for (const object of await transfer.list()) usage.add(object.size);
+    return usage;
   }
 }
 

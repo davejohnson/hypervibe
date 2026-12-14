@@ -10,6 +10,7 @@ import {
 import { GetCallerIdentityCommand, STSClient } from '@aws-sdk/client-sts';
 import { defaultProvider } from '@aws-sdk/credential-provider-node';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
+import { StorageUsage } from '../../../domain/services/storage-usage.js';
 import type { ObservedStorage } from '../../../domain/ports/observe.port.js';
 import type { VerifyResult } from '../../../domain/ports/provider.port.js';
 import type {
@@ -345,19 +346,17 @@ export class S3StorageAdapter implements IStorageOperations {
     }
   }
 
-  private async usage(bucket: string): Promise<{ objectCount: number; sizeBytes: number }> {
+  private async usage(bucket: string): Promise<StorageUsage> {
     let continuationToken: string | undefined;
-    let objectCount = 0;
-    let sizeBytes = 0;
+    const usage = new StorageUsage();
     do {
       const response = await this.s3Client().send(new ListObjectsV2Command({ Bucket: bucket, ContinuationToken: continuationToken }));
       for (const object of response.Contents ?? []) {
-        objectCount += 1;
-        sizeBytes += object.Size ?? 0;
+        usage.add(object.Size);
       }
       continuationToken = response.IsTruncated ? response.NextContinuationToken : undefined;
     } while (continuationToken);
-    return { objectCount, sizeBytes };
+    return usage;
   }
 }
 
