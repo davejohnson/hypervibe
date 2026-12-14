@@ -47,7 +47,7 @@ export async function withEnvironmentNames(ctx: CommandContext, id: string, inpu
   execute: (scoped: Record<string, unknown>) => Promise<CommandEnvelope>): Promise<CommandEnvelope> {
   const selectors = id === 'hv_migrate' ? ['from', 'to'] : ['env', 'environment'];
   if (!selectors.some(field => typeof input[field] === 'string') && !['hv_apply', 'hv_plan', 'hv_status', 'hv_launch', 'hv_deploy', 'hv_runs'].includes(id)) return execute(input);
-  if (id === 'hv_runs' && !input.project && !input.runId) return execute(input);
+  if (id === 'hv_runs' && !input.project && !input.runId && !input.planId) return execute(input);
   const run = input.planId ?? (id === 'hv_runs' ? input.runId : undefined);
   const requested = selectors.flatMap(field => typeof input[field] === 'string' ? [input[field].trim()] : []);
   const names = commandNames(ctx, requested, typeof input.project === 'string' ? input.project : undefined, typeof run === 'string' ? run : undefined);

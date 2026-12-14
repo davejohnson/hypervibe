@@ -306,6 +306,29 @@ function commandPresentation(commandId: string, value: unknown): CommandPresenta
   };
 }
 
+function runsPresentation(data: DataRecord): CommandPresentation {
+  const context = [stringValue(data.project), stringValue(data.environment)].filter(Boolean).join(' · ');
+  if (data.status === 'no_apply_recorded') {
+    return { tone: 'info', icon: 'ℹ️', title: 'NO APPLY RECORDED', context, sections: [] };
+  }
+  if (typeof data.receiptCount !== 'number' || !data.runId) return commandPresentation('hv_runs', data);
+  const watch = record(record(data.suggestedCall)?.input);
+  const succeeded = data.status === 'succeeded';
+  const last = record(data.lastStep);
+  const status = data.status === 'pending' && !watch ? 'STOPPED WITH WORK PENDING' : String(data.status).toUpperCase();
+  return {
+    tone: watch ? 'info' : succeeded ? 'success' : 'warning',
+    icon: watch ? '⏳' : succeeded ? '✅' : '⚠️',
+    title: `${String(data.type).toUpperCase()} · ${status}`,
+    context,
+    summary: last ? `${plural(data.receiptCount, 'step')} recorded. Last step · ${last.step} (${last.status})` : 'No steps recorded.',
+    sections: watch ? [{ title: 'Wait for an update', lines: [
+      `hypervibe runs --action progress --run-id ${data.runId} --after-receipt ${data.receiptCount} --wait-seconds ${watch.waitSeconds}`,
+    ] }] : succeeded ? [{ title: 'Run ID', lines: [String(data.runId)] }]
+      : [{ title: 'Inspect this attempt', lines: [`hypervibe runs --action get --run-id ${data.runId}`] }],
+  };
+}
+
 function launchPresentation(data: DataRecord): CommandPresentation {
   if (data.status !== 'needs_confirmation') return commandPresentation('hv_launch', data);
   const { accessChanges, ...details } = data;
@@ -983,6 +1006,7 @@ function inspectionPresentation(data: DataRecord): CommandPresentation {
 }
 
 const PRESENTERS: Record<string, (data: DataRecord, envelope: CommandEnvelope) => CommandPresentation> = {
+  hv_runs: runsPresentation,
   hv_launch: launchPresentation,
   hv_inspect: inspectionPresentation,
   hv_rollback: rollbackPresentation,

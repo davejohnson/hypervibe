@@ -28,6 +28,30 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(root, { recursive: true, force: true }); });
 
+it('can find and follow a local run from an older checkout without importing stale bindings', async () => {
+  const project = ctx.repos.projects.create({ name: 'fixture' });
+  const env = await runWithWorkspaceDirectories([root], async () => {
+    new SpecStore().get(project);
+    return ctx.repos.environments.create({ projectId: project.id, name: 'old', platformBindings: {
+      provider: 'cloudrun', projectId: 'fixture-cloud', environmentId: 'us-central1', services: { web: { serviceId: 'current-web' } },
+    } });
+  });
+  const path = join(root, '.hypervibe/bindings.json');
+  const previous = readFileSync(path, 'utf8').replace('current-web', 'earlier-web');
+  writeFileSync(path, previous);
+  const current = ctx.repos.runs.create({ projectId: project.id, environmentId: env.id, type: 'deploy' });
+  ctx.repos.runs.updateStatus(current.id, 'running');
+  const resolve = () => runWithWorkspaceDirectories([root], async () => ctx.resolveProjectOrThrow({ project: project.name }));
+  await expect(resolve()).rejects.toThrow(/bindings conflict/);
+  expect(await run('hv_runs', { env: 'old', limit: 1 })).toMatchObject({ ok: true, data: { latest: { id: current.id } } });
+  expect(await run('hv_runs', { env: 'old', action: 'progress', runId: current.id })).toMatchObject({
+    ok: true, data: { runId: current.id, status: 'running', receiptCount: 0 },
+  });
+  expect(readFileSync(path, 'utf8')).toBe(previous);
+  expect(ctx.repos.environments.findById(env.id)?.platformBindings).toEqual(env.platformBindings);
+  await expect(resolve()).rejects.toThrow(/bindings conflict/);
+});
+
 it('addresses one installed environment and its original runs by the new name, preserving release input, exported identities and private files', async () => {
   const project = ctx.repos.projects.create({ name: 'fixture' });
   const env = await runWithWorkspaceDirectories([root], async () => {
@@ -53,6 +77,8 @@ it('addresses one installed environment and its original runs by the new name, p
   expect(plan, JSON.stringify(plan)).toMatchObject({ ok: true, data: { environment: 'staging-gcp', mode: 'observation' } });
   const runs = await run('hv_runs', { env: 'staging-gcp' });
   expect(runs, JSON.stringify(runs)).toMatchObject({ ok: true, data: { runs: [expect.objectContaining({ id: history.id })] } });
+  const progress = await run('hv_runs', { env: 'staging-gcp', action: 'progress', runId: history.id });
+  expect(progress).toMatchObject({ ok: true, data: { runId: history.id, environment: 'staging-gcp' } });
   expect(ctx.repos.environments.findByProjectId(project.id).map(e => e.id)).toEqual([env.id]);
   const patch = await run('hv_spec', { spec: { environments: { 'staging-gcp': { envVars: { RELEASE_CHANNEL: 'staging-gcp' } } } } });
   expect(patch, JSON.stringify(patch)).toMatchObject({ ok: true });
