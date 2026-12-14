@@ -12,9 +12,9 @@ const pending = { digest: 'ab'.repeat(32) };
 const approved = { ...pending, approvedAt: '2026-01-01T00:00:00Z' };
 
 describe('where a saved plan can be approved', () => {
-  it('resumes the browser-approved HTTPS setup using the saved identity', () => {
+  it.each([{ frontendAccess: 'lifecycle' }, { recaptchaAccess: 'assessments' }])('resumes browser-approved access with the saved identity for %o', (access) => {
     const id = 'setup-' + planId;
-    const guidance = approvalGuidance('hv_connections', id, { planId: id }, { action: 'prepare', provider: 'cloudrun', frontendAccess: 'lifecycle' }, pending)!;
+    const guidance = approvalGuidance('hv_connections', id, { planId: id }, { action: 'prepare', provider: 'cloudrun', ...access }, pending)!;
     expect(guidance.hint).toContain(id);
     expect(guidance.hint).not.toContain('adminAuth');
   });

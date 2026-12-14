@@ -771,6 +771,77 @@ describe('runCloudPrepare', () => {
     expect(setup).not.toHaveBeenCalled();
   });
 
+  const assessmentRuntime = 'runtime@sample-portal.iam.gserviceaccount.com';
+  const assessmentDeploy = 'deploy@sample-portal.iam.gserviceaccount.com';
+  function assessmentProject(runtime = true) {
+    const project = new ProjectRepository().create({ name: 'sample-portal', defaultPlatform: 'cloudrun',
+      gitRemoteUrl: 'https://github.com/example/portal' });
+    const connections = new ConnectionRepository();
+    const connection = connections.create({ provider: 'cloudrun', scope: 'example/portal#gcp:sample-portal',
+      credentialsEncrypted: getSecretStore().encryptObject({
+        projectId: project.name, client_email: assessmentDeploy,
+        ...(runtime && { runtimeServiceAccountEmail: assessmentRuntime }),
+      }) });
+    connections.updateStatus(connection.id, 'verified');
+    return project;
+  }
+
+  it('previews only the assessment role for the saved runtime and requires the approved plan', async () => {
+    const project = assessmentProject();
+    const input = { project, provider: 'cloudrun', environmentName: 'live', environmentProjectId: project.name, recaptchaAccess: 'assessments' as const };
+    for (const other of [{ confirm: true }, { confirm: true, gcpSetupPlanId: 'unapproved' },
+      { environmentProjectId: undefined }, { deployServiceAccountEmail: assessmentDeploy },
+      { runtimeServiceAccountEmail: assessmentRuntime }, { queueAccess: 'lifecycle' as const },
+      { vertexAiAccess: 'user' as const }]) {
+      expect(await runCloudPrepare({ ...input, ...other })).toMatchObject({ success: false });
+    }
+    expect(setup).not.toHaveBeenCalled();
+    const preview = await runCloudPrepare(input);
+    expect(preview).toMatchObject({ success: true, plan: {
+      recaptchaAccess: 'assessments', runtimeMember: 'serviceAccount:' + assessmentRuntime,
+      grantRoles: [], revokeRoles: [], runtimeGrantRoles: ['roles/recaptchaenterprise.agent'],
+      runtimeRevokeRoles: [], enableApis: [], runtimeServiceAccountGrantRoles: [],
+    } });
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ confirm: false,
+      contribution: expect.objectContaining({ id: 'prepare-recaptcha-assessments' }) }));
+  });
+
+  it('rejects an assessment grant when the runtime was changed or replaced', async () => {
+    const project = assessmentProject();
+    const input = { project, provider: 'cloudrun', environmentName: 'live', environmentProjectId: project.name, recaptchaAccess: 'assessments' as const };
+    const operator = { deployment: { email: assessmentDeploy, id: '100001' },
+      runtime: { email: assessmentRuntime, id: '100002' } };
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ projectId: project.name, email: assessmentRuntime,
+      name: 'projects/' + project.name + '/serviceAccounts/' + assessmentRuntime, uniqueId: '999999' })));
+    for (const email of ['another@' + project.name + '.iam.gserviceaccount.com', assessmentRuntime]) {
+      const result = await runCloudPrepare({ ...input, recaptchaOperator: { ...operator, runtime: { ...operator.runtime, email } } });
+      expect(result.success).toBe(false);
+    }
+    expect(setup).not.toHaveBeenCalled();
+  });
+
+  it('reports only verified assessment access and never reports a working form', async () => {
+    const project = assessmentProject();
+    const input = { project, provider: 'cloudrun', environmentName: 'live', environmentProjectId: project.name,
+      recaptchaAccess: 'assessments' as const, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: 'saved-setup', adminAuth: 'default' as const };
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith(':getIamPolicy')) return Response.json({ etag: 'project', version: 1,
+        bindings: [{ role: 'roles/recaptchaenterprise.agent', members: ['serviceAccount:' + assessmentRuntime] }] });
+      throw new Error('Unexpected request');
+    }));
+    const result = await runCloudPrepare(input);
+    expect(result).toMatchObject({ success: true, message: expect.stringContaining('No form was tested') });
+    expect(result.nextSteps).toEqual([expect.stringContaining('Keep')]);
+  });
+
+  it('does not grant the deployment identity reCAPTCHA access when an app has no runtime identity', async () => {
+    const project = assessmentProject(false);
+    expect(await runCloudPrepare({ project, provider: 'cloudrun', environmentName: 'live',
+      environmentProjectId: project.name, recaptchaAccess: 'assessments' }))
+      .toMatchObject({ success: false, error: expect.stringContaining('runtime identity') });
+    expect(setup).not.toHaveBeenCalled();
+  });
+
   it('refuses combining vertexAiAccess with queueAccess and previews vertexAiAccess under prepare-vertex-ai', async () => {
     const withRuntime = seedProject(RUNTIME_SERVICE_ACCOUNT_EMAIL);
     const combined = await runCloudPrepare({

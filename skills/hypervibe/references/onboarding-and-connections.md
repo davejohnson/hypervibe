@@ -245,6 +245,14 @@ For OpenAI and Anthropic OIDC:
 
 ## Google reCAPTCHA for a website
 
+For an existing website key moving to the assessments API on Cloud Run,
+verify the key and API in the hosting project first. Preview
+`hv_connections action="prepare" provider="cloudrun" project="<app>" environment="<environment>" recaptchaAccess="assessments"`.
+All services sharing the app identity can create and annotate checks in that
+Google project. Usage may cost money. Continue only with the saved browser
+approval. This grants access alone. Keep the site key and any secret needed
+by the current release until the app has switched and passed a real form check.
+
 Use this flow when the app needs a website SCORE key and the legacy secret for
 an existing third-party integration. Google owns the key even if another cloud
 hosts the app. Keep its control-plane identity out of runtime. Ask which Google
