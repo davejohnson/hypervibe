@@ -222,6 +222,18 @@ describe('hv_migrate empty selections', () => {
     expect(provider === 'cloudrun' ? f.write : f.writeAws).toHaveBeenCalledTimes(1);
   });
 
+  it.each(['cloudrun', 'aws'] as const)('keeps conventional reCAPTCHA keys from an unmanaged source out of a native %s migration', async provider => {
+    const f = fixture(provider);
+    new SpecStore().merge(f.project, {
+      secrets: { SITE_KEY: {ownership:'delegated', environments:['target'], principal:'app-owner'} },
+      environments: {target:{recaptcha:{googleProjectId:'fixture-project', allowedDomains:['app.example.org'], siteKeySlot:'SITE_KEY'}}},
+    });
+    f.read.mockResolvedValue({success:true, provider:'railway', variables:{
+      RECAPTCHA_SITE_KEY:'old-site', RECAPTCHA_SECRET_KEY:'old-secret', APP_KEY:'keep',
+    }});
+    expect(await f.run()).toMatchObject({ok:true, data:{status:'needs_secret_import', keys:['APP_KEY']}});
+  });
+
   it('does not reimport old reCAPTCHA credentials into a native website key environment', async () => {
     const f = fixture();
     const delegated = { ownership: 'delegated', environments: ['source', 'target'], principal: 'app-owner' };

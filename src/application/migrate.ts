@@ -244,8 +244,7 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
   const reserved = retainedAliasMatcher([
     ...(params.retainedDatabaseAliasImports ?? []), ...BUILD_TOKEN_KEYS,
     ...Object.values(issuedPairSlots(targetSpec, 'recaptcha') ?? {}),
-    ...(siteOnly ? Object.values(issuedPairSlots(params.sourceSpec, 'recaptcha') ?? {}) : []),
-    ...(siteOnly ? ['RECAPTCHA_SECRET_KEY'] : []),
+    ...(siteOnly ? ['RECAPTCHA_SITE_KEY', 'RECAPTCHA_SECRET_KEY', ...Object.values(issuedPairSlots(params.sourceSpec, 'recaptcha') ?? {})] : []),
     ...Object.values(issuedPairSlots(targetSpec, 'turnstile') ?? {}),
   ], params.secretId);
   const canImport = (key: string) => !declared.has(key) && !MANAGED_KEY.test(key) && !reserved(key);

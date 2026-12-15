@@ -305,7 +305,8 @@ same Google project can also supply access.
    the existing key in private state. Plan again to review its ownership label
    and domain changes. Continue until the plan verifies the key with no changes.
 4. Run `hv_plan scope="recaptcha-install"`. For native assessments, review
-   only the website key change. A matching key needs no approval. When
+   only the website key. A matching key needs no change. Railway can still
+   ask you to accept a matching key for its declared owner. When
    `legacySecretSlot` is declared, approve the private read separately. Its
    receipt confirms matching values or identifies the installation plan.
    Use `hv_apply` only for approved changes to the selected destination.

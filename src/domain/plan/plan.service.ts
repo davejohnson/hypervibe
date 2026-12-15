@@ -6,6 +6,7 @@ import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../se
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
 import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
 import { recaptchaRuntimeValues, type RecaptchaSlots, type RecaptchaValues } from '../spec/recaptcha.js';
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { planApiPolicy } from '../services/api-policy.js';
 import path from 'path';
 import { observeServiceVolumes, planServiceVolumes, retainedVolumeHostingBlock, wireServiceVolumeActions } from '../services/service-volume.service.js';
@@ -1684,7 +1685,13 @@ export class PlanService {
     const selectedSpec = { ...spec, secrets: Object.fromEntries(keys.map(key => [key, spec.secrets[key]])) };
     const planned = planDelegatedSecrets({ spec: selectedSpec, environmentName, environment,
       hostingProvider: environmentSpec.hosting.provider, observed, suppliedValues: values });
+    const website = environmentSpec.recaptcha;
+    const siteKey = website && !website.legacySecretSlot && privatePair?.[website.siteKeySlot];
+    const websiteReview = website && siteKey &&
+      `Google project ${website.googleProjectId} (key fingerprint ${canonicalJsonSha256(siteKey).slice(0, 12)}) for ${website.siteKeySlot} in ${environmentName} on Railway`;
     const actions = planned.actions.map(action => ({ ...action,
+      ...(websiteReview && { reason: action.type === 'noop' ? `The website key from ${websiteReview} is accepted and matches every service.`
+        : `Accept the website key from ${websiteReview}. Save it only where it differs. This does not deploy the app or change any legacy secret.` }),
       ...(privatePair && action.type !== 'noop' ? { requiresConfirm: true } : {}),
       metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint,
         ...(privatePair && { privatePairSource: 'recaptcha' }) } }));
