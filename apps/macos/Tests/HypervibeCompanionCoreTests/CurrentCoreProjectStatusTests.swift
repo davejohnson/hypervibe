@@ -237,6 +237,25 @@ struct CurrentCoreProjectStatusTests {
     }
 
     @Test
+    func switchingEnvironmentsKeepsTheNotificationBaselineButNeverShowsOldHealth() throws {
+        let up = snapshot([environment("public", health: .inSync, endpointOK: true)])
+        let down = snapshot([environment("public", health: .inSync, endpointOK: false)])
+        var staging = snapshot([
+            EnvironmentSnapshot(name: "public", specRevision: 1, resources: [], observation: nil),
+            environment("staging", health: .inSync, endpointOK: false),
+        ])
+        staging.preserveNotificationBaseline(from: up)
+        #expect(StatusChanges.notices(previous: up, current: staging).isEmpty)
+        let saved = try JSONEncoder().encode(staging)
+        let cached = try JSONDecoder().decode(ProjectSnapshot.self, from: saved).markingObservationsStale()
+        #expect(cached.selectedEnvironment("public")?.publicEndpointHealth == nil)
+        #expect(StatusChanges.notices(previous: cached, current: down).map(\.title) == ["shop is down"])
+        #expect(StatusChanges.notices(previous: down, current: down).isEmpty)
+        staging.preserveNotificationBaseline(from: down)
+        #expect(StatusChanges.notices(previous: staging, current: up).map(\.title) == ["shop is back up"])
+    }
+
+    @Test
     func noticesFireOnlyWhenAnAppGoesDownOrComesBack() {
         let up = snapshot([environment("production", health: .inSync, endpointOK: true)])
         let down = snapshot([environment("production", health: .inSync, endpointOK: false)])

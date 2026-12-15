@@ -255,9 +255,13 @@ final class CompanionAppModel: ObservableObject {
             ) { [weak self] partial in
                 guard let self, !Task.isCancelled else { return }
                 let target = partial.selectedEnvironment(self.selectedEnvironments[projectID])
-                if target?.publicEndpointHealth == nil,
-                    self.environment(for: projectID)?.releaseKey == target?.releaseKey,
-                    self.snapshots[projectID] != nil { return }
+                let displayed = self.environment(for: projectID)
+                if target?.releaseKey != displayed?.releaseKey || target?.specRevision != displayed?.specRevision {
+                    self.activity[projectID] = nil
+                    self.connections[projectID] = nil
+                } else if target?.publicEndpointHealth == nil, previous != nil {
+                    return
+                }
                 self.progress[projectID] = partial
                 self.refreshErrors[projectID] = nil
             }

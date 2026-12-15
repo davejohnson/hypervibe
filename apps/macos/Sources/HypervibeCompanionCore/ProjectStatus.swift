@@ -486,15 +486,13 @@ public enum StatusChanges {
         previous: ProjectSnapshot?,
         current: ProjectSnapshot
     ) -> [StatusNotice] {
-        guard let previous else { return [] }
+        guard let previous, previous.projectID == current.projectID else { return [] }
         var notices: [StatusNotice] = []
         for environment in current.environments {
-            let earlier = previous.environments
-                .first { $0.name == environment.name }?
-                .publicEndpointHealth ?? []
-            for check in environment.publicEndpointHealth ?? [] {
-                guard let before = earlier.first(where: { $0.service == check.service }),
-                    before.ok != check.ok else {
+            guard let checks = environment.publicEndpointHealth,
+                let earlier = previous.responses(for: environment.releaseKey) else { continue }
+            for check in checks {
+                guard let before = earlier[check.service], before != check.ok else {
                     continue
                 }
                 let id = "\(current.projectID.uuidString)|\(environment.name)|\(check.service)"

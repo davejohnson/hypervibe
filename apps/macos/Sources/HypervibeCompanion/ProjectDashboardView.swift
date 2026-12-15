@@ -61,7 +61,10 @@ struct ProjectDashboardView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             let summary = EnvironmentSummary.evaluate(environment, projectName: snapshot.projectName)
-            if environment.observation == nil || environment.observation?.health == .stale {
+            if environment.observation == nil, environment.publicEndpointHealth?.isEmpty == false {
+                summaryCard(summary, environment: environment)
+                Text("Checking cloud services…").foregroundStyle(.secondary)
+            } else if environment.observation == nil || environment.observation?.health == .stale {
                 Text("Waiting for a fresh check before showing service and deployment details.")
                     .foregroundStyle(.secondary)
             } else {
@@ -331,6 +334,7 @@ struct ProjectDashboardView: View {
                     .clickTargetCursor()
                 }
             }
+            .disabled(model.refreshingProjectIDs.contains(project.id))
             if environment.resources.isEmpty {
                 Text("Nothing is set up here yet.")
                     .font(.callout)

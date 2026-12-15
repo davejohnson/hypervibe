@@ -27,7 +27,11 @@ struct CompanionMenuView: View {
         .padding(17)
         .frame(width: 352)
         .fixedSize(horizontal: false, vertical: true)
-        .background(CompanionColor.menu)
+        .background {
+            RadialGradient(colors: [CompanionColor.accent.opacity(0.09), .clear],
+                           center: .topLeading, startRadius: 0, endRadius: 190)
+                .background(CompanionColor.menu)
+        }
         .task {
             await model.loadIfNeeded()
             await model.checkForCompanionUpdate()
@@ -98,7 +102,13 @@ struct CompanionMenuView: View {
         if model.refreshErrors[project.id] != nil {
             Button { showDetails(project) } label: {
                 HStack {
-                    Text(status.headline).font(.headline)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(status.headline).font(.headline)
+                        if let previous = model.snapshots[project.id] {
+                            Text("Last refresh \(previous.generatedAt, style: .relative) ago")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Text("Show details").foregroundStyle(.secondary)
                 }
@@ -112,7 +122,7 @@ struct CompanionMenuView: View {
             VStack(spacing: 0) {
                 eventRow("Latest deploy", icon: "shippingbox", event: deploy, project: project,
                          unavailable: activity?.unavailable.contains { $0 != "Pull requests" } == true)
-                if snapshot?.github != nil || merge != nil {
+                if snapshot?.github != nil || merge != nil || activity?.unavailable.contains("GitHub activity") == true {
                     eventRow("Latest merge", icon: "arrow.triangle.branch", event: merge, project: project,
                              unavailable: activity?.unavailable.contains { $0 == "GitHub activity" || $0 == "Pull requests" } == true)
                 }
@@ -222,6 +232,7 @@ struct CompanionMenuView: View {
         let needs = model.connections[project.id]?.filter { $0.applies(to: environment) }
         let groups = Dictionary(grouping: needs ?? []) { ProviderLogo.displayName(for: $0.provider) }
         let hosting = environment.resources.first { $0.kind == .service }?.desiredProvider
+            ?? needs?.first { $0.purposes.contains("hosting") }?.provider
         let cloud = hosting.map { ProviderLogo.displayName(for: $0) }
         let others = groups.keys.filter { $0 != cloud }.sorted()
         return VStack(spacing: 0) {
@@ -296,7 +307,7 @@ struct CompanionMenuView: View {
                     accountsButton
                 } else if let snapshot = model.snapshot(for: project.id) {
                     if model.environment(for: project.id)?.observation == nil {
-                        Text("Checking…")
+                        Text(isRefreshing ? "Checking…" : "Not checked yet")
                     } else if model.environment(for: project.id)?.observation?.health == .stale {
                         Text("Last check \(snapshot.generatedAt, style: .relative) ago")
                     } else {

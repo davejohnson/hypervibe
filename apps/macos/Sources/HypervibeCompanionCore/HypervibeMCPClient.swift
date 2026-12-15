@@ -168,7 +168,7 @@ public actor HypervibeMCPClient {
                                 "env": .string(environment.name),
                                 "service": .string(resource.name),
                                 "publicEndpointOnly": true,
-                            ], timeout: .seconds(6)
+                            ], timeout: .seconds(22)
                         )
                         endpointHealth.append(
                             try HypervibeResponseMapper.decodePublicEndpointHealth(
@@ -245,6 +245,7 @@ public actor HypervibeMCPClient {
             }
             if runs == nil { activity.unavailable.append("Local activity") }
             activity.includeDeployments(runs ?? [], environments: names)
+            result.preserveNotificationBaseline(from: previous)
             return CompanionRefresh(
                 snapshot: result,
                 connections: connections ?? [],

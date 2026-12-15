@@ -544,8 +544,28 @@ public struct ProjectSnapshot: Codable, Equatable, Sendable {
         self.github = github
     }
 
+    // Keep only the last up/down comparison for unselected environments.
+    // Never surface these results as a current observation or response time.
+    private var notificationBaseline: [String: [String: Bool]]?
+
+    func responses(for key: String) -> [String: Bool]? {
+        guard let checks = selectedEnvironment(key)?.publicEndpointHealth else {
+            return notificationBaseline?[key]
+        }
+        return Dictionary(checks.map { ($0.service, $0.ok) }, uniquingKeysWith: { _, latest in latest })
+    }
+
+    mutating func preserveNotificationBaseline(from previous: ProjectSnapshot?) {
+        guard let previous, projectID == previous.projectID else { return }
+        var baseline: [String: [String: Bool]] = [:]
+        for environment in environments where environment.publicEndpointHealth == nil {
+            baseline[environment.releaseKey] = previous.responses(for: environment.releaseKey)
+        }
+        notificationBaseline = baseline.isEmpty ? nil : baseline
+    }
+
     public func markingObservationsStale() -> ProjectSnapshot {
-        ProjectSnapshot(
+        var stale = ProjectSnapshot(
             projectID: projectID,
             projectName: projectName,
             generatedAt: generatedAt,
@@ -581,6 +601,8 @@ public struct ProjectSnapshot: Codable, Equatable, Sendable {
             recentRuns: recentRuns,
             github: github
         )
+        stale.notificationBaseline = notificationBaseline
+        return stale
     }
 }
 

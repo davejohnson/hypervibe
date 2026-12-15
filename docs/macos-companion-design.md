@@ -229,7 +229,7 @@ Each entry contains:
 - optional Hypervibe data directory;
 - enabled environments, if the user narrows the default;
 - refresh interval and scheduling opt-out;
-- last selected environment.
+- legacy environment selection, ignored when opening a project.
 
 The repository path is necessary because repo-backed specs and bindings are resolved relative to `cwd`. The data directory is explicit because a GUI app does not reliably inherit shell environment variables.
 
@@ -367,10 +367,10 @@ duplicate observed infrastructure or local bindings.
 
 ### Public endpoint health
 
-For every public web service in an enabled environment, call `hv_health`
+For each public web service in the selected environment, call `hv_health`
 with `publicEndpointOnly`. Core resolves that service's own binding, without
 falling back to a shared hostname or checking deployments across the project.
-The menu lists missing checks separately from failed responses. For each result
+Missing checks appear as unchecked and failed responses as down. For each result
 retain only service name, sanitized URL, success, status, latency, and check
 time. Discard response bodies, headers, cookies, and arbitrary error payloads.
 
@@ -382,7 +382,7 @@ the person who controls that provider.
 
 ### Live status
 
-Call `hv_status` once per configured environment. Its response is the source for:
+Call `hv_status` only for the selected environment, after publishing public checks. Its response is the source for:
 
 - verified versus unverified;
 - in-sync versus drifted;
@@ -409,15 +409,15 @@ The UI shows **In sync** only when:
 - Hypervibe reports no drift or blockers;
 - the snapshot is within the configured freshness window.
 
-Partial, unverified, failed, blocked, and stale states are visibly non-green.
+Label partial, unverified, failed, blocked and stale results in words.
 
 ### Runs and plans
 
-The menu shows public health per environment, failed workloads, firing alarms,
+The selected environment shows public health, failed workloads, firing alarms,
 overdue backups and any configured monthly spending warning reached by reported
 charges. GitHub Actions billing is a separate account report, read on demand.
 
-Use `hv_runs action="list"` for local deployment and setup history. For GitHub
+Filter `hv_runs action="list"` to the chosen environment for local history. For GitHub
 projects, `hv_ci_status include=["activity"]` reads a bounded sample of recent
 merged pull requests and release workflows. Match push runs by exact merge
 commit only. A manual dispatch can promote a different revision. Show who
@@ -438,25 +438,29 @@ Do not add a companion projection to `hv_plan`. If composing the existing calls 
 
 ## Refresh and action boundaries
 
-The companion refreshes every project on launch and about every 15 minutes
-in the background. Opening the menu or selecting another project refreshes
-that project if its last check was more than two minutes ago. A manual refresh
-checks the chosen project immediately. Background checks can be turned off in Settings. Each check
-requests a public service's address once, which can wake an app that scales to
-zero. A cached snapshot from an earlier launch is shown as not checked, never
-as current.
+On launch, check the selected project first and leave the others for the
+automatic background schedule (about every 15 minutes, optional in Settings).
+Opening the menu or selecting another project refreshes the project if its last
+attempt was more than two minutes ago. Manual refresh checks it immediately.
 
-The menu shows the selected project, time of last check, environment status
-and three recent events. **Web live** describes the public endpoint only.
-The arrow opens its address. The row opens **Project Details** for that
-environment, keyed to the project ID so changing projects in the menu cannot
-redirect the window. This window holds service details, prompts to copy into
-chat, deployment review, connections and optional usage reports.
+Use the enabled environment list in the spec to populate the switcher.
+Choose the explicit primary, a sole enabled environment, a unique production
+target, or the only remaining candidate whose production flag is unset.
+Ask the user to choose if the result is ambiguous. Switching checks only
+the chosen environment. The override lasts until leaving the project or
+restarting the app. Keep the last up/down result for other environments
+for notifications only. Each public request can wake a sleeping app.
 
-If the check fails, label saved environments **Unknown**, keep the date of
-the last successful check and mark activity unavailable. Open **Show details**
-for recovery steps, a retry and the underlying diagnosis. A settings validation
-error alone cannot distinguish unsupported fields from a typo.
+**Web responding** and latency describe the public address. Link to the
+site and show issues as other checks return. **Latest deploy** is scoped
+to the environment. **Latest merge** covers the repository. Cloud and
+integration indicators describe project connections, independently of
+the Mac's default accounts. **Project details** stays with its project ID
+and includes service details, prompts, deployment review and usage reports.
+
+If refresh fails, show the last refresh time and link to **Show details**
+for recovery steps, a retry and the diagnosis. A settings validation error
+alone cannot distinguish unsupported fields from a typo.
 
 The companion posts a notification
 only when a public address stops or resumes responding between two checks, and
@@ -476,8 +480,8 @@ Keep destructive, data-bearing, blocked and confirmation/input-required content
 visible. Show environment-variable key names only; `billable` means possible
 charges, not a price estimate. Receipt counts describe completed work. Color
 cannot be the only signal. Use an opaque light or dark menu with matching
-system surfaces for cards in separate windows. Pair state colors with a
-distinct symbol and text.
+system surfaces for cards in separate windows. Use small muted dots alongside
+plain status labels. Keep numbers, links and headings legible in both appearances.
 The app does not reproduce apply precondition logic.
 
 ## Failure model
