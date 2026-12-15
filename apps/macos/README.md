@@ -28,10 +28,11 @@ The current v0 slice contains:
   you to choose. Returning to the project restores its default.
 - **Web responding** and response time appear as the public check completes.
   Other checks report worker failures and issues with cloud settings. Open
-  the hostname to visit the site or **Project details** for services, alerts,
+  the hostname to visit the site or **Project Details** for services, alerts,
   deployment options and chat prompts. The window stays with that project.
-- failed refreshes keep the time of the last refresh. **Show details** opens
-  troubleshooting guidance and **Retry check**.
+- failed refreshes show **Retry** and the time of the last refresh if known.
+  Hover over the warning for a summary. **Project Details** opens troubleshooting
+  guidance. **Cloud Accounts** opens the local sign-ins on this Mac.
 - a plain "update Hypervibe" message when the app's bundled server is older
   than the Hypervibe data on the Mac, instead of an exit code;
 - every waiting change listed by name with Hypervibe's reason for it, grouped
@@ -40,7 +41,7 @@ The current v0 slice contains:
   environment per project about every 15 minutes. Turn off background
   checks or notifications for outages and recoveries in Settings.
 - **Latest deploy** covers the chosen environment. **Latest merge** covers
-  the repository. **Project details** shows more recent activity.
+  the repository. **Project Details** shows more recent activity.
   The app combines local deployments from `hv_runs` with merged pull
   requests and GitHub release runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
@@ -212,9 +213,9 @@ swift run --package-path apps/macos HypervibeCompanion
 ```
 
 Development builds do not contain the server bundle. Running a new menu can
-still use the executable saved for an existing project. If the menu says
-**Can’t read project settings**, open **Show details** and expand **Error
-details**. Check the configured executable and whether its version supports
+still use the executable saved for an existing project. If **Project Details**
+shows **Can’t read project settings**, expand **Error details**.
+Check the configured executable and whether its version supports
 the fields in the error. A misspelled field can produce the same warning.
 
 When adding a project to a development build, configure:

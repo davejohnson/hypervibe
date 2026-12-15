@@ -461,11 +461,12 @@ for notifications only. Each public request can wake a sleeping app.
 site and show issues as other checks return. **Latest deploy** is scoped
 to the environment. **Latest merge** covers the repository. Cloud and
 integration indicators describe project connections, independently of
-the Mac's default accounts. **Project details** stays with its project ID
+the Mac's default accounts. **Project Details** stays with its project ID
 and includes service details, prompts, deployment review and usage reports.
 
-If refresh fails, show the last refresh time and link to **Show details**
-for recovery steps, a retry and the diagnosis. A settings validation error
+If refresh fails, show a warning with the last refresh time when available
+and **Retry**. Hover for the summary or use the footer's **Project Details**
+for recovery steps and the diagnosis. A settings validation error
 alone cannot distinguish unsupported fields from a typo.
 
 The companion posts a notification
