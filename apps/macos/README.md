@@ -235,7 +235,9 @@ swift test --package-path apps/macos --filter HypervibeMCPClientLiveTests
 
 ## Build the installer
 
-Build an ad-hoc-signed DMG for the current Mac architecture:
+Build an ad-hoc-signed DMG for the current Mac architecture with one command.
+You need the macOS developer tools and network access. You can leave your
+current Node version active, or build without installing Node or npm.
 
 ```sh
 ./scripts/build-macos-installer.sh
@@ -253,12 +255,13 @@ the Applications shortcut without an icon. `scripts/build-macos-dmg.sh` asks
 Finder to save that layout, so the build needs a signed-in desktop session and,
 the first time, permission for the terminal to control Finder.
 
-The artifact is written to `build/macos/`. The build takes the exact active
-Node.js release selected by the repository's `.node-version` contract, downloads
-the matching archive and published SHA-256 digest from nodejs.org, and installs
-production dependencies with that runtime. Release CI resolves the latest patch
-for that repository runtime, so the bundled runtime stays current without a
-second hidden version pin. The build then compiles the Swift executables and
+The artifact is written to `build/macos/`. The installer resolves the latest
+stable release matching `.node-version` from the [Node.js release index](https://nodejs.org/dist/index.tab).
+Set `NODE_VERSION` to an exact matching release to reproduce a specific build.
+The script verifies the archive against the published SHA-256 digest before
+using its Node and npm to install locked dependencies, build the server and
+check the packaged app. These steps run in the installer work directory,
+leaving the checkout's `node_modules` and `dist` alone. It compiles the Swift executables and
 signs the complete bundle, including the native restart helper. Developer ID
 builds give the hardened bundled Node runtime only Apple's narrow JIT
 entitlement, then require the packaged launcher to complete an MCP handshake
