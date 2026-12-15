@@ -11,6 +11,17 @@ function fixture(files: Record<string, string>) {
 }
 
 describe('GitHub checkout access warnings', () => {
+  it('prefills review for one private checkout without suggesting unsupported jobs or sending data', async () => {
+    const lines = ['on: [schedule, workflow_dispatch]', 'jobs:', '  compare:', '    runs-on: ubuntu-latest', '    steps:',
+      '      - uses: actions/checkout@v7', '        with: {repository: team/client, token: "${{ secrets.READ || github.token }}"}'];
+    const inspect = (text: string) => checkoutWarnings(fixture({ [path]: text }), 'team', 'app', [workflow]);
+    const text = lines.join('\n');
+    expect((await inspect(text))[0]).toContain('https://hypervibe.dev/app/workflow-access?source=team%2Fapp&target=team%2Fclient&workflow=verify.yaml');
+    for (const other of [text.replace('team/client', 'other/client'), text.replace('schedule', 'pull_request'),
+      text.replace('ubuntu-latest', 'self-hosted'), text.replace('steps:', 'environment: live\n    steps:')]) {
+      expect((await inspect(other))[0]).not.toContain('hypervibe.dev');
+    }
+  });
   it.each(['workflow_call', '[workflow_call]', '{workflow_call: {secrets: {CLIENT_READ: {required: true}}}}'])(
     'leaves secret mapping to the caller for on: %s', async event => {
       const reader = fixture({ [path]: [

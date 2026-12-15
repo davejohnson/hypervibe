@@ -2,7 +2,7 @@ import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
 import type { GitHubAdapter } from './github.adapter.js';
 
 type Reader = Pick<GitHubAdapter, 'getFileContent' | 'observeSecretInventory'>;
-type Checkout = { target: string; secret: string };
+type Checkout = { target: string; secret: string; canReview: boolean };
 
 // Only a direct secret reference, optionally falling back to the job's own token,
 // can be checked without evaluating the workflow or following arbitrary inputs.
@@ -16,10 +16,17 @@ function checkouts(source: string, text: string): Checkout[] {
   if (events === 'workflow_call' || (isMap(events) && events.has('workflow_call'))
     || (isSeq(events) && events.items.some((_, index) => events.get(index) === 'workflow_call'))) return [];
   const jobs = doc.get('jobs');
+  const triggers = isMap(events) ? events.items.map(item => item.key) : isSeq(events) ? events.items : [doc.get('on', true)];
+  const supported = triggers.length > 0 && triggers.every(key => isScalar(key) &&
+    (key.value === 'schedule' || key.value === 'workflow_dispatch'));
   const found: Checkout[] = [];
   if (!isMap(jobs)) return found;
   for (const job of jobs.items) {
-    const steps = isMap(job.value) && job.value.get('steps');
+    if (!isMap(job.value)) continue;
+    const steps = job.value.get('steps');
+    const runner = job.value.get('runs-on');
+    const eligible = supported && !job.value.has('environment') && typeof runner === 'string'
+      && /^(ubuntu|macos)-(latest|[0-9.]+)$/.test(runner);
     if (!isSeq(steps)) continue;
     for (const step of steps.items) {
       if (!isMap(step)) continue;
@@ -33,7 +40,8 @@ function checkouts(source: string, text: string): Checkout[] {
       if (typeof target !== 'string' || !repository.test(target) || target.toLowerCase() === source.toLowerCase()) continue;
       const match = typeof token === 'string' && checkoutToken.exec(token);
       const secret = match && (match[1] ?? match[2]);
-      if (secret && secret.toUpperCase() !== 'GITHUB_TOKEN') found.push({ target, secret });
+      const canReview = eligible && target.split('/')[0].toLowerCase() === source.split('/')[0].toLowerCase();
+      if (secret && secret.toUpperCase() !== 'GITHUB_TOKEN') found.push({ target, secret, canReview });
     }
   }
   return found;
@@ -73,7 +81,7 @@ export async function checkoutWarnings(
   if (references.length) {
     const inventory = await github.observeSecretInventory(owner, repo);
     const names = new Set(inventory.secrets.map(item => item.name.toUpperCase()));
-    for (const { file, target, secret } of references) {
+    for (const { file, target, secret, canReview } of references) {
       if (warnings.size >= 10) {
         warnings.add('Showing the first 10 checkout access warnings.');
         break;
@@ -82,9 +90,11 @@ export async function checkoutWarnings(
       if (inventory.state !== 'present') {
         warnings.add(context + 'Hypervibe could not verify ' + secret + ' in the repository secrets for ' + source + '. Check GitHub access to secret names.');
       } else if (!names.has(secret.toUpperCase())) {
+        const setup = canReview ? 'If both repositories are private, review read-only access with the Hypervibe GitHub App at '
+          + 'https://hypervibe.dev/app/workflow-access?' + new URLSearchParams({ source, target, workflow: file.slice('.github/workflows/'.length) })
+          : 'Have the owner confirm read-only access to that repository through ' + secret + ', then start a fresh run.';
         warnings.add(context + secret + ' is missing from the repository secrets for ' + source
-          + '. Check for an organization or environment secret first. If the target is private, the default GitHub token cannot read it. '
-          + 'Have the owner confirm read-only access to that repository through ' + secret + ', then rerun the workflow.');
+          + '. Check for an organization or environment secret first. If the target is private, the default GitHub token cannot read it. ' + setup);
       }
     }
   }
