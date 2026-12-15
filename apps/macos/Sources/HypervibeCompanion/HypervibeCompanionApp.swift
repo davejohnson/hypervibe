@@ -64,8 +64,19 @@ struct HypervibeCompanionApp: App {
         }
         .windowResizability(.contentSize)
 
-        WindowGroup("Cloud Accounts", id: "cloud-accounts", for: String.self) { _ in
-            CloudAccountsView(load: model.cloudAccounts)
+        WindowGroup("Cloud Accounts", id: "cloud-accounts", for: String.self) { route in
+            if let key = route.wrappedValue, key != "local" {
+                if let project = model.projects.first(where: { $0.id.uuidString == key }) {
+                    ProjectAccountsView(project: project, model: model)
+                        .id(project.id)
+                } else {
+                    ContentUnavailableView("Project unavailable", systemImage: "shippingbox",
+                        description: Text("Open Cloud Accounts from the project you want to use."))
+                        .frame(width: 500, height: 280)
+                }
+            } else {
+                CloudAccountsView(load: model.cloudAccounts)
+            }
         }
         .windowResizability(.contentSize)
 

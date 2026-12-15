@@ -83,7 +83,7 @@ struct CompanionMenuView: View {
 
             Button("Cloud Accounts…") {
                 let menuPanel = NSApplication.shared.keyWindow
-                openWindow(id: "cloud-accounts", value: "local")
+                openWindow(id: "cloud-accounts", value: model.selectedProject?.id.uuidString ?? "local")
                 menuPanel?.orderOut(nil)
             }
             .fixedSize()

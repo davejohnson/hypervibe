@@ -3760,5 +3760,31 @@
       "scope": "example/companion-refresh",
       "removed": true
     }
+  },
+  "projectLogin": {
+    "ok": true,
+    "data": {
+      "project": "companion-refresh",
+      "provider": "cloudrun",
+      "account": "pat@example.org",
+      "status": "signed_in"
+    }
+  },
+  "projectLogins": {
+    "ok": true,
+    "data": {
+      "project": "companion-refresh",
+      "projectId": "00000000-0000-4000-8000-000000000001",
+      "cloudrun": {
+        "status": "selected",
+        "account": "pat@example.org"
+      },
+      "aws": {
+        "status": "default"
+      },
+      "azure": {
+        "status": "default"
+      }
+    }
   }
 }

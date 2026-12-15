@@ -273,6 +273,30 @@ enum HypervibeResponseMapper {
         return accounts
     }
 
+    static func decodeProjectLogins(_ data: Data) throws -> ProjectLogins {
+        let envelope: ToolEnvelope<ProjectLogins> = try decodeEnvelope(data)
+        guard let logins = envelope.data, !logins.project.isEmpty, !logins.projectId.isEmpty else {
+            throw HypervibeClientError.malformedResponse("Check the project folder and refresh Cloud Accounts.")
+        }
+        return logins
+    }
+
+    static func decodeProjectLogin(_ data: Data, project: String, provider: ProjectLogins.Provider) throws -> String {
+        struct Result: Decodable {
+            let status: String
+            let project: String?
+            let provider: ProjectLogins.Provider?
+            let account: String?
+        }
+        let envelope: ToolEnvelope<Result> = try decodeEnvelope(data)
+        guard let result = envelope.data, result.status == "signed_in",
+            result.project == project, result.provider == provider,
+            let account = result.account, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw HypervibeClientError.malformedResponse("Sign-in was not confirmed for this project. Refresh and try again.")
+        }
+        return account
+    }
+
     static func decodeConnections(_ data: Data) throws -> [ConnectionSummary] {
         try decodeConnectionCatalog(data).connections
     }

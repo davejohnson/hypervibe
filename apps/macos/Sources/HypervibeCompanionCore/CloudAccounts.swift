@@ -1,5 +1,34 @@
 import Foundation
 
+/// A personal choice belongs to one registered project, independently of deployment credentials.
+public struct ProjectLogins: Decodable, Equatable, Sendable {
+    public enum Provider: String, Codable, Sendable, CaseIterable {
+        case cloudrun, aws, azure
+    }
+
+    public struct Login: Decodable, Equatable, Sendable {
+        public enum Status: String, Decodable, Sendable {
+            case `default`, selected, signedIn = "signed_in", unavailable
+        }
+        public let status: Status
+        public let account: String?
+    }
+
+    public let project: String
+    public let projectId: String
+    public let cloudrun: Login
+    public let aws: Login
+    public let azure: Login
+
+    public subscript(provider: Provider) -> Login {
+        switch provider {
+        case .cloudrun: cloudrun
+        case .aws: aws
+        case .azure: azure
+        }
+    }
+}
+
 /// The default sign-ins on this Mac, independent of any project's deployment credentials.
 public struct CloudAccounts: Decodable, Equatable, Sendable {
     public let aws: Account

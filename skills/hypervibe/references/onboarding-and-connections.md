@@ -100,7 +100,9 @@ Unknown credential-chain errors do not establish missing authentication.
 
 ## Two Google accounts on one computer
 
-When the person wants to use a different account for an app, run
+On a Mac, open the project's **Cloud Accounts** window to choose an account
+in the browser. In chat, check the project's personal accounts with
+`hv_connections view="project-logins" project="shop"`. To switch, run
 `hv_connections action="login" project="shop" provider="cloudrun"` for that
 app. The browser opens on the computer running Hypervibe. Let them choose
 their Google account. The other app can keep using its usual account.

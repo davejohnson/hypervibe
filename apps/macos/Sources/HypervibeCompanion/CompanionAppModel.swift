@@ -252,6 +252,22 @@ final class CompanionAppModel: ObservableObject {
         try await mcpClient.cloudAccounts(launcher: CompanionDistribution.launcherURL)
     }
 
+    func projectLogins(for id: UUID) async throws -> ProjectLogins {
+        let project = try connectionProject(id: id)
+        let logins = try await mcpClient.projectLogins(project: project)
+        if let name = snapshots[id]?.projectName, name != logins.project {
+            throw HypervibeClientError.malformedResponse("The project folder changed. Refresh the project before signing in.")
+        }
+        return logins
+    }
+
+    func signIn(for id: UUID, expected: ProjectLogins, provider: ProjectLogins.Provider) async throws -> String {
+        let project = try connectionProject(id: id)
+        // A browser round trip can take longer than a normal dashboard read.
+        let client = HypervibeMCPClient(clientVersion: mcpClient.clientVersion, toolTimeout: .seconds(330))
+        return try await client.signIn(project: project, expected: expected, provider: provider)
+    }
+
     func loadConnectionCatalog(projectID: UUID) async {
         guard let project = projects.first(where: { $0.id == projectID }),
             !loadingConnectionCatalogIDs.contains(projectID) else {

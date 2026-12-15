@@ -265,6 +265,33 @@ public actor HypervibeMCPClient {
         }
     }
 
+    public func projectLogins(project: CompanionProject) async throws -> ProjectLogins {
+        try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
+            try await self.readProjectLogins(client)
+        }
+    }
+
+    private func readProjectLogins(_ client: Client) async throws -> ProjectLogins {
+        let data = try await call(client: client, tool: "hv_connections",
+                                  arguments: ["view": "project-logins", "repositoryContext": .bool(true)])
+        return try HypervibeResponseMapper.decodeProjectLogins(data)
+    }
+
+    public func signIn(project: CompanionProject, expected: ProjectLogins, provider: ProjectLogins.Provider) async throws -> String {
+        try await withSession(project: project, requiredTools: ["hv_connections"], browserLogin: true) { client in
+            let current = try await self.readProjectLogins(client)
+            guard current.projectId == expected.projectId, current.project == expected.project,
+                  current[provider] == expected[provider] else {
+                throw HypervibeClientError.malformedResponse("The project or account changed. Refresh Cloud Accounts.")
+            }
+            try Task.checkCancellation()
+            let data = try await self.call(client: client, tool: "hv_connections", arguments: [
+                "project": .string(current.projectId), "provider": .string(provider.rawValue), "action": "login"
+            ])
+            return try HypervibeResponseMapper.decodeProjectLogin(data, project: current.project, provider: provider)
+        }
+    }
+
     public func connectionCatalog(project: CompanionProject) async throws -> ConnectionCatalog {
         try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
             let data = try await self.call(
@@ -584,6 +611,7 @@ public actor HypervibeMCPClient {
     private func withSession<Result: Sendable>(
         project: CompanionProject,
         requiredTools: [String],
+        browserLogin: Bool = false,
         operation: (Client) async throws -> Result
     ) async throws -> Result {
         let repositoryURL = URL(fileURLWithPath: project.repositoryPath)
@@ -601,7 +629,7 @@ public actor HypervibeMCPClient {
         return try await withSession(
             executableURL: executableURL, arguments: project.hypervibeArguments ?? [],
             directory: repositoryURL, dataDirectory: project.hypervibeDataDirectory,
-            requiredTools: requiredTools, operation: operation
+            requiredTools: requiredTools, browserLogin: browserLogin, operation: operation
         )
     }
 
@@ -611,6 +639,7 @@ public actor HypervibeMCPClient {
         directory: URL? = nil,
         dataDirectory: String? = nil,
         requiredTools: [String],
+        browserLogin: Bool = false,
         operation: (Client) async throws -> Result
     ) async throws -> Result {
         guard FileManager.default.isExecutableFile(atPath: executableURL.path) else {
@@ -624,7 +653,7 @@ public actor HypervibeMCPClient {
         process.currentDirectoryURL = directory ?? URL(fileURLWithPath: "/")
         var environment = ProcessInfo.processInfo.environment
         environment.removeValue(forKey: "HYPERVIBE_DATA_DIR")
-        if directory == nil {
+        if directory == nil || browserLogin {
             // Finder's PATH normally omits Homebrew, where Azure's default login looks for az.
             let path = environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
             environment["PATH"] = path + ":/opt/homebrew/bin:/usr/local/bin"
@@ -700,7 +729,13 @@ public actor HypervibeMCPClient {
                 throw HypervibeClientError.incompatibleTools(missing)
             }
 
-            let result = try await operation(client)
+            let result = try await withTaskCancellationHandler {
+                try await operation(client)
+            } onCancel: {
+                // A late browser callback must not save a cancelled switch. Only this
+                // sign-in's private child process owns its listener.
+                if browserLogin && process.isRunning { process.terminate() }
+            }
             await stop(client: client, process: process, input: serverInput, output: serverOutput)
             return result
         } catch {

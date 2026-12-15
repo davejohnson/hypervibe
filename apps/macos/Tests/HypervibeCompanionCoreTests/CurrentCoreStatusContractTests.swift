@@ -140,6 +140,25 @@ struct CurrentCoreStatusContractTests {
     }
 
     @Test
+    func personalLoginIsCheckedAgainstTheSelectedProjectAndCloud() throws {
+        let accounts = try HypervibeResponseMapper.decodeProjectLogins(refreshFixture("projectLogins"))
+        #expect(accounts.project == "companion-refresh")
+        #expect(accounts[.cloudrun].account == "pat@example.org")
+        #expect(accounts[.cloudrun].status == .selected)
+        #expect(accounts[.aws].status == .default)
+        #expect(accounts[.azure].status == .default)
+        let reply = try refreshFixture("projectLogin")
+        let user = try HypervibeResponseMapper.decodeProjectLogin(reply, project: accounts.project, provider: .cloudrun)
+        #expect(user == "pat@example.org")
+        #expect(throws: HypervibeClientError.self) {
+            try HypervibeResponseMapper.decodeProjectLogin(reply, project: "other", provider: .cloudrun)
+        }
+        #expect(throws: HypervibeClientError.self) {
+            try HypervibeResponseMapper.decodeProjectLogin(reply, project: accounts.project, provider: .azure)
+        }
+    }
+
+    @Test
     func cloudAccountsKeepMissingAndUnconfirmedSignInsSeparate() throws {
         let accounts = try HypervibeResponseMapper.decodeCloudAccounts(refreshFixture("cloudAccounts"))
         #expect(accounts.aws == .signedIn(user: "pat (session for Deploy)", accountID: "123456789012"))

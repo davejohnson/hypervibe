@@ -297,9 +297,26 @@ An exited or nonresponsive runtime ends the refresh with targeted guidance,
 preserves the last successful snapshot as stale, and must never leave the UI in
 an indefinite observing state.
 
+### Accounts for a project
+
+The owner can work in two chats with different Google accounts. Opening
+**Cloud Accounts** for one project opens a window keyed by its local registry
+ID. Selecting another project in the menu leaves the first window alone.
+Each window reads the checkout with `hv_connections view="project-logins"
+repositoryContext=true`. It shows the saved personal account for Google
+Cloud, AWS and Azure, or labels the Mac default when no choice exists.
+An unreadable choice stays unknown. A saved choice alone does not prove
+an active session or permission to deploy.
+
+An explicit sign-in rechecks the project and provider before asking
+Hypervibe to open the browser with `hv_connections action="login"`. The
+app waits for a matching result and refreshes the account. Cancelling
+stops the sign-in process. The app never receives a cloud token. Open
+**Deployment connections** to inspect saved credentials separately.
+
 ### Cloud accounts on this Mac
 
-Opening **Cloud Accounts** or clicking **Refresh** calls
+Opening **Mac defaults** or **Cloud Accounts** before adding a project calls
 `hv_connections view="cloud-accounts"` through the bundled server with a
 temporary data directory and no repository. The three rows show the default
 AWS, Azure and Google Cloud identities available to that process. A missing
