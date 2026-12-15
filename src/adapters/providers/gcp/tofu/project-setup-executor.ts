@@ -124,9 +124,10 @@ export interface SetupPreview {
 export interface GcpProjectSetupDependencies {
   engine: Pick<OpenTofuEngine, 'plan' | 'apply'> & Partial<Pick<OpenTofuEngine, 'inspectState' | 'recoverTaintedResource'>>;
 }
-function reviewedAllCiResources(configuration: EngineConfiguration, actions: PlanAction[]) {
+function reviewedAllCiResources(configurations: EngineConfiguration[], actions: PlanAction[]) {
   const reviewed = new Set(actions.filter(action => action.verified).map(action => action.id));
-  return Object.values(configuration.resources).every(resource => reviewed.has(resource.actionId));
+  return configurations.every(configuration =>
+    Object.values(configuration.resources).every(resource => reviewed.has(resource.actionId)));
 }
 
 export function hasGcpProjectSetup(projectId: string, gcpProjectId: string, dataDir?: string): boolean {
@@ -316,6 +317,28 @@ export function composeGcpProjectConfiguration(contributions: Record<string, Eng
     const lifecycle = project.lifecycle as { prevent_destroy?: boolean; ignore_changes?: string[] | 'all' } | undefined;
     if (lifecycle?.prevent_destroy && lifecycle.ignore_changes !== 'all') {
       lifecycle.ignore_changes = [...new Set([...(lifecycle.ignore_changes ?? []), 'billing_account'])];
+    }
+  }
+  // When secret-scope and ci-release compose together, grant actAs on per-service identities only after ci_release exists.
+  // Done during composition so saved secret-scope contributions keep their exact schema across upgrades.
+  const ciAccount = (merged.files['ci-release.tf.json'] as {
+    resource?: { google_service_account?: { ci_release?: { account_id?: unknown; project?: unknown } } };
+  } | undefined)?.resource?.google_service_account?.ci_release;
+  if (typeof ciAccount?.account_id === 'string' && typeof ciAccount.project === 'string' && merged.files['project-setup.tf.json']) {
+    const ciMember = `serviceAccount:${ciAccount.account_id}@${ciAccount.project}.iam.gserviceaccount.com`;
+    const setupDoc = merged.files['project-setup.tf.json'] as {
+      resource?: { google_service_account_iam_member?: Record<string, { member?: unknown; depends_on?: string[] }> };
+    };
+    const needsOrder = Object.values(setupDoc.resource?.google_service_account_iam_member ?? {})
+      .some(entry => entry.member === ciMember && !(entry.depends_on ?? []).includes('google_service_account.ci_release'));
+    if (needsOrder) {
+      const cloned = structuredClone(setupDoc);
+      for (const entry of Object.values(cloned.resource?.google_service_account_iam_member ?? {})) {
+        if (entry.member === ciMember && !(entry.depends_on ?? []).includes('google_service_account.ci_release')) {
+          entry.depends_on = [...new Set([...(entry.depends_on ?? []), 'google_service_account.ci_release'])].sort();
+        }
+      }
+      merged.files['project-setup.tf.json'] = cloned;
     }
   }
   composeBackupArchiveAccess(merged, backupAccessScopes(contributions));
@@ -763,9 +786,10 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         writeJson(marker, { projectId: identity.projectId, projectNumber: identity.projectNumber, scope: identity.scope, selectedAccount, intent });
       }
       writeJson(previewFile, saved);
+      const ciConfigurations = [params.contribution.configuration, ...(params.extraContributions ?? []).map(item => item.configuration)];
       // The refreshed plan must account for every CI resource before a launch can skip the approval step.
       if (ciRelease && !planned.unmanagedDeletes.length && planned.actions.every(action => action.verified && action.type === 'noop')
-        && reviewedAllCiResources(params.contribution.configuration, planned.actions)) {
+        && reviewedAllCiResources(ciConfigurations, planned.actions)) {
         writeJson(manifestFile, verifiedCiManifest(manifest, params.contribution));
         return { success: true, mode, planId: saved.planId, actions: planned.actions, ciReleaseAlreadyCurrent: true, ...report };
       }
@@ -842,7 +866,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (!bucketJob && !observeRecaptcha) fs.unlinkSync(previewFile);
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
-    if (ciRelease && reviewedAllCiResources(params.contribution.configuration, saved.planned.actions)) {
+    if (ciRelease && reviewedAllCiResources([params.contribution.configuration, ...(params.extraContributions ?? []).map(item => item.configuration)], saved.planned.actions)) {
       writeJson(manifestFile, verifiedCiManifest(saved.manifest, params.contribution));
     }
     executing = undefined;

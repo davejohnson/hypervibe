@@ -46,7 +46,7 @@ import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { applyDnsPlan } from './dns-hosting.js';
 import { gcpCiReleaseScopes } from './gcp-ci-release-scope.js';
-import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
+import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, savedSecretScopeIdentities, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { gcpRuntimeSecretScopeBlocker, needsGcpRuntime, prepareGcpEnvironmentRuntime } from './gcp-environment-runtime.js';
@@ -834,7 +834,8 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',
         access: `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
-        grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, access.runtimeServiceAccountEmail, releases, scoped),
+        grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, access.runtimeServiceAccountEmail, releases, scoped,
+          scoped ? [] : savedSecretScopeIdentities(params.project.id, context.gcpProjectId)),
           gcpProjectId: context.gcpProjectId, planId: granted.planId, htmlPath: granted.htmlPath, actions: granted.actions },
       };
       ci = { repository, trust, provider: granted.provider, releaseIdentity: granted.releaseIdentity,

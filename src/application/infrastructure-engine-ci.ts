@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { removedPushDeployNotice } from '../domain/services/workflow-deploy-notice.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
 import { productionReleaseSourceStep } from '../domain/services/production-release-source.js';
@@ -25,7 +26,41 @@ import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentit
 import { reviewCiIdentityAdoption, verifyScopedReleaseBoundary, type RecordedCiIdentity } from '../adapters/providers/gcp/gcp-ci-identity-adoption.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { getGcpProjectSetupContribution, getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { GCP_SECRET_SCOPE_CONTRIBUTION } from '../domain/services/gcp-secret-scope.js';
+import { buildSecretScopeConfiguration, readSecretScopeInput, type SecretScopeSetupInput } from '../adapters/providers/gcp/tofu/secret-scope-setup.js';
+import { observeSecretScope, readVerifiedSecretScope, recordVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
+import type { EngineConfiguration } from '../domain/ports/infrastructure-engine.port.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+
+function inspectSavedSecretScope(projectId: string, gcpProjectId: string):
+  | undefined
+  | { invalid: true }
+  | { invalid: false; input: SecretScopeSetupInput; identities: string[]; needsUpdate: boolean; verifyAfterApply: boolean } {
+  const saved = getGcpProjectSetupContribution(projectId, gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION);
+  if (!saved) return undefined;
+  const existing = readSecretScopeInput(saved);
+  if (!existing) return { invalid: true };
+  const releaseIdentity = ciReleaseIdentity(gcpProjectId);
+  const verified = readVerifiedSecretScope(projectId, gcpProjectId);
+  const verifiedMatchesSaved = Boolean(verified && isDeepStrictEqual(buildSecretScopeConfiguration(verified), saved));
+  const withoutCi: SecretScopeSetupInput = { ...existing };
+  delete withoutCi.ciReleaseServiceAccountEmail;
+  const verifiedMatchesWithoutCi = Boolean(verified && !verifiedMatchesSaved
+    && existing.ciReleaseServiceAccountEmail === releaseIdentity
+    && isDeepStrictEqual(buildSecretScopeConfiguration(verified), buildSecretScopeConfiguration(withoutCi)));
+  return {
+    invalid: false,
+    input: existing,
+    identities: existing.identities.map((identity) => identity.email),
+    needsUpdate: existing.ciReleaseServiceAccountEmail !== releaseIdentity || verifiedMatchesWithoutCi,
+    verifyAfterApply: verifiedMatchesSaved || verifiedMatchesWithoutCi,
+  };
+}
+
+export function savedSecretScopeIdentities(projectId: string, gcpProjectId: string): string[] {
+  const state = inspectSavedSecretScope(projectId, gcpProjectId);
+  return state && !state.invalid ? state.identities : [];
+}
 
 export interface CiReleaseAccessPreview {
   releaseIdentity: string;
@@ -34,7 +69,7 @@ export interface CiReleaseAccessPreview {
 }
 
 export function previewCiReleaseAccess(gcpProjectId: string, repository: string, runtimeServiceAccountEmail: string, releases: GcpCiReleaseScope[],
-  scoped?: CiReleaseAccess['scoped']): CiReleaseAccessPreview {
+  scoped?: CiReleaseAccess['scoped'], serviceIdentityEmails: string[] = []): CiReleaseAccessPreview {
   const releaseIdentity = ciReleaseIdentity(gcpProjectId, scoped ? scopedCiId(scoped.environmentId) : undefined);
   const workflows = releases.map(scope => `${repository}/.github/workflows/hypervibe-release-${scope.environmentName}.yml on ${scope.branch}, environment ${scope.environmentName} (${scope.autoDeploy ? 'push or manual' : 'manual only'}), may use ${releaseIdentity}`);
   if (scoped) {
@@ -44,6 +79,7 @@ export function previewCiReleaseAccess(gcpProjectId: string, repository: string,
       `Let that workflow publish images only to the ${environment} image repository and deploy only the ${environment} workloads.`,
     ] };
   }
+  const runtimeIdentities = [...new Set([runtimeServiceAccountEmail, ...serviceIdentityEmails])];
   return {
     releaseIdentity,
     repository,
@@ -51,7 +87,7 @@ export function previewCiReleaseAccess(gcpProjectId: string, repository: string,
       ...workflows,
       ...CI_RELEASE_PROJECT_ROLES.map((role) => `${releaseIdentity}: ${role}`),
       `${releaseIdentity} may read a scheduled job's schedule and switch it on after releasing the job`,
-      `${releaseIdentity} may deploy revisions that run as ${runtimeServiceAccountEmail}`,
+      ...runtimeIdentities.map((email) => `${releaseIdentity} may deploy revisions that run as ${email}`),
     ],
   };
 }
@@ -78,7 +114,12 @@ export function matchesAppliedCiReleaseAccess(access: CiReleaseAccess,
   const verified = getVerifiedGcpCiRelease(access.projectId, access.gcpProjectId, undefined, contributionId);
   if (!verified) return false;
   const desired = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: number }, access.scoped);
-  return verified === configurationDigest(desired);
+  if (verified !== configurationDigest(desired)) return false;
+  if (!access.scoped) {
+    const secretScope = inspectSavedSecretScope(access.projectId, access.gcpProjectId);
+    if (secretScope && (secretScope.invalid || secretScope.needsUpdate)) return false;
+  }
+  return true;
 }
 
 /** Plans or applies the exact reviewed CI identity configuration through OpenTofu. */
@@ -90,6 +131,8 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   requireBrowserApproval?: boolean;
   recordedIdentities?: RecordedCiIdentity[];
   verifyLegacyWorkflows?: () => Promise<string>;
+  /** Test seam for live limited-secret IAM verification after apply. */
+  observeSecretScope?: (token: string, input: SecretScopeSetupInput) => Promise<string[]>;
 }) {
   const response = await readGcpProject(params.adminToken, params.gcpProjectId);
   if (!response.ok) throw new Error(`Could not read the GCP project (HTTP ${response.status}).`);
@@ -102,6 +145,25 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   const contributionId = params.scoped ? scopedCiContribution(params.scoped.environmentId) : 'ci-release';
   const configuration = buildCiReleaseConfiguration({ ...params, projectId: params.gcpProjectId, projectNumber }, params.scoped);
   const previous = getGcpProjectSetupContribution(params.projectId, params.gcpProjectId, contributionId);
+  let secretScopeUpdate: { input: SecretScopeSetupInput; configuration: EngineConfiguration; verifyAfterApply: boolean } | undefined;
+  let secretScopeIdentities: string[] = [];
+  if (!params.scoped) {
+    const secretScope = inspectSavedSecretScope(params.projectId, params.gcpProjectId);
+    if (secretScope?.invalid) {
+      throw new Error('The saved service identity setup does not match what Hypervibe builds. Review the project setup before continuing.');
+    }
+    if (secretScope) {
+      secretScopeIdentities = secretScope.identities;
+      if (secretScope.needsUpdate) {
+        const updatedInput: SecretScopeSetupInput = { ...secretScope.input, ciReleaseServiceAccountEmail: ciReleaseIdentity(params.gcpProjectId) };
+        secretScopeUpdate = {
+          input: updatedInput,
+          configuration: buildSecretScopeConfiguration(updatedInput),
+          verifyAfterApply: secretScope.verifyAfterApply,
+        };
+      }
+    }
+  }
   if (params.scoped) await verifyScopedReleaseBoundary({ number: projectNumber, token: params.adminToken, repository: params.repository,
     repositoryId: params.repositoryId, environmentName: params.releases[0]!.environmentName });
   const adoption: Awaited<ReturnType<typeof reviewCiIdentityAdoption>> = params.scoped ? { existingResourceAddresses: [] } : await reviewCiIdentityAdoption({
@@ -116,15 +178,24 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   const result = await runGcpProjectSetup({
     projectId: params.projectId, projectName: params.projectName, gcpProjectId: params.gcpProjectId,
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: params.adminToken }, redact: [params.adminToken] },
-    contribution: { id: contributionId, configuration }, confirm: params.confirm, ...adoption,
+    contribution: { id: contributionId, configuration },
+    ...(secretScopeUpdate && { extraContributions: [{ id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration: secretScopeUpdate.configuration }] }),
+    confirm: params.confirm, ...adoption,
     ciReleaseAccess: [
       `GitHub repository ${params.repository} (ID ${params.repositoryId}).`,
       ...(adoption.legacy ? ['Google currently trusts workflows by repository name. Approval restricts that trust to this numeric repository ID and the listed release workflows.'] : []),
-      ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases, params.scoped).grants,
+      ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases, params.scoped, secretScopeIdentities).grants,
     ],
     ...(params.gcpSetupPlanId && { gcpSetupPlanId: params.gcpSetupPlanId, requireBrowserApproval: params.requireBrowserApproval }),
   });
   if (!result.success) throw new Error(result.error ?? 'CI infrastructure setup did not complete.');
+  if (secretScopeUpdate?.verifyAfterApply && (params.confirm || result.ciReleaseAlreadyCurrent)) {
+    const unverified = await (params.observeSecretScope ?? observeSecretScope)(params.adminToken, secretScopeUpdate.input);
+    if (unverified.length) {
+      throw new Error(`The Google Cloud access change was applied but limited-secret access could not be verified: ${unverified.join(' ')} Preview the service identity setup again.`);
+    }
+    recordVerifiedSecretScope(params.projectId, secretScopeUpdate.input);
+  }
   return { ...result, projectNumber, provider: ciWorkloadIdentityProvider(projectNumber, scope),
     releaseIdentity: ciReleaseIdentity(params.gcpProjectId, scope),
     ...(scope && { imageRepository: scope }) };
