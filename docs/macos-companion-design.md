@@ -308,6 +308,12 @@ window and says nothing about access to a specific deployment target.
 
 ### Provider connection management
 
+**Add or manage connections** opens the list first. Keep load failures and
+retry controls in view. Offer **Add Connection** when there are providers to
+choose from, and keep saved connections visible even if the provider list is
+missing. The chooser has a **Cancel** button outside the scrolling list and
+can be dismissed with Escape.
+
 The menu footer always offers **Cloud Accounts**, including before the first
 snapshot. It is also available under **Access** in **Project Details**.
 
