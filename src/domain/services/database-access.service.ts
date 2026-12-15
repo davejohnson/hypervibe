@@ -45,6 +45,7 @@ export type DatabaseAccessAcquireResult =
     error: string;
     provider?: string;
     connectionUnavailable?: boolean;
+    connectionMissing?: true;
     resourceCreated: boolean | 'unknown';
     cleanup: 'not_needed' | 'completed' | 'unknown';
     hint?: string;
@@ -496,6 +497,7 @@ export async function acquireManagedDatabaseAccess(
       error: adapterResult.error ?? `${provider} does not support operation-scoped database access.`,
       provider,
       connectionUnavailable: !adapterResult.success,
+      connectionMissing: adapterResult.connectionMissing,
       resourceCreated: false,
       cleanup: 'not_needed',
       hint: adapter?.capabilities.databaseAccessHint

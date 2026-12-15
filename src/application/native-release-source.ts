@@ -1,5 +1,6 @@
 import type { Project } from '../domain/entities/project.entity.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { releaseSource } from '../domain/services/github-release-source.js';
 import { isManualNativeDeploy, resolveGitDeploySource } from '../domain/services/deploy-source.js';
 import { requiresPublishedSource } from '../domain/spec/production-environment.js';
@@ -39,8 +40,9 @@ export async function readNativeReleaseSource(project: Project, spec: ProjectSpe
     return { ...source, commitSha: sha };
   }
   const resolved = getGitHubAdapter(source.repo);
-  if ('error' in resolved) throw new HvError('MISSING_CONNECTION', 'Open the project checkout or connect GitHub read access to verify the published release branch.',
-    { hint: resolved.error, next: ['hv_connections'] });
+  if ('error' in resolved) throw new HvError('MISSING_CONNECTION', resolved.connectionMissing
+    ? 'Open the project checkout or connect GitHub read access to verify the published release branch.' : resolved.error,
+    connectionFailureOptions(resolved, 'github', { project: project.name, scope: source.repo }));
   const [owner, repo] = source.repo.split('/');
   const github = resolved.adapter;
   const repository = await github.getRepository(owner, repo);

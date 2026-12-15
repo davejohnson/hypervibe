@@ -847,7 +847,7 @@ export function connectionSetupDetails(
   const keyUrl = githubKey ? roles[0]?.creationUrl : undefined;
   const recommendedSetupUrl = onlyPackage ? keyUrl : guidance.setupUrl ?? guidance.setupUrls?.[0]?.url;
   const notes = onlyPackage ? [`${roles[0]!.description}.`]
-    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, open the local page that takes it: ${credentialExample(guidance, { ...options, scope: undefined, requiredCredentialKeys: ['packageReadToken'] })}`] : [])];
+    : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, run this command so the person can enter it privately. ${credentialExample(guidance, { ...options, scope: undefined, requiredCredentialKeys: ['packageReadToken'] })}`] : [])];
 
   return {
     provider,
@@ -885,7 +885,21 @@ export function savedGitHubKeyTooNarrowHint(missingScopes: string[], task: strin
   ].join(' ');
 }
 
-/** Shared application-boundary payload for one unavailable provider connection. */
+export function connectionVerificationMessage(connection: { provider: string; status: string; scope: string | null }) {
+  const scope = connection.scope ? ` scope=${JSON.stringify(connection.scope)}` : '';
+  return `The saved ${connection.provider} connection is ${connection.status}. Check it with hv_connections provider="${connection.provider}" action="verify"${scope}.`;
+}
+
+/** Only confirmed absence calls for setup. See docs/connection-form-links.md#agent-handoff-contract. */
+export function connectionFailureOptions(
+  failure: { connectionMissing?: boolean },
+  provider: string,
+  options: ConnectionGuidanceContext = {}
+): Partial<ReturnType<typeof connectionSetupOptions>> {
+  return failure.connectionMissing ? connectionSetupOptions(provider, options) : { next: ['hv_connections'] };
+}
+
+/** Shared application-boundary payload for one missing provider connection. */
 export function connectionSetupOptions(
   provider: string,
   options: ConnectionGuidanceContext = {}

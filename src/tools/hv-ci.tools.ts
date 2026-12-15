@@ -15,7 +15,9 @@ import {
   type ManagedCiAppliedContractMismatch,
 } from '../domain/services/ci-deploy.service.js';
 import {
+  connectionFailureOptions,
   connectionSetupOptions,
+  connectionVerificationMessage,
 } from '../domain/services/connection-guidance.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
@@ -80,7 +82,7 @@ async function canonicalCiContextOrNull(
   if (!devOpsProviderRegistry.compatible(spec.devops.code.provider, spec.devops.ci.provider)) {
     throw new HvError('UNSUPPORTED', `${spec.devops.ci.provider} is not compatible with ${spec.devops.code.provider}.`);
   }
-  const codeConnection = ctx.repos.connections.findBestVerifiedMatch(
+  const codeConnection = ctx.repos.connections.findPreferredMatch(
     codeRegistration.connectionProvider,
     spec.devops.code.scope
   );
@@ -92,6 +94,7 @@ async function canonicalCiContextOrNull(
       }),
     });
   }
+  if (codeConnection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(codeConnection));
   const codeCredentials = getSecretStore().decryptObject<unknown>(codeConnection.credentialsEncrypted);
   const code = codeRegistration.create(codeCredentials, ctx.repos.connections.onCredentialRejected(codeConnection));
   const observed = await code.observeRepository(spec.devops.code.scope);
@@ -107,7 +110,7 @@ async function canonicalCiContextOrNull(
   if (!selectedRemote || !cloneIdentities.includes(selectedRemote)) {
     throw new HvError('VALIDATION', 'The selected project remote does not match the provider-observed repository identity.');
   }
-  const ciConnection = ctx.repos.connections.findBestVerifiedMatch(
+  const ciConnection = ctx.repos.connections.findPreferredMatch(
     ciRegistration.connectionProvider,
     spec.devops.code.scope
   );
@@ -119,6 +122,7 @@ async function canonicalCiContextOrNull(
       }),
     });
   }
+  if (ciConnection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(ciConnection));
   const ciCredentials = getSecretStore().decryptObject<unknown>(ciConnection.credentialsEncrypted);
   return {
     repository: observed.value,
@@ -165,9 +169,7 @@ function resolveRepoOrThrow(project: Project, repoOverride: string | undefined) 
 function githubAdapterOrThrow({ project, owner, repo }: RepoRef): ConnectedGitHubAdapter {
   const result = getGitHubAdapter(`${owner}/${repo}`);
   if ('error' in result) {
-    throw new HvError('MISSING_CONNECTION', result.error, {
-      ...connectionSetupOptions('github', { project, scope: `${owner}/${repo}` }),
-    });
+    throw new HvError('MISSING_CONNECTION', result.error, connectionFailureOptions(result, 'github', { project, scope: `${owner}/${repo}` }));
   }
   return result.adapter;
 }
@@ -444,9 +446,8 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             } else if (section === 'activity') {
               if (canonical.ciProvider !== 'github') throw new HvError('UNSUPPORTED', 'Activity requires GitHub Actions.');
               const { path } = canonical.repository;
-              const result = getGitHubAdapter(path);
-              if ('error' in result) throw new HvError('MISSING_CONNECTION', result.error);
-              data.activity = await projectActivity(result.adapter, path, spec);
+              const adapter = githubAdapterOrThrow(resolveRepoOrThrow(project, path));
+              data.activity = await projectActivity(adapter, path, spec);
             } else if (section === 'usage') {
               data.usage = canonical.ciProvider === 'github' ? await actionsUsage(canonical.repository.path)
                 : { state: 'unknown', reason: 'Usage is reported for GitHub Actions only.' };

@@ -138,13 +138,15 @@ export class ConnectionRepository {
    * stale scoped row does not shadow a usable global or wildcard connection.
    */
   findBestVerifiedMatch(provider: string, scopeHint?: string | null): Connection | null {
-    const exactOrBest = this.findBestMatch(provider, scopeHint);
-    if (exactOrBest?.status === 'verified') {
-      return exactOrBest;
-    }
+    const match = this.findPreferredMatch(provider, scopeHint);
+    return match?.status === 'verified' ? match : null;
+  }
 
-    if (!scopeHint) {
-      return null;
+  /** Prefer usable access, retaining a matching unverified row only for verification guidance. */
+  findPreferredMatch(provider: string, scopeHint?: string | null): Connection | null {
+    const exactOrBest = this.findBestMatch(provider, scopeHint);
+    if (exactOrBest?.status === 'verified' || !scopeHint) {
+      return exactOrBest;
     }
 
     const candidates = this.findAllByProvider(provider)
@@ -153,7 +155,7 @@ export class ConnectionRepository {
       .filter((entry): entry is { connection: Connection; rank: number } => entry.rank !== null)
       .sort((a, b) => a.rank - b.rank);
 
-    return candidates[0]?.connection ?? null;
+    return candidates[0]?.connection ?? exactOrBest;
   }
 
   /**

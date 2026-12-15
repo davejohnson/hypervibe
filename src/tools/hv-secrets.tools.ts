@@ -12,7 +12,7 @@ import {
   SECRET_MANAGER_PROVIDERS,
 } from '../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { boundHostingServices, readHostingEnvVars } from '../domain/services/hosting-env.service.js';
 import { environmentName } from '../domain/spec/environment-names.js';
@@ -30,11 +30,12 @@ async function managerAdapter(
   project?: string
 ) {
   const connection = ctx.repos.connections.findByProvider(provider);
-  if (!connection || connection.status !== 'verified') {
+  if (!connection) {
     throw new HvError('MISSING_CONNECTION', `No verified connection for ${provider}.`, {
       ...connectionSetupOptions(provider, { project }),
     });
   }
+  if (connection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(connection));
   const credentials = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
   const adapter = secretManagerRegistry.createAdapter(provider, credentials);
   await adapter.connect(credentials);
@@ -237,9 +238,8 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         if (result.connectionUnavailable) {
           const scope = getProjectScopeHints(project)
             .find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
-          return commandError('MISSING_CONNECTION', message(result.error), {
-            ...connectionSetupOptions(result.provider, { project: project.name, scope }),
-          });
+          return commandError('MISSING_CONNECTION', message(result.error),
+            connectionFailureOptions(result, result.provider, { project: project.name, scope }));
         }
         return commandError('PROVIDER_ERROR', message(result.error));
       }
@@ -289,12 +289,8 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         const { owner, repo: repoName } = githubRepoForProject(project, repo);
         const gh = getGitHubAdapter(`${owner}/${repoName}`);
         if ('error' in gh) {
-          return commandError('MISSING_CONNECTION', gh.error, {
-            ...connectionSetupOptions('github', {
-              project: project?.name,
-              scope: `${owner}/${repoName}`,
-            }),
-          });
+          return commandError('MISSING_CONNECTION', gh.error,
+            connectionFailureOptions(gh, 'github', { project: project?.name, scope: `${owner}/${repoName}` }));
         }
         const secrets = await gh.adapter.listSecrets(owner, repoName);
         sections.github = {

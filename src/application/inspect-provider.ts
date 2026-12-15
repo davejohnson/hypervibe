@@ -7,7 +7,7 @@ import {
   type ProviderInspectionSelector,
   type ProviderInspectionSelectorContract,
 } from '../domain/registry/provider.registry.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import type { Component } from '../domain/entities/component.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
@@ -638,9 +638,8 @@ export async function inspectProvider(
     { environment, requestedScope: input.scope, requestedRegion: input.region }
   );
   if (!resolved.success || !resolved.adapter) {
-    throw new HvError('MISSING_CONNECTION', resolved.error ?? `No ${providerName} connection configured.`, {
-      ...connectionSetupOptions(providerName, { project: project?.name, scope: requestedScope }),
-    });
+    throw new HvError('MISSING_CONNECTION', resolved.error ?? `No ${providerName} connection configured.`,
+      connectionFailureOptions(resolved, providerName, { project: project?.name, scope: requestedScope }));
   }
 
   const adapter = resolved.adapter as unknown as Record<string, unknown>;

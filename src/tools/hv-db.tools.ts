@@ -23,7 +23,7 @@ import {
 } from '../domain/services/database-access.service.js';
 import type { CommandContext } from '../application/context.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions, connectionSetupOptions } from '../domain/services/connection-guidance.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall } from '../application/results.js';
@@ -127,7 +127,7 @@ async function resolveTemporaryExternalTarget(
     const scope = getProjectScopeHints(project)
       .find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
     const setup = missingConnection
-      ? connectionSetupOptions(result.provider!, { project: project.name, scope })
+      ? connectionFailureOptions(result, result.provider!, { project: project.name, scope })
       : undefined;
     throw new HvError(code, result.error, {
       details: {

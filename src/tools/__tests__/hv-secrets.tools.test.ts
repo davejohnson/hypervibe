@@ -231,6 +231,13 @@ describe('secret reads', () => {
     const automatic = await client.call('hv_secrets', { project: project.name, env: 'staging' });
     expect(automatic.error.message).toMatch(/selected web in staging automatically/i);
     expect(automatic.error.details.connectionSetup).toEqual(result.error.details.connectionSetup);
+    new ConnectionRepository().create({ provider: 'railway', scope: 'davejohnson/hosting-setup-app',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'fixture' }) });
+    const pending = await client.call('hv_secrets', { project: project.name, env: 'staging' });
+    expect(pending.error.code).toBe('MISSING_CONNECTION');
+    expect(pending.error.message).toContain('action="verify"');
+    expect(pending.error.details?.connectionSetup).toBeUndefined();
+    expect(JSON.stringify(pending)).not.toContain('railway.com/account/tokens');
     await client.close();
   });
 

@@ -3,7 +3,7 @@ import { ConnectionRepository } from '../../adapters/db/repositories/connection.
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { AppStoreConnectAdapter } from '../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
 import type { AppStoreBetaGroup, AppStoreConnectBuild, AppStoreConnectCredentials } from '../../adapters/providers/appstoreconnect/appstoreconnect.adapter.js';
-import { formatConnectionGuidance } from './connection-guidance.js';
+import { connectionVerificationMessage, formatConnectionGuidance } from './connection-guidance.js';
 
 const connectionRepo = new ConnectionRepository();
 
@@ -19,13 +19,15 @@ export type BetaTesterInput = z.infer<typeof betaTesterInputSchema>;
  * Get an App Store Connect adapter, using scoped connection if available.
  * @param scopeHint - Optional scope hint (e.g., app bundle ID) for finding scoped tokens
  */
-export function getAppStoreConnectAdapter(scopeHint?: string): { adapter: AppStoreConnectAdapter } | { error: string } {
-  const connection = connectionRepo.findBestVerifiedMatch('appstoreconnect', scopeHint);
+export function getAppStoreConnectAdapter(scopeHint?: string): { adapter: AppStoreConnectAdapter } | { error: string; connectionMissing?: true } {
+  const connection = connectionRepo.findPreferredMatch('appstoreconnect', scopeHint);
   if (!connection) {
     return {
+      connectionMissing: true,
       error: `No verified App Store Connect connection found. ${formatConnectionGuidance('appstoreconnect', { scope: scopeHint })}`,
     };
   }
+  if (connection.status !== 'verified') return { error: connectionVerificationMessage(connection) };
 
   const secretStore = getSecretStore();
   const credentials = secretStore.decryptObject<AppStoreConnectCredentials>(connection.credentialsEncrypted);

@@ -29,7 +29,7 @@ import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions, connectionSetupOptions } from '../domain/services/connection-guidance.js';
 import { getProjectScopeHints } from '../domain/services/project-scope.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
@@ -73,9 +73,8 @@ async function readProviderLogs<T>(
     if (error instanceof ProviderLogsConnectionError) {
       const scopeHints = getProjectScopeHints(project);
       const scope = scopeHints.find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
-      throw new HvError('MISSING_CONNECTION', error.message, {
-        ...connectionSetupOptions(provider, { project: project.name, scope }),
-      });
+      throw new HvError('MISSING_CONNECTION', error.message,
+        connectionFailureOptions(error, provider, { project: project.name, scope }));
     }
     if (error instanceof ProviderLogsReadError) {
       throw new HvError('PROVIDER_ERROR', error.message, {
@@ -173,7 +172,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           throw new HvError(result.code, result.error, {
             ...(result.code === 'MISSING_CONNECTION'
               ? {
-                ...connectionSetupOptions('stripe', {
+                ...connectionFailureOptions(result, 'stripe', {
                   project: project.name,
                   scope: stripeEnvironment,
                 }),

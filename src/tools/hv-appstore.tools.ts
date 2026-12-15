@@ -6,7 +6,7 @@ import {
   getAppStoreConnectAdapter,
   summarizeBuild,
 } from '../domain/services/appstore-ops.service.js';
-import { connectionSetupOptions, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { CREDENTIAL_PAGES } from '../domain/services/connection-roles.js';
 import { projectField } from './schemas.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
@@ -27,8 +27,8 @@ function adapterOrThrow(scopeHint?: string, project?: string): ConnectedAppStore
   const result = getAppStoreConnectAdapter(scopeHint);
   if ('error' in result) {
     throw new HvError('MISSING_CONNECTION', result.error, {
-      ...connectionSetupOptions('appstoreconnect', { project, scope: scopeHint }),
-      hint: SETUP_HINT,
+      ...connectionFailureOptions(result, 'appstoreconnect', { project, scope: scopeHint }),
+      ...(result.connectionMissing && { hint: SETUP_HINT }),
     });
   }
   return result.adapter;
