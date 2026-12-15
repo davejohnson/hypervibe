@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { z } from 'zod';
 import { ensureGcpRuntimeObserver, gcpObserverNeedsRevocation, planGcpRuntimeObserver } from '../gcp-runtime-observer.js';
@@ -182,7 +183,10 @@ it('keeps the original chart and only batches web errors when delivering inciden
       google_monitoring_notification_channel: z.record(z.string(), z.unknown()).optional(),
       google_monitoring_alert_policy: z.record(z.string(), z.object({
         display_name: z.string(), notification_channels: z.array(z.string()).optional(), alert_strategy: z.unknown().optional(),
-        conditions: z.array(z.object({ condition_threshold: z.array(z.object({ threshold_value: z.number() }).passthrough()) })),
+        conditions: z.array(z.object({
+          condition_threshold: z.array(z.object({ threshold_value: z.number() }).passthrough()).optional(),
+          condition_matched_log: z.array(z.object({ filter: z.string() })).optional(),
+        })),
       })),
     }) }).parse(file?.[1]).resource;
   };
@@ -194,19 +198,40 @@ it('keeps the original chart and only batches web errors when delivering inciden
   const channels = Object.keys(enabled.google_monitoring_notification_channel ?? {});
   expect(channels).toHaveLength(1);
   const policies = Object.entries(enabled.google_monitoring_alert_policy);
-  expect(policies).toHaveLength(5);
+  expect(policies.filter(([, policy]) => policy.conditions[0]?.condition_threshold)).toHaveLength(5);
+  expect(policies.filter(([, policy]) => policy.conditions[0]?.condition_matched_log)).toHaveLength(1);
   expect(policies.filter(([, policy]) => policy.display_name.endsWith('HTTP 5xx response'))).toHaveLength(2);
   for (const [id, policy] of policies) {
     expect(legacy.google_monitoring_alert_policy[id]?.notification_channels).toBeUndefined();
     expect(policy.notification_channels).toEqual(['${google_monitoring_notification_channel.' + channels[0] + '.id}']);
+    const log = policy.conditions[0]?.condition_matched_log;
+    if (log) {
+      expect(policy.display_name).toContain('renderer');
+      expect(log).toHaveLength(1);
+      expect(log[0]?.filter).toBe('resource.type = "cloud_run_worker_pool" AND resource.labels.project_id = "hv-test-project" AND resource.labels.location = "us-central1" AND resource.labels.worker_pool_name = "render-1" AND log_id("run.googleapis.com/varlog/system") AND "Out-of-memory event detected in container"');
+      expect(policy.alert_strategy).toEqual([{ notification_rate_limit: [{ period: '300s' }], notification_prompts: ['OPENED'] }]);
+      continue;
+    }
     expect(policy.alert_strategy).toEqual([{ notification_prompts: ['OPENED', 'CLOSED'] }]);
     if (policy.display_name.endsWith('HTTP 5xx response')) {
-      expect(legacy.google_monitoring_alert_policy[id]?.conditions[0]?.condition_threshold[0]?.threshold_value).toBe(0);
-      expect(policy.conditions[0]?.condition_threshold[0]).toMatchObject({ threshold_value: 2, comparison: 'COMPARISON_GT',
+      expect(legacy.google_monitoring_alert_policy[id]?.conditions[0]?.condition_threshold?.[0]?.threshold_value).toBe(0);
+      expect(policy.conditions[0]?.condition_threshold?.[0]).toMatchObject({ threshold_value: 2, comparison: 'COMPARISON_GT',
         filter: expect.stringContaining('response_code_class = "5xx"'), duration: '0s',
         aggregations: [{ alignment_period: '300s', per_series_aligner: 'ALIGN_SUM', cross_series_reducer: 'REDUCE_SUM' }] });
     } else expect(policy.conditions).toEqual(legacy.google_monitoring_alert_policy[id]?.conditions);
   }
+  env.alarmEmail = ['team@example.org', 'owner@example.org'];
+  const team = await graph();
+  const addresses = Object.keys(team.google_monitoring_notification_channel ?? {});
+  expect(addresses).toHaveLength(2);
+  expect(addresses).toContain(channels[0]);
+  for (const [id, policy] of policies) {
+    expect(team.google_monitoring_alert_policy[id]).toEqual({
+      ...policy, notification_channels: addresses.map(key => '${google_monitoring_notification_channel.' + key + '.id}'),
+    });
+  }
+  env.alarmEmail.reverse();
+  expect(await graph()).toEqual(team);
 });
 
 it('adds reviewed email to an existing dashboard, rotates it and removes only the owned channel', async () => {
@@ -242,6 +267,16 @@ it('adds reviewed email to an existing dashboard, rotates it and removes only th
   } });
   await approve();
   await expect(planGcpRuntimeObserver(context, params)).resolves.toBeUndefined();
+  env.alarmEmail = ['ops@example.org', 'oncall@example.org'];
+  expect(await planGcpRuntimeObserver(context, params)).toMatchObject({
+    requiresConfirm: true, reason: expect.stringContaining('ops@example.org, oncall@example.org'),
+  });
+  expect(input().allowDestroyAddresses).toEqual([]);
+  await approve();
+  const teamChannels = Object.keys(input().contribution.configuration.resources)
+    .filter(key => key.startsWith('google_monitoring_notification_channel.'));
+  expect(teamChannels).toContain(address);
+  expect(teamChannels).toHaveLength(2);
   env.alarmEmail = 'oncall@example.org';
   await approve();
   const replacement = channel();
@@ -260,6 +295,32 @@ it('adds reviewed email to an existing dashboard, rotates it and removes only th
   expect(() => retainObserverRemovals(structuredClone(original), { files: {}, resources: {
     [foreign]: { kind: 'service', actionId: 'other', name: 'other app' },
   } }, key)).toThrow(/unrecognized/);
+});
+
+it('upgrades a 0.1.53 worker dashboard with only the reviewed memory alert', async () => {
+  const selected = spec();
+  const env = selected.environments.dev;
+  if (!env) throw new Error('Missing test environment');
+  env.services = { api: { ...env.services.api, workloadKind: 'worker' } };
+  env.alarmEmail = 'ops@example.org';
+  scope.services = { api: { workerPoolName: 'render-1' } };
+  const original: EngineConfiguration = JSON.parse(readFileSync(
+    new URL('./fixtures/gcp-worker-alarms-0.1.53.json', import.meta.url), 'utf8'));
+  previous = structuredClone(original);
+  const params = { project, spec: selected, environmentName: 'dev' };
+  expect(await planGcpRuntimeObserver(context, params)).toMatchObject({
+    requiresConfirm: true, reason: expect.stringContaining('out-of-memory'),
+  });
+  const review = setup.mock.lastCall?.[0];
+  expect(review?.confirm).toBe(false);
+  expect(review?.allowDestroyAddresses).toEqual([]);
+  expect(review?.contribution.configuration).toMatchObject(original);
+  const added = Object.entries(review?.contribution.configuration.resources ?? {})
+    .filter(([id]) => !Object.hasOwn(original.resources, id));
+  expect(added).toMatchObject([[expect.stringMatching(/^google_monitoring_alert_policy\./),
+    { requiresConfirm: true, billable: true, name: expect.stringContaining('out of memory') }]]);
+  await ensureGcpRuntimeObserver(context, { ...params, approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' });
+  await expect(planGcpRuntimeObserver(context, params)).resolves.toBeUndefined();
 });
 
 it('updates alert filters when a deployed workload changes kind', async () => {

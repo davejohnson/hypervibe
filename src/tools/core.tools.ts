@@ -353,7 +353,7 @@ function projectWithSpecGitRemoteUrl(project: Project, spec: ProjectSpec): Proje
 
 function repositoryPlanHint(spec: ProjectSpec, offerEmail: boolean): string | undefined {
   const hints: string[] = [];
-  if (offerEmail) hints.push('Offer incident email without blocking launch. Never infer the recipient. With consent, use hv_spec to set alarms to true and alarmEmail to the chosen address in each selected environment. To decline, set only alarmEmail to false. Preview changes with hv_plan.');
+  if (offerEmail) hints.push('Offer incident email without blocking launch. Never infer recipients. With consent, use hv_spec to set alarms to true and alarmEmail to one address or a list of 2–16 distinct addresses in each selected environment. To decline, set only alarmEmail to false. Preview changes with hv_plan.');
   if (githubCanonicalEnvironment(spec) && Object.values(spec.environments).some(isEngineManaged)) {
     hints.push('Review GitHub files and settings with hv_plan scope="repository". Use hv_plan without a scope to review cloud infrastructure.');
   }
