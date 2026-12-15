@@ -282,7 +282,19 @@ Add an IANA timezone such as `America/Vancouver`; omitted timezones default to
 ## Operational controls
 
 - `hv_ci_status` lists workflows, runs, jobs, and bounded log tails through the
-  recorded GitHub connection.
+  recorded GitHub connection. Listing workflows or definitions also checks up
+  to 30 active GitHub workflow files on the default branch. For an
+  `actions/checkout` step naming another repository and a secret, Hypervibe
+  warns when that name is missing from the source repository's Actions secrets
+  or GitHub cannot verify the list. It reads no secret values and makes no
+  requests to the target repository.
+  Check for an organization or environment secret before changing access.
+  A private target needs its own read access because the
+  [default job token](https://docs.github.com/en/actions/concepts/security/github_token)
+  is scoped to the source repository. A successful checkout confirms access.
+  The check skips reusable workflows, computed targets, SSH keys, custom
+  servers and token expressions other than a direct secret reference with an
+  optional fallback to the default token.
 - `hv_ci_trigger` performs an explicit manual workflow dispatch.
 - CI workflows, collaboration rules, security settings, and iOS release
   workflows are declared in the project spec and reconciled with

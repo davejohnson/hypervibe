@@ -167,8 +167,72 @@ describe('hv_ci_status', () => {
     await t.close();
   });
 
+  it.each(['legacy', 'canonical'])('warns about a missing cross-repository checkout secret in %s CI status and clears it on the next read', async mode => {
+    const project = seedProject();
+    if (mode === 'canonical') {
+      new SpecStore().replace(project, {
+        version: 1, project: project.name,
+        devops: {
+          code: { provider: 'github', scope: 'davejohnson/billforge', repository: {
+            state: 'present', management: 'external', visibility: 'private', defaultBranch: 'main',
+          } },
+          ci: { provider: 'github-actions', runner: { mode: 'provider-hosted' } },
+          canonicalEnvironment: 'production',
+        },
+        environments: { production: { hosting: { provider: 'railway' }, services: { web: {} } } },
+      });
+    }
+    const file = '.github/workflows/contracts.yml';
+    const workflow = [
+      'on: { schedule: [{ cron: "17 13 * * *" }] }',
+      'jobs:', '  compare:', '    runs-on: ubuntu-latest', '    steps:',
+      '      - uses: actions/checkout@v6',
+      '      - uses: actions/checkout@v6', '        with:',
+      '          repository: example/client', '          token: ${{ secrets.CLIENT_READ || github.token }}',
+    ].join('\n');
+    const requests: string[] = [];
+    let workflows: { path: unknown }[] = [{ path: file }];
+    let inventory = Response.json({ total_count: 0, secrets: [] });
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      requests.push(init?.method + ' ' + url.pathname);
+      if (url.pathname === '/repos/davejohnson/billforge') return Response.json({ id: 123, full_name: 'davejohnson/billforge', default_branch: 'main' });
+      if (url.pathname.endsWith('/actions/workflows')) return Response.json({
+        total_count: 1, workflows: workflows.map(item => ({ id: 7, name: 'Contracts', path: item.path, state: 'active' })),
+      });
+      if (url.pathname.endsWith('/contents/' + file)) return Response.json({ sha: 'a'.repeat(40), content: Buffer.from(workflow).toString('base64') });
+      if (url.pathname.endsWith('/actions/secrets')) return inventory.clone();
+      return Response.json({}, { status: 404 });
+    });
+    const t = await makeClient();
+    try {
+      const status = () => t.call('hv_ci_status', { project: project.name });
+      const result = await status();
+      expect(result.ok).toBe(true);
+      expect(result.warnings).toEqual([expect.stringMatching(/contracts\.yml.*example\/client.*CLIENT_READ.*repository secrets.*read-only/i)]);
+      inventory = Response.json({ message: 'private-provider-error' }, { status: 403 });
+      const unknown = await status();
+      expect(unknown.warnings).toEqual([expect.stringMatching(/could not verify.*CLIENT_READ/i)]);
+      expect(JSON.stringify(unknown)).not.toContain('private-provider-error');
+      const date = '2026-01-01T00:00:00Z';
+      inventory = Response.json({ total_count: 1, secrets: [{ name: 'client_read', created_at: date, updated_at: date }] });
+      expect((await status()).warnings).toBeUndefined();
+      expect(requests.every(request => request.startsWith('GET /repos/davejohnson/billforge'))).toBe(true);
+      expect(requests.filter(request => request.endsWith('/actions/secrets'))).toHaveLength(3);
+      workflows = [];
+      expect((await status()).warnings).toEqual([expect.stringMatching(/incomplete/i)]);
+      workflows = [{ path: 123 }];
+      const partial = await status();
+      expect(partial.data[mode === 'canonical' ? 'definitions' : 'workflows']).toMatchObject([{ name: 'Contracts' }]);
+      expect(partial.warnings).toEqual([expect.stringMatching(/paths could not be checked/)]);
+    } finally {
+      await t.close();
+    }
+  });
+
   it('returns the requested sections', async () => {
     seedProject();
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue('jobs: {}');
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflows').mockResolvedValue({
       total_count: 1,
       workflows: [{ id: 7, name: 'Tests', path: '.github/workflows/test.yml', state: 'active', created_at: '2026-01-01' } as any],
@@ -325,6 +389,7 @@ describe('hv_ci_status', () => {
 
   it('uses a verified fallback GitHub connection when an exact scoped connection is unverified', async () => {
     seedProject();
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockResolvedValue('jobs: {}');
     const connectionRepo = new ConnectionRepository();
     connectionRepo.create({
       provider: 'github',
