@@ -1,13 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
-import { mkdtempSync, rmSync } from 'fs';
-import { tmpdir } from 'os';
-import path from 'path';
+import { connectToolClient, setupToolDatabase } from './tool-client.js';
+import { expectActionableConnectionSetup } from './tool-result.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import '../../adapters/providers/railway/railway.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -21,25 +16,15 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentDeploymentContractHash } from '../../domain/services/deployment-contract.service.js';
 import * as credentialActivation from '../../adapters/providers/github/github-credential-activation.js';
 
-let tempDir: string;
-
+beforeEach(setupToolDatabase);
 beforeEach(() => {
-  SqliteAdapter.resetInstance();
-  tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-hv-ci-'));
-  SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
-
-  const github = new ConnectionRepository().create({
-    provider: 'github',
+  new ConnectionRepository().upsertVerifiedBatch([{
+    provider: 'github', scope: null,
     credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'gh-token' }),
-  });
-  new ConnectionRepository().updateStatus(github.id, 'verified');
+  }]);
 });
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  SqliteAdapter.resetInstance();
-  rmSync(tempDir, { recursive: true, force: true });
-});
+afterEach(() => { vi.restoreAllMocks(); });
 
 function seedProject(policies?: Record<string, unknown>) {
   return new ProjectRepository().create({
@@ -53,22 +38,15 @@ function seedProject(policies?: Record<string, unknown>) {
 async function makeClient() {
   const server = new McpServer({ name: 'hv-ci-test', version: '1.0.0' });
   registerHvCiTools(createMcpCommandRegistrar(server), createToolContext());
-  const client = new Client({ name: 'hv-ci-test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return {
-    async call(name: string, args: Record<string, unknown> = {}) {
-      const result = await client.callTool({ name, arguments: args });
-      return parseToolEnvelope(result) as Record<string, any>;
-    },
-    async close() {
-      await client.close();
-      await server.close();
-    },
-  };
+  return connectToolClient(server, 'hv-ci-test-client');
 }
 
 describe('hv_ci_status', () => {
+  const failedDeployJob = {
+    id: 99, run_id: 123, name: 'deploy', status: 'completed', conclusion: 'failure',
+    started_at: '2026-06-26T20:16:30Z', completed_at: '2026-06-26T20:17:00Z',
+    html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99', steps: [],
+  };
   const run = { id: 42, path: '.github/workflows/live.yml', status: 'in_progress', conclusion: null, head_sha: 'abc',
     head_branch: 'main', event: 'workflow_dispatch', run_attempt: 2,
     repository: { full_name: 'davejohnson/billforge' }, head_repository: { full_name: 'davejohnson/billforge' } };
@@ -373,17 +351,7 @@ describe('hv_ci_status', () => {
     seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
-      jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-06-26T20:16:30Z',
-        completed_at: '2026-06-26T20:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-        steps: [],
-      }],
+      jobs: [failedDeployJob],
     });
     const getLogs = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs');
     const t = await makeClient();
@@ -440,14 +408,9 @@ describe('hv_ci_status', () => {
     const listJobs = vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
       jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
+        ...failedDeployJob,
         started_at: '2026-06-26T20:16:10Z',
         completed_at: '2026-06-26T20:17:10Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
         steps: [{
           number: 4,
           name: 'Deploy image',
@@ -500,17 +463,7 @@ describe('hv_ci_status', () => {
           html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/98',
           steps: [],
         },
-        {
-          id: 99,
-          run_id: 123,
-          name: 'deploy',
-          status: 'completed',
-          conclusion: 'failure',
-          started_at: '2026-06-26T20:16:30Z',
-          completed_at: '2026-06-26T20:17:00Z',
-          html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-          steps: [],
-        },
+        failedDeployJob,
       ],
     });
     const logs = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue('line one\nline two\nline three');
@@ -538,17 +491,7 @@ describe('hv_ci_status', () => {
     const project = seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
-      jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-06-26T20:16:30Z',
-        completed_at: '2026-06-26T20:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-        steps: [],
-      }],
+      jobs: [failedDeployJob],
     });
     vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
       'Run docker buildx imagetools inspect "ghcr.io/***/apreskeys.com:dde84d02" >/dev/null',
@@ -557,16 +500,18 @@ describe('hv_ci_status', () => {
     ].join('\n'));
     const t = await makeClient();
 
-    // A log line alone must not make the agent ask for a key the project cannot use.
-    const unconfigured = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
-    expect(unconfigured.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
-    expect(JSON.stringify(unconfigured)).not.toMatch(/settings\/tokens|packageReadToken/);
+    const logs = (repo?: string) => t.call('hv_ci_status', { project: project.name, include: ['logs'], runId: 123, repo });
+    const expectNoKey = (result: Awaited<ReturnType<typeof logs>>) => {
+      expect(result.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
+      expect(JSON.stringify(result)).not.toMatch(/settings\/tokens|packageReadToken/);
+    };
+    expectNoKey(await logs());
     new SpecStore().replace(project, {
       version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
       environments: { site: { hosting: { provider: 'railway' }, services: { web: {} },
         deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
     });
-    const res = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
+    const res = await logs();
 
     expect(res.ok).toBe(true);
     expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
@@ -582,12 +527,10 @@ describe('hv_ci_status', () => {
     expect(link.searchParams.get('scopes')).toBe('read:packages');
     expect(link.searchParams.get('description')).toBe('billforge: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
     expect(res.agentInstruction?.message).toContain('Never use browser automation');
-    const other = await t.call('hv_ci_status', { project: 'billforge', repo: 'example/other', include: ['logs'], runId: 123 });
-    expect(other.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
-    expect(JSON.stringify(other)).not.toMatch(/settings\/tokens|packageReadToken/);
+    expectNoKey(await logs('example/other'));
     new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: 'davejohnson/*',
       credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'verified-owner' }) }]);
-    const scoped = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
+    const scoped = await logs();
     expect(scoped.data.diagnostics[0].connectionSetup.credentialExample)
       .toBe('hv_connections project="billforge" provider="github" scope="davejohnson/*" action="connect" role="packageReadToken"');
     await t.close();
@@ -597,17 +540,7 @@ describe('hv_ci_status', () => {
     seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
-      jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-07-04T18:16:30Z',
-        completed_at: '2026-07-04T18:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-        steps: [],
-      }],
+      jobs: [{ ...failedDeployJob, started_at: '2026-07-04T18:16:30Z', completed_at: '2026-07-04T18:17:00Z' }],
     });
     vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
       'Node 20 is being deprecated. This workflow is running with Node 24 by default.',

@@ -1,15 +1,9 @@
-import { mkdtempSync, rmSync } from 'fs';
-import { tmpdir } from 'os';
-import path from 'path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { ServiceRepository } from '../../adapters/db/repositories/service.repository.js';
-import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { RailwayAdapter } from '../../adapters/providers/railway/railway.adapter.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
@@ -24,21 +18,11 @@ import { CommandRegistry } from '../../application/commands.js';
 import { createToolContext } from '../../application/context.js';
 import * as engineSecrets from '../../application/engine-secrets.js';
 import { registerHvSecretsTools } from '../hv-secrets.tools.js';
+import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
 
-let tempDir: string;
-
-beforeEach(() => {
-  SqliteAdapter.resetInstance();
-  tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-hv-secrets-'));
-  SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
-});
-
-afterEach(() => {
-  vi.restoreAllMocks();
-  SqliteAdapter.resetInstance();
-  rmSync(tempDir, { recursive: true, force: true });
-});
+beforeEach(setupToolDatabase);
+afterEach(() => { vi.restoreAllMocks(); });
 
 async function makeClient() {
   const server = new McpServer({ name: 'hv-secrets-test', version: '1.0.0' });
@@ -46,24 +30,7 @@ async function makeClient() {
   const commands = new CommandRegistry(ctx);
   registerHvSecretsTools(commands, ctx);
   registerCommandRegistry(server, commands);
-  const client = new Client({ name: 'hv-secrets-test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return {
-    async call(name: string, args: Record<string, unknown> = {}) {
-      return parseToolEnvelope(await client.callTool({ name, arguments: args })) as Record<string, any>;
-    },
-    async rawCall(name: string, args: Record<string, unknown> = {}) {
-      return client.callTool({ name, arguments: args });
-    },
-    async names() {
-      return (await client.listTools()).tools.map((tool) => tool.name);
-    },
-    async close() {
-      await client.close();
-      await server.close();
-    },
-  };
+  return connectToolClient(server, 'hv-secrets-test-client');
 }
 
 describe('reduced secret command surface', () => {

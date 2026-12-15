@@ -1,13 +1,8 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
 import { createServer } from '../../server.js';
 import { connectionSetupUrl, CLOUDFLARE_TOKEN_URLS } from '../../domain/services/connection-guidance.js';
+import { connectToolClient, setupToolDatabase } from './tool-client.js';
 import { parseToolEnvelope } from './tool-result.js';
 import { buildRailwayGitHubRepoAccessHelp } from '../../domain/services/railway-help.js';
 import { missingProviderSecretsMessage } from '../../domain/services/ci-deploy.service.js';
@@ -16,24 +11,12 @@ import { cloudflareRegistrarCredentialRequirement } from '../../domain/services/
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 
-let directory: string;
-beforeEach(() => {
-  SqliteAdapter.resetInstance();
-  directory = mkdtempSync(path.join(tmpdir(), 'hypervibe-form-links-'));
-  SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
-});
-afterEach(() => {
-  SqliteAdapter.resetInstance();
-  rmSync(directory, { recursive: true, force: true });
-});
+beforeEach(setupToolDatabase);
 
-async function withClient(run: (client: Client) => Promise<void>) {
-  const server = createServer();
-  const client = new Client({ name: 'form-link-contract', version: '1' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  try { await run(client); }
-  finally { await client.close(); await server.close(); }
+async function withClient(run: (tools: Awaited<ReturnType<typeof connectToolClient>>) => Promise<void>) {
+  const tools = await connectToolClient(createServer(), 'form-link-contract');
+  try { await run(tools); }
+  finally { await tools.close(); }
 }
 
 // Expected browser parameters come from the official provider sources reviewed
@@ -45,46 +28,40 @@ describe('contextual credential forms through MCP', () => {
     ['railway', 'railway.com'],
     ['sendgrid', 'app.sendgrid.com'],
   ])('hands the %s form to the person on both discovery and a missing connection', async (provider, host) => {
-    await withClient(async client => {
+    await withClient(async ({ call }) => {
       for (const action of ['describe', 'verify']) {
-        const body = parseToolEnvelope(await client.callTool({
-          name: 'hv_connections', arguments: { provider, action, scope: 'shop.example.com' },
-        }));
+        const body = await call('hv_connections', { provider, action, scope: 'shop.example.com' });
         const result = action === 'describe' ? body.data : body.error?.details;
         expect(result).toMatchObject({ connectionSetup: {
           recommendedSetupUrl: expect.stringContaining('https://' + host + '/'),
         } });
-        expect(body.agentInstruction).toMatchObject({ action: 'ask_user' });
-        expect(body.agentInstruction?.message).toContain('recommendedSetupUrl');
+        expect(body.agentInstruction).toMatchObject({ action: 'ask_user', message: expect.stringContaining('recommendedSetupUrl') });
         expect(body.agentInstruction?.message).toContain('Never use browser automation');
       }
     });
   });
 
-  it.each(['tool description', 'discovery hint'])('%s requires contextual setup before showing a human form', async surface => {
-    await withClient(async client => {
+  it('requires contextual setup in the tool description and discovery hint', async () => {
+    await withClient(async ({ client, call, rawCall }) => {
       const tool = (await client.listTools()).tools.find(candidate => candidate.name === 'hv_connections')!;
-      const result = await client.callTool({ name: 'hv_connections', arguments: {} });
-      const hint = parseToolEnvelope(result).hint!;
-      const guidance = surface === 'tool description' ? tool.description! : hint;
-      expect(guidance).toContain('call hv_connections with action="describe", provider and the known non-secret scope');
-      expect(guidance).toContain('before presenting a credential form');
-      expect(guidance).toContain('Do not supply credentials, credentialsRef or confirmation to describe');
-      expect(guidance).toContain('Copy the returned recommendedSetupUrl verbatim');
-      expect(guidance).toContain('Do not initialize a project solely to obtain setup guidance');
+      const { hint } = await call('hv_connections');
+      for (const guidance of [tool.description, hint]) {
+        expect(guidance).toContain('call hv_connections with action="describe", provider and the known non-secret scope');
+        expect(guidance).toContain('before presenting a credential form');
+        expect(guidance).toContain('Do not supply credentials, credentialsRef or confirmation to describe');
+        expect(guidance).toContain('Copy the returned recommendedSetupUrl verbatim');
+        expect(guidance).toContain('Do not initialize a project solely to obtain setup guidance');
+      }
       expect(hint).toContain('not completed scoped setup');
       expect(hint).toContain('Provider-owned bootstrap takes precedence');
-      expect((await client.callTool({ name: 'hv_connections', arguments: {
-        provider: 'github', scope: 'acme/storefront',
-      } })).structuredContent).toHaveProperty('error.details.connectionSetup.credentialExample');
+      const missing = await rawCall('hv_connections', { provider: 'github', scope: 'acme/storefront' });
+      expect(missing.structuredContent).toHaveProperty('error.details.connectionSetup.credentialExample');
     });
   });
 
   it.each(['add', 'verify'])('answers a GitHub %s without a connection with the browser sign-in, never a key form', async action => {
-    await withClient(async client => {
-      const response = await client.callTool({
-        name: 'hv_connections', arguments: { provider: 'github', action, scope: 'acme/storefront' },
-      });
+    await withClient(async ({ rawCall }) => {
+      const response = await rawCall('hv_connections', { provider: 'github', action, scope: 'acme/storefront' });
       const body = parseToolEnvelope(response);
       const setup = (body.error?.details as { connectionSetup: { setupUrls: string[]; recommendedSetupUrl?: string; credentialExample: string } }).connectionSetup;
       expect(setup.credentialExample).toBe('hv_connections provider="github" scope="acme/storefront" action="connect"');
@@ -101,10 +78,10 @@ describe('contextual credential forms through MCP', () => {
     const project = new ProjectRepository().create({
       name: 'storefront', defaultPlatform: 'railway', gitRemoteUrl: 'git@github.com:acme/storefront.git',
     });
-    await withClient(async client => {
+    await withClient(async ({ call }) => {
       for (const action of ['describe', 'verify']) {
-        const body = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { project: project.name, provider: 'github', action } }));
-        const setup = ((action === 'describe' ? body.data : body.error?.details) as { connectionSetup: { scope?: string; credentialExample: string } }).connectionSetup;
+        const body = await call('hv_connections', { project: project.name, provider: 'github', action });
+        const setup = (action === 'describe' ? body.data : body.error?.details).connectionSetup;
         expect(setup.credentialExample).toBe('hv_connections project="storefront" provider="github" action="connect"');
         expect(setup.scope).toBeUndefined();
         expect(JSON.stringify(body)).not.toContain('github.com/settings/');
