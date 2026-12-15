@@ -276,6 +276,22 @@ describe('hv_launch on AWS and Azure', () => {
         status: 'live', primaryUrl: 'https://provider.example.net',
         domains: names.map(name => ({ name, status: name === names[0] ? 'certificate_pending' : 'serving' })),
       });
+      const alias = { domain, dns };
+      const other = { domain: 'other.example.org', dns };
+      const providerUrl = 'https://provider.example.net';
+      for (const [domains, primaryUrl] of [
+        [[alias], `https://${domain}`],
+        [[alias, other], providerUrl],
+      ] as const) {
+        planner.mockResolvedValueOnce({ ...saved, customDomains: domains.map(({ domain: name }) => ({ name, status: 'serving' })) });
+        const result = await launch(provider, 'shop', { domains });
+        expect(result).toMatchObject({ status: 'live', primaryUrl });
+        expect(result).not.toHaveProperty('domain');
+      }
+      planner.mockResolvedValueOnce({ ...saved, customDomains: [{ name: domain, status: 'serving' }] });
+      const multiple = await launch(provider, 'shop', { services: site.services, domains: [{ ...alias, service: 'backend' }] });
+      expect(multiple).toMatchObject({ status: 'live' });
+      expect(multiple).not.toHaveProperty('primaryUrl');
       for (const status of [undefined, 'pending', 'serving'] as const) {
         planner.mockResolvedValueOnce({ ...saved, ...(status && { customDomain: { name: domain, status } }) });
         const result = await launch(provider, 'shop', { domain, dns });

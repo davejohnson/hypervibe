@@ -178,6 +178,8 @@ This describes implemented GCP commands, not a verified complete journey on ever
 cloud. Full launch, migration and recovery need evidence for the actual installed
 release and requested scope. Never infer support from a command name or a successful
 infrastructure step. `hv_launch` supports Google Cloud, AWS and Azure; follow the cloud-specific stop points below.
+When launch reports `live`, share its `primaryUrl` if present. Tell the owner
+which hostnames still need HTTPS and follow any pending domain step first.
 For an existing cloud environment, `hv_launch stopAfter="ci-workflow"` prepares
 its branch release workflow without deploying the app. Wait for the exact Google
 CI access review in the browser when requested, then review the generated files.
@@ -280,13 +282,25 @@ database is refused; the copy's own check is its proof. Historical receipts
 record what matched at the time of the copy. Report these limits before
 requesting a maintenance window.
 
-New AWS, Azure and Google Cloud projects use `projectCare` for native backups, alarms and dashboards. Review the regular infrastructure plan for database backups and monitoring. On Google Cloud, [offer incident email](references/deployment-and-recovery.md#monitor-an-environment-with-native-cloud-alarms) during setup or when an existing app has no choice recorded. Never infer a recipient from sign-in or billing. Review application-bucket archives separately with `hv_plan scope="backups"`. Use `hv_status` to check recovery points per resource. Report unknown freshness and unsupported restore drills. When GitHub branch discovery was deferred, connect the repository and retry `hv_spec` with an empty patch.
+New AWS, Azure and Google Cloud projects use `projectCare` for native backups,
+alarms and dashboards. Existing projects opt in. Review alarms and PostgreSQL
+backups (`database.automatedBackups: true`) in the environment's infrastructure
+plan. Check alarms on demand with `hv_status`. On Google Cloud,
+[offer incident email](references/deployment-and-recovery.md#monitor-an-environment-with-native-cloud-alarms)
+during setup or when an existing app has no choice recorded. Never infer a
+recipient from sign-in or billing. Budget emails require a separate
+`spendWarning`. When GitHub branch discovery was deferred, connect the
+repository and retry `hv_spec` with an empty patch.
 
-For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
-`database.automatedBackups: true` and review the environment's infrastructure
-plan. For uploaded files, set `automatedBackups: true` on each application
-storage entry and review `hv_plan scope="backups"`. The destination settings
-govern ongoing backups. Keep the source archive for earlier recovery points.
+For uploaded files, set `automatedBackups: true` on the buckets the owner
+wants protected. After launch, use `hv_status` in the same environment to check
+the latest database recovery point and the last completed copy for each
+requested bucket. Report unknown freshness. If a file backup is overdue or
+unverified, review the schedule and archive with `hv_plan scope="backups"`
+and get separate approval for changes. A recovery point does not prove a
+successful restore. Scheduled isolated restore drills are unsupported.
+After migration, the destination settings govern ongoing backups.
+Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
