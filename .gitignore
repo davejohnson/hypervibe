@@ -143,6 +143,7 @@ vite.config.ts.timestamp-*
 .devbox/
 **/.build/
 /build/macos/
+/build/windows/
 /build/backup-runner-release.json*
 data/*.db
 data/*.db-journal
