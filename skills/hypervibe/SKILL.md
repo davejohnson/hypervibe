@@ -92,8 +92,10 @@ lands after preview, update the checkout and preview production again.
    Also show the plan in chat in plain words. The user may approve in chat or in
    the browser; either way, use the returned continuation. Google Cloud setup and
    access checks are approved in the browser only.
-   After sharing the link, call `hv_review_wait` with the returned
-   `waitForApproval` fields. Follow the returned instruction. The agent watches
+   When chat approval is allowed and the user has approved this exact plan,
+   follow the chat continuation without waiting for a browser click.
+   Otherwise share the link and call `hv_review_wait` with the returned
+   `waitForApproval` fields. Follow its `suggestedCall` while waiting. The agent watches
    for up to five minutes. If the user leaves the review open, stop waiting and
    leave the link available. On a later return, check the same review. When approved, use the
    original command’s browser continuation immediately, without asking the user
@@ -118,6 +120,11 @@ lands after preview, update the checkout and preview production again.
    review. When a prerequisite stage succeeds and the requested work includes
    the next stage, prepare its plan yourself and present any changes that need
    approval. Preparing the preview does not authorize applying it.
+   Prefer `compact=true` (CLI `--compact`) on `hv_plan`, `hv_apply`, `hv_deploy`
+   and `hv_status` for routine work. Costs, changes, warnings and approval
+   requirements still apply. For access history, read full `hv_status`. For
+   detailed receipts use `hv_runs action="get"` with the saved run ID.
+   Never repeat a write to get more detail.
    To follow a local operation, use `hv_runs action="progress"` with its
    `runId`. If missing, find the latest apply with `planId` or list runs for
    the project and environment. Match the attempt to the original command.
@@ -126,6 +133,11 @@ lands after preview, update the checkout and preview production again.
    internal files for progress. A local run can be one part of a larger
    operation. Check the original result before reporting completion.
 4. Verify with the appropriate Hypervibe status, health, logs, or CI commands.
+   For GitHub Actions, find the run for the requested workflow, branch and
+   commit with `hv_ci_status include=["runs"]` and its `definition`. Follow
+   that exact `runId` with `include=["progress"]`. Use its `suggestedCall`
+   to wait or read a failed job's logs. Stop if the attempt changes. Never
+   assume the latest run belongs to this release.
    Report what the evidence establishes and what remains pending or unchecked.
    A successful request is not proof of a healthy deployment or a tested restore.
 
