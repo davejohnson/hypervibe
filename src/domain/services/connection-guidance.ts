@@ -190,7 +190,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     setupUrl: 'https://docs.cloud.google.com/recaptcha/docs/access-control',
     permissions: [
       'Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).',
-      'Allow recaptchaenterprise.keys.get to inspect a key, recaptchaenterprise.keys.create to create one, and recaptchaenterprise.keys.update to change its domains. Private runtime installation also needs recaptchaenterprise.keys.retrievelegacysecretkey.',
+      'Allow recaptchaenterprise.keys.get to inspect a key, recaptchaenterprise.keys.create to create one, and recaptchaenterprise.keys.update to change its domains. Only installations that declare a legacy secret need recaptchaenterprise.keys.retrievelegacysecretkey.',
     ],
     credentialExample: `${connectRecaptcha} scope="owner/repository#gcp:google-project-id"`,
     notes: ['Enable the reCAPTCHA Enterprise API in the Google project that owns the keys.'],

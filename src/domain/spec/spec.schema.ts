@@ -2620,10 +2620,12 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
   for (const [environmentName, env] of Object.entries(spec.environments)) {
     if (env.recaptcha) {
       for (const role of ['siteKeySlot', 'legacySecretSlot'] as const) {
-        const slot = spec.secrets[env.recaptcha[role]];
+        const name = env.recaptcha[role];
+        if (name === undefined) continue;
+        const slot = spec.secrets[name];
         const otherNames = [...recaptchaReservedNames(env),
-          ...Object.keys(spec.secrets).filter(key => key !== env.recaptcha![role] && spec.secrets[key]!.environments.includes(environmentName))];
-        if (!recaptchaSlotAvailable(env, env.recaptcha[role], otherNames) || !slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
+          ...Object.keys(spec.secrets).filter(key => key !== name && spec.secrets[key]!.environments.includes(environmentName))];
+        if (!recaptchaSlotAvailable(env, name, otherNames) || !slot || slot.ownership !== 'delegated' || !slot.environments.includes(environmentName)
           || slot.githubActions?.repository || slot.githubActions?.environments.length) {
           ctx.addIssue({ code: 'custom', path: ['environments', environmentName, 'recaptcha', role],
             message: 'Select a delegated runtime secret for this environment with no GitHub destination.' });

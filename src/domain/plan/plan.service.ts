@@ -5,6 +5,7 @@ import { hasSendGridEmail, isEngineManaged } from '../services/infrastructure-en
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
 import { planScheduleActivations, SCHEDULE_ACTIVATION_OPERATION } from '../services/schedule-activation.service.js';
 import { isScopedSecretAction, scopedSecretObservation } from './scoped-secrets.js';
+import { recaptchaRuntimeValues, type RecaptchaSlots, type RecaptchaValues } from '../spec/recaptcha.js';
 import { planApiPolicy } from '../services/api-policy.js';
 import path from 'path';
 import { observeServiceVolumes, planServiceVolumes, retainedVolumeHostingBlock, wireServiceVolumeActions } from '../services/service-volume.service.js';
@@ -1633,14 +1634,15 @@ export class PlanService {
 
   /** Private provider-issued inputs enter the same scoped writer as explicit secretRefs. */
   async planRecaptchaSecrets(project: Project, environmentName: string, revision: number,
-    slots: { siteKeySlot: string; legacySecretSlot: string }, pair: { siteKey: string; legacySecret: string }): Promise<EnvironmentPlan | { error: string }> {
+    slots: RecaptchaSlots, inputs: RecaptchaValues): Promise<EnvironmentPlan | { error: string }> {
     const current = this.specStore.get(project);
     const env = current?.spec.environments[environmentName];
-    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !env.recaptcha
-      || env.recaptcha.siteKeySlot !== slots.siteKeySlot || env.recaptcha.legacySecretSlot !== slots.legacySecretSlot
-      || slots.siteKeySlot === slots.legacySecretSlot || !pair.siteKey || !pair.legacySecret) return { error: 'Re-plan the current reCAPTCHA runtime slots.' };
-    return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {},
-      { [slots.siteKeySlot]: pair.siteKey, [slots.legacySecretSlot]: pair.legacySecret });
+    const values = recaptchaRuntimeValues(slots, inputs);
+    if (!current || current.revision !== revision || env?.hosting.provider !== 'railway' || !env.recaptcha || !values
+      || env.recaptcha.siteKeySlot !== slots.siteKeySlot || env.recaptcha.legacySecretSlot !== slots.legacySecretSlot) {
+      return { error: 'Re-plan the current reCAPTCHA runtime slots.' };
+    }
+    return this.planSecrets(projectWithSpecGitRemoteUrl(project, current.spec), environmentName, current, {}, values);
   }
 
   private async planSecrets(project: Project, environmentName: string, specResult: SpecResult, options: PlanOptions, privatePair?: Record<string, string>): Promise<EnvironmentPlan | { error: string }> {
@@ -1686,8 +1688,8 @@ export class PlanService {
       ...(privatePair && action.type !== 'noop' ? { requiresConfirm: true } : {}),
       metadata: { ...action.metadata, deferDeployment: true, targetFingerprint: evidence.targetFingerprint,
         ...(privatePair && { privatePairSource: 'recaptcha' }) } }));
-    if (privatePair && (planned.blockers.length || actions.length !== 2 || !actions.every(isScopedSecretAction))) {
-      return { error: 'Both declared reCAPTCHA runtime slots must be eligible for private installation.' };
+    if (privatePair && (planned.blockers.length || actions.length !== keys.length || !actions.every(isScopedSecretAction))) {
+      return { error: 'Every declared reCAPTCHA runtime setting must be eligible for private installation.' };
     }
     warnings.push('This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.');
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,

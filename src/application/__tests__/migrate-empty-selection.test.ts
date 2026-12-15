@@ -222,6 +222,24 @@ describe('hv_migrate empty selections', () => {
     expect(provider === 'cloudrun' ? f.write : f.writeAws).toHaveBeenCalledTimes(1);
   });
 
+  it('does not reimport old reCAPTCHA credentials into a native website key environment', async () => {
+    const f = fixture();
+    const delegated = { ownership: 'delegated', environments: ['source', 'target'], principal: 'app-owner' };
+    const key = { googleProjectId: 'fixture-project', allowedDomains: ['app.example.org'] };
+    new SpecStore().merge(f.project, {
+      secrets: { OLD_SITE: delegated, OLD_SERVER: delegated, SITE_KEY: delegated },
+      environments: {
+        source: { recaptcha: { ...key, siteKeySlot: 'OLD_SITE', legacySecretSlot: 'OLD_SERVER' } },
+        target: { recaptcha: { ...key, siteKeySlot: 'SITE_KEY' } },
+      },
+    });
+    f.read.mockResolvedValue({success:true, provider:'railway', variables:{
+      OLD_SITE:'old-site', OLD_SERVER:'old-secret', OLD__SERVER:'alias', SITE_KEY:'site',
+      RECAPTCHA_SECRET_KEY:'old-default', APP_KEY:'keep',
+    }});
+    expect(await f.run()).toMatchObject({ok:true, data:{status:'needs_secret_import', keys:['APP_KEY']}});
+  });
+
   it('still reports an unresolved name too long for a Google secret without blocking the other settings', async () => {
     const f = fixture();
     const unresolved = 'X'.repeat(246);

@@ -27,6 +27,27 @@ function fixture(provider = 'aws', platformBindings: Record<string, unknown> = {
   return { ctx, target, store, runtime, inspect, written, preview, apply };
 }
 afterEach(() => vi.restoreAllMocks());
+it.each(['cloudrun', 'aws', 'azure'])('leaves a previous server secret alone when installing a native site key on %s', async provider => {
+  const f = fixture(provider);
+  const selected = f.target.spec.environments.staging?.recaptcha;
+  if (!selected) throw new Error('Missing website key declaration');
+  delete selected.legacySecretSlot;
+  const values = { siteKey: pair.siteKey };
+  const preview = () => previewRecaptchaDelivery(f.ctx, f.target, selected, values);
+  expect((await previewRecaptchaDelivery(f.ctx, f.target, selected, pair)).kind).toBe('blocked');
+  expect((await f.preview()).kind).toBe('blocked');
+  const review = await preview();
+  if (review.kind !== 'engine') throw new Error('Missing website key review');
+  expect(review.changedSlots).toEqual(['SITE_KEY']);
+  expect(await applyRecaptchaDelivery(f.ctx, f.target, selected, values, review.evidence)).toMatchObject({success:true});
+  expect(await preview()).toMatchObject({changedSlots:[]});
+  expect(f.inspect).not.toHaveBeenCalledWith('SERVER_KEY');
+  expect(f.written).toEqual(['SITE_KEY']);
+  expect(f.store.get('SERVER_KEY')).toBe('previous-private');
+  selected.legacySecretSlot = 'SERVER_KEY';
+  expect((await preview()).kind).toBe('blocked');
+});
+
 describe('installing a verified Google pair into a selected environment', () => {
   it.each(['cloudrun', 'aws', 'azure'])('reviews and verifies the two private values on %s and makes matching delivery a noop', async provider => {
     const f = fixture(provider);
