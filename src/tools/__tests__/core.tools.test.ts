@@ -284,6 +284,8 @@ describe('hv_spec', () => {
         environments: { rehearsal: cloud, site: { ...cloud, database: { version: 17 }, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-live' } },
           separate: { ...cloud, database: { placement: 'dedicated' } },
           staticPreview: { hosting: cloud.hosting, services: { web: {} } },
+          awsPreview: { hosting: { provider: 'aws', region: 'us-west-2' }, services: { web: {} }, database: {} },
+          azurePreview: { hosting: { provider: 'azure', region: 'westus2' }, services: { web: {} }, database: {} },
           split: { ...cloud, hosting: { ...cloud.hosting, gcpProjectId: 'site-customer-split' } },
           overseas: { ...cloud, hosting: { ...cloud.hosting, region: 'europe-west1' } },
           nextMajor: { ...cloud, database: { version: 18 } } },
@@ -295,6 +297,14 @@ describe('hv_spec', () => {
       expect(saved.rehearsal.database).not.toHaveProperty('hostEnvironment');
       for (const name of ['rehearsal', 'staticPreview', 'separate', 'overseas', 'nextMajor']) {
         expect(saved[name].hosting.gcpProjectId).toEqual(saved.site.hosting.gcpProjectId);
+      }
+      for (const [preview, provider, region, database] of [
+        [saved.awsPreview, 'aws', 'us-west-2', 'rds'], [saved.azurePreview, 'azure', 'westus2', 'azure-postgres'],
+      ] as const) {
+        expect(preview.hosting).toMatchObject({ provider, region });
+        expect(preview.hosting).not.toHaveProperty('gcpProjectId');
+        expect(preview.database).toMatchObject({ provider: database, placement: 'app' });
+        expect(preview.database).not.toHaveProperty('hostEnvironment');
       }
       expect(saved.split.hosting.gcpProjectId).toBe('site-customer-split');
       expect(saved.existing.hosting.gcpProjectId).toBe('site-original-preview');
