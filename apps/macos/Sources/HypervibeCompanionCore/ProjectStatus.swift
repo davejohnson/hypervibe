@@ -305,6 +305,18 @@ public struct ProjectStatus: Equatable, Sendable {
 }
 
 public extension ProjectSnapshot {
+    /// Mirror the spec's primaryEnvironment rule. An explicit selection that
+    /// disappeared must not silently redirect the check to another environment.
+    func selectedEnvironment(_ key: String? = nil) -> EnvironmentSnapshot? {
+        if let key { return environments.first { $0.releaseKey == key } }
+        if environments.count == 1 { return environments.first }
+        let primary = environments.filter(\.isPrimary)
+        if !primary.isEmpty { return primary.count == 1 ? primary.first : nil }
+        let live = environments.filter(\.isProductionTarget)
+        let candidates = live.isEmpty ? environments.filter { $0.production != false } : live
+        return candidates.count == 1 ? candidates.first : nil
+    }
+
     var orderedEnvironments: [EnvironmentSnapshot] {
         environments.sorted {
             if $0.isPrimary != $1.isPrimary { return $0.isPrimary }
@@ -474,15 +486,13 @@ public enum StatusChanges {
         previous: ProjectSnapshot?,
         current: ProjectSnapshot
     ) -> [StatusNotice] {
-        guard let previous else { return [] }
+        guard let previous, previous.projectID == current.projectID else { return [] }
         var notices: [StatusNotice] = []
         for environment in current.environments {
-            let earlier = previous.environments
-                .first { $0.name == environment.name }?
-                .publicEndpointHealth ?? []
-            for check in environment.publicEndpointHealth ?? [] {
-                guard let before = earlier.first(where: { $0.service == check.service }),
-                    before.ok != check.ok else {
+            guard let checks = environment.publicEndpointHealth,
+                let earlier = previous.responses(for: environment.releaseKey) else { continue }
+            for check in checks {
+                guard let before = earlier[check.service], before != check.ok else {
                     continue
                 }
                 let id = "\(current.projectID.uuidString)|\(environment.name)|\(check.service)"

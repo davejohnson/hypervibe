@@ -36,7 +36,12 @@ struct CurrentCoreConnectionsContractTests {
         let saved = ConnectionSummary(provider: "github", scope: "example/companion-contract",
                                       status: .pending, lastVerifiedAt: nil)
         if operation == "public-health" {
-            let refresh = try await client.refresh(project: project)
+            let updates = await MainActor.run { RefreshUpdates() }
+            let refresh = try await client.refresh(project: project) { updates.snapshots.append($0) }
+            let partials = await updates.snapshots.compactMap { $0.environments.first }
+            #expect(partials.first?.observation == nil)
+            #expect(partials.contains { $0.appCheck?.status == 200 && $0.observation == nil })
+            #expect(partials.last?.observation != nil)
             let staging = try #require(refresh.snapshot.environments.first)
             #expect(staging.publicEndpointHealth?.map(\.service) == ["web"])
             #expect(staging.appURL?.absoluteString == "https://web.example.com")
@@ -71,4 +76,9 @@ struct CurrentCoreConnectionsContractTests {
             #expect(github.setupLinks.isEmpty)
         }
     }
+}
+
+@MainActor
+private final class RefreshUpdates {
+    var snapshots: [ProjectSnapshot] = []
 }

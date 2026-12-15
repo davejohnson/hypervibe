@@ -15,11 +15,10 @@ struct ProjectDashboardView: View {
     @ObservedObject var model: CompanionAppModel
     let project: CompanionProject
 
-    private var snapshot: ProjectSnapshot? { model.snapshots[project.id] }
+    private var snapshot: ProjectSnapshot? { model.snapshot(for: project.id) }
     private var status: ProjectStatus { model.status(for: project) }
     private var connections: [ConnectionNeed]? { model.connections[project.id] }
     private var refreshError: String? { model.refreshErrors[project.id] }
-    private var selectionKey: String { project.id.uuidString }
 
     var body: some View {
         ScrollView {
@@ -36,7 +35,7 @@ struct ProjectDashboardView: View {
             }
             .padding(16)
         }
-        .id(model.selectedEnvironments[selectionKey])
+        .id(model.environment(for: project.id)?.releaseKey)
         .frame(minWidth: 500, minHeight: 420)
         .navigationTitle(project.displayName)
         .toolbar {
@@ -53,26 +52,26 @@ struct ProjectDashboardView: View {
 
     @ViewBuilder
     private func health(_ snapshot: ProjectSnapshot) -> some View {
-        let ordered = snapshot.orderedEnvironments
-        let selected = ordered.first { $0.name == model.selectedEnvironments[selectionKey] }
-        if let environment = selected ?? ordered.first {
-            Picker("Environment", selection: Binding(
-                get: { environment.name },
-                set: { model.selectedEnvironments[selectionKey] = $0 }
-            )) {
-                ForEach(ordered) { Text($0.name).tag($0.name) }
+        if !snapshot.environments.isEmpty {
+            EnvironmentPicker(model: model, snapshot: snapshot)
+        }
+        if let environment = model.environment(for: project.id) {
+            if environment.observation != nil {
+                Text("Checked \(snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Text("Checked \(snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened))")
-                .font(.caption).foregroundStyle(.secondary)
             let summary = EnvironmentSummary.evaluate(environment, projectName: snapshot.projectName)
-            if environment.observation?.health == .stale {
+            if environment.observation == nil, environment.publicEndpointHealth?.isEmpty == false {
+                summaryCard(summary, environment: environment)
+                Text("Checking cloud services…").foregroundStyle(.secondary)
+            } else if environment.observation == nil || environment.observation?.health == .stale {
                 Text("Waiting for a fresh check before showing service and deployment details.")
                     .foregroundStyle(.secondary)
             } else {
                 summaryCard(summary, environment: environment)
                 resourcesCard(environment)
             }
-        } else {
+        } else if snapshot.environments.isEmpty {
             projectStatusCard
         }
     }
@@ -335,6 +334,7 @@ struct ProjectDashboardView: View {
                     .clickTargetCursor()
                 }
             }
+            .disabled(model.refreshingProjectIDs.contains(project.id))
             if environment.resources.isEmpty {
                 Text("Nothing is set up here yet.")
                     .font(.callout)
@@ -393,7 +393,7 @@ struct ProjectDashboardView: View {
                         .frame(width: 7, height: 7)
                     Text(state.text)
                         .font(.caption)
-                        .foregroundStyle(state.color == .red ? Color.red : .secondary)
+                        .foregroundStyle(.secondary)
                 }
                 .accessibilityElement(children: .combine)
             }
@@ -409,9 +409,9 @@ struct ProjectDashboardView: View {
         environment: EnvironmentSnapshot
     ) -> (text: String, color: Color)? {
         guard environment.observation?.health != .stale else { return nil }
-        if check?.ok == false { return ("Not responding", .red) }
+        if check?.ok == false { return ("Not responding", CompanionColor.failure) }
         switch service?.status {
-        case .failed: return ("Failed", .red)
+        case .failed: return ("Failed", CompanionColor.failure)
         case .empty: return ("Not deployed", .secondary)
         case .running: return ("Running", CompanionColor.success)
         default: return check?.ok == true ? ("Running", CompanionColor.success) : nil
@@ -465,8 +465,9 @@ struct ProjectDashboardView: View {
 
     private func moreCard(snapshot: ProjectSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            if !snapshot.recentRuns.isEmpty {
-                recentRunsSection(snapshot.recentRuns)
+            let runs = snapshot.recentRuns.filter { $0.environment == model.environment(for: project.id)?.name }
+            if !runs.isEmpty {
+                recentRunsSection(runs)
                 Divider()
             }
             githubSection(snapshot.github)
@@ -871,7 +872,7 @@ extension StatusLevel {
         case .good: CompanionColor.success
         case .unknown: .secondary
         case .attention: CompanionColor.warning
-        case .down: .red
+        case .down: CompanionColor.failure
         }
     }
 }
@@ -971,7 +972,7 @@ private extension RecentRunStatus {
         case .succeeded: CompanionColor.success
         case .running: .blue
         case .pending: CompanionColor.warning
-        case .failed, .blocked: .red
+        case .failed, .blocked: CompanionColor.failure
         case .cancelled, .unknown: .secondary
         }
     }

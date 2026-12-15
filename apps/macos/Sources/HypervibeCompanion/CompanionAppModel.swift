@@ -32,18 +32,19 @@ final class CompanionAppModel: ObservableObject {
     @Published private(set) var connectionCatalogErrors: [UUID: String] = [:]
     @Published var selectedProjectID: UUID? {
         didSet {
+            guard oldValue != selectedProjectID else { return }
+            if let oldValue, selectedEnvironments.removeValue(forKey: oldValue) != nil {
+                invalidateRefresh(oldValue)
+            }
             // Reopen on the project last looked at.
             UserDefaults.standard.set(selectedProjectID?.uuidString, forKey: Self.selectedProjectKey)
         }
     }
     private static let selectedProjectKey = "selectedProjectID"
-    /// The environment last looked at in each project, by project ID. Kept
-    /// apart from the project record, which a refresh in flight rewrites.
-    @Published var selectedEnvironments: [String: String] =
-        UserDefaults.standard.dictionary(forKey: "selectedEnvironments") as? [String: String] ?? [:] {
-        didSet { UserDefaults.standard.set(selectedEnvironments, forKey: "selectedEnvironments") }
-    }
-    @Published private(set) var refreshingProjectIDs: Set<UUID> = []
+    @Published private var selectedEnvironments: [UUID: String] = [:]
+    @Published private var refreshTasks: [UUID: Task<Void, Never>] = [:]
+    @Published private var progress: [UUID: ProjectSnapshot] = [:]
+    var refreshingProjectIDs: Set<UUID> { Set(refreshTasks.keys) }
     @Published private(set) var refreshErrors: [UUID: String] = [:]
     @Published private(set) var loadError: String?
     @Published private(set) var mcpHostStatuses: [MCPHost: MCPHostConnectionStatus] = [:]
@@ -76,24 +77,54 @@ final class CompanionAppModel: ObservableObject {
         try await mcpClient.actionsUsage(project: project, projectName: project.displayName)
     }
 
-    /// Any environment in any project is drifted, blocked, or failed to refresh.
+    func snapshot(for id: UUID) -> ProjectSnapshot? {
+        progress[id] ?? snapshots[id]
+    }
+
+    func environment(for id: UUID) -> EnvironmentSnapshot? {
+        snapshot(for: id)?.selectedEnvironment(selectedEnvironments[id])
+    }
+
+    func selectEnvironment(_ key: String, for id: UUID) {
+        guard let snapshot = snapshot(for: id), snapshot.selectedEnvironment(key) != nil,
+            environment(for: id)?.releaseKey != key else { return }
+        invalidateRefresh(id)
+        selectedEnvironments[id] = key == snapshot.selectedEnvironment()?.releaseKey ? nil : key
+        Task { await refresh(projectID: id) }
+    }
+
+    private func invalidateRefresh(_ id: UUID) {
+        refreshTasks.removeValue(forKey: id)?.cancel()
+        progress[id] = nil
+        lastRefreshAttempts[id] = nil
+        activity[id] = nil
+        refreshErrors[id] = nil
+    }
+
     var needsAttention: Bool {
         AggregateHealth.needsAttention(
-            snapshots: Array(snapshots.values),
+            snapshots: projects.compactMap { focusedSnapshot(for: $0) },
             hasRefreshFailure: loadError != nil || !refreshErrors.isEmpty
         )
     }
 
+    private func focusedSnapshot(for project: CompanionProject) -> ProjectSnapshot? {
+        snapshot(for: project.id).map { snapshot in
+            ProjectSnapshot(projectID: project.id, projectName: snapshot.projectName,
+                generatedAt: snapshot.generatedAt, environments: [environment(for: project.id)].compactMap { $0 },
+                recentRuns: [], github: snapshot.github)
+        }
+    }
+
     func status(for project: CompanionProject) -> ProjectStatus {
         ProjectStatus.evaluate(
-            snapshot: snapshots[project.id],
+            snapshot: focusedSnapshot(for: project),
             refreshError: refreshErrors[project.id],
             isInitialized: project.readiness == .initialized
         )
     }
 
-    /// Loads and checks every project at launch, then keeps checking in the
-    /// background so the menu bar icon is right before the menu is opened.
+    /// Start with the visible project. Other projects follow the background schedule.
     func start() {
         guard backgroundTask == nil else { return }
         backgroundTask = Task { [weak self] in
@@ -168,9 +199,7 @@ final class CompanionAppModel: ObservableObject {
             return
         }
 
-        for project in projects {
-            await refresh(projectID: project.id)
-        }
+        await refreshSelectedProject()
         await refreshMCPHostStatuses()
     }
 
@@ -180,15 +209,19 @@ final class CompanionAppModel: ObservableObject {
     }
 
     func refresh(projectID: UUID) async {
-        guard var project = projects.first(where: { $0.id == projectID }),
-            !refreshingProjectIDs.contains(projectID) else {
-            return
-        }
+        guard refreshTasks[projectID] == nil else { return }
+        let task = Task { await checkProject(projectID) }
+        refreshTasks[projectID] = task
+        await task.value
+        // A cancelled check no longer owns this project's progress or task slot.
+        guard !task.isCancelled else { return }
+        progress[projectID] = nil
+        refreshTasks[projectID] = nil
+    }
 
-        refreshingProjectIDs.insert(projectID)
+    private func checkProject(_ projectID: UUID) async {
+        guard !Task.isCancelled, var project = projects.first(where: { $0.id == projectID }) else { return }
         lastRefreshAttempts[projectID] = Date()
-        defer { refreshingProjectIDs.remove(projectID) }
-
         do {
             if project.readiness == .initialized,
                 !Self.hasRepositorySpec(project) {
@@ -204,6 +237,7 @@ final class CompanionAppModel: ObservableObject {
             }
             if project.readiness != .initialized {
                 project.readiness = try await mcpClient.probe(project: project)
+                try Task.checkCancellation()
                 project.updatedAt = Date()
                 projects = try await registry.upsert(project)
                 if project.readiness == .uninitialized {
@@ -215,27 +249,43 @@ final class CompanionAppModel: ObservableObject {
                     return
                 }
             }
+            let previous = snapshots[projectID]
             let refresh = try await mcpClient.refresh(
-                project: project,
-                previous: snapshots[projectID]
-            )
+                project: project, previous: previous, environmentKey: selectedEnvironments[projectID]
+            ) { [weak self] partial in
+                guard let self, !Task.isCancelled else { return }
+                let target = partial.selectedEnvironment(self.selectedEnvironments[projectID])
+                let displayed = self.environment(for: projectID)
+                if target?.releaseKey != displayed?.releaseKey || target?.specRevision != displayed?.specRevision {
+                    self.activity[projectID] = nil
+                    self.connections[projectID] = nil
+                } else if target?.publicEndpointHealth == nil, previous != nil {
+                    return
+                }
+                self.progress[projectID] = partial
+                self.refreshErrors[projectID] = nil
+            }
+            try Task.checkCancellation()
             project.displayName = refresh.snapshot.projectName
             project.readiness = .initialized
             project.updatedAt = Date()
             projects = try await registry.upsert(project)
+            try Task.checkCancellation()
             let notices = StatusChanges.notices(
-                previous: snapshots[projectID],
+                previous: previous,
                 current: refresh.snapshot
             )
             snapshots[projectID] = refresh.snapshot
             connections[projectID] = refresh.connectionsChecked ? refresh.connections : nil
             activity[projectID] = refresh.activity
             try await cache.replace(refresh.snapshot)
+            try Task.checkCancellation()
             refreshErrors.removeValue(forKey: projectID)
             if CompanionPreferences.notificationsEnabled {
                 await CompanionNotifier.post(notices)
             }
         } catch {
+            guard !Task.isCancelled else { return }
             activity.removeValue(forKey: projectID)
             connections.removeValue(forKey: projectID)
             refreshErrors[projectID] = userFacingMessage(for: error)
@@ -481,6 +531,8 @@ final class CompanionAppModel: ObservableObject {
                     )
                 }
             }
+            invalidateRefresh(id)
+            selectedEnvironments[id] = nil
             projects = try await registry.remove(id: id)
             try await cache.remove(projectID: id)
             snapshots.removeValue(forKey: id)

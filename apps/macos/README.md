@@ -23,23 +23,25 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
-- a compact menu with the primary app first. **Web live** means a public
-  address responded. It does not verify workers or cloud settings. Click the
-  arrow to visit the site, or the environment name to open **Project Details**
-  for services, alerts, deployment options and copyable chat prompts.
-  The window stays with that project when you switch projects in the menu.
-- failed refreshes show **Unknown** alongside the last successful check.
-  **Show details** opens troubleshooting guidance and **Retry check**.
-- how fast the app last answered and when deployments ran, a live state
-  beside each service, and sections whose whole title row opens them;
+- a menu focused on the selected project's primary or only live environment.
+  Use the environment name to check another one. An ambiguous project asks
+  you to choose. Returning to the project restores its default.
+- **Web responding** and response time appear as the public check completes.
+  Other checks report worker failures and issues with cloud settings. Open
+  the hostname to visit the site or **Project details** for services, alerts,
+  deployment options and chat prompts. The window stays with that project.
+- failed refreshes keep the time of the last refresh. **Show details** opens
+  troubleshooting guidance and **Retry check**.
 - a plain "update Hypervibe" message when the app's bundled server is older
   than the Hypervibe data on the Mac, instead of an exit code;
 - every waiting change listed by name with Hypervibe's reason for it, grouped
   per resource, so "3 changes waiting" is never the whole story;
-- status checks at launch and about every 15 minutes, with a notification when
-  an app stops or resumes responding (both can be turned off in Settings);
-- **Recent activity** shows three events in the menu and more in **Project Details**.
-  It combines local deployments from `hv_runs` with merged pull
+- the selected project checks on launch. Automatic checks cover one
+  environment per project about every 15 minutes. Turn off background
+  checks or notifications for outages and recoveries in Settings.
+- **Latest deploy** covers the chosen environment. **Latest merge** covers
+  the repository. **Project details** shows more recent activity.
+  The app combines local deployments from `hv_runs` with merged pull
   requests and GitHub release runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
