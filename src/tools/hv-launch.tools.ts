@@ -7,7 +7,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { GCP_REVIEWED_ACCESS, LAUNCH_ACCESS_IDS, launchEnvironment } from '../application/launch.js';
-import { commandError, commandSuccess, continueWith, wrapCommandHandler, noSpec, APP_KEYS_INSTRUCTION, CREDENTIAL_HANDOFF, KEY_PAGE_INSTRUCTION } from '../application/results.js';
+import { commandError, commandSuccess, continueWith, wrapCommandHandler, noSpec } from '../application/results.js';
 import { redirectReviewStep } from '../application/domain-redirects.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { projectField, envField } from './schemas.js';
@@ -114,10 +114,9 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           return commandSuccess(result, {
             warnings,
             hint: 'A connect page is open in the user\'s browser. Share the link in case it did not open, then call hv_launch again once they finish.',
-            agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
+            ...((result.provider === 'aws' || result.provider === 'azure') && { agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
               ? 'Ask the user to sign in to Microsoft on the page that opened and approve the setup there.'
-              : result.provider === 'aws' ? 'Ask the user to sign in to AWS on the page that opened and approve the setup there.'
-              : KEY_PAGE_INSTRUCTION },
+              : 'Ask the user to sign in to AWS on the page that opened and approve the setup there.' } }),
             next: ['hv_launch'],
           });
         case 'needs_secrets':
@@ -125,7 +124,6 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
             warnings,
             hint: !result.url ? result.message
               : 'A local page is open in the user\'s browser to add the keys the app needs from outside services. Share the link in case it did not open, then call hv_launch again once they have saved every key.',
-            agentInstruction: { action: 'ask_user', message: result.url ? APP_KEYS_INSTRUCTION : `${result.message} ${CREDENTIAL_HANDOFF}` },
             next: ['hv_launch'],
           });
         case 'needs_access': {

@@ -3222,7 +3222,6 @@ providerRegistry.register({
     displayName: 'GCP Cloud Run',
     category: 'deployment',
     credentialsSchema: CloudRunCredentialsSchema,
-    setupHelpUrl: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
     credentials: {
       agentManagedKeys: ['runtimeServiceAccountEmail'],
     },

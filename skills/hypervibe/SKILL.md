@@ -598,7 +598,8 @@ describe that gap rather than claiming a proven live path.
   sign-in or private entry command when requested. Its local `url` is separate
   from the issuer's `recommendedSetupUrl`. Use `keySetup` for known app keys.
   A missing checkout secret does not mean a personal token is needed. Check
-  existing access and share the `workflowAccess` review link when eligible.
+  existing access and share the returned `workflowAccess` review link only
+  when both repositories are private.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.

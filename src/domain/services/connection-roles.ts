@@ -1,3 +1,16 @@
+/** Reviewed issuer pages shared by provider connections and app keys. */
+export const CREDENTIAL_PAGES = {
+  appstoreconnect: 'https://appstoreconnect.apple.com/access/integrations/api',
+  railway: 'https://railway.com/account/tokens',
+  sendgrid: 'https://app.sendgrid.com/settings/api_keys',
+  stripe: 'https://dashboard.stripe.com/apikeys',
+  openaiAdmin: 'https://platform.openai.com/settings/organization/admin-keys',
+} as const;
+
+export function isCredentialForm(method: unknown): method is 'manual' | 'prefilled' {
+  return method === 'manual' || method === 'prefilled';
+}
+
 export interface CredentialRole {
   issuer: string;
   sourceVariable: string;
@@ -21,14 +34,14 @@ const roles: Record<string, CredentialRole[]> = {
   sendgrid: [
     { issuer: 'SendGrid', sourceVariable: 'HYPERVIBE_SENDGRID_API_KEY', credentialKey: 'apiKey', destinationRole: 'provider-management',
       description: 'Manage the selected sender, domain or webhook through the Hypervibe connection. Select the permissions for that operation.',
-      permissions: [], creationUrl: 'https://app.sendgrid.com/settings/api_keys' },
+      permissions: [], creationUrl: CREDENTIAL_PAGES.sendgrid },
     { issuer: 'SendGrid', sourceVariable: 'SENDGRID_API_KEY', destinationRole: 'application-runtime',
-      description: 'Send email from the declared application runtime.', permissions: ['mail.send'], creationUrl: 'https://app.sendgrid.com/settings/api_keys' },
+      description: 'Send email from the declared application runtime.', permissions: ['mail.send'], creationUrl: CREDENTIAL_PAGES.sendgrid },
   ],
   railway: [
     { issuer: 'Railway', sourceVariable: 'HYPERVIBE_RAILWAY_TOKEN', credentialKey: 'apiToken', destinationRole: 'provider-management',
       description: 'Manage deployments with a Railway account token. Select "No workspace".', permissions: ['your account access across workspaces'],
-      creationUrl: 'https://railway.com/account/tokens' },
+      creationUrl: CREDENTIAL_PAGES.railway },
   ],
 };
 

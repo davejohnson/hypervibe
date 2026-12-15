@@ -1,4 +1,4 @@
-import { connectionRoles, type CredentialRole } from './connection-roles.js';
+import { CREDENTIAL_PAGES, connectionRoles, isCredentialForm, type CredentialRole } from './connection-roles.js';
 import { z } from 'zod';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import { recaptchaProvider, scopedRecaptchaProject } from '../spec/recaptcha.js';
@@ -34,16 +34,19 @@ function githubPackageKeyCommand(scope?: string): string {
   return `hv_connections provider="github"${scope ? ` scope="${scope}"` : ''} action="connect" role="packageReadToken"`;
 }
 
-export interface ConnectionGuidance {
+/** A documentation or login link alone does not mean a person needs a key. */
+export type ConnectionGuidance = {
   provider: string;
   displayName: string;
   tokenType: string;
-  setupUrl?: string;
   setupUrls?: Array<{ label: string; url: string }>;
   permissions: string[];
   credentialExample: string;
   notes?: string[];
-}
+} & (
+  | { setupMethod: 'manual' | 'prefilled'; setupUrl: string }
+  | { setupMethod: 'sign-in' | 'bootstrap' | 'native' | 'reference'; setupUrl?: string }
+);
 
 /** Non-secret context only; repository identity is a label, not an access grant. */
 export interface ConnectionGuidanceContext {
@@ -57,6 +60,7 @@ export interface ConnectionGuidanceContext {
 }
 
 export interface ConnectionSetupDetails {
+  setupMethod: ConnectionGuidance['setupMethod'];
   roles?: Array<CredentialRole & { tokenLabel: string }>;
   provider: string;
   project?: string;
@@ -186,6 +190,7 @@ export function credentialFieldsFromSchema(
 
 const GUIDANCE: Record<string, ConnectionGuidance> = {
   [recaptchaProvider]: {
+    setupMethod: 'native',
     provider: recaptchaProvider, displayName: 'Google reCAPTCHA',
     tokenType: 'Google Application Default Credentials or a private reference to a service account in the selected Google project',
     setupUrl: 'https://docs.cloud.google.com/recaptcha/docs/access-control',
@@ -197,34 +202,38 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     notes: ['Enable the reCAPTCHA Enterprise API in the Google project that owns the keys.'],
   },
   'gcp-dns': {
+    setupMethod: 'native',
     provider: 'gcp-dns', displayName: 'Google Cloud DNS', tokenType: 'A verified Google connection or application default credentials for the exact DNS project',
     setupUrl: 'https://docs.cloud.google.com/dns/docs/access-control',
     permissions: ['Read the selected managed zone and its record sets; create and read DNS changes; create, update and delete record sets only in the selected zone. Connection verification also lists managed zones.'],
-    credentialExample: 'hv_connections provider="gcp-dns" action="connect" scope="owner/repository" credentialsRef=".env#HYPERVIBE_GCP_DNS_CREDENTIALS"',
+    credentialExample: 'hv_connections provider="gcp-dns" action="add"',
     notes: ['Prefer an existing verified scoped Google connection. Hypervibe resolves available default credentials privately; no separate OpenTofu or cloud CLI operation is required.',
       'Select the exact DNS project and managed-zone name in environment.dns. DNS changes require a saved approved OpenTofu plan. Zone creation and DNSSEC changes are unavailable.'],
   },
   route53: {
+    setupMethod: 'native',
     provider: 'route53', displayName: 'Amazon Route 53', tokenType: 'An AWS default credential chain or scoped IAM access credentials, including a session token when required',
     setupUrl: 'https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/access-control-managing-permissions.html',
     permissions: ['Verify the account with sts:GetCallerIdentity. Allow route53:GetHostedZone, ListResourceRecordSets, GetDNSSEC and ChangeResourceRecordSets for the exact hosted zone, plus GetChange for its changes.'],
-    credentialExample: 'hv_connections provider="route53" action="connect" scope="owner/repository" credentialsRef=".env#HYPERVIBE_ROUTE53_CREDENTIALS"',
+    credentialExample: 'hv_connections provider="route53" action="add"',
     notes: ['An existing compatible verified AWS connection can be reused after its native account matches. Hosting can use another provider.',
       'Select the exact hosted-zone ID and account in environment.dns; Hypervibe manages the pinned OpenTofu runtime.'],
   },
   'azure-dns': {
+    setupMethod: 'reference',
     provider: 'azure-dns', displayName: 'Azure DNS', tokenType: 'A saved service principal with subscriptionId, tenantId, clientId and clientSecret',
     setupUrl: 'https://learn.microsoft.com/en-us/azure/dns/dns-protect-zones-recordsets',
     permissions: ['Read the subscription identity and exact public DNS zone; grant record management permissions scoped to that zone, for example the DNS Zone Contributor role.'],
-    credentialExample: 'hv_connections provider="azure-dns" action="connect" scope="owner/repository" credentialsRef=".env#HYPERVIBE_AZURE_DNS_CREDENTIALS"',
+    credentialExample: 'hv_connections provider="azure-dns" action="add" credentialsRef="file:/absolute/path/azure-dns.json"',
     notes: ['Azure DNS currently requires a service principal that works with both observation and the engine. Generic default-chain authentication is unavailable.',
       'Select the full zone ARM ID, subscription and resource group in environment.dns. Hypervibe does not automatically register resource providers or create zones.'],
   },
   appstoreconnect: {
+    setupMethod: 'manual',
     provider: 'appstoreconnect',
     displayName: 'App Store Connect',
     tokenType: 'App Store Connect team API key (keyId + issuerId + .p8 private key)',
-    setupUrl: 'https://appstoreconnect.apple.com/access/integrations/api',
+    setupUrl: CREDENTIAL_PAGES.appstoreconnect,
     permissions: [
       'Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).',
       'App Manager role covers TestFlight groups/testers, builds, metadata, and App Store submissions.',
@@ -237,6 +246,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   'aws-secrets': {
+    setupMethod: 'native',
     provider: 'aws-secrets',
     displayName: 'AWS Secrets Manager',
     tokenType: 'AWS SDK default credential chain or explicit IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)',
@@ -267,6 +277,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   'azure-postgres': {
+    setupMethod: 'manual',
     provider: 'azure-postgres',
     displayName: 'Azure Database for PostgreSQL',
     tokenType: 'Microsoft Entra application service principal (tenantId, clientId, and clientSecret) for one Azure subscription',
@@ -305,6 +316,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   azureblob: {
+    setupMethod: 'native',
     provider: 'azureblob',
     displayName: 'Azure Blob Storage',
     tokenType: 'Azure default credential chain (including Azure CLI login), or a Microsoft Entra service principal for unattended automation',
@@ -337,6 +349,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   cloudflare: {
+    setupMethod: 'prefilled',
     provider: 'cloudflare',
     displayName: 'Cloudflare',
     tokenType: 'Cloudflare User API Token as apiToken for simple DNS, custom domains, email routing, and Registrar/domain purchase; or Cloudflare Account API Token as apiToken for durable DNS, custom domains, and email routing automation, with a separate User API Token only when that account-token setup also buys domains',
@@ -377,6 +390,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   cloudrun: {
+    setupMethod: 'bootstrap',
     provider: 'cloudrun',
     displayName: 'Google Cloud Run',
     tokenType: 'Google Cloud service account JSON key',
@@ -408,6 +422,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   cloudsql: {
+    setupMethod: 'manual',
     provider: 'cloudsql',
     displayName: 'Google Cloud SQL',
     tokenType: 'Google Cloud service account JSON key',
@@ -422,6 +437,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     credentialExample: 'hv_connections provider="cloudsql" credentialsRef="file:/absolute/path/cloudsql.json"',
   },
   memorystore: {
+    setupMethod: 'manual',
     provider: 'memorystore',
     displayName: 'Google Cloud Memorystore',
     tokenType: 'Compatible verified Cloud Run Google identity, or a standalone Google Cloud service account JSON key',
@@ -443,6 +459,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   database: {
+    setupMethod: 'reference',
     provider: 'database',
     displayName: 'External database',
     tokenType: 'database connection URL',
@@ -450,6 +467,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     credentialExample: 'hv_connections provider="database" credentialsRef="dotenv:/absolute/path/.env#DATABASE_URL"',
   },
   aws: {
+    setupMethod: 'sign-in',
     provider: 'aws',
     displayName: 'Amazon Web Services',
     tokenType: 'One browser sign-in to AWS (any administrator, including the root user); Hypervibe then creates and stores its own limited deploy access',
@@ -467,6 +485,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   azure: {
+    setupMethod: 'sign-in',
     provider: 'azure',
     displayName: 'Microsoft Azure',
     tokenType: 'One browser sign-in to Azure (an Owner of the subscription); Hypervibe then creates and stores its own limited deploy access',
@@ -484,6 +503,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   gcs: {
+    setupMethod: 'native',
     provider: 'gcs',
     displayName: 'Google Cloud Storage',
     tokenType: 'Google Application Default Credentials, or service-account JSON for unattended automation',
@@ -512,6 +532,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   github: {
+    setupMethod: 'sign-in',
     provider: 'github',
     displayName: 'GitHub',
     tokenType: 'One browser sign-in to GitHub; nothing to create or paste',
@@ -526,6 +547,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   local: {
+    setupMethod: 'reference',
     provider: 'local',
     displayName: 'Local Docker',
     tokenType: 'local Docker socket path',
@@ -533,6 +555,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     credentialExample: 'hv_connections provider="local" credentials={"dockerSocket":"/var/run/docker.sock"}',
   },
   rds: {
+    setupMethod: 'manual',
     provider: 'rds',
     displayName: 'Amazon RDS',
     tokenType: 'AWS IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)',
@@ -552,6 +575,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   s3: {
+    setupMethod: 'native',
     provider: 's3',
     displayName: 'Amazon S3',
     tokenType: 'AWS default credential chain (AWS CLI profile, SSO, environment, or instance identity), or an explicit access-key pair for automation',
@@ -581,26 +605,28 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   railway: {
+    setupMethod: 'manual',
     provider: 'railway',
     displayName: 'Railway',
     tokenType: 'Railway Account API token (create with "No workspace" selected)',
-    setupUrl: 'https://railway.com/account/tokens',
+    setupUrl: CREDENTIAL_PAGES.railway,
     permissions: [
       'Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace.',
     ],
     credentialExample: 'hv_connections provider="railway" action="connect"',
     notes: [
       'action="connect" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app\'s .env. A token already kept in a private file still works: credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN".',
-      'Create the token at https://railway.com/account/tokens and select "No workspace" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.',
+      `Create the token at ${CREDENTIAL_PAGES.railway} and select "No workspace" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.`,
       'Do NOT use a Project token (from a project\'s settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs.',
       'If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_RAILWAY_TOKEN","workspaceId":"RAILWAY_WORKSPACE_ID"} so projects are created in the right workspace.',
     ],
   },
   sendgrid: {
+    setupMethod: 'manual',
     provider: 'sendgrid',
     displayName: 'SendGrid',
     tokenType: 'SendGrid management API key (Restricted Access for domain authentication; separate from the application sending key)',
-    setupUrl: 'https://app.sendgrid.com/settings/api_keys',
+    setupUrl: CREDENTIAL_PAGES.sendgrid,
     permissions: [
       'For domain authentication: whitelabel.read, whitelabel.create, whitelabel.update (SendGrid still names these scopes "whitelabel" even though the UI says Sender Authentication).',
       'For single-sender verification: SendGrid publishes no restricted scope for the /verified_senders API — use a Full Access key for this path; hypervibe checks user.email.* as a best-effort signal.',
@@ -615,13 +641,14 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   stripe: {
+    setupMethod: 'manual',
     provider: 'stripe',
     displayName: 'Stripe',
     tokenType: 'Stripe server API key for one environment: a restricted key (rk_test_... for a named sandbox or rk_live_... for production) is preferred; unrestricted sk_test_.../sk_live_... keys also work. Pass it in secretKey with the optional matching publishableKey (pk_test_.../pk_live_...). Legacy global sandboxSecretKey/liveSecretKey fields remain supported',
-    setupUrl: 'https://dashboard.stripe.com/apikeys',
+    setupUrl: CREDENTIAL_PAGES.stripe,
     setupUrls: [
       { label: 'Create or replace a named development sandbox', url: 'https://dashboard.stripe.com/' },
-      { label: 'Create the selected sandbox API key', url: 'https://dashboard.stripe.com/apikeys' },
+      { label: 'Create the selected sandbox API key', url: CREDENTIAL_PAGES.stripe },
       { label: 'Stripe sandbox setup guide', url: 'https://docs.stripe.com/sandboxes/dashboard/manage' },
     ],
     permissions: [
@@ -640,6 +667,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
   },
   'stripe-projects': {
+    setupMethod: 'native',
     provider: 'stripe-projects',
     displayName: 'Stripe Projects',
     tokenType: 'Official Stripe CLI with the Projects plugin, a linked repository, and an already-pulled active project environment; Hypervibe stores no Stripe Projects credential value',
@@ -693,6 +721,14 @@ export function connectionSetupUrl(
     return url.href;
   }
   return template;
+}
+
+export function cloudflareTokenForm(kind: 'user' | 'account', context: ConnectionGuidanceContext, permissions?: string): string {
+  const url = connectionSetupUrl(CLOUDFLARE_TOKEN_URLS[kind], context);
+  if (permissions) return `Create a replacement token using this pre-filled form (${permissions}): ${url}`;
+  return kind === 'account'
+    ? `Create or review Account API Tokens in Cloudflare at Manage Account > Account API Tokens: ${url}`
+    : `Create a User API Token in Cloudflare at My Profile > API Tokens: ${url}`;
 }
 
 export function getConnectionGuidance(
@@ -776,6 +812,7 @@ export function connectionSetupDetails(
   if (!guidance) {
     return {
       provider,
+      setupMethod: 'reference',
       ...(options.project ? { project: options.project } : {}),
       ...(options.scope ? { scope: options.scope } : {}),
       setupUrls: [],
@@ -818,6 +855,7 @@ export function connectionSetupDetails(
     ...(options.scope ? { scope: options.scope } : {}),
     ...(roles.length ? { roles } : {}),
     displayName: guidance.displayName,
+    setupMethod: onlyPackage ? 'prefilled' : guidance.setupMethod,
     tokenType: onlyPackage ? 'GitHub classic key with read:packages, pasted once so Railway can pull the app\'s private image' : guidance.tokenType,
     ...(recommendedSetupUrl
       ? { recommendedSetupUrl }
@@ -872,12 +910,13 @@ export function formatConnectionGuidance(
     ].join(' ');
   }
 
+  const pageLabel = isCredentialForm(guidance.setupMethod) ? 'Create or review it here' : 'Setup information';
   const parts = [
     options.intro ?? `Confirm the ${guidance.displayName} credential type and permissions${scopeText}.`,
     `Token/credential type: ${guidance.tokenType}.`,
     guidance.setupUrls?.length
-      ? `Create or review it here: ${guidance.setupUrls.map((entry) => `${entry.label}: ${entry.url}`).join('; ')}.`
-      : guidance.setupUrl ? `Create or review it here: ${guidance.setupUrl}.` : undefined,
+      ? `${pageLabel}: ${guidance.setupUrls.map((entry) => `${entry.label}: ${entry.url}`).join('; ')}.`
+      : guidance.setupUrl ? `${pageLabel}: ${guidance.setupUrl}.` : undefined,
     `Required permissions: ${guidance.permissions.join(' ')}`,
     guidance.notes?.length ? `Notes: ${guidance.notes.join(' ')}` : undefined,
     `Connect with: ${credentialExample(guidance, options)}.`,

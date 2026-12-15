@@ -105,6 +105,7 @@ import {
   connectionSetupDetails,
   type ConnectionGuidanceContext,
 } from '../domain/services/connection-guidance.js';
+import { isCredentialForm } from '../domain/services/connection-roles.js';
 import { githubPackagePullSetup } from '../adapters/providers/github/package-pull.js';
 import { removeServiceBinding, serviceBindingFor } from '../domain/services/spec.service.js';
 import { removeHostingEnvVars, syncHostingEnvVars } from '../domain/services/hosting-env.service.js';
@@ -467,7 +468,7 @@ export function connectionRecoveryHint(
   const providers = connectionProviders(uniqueBlocks).join(', ');
   const setup = uniqueBlocks.map((block) => providerConnectionSetup(block, options));
   const setupPages = setup
-    .filter((entry) => entry.recommendedSetupUrl)
+    .filter(entry => isCredentialForm(entry.setupMethod))
     .map((entry) => `${entry.provider}: ${entry.recommendedSetupUrl}`)
     .join('; ');
   const commands = setup.map((entry) => entry.credentialExample).join('; ');

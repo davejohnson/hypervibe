@@ -44,12 +44,20 @@ its own sign-in and private entry pages. A missing link is a guidance gap.
 | Let a workflow read a second repository | Check for existing access. Share the [owner review](github-infrastructure.md#let-a-workflow-read-a-second-private-repository) from `workflowAccess` when eligible. A missing secret alone never calls for creating a personal token. |
 | Replace the GitHub key for Railway image pulls | A matching log diagnostic includes `connectionSetup` only when the project uses that key. Use its project-labelled form and private connection command. |
 
-For each new credential role, return the direct form through the shared
-guidance, test the documented fields and the person’s remaining steps, and
-preserve sign-in when it suffices. If a provider has no reviewed template,
-use its direct page and explain what must be filled manually.
+Declare the provider’s `setupMethod` in the shared connection guidance.
+Use `prefilled` for a reviewed template and `manual` for a direct setup page.
+For `sign-in`, `native`, `bootstrap` or `reference`, start with that access
+method. A documentation link alone is no reason to ask for a key.
+Keep new credential roles and issuer links in the shared catalog. Return
+the setup data so the command result can give the agent the same instructions
+across tools.
 
 ## Validation
+
+The provider check covers registered providers, secret managers and their
+credential roles. The architecture check flags common hardcoded token URLs
+and requests outside shared guidance and private forms. Review new wording
+and provider-specific URLs that the check might miss.
 
 `src/tools/__tests__/connection-form-links.test.ts` exercises the real MCP server
 and serialized SDK transport for discovery, first setup, and reconnect guidance.

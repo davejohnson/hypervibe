@@ -8,7 +8,6 @@ export interface SecretManagerMetadata {
   name: SecretManagerProvider;
   displayName: string;
   credentialsSchema: z.ZodTypeAny;
-  setupHelpUrl?: string;
   credentials?: {
     defaultScalarKey?: string;
     supportsNativeCliAuth?: boolean;

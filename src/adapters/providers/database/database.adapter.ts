@@ -212,7 +212,6 @@ providerRegistry.register({
     displayName: 'Database',
     category: 'database',
     credentialsSchema: DatabaseCredentialsSchema,
-    setupHelpUrl: undefined,
     credentials: {
       defaultScalarKey: 'connectionUrl',
     },

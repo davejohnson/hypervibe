@@ -470,7 +470,6 @@ providerRegistry.register({
     displayName: 'Azure Blob Storage',
     category: 'storage',
     credentialsSchema: AzureBlobStorageCredentialsSchema,
-    setupHelpUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
     credentials: {
       automationSecretKeys: { AZURE_TENANT_ID: 'tenantId', AZURE_SUBSCRIPTION_ID: 'subscriptionId',
         AZURE_CLIENT_ID: 'clientId', AZURE_CLIENT_SECRET: 'clientSecret' },

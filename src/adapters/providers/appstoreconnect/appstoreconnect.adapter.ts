@@ -1216,7 +1216,6 @@ providerRegistry.register({
     displayName: 'App Store Connect',
     category: 'appstore',
     credentialsSchema: AppStoreConnectCredentialsSchema,
-    setupHelpUrl: 'https://appstoreconnect.apple.com/access/integrations/api',
   },
   factory: (credentials) => {
     const adapter = new AppStoreConnectAdapter();

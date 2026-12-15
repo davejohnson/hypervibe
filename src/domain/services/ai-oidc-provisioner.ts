@@ -23,9 +23,9 @@ import {
   GITHUB_ACTIONS_OIDC_ISSUER,
   OPENAI_WIF_DEFAULT_AUDIENCE,
 } from './workload-identity-federation.js';
+import { CREDENTIAL_PAGES } from './connection-roles.js';
 
 export const OPENAI_ADMIN_API_BASE = 'https://api.openai.com/v1';
-export const OPENAI_ADMIN_KEYS_URL = 'https://platform.openai.com/settings/organization/admin-keys';
 export const ANTHROPIC_ADMIN_API_BASE = 'https://api.anthropic.com/v1';
 export const ANTHROPIC_ADMIN_API_VERSION = '2026-10-21';
 
@@ -194,7 +194,7 @@ export async function provisionOpenAiWorkloadIdentity(params: {
 }): Promise<OpenAiOidcProvisionResult> {
   const apiKey = params.adminApiKey.trim();
   if (!apiKey) {
-    throw new Error(`Paste an OpenAI Organization Admin key from ${OPENAI_ADMIN_KEYS_URL}.`);
+    throw new Error(`Paste an OpenAI Organization Admin key from ${CREDENTIAL_PAGES.openaiAdmin}.`);
   }
   const fetchImpl = params.fetchImpl ?? fetch;
   const base = (params.baseUrl ?? OPENAI_ADMIN_API_BASE).replace(/\/+$/, '');
@@ -217,7 +217,7 @@ export async function provisionOpenAiWorkloadIdentity(params: {
       const status = (error as { status?: number }).status;
       if (status === 401 || status === 403) {
         throw new Error(
-          `OpenAI rejected that key (HTTP ${status}). Create an Organization Admin key at ${OPENAI_ADMIN_KEYS_URL} — standard project API keys cannot manage Workload Identity.`
+          `OpenAI rejected that key (HTTP ${status}). Create an Organization Admin key at ${CREDENTIAL_PAGES.openaiAdmin} — standard project API keys cannot manage Workload Identity.`
         );
       }
       throw error;

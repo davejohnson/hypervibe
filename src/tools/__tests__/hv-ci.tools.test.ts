@@ -221,6 +221,7 @@ describe('hv_ci_status', () => {
       }]);
       expect(eligible.warnings[0]).toContain(review);
       expect(eligible.agentInstruction.message).toContain('recommendedSetupUrl');
+      expect(eligible.agentInstruction.message).toContain('both repositories are private');
       expect(eligible.agentInstruction.message).toContain('Never use browser automation');
       inventory = Response.json({ message: 'private-provider-error' }, { status: 403 });
       const unknown = await status();

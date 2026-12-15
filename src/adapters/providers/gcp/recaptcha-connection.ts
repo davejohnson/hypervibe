@@ -32,7 +32,6 @@ export async function recaptchaAccessToken(saved: unknown, projectId: string): P
 providerRegistry.register({
   metadata: { name: recaptchaProvider, displayName: 'Google reCAPTCHA', category: 'security',
     credentialsSchema: authentication, credentials: { supportsNativeCliAuth: true },
-    setupHelpUrl: 'https://docs.cloud.google.com/recaptcha/docs/access-control',
     maturity: { integration: { connection: { status: 'live-unverified', access: 'read', summary: 'Checks the selected Google project and its reCAPTCHA key inventory.' } } } },
   factory: saved => ({
     async verify(scope?: string) {

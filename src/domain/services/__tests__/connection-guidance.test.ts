@@ -3,6 +3,8 @@ import { z } from 'zod';
 import '../../../server.js';
 import { providerRegistry } from '../../registry/provider.registry.js';
 import { secretManagerRegistry } from '../../registry/secretmanager.registry.js';
+import { connectionRoles } from '../connection-roles.js';
+import { commandError } from '../../../application/results.js';
 import {
   CLOUDFLARE_TOKEN_URLS,
   connectionSetupDetails,
@@ -44,6 +46,17 @@ describe('connection guidance', () => {
       const setup = connectionSetupDetails(provider);
       const scope = provider === 'google-recaptcha' ? 'owner/example#gcp:example-project' : 'owner/example';
       const scopedSetup = connectionSetupDetails(provider, { project: 'example', scope });
+      expect(scopedSetup.setupMethod, provider).toBeTruthy();
+      expect(scopedSetup.credentialExample, provider).not.toMatch(/action="connect".*credentialsRef=/);
+      const instruction = commandError('MISSING_CONNECTION', 'Missing', { details: { connectionSetup: scopedSetup } }).agentInstruction?.message;
+      const needsForm = record.setupMethod === 'manual' || record.setupMethod === 'prefilled';
+      expect(instruction, provider).toContain('Never use browser automation');
+      expect(instruction?.includes('recommendedSetupUrl'), provider).toBe(needsForm);
+      for (const role of connectionRoles(provider)) {
+        const form = role.credentialKey ? connectionSetupDetails(provider, { project: 'example', requiredCredentialKeys: [role.credentialKey] }) : setup;
+        expect(form.recommendedSetupUrl, role.sourceVariable).toMatch(/^https:\/\//);
+        expect(form.recommendedSetupUrl, role.sourceVariable).toBe(form.roles?.find(r => r.sourceVariable === role.sourceVariable)?.creationUrl);
+      }
       expect(record.displayName.trim().length, provider).toBeGreaterThan(0);
       expect(record.tokenType.trim().length, provider).toBeGreaterThan(0);
       expect(record.permissions.length, provider).toBeGreaterThan(0);
@@ -66,7 +79,7 @@ describe('connection guidance', () => {
 
       if (!noSetupUrlExpected.has(provider)) {
         expect(record.setupUrl, provider).toMatch(/^https?:\/\//);
-        expect(formatted, provider).toContain('Create or review it here:');
+        expect(formatted, provider).toContain(needsForm ? 'Create or review it here:' : 'Setup information:');
         expect(setup.recommendedSetupUrl, provider).toMatch(/^https?:\/\//);
         expect(setup.setupUrls.length, provider).toBeGreaterThan(0);
       }

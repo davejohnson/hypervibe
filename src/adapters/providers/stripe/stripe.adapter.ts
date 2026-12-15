@@ -633,7 +633,6 @@ providerRegistry.register({
     displayName: 'Stripe',
     category: 'payment',
     credentialsSchema: StripeCredentialsSchema,
-    setupHelpUrl: 'https://dashboard.stripe.com/apikeys',
   },
   factory: (credentials, onCredentialRejected) => {
     const adapter = new StripeAdapter();

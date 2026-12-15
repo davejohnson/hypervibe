@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import { readFileSync } from 'fs';
+import { readFileSync, readdirSync } from 'fs';
+import { join } from 'path';
+import { fileURLToPath } from 'url';
 
 const genericOrchestrationFiles: Array<[string, URL]> = [
   ['src/domain/plan/diff.engine.ts', new URL('../../domain/plan/diff.engine.ts', import.meta.url)],
@@ -50,6 +52,21 @@ const hostingProviderBranches = [
 ];
 
 describe('provider boundary architecture', () => {
+  it('keeps credential creation links and prompts in shared guidance and private forms', () => {
+    const root = fileURLToPath(new URL('../../', import.meta.url));
+    const page = /https:\/\/(?![^/]+\.googleapis\.com\/)[^\s'"\x60]+\/(?:personal-access-tokens|(?:api[-_]?)?(?:keys|tokens)|admin-keys|security_credentials|serviceaccounts|access\/integrations\/api)(?:\/(?:new|create|generate))?(?=[?#\s'"\x60]|$)/i;
+    const request = /['"\x60].*\b(?:create|generate|paste|enter|provide) (?:[\w-]+ ){0,4}(?:token|api key|pat)\b/i;
+    const violations: string[] = [];
+    for (const file of readdirSync(root, { recursive: true, encoding: 'utf8' })) {
+      if (!file.endsWith('.ts') || /__tests__|\.test\.ts|^test[\\/]/.test(file)) continue;
+      if (/(connection-guidance|connection-roles|local-secret-page|local-connect-page|ai-oidc-setup)\.ts$/.test(file)) continue;
+      readFileSync(join(root, file), 'utf8').split('\n').forEach((line, i) => {
+        if (page.test(line) || request.test(line)) violations.push(file + ':' + (i + 1));
+      });
+    }
+    expect(violations, 'Use the shared connection guidance for credential requests').toEqual([]);
+  });
+
   it('keeps hosted committed-spec inspection pure and read-only', () => {
     const source = readFileSync(
       new URL('../../application/hosted/committed-spec-inspection.ts', import.meta.url),

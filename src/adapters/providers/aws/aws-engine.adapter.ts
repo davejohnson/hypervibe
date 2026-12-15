@@ -101,7 +101,6 @@ providerRegistry.register({
     category: 'deployment',
     orchestration: { logs: { runtime: true } },
     credentialsSchema: AwsEngineCredentialsSchema,
-    setupHelpUrl: 'https://console.aws.amazon.com/',
     maturity: {
       lifecycle: {
         hosting: { status: 'planned', reason: 'The OpenTofu engine manages AWS infrastructure; this connection provides Hypervibe\'s access only.' },

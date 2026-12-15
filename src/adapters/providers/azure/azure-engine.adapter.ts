@@ -143,7 +143,6 @@ providerRegistry.register({
     orchestration: { logs: { runtime: true } },
     credentialsSchema: AzureEngineCredentialsSchema,
     credentials: { agentManagedKeys: ['monitoringResourceProviders', 'projectStateAccess'] },
-    setupHelpUrl: 'https://portal.azure.com/',
     maturity: {
       lifecycle: {
         hosting: { status: 'planned', reason: 'The OpenTofu engine manages Azure infrastructure; this connection provides Hypervibe\'s access only.' },

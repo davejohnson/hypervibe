@@ -21,7 +21,7 @@ import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField } from './schemas.js';
-import { commandSuccess, wrapCommandHandler, HvError, CORRECT_CALL, CREDENTIAL_HANDOFF, FORM_LINK_INSTRUCTION } from '../application/results.js';
+import { commandSuccess, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
 import { appliedContractMismatchResolutions } from '../application/resolutions.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -285,19 +285,8 @@ function diagnoseWorkflowLog(text: string, project: string, spec: ProjectSpec | 
 }
 
 function ciStatusResult(data: Record<string, unknown>, { warnings, workflowAccess }: CiDefinitionDiagnostics) {
-  const guidance: string[] = [];
-  if (workflowAccess.length) {
-    data.workflowAccess = workflowAccess;
-    guidance.push('Check for existing organization or environment access first. If both repositories are private, share the exact clickable workflowAccess[].recommendedSetupUrl for owner review when present. If the target is private and there is no review link, ask the owner how the job gets access. Never infer a personal token requirement from a missing secret.');
-  }
-  if (Array.isArray(data.diagnostics) && data.diagnostics.some(entry => entry.connectionSetup)) {
-    guidance.push(`For the separate image pull key, use diagnostics[].connectionSetup. ${FORM_LINK_INSTRUCTION}`);
-  } else if (workflowAccess.length) {
-    guidance.push(CREDENTIAL_HANDOFF);
-  }
-  return commandSuccess(data, { warnings, ...(guidance.length && {
-    agentInstruction: { action: 'ask_user', message: guidance.join(' ') },
-  }) });
+  if (workflowAccess.length) data.workflowAccess = workflowAccess;
+  return commandSuccess(data, { warnings });
 }
 
 function ciStatusOptionWarnings(

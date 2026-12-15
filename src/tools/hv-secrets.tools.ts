@@ -4,7 +4,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
-import { APP_KEYS_INSTRUCTION, CREDENTIAL_HANDOFF, commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
+import { CREDENTIAL_HANDOFF, commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
@@ -162,8 +162,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
             ? `Saved ${result.keys.join(', ')}. Run hv_launch env="${env}" (or hv_plan scope="infrastructure" and hv_apply) to move its services onto them.`
             : `Every key ${env} needs already has a value.`, next: ['hv_launch'] });
         }
-        return commandSuccess(result, { hint: result.message,
-          agentInstruction: { action: 'ask_user', message: result.url ? APP_KEYS_INSTRUCTION : `${result.message} ${CREDENTIAL_HANDOFF}` } });
+        return commandSuccess(result, { hint: result.message });
       }
       const selectedProject = projectRef
         ? ctx.resolveProjectOrThrow({ project: projectRef })

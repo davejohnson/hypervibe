@@ -7887,7 +7887,6 @@ providerRegistry.register({
     category: 'deployment',
     credentialsSchema: RailwayCredentialsSchema,
     storageRuntimeContract: 'railway-s3-url-style-v1',
-    setupHelpUrl: 'https://railway.com/account/tokens',
     credentials: {
       defaultScalarKey: 'apiToken',
       localEnvInputs: localConnectionRoleInputs('railway'),

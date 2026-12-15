@@ -14,11 +14,10 @@ import type {
   TrafficEdgeBinding,
 } from '../../../domain/ports/maintenance.port.js';
 import { normalizedTrafficOrigin } from '../../../domain/services/traffic-origin.js';
-import { CLOUDFLARE_TOKEN_URLS, connectionSetupUrl } from '../../../domain/services/connection-guidance.js';
+import { cloudflareTokenForm } from '../../../domain/services/connection-guidance.js';
 import type { Receipt } from '../../../domain/ports/provider.port.js';
 
 const CLOUDFLARE_API_URL = 'https://api.cloudflare.com/client/v4';
-const CLOUDFLARE_USER_TOKEN_URL = CLOUDFLARE_TOKEN_URLS.user;
 const CLOUDFLARE_DNS_PERMISSIONS = 'Zone > Zone > Read, Zone > Zone Settings > Read or Edit, and Zone > DNS > Edit/Write';
 const CLOUDFLARE_REGISTRAR_PERMISSIONS = 'Registrar write permissions on the target account';
 const CLOUDFLARE_PAGE_CAP = 1000;
@@ -246,31 +245,31 @@ function normalizeApiToken(token: string): string {
 }
 
 function tokenSetupHelp(kind: 'user' | 'account' | 'unknown', domain?: string): string {
-  const userTokenUrl = connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { scope: domain });
-  const accountTokenUrl = connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.account, { scope: domain });
+  const userForm = cloudflareTokenForm('user', { scope: domain });
+  const accountForm = cloudflareTokenForm('account', { scope: domain });
   const scope = domain ? ` for ${domain}` : '';
   if (kind === 'account') {
     return [
       `Cloudflare rejected this Account API Token${scope}. Account tokens usually start with cfat_.`,
-      `Create or review Account API Tokens in Cloudflare at Manage Account > Account API Tokens: ${accountTokenUrl}`,
+      accountForm,
       `For DNS automation, grant ${CLOUDFLARE_DNS_PERMISSIONS} for the target zone.`,
       'Account API Tokens also require accountId in the Hypervibe credentials.',
-      `Cloudflare Registrar domain registration is not supported by Account API Tokens; use a User API Token from My Profile > API Tokens if Hypervibe needs to buy domains: ${userTokenUrl}`,
+      `Cloudflare Registrar domain registration is not supported by Account API Tokens. If Hypervibe needs to buy domains, use a separate token. ${userForm}`,
     ].join(' ');
   }
   if (kind === 'user') {
     return [
       `Cloudflare rejected this User API Token${scope}. User tokens usually start with cfut_.`,
-      `Create a User API Token in Cloudflare at My Profile > API Tokens: ${userTokenUrl}`,
+      userForm,
       `Review the pre-filled permissions and grant ${CLOUDFLARE_DNS_PERMISSIONS} for the target zone.`,
       'Use the token secret itself as apiToken/CLOUDFLARE_API_TOKEN, not the token name, token id, or legacy Global API Key.',
     ].join(' ');
   }
   return [
     `Cloudflare rejected this API token${scope}.`,
-    `For the simplest DNS/custom-domain/email automation setup, create a User API Token under My Profile > API Tokens: ${userTokenUrl}`,
+    `For DNS, custom domains and email, a user token is simplest. ${userForm}`,
     `Grant ${CLOUDFLARE_DNS_PERMISSIONS} for the target zone.`,
-    `For durable account-owned automation that should not be tied to a user, create an Account API Token under Manage Account > Account API Tokens: ${accountTokenUrl} and pass accountId.`,
+    `For durable account-owned automation, pass accountId. ${accountForm}`,
     'User API Tokens usually start with cfut_; Account API Tokens usually start with cfat_.',
     'Cloudflare Registrar/domain purchase requires a User API Token; Account API Tokens are not supported for Registrar.',
     'Do not use the legacy Global API Key.',
@@ -288,7 +287,7 @@ function registrarTokenSetupHelp(domain?: string): string {
   const scope = domain ? ` for ${domain}` : '';
   return [
     `Cloudflare Registrar/domain purchase${scope} requires a Cloudflare User API Token, not an Account API Token.`,
-    `Create the User API Token at My Profile > API Tokens: ${connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { scope: domain })}`,
+    cloudflareTokenForm('user', { scope: domain }),
     `Grant ${CLOUDFLARE_REGISTRAR_PERMISSIONS}.`,
     'For a single-token setup, store that User API Token as apiToken/CLOUDFLARE_API_TOKEN; it can handle DNS and Registrar when it has both permission sets.',
     'For a durable account-token setup, keep the Account API Token as apiToken/CLOUDFLARE_API_TOKEN and store the User API Token as registrarApiToken/CLOUDFLARE_REGISTRAR_API_TOKEN.',
@@ -377,7 +376,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       // Connecting proves the token can read DNS but cannot prove DNS Edit without
       // writing, so a refused DNS write most likely means that permission was dropped.
       const dnsEditHint = method !== 'GET' && /\/dns_records/.test(endpoint) && (response.status === 401 || response.status === 403)
-        ? ` The Cloudflare token can likely read DNS but not edit it. Create a replacement from this pre-filled form (it includes Zone > DNS > Edit): ${CLOUDFLARE_TOKEN_URLS.user}. Then reconnect with hv_connections provider="cloudflare" action="connect" and plan again.`
+        ? ` The Cloudflare token can likely read DNS but not edit it. ${cloudflareTokenForm('user', {}, 'it includes Zone > DNS > Edit')}. Then reconnect with hv_connections provider="cloudflare" action="connect" and plan again.`
         : '';
       throw new CloudflareApiError(
         `Cloudflare API error: ${errorMsg || `HTTP ${response.status}`}${dnsEditHint}`,
@@ -523,7 +522,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     const staleScopeNote = connectionScope && connectionScope !== zoneName
       ? ` Also remove the older "${connectionScope}" Cloudflare connection (hv_connections provider="cloudflare" action="remove" scope="${connectionScope}") so it does not shadow "${zoneName}".`
       : '';
-    const workerPermissionGuidance = `The Cloudflare token for ${hostname} cannot manage Workers. Create a replacement from this pre-filled form (keep Zone > Workers Routes > Edit and Account > Workers Scripts > Edit, and select your account under Account Resources and ${zoneName} under Zone Resources): ${connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { ...scope, scope: zoneName })}. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${zoneName}" and retry.${staleScopeNote}`;
+    const workerPermissionGuidance = `The Cloudflare token for ${hostname} cannot manage Workers. ${cloudflareTokenForm('user', { ...scope, scope: zoneName }, `keep Zone > Workers Routes > Edit and Account > Workers Scripts > Edit, and select your account under Account Resources and ${zoneName} under Zone Resources`)}. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${zoneName}" and retry.${staleScopeNote}`;
 
     try {
       await this.listPaginated<{ id: string; pattern: string; script?: string }>(
@@ -639,7 +638,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       // A DNS-only token cannot read Workers; say exactly which permissions to add.
       const denied = /authentication error|unauthorized|forbidden/i.test(error instanceof Error ? error.message : String(error));
       return { state: 'unknown', hostname, markerVerified: false, reason: denied
-        ? `The Cloudflare token cannot manage Workers. Create a replacement from this pre-filled form (it includes Zone > Workers Routes > Edit and Account > Workers Scripts > Edit; narrow it to this zone and account before creating): ${connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { scope: hostname })}. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${hostname}" and plan again.`
+        ? `The Cloudflare token cannot manage Workers. ${cloudflareTokenForm('user', { scope: hostname }, 'it includes Zone > Workers Routes > Edit and Account > Workers Scripts > Edit. Narrow it to this zone and account before creating')}. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${hostname}" and plan again.`
         : 'maintenance_edge_observation_failed' };
     }
   }
@@ -1529,7 +1528,6 @@ providerRegistry.register({
     displayName: 'Cloudflare',
     category: 'dns',
     credentialsSchema: CloudflareCredentialsSchema,
-    setupHelpUrl: CLOUDFLARE_USER_TOKEN_URL,
     credentials: {
       defaultScalarKey: 'apiToken',
       hostedMonitoring: { credentialKind: 'cloudflare-api-token', credentialKey: 'apiToken', scope: 'project' },

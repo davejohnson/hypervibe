@@ -367,7 +367,6 @@ providerRegistry.register({
     displayName: 'Amazon S3',
     category: 'storage',
     credentialsSchema: S3StorageCredentialsSchema,
-    setupHelpUrl: 'https://console.aws.amazon.com/iam/home#/security_credentials',
     credentials: {
       automationSecretKeys: { AWS_ACCESS_KEY_ID: 'accessKeyId', AWS_SECRET_ACCESS_KEY: 'secretAccessKey' },
       supportsNativeCliAuth: true,

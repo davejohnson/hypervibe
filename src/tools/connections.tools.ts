@@ -36,10 +36,10 @@ import {
   formatConnectionGuidance,
   getConnectionGuidance,
 } from '../domain/services/connection-guidance.js';
-import type { ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
+import type { ConnectionGuidance, ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, confirmField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall, CREDENTIAL_HANDOFF, FORM_LINK_INSTRUCTION, KEY_PAGE_INSTRUCTION } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall, CREDENTIAL_HANDOFF } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
@@ -149,6 +149,7 @@ function setupDetails(provider: string, context: ConnectionGuidanceContext) {
 type ProviderDiscoveryEntry = {
   name: string;
   displayName: string;
+  setupMethod?: ConnectionGuidance['setupMethod'];
   setupHelpUrl?: string;
   setupHelpUrls?: Array<{ label: string; url: string }>;
   tokenType?: string;
@@ -166,7 +167,7 @@ type ProviderDiscoveryEntry = {
 
 function providerDiscoveryEntry(metadata: Pick<
   ProviderMetadata,
-  'name' | 'displayName' | 'setupHelpUrl' | 'credentialsSchema' | 'credentials' | 'maturity' | 'lifecycle'
+  'name' | 'displayName' | 'credentialsSchema' | 'credentials' | 'maturity' | 'lifecycle'
 >, context: ConnectionGuidanceContext = {}): ProviderDiscoveryEntry {
   const guidance = getConnectionGuidance(metadata.name, context);
   const browserSignIn = metadata.credentials?.guidedSetupAction;
@@ -184,9 +185,10 @@ function providerDiscoveryEntry(metadata: Pick<
     ...(metadata.credentials?.environmentVariableAliases?.length
       ? { environmentVariableAliases: metadata.credentials.environmentVariableAliases }
       : {}),
-    ...(guidance?.setupUrl || metadata.setupHelpUrl ? { setupHelpUrl: guidance?.setupUrl ?? metadata.setupHelpUrl } : {}),
+    ...(guidance?.setupUrl ? { setupHelpUrl: guidance.setupUrl } : {}),
     ...(guidance?.setupUrls?.length ? { setupHelpUrls: guidance.setupUrls } : {}),
     ...(guidance ? {
+      setupMethod: guidance.setupMethod,
       tokenType: guidance.tokenType,
       requiredPermissions: guidance.permissions,
       credentialExample: guidance.credentialExample,
@@ -538,7 +540,6 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             : { next: ['hv_launch', 'hv_plan'] })
           : commandSuccess(result, {
             hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
-            agentInstruction: { action: 'ask_user', message: KEY_PAGE_INSTRUCTION },
             next: ['hv_connections'],
           });
       }
@@ -589,8 +590,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         }
         const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
         return commandSuccess(result, {
-          hint: `Tell the user a ${label} keyless OIDC setup page is open in their browser and give them the link in case it did not open. They paste their temporary credential there, never in chat or a file. Call action="connect" provider="${provider}" again after they finish.`,
-          agentInstruction: { action: 'ask_user', message: `Ask the user to finish the keyless ${label} OIDC setup in the browser tab that opened, then continue.` },
+          hint: result.url ? `Have the user finish keyless ${label} setup on the private page, then repeat action="connect" provider="${provider}".` : result.message,
           next: ['hv_connections'],
         });
       }
@@ -608,7 +608,6 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           ? commandSuccess(result, { next: ['hv_launch', 'hv_plan'] })
           : commandSuccess(result, {
             hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
-            agentInstruction: { action: 'ask_user', message: KEY_PAGE_INSTRUCTION },
             next: ['hv_connections'],
           });
       }
@@ -641,9 +640,6 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           connectionSetup,
         }, {
           hint: 'Setup guidance only. No credential was resolved, connection verified or setup preview created. Provider-owned bootstrap takes precedence.',
-          ...(connectionSetup.recommendedSetupUrl && {
-            agentInstruction: { action: 'ask_user', message: `Prefer provider-owned sign-in or bootstrap. For a required credential form, use connectionSetup. ${FORM_LINK_INSTRUCTION}` },
-          }),
         });
       }
       const sharedGcpFields = {
