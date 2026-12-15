@@ -386,8 +386,12 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
           }
           try {
             if (section === 'definitions' || section === 'workflows') {
-              const values = await canonical.ci.listDefinitions(canonical.repository);
-              data[section] = values;
+              const listed = data.definitions ?? data.workflows;
+              if (Array.isArray(listed)) {
+                data[section] = listed;
+                continue;
+              }
+              data[section] = await canonical.ci.listDefinitions(canonical.repository, warnings);
             } else if (section === 'runs') {
               const selected = definition ?? workflow;
               if (!selected) throw new HvError('VALIDATION', 'definition is required when include contains "runs".');
@@ -465,8 +469,12 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             }
             case 'definitions':
             case 'workflows': {
-              const workflows = await adapter.listWorkflows(owner, repo);
-              data[section] = workflows.workflows.map((w) => ({ id: w.id, name: w.name, path: w.path, state: w.state }));
+              const listed = data.definitions ?? data.workflows;
+              if (Array.isArray(listed)) {
+                data[section] = listed;
+                break;
+              }
+              data[section] = await adapter.listWorkflowSummaries(owner, repo, warnings);
               break;
             }
             case 'runs': {

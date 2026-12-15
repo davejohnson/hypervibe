@@ -61,15 +61,10 @@ export class GitHubActionsOperationsAdapter implements CiOperationsPort {
     return this.adapter.workflowProgress(owner, repo, runId, attempt);
   }
 
-  async listDefinitions(repository: CodeRepositoryIdentity) {
+  async listDefinitions(repository: CodeRepositoryIdentity, warnings?: string[]) {
     const [owner, repo] = repositoryParts(repository);
-    const response = await this.adapter.listWorkflows(owner, repo);
-    return response.workflows.map((workflow) => ({
-      id: String(workflow.id),
-      name: workflow.name,
-      path: workflow.path,
-      state: workflow.state,
-    }));
+    const workflows = await this.adapter.listWorkflowSummaries(owner, repo, warnings);
+    return workflows.map(workflow => ({ ...workflow, id: String(workflow.id) }));
   }
 
   async listRuns(repository: CodeRepositoryIdentity, definition: string, limit: number): Promise<CiRunSummary[]> {

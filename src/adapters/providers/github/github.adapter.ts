@@ -1,5 +1,6 @@
 import { gitHubApiFetch, GitHubApiError, RejectedGitHubToken } from './github-api-fetch.js';
 import { workflowProgress } from './github-actions-progress.js';
+import { checkoutWarnings } from './github-checkout-access.js';
 export { GitHubApiError } from './github-api-fetch.js';
 import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
 import type { ReleaseArtifact, ReleaseRun, RollbackHistoryReader, WorkflowAttemptJob, WorkflowHistory } from '../../../domain/ports/github-workflow-history.port.js';
@@ -974,6 +975,21 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     const identity = definition.startsWith('.github/workflows/') ? definition.slice('.github/workflows/'.length) : definition;
     if (!identity.trim() || identity.includes('/')) throw new Error('Exact workflow id or file name is required.');
     return this.request('GET', `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/${encodeURIComponent(identity)}`);
+  }
+
+  async listWorkflowSummaries(owner: string, repo: string, warnings?: string[]) {
+    const response = await this.listWorkflows(owner, repo);
+    const workflows = response.workflows.map(({ id, name, path, state }) => ({ id, name, path, state }));
+    // Only status requests diagnostics. Resolving an ID for dispatch must stay a single lookup.
+    if (warnings) {
+      if (response.total_count !== workflows.length) warnings.push('GitHub returned an incomplete workflow list. Only the listed workflows were checked for checkout access.');
+      try {
+        warnings.push(...await checkoutWarnings(this, owner, repo, workflows));
+      } catch {
+        warnings.push('Hypervibe could not verify checkout access for these workflows.');
+      }
+    }
+    return workflows;
   }
 
   /**
