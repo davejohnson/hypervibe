@@ -51,8 +51,9 @@ export interface ConnectionGuidanceContext {
   scope?: string;
   project?: string;
   repositoryUrl?: string;
-  /** Provider-native non-secret account identity, when independently known. */
+  /** Provider-native non-secret identities, when independently known. */
   accountId?: string;
+  zoneId?: string;
 }
 
 export interface ConnectionSetupDetails {
@@ -355,10 +356,11 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
       `For durable team/service automation that should not be tied to one user, create a Cloudflare Account API Token from the pre-filled Hypervibe template at ${CLOUDFLARE_TOKEN_URLS.account} and map it as apiToken/CLOUDFLARE_API_TOKEN plus accountId/CLOUDFLARE_ACCOUNT_ID.`,
       'For DNS/custom domains with either token type: grant Zone -> Zone -> Read.',
       'For DNS/custom domains with either token type: grant Zone -> DNS -> Edit.',
+      'For maintenance pages and traffic changes during migrations, the template includes Zone -> Workers Routes -> Edit and Account -> Workers Scripts -> Edit.',
       'For canonical hostname redirects (such as www to apex): grant Zone -> Single Redirect -> Edit (included in the pre-filled Hypervibe token template).',
       'For Railway/custom-domain verification and some zone lookups: grant Zone -> Zone Settings -> Read or Edit.',
       'For DNS/custom domains with either token type: Zone Resources must be Include -> Specific zone -> the target domain, for example hlspropertycare.com.',
-      'For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. The user-token template initially selects all accounts/zones because Cloudflare template URLs accept ids, not domain names; narrow both selectors before creating the token.',
+      'For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. If the template selects all accounts or zones, narrow both selectors before creating the token.',
       'For email routing only: grant Zone -> Zone Settings -> Edit (to enable Email Routing DNS), Zone -> Email Routing Rules -> Edit, and Account -> Email Routing Addresses -> Edit.',
       'For Turnstile widgets only: grant Account -> Turnstile -> Edit, with Account Resources including the account declared in the environment\'s turnstile settings.',
       'For accountId auto-resolution: grant Account -> Account Settings -> Read; otherwise pass accountId/CLOUDFLARE_ACCOUNT_ID explicitly.',
@@ -366,7 +368,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     ],
     credentialExample: 'single User API Token: hv_connections provider="cloudflare" scope="example.com" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"CLOUDFLARE_API_TOKEN","accountId":"CLOUDFLARE_ACCOUNT_ID"}; account-token setup that also buys domains: hv_connections provider="cloudflare" scope="example.com" credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"CLOUDFLARE_API_TOKEN","accountId":"CLOUDFLARE_ACCOUNT_ID","registrarApiToken":"CLOUDFLARE_REGISTRAR_API_TOKEN"}',
     notes: [
-      `Create user tokens with ${CLOUDFLARE_TOKEN_URLS.user}; create account tokens with ${CLOUDFLARE_TOKEN_URLS.account}. Both links pre-fill the token name plus Zone Read, Zone Settings Read, DNS Edit, and Account Settings Read.`,
+      `Create user tokens with ${CLOUDFLARE_TOKEN_URLS.user} or account tokens with ${CLOUDFLARE_TOKEN_URLS.account}. Both links pre-fill the token name, Zone Read, Zone Settings Read, DNS Edit, Workers Routes Edit, Workers Scripts Edit, Single Redirect Edit and Account Settings Read.`,
       'User API Tokens are fine for DNS, custom domains, and email routing, and are the simplest path when Hypervibe may also register domains. New user tokens use the documented cfut_ prefix.',
       'Account API Tokens are for durable service-principal style automation that should survive an individual user leaving the account. New account tokens use the documented cfat_ prefix (older tokens are unprefixed and still work). Cloudflare lists Registrar as NOT supported by Account API Tokens, so account-token setups need a User API Token only for Registrar/domain purchase.',
       'If the spec does not purchase/register domains, omit registrarApiToken. If apiToken is a User API Token with Registrar permissions, omit registrarApiToken even when registering domains.',
@@ -680,10 +682,14 @@ export function connectionSetupUrl(
     const scope = formLabel(options.scope);
     const context = scope && /^[A-Za-z0-9*.-]{1,253}$/.test(scope) ? scope : project;
     const accountId = options.accountId && /^[a-f0-9]{32}$/i.test(options.accountId) ? options.accountId : undefined;
-    if (!context && !accountId) return template;
+    const zoneId = options.zoneId && /^[a-f0-9]{32}$/i.test(options.zoneId) ? options.zoneId : undefined;
+    if (!context && !accountId && !zoneId) return template;
     const url = new URL(template);
     if (context) url.searchParams.set('name', limitLabel(`Hypervibe DNS and domains: ${context}`, 120));
-    if (accountId && template === CLOUDFLARE_TOKEN_URLS.user) url.searchParams.set('accountId', accountId);
+    if (template === CLOUDFLARE_TOKEN_URLS.user) {
+      if (accountId) url.searchParams.set('accountId', accountId);
+      if (zoneId) url.searchParams.set('zoneId', zoneId);
+    }
     return url.href;
   }
   return template;
@@ -694,7 +700,7 @@ export function getConnectionGuidance(
   options: ConnectionGuidanceContext = {}
 ): ConnectionGuidance | undefined {
   const guidance = GUIDANCE[provider];
-  if (!guidance || !options.scope && !options.project && !options.repositoryUrl && !options.accountId) return guidance;
+  if (!guidance || !options.scope && !options.project && !options.repositoryUrl && !options.accountId && !options.zoneId) return guidance;
   const templates = provider === 'cloudflare' ? Object.values(CLOUDFLARE_TOKEN_URLS) : [];
   const replacements = templates.map(template => [template, connectionSetupUrl(template, options)] as const);
   const resolve = (text: string) => replacements.reduce((result, [template, url]) => result.replaceAll(template, url), text);

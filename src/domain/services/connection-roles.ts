@@ -9,7 +9,7 @@ export interface CredentialRole {
 }
 
 /** GitHub's form for the one key still pasted: read:packages, so Railway can pull the app's private image. */
-export const GITHUB_PACKAGE_KEY_URL = 'https://github.com/settings/tokens/new?scopes=read:packages';
+const GITHUB_PACKAGE_KEY_URL = 'https://github.com/settings/tokens/new?scopes=read:packages';
 
 const roles: Record<string, CredentialRole[]> = {
   github: [
@@ -27,7 +27,7 @@ const roles: Record<string, CredentialRole[]> = {
   ],
   railway: [
     { issuer: 'Railway', sourceVariable: 'HYPERVIBE_RAILWAY_TOKEN', credentialKey: 'apiToken', destinationRole: 'provider-management',
-      description: 'Manage deployments through the selected Railway workspace connection.', permissions: ['selected workspace access'],
+      description: 'Manage deployments with a Railway account token. Select "No workspace".', permissions: ['your account access across workspaces'],
       creationUrl: 'https://railway.com/account/tokens' },
   ],
 };

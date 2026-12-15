@@ -4,7 +4,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
-import { commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
+import { APP_KEYS_INSTRUCTION, CREDENTIAL_HANDOFF, commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
@@ -136,6 +136,9 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         const revealed = await revealGeneratedSecret(ctx, { project, spec: specResult.spec, environmentName: env, key: requested[0]! });
         if (revealed.status === 'blocked') return commandError('VALIDATION', revealed.message);
         return commandSuccess(revealed, {
+          ...(revealed.status === 'waiting' && {
+            agentInstruction: { action: 'ask_user', message: `Only the user may view the secret. Share the private link if present. ${CREDENTIAL_HANDOFF}` },
+          }),
           hint: revealed.status === 'viewed'
             ? `The user copied ${revealed.key} on the local page. The value was not returned to you; do not ask for it.`
             : 'Tell the user the page is open in their browser and give them the link. The value is shown only there; never ask them to paste it into chat.',
@@ -159,8 +162,8 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
             ? `Saved ${result.keys.join(', ')}. Run hv_launch env="${env}" (or hv_plan scope="infrastructure" and hv_apply) to move its services onto them.`
             : `Every key ${env} needs already has a value.`, next: ['hv_launch'] });
         }
-        return commandSuccess(result, { hint: 'Tell the user the page is open in their browser and give them the link. Call again after they finish.',
-          agentInstruction: { action: 'ask_user', message: 'Ask the user to add each key on the page that opened (never in chat), then continue.' } });
+        return commandSuccess(result, { hint: result.message,
+          agentInstruction: { action: 'ask_user', message: result.url ? APP_KEYS_INSTRUCTION : `${result.message} ${CREDENTIAL_HANDOFF}` } });
       }
       const selectedProject = projectRef
         ? ctx.resolveProjectOrThrow({ project: projectRef })

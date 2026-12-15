@@ -76,6 +76,8 @@ describe('paste page for a provider key', () => {
     const { page, result } = await paste({ provider: 'railway', credentialKey: 'apiToken' }, ['railway-private-token']);
 
     expect(page.body).toContain('https://railway.com/account/tokens');
+    expect(page.body).toContain('across workspaces');
+    expect(page.body).not.toContain('selected workspace access');
     expect(result).toMatchObject({ status: 'connected', provider: 'railway', scope: 'global' });
     expect(JSON.stringify(result)).not.toContain('railway-private-token');
     expect(stored('railway')).toMatchObject({ status: 'verified', credentials: { apiToken: 'railway-private-token' } });

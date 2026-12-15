@@ -30,6 +30,25 @@ token templates never receive the user-template-only account/zone parameters.
 The classic description caps are conservative product bounds,
 not additional claims about their browser-form schemas.
 
+## Who handles the form
+
+The agent shares the exact clickable link. The person reviews permissions,
+creates the key and enters it privately. Never use browser automation to open,
+inspect, fill or submit a credential or secret page. Hypervibe can still start
+its own sign-in and private entry pages. A missing link is a guidance gap.
+
+| What the person needs | What the tool returns |
+| --- | --- |
+| Connect a provider | Use `connectionSetup.recommendedSetupUrl` for the provider form. The same setup accompanies a pending key page. Its separate `url` is where the person pastes the key. |
+| Add app keys | `keySetup` pairs known keys with each issuer's `recommendedSetupUrl`. The private page can also offer existing file values. Unknown issuers get no invented link. |
+| Let a workflow read a second repository | Check for existing access. Share the [owner review](github-infrastructure.md#let-a-workflow-read-a-second-private-repository) from `workflowAccess` when eligible. A missing secret alone never calls for creating a personal token. |
+| Replace the GitHub key for Railway image pulls | A matching log diagnostic includes `connectionSetup` only when the project uses that key. Use its project-labelled form and private connection command. |
+
+For each new credential role, return the direct form through the shared
+guidance, test the documented fields and the person’s remaining steps, and
+preserve sign-in when it suffices. If a provider has no reviewed template,
+use its direct page and explain what must be filled manually.
+
 ## Validation
 
 `src/tools/__tests__/connection-form-links.test.ts` exercises the real MCP server
@@ -43,5 +62,5 @@ authenticated browser forms, and actual agent responses remain separate checks.
 GitHub repository access no longer uses a form: it is the browser sign-in
 (`hv_connections provider="github" action="connect"`), so the earlier
 repository-key templates are gone. The package-key link carries the project and
-role in its description; the Railway log-only diagnostic uses the plain link
-because it knows no reviewed repository identity.
+role in its description. A Cloudflare user template can use the verified
+account and zone IDs on permission errors when both are known.

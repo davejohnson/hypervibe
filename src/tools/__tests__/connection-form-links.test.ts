@@ -40,6 +40,27 @@ async function withClient(run: (client: Client) => Promise<void>) {
 // in docs/connection-form-links.md, not request-derived API response fixtures.
 // No credential creation or authenticated provider browser is exercised here.
 describe('contextual credential forms through MCP', () => {
+  it.each([
+    ['cloudflare', 'dash.cloudflare.com'],
+    ['railway', 'railway.com'],
+    ['sendgrid', 'app.sendgrid.com'],
+  ])('hands the %s form to the person on both discovery and a missing connection', async (provider, host) => {
+    await withClient(async client => {
+      for (const action of ['describe', 'verify']) {
+        const body = parseToolEnvelope(await client.callTool({
+          name: 'hv_connections', arguments: { provider, action, scope: 'shop.example.com' },
+        }));
+        const result = action === 'describe' ? body.data : body.error?.details;
+        expect(result).toMatchObject({ connectionSetup: {
+          recommendedSetupUrl: expect.stringContaining('https://' + host + '/'),
+        } });
+        expect(body.agentInstruction).toMatchObject({ action: 'ask_user' });
+        expect(body.agentInstruction?.message).toContain('recommendedSetupUrl');
+        expect(body.agentInstruction?.message).toContain('Never use browser automation');
+      }
+    });
+  });
+
   it.each(['tool description', 'discovery hint'])('%s requires contextual setup before showing a human form', async surface => {
     await withClient(async client => {
       const tool = (await client.listTools()).tools.find(candidate => candidate.name === 'hv_connections')!;
@@ -96,6 +117,18 @@ describe('contextual credential forms through MCP', () => {
     expect(cloudflare.searchParams.get('name')!.length).toBe(120);
     expect(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { project: 'github_pat_secretshouldnotbeemitted' })).toBe(CLOUDFLARE_TOKEN_URLS.user);
     expect(connectionSetupUrl('https://example.test/form?existing=true', { project: 'storefront' })).toBe('https://example.test/form?existing=true');
+  });
+
+  it('narrows the Cloudflare user template to verified resource IDs only', () => {
+    const context = { scope: 'shop.example.com', accountId: 'a'.repeat(32), zoneId: 'b'.repeat(32) };
+    const user = new URL(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, context));
+    expect(user.searchParams.get('zoneId')).toBe(context.zoneId);
+    expect(user.searchParams.get('accountId')).toBe(context.accountId);
+    const account = new URL(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.account, context));
+    expect(account.searchParams.has('zoneId')).toBe(false);
+    expect(account.searchParams.has('accountId')).toBe(false);
+    const invalid = new URL(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.user, { ...context, zoneId: 'unverified' }));
+    expect(invalid.searchParams.get('zoneId')).toBe('all');
   });
 
   it('does not ask for a GitHub key when Railway cannot see the repository', () => {

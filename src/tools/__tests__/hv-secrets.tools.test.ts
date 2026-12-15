@@ -22,6 +22,7 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
 import { CommandRegistry } from '../../application/commands.js';
 import { createToolContext } from '../../application/context.js';
+import * as engineSecrets from '../../application/engine-secrets.js';
 import { registerHvSecretsTools } from '../hv-secrets.tools.js';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
 
@@ -66,6 +67,28 @@ async function makeClient() {
 }
 
 describe('reduced secret command surface', () => {
+  it.each(['cloudrun', 'aws', 'azure'])('hands the private page to the person for app keys on %s', async provider => {
+    const project = new ProjectRepository().create({ name: 'customer-keys' });
+    new SpecStore().replace(project, projectSpecSchema.parse({ version: 1, project: project.name,
+      environments: { staging: { hosting: { provider }, services: { web: {} } } } }));
+    const url = 'http://127.0.0.1:1234/connect/example';
+    const key = 'STRIPE_SECRET_KEY';
+    const keySetup = [{ key, recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys' }];
+    vi.spyOn(engineSecrets, 'collectOutsideKeys').mockResolvedValue({ status: 'needs_secrets', keys: [key], url, keySetup, message: 'Waiting' });
+    vi.spyOn(engineSecrets, 'revealGeneratedSecret').mockResolvedValue({ status: 'waiting', key: 'JWT_SECRET', url, message: 'Waiting' });
+    const t = await makeClient();
+    try {
+      const args = { project: project.name, env: 'staging' };
+      const collect = await t.call('hv_secrets', { ...args, action: 'collect', key });
+      expect(collect.data).toMatchObject({ url, keySetup });
+      expect(collect.agentInstruction.message).toContain('Never use browser automation');
+      const reveal = await t.call('hv_secrets', { ...args, action: 'reveal', key: 'JWT_SECRET' });
+      expect(reveal.data.url).toBe(url);
+      expect(reveal.data.keySetup).toBeUndefined();
+      expect(reveal.agentInstruction.message).toContain('Never use browser automation');
+    } finally { await t.close(); }
+  });
+
   it.each(['cloudrun', 'aws', 'azure'])('rejects the retired actions before looking up credentials on %s', async provider => {
     const ctx = createToolContext();
     const project = ctx.repos.projects.create({ name: 'secret-actions', defaultPlatform: 'railway' });

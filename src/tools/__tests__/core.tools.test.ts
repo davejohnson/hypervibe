@@ -3583,7 +3583,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     if (primary === 'global') expect(setup.credentialExample).not.toContain('scope=');
     expect(syncPlan.agentInstruction).toMatchObject({ action: 'ask_user' });
     expect(syncPlan.agentInstruction.message).toContain('exact clickable setup links');
-    expect(syncPlan.agentInstruction.message).toContain('offer to open');
+    expect(syncPlan.agentInstruction.message).toContain('Never use browser automation');
     expect(syncPlan.agentInstruction.message).toContain('real local path');
     expect(syncPlan.agentInstruction.message).not.toContain('ask the user for an exported token');
 
@@ -5010,7 +5010,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       provider: 'railway',
       project: 'core-spec-app',
     });
-    expect(apply.agentInstruction.message).toContain('offer to open');
+    expect(apply.agentInstruction.message).toContain('Never use browser automation');
     expect(apply.agentInstruction.message).toContain('complete credentialExample');
     expect(apply.next).toEqual(['hv_connections', 'hv_plan', 'hv_apply']);
     await t.close();

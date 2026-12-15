@@ -109,7 +109,7 @@ describe('toolSuccess', () => {
     });
   });
 
-  it('tells agents to expose and offer to open concrete connection setup links', () => {
+  it('tells agents to hand the user concrete connection setup links', () => {
     const body = parse(toolSuccess({
       blocked: [{ provider: 'github', scope: 'davejohnson/livetrainer' }],
       connectionSetup: [{
@@ -125,7 +125,7 @@ describe('toolSuccess', () => {
 
     expect(body.agentInstruction).toMatchObject({ action: 'ask_user' });
     expect(body.agentInstruction?.message).toContain('exact clickable setup links');
-    expect(body.agentInstruction?.message).toContain('offer to open');
+    expect(body.agentInstruction?.message).toContain('Never use browser automation');
     expect(body.agentInstruction?.message).toContain('credentialExample');
     expect(body.agentInstruction?.message).toContain('real local path');
     expect(body.agentInstruction?.message).toContain('Never summarize this as a vague');
@@ -212,7 +212,7 @@ describe('toolError', () => {
     expect(body.agentInstruction).toMatchObject({
       action: 'ask_user',
     });
-    expect(rendered(response)).toContain('offer to open that page in their browser');
+    expect(rendered(response)).toContain('Never use browser automation');
     expect(rendered(response)).toContain('complete credentialExample');
   });
 

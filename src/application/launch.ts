@@ -27,7 +27,7 @@ import { createHash } from 'node:crypto';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
-import { buildTokenKey, collectOutsideKeys } from './engine-secrets.js';
+import { buildTokenKey, collectOutsideKeys, type CollectResult } from './engine-secrets.js';
 import { accessChangesForApproval, ownerAccessReview } from './owner-access-review.js';
 import { isNetworkError } from '../utils/fetch-retry.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -36,7 +36,7 @@ import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan
 import { ConvergeExecutor, type ActionReceipt } from '../domain/plan/converge.executor.js';
 import { runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
-import { connectCloudflareInBrowser } from './local-connect-page.js';
+import { connectCloudflareInBrowser, type LocalConnectResult } from './local-connect-page.js';
 import { publicEdgeStatus, type PublicEdgeStatus } from './domain-handoff.js';
 import { domainHandoffBlocker } from '../domain/services/domain-handoff-guard.js';
 import { syncMovedDomainRecord } from './moved-domain-record.js';
@@ -104,12 +104,12 @@ export type LaunchResult =
   | { status: 'needs_billing_choice'; gcpProjectId: string; openBillingAccounts: Array<{ name: string; displayName?: string }>; plannedSteps: string[]; includedAccess: string[]; orgPolicyPreflight?: OrgPolicyPreflightReport }
   | { status: 'needs_access'; accessId: LaunchAccessId; access: string; grants: Record<string, unknown>; confirmationHint?: string }
   | { status: 'needs_subscription'; subscriptions: Array<{ subscriptionId: string; displayName: string }>; message: string }
-  | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string }
+  | { status: 'needs_connection'; provider: string; url?: string; message: string; dnsZone?: string; connectionSetup?: LocalConnectResult['connectionSetup'] }
   | { status: 'needs_dns'; hostname: string; dns?: DnsSpec; hostnames?: Array<{ hostname: string; dns: DnsSpec }>; provider?: string; message: string }
   | { status: 'needs_confirmation'; planId: string; htmlPath?: string; confirmActions: string[]; changes: Array<{ id: string; change: string }>; estimatedMonthlyCost: CostLine[]; costReview?: EnvironmentCostReview }
     & ReturnType<typeof accessChangesForApproval>
   | { status: 'blocked'; message: string; details?: unknown; next?: ['hv_connections']; nextCall?: SafeNextCall }
-  | { status: 'needs_secrets'; keys: string[]; url?: string; message: string }
+  | Extract<CollectResult, { status: 'needs_secrets' }>
   /** Returned only when a caller asked to stop after a phase (for example migration). */
   | { status: 'ready'; phase: 'prepare' | 'infrastructure' | 'ci-workflow'; infrastructureRounds: number; customDomain?: DomainReadiness; customDomains?: DomainReadiness[]; ciWorkflow?: LaunchWorkflow }
   | { status: 'pending'; message: string; receipts: ActionReceipt[]; planId?: string; htmlPath?: string; confirmActions?: string[] }
@@ -457,7 +457,7 @@ async function prepareLaunchDns(ctx: CommandContext, params: Parameters<typeof r
         project: params.project.name, ...(repository ? { repository } : {}), environment: params.environmentName,
         purpose: `serve the ${params.environmentName} environment at ${domainName}`,
       } });
-      if (connected.status !== 'connected') return { status: 'needs_connection', provider: 'cloudflare', dnsZone: dns.zone.name, ...(connected.url ? { url: connected.url } : {}), message: connected.message };
+      if (connected.status !== 'connected') return { ...connected, status: 'needs_connection', dnsZone: dns.zone.name };
     }
   }
 }

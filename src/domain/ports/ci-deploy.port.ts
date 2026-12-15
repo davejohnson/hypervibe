@@ -1,5 +1,6 @@
 import type { ApiReleaseSpec } from '../spec/spec.schema.js';
 import type { ProjectRuntime } from '../spec/project-runtime.js';
+import type { ConnectionSetupDetails } from '../services/connection-guidance.js';
 
 export type BranchDeployProvider = string;
 export type BranchDeployEnvironmentKind = 'development' | 'test' | 'staging' | 'production' | 'custom';
@@ -126,6 +127,7 @@ export interface BranchDeployStepResult {
 }
 
 export interface CiWorkflowDiagnostic {
+  connectionSetup?: ConnectionSetupDetails;
   code: string;
   severity: 'error' | 'warning';
   summary: string;
@@ -141,6 +143,6 @@ export interface ProviderCiDeployMetadata {
   secretCredentialKeys?: Record<string, string>;
   requiresGitHubPackagePull?: boolean;
   buildGitHubActionsSteps: (target: BranchDeployTarget) => BranchDeployStepResult;
-  diagnoseWorkflowLog?: (text: string) => CiWorkflowDiagnostic[];
+  diagnoseWorkflowLog?: (text: string, imageKeySetup: () => ConnectionSetupDetails | undefined) => CiWorkflowDiagnostic[];
 }
 

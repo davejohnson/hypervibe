@@ -84,6 +84,11 @@ export interface CodeHostIdentityPort {
 
 export type CiPhase = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'skipped' | 'unknown';
 
+export interface CiDefinitionDiagnostics {
+  warnings: string[];
+  workflowAccess: { workflow: string; target: string; secretName: string; recommendedSetupUrl?: string }[];
+}
+
 export interface CiDefinitionSummary {
   id: string;
   name: string;
@@ -142,7 +147,7 @@ export interface CiDispatchRequest {
 
 export interface CiOperationsPort {
   progress?(repository: CodeRepositoryIdentity, runId: string, attempt?: string): Promise<CiProgress>;
-  listDefinitions(repository: CodeRepositoryIdentity, warnings?: string[]): Promise<CiDefinitionSummary[]>;
+  listDefinitions(repository: CodeRepositoryIdentity, diagnostics?: CiDefinitionDiagnostics): Promise<CiDefinitionSummary[]>;
   listRuns(repository: CodeRepositoryIdentity, definition: string, limit: number): Promise<CiRunSummary[]>;
   listJobs(repository: CodeRepositoryIdentity, runId: string, limit: number): Promise<CiJobSummary[]>;
   getJobLog(repository: CodeRepositoryIdentity, jobId: string): Promise<string>;

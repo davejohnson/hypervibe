@@ -5,11 +5,11 @@ import {
   providerListValueOrVariable,
   providerValueOrVariable,
 } from '../../../domain/services/github-actions-workflow.js';
-import { GITHUB_PACKAGE_KEY_URL } from '../../../domain/services/connection-roles.js';
+import type { ConnectionSetupDetails } from '../../../domain/services/connection-guidance.js';
 
 export const RAILWAY_CI_REQUIRED_SECRETS = ['RAILWAY_API_TOKEN', 'IMAGE_REGISTRY_USERNAME', 'IMAGE_REGISTRY_TOKEN'];
 
-export function diagnoseRailwayWorkflowLog(text: string): CiWorkflowDiagnostic[] {
+export function diagnoseRailwayWorkflowLog(text: string, imageKeySetup: () => ConnectionSetupDetails | undefined): CiWorkflowDiagnostic[] {
   const diagnostics: CiWorkflowDiagnostic[] = [];
   const runtimeErrors = text
     .split(/\r?\n/)
@@ -21,16 +21,20 @@ export function diagnoseRailwayWorkflowLog(text: string): CiWorkflowDiagnostic[]
     && /ghcr\.io/i.test(text)
     && /403 Forbidden/i.test(text)
   ) {
+    const connectionSetup = imageKeySetup();
     diagnostics.push({
       code: 'GHCR_IMAGE_PULL_FORBIDDEN',
+      ...(connectionSetup && { connectionSetup }),
       severity: 'error',
-      summary: 'The workflow pushed the image, but IMAGE_REGISTRY_USERNAME/IMAGE_REGISTRY_TOKEN cannot read it back from GHCR. Railway is not called until this check passes, so Railway will show no new deploy attempt.',
+      summary: connectionSetup
+        ? 'The workflow pushed the image, but IMAGE_REGISTRY_USERNAME/IMAGE_REGISTRY_TOKEN cannot read it back from GHCR. Railway is not called until this check passes, so Railway will show no new deploy attempt.'
+        : 'GitHub Packages refused access to the image.',
       evidence: 'docker buildx imagetools inspect returned 403 Forbidden for the GHCR image.',
-      next: [
-        `Railway pulls the image with the one pasted GitHub key (read:packages). Create a new one at ${GITHUB_PACKAGE_KEY_URL} with the same GitHub account that is signed in to Hypervibe.`,
-        'Paste it on the local page that hv_connections provider="github" action="connect" role="packageReadToken" opens (include scope="owner/repository" if a key was saved for this repository), then run hv_plan and hv_apply to send it to the workflow.',
+      next: connectionSetup ? [
+        `Railway pulls the image with the one pasted GitHub key (read:packages). If a replacement is needed, use ${connectionSetup.recommendedSetupUrl} with the same GitHub account that is signed in to Hypervibe.`,
+        `Paste it on the local page that ${connectionSetup.credentialExample} opens, then run hv_plan and hv_apply to send it to the workflow.`,
         'Re-run the workflow with hv_ci_trigger, then inspect logs with hv_ci_status include=["logs"].',
-      ],
+      ] : ['Check which account and workflow need access to the image before requesting credentials.'],
     });
   }
 

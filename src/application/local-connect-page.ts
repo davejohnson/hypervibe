@@ -1,6 +1,6 @@
 import { CloudflareAdapter } from '../adapters/providers/cloudflare/cloudflare.adapter.js';
 import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
-import { CLOUDFLARE_TOKEN_URLS, connectionSetupDetails } from '../domain/services/connection-guidance.js';
+import { connectionSetupDetails, type ConnectionSetupDetails } from '../domain/services/connection-guidance.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
 import { connectionRoles, type CredentialRole } from '../domain/services/connection-roles.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -10,7 +10,15 @@ import { escapeHtml, servePastePage, type LocalPasteResult } from './local-paste
 import { requestingAgent } from './requesting-agent.js';
 
 /** A provider key pasted on Hypervibe's local page: Cloudflare's token, or one of the keys in connection-roles. */
-export type LocalConnectResult = LocalPasteResult;
+export type LocalConnectResult = LocalPasteResult & { connectionSetup?: ConnectionSetupDetails };
+
+function keyPageSetup(provider: string, credentialKey: string, context: ConnectContext, scope?: string) {
+  const setup = connectionSetupDetails(provider, {
+    project: context.project, environment: context.environment, scope, requiredCredentialKeys: [credentialKey],
+  });
+  if (!setup.recommendedSetupUrl) throw new Error(`Missing key form for ${provider}.`);
+  return { ...setup, recommendedSetupUrl: setup.recommendedSetupUrl };
+}
 
 /** Who asked and why, so the person knows exactly what they are approving. */
 export interface ConnectContext {
@@ -28,6 +36,7 @@ const CLOUDFLARE_PERMISSIONS: Array<{ name: string; why: string }> = [
   { name: 'DNS: Edit', why: 'point your domain at your app' },
   { name: 'Zone and Zone Settings: Read', why: 'find the domain and check its settings' },
   { name: 'Workers Routes and Scripts: Edit', why: 'show a maintenance page and move traffic during a migration' },
+  { name: 'Single Redirect: Edit', why: 'redirect one hostname to another, such as www to the main domain' },
   { name: 'Account Settings: Read', why: 'find the Cloudflare account the domain belongs to' },
 ];
 
@@ -89,7 +98,8 @@ export async function connectCloudflareInBrowser(params: {
     if (verified.kind !== 'verified') return { ok: false as const, error: 'Cloudflare accepted the token, but Hypervibe could not verify it. Try again.' };
     return { ok: true as const, message: `Hypervibe can now manage DNS for ${checked.zone}.` };
   };
-  return servePastePage({
+  const connectionSetup = keyPageSetup('cloudflare', 'apiToken', context, domain);
+  const result = await servePastePage({
     key: `cloudflare:${scope}`, provider: 'cloudflare', scope, accept,
     ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
     ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
@@ -99,7 +109,7 @@ export async function connectCloudflareInBrowser(params: {
       titleHtml: `Let Hypervibe manage <span class="nowrap">${zone}</span> on Cloudflare`,
       leadHtml: `${escapeHtml(context.agent)} needs a Cloudflare token to ${escapeHtml(context.purpose ?? `manage DNS and traffic for ${domain}`)}.`,
       rows: [...contextRows(context), ['Domain', domain]],
-      link: { url: CLOUDFLARE_TOKEN_URLS.user, label: "Open Cloudflare's token form",
+      link: { url: connectionSetup.recommendedSetupUrl, label: "Open Cloudflare's token form",
         hintHtml: `1. Under <strong>Account Resources</strong>, pick <em>Include → Specific account → your account</em> (or leave your account selected).<br>2. Under <strong>Zone Resources</strong>, pick <em>Include → Specific zone → <strong>${zone}</strong></em>.<br>3. Click <strong>Continue to summary → Create Token</strong>, then paste the token below.<br><strong>Permissions:</strong> pre-selected; keep them all (${CLOUDFLARE_PERMISSIONS.map((entry) => escapeHtml(entry.name)).join(', ')}).` },
       input: { label: 'Cloudflare API token', placeholder: 'Paste your Cloudflare token', button: 'Connect', missing: 'Paste the token Cloudflare showed you.' },
       details: { summary: 'What this token can do', items: CLOUDFLARE_PERMISSIONS, note: 'Revoke it any time under My Profile → API Tokens.' },
@@ -107,6 +117,7 @@ export async function connectCloudflareInBrowser(params: {
       agent: context.agent, checkedAgainst: scope, storedWhere: 'Saved encrypted on this computer',
     },
   });
+  return result.status === 'waiting' ? { ...result, connectionSetup } : result;
 }
 
 // ---------------------------------------------------------------- Keys for Hypervibe's own connections
@@ -182,17 +193,16 @@ export async function connectProviderKeyInBrowser(params: {
   openBrowser?: (url: string) => void;
 }): Promise<LocalConnectResult> {
   const role = pastedKeyRole(params.provider, params.credentialKey);
-  if (!role) throw new Error(`Hypervibe has no connect page for ${params.provider}${params.credentialKey ? ` ${params.credentialKey}` : ''}.`);
+  if (!role?.credentialKey) throw new Error(`Hypervibe has no connect page for ${params.provider}${params.credentialKey ? ` ${params.credentialKey}` : ''}.`);
   const scope = normalizeConnectionScope(params.scope) ?? undefined;
   const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
   const words = KEY_PAGE_WORDS[`${params.provider}:${role.credentialKey}`];
   // The same pre-filled provider link and key name that action="describe" returns.
-  const described = connectionSetupDetails(params.provider, { requiredCredentialKeys: [role.credentialKey!],
-    ...(scope ? { scope } : {}), ...(context.project ? { project: context.project } : {}), ...(context.environment ? { environment: context.environment } : {}),
-  }).roles?.find((entry) => entry.credentialKey === role.credentialKey);
-  const url = described?.creationUrl ?? role.creationUrl;
+  const connectionSetup = keyPageSetup(params.provider, role.credentialKey, context, scope);
+  const described = connectionSetup.roles?.find((entry) => entry.credentialKey === role.credentialKey);
+  const url = connectionSetup.recommendedSetupUrl;
   const permissions = role.permissions.length ? ` It needs <strong>${escapeHtml(role.permissions.join(', '))}</strong>.` : '';
-  return servePastePage({
+  const result = await servePastePage({
     key: `${params.provider}:${role.credentialKey}:${scope ?? 'global'}`, provider: params.provider, scope: scope ?? 'global',
     accept: (value) => saveProviderKey(role, params.provider, value, scope),
     ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
@@ -212,4 +222,5 @@ export async function connectProviderKeyInBrowser(params: {
       agent: context.agent, checkedAgainst: role.issuer, storedWhere: 'Saved encrypted on this computer',
     },
   });
+  return result.status === 'waiting' ? { ...result, connectionSetup } : result;
 }

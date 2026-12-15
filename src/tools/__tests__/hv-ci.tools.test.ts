@@ -183,7 +183,7 @@ describe('hv_ci_status', () => {
       });
     }
     const file = '.github/workflows/contracts.yml';
-    const workflow = [
+    let workflow = [
       'on: { schedule: [{ cron: "17 13 * * *" }] }',
       'jobs:', '  compare:', '    runs-on: ubuntu-latest', '    steps:',
       '      - uses: actions/checkout@v6',
@@ -210,15 +210,31 @@ describe('hv_ci_status', () => {
       const result = await status();
       expect(result.ok).toBe(true);
       expect(result.warnings).toEqual([expect.stringMatching(/contracts\.yml.*example\/client.*CLIENT_READ.*repository secrets.*read-only/i)]);
+      expect(result.agentInstruction?.message).toContain('Never use browser automation');
+      expect(result.data.workflowAccess).toEqual([{ workflow: file, target: 'example/client', secretName: 'CLIENT_READ' }]);
+      expect(JSON.stringify(result)).not.toMatch(/settings\/tokens|personal-access-tokens|workflow-access\?/);
+      workflow = workflow.replace('example/client', 'davejohnson/client');
+      const eligible = await status();
+      const review = 'https://hypervibe.dev/app/workflow-access?source=davejohnson%2Fbillforge&target=davejohnson%2Fclient&workflow=contracts.yml';
+      expect(eligible.data.workflowAccess).toEqual([{
+        workflow: file, target: 'davejohnson/client', secretName: 'CLIENT_READ', recommendedSetupUrl: review,
+      }]);
+      expect(eligible.warnings[0]).toContain(review);
+      expect(eligible.agentInstruction.message).toContain('recommendedSetupUrl');
+      expect(eligible.agentInstruction.message).toContain('Never use browser automation');
       inventory = Response.json({ message: 'private-provider-error' }, { status: 403 });
       const unknown = await status();
+      expect(unknown.data.workflowAccess).toBeUndefined();
       expect(unknown.warnings).toEqual([expect.stringMatching(/could not verify.*CLIENT_READ/i)]);
       expect(JSON.stringify(unknown)).not.toContain('private-provider-error');
       const date = '2026-01-01T00:00:00Z';
       inventory = Response.json({ total_count: 1, secrets: [{ name: 'client_read', created_at: date, updated_at: date }] });
-      expect((await status()).warnings).toBeUndefined();
+      const resolved = await status();
+      expect(resolved.warnings).toBeUndefined();
+      expect(resolved.data.workflowAccess).toBeUndefined();
+      expect(resolved.agentInstruction).toBeUndefined();
       expect(requests.every(request => request.startsWith('GET /repos/davejohnson/billforge'))).toBe(true);
-      expect(requests.filter(request => request.endsWith('/actions/secrets'))).toHaveLength(3);
+      expect(requests.filter(request => request.endsWith('/actions/secrets'))).toHaveLength(4);
       workflows = [];
       expect((await status()).warnings).toEqual([expect.stringMatching(/incomplete/i)]);
       workflows = [{ path: 123 }];
@@ -518,7 +534,7 @@ describe('hv_ci_status', () => {
   });
 
   it('diagnoses GHCR image pull permission failures from GitHub Actions logs', async () => {
-    seedProject();
+    const project = seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
       jobs: [{
@@ -540,6 +556,15 @@ describe('hv_ci_status', () => {
     ].join('\n'));
     const t = await makeClient();
 
+    // A log line alone must not make the agent ask for a key the project cannot use.
+    const unconfigured = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
+    expect(unconfigured.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
+    expect(JSON.stringify(unconfigured)).not.toMatch(/settings\/tokens|packageReadToken/);
+    new SpecStore().replace(project, {
+      version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+      environments: { site: { hosting: { provider: 'railway' }, services: { web: {} },
+        deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
+    });
     const res = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
 
     expect(res.ok).toBe(true);
@@ -549,8 +574,21 @@ describe('hv_ci_status', () => {
       jobName: 'deploy',
     }));
     expect(res.data.diagnostics[0].summary).toContain('Railway will show no new deploy attempt');
-    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('https://github.com/settings/tokens/new?scopes=read:packages'));
+    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining(res.data.diagnostics[0].connectionSetup.recommendedSetupUrl));
     expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('action="connect" role="packageReadToken"'));
+    expect(res.data.diagnostics[0].connectionSetup?.recommendedSetupUrl).toContain('https://github.com/settings/tokens/new?');
+    const link = new URL(res.data.diagnostics[0].connectionSetup.recommendedSetupUrl);
+    expect(link.searchParams.get('scopes')).toBe('read:packages');
+    expect(link.searchParams.get('description')).toBe('billforge: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
+    expect(res.agentInstruction?.message).toContain('Never use browser automation');
+    const other = await t.call('hv_ci_status', { project: 'billforge', repo: 'example/other', include: ['logs'], runId: 123 });
+    expect(other.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
+    expect(JSON.stringify(other)).not.toMatch(/settings\/tokens|packageReadToken/);
+    new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: 'davejohnson/*',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'verified-owner' }) }]);
+    const scoped = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
+    expect(scoped.data.diagnostics[0].connectionSetup.credentialExample)
+      .toBe('hv_connections project="billforge" provider="github" scope="davejohnson/*" action="connect" role="packageReadToken"');
     await t.close();
   });
 

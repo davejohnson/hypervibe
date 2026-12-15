@@ -593,6 +593,12 @@ describe that gap rather than claiming a proven live path.
   invent unsupported parameters, or put secrets in a URL. If an applicable
   supported prefill is missing, report the guidance gap rather than claiming it
   is already filled.
+- Share links and leave credential and secret forms to the person. Never use
+  browser automation to open, inspect, fill or submit them. Run Hypervibe's
+  sign-in or private entry command when requested. Its local `url` is separate
+  from the issuer's `recommendedSetupUrl`. Use `keySetup` for known app keys.
+  A missing checkout secret does not mean a personal token is needed. Check
+  existing access and share the `workflowAccess` review link when eligible.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.

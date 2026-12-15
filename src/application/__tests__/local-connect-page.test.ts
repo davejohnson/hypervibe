@@ -37,10 +37,12 @@ describe('local Cloudflare connect page', () => {
     const pageResponse = await request(opened);
     expect(pageResponse.status).toBe(200);
     expect(pageResponse.body).toContain('dash.cloudflare.com/profile/api-tokens');
+    expect(pageResponse.body).toContain('name=Hypervibe+DNS+and+domains%3A+app.example.com');
     expect(pageResponse.body).toContain('example.com');
     expect(pageResponse.body).toContain('Account Resources');
     expect(pageResponse.body).toContain('Zone Resources');
     expect(pageResponse.body).toContain('Specific zone');
+    expect(pageResponse.body).toContain('Single Redirect');
     // The tab icon is inlined, so the page's policy has to allow it.
     expect(pageResponse.body).toContain('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,');
     expect(pageResponse.policy).toContain('img-src data:');

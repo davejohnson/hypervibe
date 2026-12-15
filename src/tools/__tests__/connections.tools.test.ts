@@ -360,7 +360,9 @@ describe('hv_connections', () => {
       } }));
     const t = await makeClient();
     const input = { provider: 'github', action: 'describe', role: 'packageReadToken', project: project.name, environment: 'staging' };
-    const setup = (await t.call('hv_connections', input)).data.connectionSetup;
+    const described = await t.call('hv_connections', input);
+    expect(described.agentInstruction?.message).toContain('Never use browser automation');
+    const setup = described.data.connectionSetup;
     expect(setup.roles).toHaveLength(1);
     expect(setup.tokenType).not.toMatch(/repo|workflow/i);
     expect(setup.requiredPermissions).toEqual(['read:packages']);
@@ -1578,7 +1580,7 @@ describe('hv_connections', () => {
       scope: 'hlspropertycare.com',
     });
     expect(result.agentInstruction.message).toContain('exact clickable setup link');
-    expect(result.agentInstruction.message).toContain('offer to open');
+    expect(result.agentInstruction.message).toContain('Never use browser automation');
     expect(result.agentInstruction.message).toContain('complete credentialExample');
     await t.close();
   });

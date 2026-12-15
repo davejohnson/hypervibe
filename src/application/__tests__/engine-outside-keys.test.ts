@@ -26,6 +26,20 @@ function memoryStore(present: string[]): EngineSecretStore & { written: Record<s
 }
 
 describe('outside keys on OpenTofu environments', () => {
+  it('returns only known issuer links while waiting, separately from the private page', async () => {
+    const store = memoryStore([]);
+    const result = await collectOutsideKeys({} as never, {
+      project: { id: 'waiting', name: 'shop' } as never, spec, environmentName: 'staging', store,
+      waitMs: 0, openBrowser: () => {},
+    });
+    expect(result).toMatchObject({
+      status: 'needs_secrets', keys: ['ACME_API_KEY', 'STRIPE_SECRET_KEY'],
+      url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/),
+      keySetup: [{ key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys' }],
+    });
+    expect(store.written).toEqual({});
+  });
+
   it('lets an environment declare keys an outside service issues', () => {
     expect(engineEnvironmentProblems(spec, 'staging').join('\n')).not.toMatch(/externally supplied/);
   });

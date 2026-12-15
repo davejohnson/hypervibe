@@ -1,5 +1,7 @@
 import { isMap, isScalar, isSeq, parseDocument } from 'yaml';
 import type { GitHubAdapter } from './github.adapter.js';
+import type { CiDefinitionDiagnostics } from '../../../domain/ports/devops.port.js';
+import { redactSensitiveString } from '../../../utils/redact-sensitive-string.js';
 
 type Reader = Pick<GitHubAdapter, 'getFileContent' | 'observeSecretInventory'>;
 type Checkout = { target: string; secret: string; canReview: boolean };
@@ -51,6 +53,7 @@ function checkouts(source: string, text: string): Checkout[] {
  * and the operator's access to them says nothing about the job's access. */
 export async function checkoutWarnings(
   github: Reader, owner: string, repo: string, workflows: { path?: string; state: string }[],
+  workflowAccess: CiDefinitionDiagnostics['workflowAccess'] = [],
 ): Promise<string[]> {
   const source = owner + '/' + repo;
   if (!repository.test(source)) return ['Could not verify the repository for the checkout access check.'];
@@ -90,11 +93,16 @@ export async function checkoutWarnings(
       if (inventory.state !== 'present') {
         warnings.add(context + 'Hypervibe could not verify ' + secret + ' in the repository secrets for ' + source + '. Check GitHub access to secret names.');
       } else if (!names.has(secret.toUpperCase())) {
-        const setup = canReview ? 'If both repositories are private, review read-only access with the Hypervibe GitHub App at '
-          + 'https://hypervibe.dev/app/workflow-access?' + new URLSearchParams({ source, target, workflow: file.slice('.github/workflows/'.length) })
-          : 'Have the owner confirm read-only access to that repository through ' + secret + ', then start a fresh run.';
-        warnings.add(context + secret + ' is missing from the repository secrets for ' + source
-          + '. Check for an organization or environment secret first. If the target is private, the default GitHub token cannot read it. ' + setup);
+        const review = canReview && [source, target, file].every(value => redactSensitiveString(value) === value)
+          ? 'https://hypervibe.dev/app/workflow-access?' + new URLSearchParams({ source, target, workflow: file.slice('.github/workflows/'.length) })
+          : undefined;
+        const setup = review ? 'If both repositories are private, review read-only access with the Hypervibe GitHub App at ' + review
+          : 'Ask the owner how this workflow gets read-only access. A missing secret does not establish that a personal token is needed.';
+        const warning = context + secret + ' is missing from the repository secrets for ' + source
+          + '. Check for an organization or environment secret first. If the target is private, the default GitHub token cannot read it. ' + setup;
+        if (warnings.has(warning)) continue;
+        warnings.add(warning);
+        workflowAccess.push({ workflow: file, target, secretName: secret, ...(review && { recommendedSetupUrl: review }) });
       }
     }
   }
