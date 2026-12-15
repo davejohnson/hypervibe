@@ -98,6 +98,52 @@ receipt that installation or login happened. Never export temporary sessions
 into CI/runtime or replay an earlier infrastructure confirmation after login.
 Unknown credential-chain errors do not establish missing authentication.
 
+## Two Google accounts on one computer
+
+Keep the first session running normally. For a second Google operator, start
+a separate Hypervibe process. A named gcloud configuration alone can still
+share [Application Default Credentials](https://docs.cloud.google.com/docs/authentication/application-default-credentials).
+Use an independent [Google CLI directory](https://docs.cloud.google.com/sdk/docs/configurations)
+and select its credential file explicitly. This works for trusted sessions
+under one OS user. Use separate OS users or VMs if the sessions must be
+unable to read each other's files.
+
+On Linux or macOS with gcloud installed, the operator can sign in once in a
+private terminal. Choose the second account in the browser. Keep the code
+and credential file private. Stop if the directory already exists.
+
+```sh
+second="$HOME/.config/gcloud-secondary"
+(umask 077 && mkdir -m 700 "$second" &&
+  CLOUDSDK_CONFIG="$second" gcloud auth application-default login --no-launch-browser)
+```
+
+For a [Codex CLI session](https://developers.openai.com/codex/config-advanced/)
+with an existing `hypervibe` stdio server, run this from the second checkout
+each time. Other clients should pass these same two variables only to the
+second Hypervibe process.
+
+```sh
+second="$HOME/.config/gcloud-secondary"
+test -s "$second/application_default_credentials.json" && codex \
+  -c "mcp_servers.hypervibe.env.CLOUDSDK_CONFIG='$second'" \
+  -c "mcp_servers.hypervibe.env.GOOGLE_APPLICATION_CREDENTIALS='$second/application_default_credentials.json'"
+```
+
+Check the Google account with `hv_connections view="cloud-accounts"` alone
+when available. Verify the intended project and effective connection in the
+preview before approval. Stored deployment identities and CI are unchanged.
+Do not put these settings in the app, a shared agent profile or a repository.
+Older servers including 0.1.53 lack this account check and can offer browser
+sign-in if the selected file fails. Cancel any unexpected sign-in prompt.
+Use a build that stops on an unavailable selected file for unattended work.
+If this login expires, stop work in that session. The operator can renew
+only that login with the following command, then repeat the preview.
+
+```sh
+CLOUDSDK_CONFIG="$HOME/.config/gcloud-secondary" gcloud auth application-default login --no-launch-browser
+```
+
 ## Externally issued credentials
 
 Use the exact credential kind, role, scope, required permissions, setup links,
@@ -198,6 +244,14 @@ For OpenAI and Anthropic OIDC:
    Anthropic History tab (`?tab=history`) if an HTTP 401 occurs.
 
 ## Google reCAPTCHA for a website
+
+For an existing website key moving to the assessments API on Cloud Run,
+verify the key and API in the hosting project first. Preview
+`hv_connections action="prepare" provider="cloudrun" project="<app>" environment="<environment>" recaptchaAccess="assessments"`.
+All services sharing the app identity can create and annotate checks in that
+Google project. Usage may cost money. Continue only with the saved browser
+approval. This grants access alone. Keep the site key and any secret needed
+by the current release until the app has switched and passed a real form check.
 
 Use this flow when the app needs a website SCORE key and the legacy secret for
 an existing third-party integration. Google owns the key even if another cloud

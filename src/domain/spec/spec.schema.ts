@@ -1910,11 +1910,10 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   }).strict().optional(),
   /** Removed: scheduled GitHub Actions runtime observation. Use `alarms: true` for native cloud alarms. */
   runtimeObservation: z.unknown().optional(),
-  /**
-   * Cloud alarms and a dashboard for this environment's services, database and storage. They notify nobody: their
-   * state is read on demand by hv_status. No GitHub repository or cron workflow is needed.
-   */
+  /** Native alarms and dashboard, read on demand by hv_status. */
   alarms: z.boolean().optional(),
+  /** Reviewed Google Cloud incident recipient. False records a dashboard-only choice. */
+  alarmEmail: z.union([z.literal(false), z.email().max(254).refine(value => !/[{}]/.test(value))]).optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),
@@ -1993,6 +1992,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
 }).strict().superRefine((environment, ctx) => {
   if (environment.billingExport && environment.hosting.provider !== 'cloudrun') {
     ctx.addIssue({ code: 'custom', path: ['billingExport'], message: 'BigQuery billing exports require Google Cloud hosting.' });
+  }
+  if (environment.alarmEmail !== undefined && environment.hosting.provider !== 'cloudrun') {
+    ctx.addIssue({ code: 'custom', path: ['alarmEmail'], message: 'Incident email is available on Google Cloud only.' });
+  } else if (environment.alarmEmail && !environment.alarms) {
+    ctx.addIssue({ code: 'custom', path: ['alarmEmail'], message: 'Enable alarms for incident email or set alarmEmail to false to stop emails.' });
   }
   if (environment.spendWarning && !['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)) {
     ctx.addIssue({ code: 'custom', path: ['spendWarning'], message: 'Monthly spend warnings require Google Cloud, AWS or Azure hosting.' });

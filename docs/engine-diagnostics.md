@@ -71,13 +71,17 @@ Cloud infrastructure plans show `accessReview` alongside their actions. It lists
 
 ## Alarms without a GitHub repository
 
-Set `"alarms": true` on an AWS, Azure or Google Cloud environment to create its cloud alarms and dashboard. Nothing else is needed: no GitHub repository, no scheduled job. The alarms notify nobody. Their state is read from the cloud each time `hv_status` runs and is returned as `alarms`:
+Set `"alarms": true` on an AWS, Azure or Google Cloud environment to create its cloud alarms and dashboard. Hypervibe reads their state from the cloud each time `hv_status` runs and returns it as `alarms`.
 
 - `state: "reported"` lists each alarm as `firing`, `ok` or `no-data`, with `firing` giving the number that are firing.
 - `state: "off"` means the environment has not asked for alarms.
 - `state: "unknown"` means the alarms could not be read or are not all created yet. It never means quiet.
 
 On Google Cloud the alarms belong to the project, so `hv_launch` shows them as one monitoring change to approve. The same approval gives Hypervibe's deployment identity read-only access to Cloud Monitoring (`roles/monitoring.viewer`), which is what lets `hv_status` read alarm state there.
+
+Google Cloud environments can also set `alarmEmail` to a team inbox with the owner's consent. The address is part of the project spec and can be visible to repository readers. Hypervibe offers the choice during setup and when inspecting older apps. Choosing `false` records dashboard only. Leaving the choice unset keeps existing alarms unchanged. AWS and Azure alarms remain dashboard only.
+
+Review the destination in the infrastructure plan before applying. Google Cloud sends email when incidents open and close. With email enabled, each web service needs at least three 5xx responses in a five-minute window to open an incident. Charts still show every error. Other policies keep their thresholds. Changing or disabling delivery requires a new plan. Hypervibe removes only its own channel and refuses to force it off other policies. A successful plan or a quiet alarm does not verify inbox delivery.
 
 New projects default `projectCare.alarms: true`, which enables native `alarms: true` on each new Cloud Run, AWS ECS or Azure Container Apps environment with no scheduled GitHub Actions polling workflow.
 

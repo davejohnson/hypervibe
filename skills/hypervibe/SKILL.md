@@ -273,11 +273,15 @@ database is refused; the copy's own check is its proof. Historical receipts
 record what matched at the time of the copy. Report these limits before
 requesting a maintenance window.
 
-On Google Cloud, AWS and Azure, `projectCare` can request native alarms and
-backups. Existing projects opt in. Review alarms and PostgreSQL backups
-(`database.automatedBackups: true`) in the environment's infrastructure plan.
-Check alarms on demand with `hv_status`. They send no notifications. Budget
-emails require a separate `spendWarning`.
+New AWS, Azure and Google Cloud projects use `projectCare` for native backups,
+alarms and dashboards. Existing projects opt in. Review alarms and PostgreSQL
+backups (`database.automatedBackups: true`) in the environment's infrastructure
+plan. Check alarms on demand with `hv_status`. On Google Cloud,
+[offer incident email](references/deployment-and-recovery.md#monitor-an-environment-with-native-cloud-alarms)
+during setup or when an existing app has no choice recorded. Never infer a
+recipient from sign-in or billing. Budget emails require a separate
+`spendWarning`. When GitHub branch discovery was deferred, connect the
+repository and retry `hv_spec` with an empty patch.
 
 For uploaded files, set `automatedBackups: true` on the buckets the owner
 wants protected. After launch, use `hv_status` in the same environment to check

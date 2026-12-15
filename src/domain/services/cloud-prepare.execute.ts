@@ -51,6 +51,13 @@ const auditRepo = new AuditRepository();
 const GCP_ADC_SETUP_URL = 'https://cloud.google.com/docs/authentication/set-up-adc-local-dev-environment';
 const GCP_CLOUD_CLI_INSTALL_URL = 'https://cloud.google.com/sdk/docs/install';
 const GCP_CLOUD_PLATFORM_SCOPE = 'https://www.googleapis.com/auth/cloud-platform';
+const SELECTED_GOOGLE_LOGIN = 'Check the file selected by GOOGLE_APPLICATION_CREDENTIALS and renew access for the intended Google account in this session. Then retry the preview.';
+
+function hasSelectedGoogleCredentials(): boolean {
+  // The Google SDK accepts both spellings on case-sensitive systems.
+  return Boolean(process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.google_application_credentials);
+}
+
 const REQUIRED_ADMIN_PERMISSIONS = [
   'serviceusage.services.enable',
   'resourcemanager.projects.getIamPolicy',
@@ -116,6 +123,7 @@ interface CloudPreparePlan {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   vertexAiAccess?: VertexAiPrepareAccess;
+  recaptchaAccess?: 'assessments';
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
@@ -145,6 +153,7 @@ export async function runCloudPrepare(params: {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   vertexAiAccess?: VertexAiPrepareAccess;
+  recaptchaAccess?: 'assessments';
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
@@ -154,6 +163,7 @@ export async function runCloudPrepare(params: {
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
   workerOperator?: GoogleProjectOperator;
+  recaptchaOperator?: GoogleProjectOperator;
   defaultAdminAccessTokenProvider?: () => Promise<string>;
   confirm?: boolean;
 }): Promise<Record<string, unknown> & { success: boolean }> {
@@ -170,7 +180,7 @@ export async function runCloudPrepare(params: {
     gcsAccess,
     memorystoreAccess,
     queueAccess,
-    vertexAiAccess,
+    vertexAiAccess, recaptchaAccess,
     workerAccess, budgetAccess, frontendAccess,
     confirm = false,
   } = params;
@@ -180,6 +190,16 @@ export async function runCloudPrepare(params: {
     return { success: false, error: `Cloud preparation does not support provider: ${provider}` };
   }
 
+  if (recaptchaAccess) {
+    if (provider !== 'cloudrun' || !params.environmentName || !params.environmentProjectId ||
+        deployServiceAccountEmail || runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess ||
+        vertexAiAccess || workerAccess || budgetAccess || frontendAccess || params.migrationAccess) {
+      return { success: false, error: 'Review reCAPTCHA access separately for the saved Cloud Run runtime identity.' };
+    }
+    if (confirm && (!params.requireBrowserApproval || !params.gcpSetupPlanId)) {
+      return { success: false, error: 'Use the saved browser approval to grant reCAPTCHA access.' };
+    }
+  }
   if (frontendAccess && (!params.environmentProjectId || !params.environmentName || deployServiceAccountEmail || runtimeServiceAccountEmail)) {
     return { success: false, error: 'Select the Cloud Run environment and use its saved deployment identity for HTTPS frontend access.' };
   }
@@ -203,7 +223,13 @@ export async function runCloudPrepare(params: {
     runtimeServiceAccountEmail: operator?.runtime.email ?? runtimeServiceAccountEmail,
   });
   if (!resolved.success) {
+    if (recaptchaAccess) return { success: false, error: 'Verify the Cloud Run connection and runtime identity saved for this Google project before granting reCAPTCHA access.' };
     return { success: false, error: resolved.error };
+  }
+  const expectedOperator = params.recaptchaOperator;
+  if (expectedOperator && (!recaptchaAccess || resolved.runtimeServiceAccountEmail !== expectedOperator.runtime.email ||
+      resolved.deployServiceAccountEmail !== expectedOperator.deployment.email)) {
+    return { success: false, error: 'The Google identities saved for this environment and its connection differ. Check the connection before granting reCAPTCHA access.' };
   }
 
   if (workerAccess === 'check' && (confirm || params.gcpSetupPlanId || params.requireBrowserApproval ||
@@ -252,6 +278,9 @@ export async function runCloudPrepare(params: {
   if (vertexAiAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || params.migrationAccess)) {
     return { success: false, error: 'Review Vertex AI access as a separate setup operation.' };
   }
+  if (recaptchaAccess && !resolved.runtimeServiceAccountEmail) {
+    return { success: false, error: 'Set up a separate Cloud Run runtime identity before granting reCAPTCHA access.' };
+  }
   if (vertexAiAccess && !resolved.runtimeServiceAccountEmail) {
     return { success: false, error: 'Vertex AI access requires a separate Cloud Run runtime identity so deployment credentials never receive model-calling permissions. Re-run GCP bootstrap first.' };
   }
@@ -271,7 +300,7 @@ export async function runCloudPrepare(params: {
     : workerAccess === 'queue'
       ? WORKER_QUEUE_PREPARE_ADDON
       : undefined;
-  const basePreparation = !gcsAccess && !memorystoreAccess && !queueAccess && !vertexAiAccess && !workerAccess && !budgetAccess && !frontendAccess;
+  const basePreparation = !recaptchaAccess && !gcsAccess && !memorystoreAccess && !queueAccess && !vertexAiAccess && !workerAccess && !budgetAccess && !frontendAccess;
   // Every add-on is explicit and independently reviewable. A GCS or
   // Memorystore preparation must never broaden queue permissions, and vice
   // versa.
@@ -315,6 +344,7 @@ export async function runCloudPrepare(params: {
     ? Array.from(new Set([
       ...(basePreparation ? CLOUD_RUN_RUNTIME_BASE_ROLES : []),
       ...(queueAccess === 'lifecycle' ? CLOUD_RUN_RUNTIME_QUEUE_ROLES : []),
+      ...(recaptchaAccess ? ['roles/recaptchaenterprise.agent'] : []),
       ...(vertexAiAccess === 'user' ? CLOUD_RUN_RUNTIME_VERTEX_AI_ROLES : []),
       ...(gcsAccess === 'lifecycle' ? CLOUD_RUN_RUNTIME_STORAGE_ROLES : []),
       ...(workerAccess === 'lifecycle' ? CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES : []),
@@ -332,7 +362,7 @@ export async function runCloudPrepare(params: {
     : [];
   const requiredAdminPermissions = Array.from(new Set([
     ...(budgetAccess ? ['iam.roles.create', 'iam.roles.get', 'iam.roles.update'] : []),
-    ...(removalOnly
+    ...(removalOnly || recaptchaAccess
       ? REQUIRED_ADMIN_PERMISSIONS.filter((permission) => permission !== 'serviceusage.services.enable')
       : REQUIRED_ADMIN_PERMISSIONS),
     ...(runtimeServiceAccountGrantRoles.length > 0 || runtimeSelfGrantRoles.length > 0 || basePreparation
@@ -341,7 +371,7 @@ export async function runCloudPrepare(params: {
   ]));
   const requiredAdminRoles = Array.from(new Set([
     ...(budgetAccess ? ['roles/iam.roleAdmin'] : []),
-    ...(removalOnly
+    ...(removalOnly || recaptchaAccess
       ? REQUIRED_ADMIN_ROLES.filter((role) => role !== 'roles/serviceusage.serviceUsageAdmin')
       : REQUIRED_ADMIN_ROLES),
     ...(runtimeServiceAccountGrantRoles.length > 0 || runtimeSelfGrantRoles.length > 0 || basePreparation
@@ -376,6 +406,7 @@ export async function runCloudPrepare(params: {
     ...(memorystoreAccess ? { memorystoreAccess } : {}),
     ...(queueAccess ? { queueAccess } : {}),
     ...(vertexAiAccess ? { vertexAiAccess } : {}),
+    ...(recaptchaAccess ? { recaptchaAccess } : {}),
     ...(workerAccess ? { workerAccess } : {}),
     ...(frontendAccess ? { frontendAccess } : {}),
     ...(budgetAccess ? { budgetAccess, budgetPermissions: BUDGET_PERMISSIONS } : {}),
@@ -402,6 +433,20 @@ export async function runCloudPrepare(params: {
       ?? (adminAuth === 'default' || (!confirm && !adminCredentialsJson)
         ? await (params.defaultAdminAccessTokenProvider ?? getDefaultAdminAccessToken)()
         : await getAccessTokenFromServiceAccount(parseAdminCredentials(adminCredentialsJson)));
+    if (recaptchaAccess && resolved.runtimeServiceAccountEmail) {
+      const email = resolved.runtimeServiceAccountEmail;
+      const isolation = getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, email);
+      const previous = getCloudPreparation(project, profile.provider, params.environmentProjectId);
+      const ids = [expectedOperator?.runtime.id, isolation?.runtimeUniqueId,
+        previous?.runtimeServiceAccountEmail === email ? previous.runtimeServiceAccountUniqueId : undefined];
+      if (ids.some(Boolean)) {
+        const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
+        const account = await client.getServiceAccount(resolved.gcpProjectId, email.split('@')[0]);
+        if (!account || account.disabled || account.email !== email || ids.some(id => id && id !== account.uniqueId)) {
+          return { success: false, error: 'Google did not confirm the saved runtime identity. Check the service account before granting reCAPTCHA access.' };
+        }
+      }
+    }
     if (!confirm && workerAccess && workerAccess !== 'queue') {
       const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
       const isolation = resolved.runtimeServiceAccountEmail
@@ -419,7 +464,8 @@ export async function runCloudPrepare(params: {
     }
     if (removalOnly && !getGcpProjectSetupContribution(project.id, resolved.gcpProjectId, 'prepare-queues')) return { success: false, error: 'These queue grants are not owned by the project setup state. Preview an explicit adoption before removing them; no infrastructure was changed.', plan };
     let configuration = buildGcpPreparationConfiguration(removalOnly ? { ...plan, enableApis: [...QUEUE_PREPARE_ADDON.requiredApis] } : plan);
-    const contributionId = gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
+    const contributionId = recaptchaAccess ? 'prepare-recaptcha-assessments'
+      : gcsAccess ? `prepare-gcs-${gcsAccess}` : memorystoreAccess ? `prepare-memorystore-${memorystoreAccess}`
       : queueAccess ? 'prepare-queues' : vertexAiAccess ? 'prepare-vertex-ai' : workerAccess === 'queue' ? 'prepare-worker-queue' : workerAccess ? 'prepare-workers' : frontendAccess ? 'prepare-https-frontend' : budgetAccess ? 'prepare-budgets' : `prepare-base-${plan.region ?? 'us-central1'}`;
     const adoption = basePreparation ? await reviewGcpPreparationAdoption({ project: projectRepo.findById(project.id) ?? project,
       environmentProjectId: params.environmentProjectId, target: plan, token, contributionId, configuration }) : undefined;
@@ -512,7 +558,7 @@ export async function runCloudPrepare(params: {
     return {
       success: true,
       ...(savedReview.finishReview?.('applied') === false && { reviewStatusWarning: 'The saved review could not record the verified setup outcome.' }),
-      message: removalOnly
+      message: recaptchaAccess ? 'Google confirmed assessment access for the app identity. No form was tested.' : removalOnly
         ? 'Cloud access cleanup completed.'
         : 'Cloud prepared for Hypervibe deploys.',
       planId: setup.planId,
@@ -549,7 +595,9 @@ export async function runCloudPrepare(params: {
       preparation: params.environmentProjectId !== undefined
         ? { [profile.provider]: getCloudPreparation(updatedProject, profile.provider, params.environmentProjectId) }
         : updatedProject.policies.cloudPreparation,
-      nextSteps: params.environmentProjectId !== undefined
+      nextSteps: recaptchaAccess
+        ? ['Keep the current keys until the app uses the assessments API and a real form check succeeds.']
+        : params.environmentProjectId !== undefined
         ? [`Continue deployment for ${params.environmentName ?? 'the selected environment'} in Google Cloud project ${params.environmentProjectId}.`]
         : [
           'hv_connections provider="cloudrun" action="verify"',
@@ -566,7 +614,9 @@ export async function runCloudPrepare(params: {
         error: 'Hypervibe could not authenticate or resolve the selected worker connection.',
         requiredReadPermissions: ['resourcemanager.projects.get', 'resourcemanager.projects.getIamPolicy',
           'serviceusage.services.get', 'iam.serviceAccounts.get', 'iam.serviceAccounts.getIamPolicy'],
-        nextStep: 'Use a Google identity that can read the selected project and service accounts. For local sign-in, run "gcloud auth application-default login" or set GOOGLE_APPLICATION_CREDENTIALS to an authorized credential file, then retry the same worker access check.',
+        nextStep: hasSelectedGoogleCredentials()
+          ? 'Check that the account selected by GOOGLE_APPLICATION_CREDENTIALS can read the project and service accounts, then retry the worker access check.'
+          : 'Use a Google identity that can read the selected project and service accounts. For local sign-in, run "gcloud auth application-default login" or set GOOGLE_APPLICATION_CREDENTIALS to an authorized credential file, then retry the same worker access check.',
       };
     }
     const reviewRecorded = savedReview?.finishReview?.('failed');
@@ -602,7 +652,7 @@ export async function runCloudPrepare(params: {
         gcsAccess,
         memorystoreAccess,
         queueAccess,
-        vertexAiAccess,
+        vertexAiAccess, recaptchaAccess,
         workerAccess, budgetAccess, frontendAccess,
         requiredAdminPermissions,
         requiredAdminRoles,
@@ -622,7 +672,7 @@ async function getExistingAdminAccessToken(): Promise<string> {
 }
 
 export function isExpiredGoogleAdcError(error: unknown): boolean {
-  if (process.env.GOOGLE_APPLICATION_CREDENTIALS?.trim()) return false;
+  if (hasSelectedGoogleCredentials()) return false;
   const parts: string[] = [];
   if (error instanceof Error) parts.push(error.message);
   else if (typeof error === 'string') parts.push(error);
@@ -643,6 +693,9 @@ export async function getDefaultAdminAccessToken(): Promise<string> {
   try {
     return await getExistingAdminAccessToken();
   } catch (error) {
+    if (hasSelectedGoogleCredentials()) {
+      throw new Error(`Hypervibe could not use this session’s Google credentials. ${SELECTED_GOOGLE_LOGIN}`);
+    }
     const oauthClient = configuredGoogleOAuthClient();
     if (!oauthClient) {
       if (isExpiredGoogleAdcError(error)) {
@@ -748,8 +801,8 @@ function describePrepareError(error: unknown, context: {
   deployServiceAccountEmail: string;
 }): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (context.adminAuth === 'default' && isMissingDefaultCredentialsError(message)) {
-    return `Google Application Default Credentials are not configured for Hypervibe. The stored deploy connection authenticates as ${context.deployServiceAccountEmail}, but that service account cannot grant itself new project IAM roles. Run "gcloud auth application-default login" with a Google user that can administer project ${context.gcpProjectId}, then retry the same confirmed hv_connections preparation call.`;
+  if (context.adminAuth === 'default' && !hasSelectedGoogleCredentials() && isMissingDefaultCredentialsError(message)) {
+    return `Google Application Default Credentials are not configured for Hypervibe. The stored deploy connection authenticates as ${context.deployServiceAccountEmail}, but that service account cannot grant itself new project IAM roles. Run "gcloud auth application-default login" with a Google user that can administer project ${context.gcpProjectId}, then preview preparation again before confirming.`;
   }
   if (/service ?usage|service enablement|services\.enable|enable .*api/i.test(message)) {
     return `${message}. Use different admin credentials with permission to enable GCP services/APIs.`;
@@ -814,6 +867,7 @@ function cloudPrepareAuditDetails(params: {
     ...(params.plan.gcsAccess ? { gcsAccess: params.plan.gcsAccess } : {}),
     ...(params.plan.memorystoreAccess ? { memorystoreAccess: params.plan.memorystoreAccess } : {}),
     ...(params.plan.queueAccess ? { queueAccess: params.plan.queueAccess } : {}),
+    ...(params.plan.recaptchaAccess ? { recaptchaAccess: params.plan.recaptchaAccess } : {}),
     ...(params.plan.vertexAiAccess ? { vertexAiAccess: params.plan.vertexAiAccess } : {}),
     ...(params.plan.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.plan.frontendAccess ? { frontendAccess: params.plan.frontendAccess } : {}),
@@ -834,6 +888,7 @@ function cloudPrepareAdminCredentialSetup(params: {
   memorystoreAccess?: MemorystorePrepareAccess;
   queueAccess?: QueuePrepareAccess;
   vertexAiAccess?: VertexAiPrepareAccess;
+  recaptchaAccess?: 'assessments';
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
@@ -841,6 +896,7 @@ function cloudPrepareAdminCredentialSetup(params: {
   requiredAdminRoles: string[];
   runtimeServiceAccountEmail?: string;
 }): Record<string, unknown> {
+  const selected = hasSelectedGoogleCredentials();
   const retryCall = {
     project: params.projectName,
     provider: params.provider,
@@ -851,31 +907,14 @@ function cloudPrepareAdminCredentialSetup(params: {
     ...(params.gcsAccess ? { gcsAccess: params.gcsAccess } : {}),
     ...(params.memorystoreAccess ? { memorystoreAccess: params.memorystoreAccess } : {}),
     ...(params.queueAccess ? { queueAccess: params.queueAccess } : {}),
+    ...(params.recaptchaAccess ? { recaptchaAccess: params.recaptchaAccess } : {}),
     ...(params.vertexAiAccess ? { vertexAiAccess: params.vertexAiAccess } : {}),
     ...(params.budgetAccess ? { budgetAccess: true } : {}),
     ...(params.frontendAccess ? { frontendAccess: params.frontendAccess } : {}),
     ...(params.workerAccess ? { workerAccess: params.workerAccess } : {}),
-    adminAuth: 'default',
-    confirm: true,
   };
-  const credentialExample = [
-    'hv_connections',
-    `project="${params.projectName}"`,
-    `provider="${params.provider}"`,
-    'action="prepare"',
-    ...(params.environmentName ? [`environment="${params.environmentName}"`] : []),
-    ...(params.environmentProjectId ? [`gcpProjectId="${params.environmentProjectId}"`] : []),
-    ...(params.region ? [`region="${params.region}"`] : []),
-    ...(params.gcsAccess ? [`gcsAccess="${params.gcsAccess}"`] : []),
-    ...(params.memorystoreAccess ? [`memorystoreAccess="${params.memorystoreAccess}"`] : []),
-    ...(params.queueAccess ? [`queueAccess="${params.queueAccess}"`] : []),
-    ...(params.vertexAiAccess ? [`vertexAiAccess="${params.vertexAiAccess}"`] : []),
-    ...(params.budgetAccess ? ['budgetAccess=true'] : []),
-    ...(params.frontendAccess ? [`frontendAccess="${params.frontendAccess}"`] : []),
-    ...(params.workerAccess ? [`workerAccess="${params.workerAccess}"`] : []),
-    'adminAuth="default"',
-    'confirm=true',
-  ].join(' ');
+  const credentialExample = ['hv_connections', ...Object.entries(retryCall)
+    .map(([key, value]) => `${key}=${JSON.stringify(value)}`)].join(' ');
   return {
     credentialType: 'Google user Application Default Credentials (ADC)',
     recommendedSetupUrl: GCP_ADC_SETUP_URL,
@@ -891,8 +930,8 @@ function cloudPrepareAdminCredentialSetup(params: {
       officialInstallUrl: GCP_CLOUD_CLI_INSTALL_URL,
       recommendedInstallation: 'Use Google\'s official platform installer or archive from officialInstallUrl.',
     },
-    commands: ['gcloud auth application-default login'],
-    optionalQuotaProjectCommand: `gcloud auth application-default set-quota-project ${params.gcpProjectId}`,
+    commands: selected ? [] : ['gcloud auth application-default login'],
+    ...(!selected && { optionalQuotaProjectCommand: `gcloud auth application-default set-quota-project ${params.gcpProjectId}` }),
     requiredOAuthScopes: [GCP_CLOUD_PLATFORM_SCOPE],
     requiredPermissions: params.requiredAdminPermissions,
     requiredRoles: params.requiredAdminRoles,
@@ -906,9 +945,11 @@ function cloudPrepareAdminCredentialSetup(params: {
       ...(params.runtimeServiceAccountEmail
         ? ['Grant roles/iam.serviceAccountAdmin only on serviceAccountResourceScope; it is not needed project-wide.']
         : []),
-      'Set the ADC quota project only if Google reports a missing or incorrect quota project.',
-      'The local ADC file contains a refresh token; keep it private and revoke it with gcloud auth application-default revoke when it is no longer needed.',
-      'Hypervibe uses this identity only for the confirmed preparation call and does not copy it into deployed workloads or store its token.',
+      ...(selected ? [SELECTED_GOOGLE_LOGIN] : [
+        'Set the ADC quota project only if Google reports a missing or incorrect quota project.',
+        'The local ADC file contains a refresh token; keep it private and revoke it with gcloud auth application-default revoke when it is no longer needed.',
+      ]),
+      'Preview preparation again and review the requested changes before confirming. Hypervibe does not copy this login into deployed workloads or store its token.',
     ],
     ...(params.environmentProjectId && !params.environmentName
       ? { retry: 'Retry preparation for the same environment, GCP project and region after authorizing Google access.' }

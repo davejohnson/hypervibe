@@ -33,6 +33,17 @@ data resource updates. Keep each saved OpenTofu plan whole. Recheck the
 attachment, verification, DNS requirements and exact provider identities
 when applying the DNS plan. No release or infrastructure update accompanies it.
 
+An approved record update or creation on that verified attachment can survive
+a change to another environment's runtime settings. Compare every saved revision
+since review, including intermediate edits. Preserve the project, the entire
+target environment and sibling routes, service names, visibility and workload
+kinds. Keep the original approval, saved segment, expiry, production commit
+and zone locks. Missing evidence or a change to a dependency requires a fresh
+plan even if the change was reverted. Adoption, removal (including retiring a
+value from a shared record), handoff and replacement still require their exact
+original revision. Check the admitted revision and verified bindings together
+when recording the DNS attempt after provider reads.
+
 ## DG-037
 
 Treat the persisted plan as an authorization boundary. An apply handler may mutate only the resource and operation named by its current non-noop action; dependencies must be explicit plan edges. Never let a service, environment-variable, secret, deploy, or diagnostic action implicitly create, repair, attach, or destroy a database or another unrelated resource.
