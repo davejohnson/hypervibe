@@ -1,4 +1,5 @@
 import { gitHubApiFetch, GitHubApiError, RejectedGitHubToken } from './github-api-fetch.js';
+import { workflowProgress } from './github-actions-progress.js';
 export { GitHubApiError } from './github-api-fetch.js';
 import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
 import type { ReleaseArtifact, ReleaseRun, RollbackHistoryReader, WorkflowAttemptJob, WorkflowHistory } from '../../../domain/ports/github-workflow-history.port.js';
@@ -1041,6 +1042,10 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       'GET',
       `/repos/${owner}/${repo}/actions/runs/${runId}/artifacts?per_page=100`
     );
+  }
+
+  workflowProgress(owner: string, repo: string, runId: string, attempt?: string) {
+    return workflowProgress(this, owner, repo, runId, attempt);
   }
 
   async getWorkflowRun(owner: string, repo: string, runId: number): Promise<ReleaseRun> {

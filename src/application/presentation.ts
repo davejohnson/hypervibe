@@ -788,6 +788,27 @@ function ciPresentation(data: DataRecord): CommandPresentation {
   const repositoryName = stringValue(data.repository)
     ?? stringValue(repository?.scope)
     ?? stringValue(repository?.path);
+  const phase = stringValue(data.phase);
+  if (phase && data.attempt && data.runId) {
+    const active = phase === 'queued' || phase === 'running';
+    const succeeded = phase === 'succeeded';
+    const failed = phase === 'failed';
+    const rows = arrayValue(data.jobs).map(record).flatMap(job => job
+      ? [[job.name, job.phase, job.step].filter(Boolean).join(' · ')] : []);
+    if (data.additionalJobs) rows.push(String(data.additionalJobs) + ' more jobs');
+    return {
+      tone: succeeded ? 'success' : active ? 'info' : failed ? 'danger' : 'warning',
+      icon: succeeded ? '✅' : active ? '⏳' : failed ? '❌' : '⚠️',
+      title: 'CI · ' + phase.toUpperCase(),
+      context: [data.project, repositoryName, data.definition, 'run ' + data.runId, 'attempt ' + data.attempt].filter(Boolean).join(' · '),
+      summary: [data.ref, data.sha, data.nativeStatus].filter(Boolean).join(' · '),
+      sections: [
+        ...(rows.length ? [{ title: 'JOBS', lines: rows }] : []),
+        ...(data.url ? [{ lines: [String(data.url)] }] : []),
+        ...(data.suggestedCall ? [{ title: 'NEXT CHECK', lines: [JSON.stringify(data.suggestedCall)] }] : []),
+      ],
+    };
+  }
   const sectionKeys = ['definitions', 'workflows', 'runs', 'jobs', 'logs', 'artifacts', 'diagnostics']
     .filter((key) => data[key] !== undefined);
   const partial = sectionKeys.some((key) => {

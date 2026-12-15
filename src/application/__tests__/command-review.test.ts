@@ -25,6 +25,8 @@ describe('where a saved plan can be approved', () => {
     // The plan is shown in chat, not only linked.
     expect(guidance.agentInstruction.message).toContain('Show the user this plan in chat');
     expect(guidance.agentInstruction.message).toContain('They can approve in either place');
+    expect(guidance.agentInstruction.message).toContain('Skip the wait if the user already approved this exact plan in chat');
+    expect(guidance.agentInstruction.message).toContain('Only while undecided, call hv_review_wait');
     expect(guidance.agentInstruction.message).toContain(`call hv_apply with planId ${planId} and confirmActions exactly ["database:postgres","service:old"].`);
     expect(guidance.agentInstruction.message).toContain(`call hv_apply with planId ${planId} and useBrowserApproval=true.`);
     expect(guidance.hint).toContain('in chat or on the review page');
@@ -51,6 +53,7 @@ describe('where a saved plan can be approved', () => {
     for (const id of ['setup-1b2c3d4e-0000-4000-8000-000000000000', 'probe-1b2c3d4e-0000-4000-8000-000000000000']) {
       const guidance = approvalGuidance('hv_connections', id, { planId: id, confirmActions: ['x'] }, { action: 'prepare' }, pending)!;
       expect(guidance.agentInstruction.message).toMatch(/^Share the review link so the user can approve this plan in their browser\./);
+      expect(guidance.agentInstruction.message).not.toContain('Skip the wait');
       expect(guidance.agentInstruction.message).not.toContain('in chat');
       expect(guidance.hint).toMatch(/^After browser approval, /);
     }

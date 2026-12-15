@@ -3,6 +3,17 @@ import { formatCommandResult, PRESENTED_COMMAND_IDS } from '../presentation.js';
 import { commandError, commandSuccess } from '../results.js';
 
 describe('command presentation', () => {
+  it.each(['running', 'failed', 'unknown', 'succeeded'])('names the actual CI run outcome for %s', phase => {
+    const text = formatCommandResult('hv_ci_status', commandSuccess({
+      project: 'storefront', repository: 'owner/shop', runId: '42', attempt: '2', phase, sha: 'abcdef', definition: 'live.yml',
+      jobs: [{ name: 'deploy', phase, step: 'Upload' }],
+    }));
+    expect(text).toContain('CI · ' + phase.toUpperCase());
+    expect(text).toContain('storefront');
+    expect(text).toContain('owner/shop');
+    expect(text).toContain('Upload');
+    if (phase !== 'succeeded') expect(text).not.toContain('✅');
+  });
   it('shows the full browser report path ahead of the plan actions', () => {
     const htmlPath = '/tmp/hypervibe/reports/1b98e85d-b68d-412e-8566-b3015e7d17c8.html';
     const text = formatCommandResult('hv_plan', commandSuccess({ htmlPath,
