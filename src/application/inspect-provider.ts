@@ -8,7 +8,7 @@ import {
   type ProviderInspectionSelectorContract,
 } from '../domain/registry/provider.registry.js';
 import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
-import { getProjectScopeHints } from '../domain/services/project-scope.js';
+import { getProjectScopeHints, projectConnectionContext } from '../domain/services/project-scope.js';
 import type { Component } from '../domain/entities/component.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { HostingObservationContext, ObservedState } from '../domain/ports/observe.port.js';
@@ -629,8 +629,7 @@ export async function inspectProvider(
   const scopeHints = input.scope
     ? [input.scope, ...projectHints.filter((hint) => hint !== input.scope)]
     : projectHints;
-  const requestedScope = input.scope
-    ?? projectHints.find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
+  const requestedScope = input.scope ?? (project ? projectConnectionContext(project, projectHints).scope : undefined);
   const resolved = await ctx.adapterFactory.getProviderAdapter(
     providerName,
     project ?? undefined,

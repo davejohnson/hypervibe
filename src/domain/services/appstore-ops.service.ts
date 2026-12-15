@@ -20,19 +20,10 @@ export type BetaTesterInput = z.infer<typeof betaTesterInputSchema>;
  * @param scopeHint - Optional scope hint (e.g., app bundle ID) for finding scoped tokens
  */
 export function getAppStoreConnectAdapter(scopeHint?: string): { adapter: AppStoreConnectAdapter } | { error: string; connectionMissing?: true } {
-  const connection = connectionRepo.findPreferredMatch('appstoreconnect', scopeHint);
-  if (!connection) {
-    return {
-      connectionMissing: true,
-      error: `No verified App Store Connect connection found. ${formatConnectionGuidance('appstoreconnect', { scope: scopeHint })}`,
-    };
-  }
-  if (connection.status !== 'verified') return { error: connectionVerificationMessage(connection) };
-
-  const secretStore = getSecretStore();
-  const credentials = secretStore.decryptObject<AppStoreConnectCredentials>(connection.credentialsEncrypted);
+  const result = getVerifiedAppStoreConnectCredentials(scopeHint);
+  if ('error' in result) return result;
   const adapter = new AppStoreConnectAdapter();
-  adapter.connect(credentials);
+  adapter.connect(result.credentials);
 
   return { adapter };
 }
@@ -44,18 +35,16 @@ export function getAppStoreConnectAdapter(scopeHint?: string): { adapter: AppSto
  */
 export function getVerifiedAppStoreConnectCredentials(
   scopeHint?: string
-): { credentials: AppStoreConnectCredentials } | { error: string } {
-  const connection = connectionRepo.findBestVerifiedMatch('appstoreconnect', scopeHint);
+): { credentials: AppStoreConnectCredentials } | { error: string; connectionMissing?: true } {
+  const connection = connectionRepo.findPreferredMatch('appstoreconnect', scopeHint);
   if (!connection) {
     return {
+      connectionMissing: true,
       error: `No verified App Store Connect connection found. ${formatConnectionGuidance('appstoreconnect', { scope: scopeHint })}`,
     };
   }
-  return {
-    credentials: getSecretStore().decryptObject<AppStoreConnectCredentials>(
-      connection.credentialsEncrypted
-    ),
-  };
+  if (connection.status !== 'verified') return { error: connectionVerificationMessage(connection) };
+  return { credentials: getSecretStore().decryptObject<AppStoreConnectCredentials>(connection.credentialsEncrypted) };
 }
 
 /**

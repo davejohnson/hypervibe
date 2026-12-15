@@ -1,5 +1,5 @@
 import { ciProgress } from '../application/ci-progress.js';
-import { imagePullKeySetup } from '../application/spec-connections.js';
+import { imagePullKeySetup, requireVerifiedConnection } from '../application/spec-connections.js';
 import { checkedProductionSource } from '../application/production-checkout.js';
 import { projectActivity } from '../application/project-activity.js';
 import { productionSource } from '../lib/production-source.js';
@@ -14,11 +14,7 @@ import {
   checkManagedCiAppliedContractBeforeTrigger,
   type ManagedCiAppliedContractMismatch,
 } from '../domain/services/ci-deploy.service.js';
-import {
-  connectionFailureOptions,
-  connectionSetupOptions,
-  connectionVerificationMessage,
-} from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
@@ -29,7 +25,6 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
-import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 import type { CiDefinitionDiagnostics, CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
@@ -82,22 +77,13 @@ async function canonicalCiContextOrNull(
   if (!devOpsProviderRegistry.compatible(spec.devops.code.provider, spec.devops.ci.provider)) {
     throw new HvError('UNSUPPORTED', `${spec.devops.ci.provider} is not compatible with ${spec.devops.code.provider}.`);
   }
-  const codeConnection = ctx.repos.connections.findPreferredMatch(
-    codeRegistration.connectionProvider,
-    spec.devops.code.scope
-  );
-  if (!codeConnection) {
-    throw new HvError('MISSING_CONNECTION', `No verified ${codeRegistration.connectionProvider} connection found.`, {
-      ...connectionSetupOptions(codeRegistration.connectionProvider, {
-        project: project.name,
-        scope: spec.devops.code.scope,
-      }),
-    });
+  const { scope } = spec.devops.code;
+  function credentialsFor(provider: string) {
+    const connection = requireVerifiedConnection(ctx, provider, project.name, scope);
+    return [ctx.secretStore.decryptObject(connection.credentialsEncrypted), ctx.repos.connections.onCredentialRejected(connection)] as const;
   }
-  if (codeConnection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(codeConnection));
-  const codeCredentials = getSecretStore().decryptObject<unknown>(codeConnection.credentialsEncrypted);
-  const code = codeRegistration.create(codeCredentials, ctx.repos.connections.onCredentialRejected(codeConnection));
-  const observed = await code.observeRepository(spec.devops.code.scope);
+  const code = codeRegistration.create(...credentialsFor(codeRegistration.connectionProvider));
+  const observed = await code.observeRepository(scope);
   if (observed.state !== 'present') {
     throw new HvError('PROVIDER_ERROR', observed.state === 'absent'
       ? `Repository ${spec.devops.code.scope} was not found.`
@@ -110,23 +96,9 @@ async function canonicalCiContextOrNull(
   if (!selectedRemote || !cloneIdentities.includes(selectedRemote)) {
     throw new HvError('VALIDATION', 'The selected project remote does not match the provider-observed repository identity.');
   }
-  const ciConnection = ctx.repos.connections.findPreferredMatch(
-    ciRegistration.connectionProvider,
-    spec.devops.code.scope
-  );
-  if (!ciConnection) {
-    throw new HvError('MISSING_CONNECTION', `No verified ${ciRegistration.connectionProvider} connection found.`, {
-      ...connectionSetupOptions(ciRegistration.connectionProvider, {
-        project: project.name,
-        scope: spec.devops.code.scope,
-      }),
-    });
-  }
-  if (ciConnection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(ciConnection));
-  const ciCredentials = getSecretStore().decryptObject<unknown>(ciConnection.credentialsEncrypted);
   return {
     repository: observed.value,
-    ci: ciRegistration.create(ciCredentials, ctx.repos.connections.onCredentialRejected(ciConnection)),
+    ci: ciRegistration.create(...credentialsFor(ciRegistration.connectionProvider)),
     ciProvider: spec.devops.ci.provider,
   };
 }

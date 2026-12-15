@@ -12,13 +12,14 @@ import {
   SECRET_MANAGER_PROVIDERS,
 } from '../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
-import { connectionFailureOptions, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
+import { requireVerifiedConnection } from '../application/spec-connections.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { boundHostingServices, readHostingEnvVars } from '../domain/services/hosting-env.service.js';
 import { environmentName } from '../domain/spec/environment-names.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { getProjectScopeHints } from '../domain/services/project-scope.js';
+import { projectConnectionContext } from '../domain/services/project-scope.js';
 import { envField, projectField } from './schemas.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 
@@ -29,13 +30,7 @@ async function managerAdapter(
   provider: (typeof SECRET_MANAGER_PROVIDERS)[number],
   project?: string
 ) {
-  const connection = ctx.repos.connections.findByProvider(provider);
-  if (!connection) {
-    throw new HvError('MISSING_CONNECTION', `No verified connection for ${provider}.`, {
-      ...connectionSetupOptions(provider, { project }),
-    });
-  }
-  if (connection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(connection));
+  const connection = requireVerifiedConnection(ctx, provider, project);
   const credentials = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
   const adapter = secretManagerRegistry.createAdapter(provider, credentials);
   await adapter.connect(credentials);
@@ -236,10 +231,8 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       }
       if (!result.success) {
         if (result.connectionUnavailable) {
-          const scope = getProjectScopeHints(project)
-            .find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
           return commandError('MISSING_CONNECTION', message(result.error),
-            connectionFailureOptions(result, result.provider, { project: project.name, scope }));
+            connectionFailureOptions(result, result.provider, projectConnectionContext(project)));
         }
         return commandError('PROVIDER_ERROR', message(result.error));
       }

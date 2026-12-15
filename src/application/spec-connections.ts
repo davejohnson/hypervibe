@@ -3,7 +3,8 @@ import { githubPackagePullSetup, githubPackagePullSource } from '../adapters/pro
 import type { CommandContext } from './context.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { resolveDevOpsSelection } from '../domain/spec/devops-selection.js';
-import { connectionSetupDetails } from '../domain/services/connection-guidance.js';
+import { connectionSetupDetails, connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
+import { HvError } from './results.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
@@ -11,6 +12,16 @@ import { hasSendGridEmail } from '../domain/services/infrastructure-engine-selec
 import { usesGcpEnvironmentConnection } from '../domain/services/adapter.factory.js';
 import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+
+export function requireVerifiedConnection(ctx: CommandContext, provider: string, project?: string, scope?: string) {
+  const connection = ctx.repos.connections.findPreferredMatch(provider, scope);
+  if (!connection) {
+    throw new HvError('MISSING_CONNECTION', `No verified ${provider} connection found.`,
+      connectionSetupOptions(provider, { project, scope }));
+  }
+  if (connection.status !== 'verified') throw new HvError('MISSING_CONNECTION', connectionVerificationMessage(connection));
+  return connection;
+}
 
 type ConnectionUse = { environment: string | undefined; reason: string; packagePull: boolean };
 type ChecklistItem = {
