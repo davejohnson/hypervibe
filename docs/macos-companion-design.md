@@ -314,8 +314,9 @@ choose from, and keep saved connections visible even if the provider list is
 missing. The chooser has a **Cancel** button outside the scrolling list and
 can be dismissed with Escape.
 
-The menu footer always offers **Cloud Accounts**, including before the first
-snapshot. It is also available under **Access** in **Project Details**.
+The menu always offers **Cloud Accounts** above the bottom bar, including
+before the first snapshot. It is also available under **Access** in
+**Project Details**. Update status, Settings and Quit stay in the bottom bar.
 
 Connections are explicitly project-scoped because each configured project can
 use a different `HYPERVIBE_DATA_DIR` and therefore a different Hypervibe
@@ -465,7 +466,7 @@ the Mac's default accounts. **Project Details** stays with its project ID
 and includes service details, prompts, deployment review and usage reports.
 
 If refresh fails, show a warning with the last refresh time when available
-and **Retry**. Hover for the summary or use the footer's **Project Details**
+and **Retry**. Hover for the summary or use **Project Details**
 for recovery steps and the diagnosis. A settings validation error
 alone cannot distinguish unsupported fields from a typo.
 

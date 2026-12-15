@@ -7,23 +7,27 @@ struct CompanionMenuView: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            header
-            if let loadError = model.loadError {
-                ContentUnavailableView(
-                    "Companion data unavailable",
-                    systemImage: "exclamationmark.triangle",
-                    description: Text(loadError)
-                )
-            } else if model.projects.isEmpty {
-                emptyState
-            } else if let project = model.selectedProject {
-                overview(project)
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
+                header
+                if let loadError = model.loadError {
+                    ContentUnavailableView(
+                        "Companion data unavailable",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(loadError)
+                    )
+                } else if model.projects.isEmpty {
+                    emptyState
+                } else if let project = model.selectedProject {
+                    overview(project)
+                }
+                Divider()
+                projectActions
             }
+            .padding(14)
             Divider()
             footer
         }
-        .padding(14)
         .frame(width: 360)
         .fixedSize(horizontal: false, vertical: true)
         .task {
@@ -54,22 +58,6 @@ struct CompanionMenuView: View {
                 Text("Hypervibe").font(.headline)
                 Spacer()
             }
-            Menu {
-                SettingsLink { Text("Settings…") }
-                if case .available(let release) = model.companionUpdateState {
-                    SettingsLink { Text("Update to \(release.version)…") }
-                }
-                Divider()
-                Button("Quit Hypervibe") { NSApplication.shared.terminate(nil) }
-                    .keyboardShortcut("q")
-            } label: {
-                Image(systemName: "ellipsis").frame(width: 22, height: 26)
-                    .foregroundStyle(.secondary)
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .accessibilityLabel("Settings, updates and quit")
         }
     }
 
@@ -293,7 +281,7 @@ struct CompanionMenuView: View {
         .help("Manage \(name) connections for \(project.displayName)")
     }
 
-    private var footer: some View {
+    private var projectActions: some View {
         HStack(spacing: 10) {
             Button {
                 let menuPanel = NSApplication.shared.keyWindow
@@ -315,6 +303,64 @@ struct CompanionMenuView: View {
         .buttonStyle(.bordered)
         .controlSize(.regular)
         .lineLimit(1)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 6) {
+            updateControl
+                .font(.callout)
+                .lineLimit(1)
+            Spacer()
+            SettingsLink {
+                Image(systemName: "gearshape").frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel("Settings")
+            .help("Settings")
+            Divider().frame(height: 14)
+            Button {
+                NSApplication.shared.terminate(nil)
+            } label: {
+                Image(systemName: "power").frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .keyboardShortcut("q")
+            .accessibilityLabel("Quit Hypervibe")
+            .help("Quit Hypervibe (⌘Q)")
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 3)
+    }
+
+    @ViewBuilder
+    private var updateControl: some View {
+        switch model.companionUpdateState {
+        case .available(let release):
+            SettingsLink {
+                Label("Update to \(release.version)…", systemImage: "arrow.down.circle")
+            }
+            .help("Review the update in Settings")
+        case .idle, .checking:
+            Text("Checking for updates…")
+        case .installing:
+            Text("Updating Hypervibe…")
+        case .upToDate, .failed:
+            Button {
+                Task { await model.checkForCompanionUpdate(force: true) }
+            } label: {
+                if case .upToDate = model.companionUpdateState {
+                    Label("Hypervibe is up to date", systemImage: "checkmark.circle")
+                } else {
+                    Label("Retry update check", systemImage: "arrow.clockwise")
+                }
+            }
+            .clickTargetCursor()
+            .help("Check for Hypervibe updates")
+            .accessibilityHint("Checks for a newer version of Hypervibe")
+        }
     }
 
     private func showDetails(_ project: CompanionProject) {

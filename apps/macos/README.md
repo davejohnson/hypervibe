@@ -161,6 +161,10 @@ also removes that project's Hypervibe-managed entries.
 
 ## Companion updates
 
+The bottom bar shows update status on the left, with Settings and Quit on
+the right. Click **Hypervibe is up to date** to check again. An available update opens
+Settings for review. The power button quits Hypervibe (⌘Q).
+
 Hypervibe checks the repository's latest published GitHub release and compares
 its `vX.Y.Z` tag with the installed app's `CFBundleShortVersionString`. If a
 newer version has an asset named `Hypervibe-X.Y.Z-arm64.dmg` or
