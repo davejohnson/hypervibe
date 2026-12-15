@@ -1,4 +1,4 @@
-import { chooseProjectLogin, projectLogins } from '../application/project-login.js';
+import { chooseProjectLogin, loginProjectForCheckout, projectLogins } from '../application/project-login.js';
 import { environmentName } from '../domain/spec/environment-names.js';
 import { projectStateBindingSchema, type GoogleProjectOperator } from '../domain/spec/project-engine-state.js';
 import { selectedWorkerOperator } from '../application/project-management-state.js';
@@ -257,9 +257,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           || suppliedOptionNames(input).some(name => !['view', input.repositoryContext ? 'repositoryContext' : 'project'].includes(name))) {
           return commandError('VALIDATION', 'Choose one project or repositoryContext to check project sign-ins.');
         }
-        const directories = currentWorkspaceDirectories() ?? [primaryWorkspaceDirectory()];
         const owner = input.repositoryContext
-          ? directories.length === 1 && await runWithWorkspaceDirectories(directories, async () => ctx.resolveProject({ readOnly: 'identity' }))
+          ? await loginProjectForCheckout(ctx)
           : ctx.resolveProject({ project: input.project, readOnly: 'identity' });
         if (!owner) return commandError('NOT_FOUND', 'Open one registered Hypervibe project to check its sign-ins.');
         return commandSuccess(projectLogins(ctx, owner));

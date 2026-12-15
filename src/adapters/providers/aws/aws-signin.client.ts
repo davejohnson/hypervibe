@@ -2,8 +2,7 @@ import crypto from 'crypto';
 
 /**
  * AWS Sign-In calls for Hypervibe's browser sign-in: the documented OAuth flow
- * `aws login` uses (same-device client, PKCE, DPoP). Credentials are short-lived
- * and stay in memory only.
+ * `aws login` uses (same-device client, PKCE, DPoP). Credentials are short-lived.
  */
 export interface AwsSignInSession {
   accessKeyId: string;

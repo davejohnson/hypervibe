@@ -1,4 +1,5 @@
 import { cloudBucketBackupNames } from './aws-azure-bucket-backups.js';
+import { operatorLogin } from '../lib/operator-login.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { AzureTokens } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureProjectStateNames } from '../adapters/providers/azure/tofu/azure-state-names.js';
@@ -32,6 +33,10 @@ export const prepareAzureProjectState: PrepareProjectState = async (ctx, params,
       if (availability !== 'unknown' || !creates.some(address => address === 'azurerm_storage_account.state' || address === 'azurerm_key_vault.state')) return availability;
       // Global account/vault availability is subscription scoped. The normal
       // deployment identity is limited to its resource group.
+      const saved = operatorLogin('azure', params.project.name)?.readAccess?.();
+      if (saved?.provider === 'azure' && saved.tenantId === tenant) {
+        return inspectAzureStateNames(store, tokens, creates, { get: async () => saved.accessToken, fetchImpl: fetch });
+      }
       const login = await signInToAzure({ context: { project: params.project.name, repository,
         purpose: 'check the two proposed storage and key vault names in your Azure subscription' } });
       if (login.status !== 'signed_in') throw new Error(login.status === 'waiting' ? 'Finish Azure administrator sign-in at ' + login.url : login.message);

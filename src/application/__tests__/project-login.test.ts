@@ -15,6 +15,7 @@ import { withProjectLogin } from '../project-login.js';
 import { readLocalCloudLogin } from '../cloud-login.js';
 import { awsSignIns, signInToAws } from '../aws-sign-in.js';
 import { azureSignIns } from '../azure-sign-in.js';
+import { operatorLogin, removalOperator } from '../../lib/operator-login.js';
 
 let directory: string;
 beforeEach(() => {
@@ -103,6 +104,8 @@ it('keeps two personal Google logins across commands, renews only the expired on
   answer('alice');
   const first = await login(shop.name);
   expect(first).toMatchObject({ ok: true, data: { account: 'alice@example.org' } });
+  const reviewKey = () => withProjectLogin(ctx, { project: shop.id }, () => removalOperator(shop, 'cloudrun'));
+  const beforeRenewal = reviewKey();
   vi.advanceTimersByTime(30 * 60_000);
   answer('bob');
   expect(await login(blog.id)).toMatchObject({ ok: true, data: { account: 'bob@example.org' } });
@@ -119,7 +122,50 @@ it('keeps two personal Google logins across commands, renews only the expired on
   expect(await Promise.all([token(shop.name), token(blog.id), token(shop.id)])).toEqual(['token-alice-renewed', 'token-bob-first', 'token-alice-renewed']);
   expect(browser).toHaveBeenCalledTimes(4);
   expect(browser.mock.calls[3]![0].loginHint).toBe('alice');
+  expect(reviewKey()).toBe(beforeRenewal);
   expect(ambient).not.toHaveBeenCalled();
+});
+
+it('reuses both Google choices in fresh chat runtimes and refuses an old account after a switch', async () => {
+  const { ctx, shop, blog, login, answer, browser } = fixture();
+  answer('alice');
+  await login(shop.name);
+  answer('bob');
+  await login(blog.name);
+  const original = ctx.repos.projects.findById(shop.id);
+  expect(JSON.stringify(original)).not.toMatch(/alice|token-|refresh_token/);
+  const previous = withProjectLogin(ctx, { project: shop.id }, () => operatorLogin('cloudrun'));
+  vi.resetModules();
+  const fresh = await import('../../adapters/providers/gcp/google-operator-login.js');
+  const read = (project: string) => withProjectLogin(ctx, { project }, async () => {
+    const choice = operatorLogin('cloudrun');
+    if (!choice) throw new Error('Missing project choice');
+    return fresh.selectedGoogleToken(choice, false);
+  });
+  expect(await Promise.all([read(shop.id), read(blog.id)])).toEqual(['token-alice-first', 'token-bob-first']);
+  answer('charlie');
+  await login(shop.name);
+  if (!previous) throw new Error('Missing original account');
+  await expect(fresh.selectedGoogleToken(previous, false)).rejects.toThrow();
+  expect(await Promise.all([read(shop.id), read(blog.id)])).toEqual(['token-charlie-first', 'token-bob-first']);
+  expect(browser).toHaveBeenCalledTimes(3);
+});
+
+it('refuses copied access from another project or an earlier choice, even for the same user', async () => {
+  const { ctx, shop, blog, login, token, answer, browser } = fixture();
+  answer('alice');
+  await login(shop.id);
+  const old = ctx.repos.projects.findById(shop.id)?.policies['localAccess.cloudrun'];
+  expect(typeof old).toBe('string');
+  for (const project of [blog, shop]) {
+    answer('alice', 'second');
+    await login(project.id);
+    ctx.repos.projects.updatePolicies(project.id, current => ({ ...current.policies, 'localAccess.cloudrun': old }));
+    const result = await createCommandRegistry(ctx).execute('hv_connections', { view: 'project-logins', project: project.id });
+    expect(result.data).toMatchObject({ cloudrun: { status: 'unavailable' } });
+    await expect(token(project.id)).rejects.toThrow(/action="login"/);
+  }
+  expect(browser).toHaveBeenCalledTimes(3);
 });
 
 it('never accepts confirmation or credentials on login, and keeps the previous choice after a cancelled switch', async () => {
@@ -158,6 +204,62 @@ it('refuses a different AWS principal or Microsoft tenant before the sign-in can
     expect(() => second.accept(azure('unrelated'))).toThrow(/account/);
     second.accept(azure('home'));
   });
+  const encrypted = ctx.repos.projects.findById(shop.id)?.policies['localAccess.azure'];
+  if (typeof encrypted !== 'string') throw new Error('Missing Azure access');
+  const record = ctx.secretStore.decryptObject(encrypted);
+  expect(record).toMatchObject({ access: { accessToken: 'arm', tenantId: 'home' } });
+  expect(JSON.stringify(record)).not.toContain('refresh');
+  await withProjectLogin(ctx, { project: shop.id }, async () => {
+    const result = await signInToAws({ region: 'us-east-1', context: { project: shop.name } });
+    if (result.status !== 'signed_in') throw new Error('Missing AWS session');
+    awsLogin.discardAwsSignInSession(result.session);
+    expect(operatorLogin('aws')?.readAccess?.()).toBeUndefined();
+    const view = await createCommandRegistry(ctx).execute('hv_connections', { view: 'project-logins', project: shop.id });
+    expect(view.data).toMatchObject({ aws: { status: 'selected' }, azure: { status: 'signed_in', account: 'user' } });
+  });
+});
+
+it('refuses an AWS review and its pending session after a second chat rejects access', async () => {
+  const { ctx, shop } = fixture();
+  const session = { identityArn: 'arn:aws:iam::123456789012:user/alice', accountId: '123456789012',
+    accessKeyId: 'key', secretAccessKey: 'secret', sessionToken: 'session', expiresAt: new Date(Date.now() + 300_000).toISOString() };
+  const selected = ctx.secretStore.encryptObject({ projectId: shop.id, provider: 'aws', identity: session.identityArn });
+  ctx.repos.projects.updatePolicies(shop.id, () => ({ 'localLogin.aws': selected }));
+  const page = withProjectLogin(ctx, { project: shop.name }, () => awsSignIns.forProject(shop.name));
+  page.accept(session);
+  page.held.current = session;
+  page.held.pending = Promise.resolve({ status: 'failed', message: 'Old page' });
+  expect(page.isCurrent?.()).toBe(true);
+  withProjectLogin(ctx, { project: shop.name }, () => awsLogin.discardAwsSignInSession({ ...session }));
+  const retry = await withProjectLogin(ctx, { project: shop.name }, () =>
+    signInToAws({ region: 'us-east-1', context: { project: shop.name }, waitMs: 1, openBrowser: vi.fn() }));
+  expect({ review: page.isCurrent?.(), retry: retry.status }).toEqual({ review: false, retry: 'waiting' });
+});
+
+it('keeps a newer Microsoft choice when an older browser callback finishes in another chat', async () => {
+  const { ctx, shop, login } = fixture();
+  let finishOld!: () => void;
+  const wait = new Promise<void>(resolve => { finishOld = resolve; });
+  const signIn = vi.spyOn(azureLogin, 'signInToAzure');
+  for (const user of ['old', 'new']) {
+    signIn.mockImplementationOnce(async params => {
+      const page = azureSignIns.forProject(shop.name, params.remember);
+      if (user === 'old') await wait;
+      const session = { tenantId: 'home', userObjectId: user, username: user + '@example.org', accessToken: 'arm-' + user,
+        refreshToken: 'private', expiresAt: new Date(Date.now() + 300_000).toISOString() };
+      page.accept(session, session.username);
+      return { status: 'signed_in', session };
+    });
+  }
+  const old = login(shop.name, { provider: 'azure' });
+  await vi.waitFor(() => expect(signIn).toHaveBeenCalledOnce());
+  expect((await login(shop.id, { provider: 'azure' })).ok).toBe(true);
+  finishOld();
+  expect((await old).ok).toBe(false);
+  azureSignIns.clear();
+  const view = await createCommandRegistry(ctx).execute('hv_connections', { view: 'project-logins', project: shop.id });
+  expect(view.data).toMatchObject({ azure: { account: 'new@example.org', status: 'signed_in' } });
+  expect(JSON.stringify(view)).not.toMatch(/arm-|private|old@example/);
 });
 
 it('reopens a named expired Google user file in the browser and refuses an unrelated account', async () => {
@@ -208,6 +310,36 @@ printf '%s' '{"type":"authorized_user","client_id":"fake","client_secret":"fake"
   expect(process.env.GOOGLE_APPLICATION_CREDENTIALS).toBe('existing-file');
   expect(existsSync(readFileSync(join(directory, 'observed'), 'utf8'))).toBe(false);
   expect(await token(shop.name)).toBe('token-alice-cli');
+});
+
+it.skipIf(process.platform === 'win32')('cleans up an interrupted gcloud sign-in without changing the project account', async () => {
+  const { ctx, shop, login } = fixture();
+  vi.mocked(google.configuredGoogleOAuthClient).mockReturnValue(undefined);
+  vi.stubEnv('PATH', directory);
+  writeFileSync(join(directory, 'gcloud'), `#!/bin/sh
+echo temporary > application_default_credentials.json
+printf '%s' "$PWD" > "${directory}/observed"
+exec /bin/sleep 10
+`, { mode: 0o700 });
+  // Deliver termination only to the login we started, never to the test runner.
+  const keepAlive = () => {};
+  process.on('SIGTERM', keepAlive);
+  const existing = process.listeners('SIGTERM');
+  try {
+    const pending = login(shop.id);
+    await vi.waitFor(() => expect(existsSync(join(directory, 'observed'))).toBe(true));
+    const dir = readFileSync(join(directory, 'observed'), 'utf8');
+    const handlers = process.listeners('SIGTERM').filter(fn => !existing.includes(fn));
+    expect(handlers).toHaveLength(1);
+    handlers[0]!('SIGTERM');
+    handlers[0]!('SIGTERM');
+    expect((await pending).ok).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+    expect(process.listeners('SIGTERM')).toEqual(existing);
+    expect(ctx.repos.projects.findById(shop.id)?.policies['localLogin.cloudrun']).toBeUndefined();
+  } finally {
+    process.off('SIGTERM', keepAlive);
+  }
 });
 
 it('keeps the first completed choice if an older browser tab finishes later', async () => {

@@ -4,7 +4,6 @@ import type { LocalCloudLogin } from '../adapters/providers/local-cloud-login.js
 // Interfaces reach the machine's logins through the application layer, never a provider adapter.
 export { readLocalCloudAccounts } from '../adapters/providers/local-cloud-login.js';
 import { readLocalCloudLogin as observeLogin, machineLogins } from '../adapters/providers/local-cloud-login.js';
-import { currentGoogleLogin } from '../adapters/providers/gcp/google-operator-login.js';
 import { operatorLogin } from '../lib/operator-login.js';
 import { awsSignIns } from './aws-sign-in.js';
 import { azureSignIns } from './azure-sign-in.js';
@@ -15,18 +14,21 @@ export type CloudLoginReader = (target: ReportCloudTarget) => Promise<LocalCloud
 
 // Plan decoration must never prompt for credentials or substitute a different machine login.
 export const readLocalCloudLogin: CloudLoginReader = async target => {
-  let login;
-  try { login = operatorLogin(target.provider === 'gcp' ? 'cloudrun' : target.provider); }
+  let login, stored;
+  try {
+    login = operatorLogin(target.provider === 'gcp' ? 'cloudrun' : target.provider);
+    stored = login?.readAccess?.();
+  }
   catch { return { status: 'unknown', reason: 'Could not read the local account choice. Choose your account for this project again.' }; }
   if (!login) return observeLogin(target);
   if (target.provider === 'gcp') {
-    const google = currentGoogleLogin(login);
+    const google = stored?.provider === 'cloudrun' ? stored : undefined;
     if (google) return observeLogin(target, { ...machineLogins, googleLogin: async () => google });
   } else if (target.provider === 'aws') {
-    const aws = awsSignIns.current(login);
+    const aws = stored?.provider === 'aws' ? stored : awsSignIns.current(login);
     if (aws) return observeLogin(target, { ...machineLogins, awsCaller: async () => ({ Arn: aws.identityArn, Account: aws.accountId }) });
   } else {
-    const azure = azureSignIns.current(login);
+    const azure = stored?.provider === 'azure' ? stored : azureSignIns.current(login);
     if (azure) return observeLogin(target, { ...machineLogins, azureToken: async () => azure.accessToken });
   }
   return login.identity ? { status: 'not_signed_in' } : observeLogin(target);

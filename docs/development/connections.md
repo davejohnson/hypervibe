@@ -192,24 +192,30 @@ those actions explicitly and then renews the verified Hypervibe connection.
 ## Personal cloud accounts
 
 Use [project sign-in](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
-to choose an operator for Google Cloud, AWS or Azure. Store only the encrypted
-provider identity and its display label for that project on this computer. Keep them out of the
-spec, repository bindings, plans and CI. Two teammates can choose different
-logins for the same infrastructure. This is account selection for trusted
-users, not isolation between processes that can read each other's files.
+to choose an operator for Google Cloud, AWS or Azure. Encrypt the provider
+identity, display label and short-lived access for that project on this computer.
+Keep them out of the spec, repository bindings, plans and CI. Two teammates can
+choose different logins for the same infrastructure. Processes with access to
+the same local database and encryption key can reuse those sessions.
 
 Only an explicit login action can replace a choice. A cancelled sign-in or
 a late callback from a superseded choice must leave the newer choice alone.
-Separate pending pages and live sessions by project. Keep tokens in memory
-and verify the returning identity before using it or presenting a setup
-review. The command may open a browser when it needs personal access.
+Separate pending pages and live sessions by project and provider. Check the
+returning identity and bind reuse to that exact encrypted choice. Only persist
+expiring Google access tokens, temporary AWS credentials and same-tenant Azure
+Resource Manager access tokens. Ignore them within one minute of expiry.
+Expired ciphertext is replaced on the next sign-in. Never save refresh tokens
+in the local store. Azure Graph and other tenants can require a fresh login.
+Leave one-off sign-ins in memory. The command may open a browser when it needs personal access.
 Reading the account list, decorating a result or checking a transfer must
 never open one. Sign-in grants no permission, creates no deployment key and
 cannot replay an approval. Start a fresh preview after changing accounts.
+Bind removal previews to the project and account choice. A token renewal
+for the same choice preserves the preview.
 
 `hv_connections view="project-logins"` accepts one project or a single
 registered repository context. It only reports personal account choices and
-whether the current process holds a live session. A saved selection with no
+whether this local store has unexpired access. A saved selection with no
 live session is distinct from using machine defaults. Older choices without
 a label remain valid. A broken or mismatched record is unavailable and must
 never be presented as the Mac default.

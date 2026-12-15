@@ -113,8 +113,10 @@ no access to infrastructure. Check the target and deployment identity in
 the preview. The machine account list shows system defaults. A plan shows
 the project's personal login when available.
 
-Hypervibe remembers the choice locally. It opens the browser again when
-work needs the person and the session has expired or the process restarted.
+Chats using the same local Hypervibe store can reuse encrypted short-lived
+access for that project and cloud. Hypervibe never saves a refresh token
+for these accounts. Ask for sign-in again when personal access expires or
+Microsoft requires a different tenant or Microsoft Graph access.
 A different login is refused. To switch, repeat the login action and get a
 new preview. Never retry an earlier confirmation after switching accounts.
 Do not run login as a routine preflight.

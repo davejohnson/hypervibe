@@ -1,7 +1,7 @@
 /**
  * Microsoft Entra ID token calls for Hypervibe's Azure sign-in: the OAuth 2.0
  * authorization-code flow with PKCE, using the Azure CLI's public client, which
- * is what `az login` does. Tokens stay in memory only.
+ * is what `az login` does. Refresh tokens stay in memory only.
  */
 export const AZURE_CLI_CLIENT_ID = '04b07795-8ddb-461a-bbee-02f9e1bf7b46';
 const AUTHORITY = 'https://login.microsoftonline.com';

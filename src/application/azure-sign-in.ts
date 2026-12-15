@@ -6,8 +6,8 @@ import type { ConnectContext } from './local-connect-page.js';
  * Hypervibe's own Azure browser sign-in (no Azure CLI): the OAuth 2.0
  * authorization-code flow with PKCE against Microsoft Entra ID, using the
  * Azure CLI's public client and a loopback redirect, which is what `az login`
- * does. The person signs in on Microsoft's own page; Hypervibe keeps the
- * tokens in memory only for the selected project.
+ * does. The person signs in on Microsoft's own page. Only temporary ARM
+ * access for a chosen project account can be shared with another chat.
  */
 import { azureAuthorizeUrl, exchangeAzureCode, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';
 export { ARM_SCOPE, AZURE_CLI_CLIENT_ID, GRAPH_SCOPE, azureAuthorizeUrl, azureTokenFor, exchangeAzureCode, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';

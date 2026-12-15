@@ -9,8 +9,8 @@ import packagedClient from './google-desktop-client.json' with { type: 'json' };
 /**
  * One-time Google sign-in for GCP setup without gcloud: the OAuth 2.0
  * installed-app flow with a loopback redirect and PKCE (RFC 8252). The user
- * signs in in their own browser; Hypervibe receives a short-lived access
- * token in memory and never stores it or a refresh token.
+ * signs in in their own browser. The operator login decides whether the
+ * short-lived access token belongs to a chosen project account.
  *
  * Requires Hypervibe's registered "Desktop app" OAuth client. Google treats
  * desktop client secrets as non-confidential; PKCE protects the exchange.
@@ -58,7 +58,7 @@ function renderGoogleCallbackPage(title: string, body: string, done = false) {
     tabTitle: title,
     mainHtml: `<div class="task-panel">${panelBody}</div>`,
     afterMainHtml: renderTrustPanel({
-      storedWhere: 'Sign-in tokens stay in memory. If you choose an account for a project, Hypervibe remembers that choice on this computer',
+      storedWhere: 'For a chosen project account, short-lived access is encrypted on this computer. Other sign-ins stay in memory',
       agent: requestingAgent(),
       checkedAgainst: 'Google',
     }),
@@ -77,7 +77,7 @@ export interface BrowserSignInOptions {
   fetchImpl?: typeof fetch;
 }
 
-/** Runs the sign-in on Hypervibe's shared local task server and resolves with an access token held only in memory. */
+/** Runs the sign-in on Hypervibe's shared local task server. */
 export async function signInWithGoogle(options: BrowserSignInOptions): Promise<string> {
   const verifier = crypto.randomBytes(32).toString('base64url');
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');

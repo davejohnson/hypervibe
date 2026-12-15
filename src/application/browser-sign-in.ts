@@ -10,9 +10,7 @@ import { renderContextList, renderDoneCard } from '../presentation/local-page-sh
 /**
  * The loopback browser sign-in every cloud shares: an OAuth authorization-code
  * flow with PKCE, served on Hypervibe's shared local task server behind an
- * unguessable path. The person signs in on the cloud's own page; Hypervibe keeps
- * the session in memory only. A cloud supplies its authorize URL, code exchange
- * and wording.
+ * unguessable path. A cloud supplies its authorize URL, code exchange and wording.
  */
 export type BrowserSignInResult<TSession> =
   | { status: 'signed_in'; session: TSession; /** Set when the person approved the review on the page. */ applied?: { ok: boolean; message: string } }
@@ -34,7 +32,7 @@ export interface BrowserSignInState<TSession> {
   pending?: Promise<{ url: string; result: Promise<BrowserSignInResult<TSession>> } | { status: 'failed'; message: string }>;
 }
 
-export type RememberLogin = { key: string; save: (identity: string, account?: string) => OperatorLogin };
+export type RememberLogin = { key: string; save: (identity: string, account: string, session: unknown) => OperatorLogin };
 
 export class ProjectSignIns<T extends { expiresAt: string }> {
   private sessions = new Map<string, BrowserSignInState<T>>();
@@ -44,7 +42,10 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     const login = remember ? undefined : operatorLogin(this.provider, project);
     // Choosing a new account must not reuse an existing sign-in or a pending setup review.
     const key = remember ? 'choose:' + remember.key : login?.key ?? JSON.stringify([project]);
-    const held: BrowserSignInState<T> = this.sessions.get(key) ?? {};
+    let held: BrowserSignInState<T> = this.sessions.get(key) ?? {};
+    // For a chosen AWS account the encrypted store is authoritative. Another
+    // chat may have discarded a rejected session. Keep pending pages alive.
+    if (this.provider === 'aws' && login?.identity && held.current) held = {};
     this.sessions.set(key, held);
     return {
       held, isCurrent: login?.isCurrent,
@@ -53,15 +54,16 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
         const identity = this.identity(session);
         requireSameOperator(login?.identity, identity, this.provider);
         if (remember) {
-          const saved = remember.save(identity, account);
+          const saved = remember.save(identity, this.provider === 'aws' ? identity : account ?? identity, session);
           this.sessions.delete(key);
           this.sessions.set(saved.key, held);
-        }
+        } else login?.saveAccess?.(session);
       },
     };
   }
 
   current(login: OperatorLogin) {
+    if (login.identity) return;
     const session = this.sessions.get(login.key)?.current;
     return session && Date.parse(session.expiresAt) > Date.now() ? session : undefined;
   }
@@ -163,8 +165,7 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
               tabTitle: `Sign in to ${cloud.cloud}`,
               body,
               agent: context.agent,
-              storedWhere: params.remember ? 'Your account choice is saved on this computer. Sign-in tokens stay in memory'
-                : 'Sign-in tokens stay in memory for this project only',
+              storedWhere: 'For a chosen project account, short-lived access is encrypted on this computer. Other sign-ins stay in memory',
               checkedAgainst: cloud.identityProvider,
               scriptNonce,
               referrerMeta: 'no-referrer',

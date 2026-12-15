@@ -9,18 +9,23 @@ import { requireSameOperator, type OperatorLogin } from '../../../lib/operator-l
 import { configuredGoogleOAuthClient, signInWithGoogle } from './google-browser-signin.js';
 
 type Session = { token: string; email: string; expiresAt: number };
-const sessions = new Map<string, Session>();
+type Remember = (identity: string, account: string, session: Session) => OperatorLogin;
 const pending = new Map<string, Promise<Session>>();
-
-export function currentGoogleLogin(login: OperatorLogin) {
-  const session = sessions.get(login.key);
-  return session && session.expiresAt > Date.now() + 60_000 ? session : undefined;
-}
 
 /** Local builds without the desktop registration can use an installed gcloud solely for browser login.
  * Never overwrite the user's ADC, inherit a selected credential file or expose CLI output to the agent. */
 async function googleCliLogin(accept: (token: string, expiresIn?: number) => Promise<string>) {
   const dir = await mkdtemp(join(tmpdir(), 'hv-google-'));
+  const client = new UserRefreshClient();
+  let cancelled = false;
+  let child: ReturnType<typeof execFile> | undefined;
+  // The Mac window cancels its private runtime with SIGTERM. Keep it alive
+  // until gcloud has stopped writing and the temporary refresh token is gone.
+  const cancel = () => {
+    cancelled = true;
+    child?.kill('SIGKILL');
+  };
+  process.on('SIGTERM', cancel);
   try {
     const env: NodeJS.ProcessEnv = { CLOUDSDK_CONFIG: dir };
     for (const [name, value] of Object.entries(process.env)) {
@@ -28,26 +33,32 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number) => Pro
     }
     const incomplete = new Error('Google sign-in did not finish. Ask to sign in again on the computer running Hypervibe.');
     try {
-      await promisify(execFile)('gcloud', ['auth', 'application-default', 'login', '--launch-browser', '--disable-quota-project', '--quiet'],
-        { env, cwd: dir, timeout: 300_000 });
+      const pending = promisify(execFile)('gcloud', ['auth', 'application-default', 'login', '--launch-browser', '--disable-quota-project', '--quiet'],
+        { env, cwd: dir, timeout: 300_000, killSignal: 'SIGKILL' });
+      child = pending.child;
+      await pending;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error('Use a Hypervibe build with Google browser sign-in configured or install the Google Cloud CLI, then ask to sign in again.');
       }
       throw incomplete;
     }
-    const client = new UserRefreshClient();
     try { client.fromJSON(JSON.parse(await readFile(join(dir, 'application_default_credentials.json'), 'utf8'))); }
     catch { throw incomplete; }
-    const { token } = await client.getAccessToken().catch(() => { throw new Error('Google could not complete sign-in. Please try again.'); });
-    if (!token) throw new Error('Google did not supply an access token. Please sign in again.');
-    await accept(token, ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    try { await rm(dir, { recursive: true, force: true }); }
+    finally {
+      process.off('SIGTERM', cancel);
+      if (cancelled && !process.listenerCount('SIGTERM')) process.kill(process.pid, 'SIGTERM');
+    }
   }
+  if (cancelled) throw new Error('Google sign-in was cancelled.');
+  const { token } = await client.getAccessToken().catch(() => { throw new Error('Google could not complete sign-in. Please try again.'); });
+  if (!token) throw new Error('Google did not supply an access token. Please sign in again.');
+  await accept(token, ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000);
 }
 
-async function browserLogin(options: { previous?: OperatorLogin; project?: string; remember?: (identity: string, account: string) => OperatorLogin; email?: string }): Promise<Session> {
+async function browserLogin(options: { previous?: OperatorLogin; project?: string; remember?: Remember; email?: string }): Promise<Session> {
   const { previous, remember, email } = options;
   let accepted: Session | undefined;
   const accept = async (token: string, expiresIn?: number, active?: () => boolean) => {
@@ -62,9 +73,9 @@ async function browserLogin(options: { previous?: OperatorLogin; project?: strin
     if ((active && !active()) || (previous?.isCurrent && !previous.isCurrent())) {
       throw new Error('This sign-in expired or the account changed. Ask to sign in again.');
     }
-    const login = remember ? remember(user.data.id, user.data.email) : previous;
     accepted = { token, email: user.data.email, expiresAt: Date.now() + (expiresIn ?? 0) * 1000 };
-    if (login) sessions.set(login.key, accepted);
+    if (remember) remember(user.data.id, user.data.email, accepted);
+    else previous?.saveAccess?.(accepted);
     const project = previous?.project ?? options.project;
     return project ? `Signed in as ${accepted.email} for ${project} on this computer. Ask to sign in again to switch accounts.`
       : `Signed in as ${accepted.email}. You can close this tab.`;
@@ -76,7 +87,7 @@ async function browserLogin(options: { previous?: OperatorLogin; project?: strin
   return accepted;
 }
 
-export async function chooseGoogleLogin(project: string, remember: (identity: string, account: string) => OperatorLogin) {
+export async function chooseGoogleLogin(project: string, remember: Remember) {
   return (await browserLogin({ project, remember })).email;
 }
 
@@ -84,9 +95,9 @@ export async function renewGoogleUser(email?: string) {
   return (await browserLogin({ email })).token;
 }
 
-export function selectedGoogleToken(login: OperatorLogin, interactive: boolean): Promise<string> {
-  const session = currentGoogleLogin(login);
-  if (session) return Promise.resolve(session.token);
+export async function selectedGoogleToken(login: OperatorLogin, interactive: boolean): Promise<string> {
+  const session = login.readAccess?.();
+  if (session?.provider === 'cloudrun') return session.token;
   if (!interactive) throw new Error('Sign in to Google for this project with hv_connections action="login" provider="cloudrun" first.');
   if (!pending.has(login.key)) {
     pending.set(login.key, browserLogin({ previous: login }).finally(() => pending.delete(login.key)));

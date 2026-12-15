@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import { operatorLogin, requireSameOperator } from '../lib/operator-login.js';
 import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, ProjectSignIns, type RememberLogin } from './browser-sign-in.js';
 import { AWS_SIGN_OUT_URL, awsAuthorizeUrl, exchangeAwsCode, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 export { dpopProof, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
@@ -8,7 +9,7 @@ import type { ConnectContext } from './local-connect-page.js';
  * Hypervibe's own AWS browser sign-in (no AWS CLI): the documented AWS
  * Sign-In OAuth flow used by `aws login` (same-device client, PKCE, DPoP).
  * The person signs in on AWS's own page; Hypervibe receives short-lived
- * credentials for one-time setup and keeps them in memory only.
+ * credentials. Only an explicit project account can reuse them across chats.
  */
 export type AwsSignInResult = BrowserSignInResult<AwsSignInSession>;
 
@@ -20,6 +21,9 @@ export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', session =>
 /** Permit a fresh browser choice when the previous sign-in is for the wrong account or no longer authorized. */
 export function discardAwsSignInSession(session: AwsSignInSession) {
   awsSignIns.discard(session);
+  const login = operatorLogin('aws');
+  const stored = login?.readAccess?.();
+  if (stored?.provider === 'aws' && stored.sessionToken === session.sessionToken) login?.discardAccess?.();
 }
 
 /**
@@ -30,6 +34,14 @@ export function discardAwsSignInSession(session: AwsSignInSession) {
 export async function signInToAws(params: { region: string; context?: Partial<ConnectContext>; waitMs?: number; openBrowser?: (url: string) => void; /** Skip Hypervibe's intro page and open AWS's sign-in directly. */ direct?: boolean;
   remember?: RememberLogin;
   review?: (session: AwsSignInSession) => Promise<AwsSignInReview | undefined> }): Promise<AwsSignInResult> {
+  if (!params.remember) {
+    const login = operatorLogin('aws', params.context?.project);
+    const stored = login?.readAccess?.();
+    if (stored?.provider === 'aws') {
+      requireSameOperator(login?.identity, stored.identityArn, 'aws');
+      return { status: 'signed_in', session: stored };
+    }
+  }
   const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
   const { held, accept, isCurrent } = awsSignIns.forProject(params.context?.project, params.remember);
   return browserSignIn<AwsSignInSession>({

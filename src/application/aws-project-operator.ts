@@ -6,7 +6,7 @@ import { discardAwsSignInSession, signInToAws } from './aws-sign-in.js';
 export const awsProjectStateBucket = (repository: string, projectName: string, account: string, region: string) =>
   'hv-state-' + canonicalJsonSha256([repository.toLowerCase(), projectName, account, region]).slice(0, 24);
 
-/** A personal AWS console sign-in supplies credentials in memory. The account
+/** A personal AWS console sign-in supplies temporary credentials. The account
  * checks IAM authority again on every assumption, including an approved apply. */
 export async function awsProjectOperatorAuthentication(account: string, region: string, bucket: string, project: string, repository: string,
   signal?: AbortSignal): Promise<EngineAuthentication | { blocked: string }> {

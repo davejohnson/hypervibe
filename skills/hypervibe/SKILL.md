@@ -598,8 +598,10 @@ describe that gap rather than claiming a proven live path.
   and ambiguous account or billing choices to the user.
 - To choose or switch a personal cloud login, open the browser with
   `hv_connections project="<name>" provider="cloudrun" action="login"`.
-  Use `aws` or `azure` for those clouds. Each project remembers its choice
-  on this computer. Let the person sign in. Never ask for a password or
+  Use `aws` or `azure` for those clouds. On a Mac, the person can also open
+  **Cloud Accounts** for the project. Chats sharing its local store can reuse
+  encrypted short-lived access. Check `hv_connections view="project-logins"`
+  with the project selected before asking for another sign-in. Never ask for a password or
   change the machine's default account. After a switch get a fresh preview.
   [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
