@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { verifyPublishedGcpWorkflows } from '../gcp-ci-published-workflows.js';
+import { verifyCiTransferPlan } from '../../adapters/providers/gcp/gcp-ci-identity-adoption.js';
 import { buildCiReleaseConfiguration, ciTrustCondition, scopedCiId } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { grantCiReleaseAccess, renderReleaseWorkflow } from '../infrastructure-engine-ci.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../../domain/services/gcp-project-setup.service.js';
@@ -20,7 +21,7 @@ const runtimeAccount = 'projects/' + project + '/serviceAccounts/' + runtime;
 const repository = 'owner/app';
 const releases = [{ environmentName: 'original', branch: 'main', autoDeploy: true }, { environmentName: 'staging', branch: 'main', autoDeploy: true }];
 const request = { projectId: 'local-project', gcpProjectId: project, adminToken: 'synthetic', repository, repositoryId: '1234',
-  runtimeServiceAccountEmail: runtime, releases, verifyLegacyWorkflows: async () => 'verified-published-workflows', recordedIdentities: [{ repository, provider, releaseIdentity }] };
+  runtimeServiceAccountEmail: runtime, releases, verifyPublishedWorkflows: async () => 'verified-published-workflows', recordedIdentities: [{ repository, provider, releaseIdentity }] };
 const address = { pool: 'google_iam_workload_identity_pool.ci_github', provider: 'google_iam_workload_identity_pool_provider.ci_github',
   account: 'google_service_account.ci_release', grant: 'google_service_account_iam_member.ci_github' };
 // Google IAM v1 pool/provider, IAM policy v3, Service Usage v1. The original mapping/condition
@@ -71,6 +72,100 @@ function google(override: Record<string, unknown> = {}) {
 afterEach(() => { vi.unstubAllGlobals(); vi.clearAllMocks(); });
 
 describe('review GitHub release access when the Google project already hosts this app', () => {
+  const moved = { ...request, repository: 'team/app', transferredFrom: repository,
+    recordedIdentities: releases.map(scope => ({ ...scope, repository, provider, releaseIdentity })) };
+  // Previously published numeric condition, independent of the current renderer.
+  const oldCondition = "assertion.repository_id == '1234' && assertion.repository == 'owner/app' && (" +
+    "(assertion.environment == 'original' && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == 'owner/app/.github/workflows/hypervibe-release-original.yml@refs/heads/main' && (assertion.event_name == 'push' || assertion.event_name == 'workflow_dispatch')) || " +
+    "(assertion.environment == 'staging' && assertion.ref == 'refs/heads/main' && assertion.workflow_ref == 'owner/app/.github/workflows/hypervibe-release-staging.yml@refs/heads/main' && (assertion.event_name == 'push' || assertion.event_name == 'workflow_dispatch')))";
+  function transferredGoogle(condition = oldCondition, id = '1234', missingRole = false) {
+    const role = 'projects/' + project + '/roles/hypervibeScheduleStart';
+    google({ ['/v1/' + provider]: { name: provider, displayName: 'GitHub Actions', state: 'ACTIVE',
+      oidc: { issuerUri: 'https://token.actions.githubusercontent.com' }, attributeCondition: condition,
+      attributeMapping: { 'google.subject': 'assertion.sub', 'attribute.repository_id': 'assertion.repository_id' } },
+    ...(!missingRole && {
+      ['/v1/' + role]: { name: role, title: 'Hypervibe: switch on a released job schedule', stage: 'GA',
+        includedPermissions: ['cloudscheduler.jobs.get', 'cloudscheduler.jobs.enable'] },
+      ['/v1/projects/' + project + ':getIamPolicy']: { etag: 'project-iam', bindings:
+        ['roles/run.developer', 'roles/artifactregistry.writer', role].map(role => ({ role, members: ['serviceAccount:' + releaseIdentity] })) },
+    }),
+    ['/v1/projects/' + project + '/serviceAccounts/234:getIamPolicy']: { etag: 'release-iam', bindings: [
+      { role: 'roles/iam.workloadIdentityUser', members: [memberBase + '/attribute.repository_id/' + id] }] } });
+  }
+  it('never repairs missing project roles during a repository move', async () => {
+    transferredGoogle(oldCondition, '1234', true);
+    await expect(grantCiReleaseAccess(moved)).rejects.toThrow();
+    expect(runGcpProjectSetup).not.toHaveBeenCalled();
+  });
+  it('accepts only the exact Google provider condition update or a verified retry', async () => {
+    transferredGoogle();
+    await grantCiReleaseAccess(moved);
+    const plan = vi.mocked(runGcpProjectSetup).mock.calls[0]?.[0];
+    const id = provider.replace(number, project);
+    const transfer = { before: oldCondition, after: oldCondition.replaceAll(repository, 'team/app'), provider: id };
+    expect(plan?.ciReleaseTransfer).toEqual(transfer);
+    const before = { id, attribute_condition: transfer.before, disabled: false };
+    const after = { ...before, attribute_condition: transfer.after };
+    const change = { actions: ['update'], before, after, after_unknown: {} };
+    const row = { mode: 'managed', provider_name: 'registry.opentofu.org/hashicorp/google',
+      address: address.provider, type: 'google_iam_workload_identity_pool_provider', name: 'ci_github', change };
+    const imports = plan?.contribution.configuration.imports;
+    const accepts = (...rows: unknown[]) => verifyCiTransferPlan({ resource_changes: rows }, transfer, imports);
+    const same = { ...change, actions: ['no-op'], before: after };
+    expect(accepts(row)).toBe(true);
+    expect(accepts({ ...row, change: { ...change, importing: { id } } })).toBe(true);
+    expect(verifyCiTransferPlan({ resource_changes: [{ ...row, change: same }] }, { ...transfer, before: transfer.after }, imports)).toBe(true);
+    expect(accepts({ ...row, change: same })).toBe(false);
+    expect(accepts(row, row)).toBe(false);
+    expect(accepts({ ...row, index: 1 })).toBe(false);
+    expect(accepts({ ...row, type: 'google_project_iam_member' })).toBe(false);
+    expect(accepts({ ...row, change: { ...change, after: { ...after, disabled: true } } })).toBe(false);
+    expect(accepts({ ...row, change: { ...change, after_unknown: { oidc: true } } })).toBe(false);
+    expect(accepts({ ...row, change: { ...change, importing: { id: 'different' } } })).toBe(false);
+    expect(accepts(row, { ...row, address: address.grant, change: { ...change, actions: ['create'] } })).toBe(false);
+    expect(accepts(row, { ...row, address: address.grant })).toBe(false);
+  });
+  it('reviews only the GitHub name change under the same numeric principal and workflow restrictions', async () => {
+    transferredGoogle();
+    const published = vi.fn(async () => 'exact-published-revision');
+    await grantCiReleaseAccess({ ...moved, verifyPublishedWorkflows: published });
+    expect(published).toHaveBeenCalledOnce();
+    const plan = vi.mocked(runGcpProjectSetup).mock.calls[0]?.[0];
+    if (!plan) throw new Error('Missing release review');
+    expect(plan.ciReleaseAccess?.join(' ')).toContain('owner/app');
+    expect(plan.ciReleaseAccess?.join(' ')).toContain('team/app');
+    expect(plan.contribution.configuration.imports?.[address.grant]).toBe(account + ' roles/iam.workloadIdentityUser ' + memberBase + '/attribute.repository_id/1234');
+    expect(plan.allowReplaceAddresses).toBeUndefined();
+    const rendered = JSON.stringify(plan.contribution.configuration.files['ci-release.tf.json']);
+    expect(rendered).toContain(oldCondition.replaceAll(repository, 'team/app'));
+    expect(rendered).not.toContain(repository);
+    transferredGoogle(oldCondition.replaceAll(repository, 'team/app'));
+    await grantCiReleaseAccess({ ...moved, verifyPublishedWorkflows: published });
+    expect(published).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(runGcpProjectSetup).mock.calls[1]?.[0].ciReleaseAdoptionDigest).not.toBe(plan.ciReleaseAdoptionDigest);
+  });
+  it.each([
+    ['another owner', oldCondition.replaceAll(repository, 'foreign/app')],
+    ['a reused name', oldCondition.replace('1234', '2345')],
+    ['a different release branch', oldCondition.replaceAll('heads/main', 'heads/other')],
+    ['only some workflows', ciTrustCondition({ ...request, releases: releases.slice(1) })],
+    ['an extra event', oldCondition.replace('push', 'pull_request')],
+  ])('refuses a transfer with %s in the live rule', async (_case, condition) => {
+    transferredGoogle(condition);
+    await expect(grantCiReleaseAccess(moved)).rejects.toThrow();
+    expect(runGcpProjectSetup).not.toHaveBeenCalled();
+  });
+  it('requires a verified transfer, published workflow proof and the same existing numeric grant', async () => {
+    transferredGoogle();
+    await expect(grantCiReleaseAccess({ ...request, repository: 'team/app' })).rejects.toThrow();
+    await expect(grantCiReleaseAccess({ ...moved, verifyPublishedWorkflows: undefined })).rejects.toThrow();
+    await expect(grantCiReleaseAccess({ ...moved, verifyPublishedWorkflows: async () => { throw new Error('unpublished'); } })).rejects.toThrow('unpublished');
+    transferredGoogle(oldCondition, '5678');
+    await expect(grantCiReleaseAccess(moved)).rejects.toThrow();
+    google();
+    await expect(grantCiReleaseAccess(moved)).rejects.toThrow();
+    expect(runGcpProjectSetup).not.toHaveBeenCalled();
+  });
   it('does not enable the preview workflow while the old project account trusts the whole repository', async () => {
     google();
     const scoped = { environmentId: 'preview-id', region: 'us-central1' };
@@ -136,9 +231,9 @@ describe('review GitHub release access when the Google project already hosts thi
     const verify = () => verifyPublishedGcpWorkflows(github, repository, 'main', [scope]);
     github.getFileContent.mockResolvedValueOnce(current.replace('branches: ["main"]', 'branches: ["prior-release"]')
       .replace('    environment: "original"\n', ''));
-    await expect(grantCiReleaseAccess({ ...request, verifyLegacyWorkflows: verify })).rejects.toThrow(/prior-release.*no GitHub environment/);
+    await expect(grantCiReleaseAccess({ ...request, verifyPublishedWorkflows: verify })).rejects.toThrow(/prior-release.*no GitHub environment/);
     expect(runGcpProjectSetup).not.toHaveBeenCalled();
-    await grantCiReleaseAccess({ ...request, verifyLegacyWorkflows: verify });
+    await grantCiReleaseAccess({ ...request, verifyPublishedWorkflows: verify });
     expect(runGcpProjectSetup).toHaveBeenCalledOnce();
     expect(github.getFileContent).toHaveBeenCalledWith('owner', 'app', '.github/workflows/hypervibe-release-original.yml', 'a'.repeat(40));
   });

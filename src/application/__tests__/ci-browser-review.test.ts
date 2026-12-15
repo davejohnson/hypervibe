@@ -11,6 +11,7 @@ import { findSavedSetupReport, saveSetupReport } from '../../adapters/storage/gc
 import { recordReviewApproval, reviewDigest } from '../../adapters/storage/review-authorization.js';
 import { reviewDetail } from '../../presentation/local-review.js';
 import { grantCiReleaseAccess } from '../infrastructure-engine-ci.js';
+import { buildCiReleaseConfiguration, ciTrustCondition } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 const access = {
   projectId: 'local-project', gcpProjectId: 'example-project', adminToken: 'synthetic-token',
@@ -19,7 +20,7 @@ const access = {
     { environmentName: 'staging', branch: 'release/staging', autoDeploy: true }],
 };
 let directory: string;
-const apply = vi.fn(async ({ approvedAddresses }: { approvedAddresses: string[] }) => ({
+const apply = vi.fn(async ({ approvedAddresses }: Parameters<setup.GcpProjectSetupDependencies['engine']['apply']>[0]) => ({
   outcomes: Object.fromEntries(approvedAddresses.map(address => [address, 'succeeded' as const])), diagnostics: [],
 }));
 beforeEach(() => {
@@ -30,13 +31,20 @@ beforeEach(() => {
       : new Response(null, { status: 404 })));
   const run = setup.runGcpProjectSetup;
   vi.spyOn(setup, 'runGcpProjectSetup').mockImplementation(params => run({ ...params, dataDir: directory }, { engine: {
-    async plan({ configuration, planId, state }) {
+    async plan({ configuration, planId, state, verifyPlannedChanges }) {
       const plans = engineStatePaths(state, directory).plans;
       const binary = Buffer.from('native engine plan fixture');
       fs.writeFileSync(path.join(plans, planId + '.tfplan'), binary);
       fs.writeFileSync(path.join(plans, planId + '.config.json'), JSON.stringify(configuration));
       const segment = { id: 'opentofu:' + planId, engine: 'opentofu' as const, planDigest: createHash('sha256').update(binary).digest('hex'),
         configurationDigest: configurationDigest(configuration), engineVersion: OPENTOFU_VERSION, providerVersions: {} };
+      if (params.ciReleaseTransfer) {
+        verifyPlannedChanges?.(transferPlan);
+        return { ok: true, segmentId: segment.id, segment, planFile: planId + '.tfplan', blockers: [], unmanagedDeletes: [], actions: [{
+          id: 'update-condition', type: 'update', verified: true, resource: { kind: 'ci', provider: 'gcp', name: 'GitHub' },
+          reason: 'Update owner', metadata: { engineSegment: { ...segment, addresses: [transferResource.address] } },
+        }] };
+      }
       const address = 'google_project_service.iam_googleapis_com';
       return { ok: true, segmentId: segment.id, segment, planFile: planId + '.tfplan', blockers: [], unmanagedDeletes: [], actions: [{
         id: 'enable-iam', type: 'create', verified: true, resource: { kind: 'project', provider: 'gcp', name: 'Enable IAM' },
@@ -47,7 +55,36 @@ beforeEach(() => {
 });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); apply.mockClear(); fs.rmSync(directory, { recursive: true, force: true }); });
 
+const provider = 'projects/example-project/locations/global/workloadIdentityPools/hypervibe-github/providers/github';
+const move = { provider, before: ciTrustCondition({ ...access, repository: 'previous/app' }), after: ciTrustCondition(access) };
+const transferResource = { mode: 'managed', address: 'google_iam_workload_identity_pool_provider.ci_github',
+  type: 'google_iam_workload_identity_pool_provider', name: 'ci_github', provider_name: 'registry.opentofu.org/hashicorp/google',
+  change: { actions: ['update'], before: { id: provider, attribute_condition: move.before },
+    after: { id: provider, attribute_condition: move.after }, after_unknown: {} } };
+const transferPlan = { resource_changes: [transferResource] };
+
 describe('browser consent for Google Cloud release access', () => {
+  it('checks the exact transferred provider on preview and on the saved plan after browser approval', async () => {
+    const configuration = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: '456' });
+    const params = { projectId: access.projectId, gcpProjectId: access.gcpProjectId, auth: { env: {}, redact: [] },
+      contribution: { id: 'ci-release', configuration }, ciReleaseAccess: ['Move previous/app to owner/app'],
+      ciReleaseAdoptionDigest: 'a'.repeat(64), ciReleaseTransfer: move };
+    expect(await setup.runGcpProjectSetup({ ...params, ciReleaseTransfer: { ...move, before: 'other' } }))
+      .toMatchObject({ success: false, error: expect.stringContaining('only the GitHub deployment rule') });
+    const preview = await setup.runGcpProjectSetup(params);
+    if (!preview.planId) throw new Error(preview.error);
+    const catalog = new LocalReviewCatalog(directory);
+    const item = catalog.get(preview.planId)!;
+    catalog.approve(preview.planId, item.approval!.digest);
+    const confirm = { ...params, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: preview.planId };
+    expect(await setup.runGcpProjectSetup({ ...confirm, ciReleaseAdoptionDigest: 'b'.repeat(64) })).toMatchObject({ success: false });
+    expect(apply).not.toHaveBeenCalled();
+    expect(await setup.runGcpProjectSetup(confirm)).toMatchObject({ success: true });
+    const verify = apply.mock.calls[0]?.[0].verifySavedPlan;
+    expect(verify?.(transferPlan)).toBe(true);
+    expect(verify?.({ resource_changes: [transferResource, { ...transferResource, address: 'google_project_iam_member.other' }] })).toBe(false);
+  });
+
   it('shows every workflow, environment, branch and trigger before saving consent for the exact grant', async () => {
     const preview = await grantCiReleaseAccess(access);
     const id = preview.planId!, catalog = new LocalReviewCatalog(directory);

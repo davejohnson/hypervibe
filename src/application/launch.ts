@@ -44,7 +44,7 @@ import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { applyDnsPlan } from './dns-hosting.js';
-import { gcpCiReleaseScopes, gcpReleaseTrust } from './gcp-ci-release-scope.js';
+import { gcpCiReleaseScopes, gcpReleaseTrust, recordTransferredRelease, reviewedReleaseOwners } from './gcp-ci-release-scope.js';
 import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, savedSecretScopeIdentities, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
@@ -818,28 +818,26 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     const access = { projectId: params.project.id, gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
       runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, ...(scoped && { scoped }) };
     const trust = gcpReleaseTrust(repositoryId, repository, releases, scoped);
+    const { transferredFrom, recordedIdentities, transferredEnvironments } = reviewedReleaseOwners(ctx, access);
     const browser = browserAccessPlan(params, 'ci-release');
-    if (browser || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
+    if (browser || transferredFrom || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
-      const recordedIdentities = releases.flatMap(scope => {
-        const member = ctx.repos.environments.findByProjectAndName(params.project.id, scope.environmentName);
-        const existing = (member?.platformBindings.engine as EngineBinding | undefined)?.ci;
-        return existing ? [{ ...existing, ...scope }] : [];
-      });
       const granted = await grantCiReleaseAccess({
-        ...access, recordedIdentities, verifyLegacyWorkflows: () => verifyPublishedGcpWorkflows(github.adapter, repository, observed.default_branch, recordedIdentities),
+        ...access, transferredFrom, recordedIdentities, verifyPublishedWorkflows: () => verifyPublishedGcpWorkflows(github.adapter, repository, observed.default_branch, recordedIdentities),
         projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
       });
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',
-        access: `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
+        access: transferredFrom ? `Update the Google deployment rule from ${transferredFrom} to ${repository} for repository ID ${repositoryId}.`
+          : `Let GitHub Actions in ${repository} push images and release this app without storing a key in GitHub.`,
         grants: { ...previewCiReleaseAccess(context.gcpProjectId, observed.full_name!, access.runtimeServiceAccountEmail, releases, scoped,
           scoped ? [] : savedSecretScopeIdentities(params.project.id, context.gcpProjectId)),
           gcpProjectId: context.gcpProjectId, planId: granted.planId, htmlPath: granted.htmlPath, actions: granted.actions },
       };
       ci = { repository, trust, provider: granted.provider, releaseIdentity: granted.releaseIdentity,
         ...(granted.imageRepository && { imageRepository: granted.imageRepository }) };
-      ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
+      if (transferredFrom) recordTransferredRelease(ctx, transferredEnvironments, ci);
+      else ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
     }
   } catch (error) {
     return { status: 'blocked', message: error instanceof Error ? error.message : String(error) };

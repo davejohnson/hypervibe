@@ -14,6 +14,7 @@ import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, In
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
 import { verifyProjectRenamePlan, withGcpProjectDisplayName, type ProjectRenameReview } from './project-display-name.js';
+import { verifyCiTransferPlan, type CiReleaseTransfer } from '../gcp-ci-identity-adoption.js';
 import {
   billingRetryConfiguration, bootstrapProjectAddress, bootstrappedProjectNumber, configuredBootstrapProject, isInPlaceBillingUpdate, matchesProjectInstance, matchesRecoveryObservation, selectedProjectBilling, soleProjectAction, verifyBootstrapBillingPlan,
   type GcpProjectRecovery, type ObservedLinkedProject, type ObservedUnlinkedProject, type RecoveryBinding,
@@ -85,6 +86,7 @@ export interface GcpProjectSetupParams {
   bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   ciReleaseAdoptionDigest?: string;
+  ciReleaseTransfer?: CiReleaseTransfer;
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
 }
 export interface GcpProjectSetupResult {
@@ -433,10 +435,18 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       if (params.confirm && !params.gcpSetupPlanId) return fail('Supply the exact saved plan ID for this empty migration slot.');
     }
     const rename = params.projectRename;
+    const transfer = params.ciReleaseTransfer;
+    const transferMismatch = 'The Google plan must change only the GitHub deployment rule. Review other setup changes separately.';
+    if (transfer && (params.contribution.id !== 'ci-release' || !params.ciReleaseAdoptionDigest || !params.ciReleaseAccess?.length ||
+      params.extraContributions?.length || params.allowReplaceAddresses?.length || params.allowDestroyAddresses?.length ||
+      rename || review || bucketReview || isolation || backupAccess || recoveryRequested || params.observedLinkedProject || params.observedUnlinkedProject))
+      return fail(transferMismatch);
+    const verifyTransfer = (raw: unknown) => !transfer || verifyCiTransferPlan(raw, transfer, params.contribution.configuration.imports);
     const intentFor = (jobReview?: TransferBucketJobReview, configuration = params.contribution.configuration) => digest({
       gcpProjectId: params.gcpProjectId, contribution: { ...params.contribution, configuration },
       ...(params.extraContributions?.length ? { extraContributions: params.extraContributions } : {}),
       ...(params.ciReleaseAdoptionDigest && { ciReleaseAdoptionDigest: params.ciReleaseAdoptionDigest }),
+      ...(transfer && { ciReleaseTransfer: transfer }),
       ...(rename && { projectRename: rename }),
       ...(review ? { transferSlotReview: review } : {}),
       ...(jobReview ? { transferBucketJobReview: jobReview } : {}),
@@ -645,7 +655,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       let interruptedIsolation = false;
       let verifiedBilling = false;
       let verifiedRename = false;
+      let verifiedCiTransfer = false;
       const planInput = { backend, configuration, auth: params.auth, state, planId: saved.planId,
+        ...(transfer && { verifyPlannedChanges: (raw: unknown) => verifiedCiTransfer = verifyTransfer(raw) }),
         ...(backupAccess ? { verifyPlannedChanges: (raw: unknown) => verifiedBackupAccess = verifyBackupAccessPlan(raw, backupAccess, originalAddresses) } : {}),
         ...(isolation ? { verifyPlannedChanges: (document: unknown) => {
           interruptedIsolation = hasDeposedIsolationGrant(document, isolation.scope);
@@ -682,6 +694,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       let planned = await engine.plan(planInput);
       if (interruptedIsolation) return fail(interruptedGrant);
       if (!planned.ok) {
+        if (transfer && planned.stage === 'plan review') return fail(transferMismatch);
         if (rename && planned.stage === 'plan review') return fail('The Google plan differs from the reviewed project name change. Check the existing project, payer and other setup changes before retrying.');
         if (backupMismatch && planned.stage === 'plan review') return fail(backupMismatch);
         const review = await reviewFailedProjectPreview(planned, engine, params, planInput, paths, intent, existing,
@@ -699,6 +712,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         if (!planned.ok) return fail(`The local project state was repaired. The new setup preview failed. ${planned.error}`);
       } else if (recoveryRequested) return fail(staleRecovery);
       if (rename && (!verifiedRename || planned.unmanagedDeletes.length)) return fail('The native plan must change only the verified Google project display name.');
+      if (transfer && (!verifiedCiTransfer || planned.unmanagedDeletes.length)) return fail(transferMismatch);
       if (observed || linked) {
         if (!verifiedBilling || (observed && !isInPlaceBillingUpdate(planned.actions))) {
           return fail('The setup plan did not retain the existing project with an in-place billing update. Review the project and its saved setup before continuing.');
@@ -807,7 +821,9 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const applied = await engine.apply({ backend, auth: params.auth, state, planId: saved.planId,
         ...(bucketJob && { recordPriorStateDigest: true }),
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
-        ...(archiveGuards.length && { verifySavedPlan: (raw: unknown) => (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses)) && preservesBackupAccess(raw, configuration, archiveGuards) }) });
+        ...((archiveGuards.length || transfer) && { verifySavedPlan: (raw: unknown) => verifyTransfer(raw)
+          && (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses))
+          && (!archiveGuards.length || preservesBackupAccess(raw, configuration, archiveGuards)) }) });
       if (addresses.some((address) => applied.outcomes[address] !== 'succeeded')) {
         const diagnostics = applied.diagnostics.join(' ');
         const propagation = provider === 'gcp' ? serviceStillTurningOn(diagnostics, addresses) : '';

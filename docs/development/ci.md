@@ -208,6 +208,15 @@ On a new installation or upgrade without a confirmation, the Google setup
 identity previews the current access. A verified no-change plan records it
 without an approval. Subsequent matching launches use that record locally.
 
+After a verified GitHub transfer, review release access for each Google project
+with a shared release identity. The repository ID stays the same, but Google
+checks the owner in both the repository name and the workflow path. Hypervibe
+checks every participating environment’s local transfer record, the published
+workflows, and the existing Google grants. The plan can update only the owner
+and repository name in that provider condition. Changed branches, triggers,
+service accounts or missing grants require separate review. A retry can accept
+the exact new condition if the first run already applied it.
+
 If an earlier installation created keyless release access outside the current
 project state, the preview verifies its published app binding, Google's account,
 sole GitHub provider, trust condition, and existing grants. It imports matching

@@ -130,7 +130,8 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
   recordedIdentities?: RecordedCiIdentity[];
-  verifyLegacyWorkflows?: () => Promise<string>;
+  transferredFrom?: string;
+  verifyPublishedWorkflows?: () => Promise<string>;
   /** Test seam for live limited-secret IAM verification after apply. */
   observeSecretScope?: (token: string, input: SecretScopeSetupInput) => Promise<string[]>;
 }) {
@@ -155,6 +156,7 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
     if (secretScope) {
       secretScopeIdentities = secretScope.identities;
       if (secretScope.needsUpdate) {
+        if (params.transferredFrom) throw new Error('Review the separate service account changes before moving GitHub release access.');
         const updatedInput: SecretScopeSetupInput = { ...secretScope.input, ciReleaseServiceAccountEmail: ciReleaseIdentity(params.gcpProjectId) };
         secretScopeUpdate = {
           input: updatedInput,
@@ -170,9 +172,9 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
     ...params, project: params.gcpProjectId, number: projectNumber, token: params.adminToken, configuration,
     recordedIdentities: params.recordedIdentities ?? [], previouslySubmitted: !!previous,
   });
-  if (adoption.legacy) {
-    if (!params.verifyLegacyWorkflows) throw new Error('Verify the published workflows using this Google identity before changing their release access.');
-    const published = await params.verifyLegacyWorkflows();
+  if (adoption.legacy || params.transferredFrom) {
+    if (!params.verifyPublishedWorkflows) throw new Error('Verify the published workflows using this Google identity before changing their release access.');
+    const published = await params.verifyPublishedWorkflows();
     adoption.ciReleaseAdoptionDigest = configurationDigest({ resources: {}, files: { native: adoption.ciReleaseAdoptionDigest, published } });
   }
   const result = await runGcpProjectSetup({
@@ -183,6 +185,7 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
     confirm: params.confirm, ...adoption,
     ciReleaseAccess: [
       `GitHub repository ${params.repository} (ID ${params.repositoryId}).`,
+      ...(params.transferredFrom ? [`Update Google’s deployment rule from ${params.transferredFrom} to ${params.repository}. Keep the same repository ID, workflows, branches and triggers.`] : []),
       ...(adoption.legacy ? ['Google currently trusts workflows by repository name. Approval restricts that trust to this numeric repository ID and the listed release workflows.'] : []),
       ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases, params.scoped, secretScopeIdentities).grants,
     ],

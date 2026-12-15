@@ -479,7 +479,12 @@ repeating with the returned `confirmation` in `githubTransfer.confirm`.
 Publish the settings change for teammates. Each computer verifies the transfer
 independently. Keep the original state bucket names and release evidence.
 This does not change Google sign-in, cloud resources or deployment permissions.
-Review release access separately before relying on deployments from the new owner.
+For a shared Google release identity, use `hv_launch` with
+`stopAfter: "ci-workflow"` for one existing branch environment per Google
+project. Review the old and new repository names, unchanged numeric ID and
+published workflows in each access plan. Obtain separate approval for each
+Google rule change before relying on releases from the new owner. This step
+stops before app deployment.
 
 ## Moving to another computer
 
