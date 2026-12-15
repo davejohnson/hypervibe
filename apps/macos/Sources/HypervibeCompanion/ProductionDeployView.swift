@@ -27,6 +27,7 @@ struct ProductionDeployView: View {
         }
         .frame(minWidth: 540, idealWidth: 580, minHeight: 400, idealHeight: 460)
         .background(WindowFocusBridge())
+        .companionBackdrop()
         .task { await loadPreparation() }
         .alert(
             "Deploy \(project.displayName) to \(environment.name)?",

@@ -47,6 +47,9 @@ final class CompanionAppModel: ObservableObject {
     var refreshingProjectIDs: Set<UUID> { Set(refreshTasks.keys) }
     @Published private(set) var refreshErrors: [UUID: String] = [:]
     @Published private(set) var loadError: String?
+    /// The Mac's own cloud sign-ins, independent of any project's credentials.
+    @Published private(set) var cloudAccounts: CloudAccounts?
+    private var cloudAccountsCheckedAt: Date?
     @Published private(set) var mcpHostStatuses: [MCPHost: MCPHostConnectionStatus] = [:]
     @Published private(set) var mcpHostErrors: [MCPHost: String] = [:]
     @Published private(set) var updatingMCPHosts: Set<MCPHost> = []
@@ -292,8 +295,16 @@ final class CompanionAppModel: ObservableObject {
         }
     }
 
-    func cloudAccounts() async throws -> CloudAccounts {
-        try await mcpClient.cloudAccounts(launcher: CompanionDistribution.launcherURL)
+    func refreshCloudAccounts(force: Bool = false) async {
+        if !force, let checked = cloudAccountsCheckedAt, checked > Date().addingTimeInterval(-300) { return }
+        cloudAccountsCheckedAt = Date()
+        do {
+            cloudAccounts = try await mcpClient.cloudAccounts(launcher: CompanionDistribution.launcherURL)
+        } catch {
+            // The row falls back to the project's own access state.
+            cloudAccounts = nil
+            NSLog("Could not read the cloud sign-ins on this Mac.")
+        }
     }
 
     func loadConnectionCatalog(projectID: UUID) async {

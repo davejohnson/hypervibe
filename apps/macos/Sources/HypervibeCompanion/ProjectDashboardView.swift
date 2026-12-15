@@ -42,12 +42,14 @@ struct ProjectDashboardView: View {
             Button {
                 Task { await model.refresh(projectID: project.id) }
             } label: {
-                Label(refreshError == nil ? "Refresh" : "Retry check", systemImage: "arrow.clockwise")
-                    .labelStyle(.titleAndIcon)
+                Image(systemName: "arrow.clockwise")
             }
+            .accessibilityLabel("Refresh")
+            .help("Refresh")
             .disabled(model.refreshingProjectIDs.contains(project.id))
         }
         .background(WindowFocusBridge())
+        .companionBackdrop(glow: status.level == .unknown ? CompanionColor.accent : status.level.color)
     }
 
     @ViewBuilder
@@ -448,18 +450,10 @@ struct ProjectDashboardView: View {
 
     private var accessCard: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Access").font(.headline)
-                Spacer()
-                Button("Cloud Accounts…") {
-                    openWindow(id: "cloud-accounts", value: project.id.uuidString)
-                }
-                .clickTargetCursor()
-            }
-            Divider()
             connectionsSection(connections)
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
         .companionCardSurface(cornerRadius: 12)
     }
 
@@ -950,7 +944,7 @@ private extension ResourceKind {
     }
 }
 
-private extension RecentRunStatus {
+extension RecentRunStatus {
     var title: String {
         rawValue.capitalized
     }
@@ -970,7 +964,7 @@ private extension RecentRunStatus {
     var color: Color {
         switch self {
         case .succeeded: CompanionColor.success
-        case .running: .blue
+        case .running: CompanionColor.accent
         case .pending: CompanionColor.warning
         case .failed, .blocked: CompanionColor.failure
         case .cancelled, .unknown: .secondary

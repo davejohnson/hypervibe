@@ -27,6 +27,7 @@ struct ConnectionsView: View {
         }
         .frame(minWidth: 640, idealWidth: 680, minHeight: 460, idealHeight: 520)
         .background(WindowFocusBridge())
+        .companionBackdrop()
         .task(id: project.id) {
             await model.loadConnectionCatalog(projectID: project.id)
         }
@@ -428,6 +429,7 @@ private struct AddConnectionView: View {
             }
         }
         .frame(width: 620, height: 520)
+        .companionBackdrop()
         .task(id: [selectedProviderName ?? "", scope]) { await loadGuidance() }
         .onDisappear(perform: clearCredentialState)
     }

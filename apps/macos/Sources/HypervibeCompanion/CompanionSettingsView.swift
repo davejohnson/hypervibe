@@ -79,6 +79,7 @@ struct CompanionSettingsView: View {
         .padding(20)
         .frame(width: 620, height: 800)
         .background(WindowFocusBridge())
+        .companionBackdrop()
         .task {
             await model.loadIfNeeded()
             await model.refreshMCPHostStatuses()

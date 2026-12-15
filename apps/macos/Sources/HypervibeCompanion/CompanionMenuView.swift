@@ -8,30 +8,27 @@ struct CompanionMenuView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 10) {
                 header
                 if let loadError = model.loadError {
-                    ContentUnavailableView(
-                        "Companion data unavailable",
-                        systemImage: "exclamationmark.triangle",
-                        description: Text(loadError)
-                    )
+                    hero(loadError, color: CompanionColor.warning) { EmptyView() }
                 } else if model.projects.isEmpty {
                     emptyState
+                    macAccounts
                 } else if let project = model.selectedProject {
                     overview(project)
                 }
-                Divider()
-                projectActions
             }
-            .padding(14)
-            Divider()
+            .padding(12)
+            Rectangle().fill(CompanionColor.hairline).frame(height: 1)
             footer
         }
-        .frame(width: 360)
+        .frame(width: 340)
         .fixedSize(horizontal: false, vertical: true)
+        .companionBackdrop(glow: glow)
         .task {
             await model.loadIfNeeded()
+            await model.refreshCloudAccounts()
             await model.checkForCompanionUpdate()
         }
         .onChange(of: model.selectedProjectID, initial: true) {
@@ -43,19 +40,44 @@ struct CompanionMenuView: View {
         model.selectedProject.map { model.refreshingProjectIDs.contains($0.id) } == true
     }
 
+    /// The whole panel takes on the colour of the project's state.
+    private var glow: Color {
+        guard let project = model.selectedProject else { return CompanionColor.accent }
+        let level = model.status(for: project).level
+        return level == .unknown ? CompanionColor.accent : level.color
+    }
+
     private var header: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             if let project = model.selectedProject {
                 ProjectMenu(
                     projects: model.projects.map { ($0, model.status(for: $0).level) },
-                    selected: project, selection: $model.selectedProjectID, addProject: showProjectSetup
+                    selected: project, level: model.status(for: project).level,
+                    selection: $model.selectedProjectID, addProject: showProjectSetup
                 )
                 if let snapshot = model.snapshot(for: project.id), !snapshot.environments.isEmpty {
                     EnvironmentPicker(model: model, snapshot: snapshot)
-                        .frame(maxWidth: 128)
                 }
+                Spacer(minLength: 0)
+                Button {
+                    Task {
+                        await model.refreshSelectedProject()
+                        await model.refreshCloudAccounts(force: true)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .rotationEffect(.degrees(isRefreshing ? 360 : 0))
+                        .animation(
+                            isRefreshing ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default,
+                            value: isRefreshing
+                        )
+                }
+                .buttonStyle(CompanionIconButtonStyle())
+                .accessibilityLabel("Refresh")
+                .help("Refresh")
+                .disabled(isRefreshing)
             } else {
-                Text("Hypervibe").font(.headline)
+                Text("Hypervibe").font(.system(size: 14, weight: .bold, design: .rounded))
                 Spacer()
             }
         }
@@ -65,97 +87,70 @@ struct CompanionMenuView: View {
     private func overview(_ project: CompanionProject) -> some View {
         let snapshot = model.snapshot(for: project.id)
         let status = model.status(for: project)
-        if model.refreshErrors[project.id] != nil {
-            HStack(spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: "clock.badge.exclamationmark")
-                        .foregroundStyle(CompanionColor.warning)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isRefreshing ? "Checking…" : "Refresh failed").font(.headline)
-                        if let previous = model.snapshots[project.id] {
-                            Text("Last refresh \(previous.generatedAt, style: .relative) ago")
-                                .font(.callout).foregroundStyle(.secondary)
-                        }
-                    }
+        if let error = model.refreshErrors[project.id] {
+            hero(isRefreshing ? "Checking…" : status.headline, color: CompanionColor.warning) {
+                if let previous = model.snapshots[project.id] {
+                    Text("Last good check \(previous.generatedAt, style: .relative) ago")
                 }
-                .accessibilityElement(children: .combine)
-                .help("\(status.headline). Open Project Details for troubleshooting.")
-                .accessibilityHint(Text(status.headline))
-                Spacer()
-                refreshButton(retry: true)
             }
+            .help(error)
         } else if let environment = model.environment(for: project.id) {
             health(project, environment)
-            Divider()
-            let activity = model.activity[project.id]
-            let deploy = activity?.events.first { $0.status != nil }
-            let merge = activity?.events.first { $0.status == nil }
-            VStack(spacing: 0) {
-                eventRow("Latest deploy", icon: "shippingbox", event: deploy,
-                         unavailable: activity?.unavailable.contains { $0 != "Pull requests" } == true)
-                if snapshot?.github != nil || merge != nil || activity?.unavailable.contains("GitHub activity") == true {
-                    eventRow("Latest merge", icon: "arrow.triangle.branch", event: merge,
-                             unavailable: activity?.unavailable.contains { $0 == "GitHub activity" || $0 == "Pull requests" } == true)
-                }
-            }
-            integrations(environment, project: project)
+            activity(project, hasGitHub: snapshot?.github != nil)
+            access(environment, project: project)
         } else if project.readiness == .uninitialized {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text(status.headline).font(.headline)
-                    Spacer()
-                    refreshButton()
-                }
-                if let detail = status.detail { Text(detail).foregroundStyle(.secondary) }
+            hero(status.headline, color: CompanionColor.accent) {
+                if let detail = status.detail { Text(detail).fixedSize(horizontal: false, vertical: true) }
                 CopyPromptButton(prompt: ChatPrompts.starter, title: "Copy starter prompt").id(project.id)
             }
+        } else if let snapshot {
+            hero(snapshot.environments.isEmpty ? "No environments yet" : "Pick an environment",
+                 color: CompanionColor.idle) { EmptyView() }
         } else {
-            HStack {
-                if let snapshot {
-                    Text(snapshot.environments.isEmpty ? "No environments enabled" : "Choose an environment to check.")
-                } else {
-                    Text(isRefreshing ? "Reading project…" : status.headline)
-                }
-                Spacer()
-                refreshButton()
-            }
-            .foregroundStyle(.secondary)
+            hero(isRefreshing ? "Reading project…" : status.headline, color: CompanionColor.idle) { EmptyView() }
         }
     }
 
-    private func refreshButton(retry: Bool = false) -> some View {
-        Button {
-            Task { await model.refreshSelectedProject() }
-        } label: {
-            if retry {
-                Label("Retry", systemImage: "arrow.clockwise")
-            } else {
-                Image(systemName: "arrow.clockwise")
+    private func hero<Detail: View>(
+        _ title: String, color: Color, value: String? = nil, @ViewBuilder detail: () -> Detail
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 9) {
+                StatusLight(color: color, size: 10)
+                Text(title)
+                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+                if let value {
+                    Text(value)
+                        .font(.system(size: 13, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
+            detail().font(.callout).foregroundStyle(.secondary)
         }
-        .buttonStyle(.bordered)
-        .controlSize(.small)
-        .accessibilityLabel(retry ? "Retry check" : "Refresh project")
-        .help(retry ? "Retry check" : "Refresh project")
-        .disabled(isRefreshing)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            LinearGradient(colors: [color.opacity(0.18), color.opacity(0.04)],
+                           startPoint: .topLeading, endPoint: .bottomTrailing),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(color.opacity(0.30), lineWidth: 1)
+        }
     }
 
     private func health(_ project: CompanionProject, _ environment: EnvironmentSnapshot) -> some View {
         let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
         let waiting = isRefreshing && (environment.observation?.health == .stale ||
             (environment.observation == nil && environment.publicEndpointHealth == nil))
-        let title = waiting ? "Checking…" : (state.label == "Live" ? "Web responding" : state.label)
-        return VStack(spacing: 6) {
-            HStack(spacing: 8) {
-                Circle().fill(waiting ? Color.secondary : state.level.color).frame(width: 7, height: 7)
-                Text(title).font(.system(size: 15, weight: .semibold)).lineLimit(2)
-                Spacer(minLength: 0)
-                if let check = environment.appCheck {
-                    Text("\(check.latencyMs) ms")
-                        .font(.body.monospacedDigit()).foregroundStyle(.secondary)
-                        .help("Last response from \(check.service)")
-                }
-            }
+        return hero(
+            waiting ? "Checking…" : state.label,
+            color: waiting || state.level == .unknown ? CompanionColor.idle : state.level.color,
+            value: environment.appCheck.map { "\($0.latencyMs) ms" }
+        ) {
             HStack(spacing: 6) {
                 if let url = environment.appURL, let host = url.host() {
                     Link(destination: url) {
@@ -165,29 +160,41 @@ struct CompanionMenuView: View {
                         }
                     }
                     .help(url.absoluteString)
+                    .clickTargetCursor()
                 }
                 Spacer(minLength: 0)
-                if isRefreshing {
-                    if !waiting { Text("Checking…") }
-                } else if let snapshot = model.snapshots[project.id], let observation = environment.observation {
-                    if observation.health == .stale {
-                        Text("Last check \(snapshot.generatedAt, style: .relative) ago")
-                    } else {
-                        Text("Checked \(snapshot.generatedAt, style: .relative) ago")
-                    }
+                if !isRefreshing, environment.observation != nil, let snapshot = model.snapshots[project.id] {
+                    Text("\(snapshot.generatedAt, style: .relative) ago").monospacedDigit()
                 }
-                refreshButton()
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 3)
+    }
+
+    private func activity(_ project: CompanionProject, hasGitHub: Bool) -> some View {
+        let activity = model.activity[project.id]
+        let deploy = activity?.events.first { $0.status != nil }
+        let merge = activity?.events.first { $0.status == nil }
+        return VStack(spacing: 0) {
+            eventRow("Deploy", icon: "shippingbox.fill", event: deploy,
+                     unavailable: activity?.unavailable.contains { $0 != "Pull requests" } == true)
+            if hasGitHub || merge != nil || activity?.unavailable.contains("GitHub activity") == true {
+                Rectangle().fill(CompanionColor.hairline).frame(height: 1)
+                eventRow("Merge", icon: "arrow.triangle.merge", event: merge,
+                         unavailable: activity?.unavailable.contains { $0 == "GitHub activity" || $0 == "Pull requests" } == true)
+            }
+        }
+        .padding(.horizontal, 12)
+        .companionCardSurface(cornerRadius: 12)
     }
 
     private func eventRow(_ label: String, icon: String, event: ProjectActivity.Event?,
                           unavailable: Bool) -> some View {
         let row = HStack(spacing: 9) {
-            rowLabel(label, icon: icon)
+            Image(systemName: icon)
+                .font(.system(size: 12))
+                .foregroundStyle(event?.status?.color ?? Color.secondary)
+                .frame(width: 16)
+            Text(label).fontWeight(.medium).layoutPriority(1)
             Spacer(minLength: 0)
             Group {
                 if let event, let run = event.status {
@@ -195,17 +202,17 @@ struct CompanionMenuView: View {
                 } else if let event {
                     Text(event.title.replacingOccurrences(of: " merged", with: ""))
                 } else {
-                    Text(isRefreshing ? "Checking…" : (unavailable ? "Unavailable" : "None recent"))
+                    Text(isRefreshing ? "…" : (unavailable ? "Unavailable" : "None yet"))
                 }
             }
             .font(.callout)
             .foregroundStyle(.secondary)
             if event?.url != nil {
-                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
+                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.tertiary)
             }
         }
         .lineLimit(1)
-        .frame(minHeight: 29)
+        .frame(height: 34)
         .contentShape(Rectangle())
         return Group {
             if let url = event?.url {
@@ -217,150 +224,209 @@ struct CompanionMenuView: View {
         .help(event?.title ?? label)
     }
 
-    private func rowLabel(_ name: String, icon: String) -> some View {
-        HStack(spacing: 9) {
-            Image(systemName: icon).foregroundStyle(.secondary).frame(width: 16)
-            Text(name).fontWeight(.medium).lineLimit(1)
-        }
-        .layoutPriority(1)
-    }
-
-    private func integrations(_ environment: EnvironmentSnapshot, project: CompanionProject) -> some View {
+    @ViewBuilder
+    private func access(_ environment: EnvironmentSnapshot, project: CompanionProject) -> some View {
         let needs = model.connections[project.id]?.filter { $0.applies(to: environment) }
         let groups = Dictionary(grouping: needs ?? []) { ProviderLogo.displayName(for: $0.provider) }
         let hosting = environment.resources.first { $0.kind == .service }?.desiredProvider
             ?? needs?.first { $0.purposes.contains("hosting") }?.provider
         let cloud = hosting.map { ProviderLogo.displayName(for: $0) }
         let others = groups.keys.filter { $0 != cloud }.sorted()
-        return VStack(spacing: 0) {
-            Divider().padding(.bottom, 8)
-            if let cloud {
-                connectionRow(cloud, icon: "cloud", needs: groups[cloud] ?? [], project: project)
+        if hosting == nil && others.isEmpty {
+            macAccounts
+        } else {
+            VStack(alignment: .leading, spacing: 0) {
+                if let hosting, let cloud {
+                    cloudRow(hosting, name: cloud, needs: groups[cloud] ?? [], project: project)
+                }
+                if hosting != nil && !others.isEmpty {
+                    Rectangle().fill(CompanionColor.hairline).frame(height: 1)
+                }
+                if !others.isEmpty {
+                    HStack(spacing: 8) {
+                        ForEach(others, id: \.self) { name in
+                            integrationChip(name, needs: groups[name] ?? [], project: project)
+                        }
+                    }
+                    .padding(.vertical, 9)
+                }
             }
-            ForEach(others.prefix(3), id: \.self) { name in
-                connectionRow(name, icon: "link", needs: groups[name] ?? [], project: project)
-            }
-            if others.count > 3 {
-                Text("+\(others.count - 3) more integrations")
-                    .font(.callout).foregroundStyle(.secondary)
-            } else if cloud == nil && others.isEmpty {
-                Text(needs != nil ? "No connections required" : (isRefreshing ? "Checking access…" : "Access unavailable"))
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .leading)
-            }
+            .padding(.horizontal, 12)
+            .companionCardSurface(cornerRadius: 12)
         }
     }
 
-    private func connectionRow(_ name: String, icon: String, needs: [ConnectionNeed],
-                               project: CompanionProject) -> some View {
-        let status = ConnectionNeed.combinedStatus(needs)
-        let title: String
-        let color: Color
-        switch status {
-        case .verified: (title, color) = ("Verified", CompanionColor.success)
-        case .missing: (title, color) = ("Needs access", CompanionColor.warning)
-        case .unverified: (title, color) = ("Unverified", CompanionColor.warning)
-        case nil: (title, color) = (isRefreshing ? "Checking…" : "Not checked", .secondary)
+    private func accessState(_ needs: [ConnectionNeed]) -> (title: String, color: Color) {
+        switch ConnectionNeed.combinedStatus(needs) {
+        case .verified: ("Connected", CompanionColor.success)
+        case .missing: ("Needs access", CompanionColor.warning)
+        case .unverified: ("Unverified", CompanionColor.warning)
+        case nil: (isRefreshing ? "Checking…" : "Not checked", CompanionColor.idle)
         }
+    }
+
+    /// The hosting cloud with the account this Mac is signed in to. The light
+    /// reports the project's own access, which can use a different account.
+    private func cloudRow(_ provider: String, name: String, needs: [ConnectionNeed],
+                          project: CompanionProject) -> some View {
+        let state = accessState(needs)
+        let account = model.cloudAccounts?.account(for: name)
+        let identity = account.map(Self.identity) ?? state.title
         return Button {
-            let panel = NSApplication.shared.keyWindow
-            openWindow(id: "connections", value: ConnectionWindowRoute(projectID: project.id, provider: needs.first?.provider))
-            panel?.orderOut(nil)
+            showConnections(project, provider: needs.first?.provider ?? provider)
         } label: {
-            HStack(spacing: 8) {
-                rowLabel(name, icon: icon)
-                Spacer(minLength: 0)
-                Circle().fill(color).frame(width: 6, height: 6)
-                Text(title).font(.callout).foregroundStyle(.secondary)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                ProviderLogo(provider: provider, size: 30)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(name).fontWeight(.semibold)
+                    Text(verbatim: identity)
+                        .font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 4)
+                // The account line already says who; spell out only a problem.
+                if account != nil, ConnectionNeed.combinedStatus(needs) != .verified {
+                    Text(state.title).font(.callout).foregroundStyle(state.color)
+                }
+                StatusLight(color: state.color, size: 7)
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
             }
-            .frame(minHeight: 31)
+            .frame(height: 50)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .clickTargetCursor()
-        .help("Manage \(name) connections for \(project.displayName)")
+        .accessibilityLabel("\(name), \(identity). Project access: \(state.title)")
+        .help("This Mac: \(identity)\n\(project.displayName) access: \(state.title)")
     }
 
-    private var projectActions: some View {
-        HStack(spacing: 10) {
-            Button {
-                let menuPanel = NSApplication.shared.keyWindow
-                openWindow(id: "cloud-accounts", value: "local")
-                menuPanel?.orderOut(nil)
-            } label: {
-                Label("Cloud Accounts", systemImage: "person.crop.circle")
-                    .frame(maxWidth: .infinity)
-            }
-            .help("View local cloud sign-ins on this Mac")
-            if let project = model.selectedProject {
-                Button { showDetails(project) } label: {
-                    Label("Project Details", systemImage: "sidebar.right")
-                        .frame(maxWidth: .infinity)
+    private func integrationChip(_ name: String, needs: [ConnectionNeed],
+                                 project: CompanionProject) -> some View {
+        let state = accessState(needs)
+        let verified = ConnectionNeed.combinedStatus(needs) == .verified
+        return Button {
+            showConnections(project, provider: needs.first?.provider)
+        } label: {
+            ProviderLogo(provider: needs.first?.provider ?? name, size: 24)
+                .overlay(alignment: .bottomTrailing) {
+                    // Shape changes with state so colour is never the only signal.
+                    Image(systemName: verified ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(state.color)
+                        .background(Circle().fill(CompanionColor.canvas).padding(1))
+                        .offset(x: 4, y: 4)
                 }
-                .help("Open \(project.displayName) details and troubleshooting")
+        }
+        .buttonStyle(.plain)
+        .clickTargetCursor()
+        .accessibilityLabel("\(name): \(state.title)")
+        .help("\(name): \(state.title)")
+    }
+
+    /// Without a project cloud to show, list the clouds this Mac is signed in to.
+    @ViewBuilder
+    private var macAccounts: some View {
+        if let accounts = model.cloudAccounts {
+            let rows = [("gcp", accounts.gcp), ("aws", accounts.aws), ("azure", accounts.azure)].filter {
+                if case .signedIn = $0.1 { true } else { false }
+            }
+            if !rows.isEmpty {
+                VStack(spacing: 0) {
+                    ForEach(rows, id: \.0) { provider, account in
+                        HStack(spacing: 10) {
+                            ProviderLogo(provider: provider, size: 24)
+                            Text(verbatim: Self.identity(account))
+                                .font(.callout).lineLimit(1).truncationMode(.middle)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(height: 38)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .companionCardSurface(cornerRadius: 12)
             }
         }
-        .buttonStyle(.bordered)
-        .controlSize(.regular)
-        .lineLimit(1)
+    }
+
+    private static func identity(_ account: CloudAccounts.Account) -> String {
+        switch account {
+        case .signedIn(let user, _): user
+        case .notSignedIn: "Not signed in on this Mac"
+        case .unknown: "Sign-in unknown"
+        }
     }
 
     private var footer: some View {
         HStack(spacing: 6) {
-            updateControl
-                .font(.callout)
-                .lineLimit(1)
-            Spacer()
-            SettingsLink {
-                Image(systemName: "gearshape").frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+            if let project = model.selectedProject {
+                Button { showDetails(project) } label: {
+                    HStack(spacing: 4) {
+                        Text("Details").fontWeight(.medium)
+                        Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                    }
+                    .companionChip()
+                }
+                .buttonStyle(.plain)
+                .clickTargetCursor()
+                .help("Open \(project.displayName) details")
             }
-            .accessibilityLabel("Settings")
-            .help("Settings")
-            Divider().frame(height: 14)
+            updateControl
+            Spacer()
+            SettingsLink { Image(systemName: "gearshape") }
+                .buttonStyle(CompanionIconButtonStyle())
+                .accessibilityLabel("Settings")
+                .help("Settings")
             Button {
                 NSApplication.shared.terminate(nil)
             } label: {
-                Image(systemName: "power").frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
+                Image(systemName: "power")
             }
+            .buttonStyle(CompanionIconButtonStyle())
             .keyboardShortcut("q")
             .accessibilityLabel("Quit Hypervibe")
             .help("Quit Hypervibe (⌘Q)")
         }
-        .buttonStyle(.borderless)
-        .foregroundStyle(.secondary)
-        .padding(.leading, 14)
-        .padding(.trailing, 8)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
     }
 
+    /// Silent unless there is something to do about it.
     @ViewBuilder
     private var updateControl: some View {
         switch model.companionUpdateState {
         case .available(let release):
             SettingsLink {
-                Label("Update to \(release.version)…", systemImage: "arrow.down.circle")
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down").font(.caption2.weight(.bold))
+                    Text(release.version).fontWeight(.medium)
+                }
+                .foregroundStyle(CompanionColor.accent)
+                .companionChip()
             }
-            .help("Review the update in Settings")
-        case .idle, .checking:
-            Text("Checking for updates…")
+            .buttonStyle(.plain)
+            .clickTargetCursor()
+            .accessibilityLabel("Update to \(release.version)")
+            .help("Update to \(release.version)")
         case .installing:
-            Text("Updating Hypervibe…")
-        case .upToDate, .failed:
+            ProgressView().controlSize(.small).help("Updating Hypervibe…")
+        case .failed:
             Button {
                 Task { await model.checkForCompanionUpdate(force: true) }
             } label: {
-                if case .upToDate = model.companionUpdateState {
-                    Label("Hypervibe is up to date", systemImage: "checkmark.circle")
-                } else {
-                    Label("Retry update check", systemImage: "arrow.clockwise")
-                }
+                Image(systemName: "arrow.down.circle.dotted").foregroundStyle(CompanionColor.warning)
             }
-            .clickTargetCursor()
-            .help("Check for Hypervibe updates")
-            .accessibilityHint("Checks for a newer version of Hypervibe")
+            .buttonStyle(CompanionIconButtonStyle())
+            .accessibilityLabel("Retry update check")
+            .help("Update check failed. Click to retry.")
+        case .idle, .checking, .upToDate:
+            EmptyView()
         }
+    }
+
+    private func showConnections(_ project: CompanionProject, provider: String?) {
+        let panel = NSApplication.shared.keyWindow
+        openWindow(id: "connections", value: ConnectionWindowRoute(projectID: project.id, provider: provider))
+        panel?.orderOut(nil)
     }
 
     private func showDetails(_ project: CompanionProject) {
@@ -370,17 +436,15 @@ struct CompanionMenuView: View {
     }
 
     private var emptyState: some View {
-        ContentUnavailableView {
-            Label("No projects yet", systemImage: "shippingbox")
-        } description: {
-            Text("Add your project folder and Hypervibe will keep an eye on it from here.")
-        } actions: {
-            Button("Add Project…") {
-                showProjectSetup()
-            }
-            .buttonStyle(.borderedProminent)
-            .clickTargetCursor()
+        VStack(spacing: 10) {
+            RocketIcon(alert: false).frame(width: 34, height: 34).foregroundStyle(CompanionColor.accent)
+            Text("No projects yet").font(.system(size: 17, weight: .bold, design: .rounded))
+            Button("Add Project…") { showProjectSetup() }
+                .buttonStyle(.borderedProminent)
+                .clickTargetCursor()
         }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 18)
     }
 
     private func showProjectSetup() {
@@ -390,13 +454,24 @@ struct CompanionMenuView: View {
     }
 }
 
+private extension CloudAccounts {
+    func account(for cloud: String) -> Account? {
+        switch cloud {
+        case "Google Cloud": gcp
+        case "AWS": aws
+        case "Azure": azure
+        default: nil
+        }
+    }
+}
+
 struct EnvironmentPicker: View {
     @ObservedObject var model: CompanionAppModel
     let snapshot: ProjectSnapshot
 
     var body: some View {
         let current = model.environment(for: snapshot.projectID)
-        let title = current?.name ?? "Choose environment"
+        let title = current?.name ?? "Pick…"
         Menu {
             ForEach(snapshot.orderedEnvironments) { environment in
                 Button {
@@ -410,13 +485,15 @@ struct EnvironmentPicker: View {
                 }
             }
         } label: {
-            Label(title, systemImage: "square.stack")
-                .lineLimit(1).truncationMode(.middle)
+            Text(title).lineLimit(1).truncationMode(.middle)
         }
         .menuStyle(.button)
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain)
+        .foregroundStyle(current?.isProductionTarget == true ? CompanionColor.accent : Color.secondary)
+        .fixedSize()
+        .companionChip()
         .accessibilityLabel("Environment: \(title)")
-        .help("Switch environment (\(title))")
+        .help("Switch environment")
         .clickTargetCursor()
     }
 }
@@ -425,29 +502,34 @@ struct EnvironmentPicker: View {
 struct ProjectMenu: View {
     let projects: [(project: CompanionProject, level: StatusLevel)]
     let selected: CompanionProject
+    let level: StatusLevel
     @Binding var selection: UUID?
     let addProject: () -> Void
 
     var body: some View {
-        Menu {
-            Picker("Project", selection: $selection) {
-                ForEach(projects, id: \.project.id) { entry in
-                    Label(entry.project.displayName, systemImage: entry.level.systemImage)
-                        .tag(Optional(entry.project.id))
+        HStack(spacing: 7) {
+            StatusLight(color: level == .unknown ? CompanionColor.idle : level.color, size: 7)
+            Menu {
+                Picker("Project", selection: $selection) {
+                    ForEach(projects, id: \.project.id) { entry in
+                        Label(entry.project.displayName, systemImage: entry.level.systemImage)
+                            .tag(Optional(entry.project.id))
+                    }
                 }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                Divider()
+                Button("Add Project…", action: addProject)
+            } label: {
+                Text(selected.displayName)
+                    .font(.system(size: 14, weight: .bold, design: .rounded))
+                    .lineLimit(1).truncationMode(.middle)
             }
-            .pickerStyle(.inline)
-            .labelsHidden()
-            Divider()
-            Button("Add Project…", action: addProject)
-        } label: {
-            Label(selected.displayName, systemImage: "folder").fontWeight(.semibold)
-                .lineLimit(1).truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            .menuStyle(.button)
+            .buttonStyle(.plain)
         }
-        .menuStyle(.button)
-        .buttonStyle(.bordered)
-        .help("Switch project or add another (\(selected.displayName))")
+        .companionChip()
+        .help("Switch project or add another")
         .accessibilityLabel("Project: \(selected.displayName)")
         .clickTargetCursor()
     }

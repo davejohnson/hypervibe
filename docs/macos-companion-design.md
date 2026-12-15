@@ -299,12 +299,13 @@ an indefinite observing state.
 
 ### Cloud accounts on this Mac
 
-Opening **Cloud Accounts** or clicking **Refresh** calls
+Opening the menu (at most every five minutes) or clicking refresh calls
 `hv_connections view="cloud-accounts"` through the bundled server with a
-temporary data directory and no repository. The three rows show the default
-AWS, Azure and Google Cloud identities available to that process. A missing
-sign-in and a failed lookup have different labels. The result stays in the
-window and says nothing about access to a specific deployment target.
+temporary data directory and no repository. The hosting row shows the cloud's
+logo and the default identity available to that process. A missing sign-in
+and a failed lookup have different labels. The identity says nothing about
+access to a specific deployment target: the row's light reports the
+project's own connection. Without a project cloud, list the signed-in clouds.
 
 ### Provider connection management
 
@@ -314,9 +315,8 @@ choose from, and keep saved connections visible even if the provider list is
 missing. The chooser has a **Cancel** button outside the scrolling list and
 can be dismissed with Escape.
 
-The menu always offers **Cloud Accounts** above the bottom bar, including
-before the first snapshot. It is also available under **Access** in
-**Project Details**. Update status, Settings and Quit stay in the bottom bar.
+**Details**, Settings and Quit stay in the bottom bar. Update status appears
+there only when an update is available, installing or its check failed.
 
 Connections are explicitly project-scoped because each configured project can
 use a different `HYPERVIBE_DATA_DIR` and therefore a different Hypervibe
@@ -451,14 +451,14 @@ Opening the menu or selecting another project refreshes the project if its last
 attempt was more than two minutes ago. Manual refresh checks it immediately.
 
 Use the enabled environment list in the spec to populate the switcher.
-Choose the explicit primary, a sole enabled environment, a unique production
-target, or the only remaining candidate whose production flag is unset.
-Ask the user to choose if the result is ambiguous. Switching checks only
+Always open on an environment: the explicit primary, else production, else
+one whose production flag is unset, else the first by name. Only an explicit
+choice that has since been removed asks the user to pick. Switching checks only
 the chosen environment. The override lasts until leaving the project or
 restarting the app. Keep the last up/down result for other environments
 for notifications only. Each public request can wake a sleeping app.
 
-**Web responding** and latency describe the public address. Link to the
+**Live** and latency describe the public address. Link to the
 site and show issues as other checks return. **Latest deploy** is scoped
 to the environment. **Latest merge** covers the repository. Cloud and
 integration indicators describe project connections, independently of
@@ -466,7 +466,7 @@ the Mac's default accounts. **Project Details** stays with its project ID
 and includes service details, prompts, deployment review and usage reports.
 
 If refresh fails, show a warning with the last refresh time when available
-and **Retry**. Hover for the summary or use **Project Details**
+and retry from the refresh button. Hover for the summary or use **Details**
 for recovery steps and the diagnosis. A settings validation error
 alone cannot distinguish unsupported fields from a typo.
 
@@ -487,9 +487,10 @@ action-authority, CI-definition and exact-SHA checks remain authoritative.
 Keep destructive, data-bearing, blocked and confirmation/input-required content
 visible. Show environment-variable key names only; `billable` means possible
 charges, not a price estimate. Receipt counts describe completed work. Color
-cannot be the only signal. Use an opaque light or dark menu with matching
-system surfaces for cards in separate windows. Use small muted dots alongside
-plain status labels. Keep numbers, links and headings legible in both appearances.
+cannot be the only signal. Every surface is dark whatever the system
+appearance: a near-black canvas, a corner glow in the colour of the project's
+state and translucent cards. Pair status lights with a label or a distinct
+shape. Controls that an icon explains carry no text.
 The app does not reproduce apply precondition logic.
 
 ## Failure model
