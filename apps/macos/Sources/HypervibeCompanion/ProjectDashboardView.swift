@@ -11,13 +11,13 @@ struct ProjectDashboardView: View {
     @State private var costsExpanded = false
     @State private var actionsUsage: ActionsUsage?
     @State private var showAllEvents = false
-    @State private var copiedPromptID: String?
 
     @ObservedObject var model: CompanionAppModel
     let project: CompanionProject
 
     private var snapshot: ProjectSnapshot? { model.snapshots[project.id] }
     private var status: ProjectStatus { model.status(for: project) }
+    private var connections: [ConnectionNeed]? { model.connections[project.id] }
     private var refreshError: String? { model.refreshErrors[project.id] }
     private var selectionKey: String { project.id.uuidString }
 
@@ -62,7 +62,7 @@ struct ProjectDashboardView: View {
             )) {
                 ForEach(ordered) { Text($0.name).tag($0.name) }
             }
-            Text("Checked \(snapshot.generatedAt.formatted(.relative(presentation: .named)))")
+            Text("Checked \(snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened))")
                 .font(.caption).foregroundStyle(.secondary)
             let summary = EnvironmentSummary.evaluate(environment, projectName: snapshot.projectName)
             if environment.observation?.health == .stale {
@@ -257,7 +257,7 @@ struct ProjectDashboardView: View {
             }
             if let refreshError {
                 if let snapshot {
-                    Text("Last successful check \(snapshot.generatedAt.formatted(.relative(presentation: .named)))")
+                    Text("Last successful check \(snapshot.generatedAt.formatted(date: .abbreviated, time: .shortened))")
                         .foregroundStyle(.secondary)
                 }
                 DisclosureGroup("Error details") {
@@ -271,7 +271,7 @@ struct ProjectDashboardView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else if snapshot == nil, project.readiness == .uninitialized {
-                copyPromptButton(id: "starter", prompt: ChatPrompts.starter, title: "Copy starter prompt")
+                CopyPromptButton(prompt: ChatPrompts.starter, title: "Copy starter prompt")
             }
         }
         .padding(12)
@@ -295,29 +295,12 @@ struct ProjectDashboardView: View {
             }
             Spacer(minLength: 4)
             if let prompt = issue.chatPrompt {
-                copyPromptButton(
-                    id: issue.id,
+                CopyPromptButton(
                     prompt: prompt,
                     title: issue.id.hasSuffix("|changes") ? "Copy review prompt" : "Copy fix prompt"
                 )
             }
         }
-    }
-
-    private func copyPromptButton(id: String, prompt: String, title: String) -> some View {
-        Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(prompt, forType: .string)
-            copiedPromptID = id
-        } label: {
-            Label(
-                copiedPromptID == id ? "Copied" : title,
-                systemImage: copiedPromptID == id ? "checkmark" : "doc.on.doc"
-            )
-        }
-        .controlSize(.small)
-        .help("Copies a request to paste into your coding agent:\n\(prompt)")
-        .clickTargetCursor()
     }
 
     // MARK: What this environment is made of
@@ -474,7 +457,7 @@ struct ProjectDashboardView: View {
                 .clickTargetCursor()
             }
             Divider()
-            connectionsSection(model.connections[project.id])
+            connectionsSection(connections)
         }
         .padding(12)
         .companionCardSurface(cornerRadius: 12)
@@ -756,6 +739,33 @@ struct ProjectDashboardView: View {
                 environment: environment
             )
         )
+    }
+}
+
+struct CopyPromptButton: View {
+    let prompt: String
+    let title: String
+    @State private var copied = false
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(prompt, forType: .string)
+            copied = true
+        } label: {
+            Label(
+                copied ? "Copied" : title,
+                systemImage: copied ? "checkmark" : "doc.on.doc"
+            )
+        }
+        .task(id: copied) {
+            guard copied else { return }
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { copied = false }
+        }
+        .controlSize(.small)
+        .help("Copies a request to paste into your coding agent:\n\(prompt)")
+        .clickTargetCursor()
     }
 }
 

@@ -30,7 +30,7 @@ struct CompanionMenuView: View {
             await model.loadIfNeeded()
             await model.checkForCompanionUpdate()
         }
-        .onAppear {
+        .onChange(of: model.selectedProjectID, initial: true) {
             Task { await model.refreshSelectedProjectIfStale() }
         }
     }
@@ -102,8 +102,11 @@ struct CompanionMenuView: View {
                     ProgressView().controlSize(.mini)
                     Text("Checking now…")
                 } else if let snapshot {
-                    let age = snapshot.generatedAt.formatted(.relative(presentation: .named))
-                    Text(failed ? "Last successful check \(age)" : "Checked \(age)")
+                    if failed {
+                        Text("Last successful check \(snapshot.generatedAt, style: .relative) ago")
+                    } else {
+                        Text("Checked \(snapshot.generatedAt, style: .relative) ago")
+                    }
                 }
                 Spacer(minLength: 2)
                 if projects.count > 1 {
@@ -118,7 +121,15 @@ struct CompanionMenuView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
-            if failed || snapshot?.environments.isEmpty != false {
+            if !failed, snapshot == nil, project.readiness == .uninitialized {
+                let status = model.status(for: project)
+                Text(status.headline).font(.headline)
+                if let detail = status.detail {
+                    Text(detail).foregroundStyle(.secondary)
+                }
+                CopyPromptButton(prompt: ChatPrompts.starter, title: "Copy starter prompt")
+                    .id(project.id)
+            } else if failed || (snapshot?.environments ?? []).isEmpty {
                 let status = model.status(for: project)
                 Button { showDetails(project) } label: {
                     HStack {
@@ -133,6 +144,7 @@ struct CompanionMenuView: View {
                     .foregroundStyle(status.level.color)
                 }
                 .buttonStyle(.plain)
+                .clickTargetCursor()
                 .padding(.top, 7)
             }
 
@@ -173,25 +185,27 @@ struct CompanionMenuView: View {
 
     private func row(_ environment: EnvironmentSnapshot, project: CompanionProject, failed: Bool) -> some View {
         let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName, refreshFailed: failed)
+        let level: StatusLevel = isRefreshing ? .unknown : state.level
+        let label = state.label == "Live" ? "Web live" : state.label
         return HStack(spacing: 10) {
             Button {
                 model.selectedEnvironments[project.id.uuidString] = environment.name
                 showDetails(project)
             } label: {
                 HStack(spacing: 9) {
-                    Image(systemName: state.level.systemImage)
-                        .foregroundStyle(state.level.color)
+                    Image(systemName: level.systemImage)
+                        .foregroundStyle(level.color)
                         .frame(width: 17)
                     Text(environment.name).font(.body.weight(.semibold)).truncationMode(.middle)
                     Spacer(minLength: 0)
-                    if state.level == .good, let check = environment.appCheck {
+                    if level == .good, let check = environment.appCheck {
                         Text("\(check.latencyMs) ms")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                     }
-                    Text(state.label == "Live" ? "Web live" : state.label)
+                    Text(isRefreshing ? "Checking…" : label)
                         .font(.callout.weight(.medium))
-                        .foregroundStyle(state.level.color)
+                        .foregroundStyle(level.color)
                         .layoutPriority(1)
                 }
                 .lineLimit(1)
