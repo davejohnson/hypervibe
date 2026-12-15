@@ -144,18 +144,22 @@ describe('review GitHub release access when the Google project already hosts thi
   });
   it('can retry a failed reduction of native-managed trust but never imports or retargets an unrecognized source scope', async () => {
     const previous = buildCiReleaseConfiguration({ ...request, projectId: project, projectNumber: number, releases });
-    vi.mocked(getGcpProjectSetupContribution).mockReturnValueOnce(previous).mockReturnValueOnce(previous);
-    const old = (previous.files['ci-release.tf.json'] as any).resource.google_iam_workload_identity_pool_provider.ci_github;
-    const native = { name: provider, displayName: 'GitHub Actions', state: 'ACTIVE', oidc: { issuerUri: 'https://token.actions.githubusercontent.com' },
-      attributeMapping: old.attribute_mapping, attributeCondition: old.attribute_condition };
-    google({ ['/v1/' + provider]: native });
-    await grantCiReleaseAccess({ ...request, releases: [releases[0]!] });
-    const plan = vi.mocked(runGcpProjectSetup).mock.calls[0]![0];
-    expect(plan.existingResourceAddresses).toContain(address.provider);
-    expect(plan.allowImportAddresses).not.toContain(address.provider);
-    google({ ['/v1/' + provider]: { ...native, attributeCondition: old.attribute_condition.replace("'1234'", "'5678'") } });
-    await expect(grantCiReleaseAccess({ ...request, releases: [releases[0]!] })).rejects.toThrow();
-    expect(runGcpProjectSetup).toHaveBeenCalledOnce();
+    vi.mocked(getGcpProjectSetupContribution).mockImplementation((_p, _g, id) => id === 'ci-release' ? previous : undefined);
+    try {
+      const old = (previous.files['ci-release.tf.json'] as any).resource.google_iam_workload_identity_pool_provider.ci_github;
+      const native = { name: provider, displayName: 'GitHub Actions', state: 'ACTIVE', oidc: { issuerUri: 'https://token.actions.githubusercontent.com' },
+        attributeMapping: old.attribute_mapping, attributeCondition: old.attribute_condition };
+      google({ ['/v1/' + provider]: native });
+      await grantCiReleaseAccess({ ...request, releases: [releases[0]!] });
+      const plan = vi.mocked(runGcpProjectSetup).mock.calls[0]![0];
+      expect(plan.existingResourceAddresses).toContain(address.provider);
+      expect(plan.allowImportAddresses).not.toContain(address.provider);
+      google({ ['/v1/' + provider]: { ...native, attributeCondition: old.attribute_condition.replace("'1234'", "'5678'") } });
+      await expect(grantCiReleaseAccess({ ...request, releases: [releases[0]!] })).rejects.toThrow();
+      expect(runGcpProjectSetup).toHaveBeenCalledOnce();
+    } finally {
+      vi.mocked(getGcpProjectSetupContribution).mockReset();
+    }
   });
   it('requires an existing app binding as well as native matching names', async () => {
     google();
