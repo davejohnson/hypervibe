@@ -130,11 +130,21 @@ and credential reference returned by Hypervibe. Distinguish repository-managemen
 credentials from package-pull credentials and control-plane access from runtime
 secrets. Request optional capabilities only for the corresponding task.
 
-Lead with `recommendedSetupUrl` when supplied. Preserve every query parameter
-in its direct form URL, especially the name and description. Provider templates
-may leave some fields manual; report those honestly. The application should
-construct contextual links rather than requiring the agent to recreate a
-provider's permission or URL contract.
+### Checking a key form
+
+When a new key is necessary, read `setupDocsUrl` from `connectionSetup` or
+the matching `keySetup` entry once per key type in this task. If a field or
+link fails, check again. If the guide moved or is missing, look up official
+docs using only the provider and key type. Never send a project name, scope,
+personalized link or secret to a search or fetch tool. Read only public docs.
+
+Give the person one clickable form and the choices left to make. Keep
+`recommendedSetupUrl` intact unless the provider documents an updated HTTPS
+form or better prefill for this exact credential. Encode known non-secret
+values and preserve the requested role, permissions and resource scope. No
+other link changes, including sign-in, approval, review and private entry.
+If offline, use the suggestion and be clear about unverified fields. Never
+resend a broken form. Give verified manual steps or say what is missing.
 
 The user handles all credential forms privately. Never operate them with
 browser tools, even if you intend to stop before a key appears. A private

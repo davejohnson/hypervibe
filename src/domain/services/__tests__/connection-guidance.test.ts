@@ -52,9 +52,11 @@ describe('connection guidance', () => {
       const needsForm = record.setupMethod === 'manual' || record.setupMethod === 'prefilled';
       expect(instruction, provider).toContain('Never use browser automation');
       expect(instruction?.includes('recommendedSetupUrl'), provider).toBe(needsForm);
+      expect(Boolean(scopedSetup.setupDocsUrl), provider).toBe(needsForm);
       for (const role of connectionRoles(provider)) {
         const form = role.credentialKey ? connectionSetupDetails(provider, { project: 'example', requiredCredentialKeys: [role.credentialKey] }) : setup;
         expect(form.recommendedSetupUrl, role.sourceVariable).toMatch(/^https:\/\//);
+        expect(form.setupDocsUrl, role.sourceVariable).toMatch(/^https:\/\//);
         expect(form.recommendedSetupUrl, role.sourceVariable).toBe(form.roles?.find(r => r.sourceVariable === role.sourceVariable)?.creationUrl);
       }
       expect(record.displayName.trim().length, provider).toBeGreaterThan(0);

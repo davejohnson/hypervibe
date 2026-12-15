@@ -86,6 +86,7 @@ describe('server tool surface', () => {
       expect(instructions).toContain('hv_spec');
       expect(instructions).toContain('GCP always uses OpenTofu');
       expect(instructions).toContain('complete query string');
+      expect(instructions).toContain('setupDocsUrl');
       expect(instructions).toContain('Never use browser automation');
       expect(instructions).toContain('action="describe"');
       expect(instructions).toContain('hypervibe://guidance');
@@ -148,7 +149,7 @@ describe('server tool surface', () => {
       expect(body.agentInstruction?.action).toBe('ask_user');
       expect(body.agentInstruction?.message).toContain('browser sign-in');
       expect(body.agentInstruction?.message).toContain('credentialExample');
-      expect(body.agentInstruction?.message).not.toMatch(/recommendedSetupUrl|where to save|query string/);
+      expect(body.agentInstruction?.message).not.toMatch(/recommendedSetupUrl|setupDocsUrl|where to save|query string/);
 
       const form = parseToolEnvelope(await client.callTool({ name: 'hv_connections', arguments: { action: 'add', provider: 'cloudflare', scope: 'example.com' } }));
       expect(form.agentInstruction?.message).toContain('Preserve the complete query string');

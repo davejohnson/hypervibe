@@ -58,6 +58,10 @@ Review affected implementations when a shared boundary changes. For an
 adapter-local fix that preserves the shared contract, reuse verified evidence and
 investigate only the affected assumptions; do not restart a full provider review.
 
+When reviewing a provider's credential setup or investigating a broken link,
+check its [form and public guide](../connection-form-links.md#maintaining-form-links)
+together. Confirm the credential type, permissions and supported fields.
+
 Every implemented infrastructure provider needs a disposable live lifecycle
 profile through the installed Hypervibe workflow: create, verify the fixture app
 and resources, update, verify a noop, tear down, and independently confirm exact

@@ -105,7 +105,7 @@ type StatusSection = (typeof STATUS_SECTIONS)[number];
 export function registerHvAppstoreTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_appstore_status',
-    `Read-only App Store Connect overview for an app: TestFlight builds, beta groups, testers, App Store submission readiness, and App ID capabilities. Use include to limit scope. Requires an appstoreconnect connection (API key from ${CREDENTIAL_PAGES.appstoreconnect}).`,
+    `Read-only App Store Connect overview for an app: TestFlight builds, beta groups, testers, App Store submission readiness, and App ID capabilities. Use include to limit scope. Requires an appstoreconnect connection (API key from ${CREDENTIAL_PAGES.appstoreconnect.setupUrl}).`,
     {
       appIdentifier: z.string().describe('App bundle identifier (e.g. com.example.myapp)'),
       include: z.array(z.enum(STATUS_SECTIONS)).optional().describe('Sections to include (default: all of builds, groups, testers, readiness, capabilities)'),

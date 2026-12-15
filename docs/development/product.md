@@ -235,8 +235,10 @@ step. Passing render tests alone does not establish that.
 ## DG-001
 
 When a web form is necessary, provide its direct clickable URL. Pre-fill officially
-supported, known non-secret fields and least-privilege permissions. Preserve the
-complete tool-provided query string, encode values correctly and identify what
+supported, known non-secret fields and least-privilege permissions. For a new
+key, check the supplied public provider guide. Preserve the complete suggested
+query string unless the guide documents an updated form or better prefill
+for the same credential and scope. Encode values correctly and identify what
 still needs input or consent. Never invent URL parameters or put secrets in URLs.
 For credentials and secrets, give the person the link and leave the browser to
 them. Agents must never operate those pages. Hypervibe can still start its own

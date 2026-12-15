@@ -194,7 +194,7 @@ export async function provisionOpenAiWorkloadIdentity(params: {
 }): Promise<OpenAiOidcProvisionResult> {
   const apiKey = params.adminApiKey.trim();
   if (!apiKey) {
-    throw new Error(`Paste an OpenAI Organization Admin key from ${CREDENTIAL_PAGES.openaiAdmin}.`);
+    throw new Error(`Paste an OpenAI Organization Admin key from ${CREDENTIAL_PAGES.openaiAdmin.setupUrl}.`);
   }
   const fetchImpl = params.fetchImpl ?? fetch;
   const base = (params.baseUrl ?? OPENAI_ADMIN_API_BASE).replace(/\/+$/, '');
@@ -217,7 +217,7 @@ export async function provisionOpenAiWorkloadIdentity(params: {
       const status = (error as { status?: number }).status;
       if (status === 401 || status === 403) {
         throw new Error(
-          `OpenAI rejected that key (HTTP ${status}). Create an Organization Admin key at ${CREDENTIAL_PAGES.openaiAdmin} — standard project API keys cannot manage Workload Identity.`
+          `OpenAI rejected that key (HTTP ${status}). Create an Organization Admin key at ${CREDENTIAL_PAGES.openaiAdmin.setupUrl} — standard project API keys cannot manage Workload Identity.`
         );
       }
       throw error;

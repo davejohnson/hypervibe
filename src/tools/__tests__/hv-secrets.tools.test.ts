@@ -40,7 +40,7 @@ describe('reduced secret command surface', () => {
       environments: { staging: { hosting: { provider }, services: { web: {} } } } }));
     const url = 'http://127.0.0.1:1234/connect/example';
     const key = 'STRIPE_SECRET_KEY';
-    const keySetup = [{ key, recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys' }];
+    const keySetup = [{ key, recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys', setupDocsUrl: 'https://docs.stripe.com/keys' }];
     vi.spyOn(engineSecrets, 'collectOutsideKeys').mockResolvedValue({ status: 'needs_secrets', keys: [key], url, keySetup, message: 'Waiting' });
     vi.spyOn(engineSecrets, 'revealGeneratedSecret').mockResolvedValue({ status: 'waiting', key: 'JWT_SECRET', url, message: 'Waiting' });
     const t = await makeClient();
@@ -48,10 +48,12 @@ describe('reduced secret command surface', () => {
       const args = { project: project.name, env: 'staging' };
       const collect = await t.call('hv_secrets', { ...args, action: 'collect', key });
       expect(collect.data).toMatchObject({ url, keySetup });
+      expect(collect.agentInstruction.message).toContain('setupDocsUrl');
       expect(collect.agentInstruction.message).toContain('Never use browser automation');
       const reveal = await t.call('hv_secrets', { ...args, action: 'reveal', key: 'JWT_SECRET' });
       expect(reveal.data.url).toBe(url);
       expect(reveal.data.keySetup).toBeUndefined();
+      expect(reveal.agentInstruction.message).not.toContain('setupDocsUrl');
       expect(reveal.agentInstruction.message).toContain('Never use browser automation');
     } finally { await t.close(); }
   });
