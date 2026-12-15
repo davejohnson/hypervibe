@@ -134,6 +134,22 @@ struct CurrentCoreProjectStatusTests {
     }
 
     @Test
+    func unreadableSettingsDoNotTurnARefreshIntoAnOutageOrAFileDeletionPrompt() {
+        let saved = snapshot([environment("production", health: .inSync, endpointOK: false)])
+        let error = #"/Users/example/shop/.hypervibe/spec.json does not match the project spec schema: environments.production: Unrecognized key: "domainRedirects", environments.staging.database: Unrecognized key: "appAccess", environments.staging: Unrecognized key: "recaptcha". Fix the file (or delete it to fall back to the local spec) and retry."#
+        for previous in [saved, nil] {
+            let status = ProjectStatus.evaluate(snapshot: previous, refreshError: error, isInitialized: true)
+            #expect(status.level == .attention)
+            #expect(status.headline == "Can’t read project settings")
+            #expect(status.detail?.contains("version") == true)
+            let visible = ([status.headline, status.detail ?? ""] + status.issues.map(\.title)).joined()
+            #expect(!visible.contains("/Users/"))
+            #expect(!visible.contains("delete"))
+            #expect(!visible.contains("Unrecognized key"))
+        }
+    }
+
+    @Test
     func blockedAccessAndUndeployedAppsAreNamedPlainly() {
         let blocked = EnvironmentSnapshot(
             name: "production",
