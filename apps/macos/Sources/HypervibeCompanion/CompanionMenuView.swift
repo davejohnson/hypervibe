@@ -26,13 +26,15 @@ struct CompanionMenuView: View {
                         status: model.status(for: project),
                         snapshot: model.selectedSnapshot,
                         connections: model.selectedConnections,
-                        actionsUsage: model.selectedActionsUsage,
+                        activity: model.activity[project.id],
+                        loadUsage: { try await model.actionsUsage(for: project) },
                         refreshError: model.refreshErrors[project.id],
                         selectedEnvironment: Binding(
                             get: { model.selectedEnvironments[project.id.uuidString] },
                             set: { model.selectedEnvironments[project.id.uuidString] = $0 }
                         )
                     )
+                    .id(project.id)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -74,13 +76,22 @@ struct CompanionMenuView: View {
                 let troubled = model.projects.filter {
                     model.status(for: $0).level >= .attention
                 }.count
-                Text(troubled == 0
-                    ? "All \(model.projects.count) projects OK"
-                    : "\(troubled) of \(model.projects.count) need attention")
+                let unchecked = model.projects.filter { model.status(for: $0).level == .unknown }.count
+                Text(troubled > 0 ? "\(troubled) of \(model.projects.count) need attention"
+                    : unchecked > 0 ? "\(unchecked) not fully checked" : "All \(model.projects.count) projects OK")
                     .font(.caption)
                     .foregroundStyle(troubled == 0 ? Color.secondary : CompanionColor.warning)
             }
 
+            accountsBeforeDashboard
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    @ViewBuilder
+    private var accountsBeforeDashboard: some View {
+        if model.selectedSnapshot == nil {
             Button("Cloud Accounts…") {
                 let menuPanel = NSApplication.shared.keyWindow
                 openWindow(id: "cloud-accounts", value: "local")
@@ -89,8 +100,6 @@ struct CompanionMenuView: View {
             .fixedSize()
             .clickTargetCursor()
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
     }
 
     private var emptyState: some View {

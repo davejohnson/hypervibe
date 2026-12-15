@@ -3,11 +3,13 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { SqliteAdapter } from '../../dist/adapters/db/sqlite.adapter.js';
 import { ProjectRepository } from '../../dist/adapters/db/repositories/project.repository.js';
+import { EnvironmentRepository } from '../../dist/adapters/db/repositories/environment.repository.js';
 import { ProjectSpecRepository } from '../../dist/adapters/db/repositories/spec.repository.js';
 import { ConnectionRepository } from '../../dist/adapters/db/repositories/connection.repository.js';
 import { projectSpecSchema } from '../../dist/domain/spec/spec.schema.js';
 
 globalThis.fetch = async (url) => {
+  if (String(url).startsWith('https://web.example.com/')) return new Response('ok');
   if (String(url).endsWith('/actions/workflows')) return Response.json({ total_count: 1, workflows: [{ id: 101, name: 'Hypervibe / release', path: '.github/workflows/hypervibe-release.yml', state: 'active' }] });
   if (process.argv[2] === 'browser-github') {
     if (String(url).endsWith('/user')) return Response.json({ login: 'octo', id: 42 });
@@ -40,6 +42,15 @@ if (!existsSync('.git')) {
     blue: { production: true, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
     'product-review': { production: false, hosting: { provider: 'railway' }, services: { web: { workloadKind: 'web' } } },
   } });
+  if (process.argv[2] === 'public-health') {
+    spec.environments.staging.hosting.provider = 'aws';
+    spec.environments.staging.services.private = { workloadKind: 'web', public: false };
+    spec.environments.staging.services.worker = { workloadKind: 'worker' };
+    new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: {
+      provider: 'aws', services: Object.fromEntries(['web', 'private', 'worker'].map(name =>
+        [name, { serviceId: name, url: 'https://web.example.com/' + name }])),
+    } });
+  }
   new ProjectSpecRepository().insert(project.id, 1, spec);
   writeFileSync('.hypervibe/spec.json', JSON.stringify(spec));
   // "verified-github" as an argument gives the deployment test a usable GitHub

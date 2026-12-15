@@ -296,11 +296,13 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       project: projectField,
       env: envField,
       service: z.string().optional().describe('Service name (defaults to web or the first web service)'),
+      publicEndpointOnly: z.boolean().optional().describe('Check only the named public web service at its bound address, without reading deployments across the project.'),
       url: z.string().url().optional().describe('Explicit URL to check instead of resolving project/env/service bindings; supplied binding selectors are ignored with a warning'),
       path: z.string().optional().describe('Path to check (defaults to the service healthCheckPath or /)'),
       timeoutMs: z.number().int().min(1000).max(60000).optional(),
     },
-    wrapCommandHandler(async ({ project: projectRef, env, service, url, path, timeoutMs = 20000 }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, service, url, path, publicEndpointOnly, timeoutMs = 20000 }) => {
+      if (publicEndpointOnly && (url || !service)) throw new HvError('VALIDATION', 'Use publicEndpointOnly with a service and no explicit URL.');
       const optionWarnings = url
         ? ignoredOptionWarnings('hv_health', 'with explicit url', { project: projectRef, env, service })
         : undefined;
@@ -335,7 +337,11 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           throw new HvError('NOT_FOUND', `Service not found: ${resolvedName}`);
         }
         resolvedService = resolvedName;
-        const declaredDomain = desiredService?.workloadKind === 'web'
+        if (publicEndpointOnly && (!desiredService || desiredService.workloadKind !== 'web' || desiredService.public === false)) {
+          throw new HvError('NOT_FOUND', 'No public web service with that name.');
+        }
+        // An environment hostname alone does not prove this service owns it.
+        const declaredDomain = !publicEndpointOnly && desiredService?.workloadKind === 'web'
           ? environmentSpec?.domain
           : undefined;
         const resolved = resolveServiceBaseUrl(environment, resolvedName, declaredDomain);
@@ -396,6 +402,10 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         bodyPreviewBytes: 2048,
       }) : undefined;
 
+      if (publicEndpointOnly && check) {
+        const { ok, status, latencyMs, url: checkedUrl } = check;
+        return commandSuccess({ service: resolvedService, check: { ok, status, latencyMs, url: checkedUrl } });
+      }
       const specEnvironmentNames = Object.keys(projectSpec?.environments ?? {});
       const deploymentHealth = resolvedProject
         ? await collectProjectDeploymentHealth({

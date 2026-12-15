@@ -17,6 +17,100 @@ struct CurrentCoreDashboardStatusEvidenceTests {
     }
 
     @Test
+    func respondingSiteDoesNotHideAFailedReleaseAlarmOrOverdueBackup() throws {
+        let observation = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[],
+          "workloads":[{"service":"web","kind":"web","deployment":"failed","activity":"running"}],
+          "alarms":{"state":"reported","firing":1,"alarms":[{"name":"high-errors","state":"firing"}]},
+          "nativeBackups":{"buckets":[{"storageName":"invoices","status":"overdue"}]}}}
+        """#)
+        let address = try #require(URL(string: "https://shop.example.com"))
+        let environment = EnvironmentSnapshot(name: "production", specRevision: 1, resources: [
+            ResourceSummary(id: "service:web", kind: .service, name: "web", desiredProvider: "aws", workloadKind: "web", isPublic: true)
+        ], observation: observation, publicEndpointHealth: [
+            PublicEndpointHealth(service: "web", url: address, ok: true, status: 200, latencyMs: 34, checkedAt: Date())
+        ])
+        let result = EnvironmentStatus.evaluate(environment, projectName: "shop")
+        #expect(result.level == .attention)
+        #expect(result.issues.count == 3)
+        #expect(result.issues.contains { $0.title.contains("web") })
+        #expect(result.issues.contains { $0.title.contains("high-errors") })
+        #expect(result.issues.contains { $0.title.contains("invoices") })
+        #expect(environment.appURL == address)
+    }
+
+    @Test
+    func spendingAlertsRequireAReportedEnvironmentThresholdAndSurvivePartialFailure() throws {
+        let observation = try decode(#"""
+        {"ok":false,"error":{"code":"BLOCKED","message":"No access","details":{
+          "spend":{"state":"reported","currency":"USD","monthToDate":80},
+          "requestedSpendWarning":{"monthlyAmount":75,"currency":"USD"},
+          "alarms":{"state":"reported","alarms":[{"name":"errors","state":"firing"}]}}}}
+        """#)
+        #expect(observation.health == .failed)
+        #expect(status(observation).issues.contains { $0.title.contains("USD 75") })
+        #expect(status(observation).issues.contains { $0.title.contains("errors") })
+        let other = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[],"alarms":{"state":"unknown"},
+          "spend":{"state":"reported","currency":"CAD","monthToDate":80},
+          "requestedSpendWarning":{"monthlyAmount":75,"currency":"USD"} }}
+        """#)
+        #expect(status(other).issues.isEmpty)
+        #expect(other.partialEvidence?.first?.contains("unavailable") == true)
+    }
+
+    @Test
+    func oneRespondingWebServiceCannotSpeakForAnUncheckedOne() throws {
+        let observation = try decode(#"{"ok":true,"data":{"engine":"opentofu","workers":[]}}"#)
+        let address = try #require(URL(string: "https://api.example.com"))
+        let environment = EnvironmentSnapshot(name: "staging", specRevision: 1, resources: ["web", "api"].map {
+            ResourceSummary(id: "service:\($0)", kind: .service, name: $0, desiredProvider: "aws", workloadKind: "web", isPublic: true)
+        }, observation: observation, publicEndpointHealth: [
+            PublicEndpointHealth(service: "api", url: address, ok: true, status: 200, latencyMs: 34, checkedAt: Date())
+        ])
+        #expect(!environment.isResponding)
+        #expect(environment.uncheckedServices == ["web"])
+        #expect(EnvironmentStatus.evaluate(environment, projectName: "shop").level == .unknown)
+    }
+
+    @Test
+    func missingWorkerAndFailedWorkerEachRaiseOneIssue() throws {
+        let observation = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[
+          {"service":"mail","mode":"always-on","deployment":"failed","activity":"unknown"},
+          {"service":"queue","mode":"always-on","deployment":"failed","activity":"failed"}],
+          "workloads":[
+          {"service":"mail","kind":"worker","deployment":"failed","activity":"unknown","presence":"absent"},
+          {"service":"queue","kind":"worker","deployment":"failed","activity":"failed","presence":"present"}]}}
+        """#)
+        let issues = status(observation).issues
+        #expect(issues.filter { $0.title.contains("mail") }.count == 1)
+        #expect(issues.filter { $0.title.contains("queue") }.count == 1)
+    }
+
+    @Test
+    func failedReadDoesNotReplayAnOldServiceFailure() throws {
+        let previous = try decode(#"""
+        {"ok":true,"data":{"verified":true,"inSync":true,"services":[
+          {"name":"web","status":"failed","url":"https://web.example.com","customDomains":[]}]}}
+        """#)
+        #expect(status(previous).level == .down)
+        let failed = HypervibeResponseMapper.failedObservation(attemptedAt: Date(), previous: previous)
+        #expect(status(failed).level == .attention)
+        #expect(failed.service(named: "web") == nil)
+    }
+
+    @Test
+    func idleWebAndDisabledAlarmsAreNotFailures() throws {
+        let observation = try decode(#"""
+        {"ok":true,"data":{"engine":"opentofu","workers":[],
+          "workloads":[{"service":"web","kind":"web","deployment":"ready","activity":"idle","running":0}],
+          "alarms":{"state":"off"},"nativeBackups":{"database":{"status":"current"}}}}
+        """#)
+        #expect(status(observation).issues.isEmpty)
+    }
+
+    @Test
     func partialBackupEvidenceIsShownAndNeverHealthy() throws {
         // A partial answer has no inSync at all.
         let observation = try decode(#"""

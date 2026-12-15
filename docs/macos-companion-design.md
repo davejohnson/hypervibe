@@ -308,6 +308,9 @@ window and says nothing about access to a specific deployment target.
 
 ### Provider connection management
 
+Open **Cloud Accounts** under **Access** once the dashboard loads. The
+menu header offers the same window while waiting for the first snapshot.
+
 Connections are explicitly project-scoped because each configured project can
 use a different `HYPERVIBE_DATA_DIR` and therefore a different Hypervibe
 connection store. The companion opens a short MCP stdio session in that exact
@@ -364,7 +367,10 @@ duplicate observed infrastructure or local bindings.
 
 ### Public endpoint health
 
-For every public service with a live URL reported by `hv_status`, call `hv_health` and
+For every public web service in an enabled environment, call `hv_health`
+with `publicEndpointOnly`. Core resolves that service's own binding, without
+falling back to a shared hostname or checking deployments across the project.
+The menu lists missing checks separately from failed responses. For each result
 retain only service name, sanitized URL, success, status, latency, and check
 time. Discard response bodies, headers, cookies, and arbitrary error payloads.
 
@@ -407,7 +413,19 @@ Partial, unverified, failed, blocked, and stale states are visibly non-green.
 
 ### Runs and plans
 
-Use `hv_runs action="list"` for recent run status. Use `hv_runs action="get"` only through a strict decoding allowlist; unknown fields are discarded rather than cached.
+The menu shows public health per environment, failed workloads, firing alarms,
+overdue backups and any configured monthly spending warning reached by reported
+charges. GitHub Actions billing is a separate account report, read on demand.
+
+Use `hv_runs action="list"` for local deployment and setup history. For GitHub
+projects, `hv_ci_status include=["activity"]` reads a bounded sample of recent
+merged pull requests and release workflows. Match push runs by exact merge
+commit only. A manual dispatch can promote a different revision. Show who
+merged only when GitHub identifies them. Keep GitHub activity in memory and
+preserve service health if either activity source is unavailable.
+
+Use `hv_runs action="get"` only through a strict decoding allowlist. Unknown
+fields are discarded before caching.
 
 Before chat-created plans are rendered in detail, harden the existing `hv_runs get` review response so it returns a purpose-built sanitized plan preview and omits all encrypted inputs and arbitrary provider metadata. This is the one likely MCP refinement for plan review. It should be:
 

@@ -847,6 +847,28 @@ describe('hv_health', () => {
     await t.close();
   });
 
+  it('checks only the bound public service for a menu refresh, without a project-wide deployment read', async () => {
+    const request = vi.fn(async () => new Response('ok'));
+    vi.stubGlobal('fetch', request);
+    const project = new ProjectRepository().create({ name: 'menu-health' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'staging', platformBindings: {
+      provider: 'cloudrun', services: { api: { serviceId: 'api', url: 'https://api.example.com' },
+        private: { serviceId: 'private', url: 'https://private.example.com' } },
+    } });
+    new SpecStore().replace(project, projectSpecSchema.parse({ version: 1, project: project.name, environments: {
+      staging: { hosting: { provider: 'cloudrun' }, domain: 'shop.example.com', domainService: 'web',
+        services: { web: {}, other: {}, api: { healthCheckPath: '/ready' }, private: { public: false }, mail: { workloadKind: 'worker' } } },
+    } }));
+    const t = await makeClient();
+    const check = (service: string) => t.call('hv_health', { project: project.name, env: 'staging', service, publicEndpointOnly: true });
+    const api = await check('api');
+    expect(api.data?.check?.url).toBe('https://api.example.com/ready');
+    expect(api.data).not.toHaveProperty('deploymentHealth');
+    for (const service of ['private', 'other', 'mail', 'web']) expect((await check(service)).ok).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1);
+    await t.close();
+  });
+
   it('checks a declared domain without a provider-specific URL binding', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('ok', { status: 200 })));
     const project = new ProjectRepository().create({ name: 'domain-health' });

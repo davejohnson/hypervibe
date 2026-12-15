@@ -117,8 +117,6 @@ public actor HypervibeMCPClient {
                 "hv_spec",
                 "hv_status",
                 "hv_health",
-                "hv_runs",
-                "hv_connections",
             ]
         ) { client in
             let specData = try await self.call(
@@ -163,11 +161,6 @@ public actor HypervibeMCPClient {
                 for resource in environment.resources where
                     resource.kind == .service
                     && resource.isPublic == true {
-                    guard observation.services?
-                        .first(where: { $0.name == resource.name })?
-                        .preferredURL != nil else {
-                        continue
-                    }
                     do {
                         let healthData = try await self.call(
                             client: client,
@@ -176,6 +169,7 @@ public actor HypervibeMCPClient {
                                 "project": .string(topology.projectName),
                                 "env": .string(environment.name),
                                 "service": .string(resource.name),
+                                "publicEndpointOnly": true,
                             ]
                         )
                         endpointHealth.append(
@@ -186,8 +180,8 @@ public actor HypervibeMCPClient {
                             )
                         )
                     } catch {
-                        // A missing/private endpoint is not provider drift. The
-                        // live observation remains independently unverified.
+                        // Missing checks appear by name as unverified, never as an outage.
+                        try Task.checkCancellation()
                     }
                 }
 
@@ -206,43 +200,51 @@ public actor HypervibeMCPClient {
                 )
             }
 
-            let runsData = try await self.call(
-                client: client,
-                tool: "hv_runs",
-                arguments: [
-                    "action": "list",
-                    "project": .string(topology.projectName),
-                    "limit": 10,
-                ]
-            )
-            let runs = try HypervibeResponseMapper.decodeRuns(runsData)
-            let connectionsData = try await self.call(
-                client: client,
-                tool: "hv_connections",
-                arguments: Self.connectionNeedsArguments(projectName: topology.projectName)
-            )
-            let connections = try HypervibeResponseMapper.decodeConnectionNeeds(connectionsData)
-            // Usage is an extra: a copy of Hypervibe that cannot report it must not fail the whole check.
-            var actionsUsage: ActionsUsage?
-            if topology.github?.repository != nil,
-               let usageData = try? await self.call(
-                   client: client,
-                   tool: "hv_ci_status",
-                   arguments: Self.actionsUsageArguments(projectName: topology.projectName)
-               ) {
-                actionsUsage = try? HypervibeResponseMapper.decodeActionsUsage(usageData)
+            // Ancillary reads must never discard a completed service check.
+            let names = Set(environments.map(\.name))
+            let runs: [RecentRunSummary]?
+            do {
+                let data = try await self.call(client: client, tool: "hv_runs",
+                    arguments: ["action": "list", "project": .string(topology.projectName), "limit": 10])
+                runs = try HypervibeResponseMapper.decodeRuns(data)
+            } catch {
+                try Task.checkCancellation()
+                runs = nil
             }
+            let connections: [ConnectionNeed]?
+            do {
+                let data = try await self.call(client: client, tool: "hv_connections",
+                    arguments: Self.connectionNeedsArguments(projectName: topology.projectName))
+                connections = try HypervibeResponseMapper.decodeConnectionNeeds(data)
+            } catch {
+                try Task.checkCancellation()
+                connections = nil
+            }
+            var activity = ProjectActivity()
+            if topology.hasGitHub {
+                do {
+                    let data = try await self.call(client: client, tool: "hv_ci_status",
+                        arguments: ["project": .string(topology.projectName), "include": ["activity"]], timeout: .seconds(5))
+                    activity = try HypervibeResponseMapper.decodeActivity(data, environments: names)
+                } catch {
+                    try Task.checkCancellation()
+                    activity.unavailable.append("GitHub activity")
+                }
+            }
+            if runs == nil { activity.unavailable.append("Local activity") }
+            activity.includeDeployments(runs ?? [], environments: names)
             return CompanionRefresh(
                 snapshot: ProjectSnapshot(
                     projectID: project.id,
                     projectName: topology.projectName,
                     generatedAt: attemptedAt,
                     environments: environments,
-                    recentRuns: runs,
+                    recentRuns: runs ?? [],
                     github: topology.github
                 ),
-                connections: connections,
-                actionsUsage: actionsUsage
+                connections: connections ?? [],
+                connectionsChecked: connections != nil,
+                activity: activity
             )
         }
     }
@@ -273,6 +275,17 @@ public actor HypervibeMCPClient {
                 arguments: ["repositoryContext": .bool(true)]
             )
             return try HypervibeResponseMapper.decodeConnectionCatalog(data)
+        }
+    }
+
+    public func actionsUsage(project: CompanionProject, projectName: String) async throws -> ActionsUsage {
+        try await withSession(project: project, requiredTools: ["hv_ci_status"]) { client in
+            let data = try await self.call(client: client, tool: "hv_ci_status",
+                arguments: Self.actionsUsageArguments(projectName: projectName))
+            guard let usage = try HypervibeResponseMapper.decodeActionsUsage(data) else {
+                throw HypervibeClientError.malformedResponse("GitHub Actions usage is unavailable.")
+            }
+            return usage
         }
     }
 
@@ -727,13 +740,14 @@ public actor HypervibeMCPClient {
     private func call(
         client: Client,
         tool: String,
-        arguments: [String: Value]?
+        arguments: [String: Value]?,
+        timeout: Duration? = nil
     ) async throws -> Data {
         let request = CallTool.request(
             .init(name: tool, arguments: arguments)
         )
         let result = try await withTimeout(
-            after: toolTimeout,
+            after: min(timeout ?? toolTimeout, toolTimeout),
             operationDescription: "waiting for \(tool)"
         ) {
             let context = try await client.send(request)

@@ -6,6 +6,7 @@ enum HypervibeResponseMapper {
         let specRevision: Int
         let environments: [EnvironmentSnapshot]
         let github: GitHubInfrastructureSummary?
+        let hasGitHub: Bool
     }
 
     struct CIDefinitionCatalog: Equatable, Sendable {
@@ -46,7 +47,9 @@ enum HypervibeResponseMapper {
             projectName: payload.project.name,
             specRevision: payload.revision,
             environments: environments,
-            github: githubSummary(payload.spec.github)
+            github: githubSummary(payload.spec.github),
+            hasGitHub: payload.spec.github?.repository != nil
+                || payload.project.gitRemoteUrl?.range(of: #"^(?:https?://|ssh://)?(?:git@)?github\.com[:/]"#, options: [.regularExpression, .caseInsensitive]) != nil
         )
     }
 
@@ -87,7 +90,20 @@ enum HypervibeResponseMapper {
         attemptedAt: Date,
         previous: ObservationSummary?
     ) throws -> ObservationSummary {
-        let envelope: ToolEnvelope<StatusToolData> = try decodeEnvelope(data)
+        let envelope = try JSONDecoder().decode(ToolEnvelope<StatusToolData>.self, from: data)
+        if !envelope.ok {
+            // Alarms and billing can still be read when the workload reader fails.
+            struct Failure: Decodable {
+                struct Detail: Decodable { let details: CloudChecks? }
+                let error: Detail?
+            }
+            let checks = try JSONDecoder().decode(Failure.self, from: data).error?.details
+            guard let checks, !checks.alerts.isEmpty else {
+                throw HypervibeClientError.tool(code: envelope.error?.code ?? "UNKNOWN",
+                    message: envelope.error?.message ?? "Could not check this environment.", hint: envelope.hint)
+            }
+            return failedObservation(attemptedAt: attemptedAt, previous: previous, alerts: checks.alerts)
+        }
         guard let payload = envelope.data else {
             throw HypervibeClientError.malformedResponse("hv_status returned no data.")
         }
@@ -107,7 +123,7 @@ enum HypervibeResponseMapper {
                         activity: worker.activity, running: worker.running
                     )
                 },
-                partialEvidence: payload.partialEvidence
+                partialEvidence: payload.partialEvidence, alerts: payload.checks.alerts
             )
         }
 
@@ -156,13 +172,14 @@ enum HypervibeResponseMapper {
                     )
                 }
             },
-            partialEvidence: payload.partialEvidence
+            partialEvidence: payload.partialEvidence, alerts: payload.checks.alerts
         )
     }
 
     static func failedObservation(
         attemptedAt: Date,
-        previous: ObservationSummary?
+        previous: ObservationSummary?,
+        alerts: [String]? = nil
     ) -> ObservationSummary {
         ObservationSummary(
             health: .failed,
@@ -172,10 +189,10 @@ enum HypervibeResponseMapper {
             blockedProviders: previous?.blockedProviders ?? [],
             latestAttemptAt: attemptedAt,
             latestSuccessfulAt: previous?.latestSuccessfulAt,
-            services: previous?.services,
             driftedResources: previous?.driftedResources,
             engine: previous?.engine,
-            workers: previous?.workers
+            workers: previous?.workers,
+            alerts: alerts
         )
     }
 
@@ -186,6 +203,7 @@ enum HypervibeResponseMapper {
     ) throws -> PublicEndpointHealth {
         let envelope: ToolEnvelope<HealthToolData> = try decodeEnvelope(data)
         guard let payload = envelope.data,
+            payload.service == nil || payload.service == fallbackService,
             let url = PublicServiceEndpoint.originURL(from: payload.check.url) else {
             throw HypervibeClientError.malformedResponse(
                 "hv_health returned no safe endpoint result."
@@ -207,7 +225,7 @@ enum HypervibeResponseMapper {
             throw HypervibeClientError.malformedResponse("hv_runs returned no data.")
         }
 
-        return payload.runs.map { run in
+        return payload.runs.filter { $0.historicalEnvironment != true }.map { run in
             RecentRunSummary(
                 id: run.id,
                 environment: run.environment,
@@ -297,6 +315,47 @@ enum HypervibeResponseMapper {
     }
 
     /// Nil when the answer carries no usage section.
+    static func decodeActivity(_ data: Data, environments: Set<String>) throws -> ProjectActivity {
+        struct Answer: Decodable {
+            struct Activity: Decodable {
+                struct Merge: Decodable { let number: Int; let actor: String?; let at: String }
+                struct Release: Decodable {
+                    let id: Int
+                    let environment: String
+                    let status: RecentRunStatus
+                    let at: String
+                    let pullRequest: Int?
+                }
+                let repository: String
+                let merges: [Merge]?
+                let releases: [Release]?
+            }
+            let activity: Activity
+        }
+        let envelope: ToolEnvelope<Answer> = try decodeEnvelope(data)
+        guard let activity = envelope.data?.activity,
+              activity.repository.range(of: #"^[A-Za-z0-9_-]+/[A-Za-z0-9_][A-Za-z0-9_.-]*$"#, options: .regularExpression) != nil,
+              let repository = URL(string: "https://github.com/\(activity.repository)") else {
+            throw HypervibeClientError.malformedResponse("Missing GitHub repository for recent activity.")
+        }
+        var result = ProjectActivity()
+        if activity.merges == nil { result.unavailable.append("Pull requests") }
+        if activity.releases == nil { result.unavailable.append("Release runs") }
+        for merge in activity.merges ?? [] {
+            guard let date = parseDate(merge.at) else { throw HypervibeClientError.malformedResponse("Invalid merge time.") }
+            result.events.append(.init(id: "pr-\(merge.number)", date: date,
+                title: "PR #\(merge.number) merged" + (merge.actor.map { " by \($0)" } ?? ""),
+                url: repository.appendingPathComponent("pull/\(merge.number)"), status: nil))
+        }
+        for run in activity.releases ?? [] where environments.contains(run.environment) {
+            guard let date = parseDate(run.at) else { throw HypervibeClientError.malformedResponse("Invalid release time.") }
+            result.events.append(.init(id: "run-\(run.id)", date: date,
+                title: "\(run.environment) release \(run.status.rawValue)" + (run.pullRequest.map { " · PR #\($0)" } ?? ""),
+                url: repository.appendingPathComponent("actions/runs/\(run.id)"), status: run.status))
+        }
+        return result
+    }
+
     static func decodeActionsUsage(_ data: Data) throws -> ActionsUsage? {
         let envelope: ToolEnvelope<ActionsUsageToolData> = try decodeEnvelope(data)
         guard let usage = envelope.data?.usage else { return nil }
@@ -627,6 +686,7 @@ private struct SpecToolData: Decodable {
 
 private struct ProjectReference: Decodable {
     let name: String
+    let gitRemoteUrl: String?
 }
 
 private struct DesiredProjectSpec: Decodable {
@@ -836,7 +896,61 @@ private typealias DomainRegistration = DesiredEnvironment.DomainRegistration
 private typealias Deploy = DesiredEnvironment.Deploy
 private typealias IOS = DesiredEnvironment.IOS
 
+private struct CloudChecks: Decodable {
+    struct Workload: Decodable {
+        let service: String
+        let kind: String
+        let deployment: String
+        let activity: String
+    }
+    struct Alarms: Decodable {
+        struct Alarm: Decodable { let name: String; let state: String }
+        let state: String
+        let alarms: [Alarm]?
+    }
+    struct Backups: Decodable {
+        struct Database: Decodable { let status: String }
+        struct Bucket: Decodable { let storageName: String; let status: String }
+        let database: Database?
+        let buckets: [Bucket]?
+    }
+    struct Warning: Decodable { let monthlyAmount: Decimal; let currency: String }
+    struct Spend: Decodable { let state: String; let currency: String?; let monthToDate: Decimal? }
+    let workloads: [Workload]?
+    let alarms: Alarms?
+    let nativeBackups: Backups?
+    let requestedSpendWarning: Warning?
+    let spend: Spend?
+
+    var alerts: [String] {
+        var messages: [String] = []
+        for row in workloads ?? [] {
+            // Running worker failures already have their own wake-up and activity details.
+            if row.kind == "worker" && row.activity == "failed" { continue }
+            if row.deployment == "failed" { messages.append("\(row.service) deployment failed") }
+            else if row.activity == "failed" { messages.append("\(row.service) failed") }
+        }
+        if alarms?.state == "reported" {
+            for alarm in alarms?.alarms ?? [] where alarm.state == "firing" {
+                messages.append("Alarm firing · \(alarm.name)")
+            }
+        }
+        if nativeBackups?.database?.status == "overdue" { messages.append("Database backup overdue") }
+        for bucket in nativeBackups?.buckets ?? [] where bucket.status == "overdue" {
+            messages.append("\(bucket.storageName) backup overdue")
+        }
+        if let warning = requestedSpendWarning, spend?.state == "reported",
+           let amount = spend?.monthToDate, let currency = spend?.currency,
+           warning.currency == currency || warning.currency == "billing account currency",
+           amount >= warning.monthlyAmount {
+            messages.append("Monthly spending reached the \(currency) \(warning.monthlyAmount) warning")
+        }
+        return messages
+    }
+}
+
 private struct StatusToolData: Decodable {
+    let checks: CloudChecks
     let engine: String?
     let workers: [Worker]?
     let verified: Bool
@@ -891,10 +1005,18 @@ private struct StatusToolData: Decodable {
             let gaps = (backupReadiness.gaps ?? []).joined(separator: " ")
             facts.append(backupReadiness.ready ? "Backups: ready" : "Backups: not ready." + (gaps.isEmpty ? "" : " \(gaps)"))
         }
+        if checks.alarms?.state == "unknown" || checks.alarms?.alarms?.contains(where: { $0.state == "no-data" }) == true {
+            facts.append("Some alarm readings are unavailable.")
+        }
+        if checks.nativeBackups?.database?.status == "unknown" { facts.append("Database backup not verified.") }
+        for bucket in checks.nativeBackups?.buckets ?? [] where bucket.status == "unknown" {
+            facts.append("\(bucket.storageName) backup not verified.")
+        }
         return facts.isEmpty ? nil : facts
     }
 
     init(from decoder: Decoder) throws {
+        checks = try CloudChecks(from: decoder)
         let container = try decoder.container(keyedBy: CodingKeys.self)
         engine = try container.decodeIfPresent(String.self, forKey: .engine)
         partial = try container.decodeIfPresent(Bool.self, forKey: .partial) ?? false
@@ -985,6 +1107,7 @@ private struct RunsToolData: Decodable {
     struct Run: Decodable {
         let id: String
         let environment: String?
+        let historicalEnvironment: Bool?
         let type: String
         let status: String
         let startedAt: String?

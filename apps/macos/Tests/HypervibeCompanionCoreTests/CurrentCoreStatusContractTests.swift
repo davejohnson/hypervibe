@@ -227,6 +227,40 @@ struct CurrentCoreStatusContractTests {
     }
 
     @Test
+    func historicalEnvironmentCannotSupplyACurrentDeployment() throws {
+        let answer = Data(#"""
+        {"ok":true,"data":{"runs":[
+          {"id":"old","environment":"live","historicalEnvironment":true,"status":"succeeded","type":"deploy"},
+          {"id":"new","environment":"live","environmentKey":"production","status":"running","type":"deploy"}
+        ]}}
+        """#.utf8)
+        let current = try HypervibeResponseMapper.decodeRuns(answer)
+        #expect(current.map(\.id) == ["new"])
+    }
+
+    @Test
+    func recentActivityMatchesOnlyPushCommitsAndEnabledEnvironments() throws {
+        let answer = try refreshFixture("activity")
+        var activity = try HypervibeResponseMapper.decodeActivity(answer, environments: ["production"])
+        let date = try #require(ISO8601DateFormatter().date(from: "2026-11-17T11:02:00Z"))
+        activity.includeDeployments(["production", "hidden"].map {
+            RecentRunSummary(id: $0, environment: $0, type: "deploy", status: .succeeded, startedAt: nil, completedAt: date)
+        }, environments: ["production"])
+        #expect(activity.events.map(\.title) == [
+            "production release failed", "production release succeeded · PR #12", "production deploy run succeeded",
+            "PR #12 merged by automation-bot", "PR #9 merged"
+        ])
+        #expect(activity.events.first?.url?.absoluteString == "https://github.com/example/companion-refresh/actions/runs/59")
+        #expect(activity.events.last?.url?.absoluteString == "https://github.com/example/companion-refresh/pull/9")
+        let other = try HypervibeResponseMapper.decodeActivity(answer, environments: ["staging"])
+        #expect(other.events.map(\.id) == ["pr-12", "pr-9"])
+        let partial = try HypervibeResponseMapper.decodeActivity(refreshFixture("partialActivity"), environments: ["production"])
+        #expect(partial.unavailable == ["Pull requests"])
+        #expect(partial.events.count == 2)
+        #expect(!partial.events.contains { $0.title.contains("PR") })
+    }
+
+    @Test
     func otherScreensDecodeTheCurrentAnswers() throws {
         let guidance = try HypervibeResponseMapper.decodeConnectionGuidance(refreshFixture("guidance"))
         _ = guidance
@@ -237,7 +271,14 @@ struct CurrentCoreStatusContractTests {
         let health = try HypervibeResponseMapper.decodePublicEndpointHealth(
             refreshFixture("health"), fallbackService: "web", checkedAt: Date(timeIntervalSince1970: 500)
         )
-        _ = health
+        let endpoint = try HypervibeResponseMapper.decodePublicEndpointHealth(
+            refreshFixture("publicHealth"), fallbackService: "web", checkedAt: Date(timeIntervalSince1970: 500)
+        )
+        #expect(endpoint.url == health.url)
+        #expect(endpoint.ok)
+        #expect(throws: HypervibeClientError.self) {
+            try HypervibeResponseMapper.decodePublicEndpointHealth(refreshFixture("publicHealth"), fallbackService: "wrong", checkedAt: Date())
+        }
         let removed = try HypervibeResponseMapper.decodeConnectionMutation(refreshFixture("removed"))
         _ = removed
         let dispatched = try HypervibeResponseMapper.decodeCIDeployment(refreshFixture("ciDeployment"))

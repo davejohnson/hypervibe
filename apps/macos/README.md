@@ -23,9 +23,10 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
-- a project menu and one tab per environment, each opening on whether the app
-  is running, then each thing that needs attention with a copyable chat prompt;
-- how fast the app last answered and when it was last deployed, a live state
+- a Health row per enabled environment, with the primary app first. Expand it
+  for service details, alerts, deployment options and copyable chat prompts.
+  Public checks can work even when the cloud cannot compare settings.
+- how fast the app last answered and when deployments ran, a live state
   beside each service, and sections whose whole title row opens them;
 - a plain "update Hypervibe" message when the app's bundled server is older
   than the Hypervibe data on the Mac, instead of an exit code;
@@ -33,7 +34,10 @@ The current v0 slice contains:
   per resource, so "3 changes waiting" is never the whole story;
 - status checks at launch and about every 15 minutes, with a notification when
   an app stops or resumes responding (both can be turned off in Settings);
-- recent plan/apply activity from `hv_runs`;
+- Recent activity combines local deployments from `hv_runs` with merged pull
+  requests and GitHub release runs from `hv_ci_status include=["activity"]`.
+  Open the linked pull request or run on GitHub. A successful release run
+  alone does not establish which version is live.
 - **Cloud Accounts** in the menu bar panel, even before adding a project.
   Open it or click **Refresh** to see the default AWS user or role and account
   number, Azure user or application, and Google Cloud user or service account
@@ -42,7 +46,7 @@ The current v0 slice contains:
 - the accounts this project needs and whether this Mac has each, from
   `hv_connections view="requirements"`; credentials saved for other projects
   appear only in the connections window, folded under their own heading;
-- a memory-only Costs section with this month's GitHub Actions usage for the
+- an on-demand GitHub Actions usage section with this month's usage for the
   account that owns the repository, from `hv_ci_status include=["usage"]`:
   what is billed so far, what the month is on track to be billed, this
   project's part of the bill and the minutes run (public repositories and the

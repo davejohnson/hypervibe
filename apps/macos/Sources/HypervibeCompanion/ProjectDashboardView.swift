@@ -9,6 +9,8 @@ struct ProjectDashboardView: View {
     @State private var connectionsExpanded: Bool?
     @State private var githubExpanded = false
     @State private var costsExpanded = false
+    @State private var actionsUsage: ActionsUsage?
+    @State private var showAllEvents = false
     @State private var copiedPromptID: String?
 
     let project: CompanionProject
@@ -16,103 +18,135 @@ struct ProjectDashboardView: View {
     let snapshot: ProjectSnapshot?
     /// nil until Hypervibe has answered; an empty list means nothing is needed.
     let connections: [ConnectionNeed]?
-    var actionsUsage: ActionsUsage?
+    let activity: ProjectActivity?
+    let loadUsage: () async throws -> ActionsUsage
     let refreshError: String?
     @Binding var selectedEnvironment: String?
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let snapshot, snapshot.environments.count > 1 {
-                environmentTabs(snapshot)
-                Divider()
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    if let snapshot, let environment = selectedEnvironment(in: snapshot) {
-                        let summary = EnvironmentSummary.evaluate(
-                            environment,
-                            projectName: snapshot.projectName
-                        )
-                        if summary.level == .unknown, let refreshError {
-                            cannotCheckCard(refreshError, lastChecked: snapshot.generatedAt)
-                        } else {
-                            summaryCard(summary, environment: environment, runs: snapshot.recentRuns)
-                        }
-                        resourcesCard(environment)
-                        moreCard(environment, snapshot: snapshot)
-                    } else {
-                        projectStatusCard
-                        if let snapshot {
-                            moreCard(nil, snapshot: snapshot)
-                        }
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                if let snapshot {
+                    if let refreshError {
+                        cannotCheckCard(refreshError, lastChecked: snapshot.generatedAt)
                     }
+                    if snapshot.environments.isEmpty {
+                        projectStatusCard
+                    } else {
+                        health(snapshot)
+                    }
+                    if let activity { activityCard(activity) }
+                    moreCard(snapshot: snapshot)
+                } else {
+                    projectStatusCard
                 }
-                .padding(12)
             }
+            .padding(12)
         }
     }
 
-    // MARK: Environments
-
-    private func selectedEnvironment(in snapshot: ProjectSnapshot) -> EnvironmentSnapshot? {
-        if let name = selectedEnvironment,
-            let chosen = snapshot.environments.first(where: { $0.name == name }) {
-            return chosen
+    private func health(_ snapshot: ProjectSnapshot) -> some View {
+        let ordered = snapshot.environments.sorted {
+            if $0.isPrimary != $1.isPrimary { return $0.isPrimary }
+            return $0.isProductionTarget && !$1.isProductionTarget
         }
-        // Start on the environment people use, not whichever sorts first.
-        return snapshot.environments.first(where: \.isPrimary)
-            ?? snapshot.environments.first(where: \.isProductionTarget)
-            ?? snapshot.environments.first
-    }
-
-    private func environmentTabs(_ snapshot: ProjectSnapshot) -> some View {
-        let selected = selectedEnvironment(in: snapshot)?.name
-        return ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
-                ForEach(snapshot.environments) { environment in
-                    let status = EnvironmentStatus.evaluate(
-                        environment,
-                        projectName: snapshot.projectName
-                    )
-                    let isSelected = environment.name == selected
+        return VStack(alignment: .leading, spacing: 6) {
+            Text("Health").font(.headline)
+            ForEach(ordered) { environment in
+                let state = EnvironmentStatus.evaluate(environment, projectName: snapshot.projectName)
+                let expanded = selectedEnvironment == environment.name
+                let level: StatusLevel = refreshError == nil ? state.level : .unknown
+                HStack(spacing: 10) {
                     Button {
-                        selectedEnvironment = environment.name
+                        selectedEnvironment = expanded ? nil : environment.name
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: status.level.systemImage)
-                                .font(.caption)
-                                .foregroundStyle(status.level.color)
-                            Text(environment.name)
-                                .font(.callout.weight(isSelected ? .semibold : .regular))
-                                .lineLimit(1)
+                        HStack(spacing: 8) {
+                            Image(systemName: level.systemImage)
+                                .foregroundStyle(level.color)
+                            Text(environment.name).font(.body.weight(.medium)).lineLimit(1)
+                            Spacer(minLength: 4)
+                            Text(refreshError == nil ? state.label : "Last known")
+                                .font(.callout)
+                                .foregroundStyle(level.color)
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(
-                            Capsule().fill(Color.primary.opacity(isSelected ? 0.12 : 0))
-                        )
-                        .contentShape(Capsule())
+                        .padding(.vertical, 6)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(environment.name), \(status.label)")
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                    .help("\(environment.name): \(status.label)")
+                    .accessibilityValue(expanded ? "Expanded" : "Collapsed")
+                    .help("Show service health and deployment options for \(environment.name)")
                     .clickTargetCursor()
+                    if let url = environment.appURL {
+                        Link(destination: url) { Image(systemName: "arrow.up.right.square") }
+                            .accessibilityLabel("Open \(environment.name)")
+                            .help("Open \(url.host() ?? environment.name)")
+                            .clickTargetCursor()
+                    }
+                }
+                if expanded {
+                    let summary = EnvironmentSummary.evaluate(environment, projectName: snapshot.projectName)
+                    if refreshError == nil {
+                        summaryCard(summary, environment: environment)
+                        resourcesCard(environment)
+                    }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
         }
+        .padding(12)
+        .companionCardSurface(cornerRadius: 12)
+    }
+
+    private func activityCard(_ activity: ProjectActivity) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Recent activity").font(.headline)
+                Spacer()
+                if activity.events.count > 4 {
+                    Button(showAllEvents ? "Show less" : "Show all") { showAllEvents.toggle() }
+                        .buttonStyle(.link)
+                }
+            }
+            ForEach(activity.events.prefix(showAllEvents ? activity.events.count : 4)) { event in
+                HStack(spacing: 8) {
+                    Image(systemName: event.status?.systemImage ?? "arrow.triangle.merge")
+                        .foregroundStyle(event.status?.color ?? Color.secondary)
+                        .frame(width: 16)
+                    if let url = event.url {
+                        Link(event.title, destination: url)
+                            .help(event.title)
+                            .clickTargetCursor()
+                    } else {
+                        Text(event.title)
+                    }
+                    Spacer(minLength: 4)
+                    Text(event.date, style: .relative)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                .lineLimit(1)
+                .font(.callout)
+            }
+            if activity.events.isEmpty && activity.unavailable.isEmpty {
+                Text("No recent merges or deployments.").foregroundStyle(.secondary)
+            }
+            ForEach(activity.unavailable, id: \.self) { source in
+                Text("\(source) unavailable").font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCardSurface(cornerRadius: 12)
     }
 
     // MARK: Is it OK, and what needs me
 
     private func summaryCard(
         _ summary: EnvironmentSummary,
-        environment: EnvironmentSnapshot,
-        runs: [RecentRunSummary]
+        environment: EnvironmentSnapshot
     ) -> some View {
-        let facts = heroFacts(environment, runs: runs)
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 11) {
                 Image(systemName: summary.level.systemImage)
@@ -130,8 +164,9 @@ struct ProjectDashboardView: View {
                             .lineLimit(1)
                             .textSelection(.enabled)
                     }
-                    if !facts.isEmpty {
-                        Text(facts.joined(separator: "  ·  "))
+                    if environment.observation?.health != .stale,
+                       let check = environment.publicEndpointHealth?.first(where: \.ok) {
+                        Text("\(check.service) answered in \(check.latencyMs) ms")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
@@ -157,16 +192,6 @@ struct ProjectDashboardView: View {
                     .textSelection(.enabled)
             }
 
-            if let refreshError {
-                Label(
-                    "Couldn't refresh, so this is the last known status. \(refreshError)",
-                    systemImage: StatusLevel.attention.systemImage
-                )
-                .font(.callout)
-                .foregroundStyle(CompanionColor.warning)
-                .fixedSize(horizontal: false, vertical: true)
-            }
-
             if !summary.issues.isEmpty {
                 Divider()
                 ForEach(summary.issues) { issue in
@@ -190,29 +215,14 @@ struct ProjectDashboardView: View {
         .companionCardSurface(cornerRadius: 12)
     }
 
-    /// Small true things worth a glance: how fast it answered, when it last shipped.
-    private func heroFacts(_ environment: EnvironmentSnapshot, runs: [RecentRunSummary]) -> [String] {
-        var facts: [String] = []
-        // A cached answer from an earlier launch is not how fast it is now.
-        if environment.observation?.health != .stale,
-            let check = environment.publicEndpointHealth?.first(where: \.ok) {
-            facts.append("Answered in \(check.latencyMs) ms")
-        }
-        let deploy = runs.first {
-            $0.environment == environment.name && $0.status == .succeeded
-                && $0.type.localizedCaseInsensitiveContains("deploy")
-        }
-        if let when = deploy?.completedAt ?? deploy?.startedAt {
-            facts.append("Deployed \(when.formatted(.relative(presentation: .named)))")
-        }
-        return facts
-    }
-
     /// Limits on what was checked. Shown only when they apply, so the headline
     /// is never read as saying more than Hypervibe saw.
     private func honestyNotes(_ environment: EnvironmentSnapshot) -> [String] {
         guard let observation = environment.observation else { return [] }
         var notes: [String] = []
+        if !environment.uncheckedServices.isEmpty {
+            notes.append("No public response verified for " + environment.uncheckedServices.joined(separator: ", ") + ".")
+        }
         if observation.engine == "opentofu" {
             notes.append("Cloud settings aren't compared from here. Ask chat to check for pending changes.")
         }
@@ -444,7 +454,7 @@ struct ProjectDashboardView: View {
                 .help(resource.kind.title)
             Text(resource.name)
                 .lineLimit(1)
-            if let url = service?.preferredURL, let host = url.host() {
+            if let url = check?.url ?? service?.preferredURL, let host = url.host() {
                 Link(destination: url) {
                     Text(host)
                         .font(.caption)
@@ -515,40 +525,61 @@ struct ProjectDashboardView: View {
 
     // MARK: Everything else, folded away
 
-    private func moreCard(
-        _ environment: EnvironmentSnapshot?,
-        snapshot: ProjectSnapshot
-    ) -> some View {
-        let runs = snapshot.recentRuns.filter {
-            environment == nil || $0.environment == nil || $0.environment == environment?.name
-        }
-        // Only what this environment uses; needs with no environment apply to all.
-        let needs = connections?.filter {
-            environment == nil || $0.environments.isEmpty || $0.environments.contains(environment?.name ?? "")
-        }
-        return VStack(alignment: .leading, spacing: 4) {
-            if !runs.isEmpty {
-                recentRunsSection(runs)
-                Divider()
+    @ViewBuilder
+    private func moreCard(snapshot: ProjectSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text("Access").font(.headline)
+                Spacer()
+                Button("Cloud Accounts…") {
+                    let menuPanel = NSApplication.shared.keyWindow
+                    openWindow(id: "cloud-accounts", value: project.id.uuidString)
+                    menuPanel?.orderOut(nil)
+                }
+                .clickTargetCursor()
             }
-            if let actionsUsage {
-                costsSection(actionsUsage)
-                Divider()
-            }
-            connectionsSection(needs)
             Divider()
+            connectionsSection(connections)
+        }
+        .padding(12)
+        .companionCardSurface(cornerRadius: 12)
+
+        VStack(alignment: .leading, spacing: 4) {
+            if !snapshot.recentRuns.isEmpty {
+                recentRunsSection(snapshot.recentRuns)
+                Divider()
+            }
             githubSection(snapshot.github)
+            if snapshot.github?.repository != nil {
+                Divider()
+                FoldingSection(title: "GitHub Actions usage", isExpanded: $costsExpanded) {
+                    EmptyView()
+                } content: {
+                    VStack(alignment: .leading) {
+                        if let actionsUsage { costsSection(actionsUsage) }
+                        else { ProgressView("Checking usage…").controlSize(.small) }
+                    }
+                    .task {
+                        actionsUsage = nil
+                        do {
+                            let report = try await loadUsage()
+                            if !Task.isCancelled { actionsUsage = report }
+                        } catch {
+                            if !Task.isCancelled { actionsUsage = .unknown(reason: "Couldn’t read account usage. Reopen to retry.") }
+                        }
+                    }
+                }
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, alignment: .leading)
         .companionCardSurface(cornerRadius: 12)
     }
 
     private func recentRunsSection(
         _ runs: [RecentRunSummary]
     ) -> some View {
-        FoldingSection(title: "Recent activity", isExpanded: $recentRunsExpanded) {
+        FoldingSection(title: "Hypervibe runs", isExpanded: $recentRunsExpanded) {
             if !recentRunsExpanded, let latest = runs.first {
                 Image(systemName: latest.status.systemImage)
                     .font(.caption)
@@ -582,45 +613,21 @@ struct ProjectDashboardView: View {
         }
     }
 
-    /// Usage-priced services. GitHub Actions is the first; others join as Hypervibe learns to read them.
     private func costsSection(_ usage: ActionsUsage) -> some View {
-        FoldingSection(title: "Costs", isExpanded: $costsExpanded) {
-            if !costsExpanded {
-                Text(usage.headline)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 7) {
+            if let caption = usage.caption {
+                Text(caption).font(.caption).foregroundStyle(.secondary)
             }
-        } content: {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 6) {
-                    ProviderLogo(provider: "github", size: 16)
-                    Text("GitHub Actions")
-                        .font(.callout.weight(.medium))
+            if case .unknown(let reason) = usage {
+                Text(reason).font(.caption).foregroundStyle(.secondary)
+            }
+            ForEach(usage.lines) { line in
+                HStack(alignment: .firstTextBaseline) {
+                    Text(line.label).foregroundStyle(.secondary)
                     Spacer()
-                    if let caption = usage.caption {
-                        Text(caption)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+                    Text(line.value).monospacedDigit()
                 }
-                if case .unknown(let reason) = usage {
-                    Text(reason)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                ForEach(usage.lines) { line in
-                    HStack(alignment: .firstTextBaseline) {
-                        Text(line.label)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Text(line.value)
-                            .font(.caption.monospacedDigit())
-                    }
-                }
+                .font(.caption)
             }
         }
     }
@@ -633,7 +640,6 @@ struct ProjectDashboardView: View {
         return parts.joined(separator: " · ")
     }
 
-    /// Only the accounts this environment needs, and whether this Mac has each.
     private func connectionsSection(_ answered: [ConnectionNeed]?) -> some View {
         let needs = answered ?? []
         let unsettled = needs.filter { $0.status != .verified }.count
@@ -645,9 +651,9 @@ struct ProjectDashboardView: View {
         let providers = needs.map(\.provider).filter {
             seen.insert(ProviderLogo.displayName(for: $0)).inserted
         }
-        return FoldingSection(title: "Connections", isExpanded: expanded) {
+        return FoldingSection(title: "Project connections", isExpanded: expanded) {
             if answered == nil {
-                Text("Not checked yet")
+                Text("Check unavailable")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else if unsettled > 0 {

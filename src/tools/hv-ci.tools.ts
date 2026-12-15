@@ -1,5 +1,6 @@
 import { ciProgress } from '../application/ci-progress.js';
 import { checkedProductionSource } from '../application/production-checkout.js';
+import { projectActivity } from '../application/project-activity.js';
 import { productionSource } from '../lib/production-source.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
@@ -335,7 +336,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       repo: repoField,
-      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'progress', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage'])).optional().describe('usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
+      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'progress', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage', 'activity'])).optional().describe('activity lists recent GitHub merges and release workflow runs for the project. usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). progress/jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
       definition: z.string().optional().describe('Provider-native definition id or path (required when include contains "runs"). Prefer this portable field; do not pass a different workflow alias.'),
       workflow: z.string().optional().describe('Deprecated alias for definition; retained for GitHub compatibility. Omit when definition is supplied.'),
       runId: opaqueIdField.optional().describe('Opaque provider-native run id, required for progress/jobs/logs and optional as an artifacts filter.'),
@@ -362,6 +363,9 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
       const spec = new SpecStore().inspect(project);
       const canonical = await canonicalCiContextOrNull(ctx, project, spec, repoOverride);
+      if (include?.includes('activity') && repoOverride && !canonical && repoOverride !== parseGitHubRepoFromRemote(project.gitRemoteUrl)) {
+        throw new HvError('VALIDATION', 'Activity is only available for the project repository.');
+      }
       if (canonical) {
         if (progress && runId) {
           const read = canonical.ci.progress?.bind(canonical.ci);
@@ -429,6 +433,12 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
               if (diagnostics.length > 0) data.diagnostics = diagnostics;
             } else if (section === 'artifacts') {
               data.artifacts = await canonical.ci.listArtifacts(canonical.repository, runId, 100);
+            } else if (section === 'activity') {
+              if (canonical.ciProvider !== 'github') throw new HvError('UNSUPPORTED', 'Activity requires GitHub Actions.');
+              const { path } = canonical.repository;
+              const result = getGitHubAdapter(path);
+              if ('error' in result) throw new HvError('MISSING_CONNECTION', result.error);
+              data.activity = await projectActivity(result.adapter, path, spec);
             } else if (section === 'usage') {
               data.usage = canonical.ciProvider === 'github' ? await actionsUsage(canonical.repository.path)
                 : { state: 'unknown', reason: 'Usage is reported for GitHub Actions only.' };
@@ -463,6 +473,10 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       for (const section of sections) {
         try {
           switch (section) {
+            case 'activity': {
+              data.activity = await projectActivity(adapter, `${owner}/${repo}`, spec);
+              break;
+            }
             case 'usage': {
               data.usage = await adapter.readActionsUsage(owner, repo);
               break;

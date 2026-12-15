@@ -239,6 +239,7 @@ public struct ObservationSummary: Codable, Equatable, Sendable {
     /// Facts from an incomplete status answer (databases, backups). They are shown
     /// as returned and never make the environment healthy.
     public let partialEvidence: [String]?
+    public let alerts: [String]?
 
     public var infrastructureStatus: String? {
         engine == "opentofu"
@@ -258,7 +259,8 @@ public struct ObservationSummary: Codable, Equatable, Sendable {
         driftedResources: [DriftedResource]? = nil,
         engine: String? = nil,
         workers: [WorkerObservation]? = nil,
-        partialEvidence: [String]? = nil
+        partialEvidence: [String]? = nil,
+        alerts: [String]? = nil
     ) {
         self.health = health
         self.verified = verified
@@ -272,6 +274,7 @@ public struct ObservationSummary: Codable, Equatable, Sendable {
         self.engine = engine
         self.workers = workers
         self.partialEvidence = partialEvidence
+        self.alerts = alerts
     }
 
     public func service(named name: String) -> ServiceObservation? {
@@ -378,10 +381,15 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         production == true
     }
 
-    /// Every public address that was checked answered. Says nothing about
-    /// whether settings match, which needs cloud access.
+    public var uncheckedServices: [String] {
+        resources.filter { resource in
+            resource.kind == .service && resource.isPublic == true &&
+                publicEndpointHealth?.contains(where: { $0.service == resource.name }) != true
+        }.map(\.name)
+    }
+
     public var isResponding: Bool {
-        guard let checks = publicEndpointHealth, !checks.isEmpty else { return false }
+        guard let checks = publicEndpointHealth, !checks.isEmpty, uncheckedServices.isEmpty else { return false }
         return checks.allSatisfy(\.ok)
     }
 }
@@ -471,18 +479,8 @@ public struct ConnectionNeed: Equatable, Identifiable, Sendable {
 public struct CompanionRefresh: Equatable, Sendable {
     public let snapshot: ProjectSnapshot
     public let connections: [ConnectionNeed]
-    /// Nil when the project has no GitHub repository or this copy of Hypervibe cannot report usage.
-    public let actionsUsage: ActionsUsage?
-
-    public init(
-        snapshot: ProjectSnapshot,
-        connections: [ConnectionNeed],
-        actionsUsage: ActionsUsage? = nil
-    ) {
-        self.snapshot = snapshot
-        self.connections = connections
-        self.actionsUsage = actionsUsage
-    }
+    public let connectionsChecked: Bool
+    public let activity: ProjectActivity
 }
 
 public struct RecentRunSummary: Codable, Equatable, Identifiable, Sendable {
