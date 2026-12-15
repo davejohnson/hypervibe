@@ -39,19 +39,6 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
     : client === 'agy' ? agyConfig() : openCodeConfig('json');
   const writeConfig = (file: string, text: string) => { mkdirSync(path.dirname(file), { recursive: true }); writeFileSync(file, text); };
   const transpiledSources = new Map<string, string>();
-  let compiledBuildDir: string | undefined;
-  const ensureCompiledBuild = () => {
-    if (compiledBuildDir) return compiledBuildDir;
-    const root = fileURLToPath(new URL('../../../../', import.meta.url));
-    const outDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-install-build-'));
-    const compile = spawnSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
-      '-p', path.join(root, 'tsconfig.build.json'), '--noCheck', '--declaration', 'false',
-      '--declarationMap', 'false', '--sourceMap', 'false', '--outDir', outDir,
-    ], { encoding: 'utf8' });
-    expect(compile.status, compile.stderr || compile.stdout).toBe(0);
-    compiledBuildDir = outDir;
-    return outDir;
-  };
   beforeAll(() => {
     for (const relative of ['index.ts', 'entrypoint.ts', 'version.ts', 'utils/redact-sensitive-string.ts', 'interfaces/cli/install.ts', 'interfaces/cli/io.ts']) {
       const source = readFileSync(new URL(`../../../${relative}`, import.meta.url), 'utf8');
@@ -62,7 +49,6 @@ describe.skipIf(process.platform === 'win32')('agent installer subprocess and co
   });
   afterAll(() => {
     transpiledSources.clear();
-    if (compiledBuildDir) rmSync(compiledBuildDir, { recursive: true, force: true });
   });
   const packagedExecutable = (version = HYPERVIBE_VERSION) => {
     const packageDirectory = path.join(directory, `package-${version}`);
@@ -157,11 +143,31 @@ if (client === 'codex' && args[1] === 'list') {
     rmSync(directory, { recursive: true, force: true });
   });
 
-  it.each(['opencode', 'agy'])('recovers an installer-pinned %s server only after reinstalling and starting its new command', async target => {
+  describe('pinned server upgrades', () => {
+    let compiled: string;
+    // Both clients need the same real server build. Give each recovery the
+    // same time budget regardless of which client runs first on a busy runner.
+    beforeAll(() => {
+      const root = fileURLToPath(new URL('../../../../', import.meta.url));
+      compiled = mkdtempSync(path.join(tmpdir(), 'hypervibe-install-build-'));
+      const compile = spawnSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'),
+        '-p', path.join(root, 'tsconfig.build.json'), '--noCheck', '--declaration', 'false',
+        '--declarationMap', 'false', '--sourceMap', 'false', '--outDir', compiled,
+      ], { encoding: 'utf8', timeout: 60_000 });
+      if (compile.error) throw compile.error;
+      expect(compile.status, compile.stderr || compile.stdout).toBe(0);
+    }, 60_000);
+    afterAll(() => {
+      if (compiled) rmSync(compiled, { recursive: true, force: true });
+    });
+    it.each(['opencode', 'agy'])('recovers an installer-pinned %s server only after reinstalling and starting its new command',
+      target => recoverPinnedServer(target, compiled), 60_000);
+  });
+
+  async function recoverPinnedServer(target: string, compiled: string) {
     installPreviousRelease(target);
     const current = packagedExecutable();
     const root = fileURLToPath(new URL('../../../../', import.meta.url));
-    const compiled = ensureCompiledBuild();
     cpSync(compiled, path.dirname(current), { recursive: true });
     cpSync(compiled, path.join(directory, 'package-0.0.1/dist'), { recursive: true });
 
@@ -216,7 +222,7 @@ import(pathToFileURL(entry));
     expect(installation.status, installation.stderr).toBe(0);
     const after = await startFromRegistration();
     expect(after.structuredContent).toMatchObject({ build: { version: HYPERVIBE_VERSION, status: 'current' }, error: { code: 'NOT_FOUND' } });
-  }, 60_000);
+  }
 
   it.each(['codex', 'agy'])('checks missing %s skills without writing or invoking a client', async client => {
     expect(await runInstall([client, '--skill-only', '--check'], { io })).toBe(0);
