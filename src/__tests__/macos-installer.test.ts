@@ -19,7 +19,7 @@ it.each([
     const bin = join(root, 'bin');
     const executable = (name: string, script: string) =>
       writeFileSync(join(bin, name), '#!/bin/sh\nset -eu\n' + script + '\n', { mode: 0o755 });
-    for (const dir of ['bin', runtime + '/bin', 'scripts', 'src', 'skills', 'node_modules']) {
+    for (const dir of ['bin', runtime + '/bin', 'scripts', 'src', 'skills', 'templates/managed-ci', 'node_modules']) {
       mkdirSync(join(root, dir), { recursive: true });
     }
     for (const tool of ['awk', 'cat', 'cp', 'dirname', 'gzip', 'mkdir', 'rm', 'sh', 'shasum', 'tar', 'tr']) {
@@ -47,15 +47,21 @@ it.each([
       cat "$src" > "\${out:-/dev/stdout}"
     `);
     copyFileSync(new URL('../../scripts/build-macos-installer.sh', import.meta.url), join(root, 'scripts/build-macos-installer.sh'));
+    const template = 'templates/managed-ci/deployment-admission.mjs';
+    copyFileSync(new URL('../../' + template, import.meta.url), join(root, template));
     writeFileSync(join(root, '.node-version'), major);
     writeFileSync(join(root, 'node_modules/untouched'), 'existing');
     writeFileSync(join(root, 'tsconfig.json'), '{}');
     writeFileSync(join(root, 'tsconfig.build.json'), '{}');
     writeFileSync(join(root, 'package.json'), JSON.stringify({
-      name: 'probe', version: '1.0.0', scripts: { build: 'node src/build.cjs' },
+      name: 'probe', version: '1.0.0', scripts: { build: 'node src/build.mjs' },
     }));
     writeFileSync(join(root, 'package-lock.json'), '{"lockfileVersion":3,"packages":{}}');
-    writeFileSync(join(root, 'src/build.cjs'), 'require("node:fs").writeFileSync(process.env.RESULT, process.versions.node)');
+    writeFileSync(join(root, 'src/build.mjs'), `
+      import '../templates/managed-ci/deployment-admission.mjs';
+      import { writeFileSync } from 'node:fs';
+      writeFileSync(process.env.RESULT, process.versions.node);
+    `);
     const result = spawnSync('/bin/bash', ['scripts/build-macos-installer.sh'], {
       cwd: root, encoding: 'utf8', timeout: 15_000,
       env: { PATH: bin, HOME: root, VERSION: version, RESULT: join(root, 'built'), npm_config_offline: 'true' },
