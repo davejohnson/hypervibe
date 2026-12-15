@@ -134,6 +134,54 @@ struct CurrentCoreProjectStatusTests {
     }
 
     @Test
+    func unreadableSettingsDoNotTurnARefreshIntoAnOutageOrAFileDeletionPrompt() {
+        let saved = snapshot([environment("production", health: .inSync, endpointOK: false)])
+        let error = #"/Users/example/shop/.hypervibe/spec.json does not match the project spec schema: environments.production: Unrecognized key: "domainRedirects", environments.staging.database: Unrecognized key: "appAccess", environments.staging: Unrecognized key: "recaptcha". Fix the file (or delete it to fall back to the local spec) and retry."#
+        #expect(ProjectStatus.refreshDiagnostic(error).contains("domainRedirects"))
+        #expect(!ProjectStatus.refreshDiagnostic(error).contains("delete"))
+        for previous in [saved, nil] {
+            let status = ProjectStatus.evaluate(snapshot: previous, refreshError: error, isInitialized: true)
+            #expect(status.level == .attention)
+            #expect(status.headline == "Can’t read project settings")
+            #expect(status.detail?.contains("version") == true)
+            let visible = ([status.headline, status.detail ?? ""] + status.issues.map(\.title)).joined()
+            #expect(!visible.contains("/Users/"))
+            #expect(!visible.contains("delete"))
+            #expect(!visible.contains("Unrecognized key"))
+        }
+    }
+
+    @Test
+    func malformedJSONAndAnOldAppHaveDifferentNextSteps() {
+        let json = ".hypervibe/spec.json is not valid JSON. Fix the file (or intentionally delete it to fall back to the local spec) and retry."
+        let status = ProjectStatus.evaluate(snapshot: nil, refreshError: json, isInitialized: true)
+        #expect(status.detail?.contains("JSON syntax") == true)
+        #expect(ProjectStatus.refreshDiagnostic(json) == ".hypervibe/spec.json is not valid JSON.")
+        let update = ProjectStatus.evaluate(
+            snapshot: nil, refreshError: HypervibeClientError.appOlderThanData.errorDescription, isInitialized: true
+        )
+        #expect(update.headline == "Update Hypervibe")
+    }
+
+    @Test
+    func menuPrefersPrimaryAndOnlyShowsCurrentChecks() {
+        let preview = environment("preview", health: .inSync, endpointOK: false, production: false)
+        let live = environment("live", health: .inSync, endpointOK: true, production: true)
+        let primary = environment("blue", health: .inSync, endpointOK: true, isPrimary: true)
+        let project = snapshot([preview, live, primary])
+        #expect(project.orderedEnvironments.map(\.name) == ["blue", "live", "preview"])
+        #expect(primary.appCheck?.latencyMs == 80)
+        #expect(preview.appCheck == nil)
+        #expect(project.markingObservationsStale().orderedEnvironments.first?.appCheck == nil)
+        for environment in project.environments {
+            let state = EnvironmentStatus.evaluate(environment, projectName: "shop", refreshFailed: true)
+            #expect(state.level == .unknown)
+            #expect(state.label == "Unknown")
+            #expect(state.issues.isEmpty)
+        }
+    }
+
+    @Test
     func blockedAccessAndUndeployedAppsAreNamedPlainly() {
         let blocked = EnvironmentSnapshot(
             name: "production",

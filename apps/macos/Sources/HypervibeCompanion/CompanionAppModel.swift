@@ -72,15 +72,6 @@ final class CompanionAppModel: ObservableObject {
         return projects.first { $0.id == selectedProjectID }
     }
 
-    var selectedSnapshot: ProjectSnapshot? {
-        selectedProject.flatMap { snapshots[$0.id] }
-    }
-
-    /// nil until Hypervibe has answered for this project.
-    var selectedConnections: [ConnectionNeed]? {
-        selectedProject.flatMap { connections[$0.id] }
-    }
-
     func actionsUsage(for project: CompanionProject) async throws -> ActionsUsage {
         try await mcpClient.actionsUsage(project: project, projectName: project.displayName)
     }
@@ -119,8 +110,7 @@ final class CompanionAppModel: ObservableObject {
         }
     }
 
-    /// Opening the menu should never show a status more than a couple of
-    /// minutes old.
+    /// Opening the menu or switching projects uses the same freshness window.
     func refreshSelectedProjectIfStale() async {
         guard didLoad, let projectID = selectedProject?.id else { return }
         await refreshProjects(olderThan: 120, only: projectID)

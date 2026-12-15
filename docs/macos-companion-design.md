@@ -308,8 +308,8 @@ window and says nothing about access to a specific deployment target.
 
 ### Provider connection management
 
-Open **Cloud Accounts** under **Access** once the dashboard loads. The
-menu header offers the same window while waiting for the first snapshot.
+The menu footer always offers **Cloud Accounts**, including before the first
+snapshot. It is also available under **Access** in **Project Details**.
 
 Connections are explicitly project-scoped because each configured project can
 use a different `HYPERVIBE_DATA_DIR` and therefore a different Hypervibe
@@ -438,17 +438,27 @@ Do not add a companion projection to `hv_plan`. If composing the existing calls 
 
 ## Refresh and action boundaries
 
-The companion refreshes every project on launch, on manual request, when the
-menu opens with a status more than two minutes old, and about every 15 minutes
-in the background. Background checks can be turned off in Settings. Each check
+The companion refreshes every project on launch and about every 15 minutes
+in the background. Opening the menu or selecting another project refreshes
+that project if its last check was more than two minutes ago. A manual refresh
+checks the chosen project immediately. Background checks can be turned off in Settings. Each check
 requests a public service's address once, which can wake an app that scales to
 zero. A cached snapshot from an earlier launch is shown as not checked, never
 as current.
 
-Status is presented in plain language from `ProjectStatus`: one headline, the
-things that need attention worst first, and for each a prompt the owner can
-copy into chat. A responding public address is reported as live without
-claiming provider settings were verified. The companion posts a notification
+The menu shows the selected project, time of last check, environment status
+and three recent events. **Web live** describes the public endpoint only.
+The arrow opens its address. The row opens **Project Details** for that
+environment, keyed to the project ID so changing projects in the menu cannot
+redirect the window. This window holds service details, prompts to copy into
+chat, deployment review, connections and optional usage reports.
+
+If the check fails, label saved environments **Unknown**, keep the date of
+the last successful check and mark activity unavailable. Open **Show details**
+for recovery steps, a retry and the underlying diagnosis. A settings validation
+error alone cannot distinguish unsupported fields from a typo.
+
+The companion posts a notification
 only when a public address stops or resumes responding between two checks, and
 asks for notification permission the first time it has one to post. A single
 failed check is enough to notify; there is no retry before alerting.
@@ -465,8 +475,9 @@ action-authority, CI-definition and exact-SHA checks remain authoritative.
 Keep destructive, data-bearing, blocked and confirmation/input-required content
 visible. Show environment-variable key names only; `billable` means possible
 charges, not a price estimate. Receipt counts describe completed work. Color
-cannot be the only signal, and information cards use an opaque white surface
-with light semantic content so contrast does not depend on menu-bar material.
+cannot be the only signal. Use an opaque light or dark menu with matching
+system surfaces for cards in separate windows. Pair state colors with a
+distinct symbol and text.
 The app does not reproduce apply precondition logic.
 
 ## Failure model

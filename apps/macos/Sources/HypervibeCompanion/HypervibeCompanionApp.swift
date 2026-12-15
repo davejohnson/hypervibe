@@ -144,6 +144,16 @@ struct HypervibeCompanionApp: App {
         }
         .defaultSize(width: 580, height: 460)
 
+        WindowGroup("Project Details", id: "project-details", for: UUID.self) { route in
+            if let id = route.wrappedValue, let project = model.projects.first(where: { $0.id == id }) {
+                ProjectDashboardView(model: model, project: project)
+                    .id(id)
+            } else {
+                ContentUnavailableView("Project unavailable", systemImage: "folder.badge.questionmark")
+            }
+        }
+        .defaultSize(width: 620, height: 640)
+
         Settings {
             CompanionSettingsView(
                 model: model,

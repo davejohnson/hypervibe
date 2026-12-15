@@ -41,8 +41,12 @@ public struct EnvironmentStatus: Equatable, Sendable {
 
     public static func evaluate(
         _ environment: EnvironmentSnapshot,
-        projectName: String
+        projectName: String,
+        refreshFailed: Bool = false
     ) -> EnvironmentStatus {
+        if refreshFailed {
+            return EnvironmentStatus(level: .unknown, label: "Unknown", issues: [])
+        }
         let name = environment.name
         let health = environment.observation?.health
         let checks = environment.publicEndpointHealth ?? []
@@ -190,16 +194,30 @@ public struct ProjectStatus: Equatable, Sendable {
         refreshError: String?,
         isInitialized: Bool
     ) -> ProjectStatus {
-        guard let snapshot else {
-            if let refreshError {
-                return ProjectStatus(
-                    level: .attention,
-                    headline: "Couldn't check this project",
-                    detail: refreshError,
-                    issues: [],
-                    liveURL: nil
-                )
+        if let refreshError {
+            let headline: String
+            let detail: String
+            if refreshError.contains("does not match the project spec schema") {
+                headline = "Can’t read project settings"
+                detail = "Check that this project uses a version of Hypervibe that supports these settings. Check the field names in spec.json for typos."
+            } else if refreshError.contains("spec.json is not valid JSON") {
+                headline = "Can’t read project settings"
+                detail = "Fix the JSON syntax in .hypervibe/spec.json, then retry the check."
+            } else if refreshError == HypervibeClientError.appOlderThanData.errorDescription {
+                headline = "Update Hypervibe"
+                detail = refreshError
+            } else {
+                headline = snapshot == nil ? "Couldn’t check this project" : "Couldn’t refresh the last known status"
+                detail = "Check the error details below, then retry the check."
             }
+            return ProjectStatus(
+                level: .attention, headline: headline, detail: detail,
+                issues: [StatusIssue(id: "refresh-failed", level: .attention, title: headline, chatPrompt: nil)],
+                liveURL: nil
+            )
+        }
+
+        guard let snapshot else {
             if !isInitialized {
                 return ProjectStatus(
                     level: .unknown,
@@ -221,19 +239,8 @@ public struct ProjectStatus: Equatable, Sendable {
         let environments = snapshot.environments.map {
             EnvironmentStatus.evaluate($0, projectName: snapshot.projectName)
         }
-        var issues = environments.flatMap(\.issues)
-        if let refreshError {
-            issues.append(
-                StatusIssue(
-                    id: "refresh-failed",
-                    level: .attention,
-                    title: "Couldn't refresh, so this is the last known status. \(refreshError)",
-                    chatPrompt: nil
-                )
-            )
-        }
         // Stable sort: worst first, otherwise environment order.
-        issues = issues.enumerated()
+        let issues = environments.flatMap(\.issues).enumerated()
             .sorted { ($0.element.level, $1.offset) > ($1.element.level, $0.offset) }
             .map(\.element)
 
@@ -281,6 +288,12 @@ public struct ProjectStatus: Equatable, Sendable {
         )
     }
 
+    public static func refreshDiagnostic(_ error: String) -> String {
+        // The CLI's fallback advice can discard shared settings.
+        guard let advice = error.range(of: " Fix the file (or ") else { return error }
+        return String(error[..<advice.lowerBound])
+    }
+
     private static func liveURL(in snapshot: ProjectSnapshot) -> URL? {
         let primary = snapshot.environments.filter(\.isPrimary)
         let candidates = snapshot.environments.count == 1
@@ -291,7 +304,21 @@ public struct ProjectStatus: Equatable, Sendable {
     }
 }
 
+public extension ProjectSnapshot {
+    var orderedEnvironments: [EnvironmentSnapshot] {
+        environments.sorted {
+            if $0.isPrimary != $1.isPrimary { return $0.isPrimary }
+            return $0.isProductionTarget && !$1.isProductionTarget
+        }
+    }
+}
+
 public extension EnvironmentSnapshot {
+    var appCheck: PublicEndpointHealth? {
+        guard observation?.health != .stale, let url = appURL else { return nil }
+        return publicEndpointHealth?.first { $0.ok && $0.url == url }
+    }
+
     /// Where this environment's app can be opened, once a public address is known.
     var appURL: URL? {
         for resource in resources where resource.kind == .service && resource.isPublic != false {

@@ -23,9 +23,13 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
-- a Health row per enabled environment, with the primary app first. Expand it
-  for service details, alerts, deployment options and copyable chat prompts.
-  Public checks can work even when the cloud cannot compare settings.
+- a compact menu with the primary app first. **Web live** means a public
+  address responded. It does not verify workers or cloud settings. Click the
+  arrow to visit the site, or the environment name to open **Project Details**
+  for services, alerts, deployment options and copyable chat prompts.
+  The window stays with that project when you switch projects in the menu.
+- failed refreshes show **Unknown** alongside the last successful check.
+  **Show details** opens troubleshooting guidance and **Retry check**.
 - how fast the app last answered and when deployments ran, a live state
   beside each service, and sections whose whole title row opens them;
 - a plain "update Hypervibe" message when the app's bundled server is older
@@ -34,7 +38,8 @@ The current v0 slice contains:
   per resource, so "3 changes waiting" is never the whole story;
 - status checks at launch and about every 15 minutes, with a notification when
   an app stops or resumes responding (both can be turned off in Settings);
-- Recent activity combines local deployments from `hv_runs` with merged pull
+- **Recent activity** shows three events in the menu and more in **Project Details**.
+  It combines local deployments from `hv_runs` with merged pull
   requests and GitHub release runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
@@ -204,8 +209,13 @@ Run it during development:
 swift run --package-path apps/macos HypervibeCompanion
 ```
 
-Development builds do not contain the server bundle. When adding a project to
-a development build, configure:
+Development builds do not contain the server bundle. Running a new menu can
+still use the executable saved for an existing project. If the menu says
+**Can’t read project settings**, open **Show details** and expand **Error
+details**. Check the configured executable and whether its version supports
+the fields in the error. A misspelled field can produce the same warning.
+
+When adding a project to a development build, configure:
 
 - the git repository, with or without `.hypervibe/spec.json`;
 - an absolute Hypervibe executable path;
