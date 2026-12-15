@@ -133,7 +133,7 @@ describe.concurrent('CI identity graphs with pinned provider binaries', () => {
     expect(workloads.resources).toHaveProperty(['google_cloud_run_v2_job_iam_member.release_command_ci_release']);
     expect(await engine.validate(gcpEngineBackend, workloads)).toEqual({ ok: true });
   }, 300_000);
-  it.each([undefined, 'oncall@example.org'])('validates the Cloud Run dashboard and service, database, cache, storage and queue alarms together (email %s)', async alarmEmail => {
+  it.each([undefined, 'oncall@example.org', ['ops@example.org', 'oncall@example.org']].map(alarmEmail => ({ alarmEmail })))('validates the Cloud Run dashboard and service, database, cache, storage and queue alarms together (email $alarmEmail)', async ({ alarmEmail }) => {
     const key = observerKey('demo-project', ci.environmentName);
     const services = Object.fromEntries((['web', 'worker', 'cron'] as const).map(workloadKind => [workloadKind, {
       region: 'us-central1', workloadKind,

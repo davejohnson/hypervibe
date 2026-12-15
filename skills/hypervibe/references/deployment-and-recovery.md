@@ -420,8 +420,11 @@ or select an address. If the owner declines, set only `alarmEmail: false`
 and preserve the current monitoring and cost settings.
 
 With permission, use `hv_spec` to set `alarms: true` and `alarmEmail` to the
-chosen address per Google Cloud environment. Set `alarmEmail: false` for
-dashboard only. Show who will receive incident opening and closing messages.
+chosen address or a list of 2–16 distinct addresses per Google Cloud environment.
+Set `alarmEmail: false` for dashboard only. Show who will receive incident
+messages. Metric alerts notify on opening and closing. Cloud Run worker pools
+also have a log alert for out-of-memory events. Repeat events can notify again
+every five minutes, up to 20 times a day per pool, with no closing email.
 Email-enabled web alerts require three or more 5xx responses per service
 in five minutes. Charts include individual failures. Job, worker and data
 alerts retain their thresholds. Never infer delivery from a quiet alarm.

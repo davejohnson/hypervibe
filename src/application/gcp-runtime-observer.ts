@@ -146,13 +146,17 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   if (monitored && (targets.length || alarmServices)) {
     // An earlier observer is switched off cleanly; the alarm read grant is added beside whatever that leaves.
     const base = withResources(previous ? disableGcpObserverConfiguration(previous, key) : prepare('', []), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
-    const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: alarmServices ? appliedServices() : {},
+    const services = alarmServices ? appliedServices() : {};
+    const pools = Object.keys(services).filter(name => services[name]?.serviceId.includes('/workerPools/'));
+    const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services,
       gcp: { projectId: gcpProject }, alarmEmail: env.alarmEmail }, key, targets);
     config = { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } };
     access = [alarmServices ? 'Set up the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. No GitHub repository is used.'
       : 'Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
-      env.alarmEmail ? `Google Cloud will email ${env.alarmEmail} when incidents open and close in ${environmentName}. HTTP alerts require at least three server errors in five minutes per service. Other alerts keep their thresholds.`
+      env.alarmEmail ? `Google Cloud will email ${Array.isArray(env.alarmEmail) ? env.alarmEmail.join(', ') : env.alarmEmail} when metric incidents open and close in ${environmentName}. HTTP alerts require at least three server errors in five minutes per service.`
         : 'Dashboard only. No incident emails will be sent.',
+      ...(pools.length ? [`Monitor out-of-memory events with a separate log alert for each worker pool (${pools.join(', ')}).`
+        + (env.alarmEmail ? ' Repeat events can send another email every five minutes, up to 20 notifications per day per pool. No closing email is sent for log alerts.' : '')] : []),
       ...readerAccess,
       ...(scope.runtimeObserver ? ['Revoke legacy workload collector access and disable its identity.'] : [])];
   } else {

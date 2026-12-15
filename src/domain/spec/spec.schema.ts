@@ -1871,6 +1871,8 @@ export const environmentWebhookSchema = z.object({
   signingSecretEnvVar: environmentVariableNameSchema.optional(),
 }).strict();
 
+const incidentRecipient = z.email().max(254).refine(value => !/[{}]/.test(value));
+
 export const environmentSpecSchema = z.preprocess((environment) => withDefaultDatabaseProvider(withoutEngineFlag(environment)), z.object({
   /** This environment serves the real app. Hypervibe sets the role during setup. */
   production: z.boolean().optional(),
@@ -1912,8 +1914,9 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   runtimeObservation: z.unknown().optional(),
   /** Native alarms and dashboard, read on demand by hv_status. */
   alarms: z.boolean().optional(),
-  /** Reviewed Google Cloud incident recipient. False records a dashboard-only choice. */
-  alarmEmail: z.union([z.literal(false), z.email().max(254).refine(value => !/[{}]/.test(value))]).optional(),
+  /** Google Cloud permits at most 16 notification channels per policy. */
+  alarmEmail: z.union([z.literal(false), incidentRecipient, z.array(incidentRecipient).min(2).max(16)
+    .refine(list => new Set(list.map(email => email.toLowerCase())).size === list.length, 'Choose distinct incident recipients.')]).optional(),
   /** Optional backup intent. Ordinary deployments never require this policy or recovery evidence. */
   backups: z.discriminatedUnion('mode', [
     z.object({ mode: z.literal('daily'),

@@ -610,6 +610,13 @@ describe('hv_spec', () => {
       expect(await save({ alarms: true, alarmEmail: 'ops@example.org' })).toMatchObject({ ok: true });
       const optedIn = await t.call('hv_spec', { project });
       expect(optedIn.data.spec.environments.live.alarmEmail).toBe('ops@example.org');
+      const team = ['ops@example.org', 'owner@example.org'];
+      for (const alarmEmail of [[], [...team, 'bad'], [...team, 'OPS@example.org'],
+        Array.from({ length: 17 }, (_, i) => `user${i}@example.org`)]) {
+        expect(await save({ alarmEmail })).toMatchObject({ ok: false });
+      }
+      expect(await save({ alarmEmail: team })).toMatchObject({ ok: true });
+      expect((await t.call('hv_spec', { project })).data.spec.environments.live.alarmEmail).toEqual(team);
       expect(optedIn.warnings ?? []).not.toContainEqual(expect.stringMatching(/incident email/i));
       expect(await save({ alarms: false })).toMatchObject({ ok: false });
       expect(await save({ alarmEmail: false })).toMatchObject({ ok: true });

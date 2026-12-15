@@ -1,0 +1,104 @@
+{
+  "files": {
+    "observer-dashboard-observer-d2ee5cb368115bab.tf.json": {
+      "resource": {
+        "google_monitoring_dashboard": {
+          "observer_d2ee5cb368115bab": {
+            "project": "hv-test-project",
+            "dashboard_json": "{\"displayName\":\"app / dev / Runtime\",\"gridLayout\":{\"columns\":\"2\",\"widgets\":[{\"title\":\"api — instances\",\"xyChart\":{\"dataSets\":[{\"plotType\":\"LINE\",\"timeSeriesQuery\":{\"timeSeriesFilter\":{\"filter\":\"metric.type = \\\"run.googleapis.com/container/instance_count\\\" AND resource.type = \\\"cloud_run_worker_pool\\\" AND resource.labels.project_id = \\\"hv-test-project\\\" AND resource.labels.location = \\\"us-central1\\\" AND resource.labels.worker_pool_name = \\\"render-1\\\"\",\"aggregation\":{\"alignmentPeriod\":\"300s\",\"perSeriesAligner\":\"ALIGN_MEAN\",\"crossSeriesReducer\":\"REDUCE_SUM\"}}}}]}}]}}",
+            "depends_on": [
+              "google_project_service.monitoring_googleapis_com"
+            ]
+          }
+        },
+        "google_monitoring_alert_policy": {
+          "observer_d2ee5cb368115bab_14c2529eb4498c5d": {
+            "project": "hv-test-project",
+            "display_name": "app / dev / api — failed health probe",
+            "enabled": true,
+            "combiner": "OR",
+            "notification_channels": [
+              "${google_monitoring_notification_channel.observer_d2ee5cb368115bab_19ab8d68338990b6.id}"
+            ],
+            "alert_strategy": [
+              {
+                "notification_prompts": [
+                  "OPENED",
+                  "CLOSED"
+                ]
+              }
+            ],
+            "conditions": [
+              {
+                "display_name": "api — failed health probe",
+                "condition_threshold": [
+                  {
+                    "filter": "metric.type = \"run.googleapis.com/container/completed_probe_count\" AND resource.type = \"cloud_run_worker_pool\" AND resource.labels.project_id = \"hv-test-project\" AND resource.labels.location = \"us-central1\" AND resource.labels.worker_pool_name = \"render-1\" AND metric.labels.is_healthy = \"false\"",
+                    "comparison": "COMPARISON_GT",
+                    "threshold_value": 0,
+                    "duration": "0s",
+                    "aggregations": [
+                      {
+                        "alignment_period": "300s",
+                        "per_series_aligner": "ALIGN_SUM",
+                        "cross_series_reducer": "REDUCE_SUM"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ],
+            "documentation": [
+              {
+                "mime_type": "text/markdown",
+                "content": "Ask Hypervibe to investigate **api** in **app / dev** around the incident time.\n\nReview the Cloud Run logs for **render-1** in **us-central1** around the incident time."
+              }
+            ],
+            "depends_on": [
+              "google_project_service.monitoring_googleapis_com"
+            ]
+          }
+        },
+        "google_monitoring_notification_channel": {
+          "observer_d2ee5cb368115bab_19ab8d68338990b6": {
+            "project": "hv-test-project",
+            "type": "email",
+            "display_name": "app / dev / Incident email",
+            "labels": {
+              "email_address": "ops@example.org"
+            },
+            "enabled": true,
+            "force_delete": false,
+            "depends_on": [
+              "google_project_service.monitoring_googleapis_com"
+            ]
+          }
+        }
+      }
+    }
+  },
+  "resources": {
+    "google_monitoring_alert_policy.observer_d2ee5cb368115bab_14c2529eb4498c5d": {
+      "kind": "service",
+      "actionId": "monitor:alert:observer_d2ee5cb368115bab_14c2529eb4498c5d",
+      "name": "api — failed health probe alert",
+      "billable": true,
+      "requiresConfirm": true,
+      "costAttributes": [
+        "conditions"
+      ]
+    },
+    "google_monitoring_dashboard.observer_d2ee5cb368115bab": {
+      "kind": "service",
+      "actionId": "monitor:dashboard:observer_d2ee5cb368115bab",
+      "name": "app / dev Cloud Monitoring dashboard",
+      "requiresConfirm": true
+    },
+    "google_monitoring_notification_channel.observer_d2ee5cb368115bab_19ab8d68338990b6": {
+      "kind": "service",
+      "actionId": "monitor:email:observer_d2ee5cb368115bab_19ab8d68338990b6",
+      "name": "app / dev incident email",
+      "requiresConfirm": true
+    }
+  }
+}

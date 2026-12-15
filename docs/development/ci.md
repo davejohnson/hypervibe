@@ -320,5 +320,11 @@ after infrastructure settles. Cloud Monitoring tracks services, jobs, dedicated
 Cloud SQL instance CPU, shared Cloud SQL tenant deadlocks, Redis memory
 utilization, Pub/Sub subscription backlog age and Cloud Storage server errors,
 and grants the deployment identity read-only `roles/monitoring.viewer` so
-`hv_status` can read alarm state. Turning off `alarms` removes the dashboard,
+`hv_status` can read alarm state. A worker pool also has a separate alert for
+the Cloud Run out-of-memory log message. Metric alerts notify on opening and
+closing. Google [log alerts](https://docs.cloud.google.com/monitoring/api/ref_v3/rpc/google.monitoring.v3#alertstrategy)
+can notify again on repeat events and never send closing emails. Set
+`alarmEmail` to one address or a list of 2–16
+distinct recipients within the [Google policy limit](https://docs.cloud.google.com/monitoring/quotas).
+Turning off `alarms` removes the dashboard,
 alert policies, monitoring viewer grant, and any legacy observer resources.
