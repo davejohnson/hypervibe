@@ -2,11 +2,16 @@ import AppKit
 import SwiftUI
 
 enum CompanionColor {
+    static let menu = adaptive(
+        light: NSColor(srgbRed: 0.973, green: 0.980, blue: 0.978, alpha: 1),
+        dark: NSColor(srgbRed: 0.051, green: 0.071, blue: 0.082, alpha: 1)
+    )
+
     /// Semantic foreground colors chosen to remain legible on the companion's
     /// surfaces while retaining clear light/dark mode meaning.
     static let success = adaptive(
         light: NSColor(srgbRed: 0.086, green: 0.396, blue: 0.204, alpha: 1),
-        dark: NSColor(srgbRed: 0.525, green: 0.937, blue: 0.675, alpha: 1)
+        dark: NSColor(srgbRed: 0.46, green: 0.85, blue: 0.54, alpha: 1)
     )
 
     static let warning = adaptive(
@@ -30,16 +35,12 @@ private struct CompanionCardSurface: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            // Cards deliberately use a fixed white background. Give all
-            // inherited semantic labels and controls the matching appearance
-            // so system dark mode cannot produce white-on-white content.
-            .environment(\.colorScheme, .light)
             .background {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(Color.white)
+                    .fill(Color(nsColor: .controlBackgroundColor))
                     .overlay {
                         RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .stroke(Color.black.opacity(0.1), lineWidth: 1)
+                            .stroke(Color(nsColor: .separatorColor), lineWidth: 0.5)
                     }
             }
     }

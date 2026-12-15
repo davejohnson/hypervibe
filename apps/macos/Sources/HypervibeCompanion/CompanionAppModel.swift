@@ -72,15 +72,6 @@ final class CompanionAppModel: ObservableObject {
         return projects.first { $0.id == selectedProjectID }
     }
 
-    var selectedSnapshot: ProjectSnapshot? {
-        selectedProject.flatMap { snapshots[$0.id] }
-    }
-
-    /// nil until Hypervibe has answered for this project.
-    var selectedConnections: [ConnectionNeed]? {
-        selectedProject.flatMap { connections[$0.id] }
-    }
-
     func actionsUsage(for project: CompanionProject) async throws -> ActionsUsage {
         try await mcpClient.actionsUsage(project: project, projectName: project.displayName)
     }
