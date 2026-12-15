@@ -7,6 +7,7 @@
 
 import { HYPERVIBE_VERSION } from '../version.js';
 import { NotSupportedError } from '../domain/errors/not-supported.error.js';
+import { isCredentialForm } from '../domain/services/connection-roles.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 
 export type ErrorCode =
@@ -246,22 +247,42 @@ function hasConnectionSetup(data: Record<string, unknown>): boolean {
   return isRecord(setup) || (Array.isArray(setup) && setup.some(isRecord));
 }
 
-const CONNECTION_SETUP_AGENT_MESSAGE = 'Stop before any dependent operation. Show the user the exact clickable setup links and required permissions from connectionSetup, recommend its recommendedSetupUrl, and offer to open that page in their browser. Preserve the complete query string, including the name and description; Hypervibe has prepared the supported known fields. Never replace a pre-filled form link with a dashboard URL or a click-by-click navigation checklist, and do not invent or rewrite query parameters. Explain only the remaining manual fields, review, or consent from the guidance; never put secrets in URLs. Then explain where to save the credential and show the complete credentialExample with /absolute/path replaced by the real local path. Never summarize this as a vague "Hypervibe credential flow" or ask the user to paste a token into chat.';
+export const CREDENTIAL_HANDOFF = 'Never use browser automation to open, inspect, fill or submit credential or secret forms. Only the person may create, view or enter a key. Keep secrets out of chat and URLs.';
 
-const SIGN_IN_SETUP_AGENT_MESSAGE = 'Stop before any dependent operation. This connection is a browser sign-in: there is no page to prepare and nothing for the user to create, save or paste. Run the credentialExample command from connectionSetup yourself now. It opens the sign-in and returns what to show the user (for GitHub, a short code and link); after they approve, run the same command again to finish, then retry the blocked step. If connectionSetup also lists a key to create (roles), handle it after the sign-in using its link and command. Never ask the user to paste a token into chat, and do not bypass Hypervibe with provider tools.';
+const FORM_LINK_INSTRUCTION = `For each required form, lead with the exact clickable setup links from recommendedSetupUrl. Preserve the complete query string, including the name and description. Mention only permissions and choices left to the person. If a link is missing, get scoped hv_connections action="describe" guidance or report the gap. Never guess a link. ${CREDENTIAL_HANDOFF}`;
 
-/** A sign-in has a command to run and no recommended page; a form has a page to open and a credential to save. */
-function isSignInSetup(setup: Record<string, unknown>): boolean {
-  return typeof setup.credentialExample === 'string' && setup.credentialExample.includes('action="connect"')
-    && typeof setup.recommendedSetupUrl !== 'string';
-}
+const CONNECTION_SETUP_AGENT_MESSAGE = `Stop before dependent work. Use connectionSetup. ${FORM_LINK_INSTRUCTION} Run the complete credentialExample for action="connect". For sign-in, just share the returned link and code. For a file reference, show the command with the real local path. Never summarize this as a vague "Hypervibe credential flow".`;
 
 function connectionSetupAgentMessage(data: Record<string, unknown>): string {
   const setups = (Array.isArray(data.connectionSetup) ? data.connectionSetup : [data.connectionSetup]).filter(isRecord);
-  const signIns = setups.filter(isSignInSetup);
-  if (setups.length > 0 && signIns.length === setups.length) return SIGN_IN_SETUP_AGENT_MESSAGE;
-  if (signIns.length === 0) return CONNECTION_SETUP_AGENT_MESSAGE;
-  return `${CONNECTION_SETUP_AGENT_MESSAGE} Where a connectionSetup entry's credentialExample is a sign-in (action="connect") with no recommendedSetupUrl, there is nothing to open or save for it: run that command yourself and show the user what it returns.`;
+  if (setups.some(setup => isCredentialForm(setup.setupMethod))) return CONNECTION_SETUP_AGENT_MESSAGE;
+  if (setups.some(setup => setup.setupMethod === 'sign-in')) {
+    return `Start the browser sign-in using credentialExample. Share the returned link and any code. Let the person sign in and approve, then repeat the command to finish. Only if a separate key role is listed, share its exact creationUrl afterwards. Use existing access or bootstrap for other entries. ${CREDENTIAL_HANDOFF}`;
+  }
+  return `Use the existing access or supported bootstrap in connectionSetup first. Ask only for the missing access or private reference. ${CREDENTIAL_HANDOFF}`;
+}
+
+/** A provider URL and a private page can both be present. The person must know which takes the key. */
+function credentialRequest(data: Record<string, unknown>): string | undefined {
+  if (data.status === 'needs_secrets' || (data.status === 'waiting' && Array.isArray(data.keySetup))) {
+    const page = data.url ? 'Share data.url for private entry.' : 'Follow the returned instructions. There is no active entry page.';
+    const form = isNonEmptyArrayField(data, 'keySetup') ? ' If a new key is needed, share its exact clickable keySetup[].recommendedSetupUrl.' : '';
+    return `${page}${form} Never guess an issuer or link. ${CREDENTIAL_HANDOFF}`;
+  }
+  if (isRecord(data.connectionSetup) && isCredentialForm(data.connectionSetup.setupMethod)) {
+    if (data.status === 'waiting' || data.status === 'needs_connection') {
+      return `Use connectionSetup for the provider form. ${FORM_LINK_INSTRUCTION} Share data.url separately for private entry when present. Otherwise follow the returned instructions to reopen the page. Wait for the person to finish.`;
+    }
+    return FORM_LINK_INSTRUCTION;
+  }
+  const review = isNonEmptyArrayField(data, 'workflowAccess')
+    ? 'Check for existing organization or environment access first. If both repositories are private, share the exact clickable workflowAccess[].recommendedSetupUrl for owner review when present. If the target is private and review is unavailable, ask how the job gets access. Never infer a personal token requirement from a missing secret.'
+    : '';
+  if (Array.isArray(data.diagnostics) && data.diagnostics.some(entry =>
+    isRecord(entry) && isRecord(entry.connectionSetup) && isCredentialForm(entry.connectionSetup.setupMethod))) {
+    return `${review} Use diagnostics[].connectionSetup for the separate provider credential. ${FORM_LINK_INSTRUCTION}`.trim();
+  }
+  return review ? `${review} ${CREDENTIAL_HANDOFF}` : undefined;
 }
 
 function successAgentInstruction(data: unknown): CommandEnvelope['agentInstruction'] | undefined {
@@ -284,7 +305,15 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
       message: 'Part of this did not complete, and retrying or taking a different path needs the user to agree. Read the receipts, weigh them against what the user asked for, and tell them in two or three plain sentences what is now live, what did not happen and what you recommend, then offer to do it. Leave out resource names and internals they do not need to act on.',
     };
   }
-  return undefined;
+  if ((data.status === 'pending' || data.status === 'approval_required') && typeof data.verificationUrl === 'string') {
+    const code = typeof data.comparisonCode === 'string' ? ' and comparisonCode' : typeof data.userCode === 'string' ? ' and userCode' : '';
+    return {
+      action: 'ask_user',
+      message: `Share the exact clickable verificationUrl${code}. Ask the owner to check the scope and any code before approving. Never open or operate the page for them. Wait for approval. It covers only this step.`,
+    };
+  }
+  const request = credentialRequest(data);
+  return request ? { action: 'ask_user', message: request } : undefined;
 }
 
 function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvelope['agentInstruction'] {
@@ -297,13 +326,13 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   if (code === 'CONFIRM_REQUIRED') {
     return {
       action: 'ask_user',
-      message: 'Stop here. Report the confirmation requirement and ask the user before rerunning with confirm=true or confirmActions.',
+      message: 'Stop here. Explain the exact action and ask for the required approval. Follow the returned confirmation steps. Never assume a flag can replace an owner review.',
     };
   }
   if (code === 'MISSING_CONNECTION') {
     return {
       action: 'ask_user',
-      message: CONNECTION_SETUP_AGENT_MESSAGE,
+      message: `Stop dependent work. Explain what access is missing. Follow the returned recovery instructions. Do not assume a new key is needed. ${CREDENTIAL_HANDOFF}`,
     };
   }
   return {
@@ -703,6 +732,18 @@ function formatArray(key: string, values: unknown[]): string[] {
   if (values.length === 0) return [`${titleForKey(key)}: none`];
   if (key === 'logs') return formatLogs(values);
   const lines = [`${titleForKey(key)}: ${values.length}`];
+  // Text-only clients need the same usable links as structuredContent. Table cells clip URLs.
+  if (key === 'keySetup' || key === 'workflowAccess') {
+    for (const entry of values.filter(isRecord)) {
+      const label = key === 'keySetup' ? entry.key : `${entry.workflow} → ${entry.target} (${entry.secretName})`;
+      lines.push(`  - ${label}${entry.recommendedSetupUrl ? `: ${entry.recommendedSetupUrl}` : ''}`);
+    }
+    return lines;
+  }
+  if (key === 'diagnostics') {
+    const setups = values.filter(isRecord).map(entry => entry.connectionSetup).filter(isRecord);
+    if (setups.length) lines.push(...formatConnectionSetup(setups));
+  }
   const preserveAsRows = ['actions', 'drift', 'unmanaged', 'blocked', 'actionScopedBlocked', 'storage', 'receipts', 'required', 'missing'];
   if (!preserveAsRows.includes(key)) {
     const table = formatRecordTable(key, values);
@@ -840,6 +881,8 @@ function formatRecordLines(record: Record<string, unknown>): string[] {
       lines.push(...formatConnections(value));
     } else if (key === 'connectionSetup') {
       lines.push(...formatConnectionSetup(value));
+    } else if (key === 'suggestedCall' && isRecord(value)) {
+      lines.push(`Suggested Call: ${JSON.stringify(value)}`);
     } else if (key === 'observed' && isRecord(value)) {
       lines.push(`${titleForKey(key)}: ${summarizeValue(value)}`);
       const simpleEntries = Object.entries(value)

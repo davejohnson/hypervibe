@@ -29,8 +29,8 @@ import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, wrapCommandHandler, HvError } from '../application/results.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
-import { getProjectScopeHints } from '../domain/services/project-scope.js';
+import { connectionFailureOptions, connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { projectConnectionContext } from '../domain/services/project-scope.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
@@ -71,11 +71,8 @@ async function readProviderLogs<T>(
     return await read();
   } catch (error) {
     if (error instanceof ProviderLogsConnectionError) {
-      const scopeHints = getProjectScopeHints(project);
-      const scope = scopeHints.find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
-      throw new HvError('MISSING_CONNECTION', error.message, {
-        ...connectionSetupOptions(provider, { project: project.name, scope }),
-      });
+      throw new HvError('MISSING_CONNECTION', error.message,
+        connectionFailureOptions(error, provider, projectConnectionContext(project)));
     }
     if (error instanceof ProviderLogsReadError) {
       throw new HvError('PROVIDER_ERROR', error.message, {
@@ -170,16 +167,9 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           ...retainedStripeSettings(bindings),
         });
         if (!result.success) {
-          throw new HvError(result.code, result.error, {
-            ...(result.code === 'MISSING_CONNECTION'
-              ? {
-                ...connectionSetupOptions('stripe', {
-                  project: project.name,
-                  scope: stripeEnvironment,
-                }),
-              }
-              : {}),
-          });
+          throw new HvError(result.code, result.error, result.code === 'MISSING_CONNECTION'
+            ? connectionFailureOptions(result, 'stripe', { project: project.name, scope: stripeEnvironment })
+            : undefined);
         }
         return commandSuccess(
           {

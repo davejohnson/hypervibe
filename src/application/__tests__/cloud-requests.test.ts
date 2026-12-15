@@ -9,6 +9,7 @@ import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repos
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
+import { formatCommandResult } from '../presentation.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { runCli } from '../../interfaces/cli/run.js';
 import { registerCommandRegistry } from '../../interfaces/mcp/adapter.js';
@@ -242,6 +243,7 @@ describe('declarative credential collection', () => {
   });
   it.each([400, 401, 403, 409])('can reauthorize after definite HTTP %s pairing rejection without erasing invitation recovery', async status => {
     storeGrant({ status: 'pending', deviceCode: 'B'.repeat(43), userCode: '2345-6789', verificationUrl: `${baseUrl}/pair?code=2345-6789`,
+      sourceBranch: 'integration/security',
       review: { fingerprint: 'retained', message: 'Previously reviewed invitation', pendingWrite: true, action: 'create' },
     });
     const { run, transport } = setup();
@@ -250,6 +252,10 @@ describe('declarative credential collection', () => {
       : Response.json({ purpose: 'credential-requests', environment: 'staging', deviceCode: 'C'.repeat(43), userCode: '3456-789A', repository: 'studio/app', expiresAt: new Date(Date.now() + 600000).toISOString(), intervalSeconds: 2, verificationUrl: `${baseUrl}/pair?code=3456-789A` }));
     const rejected = await run({ action: 'resume' });
     expect(rejected).toMatchObject({ ok: false, error: { code: 'MISSING_CONNECTION' } });
+    expect(rejected.agentInstruction?.message).not.toMatch(/credentialExample|recommendedSetupUrl/);
+    const call = { command: 'hv_cloud_requests', input: { action: 'authorize', env: 'staging', baseUrl, sourceBranch: 'integration/security' } };
+    expect(rejected.error?.details).toMatchObject({ suggestedCall: call });
+    expect(formatCommandResult('hv_cloud_requests', rejected)).toContain(JSON.stringify(call));
     expect(JSON.stringify(rejected)).not.toContain(token);
     expect(savedReview()).toMatchObject({ pendingWrite: true });
     expect(await run({ action: 'resume' })).toMatchObject({ ok: true, data: { status: 'approval_required' } });
@@ -493,6 +499,7 @@ describe('declarative credential collection', () => {
     transport.mockImplementation(async () => new Response(`private ${token}`, { status }));
     const result = await run({ confirm: true });
     expect(result.ok).toBe(false); expect(JSON.stringify(result)).not.toContain(token); expect(writes()).toHaveLength(0);
+    if (status === 401 || status === 403) expect(result.agentInstruction?.message).toContain('action="authorize"');
   });
   it('fails closed on other-environment responses and dirty or unrelated checkouts', async () => {
     storeGrant(); const { run, writes } = setup({ requests: [request({ environmentId: '77777777-7777-4777-8777-777777777777' })] });

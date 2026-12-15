@@ -189,7 +189,7 @@ describe('one-time project secret import', () => {
       ).toBe(0);
       expect(JSON.parse(stdout)).toMatchObject({
         ok: true,
-        agentInstruction: { action: 'ask_user' },
+        agentInstruction: { action: 'ask_user', message: expect.stringContaining('comparisonCode') },
       });
       stdout = '';
       expect(

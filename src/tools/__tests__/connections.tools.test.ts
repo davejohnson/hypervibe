@@ -1,13 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
+import { connectToolClient } from './tool-client.js';
+import { expectActionableConnectionSetup } from './tool-result.js';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, existsSync } from 'fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'os';
 import path from 'path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -87,19 +86,7 @@ afterEach(() => {
 async function makeClient() {
   const server = new McpServer({ name: 'connections-tools-test', version: '0.0.0' });
   registerConnectionsTools(createMcpCommandRegistrar(server), createToolContext());
-  const client = new Client({ name: 'connections-tools-test', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return {
-    async call(name: string, args: Record<string, unknown>) {
-      const result = await client.callTool({ name, arguments: args });
-      return parseToolEnvelope(result) as Record<string, any>;
-    },
-    async close() {
-      await client.close();
-      await server.close();
-    },
-  };
+  return connectToolClient(server, 'connections-tools-test');
 }
 
 describe('hv_connections', () => {
@@ -360,7 +347,9 @@ describe('hv_connections', () => {
       } }));
     const t = await makeClient();
     const input = { provider: 'github', action: 'describe', role: 'packageReadToken', project: project.name, environment: 'staging' };
-    const setup = (await t.call('hv_connections', input)).data.connectionSetup;
+    const described = await t.call('hv_connections', input);
+    expect(described.agentInstruction?.message).toContain('Never use browser automation');
+    const setup = described.data.connectionSetup;
     expect(setup.roles).toHaveLength(1);
     expect(setup.tokenType).not.toMatch(/repo|workflow/i);
     expect(setup.requiredPermissions).toEqual(['read:packages']);
@@ -1578,7 +1567,7 @@ describe('hv_connections', () => {
       scope: 'hlspropertycare.com',
     });
     expect(result.agentInstruction.message).toContain('exact clickable setup link');
-    expect(result.agentInstruction.message).toContain('offer to open');
+    expect(result.agentInstruction.message).toContain('Never use browser automation');
     expect(result.agentInstruction.message).toContain('complete credentialExample');
     await t.close();
   });

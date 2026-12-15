@@ -1,5 +1,11 @@
 import type { Project } from '../entities/project.entity.js';
 
+/** Use the repository shorthand or project name in setup commands. */
+export function projectConnectionContext(project: Project, hints = getProjectScopeHints(project)) {
+  const scope = hints.find(hint => !hint.includes('://') && !hint.includes('github.com/'));
+  return { project: project.name, scope };
+}
+
 /**
  * Build ordered scope hints from a project's git remote and its name.
  * Most-specific first, so connection lookup can try exact then fallback.

@@ -3,33 +3,27 @@ import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { StripeAdapter, stripeApiKeyMode } from '../../adapters/providers/stripe/stripe.adapter.js';
 import type { StripeCredentials, StripeMode } from '../../adapters/providers/stripe/stripe.adapter.js';
 import type { Connection } from '../entities/connection.entity.js';
-import { formatConnectionGuidance } from './connection-guidance.js';
+import { connectionVerificationMessage, formatConnectionGuidance } from './connection-guidance.js';
 
 const connectionRepo = new ConnectionRepository();
-
-function stripeConnection(environment?: string, verifiedOnly = false): Connection | null {
-  if (!environment) {
-    const global = connectionRepo.findByProvider('stripe');
-    return !verifiedOnly || global?.status === 'verified' ? global : null;
-  }
-  return verifiedOnly
-    ? connectionRepo.findBestVerifiedMatch('stripe', environment)
-    : connectionRepo.findBestMatch('stripe', environment);
-}
 
 export function getStripeAdapter(
   environment?: string,
   options: { verifiedOnly?: boolean; mode?: StripeMode; boundMode?: StripeMode; boundScope?: string } = {}
-): { adapter: StripeAdapter; credentials: StripeCredentials; connection: Connection; mode: StripeMode } | { error: string } {
+): { adapter: StripeAdapter; credentials: StripeCredentials; connection: Connection; mode: StripeMode } | { error: string; connectionMissing?: true } {
   if (options.boundScope && options.boundScope !== environment) {
     return { error: `Existing Stripe resources are bound to "${options.boundScope}". Restore that payment connection scope before planning changes to those resources.` };
   }
-  const connection = stripeConnection(environment, options.verifiedOnly === true);
+  const connection = options.verifiedOnly
+    ? connectionRepo.findPreferredMatch('stripe', environment)
+    : connectionRepo.findBestMatch('stripe', environment);
   if (!connection) {
     return {
+      connectionMissing: true,
       error: `No ${options.verifiedOnly ? 'verified ' : ''}Stripe connection found${environment ? ` for environment scope "${environment}"` : ''}. ${formatConnectionGuidance('stripe', { scope: environment })}`,
     };
   }
+  if (options.verifiedOnly && connection.status !== 'verified') return { error: connectionVerificationMessage(connection) };
 
   const secretStore = getSecretStore();
   const credentials = secretStore.decryptObject<StripeCredentials>(connection.credentialsEncrypted);
@@ -72,6 +66,7 @@ export type StripeWebhookStatusRead =
   | {
     success: false;
     code: 'MISSING_CONNECTION' | 'VALIDATION' | 'PROVIDER_ERROR';
+    connectionMissing?: true;
     error: string;
   };
 
@@ -83,7 +78,7 @@ export async function fetchStripeWebhookStatuses(
 ): Promise<StripeWebhookStatusRead> {
   const stripe = getStripeAdapter(environment, { ...settings, verifiedOnly: true });
   if ('error' in stripe) {
-    return { success: false, code: 'MISSING_CONNECTION', error: stripe.error };
+    return { success: false, code: 'MISSING_CONNECTION', ...stripe };
   }
   if (requestedMode && requestedMode !== stripe.mode) {
     return {

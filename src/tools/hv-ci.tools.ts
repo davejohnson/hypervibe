@@ -1,4 +1,5 @@
 import { ciProgress } from '../application/ci-progress.js';
+import { imagePullKeySetup, requireVerifiedConnection } from '../application/spec-connections.js';
 import { checkedProductionSource } from '../application/production-checkout.js';
 import { projectActivity } from '../application/project-activity.js';
 import { productionSource } from '../lib/production-source.js';
@@ -13,9 +14,7 @@ import {
   checkManagedCiAppliedContractBeforeTrigger,
   type ManagedCiAppliedContractMismatch,
 } from '../domain/services/ci-deploy.service.js';
-import {
-  connectionSetupOptions,
-} from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CiWorkflowDiagnostic } from '../domain/ports/ci-deploy.port.js';
 import type { CommandContext } from '../application/context.js';
@@ -26,9 +25,8 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
-import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
-import type { CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
+import type { CiDefinitionDiagnostics, CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 
 type ConnectedGitHubAdapter = Extract<
@@ -79,21 +77,13 @@ async function canonicalCiContextOrNull(
   if (!devOpsProviderRegistry.compatible(spec.devops.code.provider, spec.devops.ci.provider)) {
     throw new HvError('UNSUPPORTED', `${spec.devops.ci.provider} is not compatible with ${spec.devops.code.provider}.`);
   }
-  const codeConnection = ctx.repos.connections.findBestVerifiedMatch(
-    codeRegistration.connectionProvider,
-    spec.devops.code.scope
-  );
-  if (!codeConnection) {
-    throw new HvError('MISSING_CONNECTION', `No verified ${codeRegistration.connectionProvider} connection found.`, {
-      ...connectionSetupOptions(codeRegistration.connectionProvider, {
-        project: project.name,
-        scope: spec.devops.code.scope,
-      }),
-    });
+  const { scope } = spec.devops.code;
+  function credentialsFor(provider: string) {
+    const connection = requireVerifiedConnection(ctx, provider, project.name, scope);
+    return [ctx.secretStore.decryptObject(connection.credentialsEncrypted), ctx.repos.connections.onCredentialRejected(connection)] as const;
   }
-  const codeCredentials = getSecretStore().decryptObject<unknown>(codeConnection.credentialsEncrypted);
-  const code = codeRegistration.create(codeCredentials, ctx.repos.connections.onCredentialRejected(codeConnection));
-  const observed = await code.observeRepository(spec.devops.code.scope);
+  const code = codeRegistration.create(...credentialsFor(codeRegistration.connectionProvider));
+  const observed = await code.observeRepository(scope);
   if (observed.state !== 'present') {
     throw new HvError('PROVIDER_ERROR', observed.state === 'absent'
       ? `Repository ${spec.devops.code.scope} was not found.`
@@ -106,22 +96,9 @@ async function canonicalCiContextOrNull(
   if (!selectedRemote || !cloneIdentities.includes(selectedRemote)) {
     throw new HvError('VALIDATION', 'The selected project remote does not match the provider-observed repository identity.');
   }
-  const ciConnection = ctx.repos.connections.findBestVerifiedMatch(
-    ciRegistration.connectionProvider,
-    spec.devops.code.scope
-  );
-  if (!ciConnection) {
-    throw new HvError('MISSING_CONNECTION', `No verified ${ciRegistration.connectionProvider} connection found.`, {
-      ...connectionSetupOptions(ciRegistration.connectionProvider, {
-        project: project.name,
-        scope: spec.devops.code.scope,
-      }),
-    });
-  }
-  const ciCredentials = getSecretStore().decryptObject<unknown>(ciConnection.credentialsEncrypted);
   return {
     repository: observed.value,
-    ci: ciRegistration.create(ciCredentials, ctx.repos.connections.onCredentialRejected(ciConnection)),
+    ci: ciRegistration.create(...credentialsFor(ciRegistration.connectionProvider)),
     ciProvider: spec.devops.ci.provider,
   };
 }
@@ -164,9 +141,7 @@ function resolveRepoOrThrow(project: Project, repoOverride: string | undefined) 
 function githubAdapterOrThrow({ project, owner, repo }: RepoRef): ConnectedGitHubAdapter {
   const result = getGitHubAdapter(`${owner}/${repo}`);
   if ('error' in result) {
-    throw new HvError('MISSING_CONNECTION', result.error, {
-      ...connectionSetupOptions('github', { project, scope: `${owner}/${repo}` }),
-    });
+    throw new HvError('MISSING_CONNECTION', result.error, connectionFailureOptions(result, 'github', { project, scope: `${owner}/${repo}` }));
   }
   return result.adapter;
 }
@@ -273,13 +248,19 @@ function diagnoseGenericWorkflowLog(text: string): CiWorkflowDiagnostic[] {
   return diagnostics;
 }
 
-function diagnoseWorkflowLog(text: string): CiWorkflowDiagnostic[] {
+function diagnoseWorkflowLog(text: string, project: string, spec: ProjectSpec | null, repository: string): CiWorkflowDiagnostic[] {
+  const imageKeySetup = () => imagePullKeySetup(spec, project, repository);
   return [
     ...diagnoseGenericWorkflowLog(text),
     ...providerRegistry
       .all()
-      .flatMap((provider) => provider.metadata.orchestration?.ci?.diagnoseWorkflowLog?.(text) ?? []),
+      .flatMap((provider) => provider.metadata.orchestration?.ci?.diagnoseWorkflowLog?.(text, imageKeySetup) ?? []),
   ];
+}
+
+function ciStatusResult(data: Record<string, unknown>, { warnings, workflowAccess }: CiDefinitionDiagnostics) {
+  if (workflowAccess.length) data.workflowAccess = workflowAccess;
+  return commandSuccess(data, { warnings });
 }
 
 function ciStatusOptionWarnings(
@@ -363,6 +344,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
       const spec = new SpecStore().inspect(project);
       const canonical = await canonicalCiContextOrNull(ctx, project, spec, repoOverride);
+      const workflowAccess: CiDefinitionDiagnostics['workflowAccess'] = [];
       if (include?.includes('activity') && repoOverride && !canonical && repoOverride !== parseGitHubRepoFromRemote(project.gitRemoteUrl)) {
         throw new HvError('VALIDATION', 'Activity is only available for the project repository.');
       }
@@ -395,7 +377,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
                 data[section] = listed;
                 continue;
               }
-              data[section] = await canonical.ci.listDefinitions(canonical.repository, warnings);
+              data[section] = await canonical.ci.listDefinitions(canonical.repository, { warnings, workflowAccess });
             } else if (section === 'runs') {
               const selected = definition ?? workflow;
               if (!selected) throw new HvError('VALIDATION', 'definition is required when include contains "runs".');
@@ -427,7 +409,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
               data.logs = entries;
               const diagnostics = entries.flatMap((entry) => (
                 'text' in entry && typeof entry.text === 'string'
-                  ? diagnoseWorkflowLog(entry.text).map((diagnostic) => ({ ...diagnostic, jobId: entry.jobId, jobName: entry.name }))
+                  ? diagnoseWorkflowLog(entry.text, project.name, spec, canonical.repository.canonicalScope).map((diagnostic) => ({ ...diagnostic, jobId: entry.jobId, jobName: entry.name }))
                   : []
               ));
               if (diagnostics.length > 0) data.diagnostics = diagnostics;
@@ -436,9 +418,8 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             } else if (section === 'activity') {
               if (canonical.ciProvider !== 'github') throw new HvError('UNSUPPORTED', 'Activity requires GitHub Actions.');
               const { path } = canonical.repository;
-              const result = getGitHubAdapter(path);
-              if ('error' in result) throw new HvError('MISSING_CONNECTION', result.error);
-              data.activity = await projectActivity(result.adapter, path, spec);
+              const adapter = githubAdapterOrThrow(resolveRepoOrThrow(project, path));
+              data.activity = await projectActivity(adapter, path, spec);
             } else if (section === 'usage') {
               data.usage = canonical.ciProvider === 'github' ? await actionsUsage(canonical.repository.path)
                 : { state: 'unknown', reason: 'Usage is reported for GitHub Actions only.' };
@@ -457,7 +438,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             catch { warnings.push('Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.'); }
           }
         }
-        return commandSuccess(data, { warnings });
+        return ciStatusResult(data, { warnings, workflowAccess });
       }
       const repoRef = resolveRepoOrThrow(project, repoOverride);
       const { owner, repo } = repoRef;
@@ -488,7 +469,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
                 data[section] = listed;
                 break;
               }
-              data[section] = await adapter.listWorkflowSummaries(owner, repo, warnings);
+              data[section] = await adapter.listWorkflowSummaries(owner, repo, { warnings, workflowAccess });
               break;
             }
             case 'runs': {
@@ -570,7 +551,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
                 if (!('text' in entry) || typeof entry.text !== 'string') {
                   return [];
                 }
-                return diagnoseWorkflowLog(entry.text).map((diagnostic) => ({
+                return diagnoseWorkflowLog(entry.text, project.name, spec, `${owner}/${repo}`).map((diagnostic) => ({
                   ...diagnostic,
                   jobId: entry.jobId,
                   jobName: entry.name,
@@ -631,7 +612,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         catch { data.credentialActivation = { state: 'unknown', nextAction: 'Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.' }; }
       }
 
-      return commandSuccess(data, { warnings });
+      return ciStatusResult(data, { warnings, workflowAccess });
     })
   );
 

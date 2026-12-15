@@ -22,12 +22,7 @@ export function registerHvCloudSecretsTools(commands: CommandRegistrar, ctx: Com
         result,
         result.status === 'approval_required'
           ? {
-              agentInstruction: {
-                action: 'ask_user',
-                message:
-                  'Offer to open verificationUrl. Wait for the owner to approve the matching comparison code before receiving; do not request secret values in chat.',
-              },
-              hint: 'After browser approval, use action="receive" with confirm=true to import once.',
+              hint: 'After the owner approves this one-time import, use action="receive" with confirm=true. This erases the server copy. Never ask for values in chat.',
             }
           : {
               hint: 'Map the returned secretRefs entries (key and ref) into a fresh hv_plan secretRefs object. Review that plan before applying; this import did not deploy anything.',

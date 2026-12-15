@@ -358,7 +358,6 @@ secretManagerRegistry.register({
     name: 'stripe-projects',
     displayName: 'Stripe Projects',
     credentialsSchema: StripeProjectsCredentialsSchema,
-    setupHelpUrl: 'https://projects.dev/',
     credentials: {
       supportsNativeCliAuth: true,
     },

@@ -2,6 +2,9 @@
 
 Read before changing credential setup, local authentication, identity grants, runtime wiring, secret persistence, or result redaction.
 
+For changes to a tool, provider, error or agent instruction, follow the
+[agent handoff contract](../connection-form-links.md#agent-handoff-contract).
+
 These are normative maintainer rules, complementary to `ARCHITECTURE.md`,
 which remains the infrastructure model's source of truth. Load only the sections
 relevant to the task. Paths in code spans are relative to the repository root.

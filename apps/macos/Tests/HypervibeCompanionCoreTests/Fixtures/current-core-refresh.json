@@ -275,6 +275,7 @@
             ],
             "defaultScalarKey": "apiToken",
             "setupHelpUrl": "https://railway.com/account/tokens",
+            "setupMethod": "manual",
             "tokenType": "Railway Account API token (create with \"No workspace\" selected)",
             "requiredPermissions": [
               "Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace."
@@ -315,6 +316,7 @@
               }
             ],
             "setupHelpUrl": "https://console.cloud.google.com/iam-admin/serviceaccounts",
+            "setupMethod": "bootstrap",
             "tokenType": "Google Cloud service account JSON key",
             "requiredPermissions": [
               "Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs.",
@@ -418,6 +420,7 @@
                 "url": "https://login.microsoftonline.com/"
               }
             ],
+            "setupMethod": "sign-in",
             "tokenType": "One browser sign-in to Azure (an Owner of the subscription); Hypervibe then creates and stores its own limited deploy access",
             "requiredPermissions": [
               "One-time setup, approved on Hypervibe's page right after sign-in: registers the Azure services the app uses, creates resource group hv-<project> with the project Key Vault, and app hypervibe-deploy-<project> with GitHub sign-in for keyless CI and a client secret for this computer.",
@@ -485,6 +488,7 @@
                 "url": "https://signin.aws.amazon.com/"
               }
             ],
+            "setupMethod": "sign-in",
             "tokenType": "One browser sign-in to AWS (any administrator, including the root user); Hypervibe then creates and stores its own limited deploy access",
             "requiredPermissions": [
               "One-time setup, approved on Hypervibe's page right after sign-in: a hypervibe-deploy policy and hypervibe-deploy-<project> role, a hypervibe-app-boundary policy capping every app role, GitHub OIDC for keyless CI, and a hypervibe-local user that can only assume deploy roles.",
@@ -504,6 +508,7 @@
               "cloud": "github",
               "connectionAction": "connect"
             },
+            "setupMethod": "sign-in",
             "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
             "requiredPermissions": [
               "On GitHub's page, choose the repositories Hypervibe may use. Hypervibe manages those repositories' workflows, settings and secrets."
@@ -641,8 +646,7 @@
                 "description": "Native Railway project ID allowed to use this SSH identity."
               }
             ],
-            "defaultScalarKey": "apiToken",
-            "setupHelpUrl": "https://railway.com/account/tokens"
+            "defaultScalarKey": "apiToken"
           }
         ],
         "security": [
@@ -659,6 +663,7 @@
               }
             },
             "setupHelpUrl": "https://docs.cloud.google.com/recaptcha/docs/access-control",
+            "setupMethod": "native",
             "tokenType": "Google Application Default Credentials or a private reference to a service account in the selected Google project",
             "requiredPermissions": [
               "Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).",
@@ -749,6 +754,7 @@
                 "url": "https://learn.microsoft.com/en-us/azure/postgresql/security/security-firewall-rules"
               }
             ],
+            "setupMethod": "manual",
             "tokenType": "Microsoft Entra application service principal (tenantId, clientId, and clientSecret) for one Azure subscription",
             "requiredPermissions": [
               "At the exact resource-group scope, grant Microsoft.Resources/subscriptions/resourceGroups/read.",
@@ -800,6 +806,7 @@
               }
             ],
             "setupHelpUrl": "https://console.cloud.google.com/iam-admin/serviceaccounts",
+            "setupMethod": "manual",
             "tokenType": "Google Cloud service account JSON key",
             "requiredPermissions": [
               "Grant roles/cloudsql.viewer to the connected service account so connection verification can list and inspect Cloud SQL instances.",
@@ -872,6 +879,7 @@
               }
             ],
             "setupHelpUrl": "https://console.aws.amazon.com/iam/home#/security_credentials",
+            "setupMethod": "manual",
             "tokenType": "AWS IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)",
             "requiredPermissions": [
               "For verification and observation: rds:DescribeDBInstances, rds:DescribeDBSubnetGroups, ec2:DescribeVpcs, ec2:DescribeSubnets, ec2:DescribeSecurityGroups, and ec2:DescribeSecurityGroupRules.",
@@ -911,6 +919,7 @@
               }
             ],
             "defaultScalarKey": "connectionUrl",
+            "setupMethod": "reference",
             "tokenType": "database connection URL",
             "requiredPermissions": [
               "Use a database user with the least privileges required for the intended hv_db query or migration operation."
@@ -978,6 +987,7 @@
                 "url": "https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "AWS default credential chain (AWS CLI profile, SSO, environment, or instance identity), or an explicit access-key pair for automation",
             "requiredPermissions": [
               "Grant sts:GetCallerIdentity and s3:ListAllMyBuckets for connection verification and managed-bucket discovery.",
@@ -1042,6 +1052,7 @@
                 "url": "https://cloud.google.com/storage/docs/access-control/iam-roles"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "Google Application Default Credentials, or service-account JSON for unattended automation",
             "requiredPermissions": [
               "Grant roles/storage.admin to the dedicated service account on the target project so Hypervibe can create, label, inspect, empty, and delete its buckets.",
@@ -1141,6 +1152,7 @@
                 "url": "https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/storage"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "Azure default credential chain (including Azure CLI login), or a Microsoft Entra service principal for unattended automation",
             "requiredPermissions": [
               "Reuse the Azure Container Apps service principal when available; its reviewed subscription-level Contributor setup already covers the deterministic environment resource group and storage accounts.",
@@ -1221,6 +1233,7 @@
                 "url": "https://docs.stripe.com/sandboxes/dashboard/manage"
               }
             ],
+            "setupMethod": "manual",
             "tokenType": "Stripe server API key for one environment: a restricted key (rk_test_... for a named sandbox or rk_live_... for production) is preferred; unrestricted sk_test_.../sk_live_... keys also work. Pass it in secretKey with the optional matching publishableKey (pk_test_.../pk_live_...). Legacy global sandboxSecretKey/liveSecretKey fields remain supported",
             "requiredPermissions": [
               "For Hypervibe reconciliation, a restricted key needs Accounts: Read plus Products, Prices, and Webhook Endpoints: Write. Write includes read. An unrestricted secret key is a broader fallback.",
@@ -1310,16 +1323,18 @@
                 "url": "https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh"
               }
             ],
+            "setupMethod": "prefilled",
             "tokenType": "Cloudflare User API Token as apiToken for simple DNS, custom domains, email routing, and Registrar/domain purchase; or Cloudflare Account API Token as apiToken for durable DNS, custom domains, and email routing automation, with a separate User API Token only when that account-token setup also buys domains",
             "requiredPermissions": [
               "For the simplest setup, create a Cloudflare User API Token from the pre-filled Hypervibe template at https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Hypervibe+DNS+and+domains%3A+companion-refresh and map it as apiToken/CLOUDFLARE_API_TOKEN. That one token can manage DNS and custom domains; add the optional permissions below for email routing or Registrar.",
               "For durable team/service automation that should not be tied to one user, create a Cloudflare Account API Token from the pre-filled Hypervibe template at https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh and map it as apiToken/CLOUDFLARE_API_TOKEN plus accountId/CLOUDFLARE_ACCOUNT_ID.",
               "For DNS/custom domains with either token type: grant Zone -> Zone -> Read.",
               "For DNS/custom domains with either token type: grant Zone -> DNS -> Edit.",
+              "For maintenance pages and traffic changes during migrations, the template includes Zone -> Workers Routes -> Edit and Account -> Workers Scripts -> Edit.",
               "For canonical hostname redirects (such as www to apex): grant Zone -> Single Redirect -> Edit (included in the pre-filled Hypervibe token template).",
               "For Railway/custom-domain verification and some zone lookups: grant Zone -> Zone Settings -> Read or Edit.",
               "For DNS/custom domains with either token type: Zone Resources must be Include -> Specific zone -> the target domain, for example hlspropertycare.com.",
-              "For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. The user-token template initially selects all accounts/zones because Cloudflare template URLs accept ids, not domain names; narrow both selectors before creating the token.",
+              "For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. If the template selects all accounts or zones, narrow both selectors before creating the token.",
               "For email routing only: grant Zone -> Zone Settings -> Edit (to enable Email Routing DNS), Zone -> Email Routing Rules -> Edit, and Account -> Email Routing Addresses -> Edit.",
               "For Turnstile widgets only: grant Account -> Turnstile -> Edit, with Account Resources including the account declared in the environment's turnstile settings.",
               "For accountId auto-resolution: grant Account -> Account Settings -> Read; otherwise pass accountId/CLOUDFLARE_ACCOUNT_ID explicitly.",
@@ -1327,7 +1342,7 @@
             ],
             "credentialExample": "single User API Token: hv_connections provider=\"cloudflare\" scope=\"example.com\" credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"CLOUDFLARE_API_TOKEN\",\"accountId\":\"CLOUDFLARE_ACCOUNT_ID\"}; account-token setup that also buys domains: hv_connections provider=\"cloudflare\" scope=\"example.com\" credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"CLOUDFLARE_API_TOKEN\",\"accountId\":\"CLOUDFLARE_ACCOUNT_ID\",\"registrarApiToken\":\"CLOUDFLARE_REGISTRAR_API_TOKEN\"}",
             "notes": [
-              "Create user tokens with https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Hypervibe+DNS+and+domains%3A+companion-refresh; create account tokens with https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh. Both links pre-fill the token name plus Zone Read, Zone Settings Read, DNS Edit, and Account Settings Read.",
+              "Create user tokens with https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Hypervibe+DNS+and+domains%3A+companion-refresh or account tokens with https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh. Both links pre-fill the token name, Zone Read, Zone Settings Read, DNS Edit, Workers Routes Edit, Workers Scripts Edit, Single Redirect Edit and Account Settings Read.",
               "User API Tokens are fine for DNS, custom domains, and email routing, and are the simplest path when Hypervibe may also register domains. New user tokens use the documented cfut_ prefix.",
               "Account API Tokens are for durable service-principal style automation that should survive an individual user leaving the account. New account tokens use the documented cfat_ prefix (older tokens are unprefixed and still work). Cloudflare lists Registrar as NOT supported by Account API Tokens, so account-token setups need a User API Token only for Registrar/domain purchase.",
               "If the spec does not purchase/register domains, omit registrarApiToken. If apiToken is a User API Token with Registrar permissions, omit registrarApiToken even when registering domains.",
@@ -1388,11 +1403,12 @@
             ],
             "defaultScalarKey": "credentials",
             "setupHelpUrl": "https://docs.cloud.google.com/dns/docs/access-control",
+            "setupMethod": "native",
             "tokenType": "A verified Google connection or application default credentials for the exact DNS project",
             "requiredPermissions": [
               "Read the selected managed zone and its record sets; create and read DNS changes; create, update and delete record sets only in the selected zone. Connection verification also lists managed zones."
             ],
-            "credentialExample": "hv_connections provider=\"gcp-dns\" action=\"connect\" scope=\"owner/repository\" credentialsRef=\".env#HYPERVIBE_GCP_DNS_CREDENTIALS\"",
+            "credentialExample": "hv_connections provider=\"gcp-dns\" action=\"add\"",
             "notes": [
               "Prefer an existing verified scoped Google connection. Hypervibe resolves available default credentials privately; no separate OpenTofu or cloud CLI operation is required.",
               "Select the exact DNS project and managed-zone name in environment.dns. DNS changes require a saved approved OpenTofu plan. Zone creation and DNSSEC changes are unavailable."
@@ -1464,11 +1480,12 @@
               }
             ],
             "setupHelpUrl": "https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/access-control-managing-permissions.html",
+            "setupMethod": "native",
             "tokenType": "An AWS default credential chain or scoped IAM access credentials, including a session token when required",
             "requiredPermissions": [
               "Verify the account with sts:GetCallerIdentity. Allow route53:GetHostedZone, ListResourceRecordSets, GetDNSSEC and ChangeResourceRecordSets for the exact hosted zone, plus GetChange for its changes."
             ],
-            "credentialExample": "hv_connections provider=\"route53\" action=\"connect\" scope=\"owner/repository\" credentialsRef=\".env#HYPERVIBE_ROUTE53_CREDENTIALS\"",
+            "credentialExample": "hv_connections provider=\"route53\" action=\"add\"",
             "notes": [
               "An existing compatible verified AWS connection can be reused after its native account matches. Hosting can use another provider.",
               "Select the exact hosted-zone ID and account in environment.dns; Hypervibe manages the pinned OpenTofu runtime."
@@ -1540,11 +1557,12 @@
               }
             ],
             "setupHelpUrl": "https://learn.microsoft.com/en-us/azure/dns/dns-protect-zones-recordsets",
+            "setupMethod": "reference",
             "tokenType": "A saved service principal with subscriptionId, tenantId, clientId and clientSecret",
             "requiredPermissions": [
               "Read the subscription identity and exact public DNS zone; grant record management permissions scoped to that zone, for example the DNS Zone Contributor role."
             ],
-            "credentialExample": "hv_connections provider=\"azure-dns\" action=\"connect\" scope=\"owner/repository\" credentialsRef=\".env#HYPERVIBE_AZURE_DNS_CREDENTIALS\"",
+            "credentialExample": "hv_connections provider=\"azure-dns\" action=\"add\" credentialsRef=\"file:/absolute/path/azure-dns.json\"",
             "notes": [
               "Azure DNS currently requires a service principal that works with both observation and the engine. Generic default-chain authentication is unavailable.",
               "Select the full zone ARM ID, subscription and resource group in environment.dns. Hypervibe does not automatically register resource providers or create zones."
@@ -1624,6 +1642,7 @@
             ],
             "defaultScalarKey": "apiKey",
             "setupHelpUrl": "https://app.sendgrid.com/settings/api_keys",
+            "setupMethod": "manual",
             "tokenType": "SendGrid management API key (Restricted Access for domain authentication; separate from the application sending key)",
             "requiredPermissions": [
               "For domain authentication: whitelabel.read, whitelabel.create, whitelabel.update (SendGrid still names these scopes \"whitelabel\" even though the UI says Sender Authentication).",
@@ -1667,6 +1686,7 @@
               }
             ],
             "setupHelpUrl": "https://appstoreconnect.apple.com/access/integrations/api",
+            "setupMethod": "manual",
             "tokenType": "App Store Connect team API key (keyId + issuerId + .p8 private key)",
             "requiredPermissions": [
               "Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).",
@@ -1729,6 +1749,7 @@
                 "url": "https://docs.aws.amazon.com/secretsmanager/"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "AWS SDK default credential chain or explicit IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)",
             "requiredPermissions": [
               "secretsmanager:GetSecretValue and secretsmanager:ListSecrets for read-only resolution (ListSecrets is required for connection verification and hv_secrets)."
@@ -1764,6 +1785,7 @@
                 "url": "https://projects.dev/"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "Official Stripe CLI with the Projects plugin, a linked repository, and an already-pulled active project environment; Hypervibe stores no Stripe Projects credential value",
             "requiredPermissions": [
               "The local Stripe Projects setup must include the provider/service and environment fields Hypervibe should read.",
@@ -1780,7 +1802,7 @@
         ]
       }
     },
-    "hint": "Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action=\"describe\", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance. This list is credential discovery only, not completed scoped setup. If a concrete task is blocked, use hv_connections with provider only when a safe credentialsRef is already available, the provider declares a native/default credential chain, or the user requested the bounded first-GCP bootstrap. Otherwise offer to help connect credentials the user already controls or prepare a value-free handoff naming the provider, scope, and blocked task for the person who manages that access. Do not assume provider membership or run hv_plan, hv_apply, or hv_deploy to bypass the missing connection."
+    "hint": "Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action=\"describe\", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance. Never use browser automation to open, inspect, fill or submit credential or secret forms. Only the person may create, view or enter a key. Keep secrets out of chat and URLs. This list is credential discovery only, not completed scoped setup. If a concrete task is blocked, use hv_connections with provider only when a safe credentialsRef is already available, the provider declares a native/default credential chain, or the user requested the bounded first-GCP bootstrap. Otherwise offer to help connect credentials the user already controls or prepare a value-free handoff naming the provider, scope, and blocked task for the person who manages that access. Do not assume provider membership or run hv_plan, hv_apply, or hv_deploy to bypass the missing connection."
   },
   "connectionNeeds": {
     "ok": true,
@@ -1980,6 +2002,7 @@
             ],
             "defaultScalarKey": "apiToken",
             "setupHelpUrl": "https://railway.com/account/tokens",
+            "setupMethod": "manual",
             "tokenType": "Railway Account API token (create with \"No workspace\" selected)",
             "requiredPermissions": [
               "Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace."
@@ -2020,6 +2043,7 @@
               }
             ],
             "setupHelpUrl": "https://console.cloud.google.com/iam-admin/serviceaccounts",
+            "setupMethod": "bootstrap",
             "tokenType": "Google Cloud service account JSON key",
             "requiredPermissions": [
               "Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs.",
@@ -2123,6 +2147,7 @@
                 "url": "https://login.microsoftonline.com/"
               }
             ],
+            "setupMethod": "sign-in",
             "tokenType": "One browser sign-in to Azure (an Owner of the subscription); Hypervibe then creates and stores its own limited deploy access",
             "requiredPermissions": [
               "One-time setup, approved on Hypervibe's page right after sign-in: registers the Azure services the app uses, creates resource group hv-<project> with the project Key Vault, and app hypervibe-deploy-<project> with GitHub sign-in for keyless CI and a client secret for this computer.",
@@ -2190,6 +2215,7 @@
                 "url": "https://signin.aws.amazon.com/"
               }
             ],
+            "setupMethod": "sign-in",
             "tokenType": "One browser sign-in to AWS (any administrator, including the root user); Hypervibe then creates and stores its own limited deploy access",
             "requiredPermissions": [
               "One-time setup, approved on Hypervibe's page right after sign-in: a hypervibe-deploy policy and hypervibe-deploy-<project> role, a hypervibe-app-boundary policy capping every app role, GitHub OIDC for keyless CI, and a hypervibe-local user that can only assume deploy roles.",
@@ -2209,6 +2235,7 @@
               "cloud": "github",
               "connectionAction": "connect"
             },
+            "setupMethod": "sign-in",
             "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
             "requiredPermissions": [
               "On GitHub's page, choose the repositories Hypervibe may use. Hypervibe manages those repositories' workflows, settings and secrets."
@@ -2346,8 +2373,7 @@
                 "description": "Native Railway project ID allowed to use this SSH identity."
               }
             ],
-            "defaultScalarKey": "apiToken",
-            "setupHelpUrl": "https://railway.com/account/tokens"
+            "defaultScalarKey": "apiToken"
           }
         ],
         "security": [
@@ -2364,6 +2390,7 @@
               }
             },
             "setupHelpUrl": "https://docs.cloud.google.com/recaptcha/docs/access-control",
+            "setupMethod": "native",
             "tokenType": "Google Application Default Credentials or a private reference to a service account in the selected Google project",
             "requiredPermissions": [
               "Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).",
@@ -2454,6 +2481,7 @@
                 "url": "https://learn.microsoft.com/en-us/azure/postgresql/security/security-firewall-rules"
               }
             ],
+            "setupMethod": "manual",
             "tokenType": "Microsoft Entra application service principal (tenantId, clientId, and clientSecret) for one Azure subscription",
             "requiredPermissions": [
               "At the exact resource-group scope, grant Microsoft.Resources/subscriptions/resourceGroups/read.",
@@ -2505,6 +2533,7 @@
               }
             ],
             "setupHelpUrl": "https://console.cloud.google.com/iam-admin/serviceaccounts",
+            "setupMethod": "manual",
             "tokenType": "Google Cloud service account JSON key",
             "requiredPermissions": [
               "Grant roles/cloudsql.viewer to the connected service account so connection verification can list and inspect Cloud SQL instances.",
@@ -2577,6 +2606,7 @@
               }
             ],
             "setupHelpUrl": "https://console.aws.amazon.com/iam/home#/security_credentials",
+            "setupMethod": "manual",
             "tokenType": "AWS IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)",
             "requiredPermissions": [
               "For verification and observation: rds:DescribeDBInstances, rds:DescribeDBSubnetGroups, ec2:DescribeVpcs, ec2:DescribeSubnets, ec2:DescribeSecurityGroups, and ec2:DescribeSecurityGroupRules.",
@@ -2616,6 +2646,7 @@
               }
             ],
             "defaultScalarKey": "connectionUrl",
+            "setupMethod": "reference",
             "tokenType": "database connection URL",
             "requiredPermissions": [
               "Use a database user with the least privileges required for the intended hv_db query or migration operation."
@@ -2683,6 +2714,7 @@
                 "url": "https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazons3.html"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "AWS default credential chain (AWS CLI profile, SSO, environment, or instance identity), or an explicit access-key pair for automation",
             "requiredPermissions": [
               "Grant sts:GetCallerIdentity and s3:ListAllMyBuckets for connection verification and managed-bucket discovery.",
@@ -2747,6 +2779,7 @@
                 "url": "https://cloud.google.com/storage/docs/access-control/iam-roles"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "Google Application Default Credentials, or service-account JSON for unattended automation",
             "requiredPermissions": [
               "Grant roles/storage.admin to the dedicated service account on the target project so Hypervibe can create, label, inspect, empty, and delete its buckets.",
@@ -2846,6 +2879,7 @@
                 "url": "https://learn.microsoft.com/en-us/azure/role-based-access-control/built-in-roles/storage"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "Azure default credential chain (including Azure CLI login), or a Microsoft Entra service principal for unattended automation",
             "requiredPermissions": [
               "Reuse the Azure Container Apps service principal when available; its reviewed subscription-level Contributor setup already covers the deterministic environment resource group and storage accounts.",
@@ -2926,6 +2960,7 @@
                 "url": "https://docs.stripe.com/sandboxes/dashboard/manage"
               }
             ],
+            "setupMethod": "manual",
             "tokenType": "Stripe server API key for one environment: a restricted key (rk_test_... for a named sandbox or rk_live_... for production) is preferred; unrestricted sk_test_.../sk_live_... keys also work. Pass it in secretKey with the optional matching publishableKey (pk_test_.../pk_live_...). Legacy global sandboxSecretKey/liveSecretKey fields remain supported",
             "requiredPermissions": [
               "For Hypervibe reconciliation, a restricted key needs Accounts: Read plus Products, Prices, and Webhook Endpoints: Write. Write includes read. An unrestricted secret key is a broader fallback.",
@@ -3015,16 +3050,18 @@
                 "url": "https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh"
               }
             ],
+            "setupMethod": "prefilled",
             "tokenType": "Cloudflare User API Token as apiToken for simple DNS, custom domains, email routing, and Registrar/domain purchase; or Cloudflare Account API Token as apiToken for durable DNS, custom domains, and email routing automation, with a separate User API Token only when that account-token setup also buys domains",
             "requiredPermissions": [
               "For the simplest setup, create a Cloudflare User API Token from the pre-filled Hypervibe template at https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Hypervibe+DNS+and+domains%3A+companion-refresh and map it as apiToken/CLOUDFLARE_API_TOKEN. That one token can manage DNS and custom domains; add the optional permissions below for email routing or Registrar.",
               "For durable team/service automation that should not be tied to one user, create a Cloudflare Account API Token from the pre-filled Hypervibe template at https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh and map it as apiToken/CLOUDFLARE_API_TOKEN plus accountId/CLOUDFLARE_ACCOUNT_ID.",
               "For DNS/custom domains with either token type: grant Zone -> Zone -> Read.",
               "For DNS/custom domains with either token type: grant Zone -> DNS -> Edit.",
+              "For maintenance pages and traffic changes during migrations, the template includes Zone -> Workers Routes -> Edit and Account -> Workers Scripts -> Edit.",
               "For canonical hostname redirects (such as www to apex): grant Zone -> Single Redirect -> Edit (included in the pre-filled Hypervibe token template).",
               "For Railway/custom-domain verification and some zone lookups: grant Zone -> Zone Settings -> Read or Edit.",
               "For DNS/custom domains with either token type: Zone Resources must be Include -> Specific zone -> the target domain, for example hlspropertycare.com.",
-              "For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. The user-token template initially selects all accounts/zones because Cloudflare template URLs accept ids, not domain names; narrow both selectors before creating the token.",
+              "For account-scoped permissions: Account Resources must be Include -> Specific account -> the target account. If the template selects all accounts or zones, narrow both selectors before creating the token.",
               "For email routing only: grant Zone -> Zone Settings -> Edit (to enable Email Routing DNS), Zone -> Email Routing Rules -> Edit, and Account -> Email Routing Addresses -> Edit.",
               "For Turnstile widgets only: grant Account -> Turnstile -> Edit, with Account Resources including the account declared in the environment's turnstile settings.",
               "For accountId auto-resolution: grant Account -> Account Settings -> Read; otherwise pass accountId/CLOUDFLARE_ACCOUNT_ID explicitly.",
@@ -3032,7 +3069,7 @@
             ],
             "credentialExample": "single User API Token: hv_connections provider=\"cloudflare\" scope=\"example.com\" credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"CLOUDFLARE_API_TOKEN\",\"accountId\":\"CLOUDFLARE_ACCOUNT_ID\"}; account-token setup that also buys domains: hv_connections provider=\"cloudflare\" scope=\"example.com\" credentialsRef=\"dotenv:/absolute/path/.env\" credentialsMap={\"apiToken\":\"CLOUDFLARE_API_TOKEN\",\"accountId\":\"CLOUDFLARE_ACCOUNT_ID\",\"registrarApiToken\":\"CLOUDFLARE_REGISTRAR_API_TOKEN\"}",
             "notes": [
-              "Create user tokens with https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Hypervibe+DNS+and+domains%3A+companion-refresh; create account tokens with https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh. Both links pre-fill the token name plus Zone Read, Zone Settings Read, DNS Edit, and Account Settings Read.",
+              "Create user tokens with https://dash.cloudflare.com/profile/api-tokens?permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&accountId=*&zoneId=all&name=Hypervibe+DNS+and+domains%3A+companion-refresh or account tokens with https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens&permissionGroupKeys=%5B%7B%22key%22%3A%22zone%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22zone_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22dns%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22account_settings%22%2C%22type%22%3A%22read%22%7D%2C%7B%22key%22%3A%22workers_routes%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D%2C%7B%22key%22%3A%22dynamic_redirect%22%2C%22type%22%3A%22edit%22%7D%5D&name=Hypervibe+DNS+and+domains%3A+companion-refresh. Both links pre-fill the token name, Zone Read, Zone Settings Read, DNS Edit, Workers Routes Edit, Workers Scripts Edit, Single Redirect Edit and Account Settings Read.",
               "User API Tokens are fine for DNS, custom domains, and email routing, and are the simplest path when Hypervibe may also register domains. New user tokens use the documented cfut_ prefix.",
               "Account API Tokens are for durable service-principal style automation that should survive an individual user leaving the account. New account tokens use the documented cfat_ prefix (older tokens are unprefixed and still work). Cloudflare lists Registrar as NOT supported by Account API Tokens, so account-token setups need a User API Token only for Registrar/domain purchase.",
               "If the spec does not purchase/register domains, omit registrarApiToken. If apiToken is a User API Token with Registrar permissions, omit registrarApiToken even when registering domains.",
@@ -3093,11 +3130,12 @@
             ],
             "defaultScalarKey": "credentials",
             "setupHelpUrl": "https://docs.cloud.google.com/dns/docs/access-control",
+            "setupMethod": "native",
             "tokenType": "A verified Google connection or application default credentials for the exact DNS project",
             "requiredPermissions": [
               "Read the selected managed zone and its record sets; create and read DNS changes; create, update and delete record sets only in the selected zone. Connection verification also lists managed zones."
             ],
-            "credentialExample": "hv_connections provider=\"gcp-dns\" action=\"connect\" scope=\"owner/repository\" credentialsRef=\".env#HYPERVIBE_GCP_DNS_CREDENTIALS\"",
+            "credentialExample": "hv_connections provider=\"gcp-dns\" action=\"add\"",
             "notes": [
               "Prefer an existing verified scoped Google connection. Hypervibe resolves available default credentials privately; no separate OpenTofu or cloud CLI operation is required.",
               "Select the exact DNS project and managed-zone name in environment.dns. DNS changes require a saved approved OpenTofu plan. Zone creation and DNSSEC changes are unavailable."
@@ -3169,11 +3207,12 @@
               }
             ],
             "setupHelpUrl": "https://docs.aws.amazon.com/Route53/latest/DeveloperGuide/access-control-managing-permissions.html",
+            "setupMethod": "native",
             "tokenType": "An AWS default credential chain or scoped IAM access credentials, including a session token when required",
             "requiredPermissions": [
               "Verify the account with sts:GetCallerIdentity. Allow route53:GetHostedZone, ListResourceRecordSets, GetDNSSEC and ChangeResourceRecordSets for the exact hosted zone, plus GetChange for its changes."
             ],
-            "credentialExample": "hv_connections provider=\"route53\" action=\"connect\" scope=\"owner/repository\" credentialsRef=\".env#HYPERVIBE_ROUTE53_CREDENTIALS\"",
+            "credentialExample": "hv_connections provider=\"route53\" action=\"add\"",
             "notes": [
               "An existing compatible verified AWS connection can be reused after its native account matches. Hosting can use another provider.",
               "Select the exact hosted-zone ID and account in environment.dns; Hypervibe manages the pinned OpenTofu runtime."
@@ -3245,11 +3284,12 @@
               }
             ],
             "setupHelpUrl": "https://learn.microsoft.com/en-us/azure/dns/dns-protect-zones-recordsets",
+            "setupMethod": "reference",
             "tokenType": "A saved service principal with subscriptionId, tenantId, clientId and clientSecret",
             "requiredPermissions": [
               "Read the subscription identity and exact public DNS zone; grant record management permissions scoped to that zone, for example the DNS Zone Contributor role."
             ],
-            "credentialExample": "hv_connections provider=\"azure-dns\" action=\"connect\" scope=\"owner/repository\" credentialsRef=\".env#HYPERVIBE_AZURE_DNS_CREDENTIALS\"",
+            "credentialExample": "hv_connections provider=\"azure-dns\" action=\"add\" credentialsRef=\"file:/absolute/path/azure-dns.json\"",
             "notes": [
               "Azure DNS currently requires a service principal that works with both observation and the engine. Generic default-chain authentication is unavailable.",
               "Select the full zone ARM ID, subscription and resource group in environment.dns. Hypervibe does not automatically register resource providers or create zones."
@@ -3329,6 +3369,7 @@
             ],
             "defaultScalarKey": "apiKey",
             "setupHelpUrl": "https://app.sendgrid.com/settings/api_keys",
+            "setupMethod": "manual",
             "tokenType": "SendGrid management API key (Restricted Access for domain authentication; separate from the application sending key)",
             "requiredPermissions": [
               "For domain authentication: whitelabel.read, whitelabel.create, whitelabel.update (SendGrid still names these scopes \"whitelabel\" even though the UI says Sender Authentication).",
@@ -3372,6 +3413,7 @@
               }
             ],
             "setupHelpUrl": "https://appstoreconnect.apple.com/access/integrations/api",
+            "setupMethod": "manual",
             "tokenType": "App Store Connect team API key (keyId + issuerId + .p8 private key)",
             "requiredPermissions": [
               "Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).",
@@ -3434,6 +3476,7 @@
                 "url": "https://docs.aws.amazon.com/secretsmanager/"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "AWS SDK default credential chain or explicit IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)",
             "requiredPermissions": [
               "secretsmanager:GetSecretValue and secretsmanager:ListSecrets for read-only resolution (ListSecrets is required for connection verification and hv_secrets)."
@@ -3469,6 +3512,7 @@
                 "url": "https://projects.dev/"
               }
             ],
+            "setupMethod": "native",
             "tokenType": "Official Stripe CLI with the Projects plugin, a linked repository, and an already-pulled active project environment; Hypervibe stores no Stripe Projects credential value",
             "requiredPermissions": [
               "The local Stripe Projects setup must include the provider/service and environment fields Hypervibe should read.",
@@ -3485,7 +3529,7 @@
         ]
       }
     },
-    "hint": "Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action=\"describe\", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance. This list is credential discovery only, not completed scoped setup. If a concrete task is blocked, use hv_connections with provider only when a safe credentialsRef is already available, the provider declares a native/default credential chain, or the user requested the bounded first-GCP bootstrap. Otherwise offer to help connect credentials the user already controls or prepare a value-free handoff naming the provider, scope, and blocked task for the person who manages that access. Do not assume provider membership or run hv_plan, hv_apply, or hv_deploy to bypass the missing connection."
+    "hint": "Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action=\"describe\", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance. Never use browser automation to open, inspect, fill or submit credential or secret forms. Only the person may create, view or enter a key. Keep secrets out of chat and URLs. This list is credential discovery only, not completed scoped setup. If a concrete task is blocked, use hv_connections with provider only when a safe credentialsRef is already available, the provider declares a native/default credential chain, or the user requested the bounded first-GCP bootstrap. Otherwise offer to help connect credentials the user already controls or prepare a value-free handoff naming the provider, scope, and blocked task for the person who manages that access. Do not assume provider membership or run hv_plan, hv_apply, or hv_deploy to bypass the missing connection."
   },
   "gitHubWaiting": {
     "ok": true,
@@ -3579,6 +3623,7 @@
           "cloud": "github",
           "connectionAction": "connect"
         },
+        "setupMethod": "sign-in",
         "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
         "requiredPermissions": [
           "On GitHub's page, choose the repositories Hypervibe may use. Hypervibe manages those repositories' workflows, settings and secrets."
@@ -3594,6 +3639,7 @@
         "provider": "github",
         "project": "companion-refresh",
         "displayName": "GitHub",
+        "setupMethod": "sign-in",
         "tokenType": "One browser sign-in to GitHub; nothing to create or paste",
         "setupUrls": [],
         "requiredPermissions": [
@@ -3607,7 +3653,7 @@
         ]
       }
     },
-    "hint": "Setup guidance only; no credential was resolved, connection verified, or setup preview created. Provider-owned bootstrap takes precedence. Preserve the complete returned URL and review the remaining manual fields."
+    "hint": "Setup guidance only. No credential was resolved, connection verified or setup preview created. Provider-owned bootstrap takes precedence."
   },
   "ciDefinitions": {
     "ok": true,
@@ -3753,17 +3799,17 @@
                 "service": "web",
                 "state": "unknown",
                 "status": "unknown",
-                "reason": "No verified cloudrun hosting connection is available for deployment-status observation. No connection found for cloudrun. Confirm the Google Cloud Run credential type and permissions. Token/credential type: Google Cloud service account JSON key. Create or review it here: https://console.cloud.google.com/iam-admin/serviceaccounts. Required permissions: Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs. Grant roles/iam.serviceAccountUser on the runtime service account. Grant roles/cloudbuild.builds.editor so Hypervibe can run Cloud Build builds. Grant roles/artifactregistry.admin when Hypervibe should create the Docker repository; roles/artifactregistry.writer is enough if the repository already exists. Grant roles/serviceusage.serviceUsageAdmin so Hypervibe can auto-enable required APIs. Grant roles/cloudsql.client when using Cloud SQL, plus roles/cloudsql.admin if Hypervibe provisions the instance. Grant roles/cloudscheduler.admin when using cron jobs. Grant roles/pubsub.editor when using queues. For read-only GCS inventory, explicitly prepare gcsAccess=\"inspect\" to enable storage.googleapis.com and grant roles/storage.viewer. For GCS create, object transfer, or teardown, explicitly prepare gcsAccess=\"lifecycle\" to grant roles/storage.admin to the deploy identity and, when configured, roles/storage.objectUser to the distinct runtime identity. These grants apply across the project. Hypervibe preserves reviewed exclusions for temporary database exports. For read-only Memorystore inventory, explicitly prepare memorystoreAccess=\"inspect\" to enable Redis/Compute APIs and grant roles/redis.viewer plus roles/compute.networkViewer. For Memorystore create or teardown, explicitly prepare memorystoreAccess=\"lifecycle\" to grant roles/redis.admin, roles/compute.networkViewer, and roles/compute.networkUser after reviewing that broader project-scoped access. For Pub/Sub queue lifecycle, explicitly prepare queueAccess=\"lifecycle\" to enable pubsub.googleapis.com and grant roles/pubsub.editor. Other preparation modes never add that role. Grant roles/logging.viewer and roles/logging.viewAccessor for logs. Native custom domains use the Cloud Run domain-mapping API covered by roles/run.admin. The connected identity must also be authorized for the verified base domain before apply. Notes: Run hv_connections action=\"prepare\" when Hypervibe should enable APIs and grant these roles. After the credential-free preview, prefer confirm=true with adminAuth=\"default\" to use existing Google Application Default Credentials; explicit one-time admin credential references remain available. GCS, Memorystore, and Pub/Sub access are staged independently and never added by another capability. The connection JSON contains only projectId and credentials. Hypervibe uses us-central1 when environments.<name>.hosting.region is omitted; an agent may declare another supported region in the spec. Cloud Run native domain mappings are available only in Google-supported regions. Hypervibe blocks before DNS mutation in other regions; use a separately declared external HTTPS load balancer there. Cloud Run returns a multi-value A/AAAA/CNAME record set for the mapping. Hypervibe keeps those traffic records DNS-only while Google validates ownership and manages TLS. Google recommends short-lived credentials over long-lived service account JSON keys; if you use a JSON key, rotate it and grant only the roles above. Connect with: hv_connections provider=\"cloudrun\" credentialsRef=\"file:/absolute/path/cloudrun.json\"."
+                "reason": "No verified cloudrun hosting connection is available for deployment-status observation. No connection found for cloudrun. Confirm the Google Cloud Run credential type and permissions. Token/credential type: Google Cloud service account JSON key. Setup information: https://console.cloud.google.com/iam-admin/serviceaccounts. Required permissions: Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs. Grant roles/iam.serviceAccountUser on the runtime service account. Grant roles/cloudbuild.builds.editor so Hypervibe can run Cloud Build builds. Grant roles/artifactregistry.admin when Hypervibe should create the Docker repository; roles/artifactregistry.writer is enough if the repository already exists. Grant roles/serviceusage.serviceUsageAdmin so Hypervibe can auto-enable required APIs. Grant roles/cloudsql.client when using Cloud SQL, plus roles/cloudsql.admin if Hypervibe provisions the instance. Grant roles/cloudscheduler.admin when using cron jobs. Grant roles/pubsub.editor when using queues. For read-only GCS inventory, explicitly prepare gcsAccess=\"inspect\" to enable storage.googleapis.com and grant roles/storage.viewer. For GCS create, object transfer, or teardown, explicitly prepare gcsAccess=\"lifecycle\" to grant roles/storage.admin to the deploy identity and, when configured, roles/storage.objectUser to the distinct runtime identity. These grants apply across the project. Hypervibe preserves reviewed exclusions for temporary database exports. For read-only Memorystore inventory, explicitly prepare memorystoreAccess=\"inspect\" to enable Redis/Compute APIs and grant roles/redis.viewer plus roles/compute.networkViewer. For Memorystore create or teardown, explicitly prepare memorystoreAccess=\"lifecycle\" to grant roles/redis.admin, roles/compute.networkViewer, and roles/compute.networkUser after reviewing that broader project-scoped access. For Pub/Sub queue lifecycle, explicitly prepare queueAccess=\"lifecycle\" to enable pubsub.googleapis.com and grant roles/pubsub.editor. Other preparation modes never add that role. Grant roles/logging.viewer and roles/logging.viewAccessor for logs. Native custom domains use the Cloud Run domain-mapping API covered by roles/run.admin. The connected identity must also be authorized for the verified base domain before apply. Notes: Run hv_connections action=\"prepare\" when Hypervibe should enable APIs and grant these roles. After the credential-free preview, prefer confirm=true with adminAuth=\"default\" to use existing Google Application Default Credentials; explicit one-time admin credential references remain available. GCS, Memorystore, and Pub/Sub access are staged independently and never added by another capability. The connection JSON contains only projectId and credentials. Hypervibe uses us-central1 when environments.<name>.hosting.region is omitted; an agent may declare another supported region in the spec. Cloud Run native domain mappings are available only in Google-supported regions. Hypervibe blocks before DNS mutation in other regions; use a separately declared external HTTPS load balancer there. Cloud Run returns a multi-value A/AAAA/CNAME record set for the mapping. Hypervibe keeps those traffic records DNS-only while Google validates ownership and manages TLS. Google recommends short-lived credentials over long-lived service account JSON keys; if you use a JSON key, rotate it and grant only the roles above. Connect with: hv_connections provider=\"cloudrun\" credentialsRef=\"file:/absolute/path/cloudrun.json\"."
               }
             ],
-            "reason": "No verified cloudrun hosting connection is available for deployment-status observation. No connection found for cloudrun. Confirm the Google Cloud Run credential type and permissions. Token/credential type: Google Cloud service account JSON key. Create or review it here: https://console.cloud.google.com/iam-admin/serviceaccounts. Required permissions: Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs. Grant roles/iam.serviceAccountUser on the runtime service account. Grant roles/cloudbuild.builds.editor so Hypervibe can run Cloud Build builds. Grant roles/artifactregistry.admin when Hypervibe should create the Docker repository; roles/artifactregistry.writer is enough if the repository already exists. Grant roles/serviceusage.serviceUsageAdmin so Hypervibe can auto-enable required APIs. Grant roles/cloudsql.client when using Cloud SQL, plus roles/cloudsql.admin if Hypervibe provisions the instance. Grant roles/cloudscheduler.admin when using cron jobs. Grant roles/pubsub.editor when using queues. For read-only GCS inventory, explicitly prepare gcsAccess=\"inspect\" to enable storage.googleapis.com and grant roles/storage.viewer. For GCS create, object transfer, or teardown, explicitly prepare gcsAccess=\"lifecycle\" to grant roles/storage.admin to the deploy identity and, when configured, roles/storage.objectUser to the distinct runtime identity. These grants apply across the project. Hypervibe preserves reviewed exclusions for temporary database exports. For read-only Memorystore inventory, explicitly prepare memorystoreAccess=\"inspect\" to enable Redis/Compute APIs and grant roles/redis.viewer plus roles/compute.networkViewer. For Memorystore create or teardown, explicitly prepare memorystoreAccess=\"lifecycle\" to grant roles/redis.admin, roles/compute.networkViewer, and roles/compute.networkUser after reviewing that broader project-scoped access. For Pub/Sub queue lifecycle, explicitly prepare queueAccess=\"lifecycle\" to enable pubsub.googleapis.com and grant roles/pubsub.editor. Other preparation modes never add that role. Grant roles/logging.viewer and roles/logging.viewAccessor for logs. Native custom domains use the Cloud Run domain-mapping API covered by roles/run.admin. The connected identity must also be authorized for the verified base domain before apply. Notes: Run hv_connections action=\"prepare\" when Hypervibe should enable APIs and grant these roles. After the credential-free preview, prefer confirm=true with adminAuth=\"default\" to use existing Google Application Default Credentials; explicit one-time admin credential references remain available. GCS, Memorystore, and Pub/Sub access are staged independently and never added by another capability. The connection JSON contains only projectId and credentials. Hypervibe uses us-central1 when environments.<name>.hosting.region is omitted; an agent may declare another supported region in the spec. Cloud Run native domain mappings are available only in Google-supported regions. Hypervibe blocks before DNS mutation in other regions; use a separately declared external HTTPS load balancer there. Cloud Run returns a multi-value A/AAAA/CNAME record set for the mapping. Hypervibe keeps those traffic records DNS-only while Google validates ownership and manages TLS. Google recommends short-lived credentials over long-lived service account JSON keys; if you use a JSON key, rotate it and grant only the roles above. Connect with: hv_connections provider=\"cloudrun\" credentialsRef=\"file:/absolute/path/cloudrun.json\"."
+            "reason": "No verified cloudrun hosting connection is available for deployment-status observation. No connection found for cloudrun. Confirm the Google Cloud Run credential type and permissions. Token/credential type: Google Cloud service account JSON key. Setup information: https://console.cloud.google.com/iam-admin/serviceaccounts. Required permissions: Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs. Grant roles/iam.serviceAccountUser on the runtime service account. Grant roles/cloudbuild.builds.editor so Hypervibe can run Cloud Build builds. Grant roles/artifactregistry.admin when Hypervibe should create the Docker repository; roles/artifactregistry.writer is enough if the repository already exists. Grant roles/serviceusage.serviceUsageAdmin so Hypervibe can auto-enable required APIs. Grant roles/cloudsql.client when using Cloud SQL, plus roles/cloudsql.admin if Hypervibe provisions the instance. Grant roles/cloudscheduler.admin when using cron jobs. Grant roles/pubsub.editor when using queues. For read-only GCS inventory, explicitly prepare gcsAccess=\"inspect\" to enable storage.googleapis.com and grant roles/storage.viewer. For GCS create, object transfer, or teardown, explicitly prepare gcsAccess=\"lifecycle\" to grant roles/storage.admin to the deploy identity and, when configured, roles/storage.objectUser to the distinct runtime identity. These grants apply across the project. Hypervibe preserves reviewed exclusions for temporary database exports. For read-only Memorystore inventory, explicitly prepare memorystoreAccess=\"inspect\" to enable Redis/Compute APIs and grant roles/redis.viewer plus roles/compute.networkViewer. For Memorystore create or teardown, explicitly prepare memorystoreAccess=\"lifecycle\" to grant roles/redis.admin, roles/compute.networkViewer, and roles/compute.networkUser after reviewing that broader project-scoped access. For Pub/Sub queue lifecycle, explicitly prepare queueAccess=\"lifecycle\" to enable pubsub.googleapis.com and grant roles/pubsub.editor. Other preparation modes never add that role. Grant roles/logging.viewer and roles/logging.viewAccessor for logs. Native custom domains use the Cloud Run domain-mapping API covered by roles/run.admin. The connected identity must also be authorized for the verified base domain before apply. Notes: Run hv_connections action=\"prepare\" when Hypervibe should enable APIs and grant these roles. After the credential-free preview, prefer confirm=true with adminAuth=\"default\" to use existing Google Application Default Credentials; explicit one-time admin credential references remain available. GCS, Memorystore, and Pub/Sub access are staged independently and never added by another capability. The connection JSON contains only projectId and credentials. Hypervibe uses us-central1 when environments.<name>.hosting.region is omitted; an agent may declare another supported region in the spec. Cloud Run native domain mappings are available only in Google-supported regions. Hypervibe blocks before DNS mutation in other regions; use a separately declared external HTTPS load balancer there. Cloud Run returns a multi-value A/AAAA/CNAME record set for the mapping. Hypervibe keeps those traffic records DNS-only while Google validates ownership and manages TLS. Google recommends short-lived credentials over long-lived service account JSON keys; if you use a JSON key, rotate it and grant only the roles above. Connect with: hv_connections provider=\"cloudrun\" credentialsRef=\"file:/absolute/path/cloudrun.json\"."
           }
         ],
         "failures": []
       }
     },
     "warnings": [
-      "Deployment status is unknown for: production (No verified cloudrun hosting connection is available for deployment-status observation. No connection found for cloudrun. Confirm the Google Cloud Run credential type and permissions. Token/credential type: Google Cloud service account JSON key. Create or review it here: https://console.cloud.google.com/iam-admin/serviceaccounts. Required permissions: Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs. Grant roles/iam.serviceAccountUser on the runtime service account. Grant roles/cloudbuild.builds.editor so Hypervibe can run Cloud Build builds. Grant roles/artifactregistry.admin when Hypervibe should create the Docker repository; roles/artifactregistry.writer is enough if the repository already exists. Grant roles/serviceusage.serviceUsageAdmin so Hypervibe can auto-enable required APIs. Grant roles/cloudsql.client when using Cloud SQL, plus roles/cloudsql.admin if Hypervibe provisions the instance. Grant roles/cloudscheduler.admin when using cron jobs. Grant roles/pubsub.editor when using queues. For read-only GCS inventory, explicitly prepare gcsAccess=\"inspect\" to enable storage.googleapis.com and grant roles/storage.viewer. For GCS create, object transfer, or teardown, explicitly prepare gcsAccess=\"lifecycle\" to grant roles/storage.admin to the deploy identity and, when configured, roles/storage.objectUser to the distinct runtime identity. These grants apply across the project. Hypervibe preserves reviewed exclusions for temporary database exports. For read-only Memorystore inventory, explicitly prepare memorystoreAccess=\"inspect\" to enable Redis/Compute APIs and grant roles/redis.viewer plus roles/compute.networkViewer. For Memorystore create or teardown, explicitly prepare memorystoreAccess=\"lifecycle\" to grant roles/redis.admin, roles/compute.networkViewer, and roles/compute.networkUser after reviewing that broader project-scoped access. For Pub/Sub queue lifecycle, explicitly prepare queueAccess=\"lifecycle\" to enable pubsub.googleapis.com and grant roles/pubsub.editor. Other preparation modes never add that role. Grant roles/logging.viewer and roles/logging.viewAccessor for logs. Native custom domains use the Cloud Run domain-mapping API covered by roles/run.admin. The connected identity must also be authorized for the verified base domain before apply. Notes: Run hv_connections action=\"prepare\" when Hypervibe should enable APIs and grant these roles. After the credential-free preview, prefer confirm=true with adminAuth=\"default\" to use existing Google Application Default Credentials; explicit one-time admin credential references remain available. GCS, Memorystore, and Pub/Sub access are staged independently and never added by another capability. The connection JSON contains only projectId and credentials. Hypervibe uses us-central1 when environments.<name>.hosting.region is omitted; an agent may declare another supported region in the spec. Cloud Run native domain mappings are available only in Google-supported regions. Hypervibe blocks before DNS mutation in other regions; use a separately declared external HTTPS load balancer there. Cloud Run returns a multi-value A/AAAA/CNAME record set for the mapping. Hypervibe keeps those traffic records DNS-only while Google validates ownership and manages TLS. Google recommends short-lived credentials over long-lived service account JSON keys; if you use a JSON key, rotate it and grant only the roles above. Connect with: hv_connections provider=\"cloudrun\" credentialsRef=\"file:/absolute/path/cloudrun.json\".)."
+      "Deployment status is unknown for: production (No verified cloudrun hosting connection is available for deployment-status observation. No connection found for cloudrun. Confirm the Google Cloud Run credential type and permissions. Token/credential type: Google Cloud service account JSON key. Setup information: https://console.cloud.google.com/iam-admin/serviceaccounts. Required permissions: Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs. Grant roles/iam.serviceAccountUser on the runtime service account. Grant roles/cloudbuild.builds.editor so Hypervibe can run Cloud Build builds. Grant roles/artifactregistry.admin when Hypervibe should create the Docker repository; roles/artifactregistry.writer is enough if the repository already exists. Grant roles/serviceusage.serviceUsageAdmin so Hypervibe can auto-enable required APIs. Grant roles/cloudsql.client when using Cloud SQL, plus roles/cloudsql.admin if Hypervibe provisions the instance. Grant roles/cloudscheduler.admin when using cron jobs. Grant roles/pubsub.editor when using queues. For read-only GCS inventory, explicitly prepare gcsAccess=\"inspect\" to enable storage.googleapis.com and grant roles/storage.viewer. For GCS create, object transfer, or teardown, explicitly prepare gcsAccess=\"lifecycle\" to grant roles/storage.admin to the deploy identity and, when configured, roles/storage.objectUser to the distinct runtime identity. These grants apply across the project. Hypervibe preserves reviewed exclusions for temporary database exports. For read-only Memorystore inventory, explicitly prepare memorystoreAccess=\"inspect\" to enable Redis/Compute APIs and grant roles/redis.viewer plus roles/compute.networkViewer. For Memorystore create or teardown, explicitly prepare memorystoreAccess=\"lifecycle\" to grant roles/redis.admin, roles/compute.networkViewer, and roles/compute.networkUser after reviewing that broader project-scoped access. For Pub/Sub queue lifecycle, explicitly prepare queueAccess=\"lifecycle\" to enable pubsub.googleapis.com and grant roles/pubsub.editor. Other preparation modes never add that role. Grant roles/logging.viewer and roles/logging.viewAccessor for logs. Native custom domains use the Cloud Run domain-mapping API covered by roles/run.admin. The connected identity must also be authorized for the verified base domain before apply. Notes: Run hv_connections action=\"prepare\" when Hypervibe should enable APIs and grant these roles. After the credential-free preview, prefer confirm=true with adminAuth=\"default\" to use existing Google Application Default Credentials; explicit one-time admin credential references remain available. GCS, Memorystore, and Pub/Sub access are staged independently and never added by another capability. The connection JSON contains only projectId and credentials. Hypervibe uses us-central1 when environments.<name>.hosting.region is omitted; an agent may declare another supported region in the spec. Cloud Run native domain mappings are available only in Google-supported regions. Hypervibe blocks before DNS mutation in other regions; use a separately declared external HTTPS load balancer there. Cloud Run returns a multi-value A/AAAA/CNAME record set for the mapping. Hypervibe keeps those traffic records DNS-only while Google validates ownership and manages TLS. Google recommends short-lived credentials over long-lived service account JSON keys; if you use a JSON key, rotate it and grant only the roles above. Connect with: hv_connections provider=\"cloudrun\" credentialsRef=\"file:/absolute/path/cloudrun.json\".)."
     ]
   },
   "publicHealth": {

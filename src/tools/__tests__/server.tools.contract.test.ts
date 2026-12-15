@@ -86,6 +86,7 @@ describe('server tool surface', () => {
       expect(instructions).toContain('hv_spec');
       expect(instructions).toContain('GCP always uses OpenTofu');
       expect(instructions).toContain('complete query string');
+      expect(instructions).toContain('Never use browser automation');
       expect(instructions).toContain('action="describe"');
       expect(instructions).toContain('hypervibe://guidance');
       expect(instructions).toContain('Always name the service selected');
@@ -93,6 +94,7 @@ describe('server tool surface', () => {
       expect(resources.resources).toContainEqual(expect.objectContaining({ uri: 'hypervibe://guidance' }));
       const guidance = await client.readResource({ uri: 'hypervibe://guidance' });
       const { HYPERVIBE_SERVER_INSTRUCTIONS } = await import('../../server.js');
+      expect(HYPERVIBE_SERVER_INSTRUCTIONS).toContain('Never use browser automation');
       expect(guidance.contents).toContainEqual(expect.objectContaining({ text: HYPERVIBE_SERVER_INSTRUCTIONS }));
       expect((await client.listTools()).tools.map(tool => tool.name).sort()).toEqual(EXPECTED_TOOLS);
     } finally {

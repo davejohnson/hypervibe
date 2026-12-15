@@ -23,8 +23,8 @@ import {
 } from '../domain/services/database-access.service.js';
 import type { CommandContext } from '../application/context.js';
 import type { Project } from '../domain/entities/project.entity.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
-import { getProjectScopeHints } from '../domain/services/project-scope.js';
+import { connectionFailureOptions, connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { projectConnectionContext } from '../domain/services/project-scope.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
@@ -118,17 +118,12 @@ async function resolveTemporaryExternalTarget(
   assertManagedEnvironmentUsesPostgres(ctx, environment);
   const result = await acquireManagedDatabaseAccess(project, environment, opts.service);
   if (!result.ok) {
-    const missingConnection = result.code === 'provider_error'
-      && result.connectionUnavailable
-      && result.provider;
-    const code = missingConnection ? 'MISSING_CONNECTION'
+    const setup = result.code === 'provider_error' && result.connectionUnavailable && result.provider
+      ? connectionFailureOptions(result, result.provider, projectConnectionContext(project))
+      : undefined;
+    const code = setup ? 'MISSING_CONNECTION'
       : result.code === 'provider_error' ? 'PROVIDER_ERROR'
       : 'NOT_FOUND';
-    const scope = getProjectScopeHints(project)
-      .find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
-    const setup = missingConnection
-      ? connectionSetupOptions(result.provider!, { project: project.name, scope })
-      : undefined;
     throw new HvError(code, result.error, {
       details: {
         provider: result.provider,

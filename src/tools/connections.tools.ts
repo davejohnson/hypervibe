@@ -5,7 +5,7 @@ import { selectedWorkerOperator } from '../application/project-management-state.
 import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
 import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
-import { connectionRoles } from '../domain/services/connection-roles.js';
+import { connectionRoles, keyPageProviders, pastedKeyRole } from '../domain/services/connection-roles.js';
 import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
 import { readLocalCloudAccounts } from '../application/cloud-login.js';
@@ -25,7 +25,7 @@ import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/servi
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
-import { connectCloudflareInBrowser, connectProviderKeyInBrowser, keyPageProviders, pastedKeyRole } from '../application/local-connect-page.js';
+import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
 import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -36,16 +36,16 @@ import {
   formatConnectionGuidance,
   getConnectionGuidance,
 } from '../domain/services/connection-guidance.js';
-import type { ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
+import type { ConnectionGuidance, ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, confirmField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall, CREDENTIAL_HANDOFF } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 import { currentWorkspaceDirectories, primaryWorkspaceDirectory, runWithWorkspaceDirectories } from '../lib/workspace-context.js';
 
-const CONTEXTUAL_SETUP_HINT = 'Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance.';
+const CONTEXTUAL_SETUP_HINT = 'Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance.' + ' ' + CREDENTIAL_HANDOFF;
 
 const MIGRATION_ACCESS_OPTIONS = new Set(['action', 'provider', 'project', 'environment', 'migrationAccess',
   'migrationSourceEnvironment', 'migrationStorage', 'gcpProjectId', 'region', 'confirm', 'gcpSetupPlanId']);
@@ -149,6 +149,7 @@ function setupDetails(provider: string, context: ConnectionGuidanceContext) {
 type ProviderDiscoveryEntry = {
   name: string;
   displayName: string;
+  setupMethod?: ConnectionGuidance['setupMethod'];
   setupHelpUrl?: string;
   setupHelpUrls?: Array<{ label: string; url: string }>;
   tokenType?: string;
@@ -166,7 +167,7 @@ type ProviderDiscoveryEntry = {
 
 function providerDiscoveryEntry(metadata: Pick<
   ProviderMetadata,
-  'name' | 'displayName' | 'setupHelpUrl' | 'credentialsSchema' | 'credentials' | 'maturity' | 'lifecycle'
+  'name' | 'displayName' | 'credentialsSchema' | 'credentials' | 'maturity' | 'lifecycle'
 >, context: ConnectionGuidanceContext = {}): ProviderDiscoveryEntry {
   const guidance = getConnectionGuidance(metadata.name, context);
   const browserSignIn = metadata.credentials?.guidedSetupAction;
@@ -184,9 +185,10 @@ function providerDiscoveryEntry(metadata: Pick<
     ...(metadata.credentials?.environmentVariableAliases?.length
       ? { environmentVariableAliases: metadata.credentials.environmentVariableAliases }
       : {}),
-    ...(guidance?.setupUrl || metadata.setupHelpUrl ? { setupHelpUrl: guidance?.setupUrl ?? metadata.setupHelpUrl } : {}),
+    ...(guidance?.setupUrl ? { setupHelpUrl: guidance.setupUrl } : {}),
     ...(guidance?.setupUrls?.length ? { setupHelpUrls: guidance.setupUrls } : {}),
     ...(guidance ? {
+      setupMethod: guidance.setupMethod,
       tokenType: guidance.tokenType,
       requiredPermissions: guidance.permissions,
       credentialExample: guidance.credentialExample,
@@ -511,8 +513,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       // One key pasted on Hypervibe's local page: a provider's management key, or the GitHub package key when it is named.
       const requestedKey = credentialsKey?.trim() || (typeof role === 'string' ? role : role?.length === 1 ? role[0] : undefined);
-      const keyRole = requestedAction === 'connect' && (provider !== 'github' || requestedKey === 'packageReadToken')
-        ? pastedKeyRole(provider, requestedKey) : undefined;
+      const keyRole = requestedAction === 'connect' ? pastedKeyRole(provider, requestedKey) : undefined;
       if (keyRole) {
         const { project: contextProject } = provider === 'github' ? await resolveGuidanceContext(true)
           : await resolveGuidanceContext().catch(() => ({ project: undefined }));
@@ -537,8 +538,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             ? { hint: 'Run hv_plan and hv_apply to send the key to the deploy workflow.', next: ['hv_plan'] }
             : { next: ['hv_launch', 'hv_plan'] })
           : commandSuccess(result, {
-            hint: `Tell the user a ${keyRole.issuer} page is open in their browser and give them the link in case it did not open. They paste the key there, never in chat or a file. Call action="connect" again after they finish.`,
-            agentInstruction: { action: 'ask_user', message: `Ask the user to paste the ${keyRole.issuer} key in the browser tab that opened, then continue.` },
+            hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
             next: ['hv_connections'],
           });
       }
@@ -589,8 +589,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         }
         const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
         return commandSuccess(result, {
-          hint: `Tell the user a ${label} keyless OIDC setup page is open in their browser and give them the link in case it did not open. They paste their temporary credential there, never in chat or a file. Call action="connect" provider="${provider}" again after they finish.`,
-          agentInstruction: { action: 'ask_user', message: `Ask the user to finish the keyless ${label} OIDC setup in the browser tab that opened, then continue.` },
+          hint: result.url ? `Have the user finish keyless ${label} setup on the private page, then repeat action="connect" provider="${provider}".` : result.message,
           next: ['hv_connections'],
         });
       }
@@ -607,8 +606,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return result.status === 'connected'
           ? commandSuccess(result, { next: ['hv_launch', 'hv_plan'] })
           : commandSuccess(result, {
-            hint: 'Tell the user a Cloudflare page is open in their browser and give them the link in case it did not open. Call action="connect" again after they finish.',
-            agentInstruction: { action: 'ask_user', message: 'Ask the user to finish connecting Cloudflare in the browser tab that opened, then continue.' },
+            hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
             next: ['hv_connections'],
           });
       }
@@ -635,10 +633,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           ...(scope ? { scope } : {}),
         };
         const metadata = providerRegistry.getMetadata(provider) ?? secretManagerRegistry.getMetadata(provider)!;
+        const connectionSetup = connectionSetupDetails(provider, { ...context, ...(formRoles ? { requiredCredentialKeys: formRoles } : {}) });
         return commandSuccess({
           provider: role ? { name: provider, displayName: metadata.displayName } : providerDiscoveryEntry(metadata, context),
-          connectionSetup: connectionSetupDetails(provider, { ...context, ...(formRoles ? { requiredCredentialKeys: formRoles } : {}) }),
-        }, { hint: 'Setup guidance only; no credential was resolved, connection verified, or setup preview created. Provider-owned bootstrap takes precedence. Preserve the complete returned URL and review the remaining manual fields.' });
+          connectionSetup,
+        }, {
+          hint: 'Setup guidance only. No credential was resolved, connection verified or setup preview created. Provider-owned bootstrap takes precedence.',
+        });
       }
       const sharedGcpFields = {
         gcpProjectId,

@@ -136,6 +136,11 @@ may leave some fields manual; report those honestly. The application should
 construct contextual links rather than requiring the agent to recreate a
 provider's permission or URL contract.
 
+The user handles all credential forms privately. Never operate them with
+browser tools, even if you intend to stop before a key appears. A private
+Hypervibe page may give the user a place to paste the key. Share that link
+separately from the provider's creation link.
+
 When the returned `credentialExample` uses `action="connect"`, run it: a local
 page opens where the person signs in or pastes the key, and Hypervibe stores it
 encrypted. Nothing is saved in the app's `.env` and nothing goes through chat.

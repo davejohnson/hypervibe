@@ -672,7 +672,6 @@ providerRegistry.register({
     displayName: 'SendGrid',
     category: 'email',
     credentialsSchema: SendGridCredentialsSchema,
-    setupHelpUrl: 'https://app.sendgrid.com/settings/api_keys',
     credentials: {
       defaultScalarKey: 'apiKey',
       localEnvInputs: localConnectionRoleInputs('sendgrid'),

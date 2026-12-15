@@ -764,7 +764,6 @@ providerRegistry.register({
     displayName: 'Amazon RDS',
     category: 'database',
     credentialsSchema: RdsCredentialsSchema,
-    setupHelpUrl: 'https://console.aws.amazon.com/iam/home#/security_credentials',
     maturity: {
       lifecycle: {
         database: { status: 'planned', reason: 'The OpenTofu engine manages this resource lifecycle; this adapter provides connections and existing-resource operations only.' },

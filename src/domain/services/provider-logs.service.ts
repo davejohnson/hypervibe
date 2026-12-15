@@ -18,7 +18,9 @@ import { isErrorLike } from './log-severity.js';
 export { isErrorLike } from './log-severity.js';
 
 /** Adapter resolution failed before a provider log API could be called. */
-export class ProviderLogsConnectionError extends Error {}
+export class ProviderLogsConnectionError extends Error {
+  constructor(message: string, readonly connectionMissing?: boolean) { super(message); }
+}
 
 export interface ProviderLogsReadErrorDetails {
   message: string;
@@ -131,6 +133,14 @@ export function logsBuildUnsupportedMessage(provider: string): string {
   return `logs_build currently supports ${supported.join(', ') || '(none)'} only (provider: ${provider}).`;
 }
 
+async function providerForLogs(provider: string, project: Project, environment: Environment) {
+  const result = await adapterFactory.getProviderAdapter(provider, project, undefined, { environment });
+  if (!result.success || !result.adapter) {
+    throw new ProviderLogsConnectionError(result.error || `Failed to create ${provider} adapter`, result.connectionMissing);
+  }
+  return result.adapter;
+}
+
 export async function fetchProviderLogs(
   provider: string,
   project: Project,
@@ -139,11 +149,7 @@ export async function fetchProviderLogs(
   lines: number,
   options: { errorsOnly?: boolean } = {}
 ): Promise<ProviderRuntimeLogsResult> {
-  const result = await adapterFactory.getProviderAdapter(provider, project, undefined, { environment });
-  if (!result.success || !result.adapter) {
-    throw new ProviderLogsConnectionError(result.error || `Failed to create ${provider} adapter`);
-  }
-  const runtimeLogsAdapter = result.adapter;
+  const runtimeLogsAdapter = await providerForLogs(provider, project, environment);
   if (!isProviderRuntimeLogsAdapter(runtimeLogsAdapter)) {
     throw new NotSupportedError(provider, 'log reads');
   }
@@ -179,11 +185,7 @@ export async function fetchProviderDeployments(
   serviceName: string | undefined,
   limit: number
 ): Promise<ProviderDeployment[]> {
-  const result = await adapterFactory.getProviderAdapter(provider, project, undefined, { environment });
-  if (!result.success || !result.adapter) {
-    throw new ProviderLogsConnectionError(result.error || `Failed to create ${provider} adapter`);
-  }
-  const deploymentsAdapter = result.adapter;
+  const deploymentsAdapter = await providerForLogs(provider, project, environment);
   if (!isProviderDeploymentsAdapter(deploymentsAdapter)) {
     throw new NotSupportedError(provider, 'deployment listing', logsDeploymentsUnsupportedMessage(provider));
   }
@@ -210,11 +212,7 @@ export async function fetchProviderBuildLogs(
   serviceName: string,
   deploymentId?: string
 ): Promise<{ deploymentId: string; buildLogs: string }> {
-  const result = await adapterFactory.getProviderAdapter(provider, project, undefined, { environment });
-  if (!result.success || !result.adapter) {
-    throw new ProviderLogsConnectionError(result.error || `Failed to create ${provider} adapter`);
-  }
-  const buildLogsAdapter = result.adapter;
+  const buildLogsAdapter = await providerForLogs(provider, project, environment);
   if (!isProviderBuildLogsAdapter(buildLogsAdapter)) {
     throw new NotSupportedError(provider, 'build log reads', logsBuildUnsupportedMessage(provider));
   }

@@ -6,7 +6,8 @@ import {
   getAppStoreConnectAdapter,
   summarizeBuild,
 } from '../domain/services/appstore-ops.service.js';
-import { connectionSetupOptions, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
+import { CREDENTIAL_PAGES } from '../domain/services/connection-roles.js';
 import { projectField } from './schemas.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { submitAppStoreRelease } from '../application/appstore-submit.js';
@@ -26,8 +27,8 @@ function adapterOrThrow(scopeHint?: string, project?: string): ConnectedAppStore
   const result = getAppStoreConnectAdapter(scopeHint);
   if ('error' in result) {
     throw new HvError('MISSING_CONNECTION', result.error, {
-      ...connectionSetupOptions('appstoreconnect', { project, scope: scopeHint }),
-      hint: SETUP_HINT,
+      ...connectionFailureOptions(result, 'appstoreconnect', { project, scope: scopeHint }),
+      ...(result.connectionMissing && { hint: SETUP_HINT }),
     });
   }
   return result.adapter;
@@ -104,7 +105,7 @@ type StatusSection = (typeof STATUS_SECTIONS)[number];
 export function registerHvAppstoreTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_appstore_status',
-    'Read-only App Store Connect overview for an app: TestFlight builds, beta groups, testers, App Store submission readiness, and App ID capabilities. Use include to limit scope. Requires an appstoreconnect connection (API key from https://appstoreconnect.apple.com/access/integrations/api).',
+    `Read-only App Store Connect overview for an app: TestFlight builds, beta groups, testers, App Store submission readiness, and App ID capabilities. Use include to limit scope. Requires an appstoreconnect connection (API key from ${CREDENTIAL_PAGES.appstoreconnect}).`,
     {
       appIdentifier: z.string().describe('App bundle identifier (e.g. com.example.myapp)'),
       include: z.array(z.enum(STATUS_SECTIONS)).optional().describe('Sections to include (default: all of builds, groups, testers, readiness, capabilities)'),

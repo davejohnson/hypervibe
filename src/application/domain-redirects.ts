@@ -29,7 +29,7 @@ import {
 } from '../domain/plan/domain-redirects.contract.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
-import { CLOUDFLARE_TOKEN_URLS, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
+import { cloudflareTokenForm, formatConnectionGuidance } from '../domain/services/connection-guidance.js';
 import { cloudflareScopeHintsForDomain } from '../domain/services/domain-scope.js';
 import { environmentDomainRedirects } from '../domain/services/infrastructure-engine-selection.js';
 import { resolveDomainRedirectDns } from '../domain/spec/domain-redirects.js';
@@ -220,8 +220,8 @@ async function access(ctx: CommandContext, target: EnginePlanParams) {
     if (rulesetObs.status === 'forbidden') {
       return stop(
         `The Cloudflare token for ${resolved.zoneName} cannot access Single Redirect rules. `
-        + `Create a replacement token with Zone > Single Redirect > Edit using this pre-filled link: ${CLOUDFLARE_TOKEN_URLS.user}, `
-        + `then reconnect with hv_connections provider="cloudflare" action="connect" scope="${resolved.zoneName}".`
+        + cloudflareTokenForm('user', { scope: resolved.zoneName, accountId: resolved.accountId, zoneId: resolved.zoneId }, 'Zone > Single Redirect > Edit')
+        + `. Then reconnect with hv_connections provider="cloudflare" action="connect" scope="${resolved.zoneName}".`
       );
     }
     return {

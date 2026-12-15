@@ -36,7 +36,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         .describe('Exact confirmActions from a needs_confirmation result, passed only after the user approved them.'),
     },
     wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, setupPreviewId, planId, confirmActions, approveAccess }) => {
-      if (approveAccess?.includes('ci-release')) return commandError('VALIDATION', 'Open the saved CI release access review and continue using its browser approval.');
+      if (approveAccess?.includes('ci-release')) return commandError('VALIDATION', 'Share the saved CI release access review with the owner and wait for their browser approval.');
       if (browserAccess === 'ci-release' && stopAfter && stopAfter !== 'ci-workflow') {
         return commandError('VALIDATION', 'This browser approval is for preparing the release workflow. Continue with stopAfter=ci-workflow.');
       }
@@ -114,18 +114,16 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           return commandSuccess(result, {
             warnings,
             hint: 'A connect page is open in the user\'s browser. Share the link in case it did not open, then call hv_launch again once they finish.',
-            agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
+            ...((result.provider === 'aws' || result.provider === 'azure') && { agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
               ? 'Ask the user to sign in to Microsoft on the page that opened and approve the setup there.'
-              : result.provider === 'aws' ? 'Ask the user to sign in to AWS on the page that opened and approve the setup there.'
-              : 'Ask the user to finish the one-step connect page in their browser (create a token in Cloudflare, paste it, click Connect).' },
+              : 'Ask the user to sign in to AWS on the page that opened and approve the setup there.' } }),
             next: ['hv_launch'],
           });
         case 'needs_secrets':
           return commandSuccess(result, {
             warnings,
-            hint: !result.url ? 'The keys page was not finished and has closed. Call hv_launch again to reopen it; the user then adds the listed keys there.'
+            hint: !result.url ? result.message
               : 'A local page is open in the user\'s browser to add the keys the app needs from outside services. Share the link in case it did not open, then call hv_launch again once they have saved every key.',
-            agentInstruction: { action: 'ask_user', message: 'Ask the user to add each listed key on the local page (each has a link to where it is created). Never ask for key values in chat.' },
             next: ['hv_launch'],
           });
         case 'needs_access': {

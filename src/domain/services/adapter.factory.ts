@@ -13,7 +13,7 @@ import type { EnvironmentSpec } from '../spec/spec.schema.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection, gcpCredentialsMatchProject, gcpConnectionScope, gcpEnvironmentBindingConflict } from './gcp-environment-target.js';
 import { getProjectScopeHints } from './project-scope.js';
-import { formatConnectionGuidance } from './connection-guidance.js';
+import { connectionVerificationMessage, formatConnectionGuidance } from './connection-guidance.js';
 
 /**
  * Result of resolving an adapter
@@ -24,6 +24,8 @@ export interface AdapterResult<T> {
   error?: string;
   /** Actual verified connection selected, distinct from the requested capability provider. */
   connectionProvider?: string;
+  /** Only confirmed absence calls for setup. A saved connection may just need verification. */
+  connectionMissing?: true;
 }
 
 interface AdapterEnvironment {
@@ -307,6 +309,7 @@ export class AdapterFactory {
     if (!connection) {
       return {
         success: false,
+        connectionMissing: true,
         error: `No connection found for ${providerName}${target ? ` in Google Cloud project ${target.projectId}` : ''}. ${formatConnectionGuidance(providerName)}`,
       };
     }
@@ -314,7 +317,7 @@ export class AdapterFactory {
     if (connection.status !== 'verified') {
       return {
         success: false,
-        error: `Connection for ${providerName} is not verified (status: ${connection.status}). Re-run hv_connections provider="${providerName}" action="verify" after confirming token type and permissions. ${formatConnectionGuidance(providerName)}`,
+        error: connectionVerificationMessage(connection),
       };
     }
 
@@ -355,7 +358,7 @@ export class AdapterFactory {
       project ? getProjectScopeHints(project) : undefined, project, selection
     );
     if (!base.success || !base.adapter) {
-      return { success: false, error: base.error || `No ${providerName} adapter available` };
+      return { success: false, connectionMissing: base.connectionMissing, error: base.error || `No ${providerName} adapter available` };
     }
     try {
       return { success: true, adapter: await derive(base.adapter, { project }) as T, connectionProvider: base.connectionProvider };

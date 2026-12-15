@@ -7,7 +7,7 @@ not follow automatically from a deployment request.
 ## Connect hosted reporting
 
 Use `hv_cloud_pair` with `action="start"` for the current repository. Present the
-returned direct `verificationUrl` and offer to open it. After the user approves,
+exact `verificationUrl` and `userCode`. Leave the page to the owner. After approval,
 check `action="status"`. Follow pending or expired outcomes honestly.
 
 The repository spec and selected code-host installation establish the project
@@ -38,6 +38,10 @@ Offer the exact approval URL and explain the provider role, destination,
 environment, and requested keys without values. The owner supplies the secret
 privately; the agent never asks them to put it into the conversation. Existing
 access or a lookalike resource is not evidence that this invitation completed.
+
+If access expires or is rejected, use the returned `hv_cloud_requests`
+call with `action="authorize"`. Check status before continuing. Never
+automatically resend an invitation or repeat a confirmed import.
 
 For one-time import, verify the displayed destination and comparison evidence,
 obtain the required receive confirmation, and follow the returned local

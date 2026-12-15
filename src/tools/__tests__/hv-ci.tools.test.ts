@@ -1,13 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
-import { mkdtempSync, rmSync } from 'fs';
-import { tmpdir } from 'os';
-import path from 'path';
+import { connectToolClient, setupToolDatabase } from './tool-client.js';
+import { expectActionableConnectionSetup } from './tool-result.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createMcpCommandRegistrar } from '../../interfaces/mcp/adapter.js';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import '../../adapters/providers/railway/railway.adapter.js';
 import '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ProjectRepository } from '../../adapters/db/repositories/project.repository.js';
@@ -21,25 +16,15 @@ import { SpecStore } from '../../domain/spec/spec.store.js';
 import { environmentDeploymentContractHash } from '../../domain/services/deployment-contract.service.js';
 import * as credentialActivation from '../../adapters/providers/github/github-credential-activation.js';
 
-let tempDir: string;
-
+beforeEach(setupToolDatabase);
 beforeEach(() => {
-  SqliteAdapter.resetInstance();
-  tempDir = mkdtempSync(path.join(tmpdir(), 'hypervibe-hv-ci-'));
-  SqliteAdapter.getInstance(path.join(tempDir, 'test.db')).migrate();
-
-  const github = new ConnectionRepository().create({
-    provider: 'github',
+  new ConnectionRepository().upsertVerifiedBatch([{
+    provider: 'github', scope: null,
     credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'gh-token' }),
-  });
-  new ConnectionRepository().updateStatus(github.id, 'verified');
+  }]);
 });
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  SqliteAdapter.resetInstance();
-  rmSync(tempDir, { recursive: true, force: true });
-});
+afterEach(() => { vi.restoreAllMocks(); });
 
 function seedProject(policies?: Record<string, unknown>) {
   return new ProjectRepository().create({
@@ -53,22 +38,15 @@ function seedProject(policies?: Record<string, unknown>) {
 async function makeClient() {
   const server = new McpServer({ name: 'hv-ci-test', version: '1.0.0' });
   registerHvCiTools(createMcpCommandRegistrar(server), createToolContext());
-  const client = new Client({ name: 'hv-ci-test-client', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return {
-    async call(name: string, args: Record<string, unknown> = {}) {
-      const result = await client.callTool({ name, arguments: args });
-      return parseToolEnvelope(result) as Record<string, any>;
-    },
-    async close() {
-      await client.close();
-      await server.close();
-    },
-  };
+  return connectToolClient(server, 'hv-ci-test-client');
 }
 
 describe('hv_ci_status', () => {
+  const failedDeployJob = {
+    id: 99, run_id: 123, name: 'deploy', status: 'completed', conclusion: 'failure',
+    started_at: '2026-06-26T20:16:30Z', completed_at: '2026-06-26T20:17:00Z',
+    html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99', steps: [],
+  };
   const run = { id: 42, path: '.github/workflows/live.yml', status: 'in_progress', conclusion: null, head_sha: 'abc',
     head_branch: 'main', event: 'workflow_dispatch', run_attempt: 2,
     repository: { full_name: 'davejohnson/billforge' }, head_repository: { full_name: 'davejohnson/billforge' } };
@@ -183,7 +161,7 @@ describe('hv_ci_status', () => {
       });
     }
     const file = '.github/workflows/contracts.yml';
-    const workflow = [
+    let workflow = [
       'on: { schedule: [{ cron: "17 13 * * *" }] }',
       'jobs:', '  compare:', '    runs-on: ubuntu-latest', '    steps:',
       '      - uses: actions/checkout@v6',
@@ -210,15 +188,32 @@ describe('hv_ci_status', () => {
       const result = await status();
       expect(result.ok).toBe(true);
       expect(result.warnings).toEqual([expect.stringMatching(/contracts\.yml.*example\/client.*CLIENT_READ.*repository secrets.*read-only/i)]);
+      expect(result.agentInstruction?.message).toContain('Never use browser automation');
+      expect(result.data.workflowAccess).toEqual([{ workflow: file, target: 'example/client', secretName: 'CLIENT_READ' }]);
+      expect(JSON.stringify(result)).not.toMatch(/settings\/tokens|personal-access-tokens|workflow-access\?/);
+      workflow = workflow.replace('example/client', 'davejohnson/client');
+      const eligible = await status();
+      const review = 'https://hypervibe.dev/app/workflow-access?source=davejohnson%2Fbillforge&target=davejohnson%2Fclient&workflow=contracts.yml';
+      expect(eligible.data.workflowAccess).toEqual([{
+        workflow: file, target: 'davejohnson/client', secretName: 'CLIENT_READ', recommendedSetupUrl: review,
+      }]);
+      expect(eligible.warnings[0]).toContain(review);
+      expect(eligible.agentInstruction.message).toContain('recommendedSetupUrl');
+      expect(eligible.agentInstruction.message).toContain('both repositories are private');
+      expect(eligible.agentInstruction.message).toContain('Never use browser automation');
       inventory = Response.json({ message: 'private-provider-error' }, { status: 403 });
       const unknown = await status();
+      expect(unknown.data.workflowAccess).toBeUndefined();
       expect(unknown.warnings).toEqual([expect.stringMatching(/could not verify.*CLIENT_READ/i)]);
       expect(JSON.stringify(unknown)).not.toContain('private-provider-error');
       const date = '2026-01-01T00:00:00Z';
       inventory = Response.json({ total_count: 1, secrets: [{ name: 'client_read', created_at: date, updated_at: date }] });
-      expect((await status()).warnings).toBeUndefined();
+      const resolved = await status();
+      expect(resolved.warnings).toBeUndefined();
+      expect(resolved.data.workflowAccess).toBeUndefined();
+      expect(resolved.agentInstruction).toBeUndefined();
       expect(requests.every(request => request.startsWith('GET /repos/davejohnson/billforge'))).toBe(true);
-      expect(requests.filter(request => request.endsWith('/actions/secrets'))).toHaveLength(3);
+      expect(requests.filter(request => request.endsWith('/actions/secrets'))).toHaveLength(4);
       workflows = [];
       expect((await status()).warnings).toEqual([expect.stringMatching(/incomplete/i)]);
       workflows = [{ path: 123 }];
@@ -356,17 +351,7 @@ describe('hv_ci_status', () => {
     seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
-      jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-06-26T20:16:30Z',
-        completed_at: '2026-06-26T20:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-        steps: [],
-      }],
+      jobs: [failedDeployJob],
     });
     const getLogs = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs');
     const t = await makeClient();
@@ -423,14 +408,9 @@ describe('hv_ci_status', () => {
     const listJobs = vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
       jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
+        ...failedDeployJob,
         started_at: '2026-06-26T20:16:10Z',
         completed_at: '2026-06-26T20:17:10Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
         steps: [{
           number: 4,
           name: 'Deploy image',
@@ -483,17 +463,7 @@ describe('hv_ci_status', () => {
           html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/98',
           steps: [],
         },
-        {
-          id: 99,
-          run_id: 123,
-          name: 'deploy',
-          status: 'completed',
-          conclusion: 'failure',
-          started_at: '2026-06-26T20:16:30Z',
-          completed_at: '2026-06-26T20:17:00Z',
-          html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-          steps: [],
-        },
+        failedDeployJob,
       ],
     });
     const logs = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue('line one\nline two\nline three');
@@ -518,20 +488,10 @@ describe('hv_ci_status', () => {
   });
 
   it('diagnoses GHCR image pull permission failures from GitHub Actions logs', async () => {
-    seedProject();
+    const project = seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
-      jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-06-26T20:16:30Z',
-        completed_at: '2026-06-26T20:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-        steps: [],
-      }],
+      jobs: [failedDeployJob],
     });
     vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
       'Run docker buildx imagetools inspect "ghcr.io/***/apreskeys.com:dde84d02" >/dev/null',
@@ -540,7 +500,18 @@ describe('hv_ci_status', () => {
     ].join('\n'));
     const t = await makeClient();
 
-    const res = await t.call('hv_ci_status', { project: 'billforge', include: ['logs'], runId: 123 });
+    const logs = (repo?: string) => t.call('hv_ci_status', { project: project.name, include: ['logs'], runId: 123, repo });
+    const expectNoKey = (result: Awaited<ReturnType<typeof logs>>) => {
+      expect(result.data.diagnostics[0].code).toBe('GHCR_IMAGE_PULL_FORBIDDEN');
+      expect(JSON.stringify(result)).not.toMatch(/settings\/tokens|packageReadToken/);
+    };
+    expectNoKey(await logs());
+    new SpecStore().replace(project, {
+      version: 1, project: project.name, gitRemoteUrl: project.gitRemoteUrl,
+      environments: { site: { hosting: { provider: 'railway' }, services: { web: {} },
+        deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } },
+    });
+    const res = await logs();
 
     expect(res.ok).toBe(true);
     expect(res.data.diagnostics).toContainEqual(expect.objectContaining({
@@ -549,8 +520,19 @@ describe('hv_ci_status', () => {
       jobName: 'deploy',
     }));
     expect(res.data.diagnostics[0].summary).toContain('Railway will show no new deploy attempt');
-    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('https://github.com/settings/tokens/new?scopes=read:packages'));
+    expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining(res.data.diagnostics[0].connectionSetup.recommendedSetupUrl));
     expect(res.data.diagnostics[0].next).toContainEqual(expect.stringContaining('action="connect" role="packageReadToken"'));
+    expect(res.data.diagnostics[0].connectionSetup?.recommendedSetupUrl).toContain('https://github.com/settings/tokens/new?');
+    const link = new URL(res.data.diagnostics[0].connectionSetup.recommendedSetupUrl);
+    expect(link.searchParams.get('scopes')).toBe('read:packages');
+    expect(link.searchParams.get('description')).toBe('billforge: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
+    expect(res.agentInstruction?.message).toContain('Never use browser automation');
+    expectNoKey(await logs('example/other'));
+    new ConnectionRepository().upsertVerifiedBatch([{ provider: 'github', scope: 'davejohnson/*',
+      credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'verified-owner' }) }]);
+    const scoped = await logs();
+    expect(scoped.data.diagnostics[0].connectionSetup.credentialExample)
+      .toBe('hv_connections project="billforge" provider="github" scope="davejohnson/*" action="connect" role="packageReadToken"');
     await t.close();
   });
 
@@ -558,17 +540,7 @@ describe('hv_ci_status', () => {
     seedProject();
     vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunJobs').mockResolvedValue({
       total_count: 1,
-      jobs: [{
-        id: 99,
-        run_id: 123,
-        name: 'deploy',
-        status: 'completed',
-        conclusion: 'failure',
-        started_at: '2026-07-04T18:16:30Z',
-        completed_at: '2026-07-04T18:17:00Z',
-        html_url: 'https://github.com/davejohnson/billforge/actions/runs/123/job/99',
-        steps: [],
-      }],
+      jobs: [{ ...failedDeployJob, started_at: '2026-07-04T18:16:30Z', completed_at: '2026-07-04T18:17:00Z' }],
     });
     vi.spyOn(GitHubAdapter.prototype, 'getWorkflowJobLogs').mockResolvedValue([
       'Node 20 is being deprecated. This workflow is running with Node 24 by default.',

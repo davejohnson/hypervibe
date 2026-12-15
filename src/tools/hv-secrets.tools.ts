@@ -4,7 +4,7 @@ import { localRepositoryFor } from '../application/local-repository.js';
 import { isEngineManaged } from '../application/infrastructure-engine.js';
 import type { CommandContext } from '../application/context.js';
 import type { CommandRegistrar } from '../application/commands.js';
-import { commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
+import { CREDENTIAL_HANDOFF, commandError, commandErrorFromUnknown, commandSuccess, continueWith, HvError, wrapCommandHandler, noSpec, CORRECT_CALL } from '../application/results.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
@@ -12,13 +12,14 @@ import {
   SECRET_MANAGER_PROVIDERS,
 } from '../domain/ports/secretmanager.port.js';
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
+import { requireVerifiedConnection } from '../application/spec-connections.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { boundHostingServices, readHostingEnvVars } from '../domain/services/hosting-env.service.js';
 import { environmentName } from '../domain/spec/environment-names.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { getProjectScopeHints } from '../domain/services/project-scope.js';
+import { projectConnectionContext } from '../domain/services/project-scope.js';
 import { envField, projectField } from './schemas.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 
@@ -29,12 +30,7 @@ async function managerAdapter(
   provider: (typeof SECRET_MANAGER_PROVIDERS)[number],
   project?: string
 ) {
-  const connection = ctx.repos.connections.findByProvider(provider);
-  if (!connection || connection.status !== 'verified') {
-    throw new HvError('MISSING_CONNECTION', `No verified connection for ${provider}.`, {
-      ...connectionSetupOptions(provider, { project }),
-    });
-  }
+  const connection = requireVerifiedConnection(ctx, provider, project);
   const credentials = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
   const adapter = secretManagerRegistry.createAdapter(provider, credentials);
   await adapter.connect(credentials);
@@ -136,6 +132,9 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         const revealed = await revealGeneratedSecret(ctx, { project, spec: specResult.spec, environmentName: env, key: requested[0]! });
         if (revealed.status === 'blocked') return commandError('VALIDATION', revealed.message);
         return commandSuccess(revealed, {
+          ...(revealed.status === 'waiting' && {
+            agentInstruction: { action: 'ask_user', message: `Only the user may view the secret. Share the private link if present. ${CREDENTIAL_HANDOFF}` },
+          }),
           hint: revealed.status === 'viewed'
             ? `The user copied ${revealed.key} on the local page. The value was not returned to you; do not ask for it.`
             : 'Tell the user the page is open in their browser and give them the link. The value is shown only there; never ask them to paste it into chat.',
@@ -159,8 +158,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
             ? `Saved ${result.keys.join(', ')}. Run hv_launch env="${env}" (or hv_plan scope="infrastructure" and hv_apply) to move its services onto them.`
             : `Every key ${env} needs already has a value.`, next: ['hv_launch'] });
         }
-        return commandSuccess(result, { hint: 'Tell the user the page is open in their browser and give them the link. Call again after they finish.',
-          agentInstruction: { action: 'ask_user', message: 'Ask the user to add each key on the page that opened (never in chat), then continue.' } });
+        return commandSuccess(result, { hint: result.message });
       }
       const selectedProject = projectRef
         ? ctx.resolveProjectOrThrow({ project: projectRef })
@@ -233,11 +231,8 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
       }
       if (!result.success) {
         if (result.connectionUnavailable) {
-          const scope = getProjectScopeHints(project)
-            .find((hint) => !hint.includes('://') && !hint.includes('github.com/'));
-          return commandError('MISSING_CONNECTION', message(result.error), {
-            ...connectionSetupOptions(result.provider, { project: project.name, scope }),
-          });
+          return commandError('MISSING_CONNECTION', message(result.error),
+            connectionFailureOptions(result, result.provider, projectConnectionContext(project)));
         }
         return commandError('PROVIDER_ERROR', message(result.error));
       }
@@ -287,12 +282,8 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
         const { owner, repo: repoName } = githubRepoForProject(project, repo);
         const gh = getGitHubAdapter(`${owner}/${repoName}`);
         if ('error' in gh) {
-          return commandError('MISSING_CONNECTION', gh.error, {
-            ...connectionSetupOptions('github', {
-              project: project?.name,
-              scope: `${owner}/${repoName}`,
-            }),
-          });
+          return commandError('MISSING_CONNECTION', gh.error,
+            connectionFailureOptions(gh, 'github', { project: project?.name, scope: `${owner}/${repoName}` }));
         }
         const secrets = await gh.adapter.listSecrets(owner, repoName);
         sections.github = {

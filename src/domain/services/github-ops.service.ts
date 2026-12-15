@@ -16,7 +16,7 @@ import { projectSpecSchema, type IosSpec } from '../spec/spec.schema.js';
 import { stripRetiredSpecFields } from '../spec/retired-spec-fields.js';
 import { effectiveRuntimeInstallCommand, type ProjectRuntime } from '../spec/project-runtime.js';
 import { providerRegistry } from '../registry/provider.registry.js';
-import { formatConnectionGuidance } from './connection-guidance.js';
+import { connectionVerificationMessage, formatConnectionGuidance } from './connection-guidance.js';
 import { buildIosReleaseWorkflow, CLOUD_RUN_IOS_RELEASE_RENDERER_REVISION, IOS_RELEASE_WORKFLOW_RENDERER_REVISION } from './ios-release-workflow.service.js';
 import { resolveReviewedBranchDeployTargets } from './managed-ci-targets.js';
 import {
@@ -44,11 +44,12 @@ const projectSpecRepo = new ProjectSpecRepository();
  * @param scopeHint - Optional scope hint (e.g., "owner/repo" or "owner/*") for finding scoped tokens
  */
 /** `connectionScope` is the scope of the saved connection that matched (null for the unscoped one), not the repository asked about. */
-export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter; connectionScope: string | null } | { error: string } {
-  const connection = connectionRepo.findBestVerifiedMatch('github', scopeHint);
+export function getGitHubAdapter(scopeHint?: string): { adapter: GitHubAdapter; connectionScope: string | null } | { error: string; connectionMissing?: true } {
+  const connection = connectionRepo.findPreferredMatch('github', scopeHint);
   if (!connection) {
-    return { error: `No verified GitHub connection found. ${formatConnectionGuidance('github', { scope: scopeHint })}` };
+    return { connectionMissing: true, error: `No verified GitHub connection found. ${formatConnectionGuidance('github', { scope: scopeHint })}` };
   }
+  if (connection.status !== 'verified') return { error: connectionVerificationMessage(connection) };
 
   const secretStore = getSecretStore();
   const credentials = secretStore.decryptObject<GitHubCredentials>(connection.credentialsEncrypted);

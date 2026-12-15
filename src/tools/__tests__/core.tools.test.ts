@@ -9,12 +9,11 @@ import * as publishedSetup from '../../application/production-git.js';
 import * as careBranch from '../../application/project-care-defaults.js';
 import { createHash } from 'crypto';
 import { execFileSync } from 'child_process';
-import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
+import { connectToolClient } from './tool-client.js';
+import { expectActionableConnectionSetup } from './tool-result.js';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
@@ -113,20 +112,7 @@ afterEach(() => {
 async function makeClient() {
   const { createServer } = await import('../../server.js');
   const server = createServer();
-  const client = new Client({ name: 'core-tools-test', version: '1.0.0' });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-  return {
-    client,
-    async call(name: string, args: Record<string, unknown>) {
-      const result = await client.callTool({ name, arguments: args });
-      return parseToolEnvelope(result) as Record<string, any>;
-    },
-    async close() {
-      await client.close();
-      await server.close();
-    },
-  };
+  return connectToolClient(server, 'core-tools-test');
 }
 
 const SPEC = {
@@ -3590,7 +3576,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
     if (primary === 'global') expect(setup.credentialExample).not.toContain('scope=');
     expect(syncPlan.agentInstruction).toMatchObject({ action: 'ask_user' });
     expect(syncPlan.agentInstruction.message).toContain('exact clickable setup links');
-    expect(syncPlan.agentInstruction.message).toContain('offer to open');
+    expect(syncPlan.agentInstruction.message).toContain('Never use browser automation');
     expect(syncPlan.agentInstruction.message).toContain('real local path');
     expect(syncPlan.agentInstruction.message).not.toContain('ask the user for an exported token');
 
@@ -5017,7 +5003,7 @@ describe('hv_plan / hv_status / hv_apply', () => {
       provider: 'railway',
       project: 'core-spec-app',
     });
-    expect(apply.agentInstruction.message).toContain('offer to open');
+    expect(apply.agentInstruction.message).toContain('Never use browser automation');
     expect(apply.agentInstruction.message).toContain('complete credentialExample');
     expect(apply.next).toEqual(['hv_connections', 'hv_plan', 'hv_apply']);
     await t.close();

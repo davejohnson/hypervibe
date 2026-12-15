@@ -154,9 +154,18 @@ export function registerCloudRequestCommands(commands: CommandRegistrar, context
         state = next;
       };
       const pairing = createHypervibeCloudPairingClient({ baseUrl, grant: { purpose: 'credential-requests', environment: scope.env } });
+      // Reauthorize access without replaying a confirmed invitation, replacement or revocation.
+      const renewAccess = (message: string, details?: unknown) => {
+        const sourceBranch = input.sourceBranch ?? (state?.status === 'pending' ? state.sourceBranch : undefined);
+        const suggestedCall = { command: 'hv_cloud_requests', input: { action: 'authorize', env: scope.env, baseUrl, ...(sourceBranch && { sourceBranch }) } };
+        return new HvError('MISSING_CONNECTION', message, {
+          details: { ...(typeof details === 'object' && details), suggestedCall },
+          next: ['hv_cloud_requests'],
+          agentInstruction: { action: 'ask_user', message: 'Ask the owner to renew access. Use the suggested hv_cloud_requests action="authorize" call for that approval only. Check request status before any further action. Never replay a confirmed request.' },
+        });
+      };
       const approval = (pending: z.infer<typeof pendingSchema>) => commandSuccess({ status: 'approval_required', repository: scope.repository, environment: scope.env, verificationUrl: pending.verificationUrl, userCode: pending.userCode, ...(pending.sourceBranch ? { sourceBranch: pending.sourceBranch } : {}) }, {
-        agentInstruction: { action: 'ask_user', message: 'Offer to open verificationUrl. Ask the user to approve this repository, environment and matching code, then repeat the same command. Never ask for cookies, tokens or credential values.' },
-        hint: 'Approve credential-request access in the browser, then repeat this command. No invitation has been sent.',
+        hint: 'After approval, use action="authorize" for the same environment to finish connecting. Review any invitation separately. Never ask for cookies, tokens or credential values.',
       });
       if (!state || new Date(state.expiresAt).getTime() <= Date.now()) {
         const sourceBranch = resolveCloudSourceBranch(scope.root, input.sourceBranch, state?.status === 'pending' ? state : undefined);
@@ -177,7 +186,7 @@ export function registerCloudRequestCommands(commands: CommandRegistrar, context
           // retaining any earlier uncertain invitation instead of retrying proof.
           if (error instanceof CloudHttpError && error.status >= 400 && error.status < 500 && error.status !== 429) {
             save({ ...state, expiresAt: new Date(0).toISOString(), exchangeAttempted: false });
-            throw new HvError('MISSING_CONNECTION', 'This browser approval was rejected or is no longer available. Repeat the command to approve fresh access; any uncertain invitation remains preserved.');
+            throw renewAccess('This browser approval was rejected or expired. Any unresolved invitation is still saved.');
           }
           throw error;
         }
@@ -341,6 +350,7 @@ export function registerCloudRequestCommands(commands: CommandRegistrar, context
         if (error instanceof HvError) {
           const rejected = z.object({ outcome: z.literal('rejected') }).safeParse(error.extras?.details).success;
           if (rejected || error.code === 'MISSING_CONNECTION') save({ ...grant, review: writeAttempted || !grant.review?.pendingWrite ? undefined : grant.review, ...(error.code === 'MISSING_CONNECTION' ? { expiresAt: new Date(0).toISOString() } : {}) });
+          if (error.code === 'MISSING_CONNECTION') throw renewAccess(error.message, error.extras?.details);
         }
         throw error;
       }

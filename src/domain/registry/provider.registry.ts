@@ -164,7 +164,6 @@ export interface ProviderMetadata {
   displayName: string;
   category: ProviderCategory;
   credentialsSchema: z.ZodTypeAny;
-  setupHelpUrl?: string;
   credentials?: {
     defaultScalarKey?: string;
     /** Explicit control-plane credential mapping for managed automation; not a deploy capability. */

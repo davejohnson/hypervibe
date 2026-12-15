@@ -349,6 +349,8 @@ describe('Cloudflare domain redirects plan and apply', () => {
     if (!('blocked' in planned)) return;
     expect(planned.blocked).toContain('Single Redirect > Edit');
     expect(planned.blocked).toContain('dynamic_redirect');
+    expect(planned.blocked).toContain(`accountId=${accountId}`);
+    expect(planned.blocked).toContain(`zoneId=${zoneId}`);
     expect(planned.blocked).toContain('hv_connections provider="cloudflare" action="connect" scope="usebillforge.com"');
   });
 

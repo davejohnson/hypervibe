@@ -1,6 +1,7 @@
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { parseHostingBindings, type NativeCommitReleaseRequest, type NativeCommitReleaseResult } from '../domain/ports/hosting.port.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -40,7 +41,10 @@ export async function releaseNativeServices(ctx: CommandContext, params: {
     requests.set(name, { projectId: targets.projectId, environmentId: targets.environmentId, serviceId, ...source });
   }
   const connection = await adapterFactory.getHostingAdapterByName(provider, project);
-  if (!connection.success || !connection.adapter) return commandError('MISSING_CONNECTION', connection.error ?? 'A verified hosting connection is required.', { next: ['hv_connections'] });
+  if (!connection.success || !connection.adapter) {
+    return commandError('MISSING_CONNECTION', connection.error ?? 'A verified hosting connection is required.',
+      connectionFailureOptions(connection, provider, { project: project.name, environment: environment.name }));
+  }
   const adapter = connection.adapter;
   if (adapter.name !== provider || !adapter.releaseNativeCommit || !adapter.observeNativeCommitRelease || !adapter.verifyNativeCommitTarget) {
     return commandError('UNSUPPORTED', 'This hosting connection cannot release an exact commit from its linked repository.');

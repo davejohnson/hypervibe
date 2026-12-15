@@ -967,7 +967,6 @@ providerRegistry.register({
     displayName: 'GCP Cloud SQL',
     category: 'database',
     credentialsSchema: CloudSqlCredentialsSchema,
-    setupHelpUrl: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
     maturity: {
       lifecycle: {
         database: {

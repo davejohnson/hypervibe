@@ -362,6 +362,7 @@ describe('CloudflareAdapter.verify', () => {
     expect(result.error).toContain('requires a Cloudflare User API Token');
     expect(result.error).toContain('registrarApiToken');
     expect(result.error).toContain('https://dash.cloudflare.com/profile/api-tokens');
+    expect(result.error).toContain('name=Hypervibe+DNS+and+domains%3A+apreskeys.com');
     expect(result.error).toContain('permissionGroupKeys=');
   });
 
@@ -406,7 +407,8 @@ describe('CloudflareAdapter.verify', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('Manage Account > Account API Tokens');
-    expect(result.error).toContain('https://dash.cloudflare.com/?to=/:account/api-tokens');
+    expect(result.error).toContain('https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens');
+    expect(result.error).toContain('name=Hypervibe+DNS+and+domains%3A+apreskeys.com');
     expect(result.error).toContain('My Profile > API Tokens');
     expect(result.error).toContain('https://dash.cloudflare.com/profile/api-tokens');
     expect(result.error).toContain('permissionGroupKeys=');
@@ -464,7 +466,8 @@ describe('CloudflareAdapter.verify', () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toContain('Manage Account > Account API Tokens');
-    expect(result.error).toContain('https://dash.cloudflare.com/?to=/:account/api-tokens');
+    expect(result.error).toContain('https://dash.cloudflare.com/?to=%2F%3Aaccount%2Fapi-tokens');
+    expect(result.error).toContain('name=Hypervibe+DNS+and+domains%3A+apreskeys.com');
     expect(result.error).toContain('My Profile > API Tokens');
     expect(result.error).toContain('https://dash.cloudflare.com/profile/api-tokens');
     expect(result.error).toContain('cfat_');

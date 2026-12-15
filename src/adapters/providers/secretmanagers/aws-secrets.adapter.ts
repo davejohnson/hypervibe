@@ -347,7 +347,6 @@ secretManagerRegistry.register({
     name: 'aws-secrets',
     displayName: 'AWS Secrets Manager',
     credentialsSchema: AwsSecretsCredentialsSchema,
-    setupHelpUrl: 'https://docs.aws.amazon.com/secretsmanager/',
     credentials: {
       supportsNativeCliAuth: true,
     },

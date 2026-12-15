@@ -217,7 +217,7 @@ export async function readHostingEnvVars(params: {
   preserveReferences?: boolean;
 }): Promise<
   { success: true; provider: string; variables: Record<string, string>; unresolvedKeys?: string[] }
-  | { success: false; provider: string; error: string; connectionUnavailable?: boolean }
+  | { success: false; provider: string; error: string; connectionUnavailable?: boolean; connectionMissing?: true }
 > {
   const provider = hostingProviderForEnvironment(params.project, params.environment);
   const displayName = providerDisplayName(provider);
@@ -237,6 +237,7 @@ export async function readHostingEnvVars(params: {
       provider,
       error: adapterResult.error || `No ${provider} hosting adapter available`,
       connectionUnavailable: true,
+      connectionMissing: adapterResult.connectionMissing,
     };
   }
 

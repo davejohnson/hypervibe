@@ -8,7 +8,7 @@ import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.
 import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import { getAppStoreConnectAdapter } from '../domain/services/appstore-ops.service.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { connectionSetupOptions } from '../domain/services/connection-guidance.js';
+import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { resolveManagedWorkflowContract, workflowFiles, workflowFilesContentHash } from '../domain/services/ci-deploy.service.js';
 import { matchesEnvironmentDeploymentContractHash } from '../domain/services/deployment-contract.service.js';
 import { managedCiReleaseArtifactPrefix, MANAGED_CI_RELEASE_EVIDENCE_VERSION, normalizeCredentialActivation } from '../domain/services/managed-ci-evidence.js';
@@ -355,7 +355,7 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
   const [owner, repo] = repository?.split('/') ?? [];
   if (!repository || !owner || !repo) invalid('The project has no valid GitHub repository for release evidence.');
   const connected = getGitHubAdapter(repository);
-  if ('error' in connected) return commandError('MISSING_CONNECTION', connected.error, connectionSetupOptions('github', { project: project.name, scope: repository }));
+  if ('error' in connected) return commandError('MISSING_CONNECTION', connected.error, connectionFailureOptions(connected, 'github', { project: project.name, scope: repository }));
   const github = connected.adapter;
   const sourceContract = resolveManagedWorkflowContract({ project, environmentName: sourceEnvironment, environmentSpec: source });
   const targetContract = resolveManagedWorkflowContract({ project, environmentName: input.environment, environmentSpec: target });
@@ -434,7 +434,7 @@ async function executeAppStoreRelease(ctx: CommandContext, input: AppStoreSubmit
   validateAppStoreServerCompatibility({ mobile, server, sourceSpec: sourceHistory.spec, targetSpec: targetHistory.spec, desiredSpec: desired, sourceEnvironment, targetEnvironment: input.environment, sourceApi, targetApi });
 
   const apple = getAppStoreConnectAdapter(input.appIdentifier);
-  if ('error' in apple) return commandError('MISSING_CONNECTION', apple.error, connectionSetupOptions('appstoreconnect', { project: project.name, scope: input.appIdentifier }));
+  if ('error' in apple) return commandError('MISSING_CONNECTION', apple.error, connectionFailureOptions(apple, 'appstoreconnect', { project: project.name, scope: input.appIdentifier }));
   const app = await apple.adapter.findAppByBundleId(input.appIdentifier);
   if (!app || app.id !== mobile.app.appId) invalid('The live Apple app does not match the tested build.');
   const version = await apple.adapter.getEditableAppStoreVersion(app.id, platform);

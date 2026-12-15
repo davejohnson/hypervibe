@@ -69,10 +69,30 @@ function fixture(names = ['web']) {
     result: { success: true, applyRunId: 'settings-apply', receipts: [] }, actionScopedWarnings: [] });
   const commands = createCommandRegistry(ctx);
   const deploy = (confirm = true) => commands.execute('hv_deploy', { project: project.name, env: env.name, confirm });
-  return { ctx, env, deploy, release, observe, verifyTarget, restart, ref, published, spec, plan, settings };
+  return { ctx, env, commands, connection, deploy, release, observe, verifyTarget, restart, ref, published, spec, plan, settings };
 }
 
 describe('manual release from a connected Railway repository', () => {
+  it('checks saved GitHub access before offering sign-in or a separate Railway form', async () => {
+    const { ctx, commands, connection, deploy, release } = fixture();
+    ctx.repos.connections.updateStatus(connection.id, 'failed');
+    const saved = await deploy();
+    expect(saved.error?.message).toContain(`hv_connections provider="github" action="verify" scope="${source.repo}"`);
+    expect(saved.error?.details).toBeUndefined();
+    vi.spyOn(GitHubAdapter.prototype, 'verify').mockResolvedValue({ success: true, login: 'reader' });
+    const verified = await commands.execute('hv_connections', { provider: 'github', action: 'verify', scope: source.repo });
+    expect(verified.ok).toBe(true);
+    vi.mocked(adapterFactory.getHostingAdapterByName).mockRestore();
+    expect(await deploy()).toMatchObject({ error: { code: 'MISSING_CONNECTION', details: {
+      connectionSetup: { provider: 'railway', recommendedSetupUrl: 'https://railway.com/account/tokens' },
+    } } });
+    ctx.repos.connections.delete(connection.id);
+    expect(await deploy()).toMatchObject({ error: { code: 'MISSING_CONNECTION', details: {
+      connectionSetup: { provider: 'github', scope: source.repo, setupMethod: 'sign-in' },
+    } } });
+    expect(release).not.toHaveBeenCalled();
+  });
+
   it('releases the current published commit and records the new deployment identity', async () => {
     const { ctx, deploy, release, restart, settings, plan } = fixture();
     const result = await deploy();

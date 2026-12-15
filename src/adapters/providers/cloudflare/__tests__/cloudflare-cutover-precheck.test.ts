@@ -123,6 +123,7 @@ describe('CloudflareAdapter.checkMaintenanceEdgePrerequisites (#1218, #1220)', (
     expect(result.reason).toContain('Workers Scripts > Edit');
     expect(result.reason).toContain('Account Resources');
     expect(result.reason).toContain('Zone Resources');
+    expect(result.reason).toContain('name=Hypervibe+DNS+and+domains%3A+example.com');
     expect(result.reason).toContain('action="remove" scope="staging.example.com"');
   });
 

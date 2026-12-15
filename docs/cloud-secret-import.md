@@ -11,7 +11,7 @@ check provider validity, grant repository access, or deploy infrastructure.
 2. In the matching GitHub checkout, use `hypervibe cloud secrets --request-id
    <uuid> --env staging` (MCP: `hv_cloud_secrets`, action `start`). Obtain the safe
    request ID from the hosted Credentials list or its status API/chat response.
-3. Offer to open `verificationUrl`. The account owner signs in and compares the
+3. Share `verificationUrl` and `comparisonCode`. The account owner signs in and compares the
    displayed code, repository, environment, keys, and source before approving.
    Only approve an import started on a trusted machine. Never paste values or
    the raw device proof into chat.

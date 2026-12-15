@@ -1,3 +1,5 @@
+import { CREDENTIAL_PAGES } from '../domain/services/connection-roles.js';
+
 /** Where a well-known key is created, and a read-only call that proves a pasted value works. */
 export interface KnownSecret {
   service: string;
@@ -35,7 +37,7 @@ export const KNOWN_SECRETS: Record<string, KnownSecret> = {
     check: accepts('https://api.openai.com/v1/models', (value) => ({ Authorization: `Bearer ${value}` })),
   },
   STRIPE_SECRET_KEY: {
-    service: 'Stripe', url: 'https://dashboard.stripe.com/apikeys',
+    service: 'Stripe', url: CREDENTIAL_PAGES.stripe,
     hintHtml: 'Reveal or create the secret key for this mode and copy it.',
     permissionsHtml: 'Use the standard secret key for this mode (test or live). A restricted key also needs <em>Balance</em> → Read so Hypervibe can check it.',
     check: accepts('https://api.stripe.com/v1/balance', (value) => ({ Authorization: `Bearer ${value}` })),
@@ -68,7 +70,7 @@ export const KNOWN_SECRETS: Record<string, KnownSecret> = {
     },
   },
   SENDGRID_API_KEY: {
-    service: 'SendGrid', url: 'https://app.sendgrid.com/settings/api_keys',
+    service: 'SendGrid', url: CREDENTIAL_PAGES.sendgrid,
     hintHtml: 'Click <em>Create API Key</em> and copy it.',
     permissionsHtml: '<em>Restricted Access</em>: <em>Mail Send</em> → Full Access, everything else off.',
     // The key lists its own scopes; sending mail is the only one the app needs.

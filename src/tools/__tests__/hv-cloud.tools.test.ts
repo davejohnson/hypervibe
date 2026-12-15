@@ -162,6 +162,8 @@ describe('hv_cloud_pair', () => {
       status: 'pending', repository: 'northstar/launchpad', userCode: '2345-6789',
       verificationUrl: 'https://hypervibe.dev/pair?code=2345-6789',
     } });
+    expect(result.agentInstruction?.message).toContain('verificationUrl');
+    expect(result.agentInstruction?.message).toContain('userCode');
     expect(fixture.requests).toEqual([{
       url: 'https://hypervibe.dev/api/v1/pairings', method: 'POST',
       body: { repositoryFullName: 'northstar/launchpad', sourceBranch: 'integration/security' },

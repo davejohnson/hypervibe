@@ -4,7 +4,6 @@ import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { engineGcpAdapter } from './infrastructure-engine.js';
 import {
-  OPENAI_ADMIN_KEYS_URL,
   provisionAnthropicWorkloadIdentity,
   provisionOpenAiWorkloadIdentity,
   type AiOidcTarget,
@@ -19,6 +18,7 @@ import {
 } from '../domain/services/workload-identity-federation.js';
 import { contextRows, type ConnectContext } from './local-connect-page.js';
 import { escapeHtml, servePastePage, type LocalPasteResult } from './local-paste-page.js';
+import { CREDENTIAL_PAGES } from '../domain/services/connection-roles.js';
 import { requestingAgent } from './requesting-agent.js';
 
 export type AiOidcSetupProvider = 'openai' | 'anthropic';
@@ -37,7 +37,8 @@ export interface AiOidcSpecPatch {
 }
 
 export type AiOidcSetupResult =
-  | (LocalPasteResult & { status: 'waiting' | 'failed' })
+  | (LocalPasteResult & { status: 'waiting'; keySetup: { key: string; recommendedSetupUrl: string }[] })
+  | (LocalPasteResult & { status: 'failed' })
   | (LocalPasteResult & {
       status: 'connected';
       provisioned: OpenAiOidcProvisionResult | AnthropicOidcProvisionResult;
@@ -214,7 +215,7 @@ export async function setupAiOidcInBrowser(params: {
             ['Trusted claim', targetInfo.trustRow],
           ],
           link: {
-            url: OPENAI_ADMIN_KEYS_URL,
+            url: CREDENTIAL_PAGES.openaiAdmin,
             label: 'Create a temporary OpenAI Admin key',
             hintHtml: 'Create an <strong>Organization Admin key</strong> (you can delete it right after this completes). Standard project API keys cannot manage Workload Identity.',
           },
@@ -283,8 +284,11 @@ export async function setupAiOidcInBrowser(params: {
         },
   });
 
-  if (result.status !== 'connected') {
-    return { ...result, status: result.status };
+  if (result.status === 'failed') return { ...result, status: result.status };
+  if (result.status === 'waiting') {
+    // Anthropic requires a short-lived OAuth credential, never a static API key.
+    const keySetup = isOpenAi ? [{ key: 'OpenAI Organization Admin key', recommendedSetupUrl: CREDENTIAL_PAGES.openaiAdmin }] : [];
+    return { ...result, status: result.status, keySetup };
   }
   const done = completedProvisions.get(sessionKey);
   completedProvisions.delete(sessionKey);

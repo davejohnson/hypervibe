@@ -13,6 +13,7 @@ import { createCommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
 import { runCli } from '../../interfaces/cli/run.js';
 import * as page from '../../application/local-connect-page.js';
+import * as paste from '../../application/local-paste-page.js';
 import * as signIn from '../../application/github-sign-in.js';
 
 let directory: string;
@@ -35,11 +36,30 @@ it('opens the key page for SendGrid and Railway and reports the result without a
   expect(open).toHaveBeenLastCalledWith({ provider: 'sendgrid', scope: 'dave/shop', context: { environment: 'production', purpose: 'verify the sender' } });
   expect(sendgrid).toMatchObject({ ok: true, data: { status: 'connected', provider: 'sendgrid' }, next: ['hv_launch', 'hv_plan'] });
 
-  open.mockResolvedValueOnce({ status: 'waiting', provider: 'railway', scope: 'global', url: 'http://127.0.0.1:1/connect/x', message: 'A Railway page is open in your browser.' });
+  vi.spyOn(paste, 'servePastePage').mockResolvedValueOnce({ status: 'waiting', provider: 'railway', scope: 'global', url: 'http://127.0.0.1:1/connect/x', message: 'A Railway page is open in your browser.' });
   const railway = await connect({ provider: 'railway' });
   expect(open).toHaveBeenLastCalledWith({ provider: 'railway', context: {} });
   expect(railway).toMatchObject({ ok: true, data: { status: 'waiting' }, next: ['hv_connections'], agentInstruction: { action: 'ask_user' } });
   expect(railway.hint).toContain('action="connect"');
+  expect(railway.data.url).toBe('http://127.0.0.1:1/connect/x');
+  expect(railway.data.connectionSetup?.recommendedSetupUrl).toBe('https://railway.com/account/tokens');
+  expect(railway.data.connectionSetup.roles[0].permissions).toEqual(['your account access across workspaces']);
+  expect(railway.agentInstruction.message).toContain('Never use browser automation');
+  expect(sendgrid.data.connectionSetup).toBeUndefined();
+});
+
+it('returns the scoped Cloudflare form separately from the private paste page', async () => {
+  const serve = vi.spyOn(paste, 'servePastePage').mockResolvedValue({
+    status: 'waiting', provider: 'cloudflare', scope: 'example.com', url: 'http://127.0.0.1:1/connect/x', message: 'Waiting',
+  });
+  const { data, agentInstruction } = await connect({ provider: 'cloudflare', scope: 'app.example.com' });
+  expect(data.url).toBe('http://127.0.0.1:1/connect/x');
+  expect(data.connectionSetup?.recommendedSetupUrl).toContain('https://dash.cloudflare.com/profile/api-tokens?');
+  expect(serve.mock.calls[0][0].spec.link?.url).toBe(data.connectionSetup.recommendedSetupUrl);
+  expect(new URL(data.connectionSetup.recommendedSetupUrl).searchParams.get('name')).toBe('Hypervibe DNS and domains: app.example.com');
+  expect(data.connectionSetup.credentialExample).toContain('action="connect"');
+  expect(data.connectionSetup.requiredPermissions.join(' ')).toMatch(/Workers Routes.*Workers Scripts/);
+  expect(agentInstruction.message).toContain('Never use browser automation');
 });
 
 it('opens the GitHub package key page only after the GitHub sign-in, and leaves the plain sign-in alone', async () => {

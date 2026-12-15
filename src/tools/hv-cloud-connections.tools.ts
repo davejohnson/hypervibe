@@ -25,8 +25,7 @@ export function registerHvCloudConnectionsTools(commands: CommandRegistrar, cont
     wrapCommandHandler(async input => {
       const result = await connections.run(input);
       return commandSuccess(result, {
-        ...(result.status === 'pending' ? { agentInstruction: { action: 'ask_user' as const,
-          message: 'Offer the browser approval link and wait for the owner. Do not request credentials in chat.' } }
+        ...(result.status === 'pending' ? { hint: 'After approval, use action="status". Preview the destinations and get separate approval before sharing any connection.' }
           : result.status === 'partial' ? { agentInstruction: { action: 'stop_and_report' as const,
             message: 'Report what connected and what still needs access. Do not retry uploads without a fresh preview and approval.' } } : {}),
       });

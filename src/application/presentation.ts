@@ -274,14 +274,15 @@ function commandPresentation(commandId: string, value: unknown): CommandPresenta
   const label = commandLabel(commandId);
   const status = data ? statusWord(data) : undefined;
   const blocked = data
-    ? arrayValue(data.blocked).length > 0 || arrayValue(data.actionScopedBlocked).length > 0
+    ? status === 'blocked' || arrayValue(data.blocked).length > 0 || arrayValue(data.actionScopedBlocked).length > 0
     : false;
   const failed = data?.success === false
     || ['failed', 'failure', 'error', 'errored', 'rejected', 'canceled', 'cancelled'].includes(status ?? '');
-  const pending = data?.pending === true
-    || ['pending', 'queued', 'running', 'in_progress'].includes(status ?? '');
-  const icon = failed ? '❌' : blocked ? '🚧' : pending ? '⏳' : '✅';
-  const suffix = failed ? 'STOPPED' : blocked ? 'BLOCKED' : pending ? 'PENDING' : 'COMPLETE';
+  const pending = data?.pending === true || status?.startsWith('needs_')
+    || ['pending', 'queued', 'running', 'in_progress', 'waiting', 'approval_required'].includes(status ?? '');
+  const partial = status === 'partial';
+  const icon = failed ? '❌' : blocked || partial ? '🚧' : pending ? '⏳' : '✅';
+  const suffix = failed ? 'STOPPED' : blocked ? 'BLOCKED' : partial ? 'PARTIAL' : pending ? 'PENDING' : 'COMPLETE';
   const context = data
     ? [
       contextValue(data.project),
@@ -297,7 +298,7 @@ function commandPresentation(commandId: string, value: unknown): CommandPresenta
     : value === undefined ? [] : formatCommandDataLines(value);
 
   return {
-    tone: failed ? 'danger' : blocked || pending ? 'warning' : 'success',
+    tone: failed ? 'danger' : blocked || partial || pending ? 'warning' : 'success',
     icon,
     title: label ? `${label} ${suffix}` : suffix,
     ...(context ? { context } : {}),

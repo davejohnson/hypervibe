@@ -352,8 +352,6 @@ providerRegistry.register({
     displayName: 'Azure Database for PostgreSQL',
     category: 'database',
     credentialsSchema: AzurePostgresCredentialsSchema,
-    setupHelpUrl:
-      'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
     credentials: {
       environmentVariableAliases: [
         ['AZURE_TENANT_ID', 'HYPERVIBE_AZURE_TENANT_ID'],

@@ -451,7 +451,6 @@ providerRegistry.register({
     displayName: 'Google Cloud Storage',
     category: 'storage',
     credentialsSchema: GcsStorageCredentialsSchema,
-    setupHelpUrl: 'https://cloud.google.com/iam/docs/keys-create-delete',
     credentials: {
       agentManagedKeys: ['runtimeServiceAccountEmail'],
       automationSecretKeys: { GCP_SERVICE_ACCOUNT_JSON: 'credentials' },
