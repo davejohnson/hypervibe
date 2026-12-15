@@ -3,6 +3,7 @@ import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
 import { withCommandReview } from './command-review.js';
+import { compactOperation, compactOperations } from './compact-operation.js';
 import { withCloudLogin, type CloudLoginReader } from './cloud-login.js';
 import { z } from 'zod';
 import './providers.js';
@@ -152,7 +153,10 @@ export class CommandRegistry implements CommandRegistrar {
     // objects strip unknown keys by default, which made misspelled JSON/MCP
     // arguments disappear before a handler could report them. Keep the
     // canonical application boundary strict so every adapter rejects typos.
-    const inputSchema = z.object(inputShape).strict();
+    const publicShape = compactOperations.has(name) ? {
+      ...inputShape, compact: z.boolean().optional().describe('Skip access history and successful provider details. Keep changes, costs, warnings and approvals.'),
+    } : inputShape;
+    const inputSchema = z.object(publicShape).strict();
     const runHandler = async (input: Record<string, unknown>) => addConfirmationMetadata(
       name, inputShape, redactCommandEnvelope(await handler(input as z.infer<z.ZodObject<Args>>))
     );
@@ -163,7 +167,7 @@ export class CommandRegistry implements CommandRegistrar {
       id: name,
       cliPath: cliPathForCommand(name),
       description,
-      inputShape,
+      inputShape: publicShape,
       inputSchema,
       // Anything not proven read-only is classified as write so future
       // interfaces cannot accidentally grant mutation through a loose policy.
@@ -205,11 +209,16 @@ export class CommandRegistry implements CommandRegistrar {
     }
 
     try {
+      // Presentation options must never enter a saved plan, fingerprint or retry.
+      const args = parsed.data;
+      const compact = compactOperations.has(id) && args.compact === true;
+      if (compactOperations.has(id)) delete args.compact;
       const run = async () => {
-        const envelope = await withCommandReview(id, parsed.data, await definition.execute(parsed.data));
+        const reviewed = await withCommandReview(id, args, await definition.execute(args));
+        const envelope = compact ? compactOperation(reviewed, args.project) : reviewed;
         return this.readCloudLogin ? withCloudLogin(envelope, this.readCloudLogin) : envelope;
       };
-      return await (this.context ? withProjectLogin(this.context, parsed.data, run) : run());
+      return await (this.context ? withProjectLogin(this.context, args, run) : run());
     } catch (error) {
       return commandErrorFromUnknown(error);
     }

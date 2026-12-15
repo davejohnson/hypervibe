@@ -572,30 +572,36 @@ export function ensureRepoEnvTemplate(
 export interface RepoEnvFileRemoval {
   path: string;
   removed: boolean;
+  unverified?: boolean;
   /** Keys that still hold a value; present when the file was left in place because of them. */
   keptValues?: string[];
 }
 
-/**
- * An environment that has left the spec no longer needs its private `.env.<name>` file. A file with
- * only empty slots is deleted. One that still holds values is deleted only when the caller says the
- * environment itself was destroyed; otherwise it is left and the keys are named, because those values
- * may exist nowhere else. Returns undefined when there is no such file.
- */
+export function repoEnvFileRemovalWarning(file: RepoEnvFileRemoval): string {
+  const name = path.basename(file.path);
+  if (file.unverified) return `Hypervibe could not check ${name} during cleanup. Inspect it locally.`;
+  return `Hypervibe kept ${name} after removing its environment. Check ${file.keptValues?.join(', ') ?? 'its local settings'} before deleting it.`;
+}
+
+/** Teardown approves cloud removal. Only discard a local file we can identify as empty slots. */
 export function removeRepoEnvironmentLocalEnv(
   root: string,
-  environmentName: string,
-  options?: { evenWithValues?: boolean }
+  environmentName: string
 ): RepoEnvFileRemoval | undefined {
   // The name becomes part of a path; anything that could step outside the repository is not looked for.
   if (!/^[A-Za-z0-9_-]+$/.test(environmentName)) return undefined;
   const filePath = path.join(root, `.env.${environmentName}`);
   if (!regularFileExists(filePath)) return undefined;
-  const keptValues = readFileSync(filePath, 'utf8').split(/\r?\n/)
-    .map(assignment)
-    .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry && !entry.commented && !entry.empty))
-    .map((entry) => entry.key);
-  if (keptValues.length > 0 && !options?.evenWithValues) return { path: filePath, removed: false, keptValues };
+  const keptValues: string[] = [];
+  for (const line of readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+    if (!line.trim() || SPEC_SLOT_COMMENT.test(line)) continue;
+    const entry = assignment(line);
+    if (entry?.empty) continue;
+    // An owner's comment can itself be a secret that happens to look like an assignment.
+    if (!entry || entry.commented) return { path: filePath, removed: false };
+    keptValues.push(entry.key);
+  }
+  if (keptValues.length) return { path: filePath, removed: false, keptValues };
   rmSync(filePath);
   return { path: filePath, removed: true };
 }

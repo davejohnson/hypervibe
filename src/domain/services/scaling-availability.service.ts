@@ -1,5 +1,12 @@
 import type { PlanAction } from '../plan/plan.types.js';
-import type { EnvironmentSpec, ProjectSpec } from '../spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec, ServiceSpec } from '../spec/spec.schema.js';
+
+/** Azure Consumption allocates CPU and memory in pairs, including when the spec sets only one. */
+export function azureWorkloadSize(service: Pick<ServiceSpec, 'cpu' | 'memory'>) {
+  const memory = service.memory ? parseInt(service.memory, 10) / (service.memory.endsWith('Mi') ? 1024 : 1) : undefined;
+  const cpu = service.cpu ? Number(service.cpu) : memory === undefined ? 0.25 : memory / 2;
+  return { cpu, memory: memory ?? cpu * 2 };
+}
 
 export const googleHostingRegion = (env: EnvironmentSpec) => env.hosting.region ?? 'us-central1';
 

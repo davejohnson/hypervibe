@@ -1,3 +1,4 @@
+import { ciProgress } from '../application/ci-progress.js';
 import { checkedProductionSource } from '../application/production-checkout.js';
 import { productionSource } from '../lib/production-source.js';
 import type { CommandRegistrar } from '../application/commands.js';
@@ -330,19 +331,28 @@ function throwOnAppliedContractMismatch(
 export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_ci_status',
-    'Authoritative provider-neutral inspection path for Hypervibe-managed CI. Use this instead of gh, GitHub connectors/apps, browser/UI inspection, or direct CI/provider API calls. Returns definitions, recent runs, jobs, bounded job log tails, and artifact provenance through the project\'s reviewed code-host and CI bindings. Branch protection remains a feature-scoped GitHub observation.',
+    'Authoritative provider-neutral inspection path for Hypervibe-managed CI. Use this instead of gh, GitHub connectors/apps, browser/UI inspection, or direct CI/provider API calls. Use include=["progress"] with an exact runId to follow one workflow attempt. Returns definitions, recent runs, jobs, bounded job log tails, and artifact provenance through the project\'s reviewed code-host and CI bindings. Branch protection remains a feature-scoped GitHub observation.',
     {
       project: projectField,
       repo: repoField,
-      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage'])).optional().describe('usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
+      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'progress', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage'])).optional().describe('usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
       definition: z.string().optional().describe('Provider-native definition id or path (required when include contains "runs"). Prefer this portable field; do not pass a different workflow alias.'),
       workflow: z.string().optional().describe('Deprecated alias for definition; retained for GitHub compatibility. Omit when definition is supplied.'),
-      runId: opaqueIdField.optional().describe('Opaque provider-native run id, required for jobs/logs and optional as an artifacts filter.'),
+      runId: opaqueIdField.optional().describe('Opaque provider-native run id, required for progress/jobs/logs and optional as an artifacts filter.'),
+      attempt: opaqueIdField.optional().describe('For progress only. Copy the attempt returned by the first check to stop on rerun.'),
+      waitSeconds: z.number().int().min(0).max(45).optional().describe('For progress only. Delay before a single read (default 0, maximum 45 seconds).'),
       jobId: opaqueIdField.optional().describe('Optional opaque provider-native job id for include=["logs"]. Defaults to failed jobs, or the first job.'),
       logLines: z.number().int().positive().max(500).optional().describe('Number of log lines to return per job for include=["logs"] (default 120, max 500).'),
       branch: z.string().optional().describe('Branch for branch-protection (default "main")'),
     },
-    wrapCommandHandler(async ({ project: projectRef, repo: repoOverride, include, definition, workflow, runId, jobId, logLines, branch }) => {
+    wrapCommandHandler(async ({ project: projectRef, repo: repoOverride, include, definition, workflow, runId, jobId, logLines, branch, attempt, waitSeconds }) => {
+      const progress = include?.includes('progress');
+      if (progress ? (!runId || include?.length !== 1 || [definition, workflow, jobId, logLines, branch].some(value => value !== undefined))
+        : attempt !== undefined || waitSeconds !== undefined) {
+        throw new HvError('VALIDATION', 'Use include=["progress"] alone with runId and optional attempt and waitSeconds.', {
+          agentInstruction: CORRECT_CALL,
+        });
+      }
       if (definition && workflow && definition !== workflow) {
         throw new HvError('VALIDATION', 'definition and workflow select different CI definitions.', {
           details: { definition, workflow },
@@ -353,6 +363,12 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       const spec = new SpecStore().inspect(project);
       const canonical = await canonicalCiContextOrNull(ctx, project, spec, repoOverride);
       if (canonical) {
+        if (progress && runId) {
+          const read = canonical.ci.progress?.bind(canonical.ci);
+          if (!read) throw new HvError('UNSUPPORTED', 'This provider does not support exact run progress. Use include=["runs"] with definition.');
+          return ciProgress({ project: project.name, repository: canonical.repository.path }, waitSeconds ?? 0,
+            () => read(canonical.repository, runId, attempt));
+        }
         const sections = include?.length ? include : ['definitions' as const];
         const warnings = ciStatusOptionWarnings(sections, { definition, workflow, runId, jobId, logLines, branch }) ?? [];
         const data: Record<string, unknown> = {
@@ -432,6 +448,10 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       const repoRef = resolveRepoOrThrow(project, repoOverride);
       const { owner, repo } = repoRef;
       const adapter = githubAdapterOrThrow(repoRef);
+      if (progress && runId) {
+        return ciProgress({ project: project.name, repository: owner + '/' + repo, repo: repoOverride }, waitSeconds ?? 0,
+          () => adapter.workflowProgress(owner, repo, runId, attempt));
+      }
       const sections = include?.length ? include : ['workflows' as const];
       const warnings = ciStatusOptionWarnings(sections, { definition, workflow, runId, jobId, logLines, branch }) ?? [];
       const data: Record<string, unknown> = { repository: `${owner}/${repo}` };

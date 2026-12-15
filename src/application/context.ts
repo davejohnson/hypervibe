@@ -143,7 +143,7 @@ export function createCommandContext(): CommandContext {
     const verify: Array<() => boolean> = [];
     const take: Array<() => void> = [];
     const readOnlyConflict = () => new HvError('VALIDATION', 'Repository bindings differ from recorded environment state.', {
-      hint: 'Reconcile the reviewed bindings before read-only inspection. Preview uses recorded provider identities.',
+      hint: 'For an active local run, use hv_runs action="progress" with its runId. Check that you are in the checkout that started it. Reconcile the reviewed bindings before inspection.',
     });
     for (const [envName, { platformBindings }] of Object.entries(bindings.document.environments)) {
       const existing = repos.environments.findByProjectAndName(project.id, envName);
@@ -176,7 +176,7 @@ export function createCommandContext(): CommandContext {
         source = publishedCommit(envName);
         if (!source || !previous || !bindingSourceAdvances(bindings, previous, source, envName, recorded)) {
           throw new HvError('VALIDATION', `Repository bindings conflict with the recorded environment state for ${envName}.`, {
-            hint: 'Pull the published bindings for this environment. If this device holds newer verified resource IDs, publish those bindings first.',
+            hint: 'For an active local run, use hv_runs action="progress" with its runId. Check that you are in the checkout that started it. Preserve unpublished changes. If this device holds newer verified resource IDs, publish those bindings first. Otherwise pull the published bindings.',
           });
         }
       } else {

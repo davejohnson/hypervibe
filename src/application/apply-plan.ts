@@ -15,6 +15,7 @@ import { applyDatabaseScopeBinding } from './apply-database-scope-binding.js';
 import { HOSTING_ENVIRONMENT_ENSURE_OPERATION, PlanService } from '../domain/plan/plan.service.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import { isScopedSecretAction, scopedSecretObservation } from '../domain/plan/scoped-secrets.js';
+import { issuedPairSlots } from '../domain/spec/turnstile.js';
 import { deploymentPrerequisitePhase, isManagedCiCredentialAction } from '../domain/plan/plan-stage.js';
 import { environmentResourceName } from '../domain/services/resource-names.js';
 import {
@@ -1331,11 +1332,12 @@ export async function executePlanApply(ctx: CommandContext, params: {
   const recaptchaRuntime = overrides?.recaptchaRuntimePairEncrypted
     ? getSecretStore().decryptObject<{ projectId: string; environmentId: string; revision: number; values: Record<string, string> }>(overrides.recaptchaRuntimePairEncrypted)
     : undefined;
+  const recaptchaSlots = Object.values(issuedPairSlots(envSpec, 'recaptcha') ?? {});
   if (recaptchaRuntime && (!secretsOnly || !envSpec.recaptcha || recaptchaRuntime.projectId !== project.id
     || recaptchaRuntime.environmentId !== environment?.id || recaptchaRuntime.revision !== params.specRevision
-    || !recaptchaRuntime.values || Object.keys(recaptchaRuntime.values).length !== 2
-    || ![envSpec.recaptcha.siteKeySlot, envSpec.recaptcha.legacySecretSlot].every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
-    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The private pair must match the reviewed app environment and its two current reCAPTCHA slots.' }] };
+    || !recaptchaRuntime.values || Object.keys(recaptchaRuntime.values).length !== recaptchaSlots.length
+    || !recaptchaSlots.every(key => Object.hasOwn(recaptchaRuntime.values, key)))) {
+    return { kind: 'blocked', applyBlocked: [{ category: 'prerequisite', provider: 'railway', reason: 'The private values must match the reviewed app environment and its current reCAPTCHA settings.' }] };
   }
   let googlePairVerified: Promise<boolean> | undefined;
   const delegatedSecretEnvVars = recaptchaRuntime ? recaptchaRuntime.values : overrides?.delegatedSecretVarsEncrypted
@@ -1480,11 +1482,13 @@ export async function executePlanApply(ctx: CommandContext, params: {
       return blockedActionIdentity(action, 'Secret-only apply permits only the reviewed delegated secret updates.');
     }
     if (recaptchaRuntime) {
-      const slots = envSpec.recaptcha!;
+      const slots = envSpec.recaptcha;
+      const siteKey = slots && recaptchaRuntime.values[slots.siteKeySlot];
+      if (!slots || !siteKey) return blockedActionIdentity(action, 'The reviewed reCAPTCHA website key is missing.');
       googlePairVerified ??= import('./recaptcha.js').then(({ verifyRecaptchaInstallSource }) =>
         verifyRecaptchaInstallSource(ctx, { project, spec, environmentName: envName, specRevision: params.specRevision },
-          { siteKey: recaptchaRuntime.values[slots.siteKeySlot]!, legacySecret: recaptchaRuntime.values[slots.legacySecretSlot]! })).catch(() => false);
-      if (!await googlePairVerified) return blockedActionIdentity(action, 'The reviewed Google key, allowed domains, or private pair could not be verified. Prepare a fresh installation.');
+          { siteKey, ...(slots.legacySecretSlot && { legacySecret: recaptchaRuntime.values[slots.legacySecretSlot] }) })).catch(() => false);
+      if (!await googlePairVerified) return blockedActionIdentity(action, 'The reviewed Google key, allowed domains, or runtime values could not be verified. Prepare a fresh installation.');
     }
     if (ciCredentialsOnly && !isManagedCiCredentialAction(action)) {
       return { success: false, status: 'blocked', message: 'This stage can synchronize only reviewed CI credentials; no application or release mutation is authorized.' };

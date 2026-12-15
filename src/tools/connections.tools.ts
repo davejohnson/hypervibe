@@ -52,8 +52,8 @@ const MIGRATION_ACCESS_OPTIONS = new Set(['action', 'provider', 'project', 'envi
 /** Resolve an environment's declared GCP target before admin secrets or provider operations. */
 function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
   environment?: string; gcpProjectId?: string; scope?: string; region?: string; planningOrConfirming?: boolean;
-  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean; checkWorkerAccess?: boolean;
-}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean; workerOperator?: GoogleProjectOperator } {
+  migrationSourceEnvironment?: string; transferSourceProvider?: string; prepare?: boolean; checkWorkerAccess?: boolean; recaptchaAccess?: 'assessments';
+}): { environmentProjectId?: string; region?: string; allowRepositoryDefault?: boolean; workerOperator?: GoogleProjectOperator; recaptchaOperator?: GoogleProjectOperator } {
   const { environment, gcpProjectId, planningOrConfirming } = input;
   if (environment === undefined && !(planningOrConfirming && gcpProjectId !== undefined)) {
     return input.region ? { region: input.region } : {};
@@ -86,6 +86,13 @@ function gcpSetupSelection(ctx: CommandContext, project: Project, input: {
     const conflict = gcpEnvironmentBindingConflict(selected?.platformBindings, environmentProjectId, region ?? 'us-central1');
     if (conflict) throw new HvError('VALIDATION', conflict);
     if (operator) return { ...placement, ...operator };
+    if (input.recaptchaAccess && selected?.platformBindings.projectState !== undefined) {
+      const state = projectStateBindingSchema.safeParse(selected.platformBindings.projectState);
+      if (!state.success || state.data.stage !== 'active' || state.data.store.provider !== 'gcp' || state.data.store.project !== environmentProjectId) {
+        throw new HvError('VALIDATION', 'Verify the selected environment’s Google project before granting reCAPTCHA access.');
+      }
+      return { environmentProjectId, ...placement, allowRepositoryDefault: false, recaptchaOperator: state.data.googleOperator };
+    }
     if (input.prepare) {
       const members = selected ? [selected] : ctx.repos.environments.findByProjectId(project.id);
       const operatorOrUnknown = members.some(member => {
@@ -220,6 +227,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       deployServiceAccountEmail: z.string().optional().describe('action="prepare": deploy service account email (defaults to the Cloud Run connection service account)'),
       gcsAccess: z.enum(['inspect', 'lifecycle', 's3']).optional().describe('action="prepare" for cloudrun: explicitly add project-scoped GCS access. "inspect" grants the deploy identity roles/storage.viewer; "lifecycle" grants it roles/storage.admin and grants the distinct configured runtime identity roles/storage.objectUser in this GCP project with any approved migration exclusions preserved; "s3" grants it roles/storage.hmacKeyAdmin so S3-compatible bucket access keys can be created.'),
       frontendAccess: z.literal('lifecycle').optional().describe('Prepare the deployment identity for a Google-managed HTTPS frontend in the selected project.'),
+      recaptchaAccess: z.literal('assessments').optional().describe('With action="prepare" and provider="cloudrun", review the shared runtime identity’s access to create and annotate assessments in the environment’s reCAPTCHA project.'),
       memorystoreAccess: z.enum(['inspect', 'lifecycle']).optional().describe('action="prepare" for cloudrun: explicitly add Memorystore access to the reused service account. "inspect" grants roles/redis.viewer; "lifecycle" grants roles/redis.admin.'),
       queueAccess: z.enum(['lifecycle', 'remove']).optional().describe('action="prepare" for cloudrun: explicitly grant Pub/Sub queue lifecycle access or remove that exact role from the reused service account.'),
       vertexAiAccess: z.enum(['user']).optional().describe('action="prepare" for cloudrun: explicitly enable aiplatform.googleapis.com and grant roles/aiplatform.user to the runtime identity for keyless Gemini (Vertex AI).'),
@@ -281,7 +289,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         gcpSetupPlanId,
         deployServiceAccountEmail,
         gcsAccess,
-        memorystoreAccess, frontendAccess,
+        memorystoreAccess, frontendAccess, recaptchaAccess,
         queueAccess,
         vertexAiAccess,
         migrationAccess,
@@ -304,6 +312,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         confirm: explicitConfirmation,
       } = input;
       let scope = requestedScope;
+      if (recaptchaAccess) {
+        const allowed = ['project', 'environment', 'action', 'provider', 'recaptchaAccess', 'gcpSetupPlanId', 'gcpProjectId', 'region'];
+        if (!projectRef || !environment || action !== 'prepare' || provider !== 'cloudrun' ||
+            suppliedOptionNames(input).some(name => !allowed.includes(name))) {
+          return commandError('VALIDATION', 'Select one Cloud Run environment and review reCAPTCHA access separately. Use the saved browser approval to continue.');
+        }
+      }
       if (setupPreviewId && (action !== 'connect' || (provider !== 'aws' && provider !== 'azure'))) {
         return commandError('VALIDATION', 'Use setupPreviewId with action="connect" for the AWS or Azure setup you reviewed.');
       }
@@ -732,7 +747,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           hint: 'Run the credential-free preview first, then pass adminAuth="default" or exactly one admin credential reference with confirm=true.',
         });
       }
-      if (requestedAction === 'prepare' && !migrationAccess && !frontendAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
+      if (requestedAction === 'prepare' && !migrationAccess && !frontendAccess && !recaptchaAccess && confirm && !adminJsonSupplied && !adminTokenSupplied && !adminDefaultSupplied) {
         return commandError('VALIDATION', 'confirm=true requires one admin authentication method for action="prepare".', {
           hint: 'Prefer adminAuth="default" to use existing Google Application Default Credentials. Explicit adminCredentialsJsonRef or adminAccessTokenRef remain available when intentional.',
         });
@@ -859,7 +874,11 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       if (requestedAction === 'prepare') {
         const targetProject = project ?? ctx.resolveProjectOrThrow();
         const selection = gcpSetupSelection(ctx, targetProject, { environment, gcpProjectId, region, planningOrConfirming: true, prepare: true, migrationSourceEnvironment,
-          transferSourceProvider: transferAccess?.sourceProvider, checkWorkerAccess: workerAccess === 'check' });
+          transferSourceProvider: transferAccess?.sourceProvider, checkWorkerAccess: workerAccess === 'check', recaptchaAccess });
+        if (recaptchaAccess && (!environment || !selection.environmentProjectId ||
+            new SpecStore().get(targetProject)?.spec.environments[environment]?.recaptcha?.googleProjectId !== selection.environmentProjectId)) {
+          return commandError('VALIDATION', 'Choose an environment that runs the app and its reCAPTCHA key in the same Google project.');
+        }
         if (selection.workerOperator && deployServiceAccountEmail && deployServiceAccountEmail !== selection.workerOperator.deployment.email) {
           return commandError('VALIDATION', 'The requested deployment account differs from the operator for the selected environment.');
         }
@@ -883,14 +902,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           gcpProjectId,
           deployServiceAccountEmail,
           gcsAccess,
-          memorystoreAccess, frontendAccess,
+          memorystoreAccess, frontendAccess, recaptchaAccess,
           queueAccess,
           vertexAiAccess,
           workerAccess, budgetAccess,
           ...(migrationAccess ? { migrationAccess, migrationSourceEnvironment, ...(migrationStorage && { migrationStorage }) } : {}),
           ...(gcpSetupPlanId && { gcpSetupPlanId }),
           ...(requireBrowserApproval && { requireBrowserApproval: true }),
-          adminAuth: frontendAccess && confirm ? 'default' : adminAuth,
+          adminAuth: (frontendAccess || recaptchaAccess) && confirm ? 'default' : adminAuth,
           adminCredentialsJson: resolvedAdminCredentialsJson,
           adminAccessToken: resolvedAdminAccessToken,
           adminCredentialSource: adminAuth === 'default'
@@ -909,13 +928,16 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if (!payload.success) {
           return commandError('PROVIDER_ERROR', String(payload.error ?? 'Cloud preparation failed'), { details: payload });
         }
-        if (frontendAccess && !confirm) {
+        if ((frontendAccess || recaptchaAccess) && !confirm) {
           if (payload.mode !== 'preview' || typeof payload.planId !== 'string') {
-            return commandError('PROVIDER_ERROR', 'The Google HTTPS access preview did not return a saved plan.');
+            return commandError('PROVIDER_ERROR', 'The Google access preview did not return a saved plan.');
           }
-          const message = 'Approve the Google certificate and load-balancer permissions for the deployment identity in ' + (selection.environmentProjectId ?? gcpProjectId ?? targetProject.name) + '.';
+          const message = recaptchaAccess
+            ? `Allow all services using the shared app identity for ${targetProject.name} (${environment}) to create and annotate reCAPTCHA checks in ${selection.environmentProjectId}? Google may charge for checks. This does not deploy code or change keys.`
+            : 'Approve the Google certificate and load-balancer permissions for the deployment identity in ' + (selection.environmentProjectId ?? gcpProjectId ?? targetProject.name) + '.';
           return { ...commandSuccess({ ...projectContext, ...payload }, { agentInstruction: { action: 'ask_user', message } }),
-            confirmation: { message, retryInput: { action: 'prepare', provider, project: projectRef!, environment: environment!, frontendAccess,
+            confirmation: { message, retryInput: { action: 'prepare', provider, project: projectRef!, environment: environment!,
+              ...(recaptchaAccess && { recaptchaAccess }), ...(frontendAccess && { frontendAccess }),
               ...(gcpProjectId && { gcpProjectId }), ...(region && { region }), gcpSetupPlanId: payload.planId }, completeInput: true } };
         }
         if (migrationAccess && !confirm) {

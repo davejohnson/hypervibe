@@ -385,10 +385,28 @@ describe('the approval page after a click-through of real saved plans', () => {
       .toContain('<a href="#action-1">Update 3 secrets</a>');
   });
 
-  it('says an unread access change in plain words', () => {
-    const html = page(plan([act('database:postgres', 'postgres', { kind: 'database',
+  it.each(['aws', 'azure', 'gcp'])('says an unread %s access change in plain words', provider => {
+    const html = page(plan([act('database:postgres', 'postgres', { kind: 'database', provider,
       fieldChanges: ['Change access from existing access rule to access rule changed, details not reviewed.'] })]));
-    expect(html).toContain('Changes an access rule. Hypervibe has not reviewed the details.');
+    expect(html).toContain('Changes an access rule. The permission details are incomplete.');
+  });
+
+  it('explains who can manage worker workflows and keeps the exact grant in the details', () => {
+    const address = 'google_project_iam_member.grant_f4c41139';
+    const name = 'serviceAccount:hypervibe-deploy@sample-project.iam.gserviceaccount.com roles/workflows.editor';
+    const saved = { ...plan([act('project-setup:google_project_iam_member:grant_f4c41139', name, {
+      kind: 'project', type: 'create', addresses: [address], reason: `OpenTofu will create ${address}.`,
+      fieldChanges: ['Change access from resource absent to access rule added, details not reviewed.'],
+    })]), scope: 'Google Cloud project setup', cloudTarget: { provider: 'gcp' as const, projectId: 'sample-project' } };
+    const html = page(saved);
+    expect(beforeApproval(html)).toContain('Let Hypervibe manage workflows in this Google Cloud project');
+    expect(beforeApproval(html)).toContain('Hypervibe can create, change, and delete workflows in this project. It uses them to start workers when jobs arrive.');
+    expect(beforeApproval(html)).not.toContain('has not reviewed the details');
+    expect(html.slice(html.indexOf('id="review"'))).toContain(name);
+    expect(renderPlanReportHtml(saved)).toContain('It uses them to start workers when jobs arrive.');
+    const mismatchedTarget = page({ ...saved, cloudTarget: { provider: 'gcp', projectId: 'other-project' } });
+    expect(beforeApproval(mismatchedTarget)).toContain('The permission details are incomplete.');
+    expect(beforeApproval(mismatchedTarget)).not.toContain('It uses them to start workers when jobs arrive.');
   });
 
   it.each([

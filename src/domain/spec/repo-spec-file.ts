@@ -259,9 +259,11 @@ export function writePreflightedRepoSpecFile(
   } catch { /* no earlier file, or one that cannot be read: nothing is known to have left */ }
   if (!unchanged) writeSpecDocument(specPath, spec);
 
-  // The spec is already saved, so a file that cannot be removed is skipped, not thrown.
-  const removedEnvironmentEnvFiles = departed.flatMap((name) => {
-    try { return removeRepoEnvironmentLocalEnv(preflight.root, name) ?? []; } catch { return []; }
+  // Report cleanup failures separately because the spec has already been saved.
+  const removedEnvironmentEnvFiles = departed.flatMap<RepoEnvFileRemoval>((name) => {
+    try { return removeRepoEnvironmentLocalEnv(preflight.root, name) ?? []; } catch {
+      return { path: path.join(preflight.root, `.env.${name}`), removed: false, unverified: true };
+    }
   });
 
   return {

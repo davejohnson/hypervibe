@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import type { ProjectSpec } from '../../domain/spec/spec.schema.js';
+import { projectSpecSchema, type ProjectSpec } from '../../domain/spec/spec.schema.js';
 import type { PlanReport } from '../../domain/plan/plan-report.js';
 import {
   buildEnvironmentDiagramModel,
@@ -134,6 +134,24 @@ const samplePlan: PlanReport = {
 };
 
 describe('terminal-diagram', () => {
+  it('shows a queue worker as on-demand and keeps a live observation separate from its mode', () => {
+    const spec = projectSpecSchema.parse({ version: 1, project: 'worker-modes', environments: { staging: {
+      hosting: { provider: 'cloudrun' }, services: {
+        queued: { workloadKind: 'worker', mode: 'on-demand' }, fixed: { workloadKind: 'worker' },
+        paused: { workloadKind: 'worker', workerPaused: true },
+      },
+    } } });
+    const diagram = (live?: LiveEnvironmentOverlay) => buildEnvironmentDiagramModel(spec, 'staging', spec.environments.staging!, live);
+    const offline = diagram();
+    expect(offline.nodes.find(n => n.id === 'service:queued')?.body[0]?.text).toBe('on-demand');
+    expect(offline.nodes.find(n => n.id === 'service:fixed')?.body[0]?.text).toBe('always-on');
+    expect(offline.nodes.find(n => n.id === 'service:paused')?.body[0]?.text).toBe('pause requested');
+    const current = diagram({ services: { queued: { activity: 'idle', status: 'Idle' } } });
+    const worker = current.nodes.find(n => n.id === 'service:queued')!;
+    expect(worker.body[0]?.text).toBe('Idle');
+    expect(worker.details).toContain('Mode: on-demand worker');
+  });
+
   it('renders layered swimlanes, live metrics, unlinked dashed storage, and never leaks secrets', () => {
     const out = environmentDiagram(sampleSpec, 'production', sampleSpec.environments.production!, {
       width: 90,

@@ -411,6 +411,14 @@ function componentForProvider(
   return matches[0] ?? null;
 }
 
+function inspectedSchedule(observed: ObservedState, service: ObservedState['services'][number]) {
+  if (observed.provider !== 'cloudrun' || service.workloadKind !== 'cron') return {};
+  // A ready job can have a paused trigger. Only report its state for a confirmed workload identity.
+  const state = service.maintenance?.providerState?.schedulerState;
+  const confirmed = !observed.partial && observed.completeness?.services === 'complete';
+  return { schedulerState: confirmed && (state === 'PAUSED' || state === 'ENABLED') ? state : 'unknown' };
+}
+
 function boundedObservation(observed: ObservedState): Record<string, unknown> {
   return {
     provider: observed.provider,
@@ -429,6 +437,7 @@ function boundedObservation(observed: ObservedState): Record<string, unknown> {
       sourceState: service.sourceState,
       envVarKeys: service.envVarKeys,
       status: service.status,
+      ...inspectedSchedule(observed, service),
       config: service.config,
     })),
     databases: observed.databases,

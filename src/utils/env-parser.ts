@@ -64,23 +64,3 @@ export function parseEnvContent(content: string): Record<string, string> {
 
   return result;
 }
-
-/**
- * Extract specific keys from an env file.
- * Returns only the keys that match the provided key names.
- */
-export function extractKeysFromEnvFile(
-  filePath: string,
-  keyNames: string[]
-): Record<string, string> {
-  const allVars = parseEnvFile(filePath);
-  const result: Record<string, string> = {};
-
-  for (const keyName of keyNames) {
-    if (keyName in allVars) {
-      result[keyName] = allVars[keyName];
-    }
-  }
-
-  return result;
-}
