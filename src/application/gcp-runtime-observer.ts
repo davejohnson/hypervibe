@@ -146,10 +146,13 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   if (monitored && (targets.length || alarmServices)) {
     // An earlier observer is switched off cleanly; the alarm read grant is added beside whatever that leaves.
     const base = withResources(previous ? disableGcpObserverConfiguration(previous, key) : prepare('', []), reader ? prepare(reader, [GCP_ALARM_READER_ROLE]) : undefined);
-    const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: alarmServices ? appliedServices() : {}, gcp: { projectId: gcpProject } }, key, targets);
+    const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services: alarmServices ? appliedServices() : {},
+      gcp: { projectId: gcpProject }, alarmEmail: env.alarmEmail }, key, targets);
     config = { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } };
-    access = [alarmServices ? 'Create the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. They notify nobody; hv_status reads their state. No GitHub repository is used.'
+    access = [alarmServices ? 'Set up the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. No GitHub repository is used.'
       : 'Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
+      env.alarmEmail ? `Google Cloud will email ${env.alarmEmail} when incidents open and close in ${environmentName}. HTTP alerts require at least three server errors in five minutes per service. Other alerts keep their thresholds.`
+        : 'Dashboard only. No incident emails will be sent.',
       ...readerAccess,
       ...(scope.runtimeObserver ? ['Revoke legacy workload collector access and disable its identity.'] : [])];
   } else {

@@ -62,7 +62,7 @@ export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.clien
 import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
-import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
+import { incidentEmailSuggestions, monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevocation } from './gcp-runtime-observer.js';
 import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
@@ -1999,6 +1999,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     : [];
   const warnings = [
     ...(!options.teardown ? residencyWarnings(spec, environmentName, context.environment) : []),
+    ...(!options.teardown ? incidentEmailSuggestions(spec, environmentName) : []),
     ...(regions?.warnings ?? []), ...secretScope.warnings,
     gcpInfrastructureNotes.release,
     ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)] : []),

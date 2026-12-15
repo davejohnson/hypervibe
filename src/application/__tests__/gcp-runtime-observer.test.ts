@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, vi } from 'vitest';
+import { z } from 'zod';
 import { ensureGcpRuntimeObserver, gcpObserverNeedsRevocation, planGcpRuntimeObserver } from '../gcp-runtime-observer.js';
 import { runGcpProjectSetup, getGcpProjectSetupContribution } from '../../domain/services/gcp-project-setup.service.js';
 import { disableGcpObserverConfiguration, observerKey, retainObserverRemovals } from '../../adapters/providers/gcp/tofu/gcp-observer.config.js';
@@ -161,6 +162,104 @@ it('retires only its former alert addresses and updates replacement filters', as
   const unknown = 'google_monitoring_alert_policy.observer_0000000000000000_1111111111111111';
   previous!.resources[unknown] = { kind: 'service', name: 'foreign alarm', actionId: 'foreign-alarm' };
   await expect(ensureGcpRuntimeObserver(context, params)).rejects.toThrow(/unrecognized resource/);
+});
+
+it('keeps the original chart and only batches web errors when delivering incident email', async () => {
+  const selected = spec();
+  const env = selected.environments.dev;
+  if (!env) throw new Error('Missing test environment');
+  Object.assign(env, { storage: { photos: {} } });
+  Object.assign(env.services, { renderer: { workloadKind: 'worker' }, drain: { workloadKind: 'worker', mode: 'on-demand' } });
+  scope.engine = { kind: 'opentofu', storage: ['photos'] };
+  scope.services = { api: { serviceId: 'web-v2' }, drain: { serviceId: 'worker-http' },
+    daily: { jobName: 'daily-902' }, renderer: { workerPoolName: 'render-1' } };
+  const graph = async () => {
+    await ensureGcpRuntimeObserver(context, { project, spec: selected, environmentName: 'dev' });
+    const files = setup.mock.lastCall?.[0].contribution.configuration.files;
+    const file = Object.entries(files ?? {}).find(([name]) => name.startsWith('observer-dashboard-'));
+    return z.object({ resource: z.object({
+      google_monitoring_dashboard: z.record(z.string(), z.object({ dashboard_json: z.string() })),
+      google_monitoring_notification_channel: z.record(z.string(), z.unknown()).optional(),
+      google_monitoring_alert_policy: z.record(z.string(), z.object({
+        display_name: z.string(), notification_channels: z.array(z.string()).optional(), alert_strategy: z.unknown().optional(),
+        conditions: z.array(z.object({ condition_threshold: z.array(z.object({ threshold_value: z.number() }).passthrough()) })),
+      })),
+    }) }).parse(file?.[1]).resource;
+  };
+  const legacy = await graph();
+  expect(legacy.google_monitoring_notification_channel).toBeUndefined();
+  env.alarmEmail = 'team@example.org';
+  const enabled = await graph();
+  expect(enabled.google_monitoring_dashboard).toEqual(legacy.google_monitoring_dashboard);
+  const channels = Object.keys(enabled.google_monitoring_notification_channel ?? {});
+  expect(channels).toHaveLength(1);
+  const policies = Object.entries(enabled.google_monitoring_alert_policy);
+  expect(policies).toHaveLength(5);
+  expect(policies.filter(([, policy]) => policy.display_name.endsWith('HTTP 5xx response'))).toHaveLength(2);
+  for (const [id, policy] of policies) {
+    expect(legacy.google_monitoring_alert_policy[id]?.notification_channels).toBeUndefined();
+    expect(policy.notification_channels).toEqual(['${google_monitoring_notification_channel.' + channels[0] + '.id}']);
+    expect(policy.alert_strategy).toEqual([{ notification_prompts: ['OPENED', 'CLOSED'] }]);
+    if (policy.display_name.endsWith('HTTP 5xx response')) {
+      expect(legacy.google_monitoring_alert_policy[id]?.conditions[0]?.condition_threshold[0]?.threshold_value).toBe(0);
+      expect(policy.conditions[0]?.condition_threshold[0]).toMatchObject({ threshold_value: 2, comparison: 'COMPARISON_GT',
+        filter: expect.stringContaining('response_code_class = "5xx"'), duration: '0s',
+        aggregations: [{ alignment_period: '300s', per_series_aligner: 'ALIGN_SUM', cross_series_reducer: 'REDUCE_SUM' }] });
+    } else expect(policy.conditions).toEqual(legacy.google_monitoring_alert_policy[id]?.conditions);
+  }
+});
+
+it('adds reviewed email to an existing dashboard, rotates it and removes only the owned channel', async () => {
+  const selected = spec();
+  const env = selected.environments.dev;
+  if (!env) throw new Error('Missing test environment');
+  const params = { project, spec: selected, environmentName: 'dev' };
+  const approve = () => ensureGcpRuntimeObserver(context, { ...params, approveAccess: ['runtime-observer'], gcpSetupPlanId: 'reviewed' });
+  const key = observerKey(project.id, 'dev');
+  const file = 'observer-dashboard-' + key.replaceAll('_', '-') + '.tf.json';
+  const input = () => {
+    const call = setup.mock.lastCall;
+    if (!call) throw new Error('Missing monitoring setup');
+    return call[0];
+  };
+  const channel = () => Object.keys(input().contribution.configuration.resources)
+    .find(address => address.startsWith('google_monitoring_notification_channel.') && !input().allowDestroyAddresses?.includes(address));
+  await approve();
+  const original = input().contribution.configuration;
+  expect(original.files[file]).toMatchObject({ resource: { google_monitoring_alert_policy: expect.any(Object) } });
+  expect(channel()).toBeUndefined();
+  env.alarmEmail = 'ops@example.org';
+  const preview = await planGcpRuntimeObserver(context, params);
+  expect(preview).toMatchObject({ requiresConfirm: true, reason: expect.stringContaining('ops@example.org') });
+  expect(input().confirm).toBe(false);
+  expect(record).toHaveBeenCalledTimes(1);
+  const address = channel();
+  if (!address) throw new Error('Missing email channel');
+  expect(input().contribution.configuration.files[file]).toMatchObject({ resource: {
+    google_monitoring_notification_channel: { [address.split('.')[1] ?? '']: {
+      project: 'hv-test-project', type: 'email', labels: { email_address: 'ops@example.org' }, force_delete: false,
+    } },
+  } });
+  await approve();
+  await expect(planGcpRuntimeObserver(context, params)).resolves.toBeUndefined();
+  env.alarmEmail = 'oncall@example.org';
+  await approve();
+  const replacement = channel();
+  expect(replacement).toBeDefined();
+  expect(replacement).not.toBe(address);
+  expect(input().allowDestroyAddresses).toEqual([address]);
+  scope.services = { api: { serviceId: 'web-v3' }, daily: { jobName: 'daily-902' } };
+  const unrelated = await planGcpRuntimeObserver(context, params);
+  expect(unrelated).toMatchObject({ reason: expect.not.stringContaining('Remove the previous incident email') });
+  scope.services = { api: { serviceId: 'web-v2' }, daily: { jobName: 'daily-902' } };
+  env.alarmEmail = false;
+  await approve();
+  expect(input().allowDestroyAddresses).toContain(replacement);
+  expect(input().contribution.configuration.files).toEqual(original.files);
+  const foreign = 'google_monitoring_notification_channel.observer_0000000000000000_1111111111111111';
+  expect(() => retainObserverRemovals(structuredClone(original), { files: {}, resources: {
+    [foreign]: { kind: 'service', actionId: 'other', name: 'other app' },
+  } }, key)).toThrow(/unrecognized/);
 });
 
 it('updates alert filters when a deployed workload changes kind', async () => {

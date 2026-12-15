@@ -21,7 +21,7 @@ export function disableGcpObserverConfiguration(previous: EngineConfiguration, k
   const dashboardFile = `observer-dashboard-${key.replaceAll('_', '-')}.tf.json`;
   const dashboard = config.files[dashboardFile] as { resource: Record<string, Record<string, unknown>> } | undefined;
   for (const [type, entries] of Object.entries(dashboard?.resource ?? {})) {
-    if (!['google_monitoring_alert_policy', 'google_monitoring_dashboard'].includes(type)) throw new Error('The saved observer dashboard includes an unknown resource.');
+    if (!['google_monitoring_alert_policy', 'google_monitoring_dashboard', 'google_monitoring_notification_channel'].includes(type)) throw new Error('The saved observer dashboard includes an unknown resource.');
     for (const label of Object.keys(entries)) delete config.resources[type + '.' + label];
   }
   delete config.files[dashboardFile];
@@ -38,7 +38,7 @@ export function retainObserverRemovals(config: EngineConfiguration, previous: En
   }));
   if (!/^observer_[0-9a-f]{16}$/.test(key)) throw new Error('Invalid Google observer owner.');
   const ownAddress = new RegExp('^(?:(?:google_service_account_iam_member|google_project_iam_member|google_monitoring_dashboard)\\.' + key
-    + '|(?:google_cloud_run_v2_job_iam_member|google_monitoring_alert_policy)\\.' + key + '_[0-9a-f]{16})$');
+    + '|(?:google_cloud_run_v2_job_iam_member|google_monitoring_alert_policy|google_monitoring_notification_channel)\\.' + key + '_[0-9a-f]{16})$');
   const removed = Object.keys(previous.resources).filter(address => !declared.has(address));
   for (const address of removed) {
     if (!ownAddress.test(address) && !alsoOwned.includes(address)) {
