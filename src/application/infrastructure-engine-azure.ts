@@ -12,14 +12,14 @@ import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/az
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
-import { azureDatabaseCost, continuousWorkerWarnings } from './environment-costs.js';
+import { azureDatabaseCost, azureNetworkMonthlyUsd, continuousWorkerWarnings } from './environment-costs.js';
 import { reviewSharedDatabasePlacements } from './new-database-settings.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
 import { observeAzureManualIdentity } from '../adapters/providers/azure/azure-release-observation.js';
 import { projectAzureSharedApps, projectAzureWorkloadBindings } from '../adapters/providers/azure/azure-diagnostics.client.js';
 import { azureProjectEnvironments, commonEngineProblems } from '../domain/services/infrastructure-engine-selection.js';
-import { reviewRegions } from '../domain/services/scaling-availability.service.js';
+import { azureWorkloadSize, reviewRegions } from '../domain/services/scaling-availability.service.js';
 import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
@@ -51,7 +51,7 @@ import { strictHealthCheck } from '../domain/services/release-health.js';
 import type { EngineWorkloadBinding } from '../domain/ports/workload-diagnostics.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { engineSegmentOf, type EngineAuthentication, type EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import type { EnvironmentSpec, ProjectSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
+import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { azureDatabaseServerSettings, boundDatabasePlacement, effectiveDatabasePlacement, newServerVersionProblem, unrecordedAwsAzureMajor, unrecordedVersionNote } from '../domain/spec/database-defaults.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -177,13 +177,6 @@ function azureSecretScopeProblems(spec: ProjectSpec, environmentName: string): s
     if (key === WAKER_SECRET_KEY) return [`Secret ${key} is the read-only login Hypervibe creates for on-demand workers' scale rules; it cannot be limited to named services. Remove "services" from the secret.`];
     return [];
   });
-}
-
-/** Azure Consumption allocates CPU and memory in pairs, including when the spec sets only one. */
-function azureWorkloadSize(service: Pick<ServiceSpec, 'cpu' | 'memory'>) {
-  const memory = service.memory ? parseInt(service.memory, 10) / (service.memory.endsWith('Mi') ? 1024 : 1) : undefined;
-  const cpu = service.cpu ? Number(service.cpu) : memory === undefined ? 0.25 : memory / 2;
-  return { cpu, memory: memory ?? cpu * 2 };
 }
 
 type AzureBindings = Record<string, AzureEngineBinding | undefined>;
@@ -992,7 +985,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...regions.warnings, ...placement.warnings,
     ...continuousWorkerWarnings(environmentSpec),
     ...runtimeMonitoringCoverage(spec, environmentName, actions),
-    `Azure environments in ${location} share the project's private network (about $26/month).`,
+    `Azure environments in ${location} share the project's private network (about $${azureNetworkMonthlyUsd}/month).`,
     ...(sharedInput.database ? [`Databases with app placement share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Azure PostgreSQL automatically backs up the whole server. A new server starts with seven days of retention. An existing server keeps its retention and backup redundancy.'] : []),
     ...(planned.actions.some((action) => action.id === 'environment:base' && action.type !== 'noop') ? [`${environmentName}'s apps move into the project's shared private app environment: they are recreated, are briefly unavailable, and get new addresses.`] : []),

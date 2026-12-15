@@ -230,8 +230,10 @@ unconditionally—wakes within seconds via the injected `WORKER_WAKE_URL`
 doorbell, and runs a 5-minute fallback check against `POST /_hypervibe/drain`;
 on AWS with auto-pausing Aurora and public web, quiet periods with zero web
 traffic skip the fallback to preserve database auto-pause). Use `mode: "continuous"` only when the worker must
-listen continuously and show its monthly baseline cost first, especially in
-non-production environments. Existing specs using `onDemand.pendingWorkQuery`
+listen continuously. Show the monthly ballpark for the whole worker count,
+especially outside production. Use the plan's estimate once per worker service.
+Keep shared costs separate from per-environment costs and actual spend.
+Existing specs using `onDemand.pendingWorkQuery`
 (one read-only `SELECT count(*)` polled once a minute) remain supported. See
 the `hypervibe-architecture` skill (`references/workers.md` and its cloud
 reference sheets `gcp.md`, `aws.md`, `azure.md`) for the portable drain
