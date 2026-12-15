@@ -193,7 +193,7 @@ those actions explicitly and then renews the verified Hypervibe connection.
 
 Use [project sign-in](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 to choose an operator for Google Cloud, AWS or Azure. Store only the encrypted
-provider identity for that project on this computer. Keep it out of the
+provider identity and its display label for that project on this computer. Keep them out of the
 spec, repository bindings, plans and CI. Two teammates can choose different
 logins for the same infrastructure. This is account selection for trusted
 users, not isolation between processes that can read each other's files.
@@ -206,6 +206,13 @@ review. The command may open a browser when it needs personal access.
 Reading the account list, decorating a result or checking a transfer must
 never open one. Sign-in grants no permission, creates no deployment key and
 cannot replay an approval. Start a fresh preview after changing accounts.
+
+`hv_connections view="project-logins"` accepts one project or a single
+registered repository context. It only reports personal account choices and
+whether the current process holds a live session. A saved selection with no
+live session is distinct from using machine defaults. Older choices without
+a label remain valid. A broken or mismatched record is unavailable and must
+never be presented as the Mac default.
 
 A project choice takes precedence for personal access. Existing saved
 deployment connections, including explicitly configured SDK credential

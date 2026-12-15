@@ -47,7 +47,7 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number) => Pro
   }
 }
 
-async function browserLogin(options: { previous?: OperatorLogin; project?: string; remember?: (identity: string) => OperatorLogin; email?: string }): Promise<Session> {
+async function browserLogin(options: { previous?: OperatorLogin; project?: string; remember?: (identity: string, account: string) => OperatorLogin; email?: string }): Promise<Session> {
   const { previous, remember, email } = options;
   let accepted: Session | undefined;
   const accept = async (token: string, expiresIn?: number, active?: () => boolean) => {
@@ -62,7 +62,7 @@ async function browserLogin(options: { previous?: OperatorLogin; project?: strin
     if ((active && !active()) || (previous?.isCurrent && !previous.isCurrent())) {
       throw new Error('This sign-in expired or the account changed. Ask to sign in again.');
     }
-    const login = remember ? remember(user.data.id) : previous;
+    const login = remember ? remember(user.data.id, user.data.email) : previous;
     accepted = { token, email: user.data.email, expiresAt: Date.now() + (expiresIn ?? 0) * 1000 };
     if (login) sessions.set(login.key, accepted);
     const project = previous?.project ?? options.project;
@@ -76,7 +76,7 @@ async function browserLogin(options: { previous?: OperatorLogin; project?: strin
   return accepted;
 }
 
-export async function chooseGoogleLogin(project: string, remember: (identity: string) => OperatorLogin) {
+export async function chooseGoogleLogin(project: string, remember: (identity: string, account: string) => OperatorLogin) {
   return (await browserLogin({ project, remember })).email;
 }
 

@@ -56,6 +56,46 @@ function fixture() {
   return { ctx, shop, blog, login, token, browser, answer };
 }
 
+it('shows each project’s chosen account without opening a browser or returning credentials', async () => {
+  const { shop, blog, ctx, browser, answer, login } = fixture();
+  const view = (project: string, extra = {}) => createCommandRegistry(ctx).execute('hv_connections', { view: 'project-logins', project, ...extra });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  expect(await view(shop.id)).toMatchObject({ ok: true, data: { project: 'shop', projectId: shop.id,
+    cloudrun: { status: 'default' }, aws: { status: 'default' }, azure: { status: 'default' } } });
+  for (const extra of [{ action: 'login', provider: 'aws' }, { confirm: true }, { provider: 'azure' }]) {
+    expect((await view(shop.name, extra)).ok).toBe(false);
+  }
+  expect(browser).not.toHaveBeenCalled();
+  answer('alice');
+  expect((await login(shop.id)).ok).toBe(true);
+  vi.advanceTimersByTime(30 * 60_000);
+  answer('bob');
+  expect((await login(blog.name)).ok).toBe(true);
+  expect((await view(shop.name)).data).toMatchObject({ cloudrun: { account: 'alice@example.org', status: 'signed_in' } });
+  vi.advanceTimersByTime(31 * 60_000);
+  const [a, b] = await Promise.all([view(shop.id), view(blog.id)]);
+  expect(a.data).toMatchObject({ cloudrun: { account: 'alice@example.org', status: 'selected' } });
+  expect(b.data).toMatchObject({ cloudrun: { account: 'bob@example.org', status: 'signed_in' } });
+  expect(JSON.stringify(a)).not.toMatch(/token-|bob|localLogin/);
+  expect(JSON.stringify(b)).not.toMatch(/token-|alice|localLogin/);
+  expect(browser).toHaveBeenCalledTimes(2);
+});
+
+it('refuses another project’s encrypted choice and keeps identity-only upgrades readable', async () => {
+  const { ctx, shop, blog, browser, answer, login } = fixture();
+  answer('alice');
+  await login(shop.id);
+  const other = ctx.repos.projects.findById(shop.id)?.policies['localLogin.cloudrun'];
+  ctx.repos.projects.updatePolicies(blog.id, () => ({
+    'localLogin.cloudrun': other,
+    'localLogin.azure': ctx.secretStore.encryptObject({ projectId: blog.id, provider: 'azure', identity: 'private-id' }),
+  }));
+  const read = await createCommandRegistry(ctx).execute('hv_connections', { view: 'project-logins', project: blog.name });
+  expect(read.data).toMatchObject({ cloudrun: { status: 'unavailable' }, azure: { status: 'selected' } });
+  expect(JSON.stringify(read)).not.toMatch(/alice|private-id|token-/);
+  expect(browser).toHaveBeenCalledOnce();
+});
+
 it('keeps two personal Google logins across commands, renews only the expired one and rejects another account', async () => {
   const { ctx, shop, blog, login, token, browser, answer } = fixture();
   vi.useFakeTimers({ toFake: ['Date'] });

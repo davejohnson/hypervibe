@@ -2,14 +2,14 @@ import { z } from 'zod';
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/operator-login.js';
-import { signInToAws } from './aws-sign-in.js';
-import { signInToAzure } from './azure-sign-in.js';
-import { chooseGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
+import { awsSignIns, signInToAws } from './aws-sign-in.js';
+import { azureSignIns, signInToAzure } from './azure-sign-in.js';
+import { chooseGoogleLogin, currentGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
 import { commandError, commandSuccess } from './results.js';
 
-const preference = z.object({ projectId: z.string(), provider: z.string(), identity: z.string().min(1) });
+const preference = z.object({ projectId: z.string(), provider: z.string(), identity: z.string().min(1), account: z.string().min(1).optional() });
 
-function choice(ctx: CommandContext, project: Project, provider: LoginProvider): OperatorLogin {
+function choice(ctx: CommandContext, project: Project, provider: LoginProvider): OperatorLogin & { account?: string } {
   const saved = project.policies['localLogin.' + provider];
   const key = JSON.stringify([project.id, provider, saved]);
   if (saved === undefined) return { project: project.name, key };
@@ -20,7 +20,22 @@ function choice(ctx: CommandContext, project: Project, provider: LoginProvider):
   try { account = preference.parse(store.decryptObject(saved)); }
   catch { throw recovery; }
   if (account.projectId !== project.id || account.provider !== provider) throw recovery;
-  return { project: project.name, key, identity: account.identity };
+  return { project: project.name, key, identity: account.identity, account: account.account };
+}
+
+/** Never substitute a machine default or expose a provider's opaque subject as a user name. */
+export function projectLogins(ctx: CommandContext, project: Project) {
+  function row(provider: LoginProvider) {
+    let login;
+    try { login = choice(ctx, project, provider); }
+    catch { return { status: 'unavailable' }; }
+    if (!login.identity) return { status: 'default' };
+    const current = provider === 'cloudrun' ? currentGoogleLogin(login)?.email
+      : provider === 'aws' ? awsSignIns.current(login)?.identityArn : azureSignIns.current(login)?.username;
+    const account = current ?? login.account;
+    return { status: current ? 'signed_in' : 'selected', ...(account && { account }) };
+  }
+  return { project: project.name, projectId: project.id, cloudrun: row('cloudrun'), aws: row('aws'), azure: row('azure') };
 }
 
 /** Resolve lazily. A command using saved deployment access needs no personal login. */
@@ -65,8 +80,8 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
 /** Sign-in cannot bootstrap, grant access, change a target or replay an approval. */
 export async function chooseProjectLogin(ctx: CommandContext, project: Project, provider: LoginProvider) {
   const field = 'localLogin.' + provider;
-  const save = (identity: string) => {
-    const saved = ctx.secretStore.encryptObject({ projectId: project.id, provider, identity });
+  const save = (identity: string, account?: string) => {
+    const saved = ctx.secretStore.encryptObject({ projectId: project.id, provider, identity, account });
     ctx.repos.projects.updatePolicies(project.id, current => {
       if (current.policies[field] !== project.policies[field]) throw new Error('Another sign-in finished first. Choose your account again.');
       return { ...current.policies, [field]: saved };

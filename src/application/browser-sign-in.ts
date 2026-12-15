@@ -34,7 +34,7 @@ export interface BrowserSignInState<TSession> {
   pending?: Promise<{ url: string; result: Promise<BrowserSignInResult<TSession>> } | { status: 'failed'; message: string }>;
 }
 
-export type RememberLogin = { key: string; save: (identity: string) => OperatorLogin };
+export type RememberLogin = { key: string; save: (identity: string, account?: string) => OperatorLogin };
 
 export class ProjectSignIns<T extends { expiresAt: string }> {
   private sessions = new Map<string, BrowserSignInState<T>>();
@@ -48,12 +48,12 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     this.sessions.set(key, held);
     return {
       held, isCurrent: login?.isCurrent,
-      accept: (session: T) => {
+      accept: (session: T, account?: string) => {
         if (!remember && !login?.identity) return;
         const identity = this.identity(session);
         requireSameOperator(login?.identity, identity, this.provider);
         if (remember) {
-          const saved = remember.save(identity);
+          const saved = remember.save(identity, account);
           this.sessions.delete(key);
           this.sessions.set(saved.key, held);
         }
@@ -116,7 +116,7 @@ const base64url = (value: Buffer) => value.toString('base64url');
 export async function browserSignIn<TSession extends { expiresAt: string }>(cloud: BrowserSignInCloud<TSession>, held: BrowserSignInState<TSession>, params: {
   context?: Partial<ConnectContext>;
   isCurrent?: () => boolean;
-  accept?: (session: TSession) => void;
+  accept?: (session: TSession, account: string) => void;
   remember?: RememberLogin;
   waitMs?: number;
   openBrowser?: (url: string) => void;
@@ -224,7 +224,7 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
             try {
               const session = await cloud.exchange({ code: ctx.url.searchParams.get('code')!, verifier, redirectUri });
               if (stalePage()) return;
-              params.accept?.(session);
+              params.accept?.(session, cloud.sessionLabel(session));
               held.current = session;
               finished = { status: 'signed_in', session };
               review = params.review ? await params.review(session).catch((error: unknown) => {
