@@ -11,6 +11,7 @@ import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repos
 import { CommandRegistry } from '../../application/commands.js';
 import { createCommandContext } from '../../application/context.js';
 import * as githubSignIn from '../../application/github-sign-in.js';
+import * as awsSignIn from '../../application/aws-sign-in.js';
 import * as cloudLogin from '../../application/cloud-login.js';
 import * as operator from '../../adapters/providers/gcp/google-operator-login.js';
 import * as engine from '../../application/infrastructure-engine.js';
@@ -163,12 +164,19 @@ it('captures the other answers the companion refresh decodes', async () => {
       spec: { environments: topology.spec.environments }, environmentKeys: topology.environmentKeys } };
     captures.removed = await commands.execute('hv_connections', { action: 'remove', provider: 'github', scope: 'example/companion-refresh' });
     vi.spyOn(operator, 'chooseGoogleLogin').mockImplementationOnce(async (_name, save) => {
-      save('user-id', 'pat@example.org');
+      save('user-id', 'pat@example.org', { email: 'pat@example.org', token: 'synthetic-token', expiresAt: Date.now() + 3600000 });
       return 'pat@example.org';
     });
     captures.projectLogin = await commands.execute('hv_connections', { action: 'login', provider: 'cloudrun', project: project.id });
     captures.projectLogins = await commands.execute('hv_connections', { view: 'project-logins', repositoryContext: true });
     expect(captures.projectLogins).toMatchObject({ ok: true, data: { projectId: project.id, cloudrun: { account: 'pat@example.org' } } });
+    vi.spyOn(awsSignIn, 'signInToAws').mockResolvedValueOnce({ status: 'waiting', url: 'http://127.0.0.1/connect/example', message: 'Sign in' });
+    captures.loginWaiting = await commands.execute('hv_connections', { action: 'login', provider: 'aws', project: project.id });
+    // Two checkouts of one remote can name different Hypervibe projects.
+    writeFileSync(join(directory, '.hypervibe', 'spec.json'), JSON.stringify({ ...spec, project: 'another-app' }));
+    const mismatch = await commands.execute('hv_connections', { view: 'project-logins', repositoryContext: true });
+    expect(mismatch.ok).toBe(false);
+    expect(JSON.stringify(mismatch)).not.toContain('pat@example.org');
   } finally {
     process.chdir(cwd);
     if (disabled === undefined) delete process.env.HYPERVIBE_DISABLE_REPO_SPEC; else process.env.HYPERVIBE_DISABLE_REPO_SPEC = disabled;

@@ -39,7 +39,7 @@ struct ProjectAccountsView: View {
             if let message {
                 Text(message).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
             }
-            Text("Signing in opens your browser. It changes only your choice for this project on this Mac. Deployments can use a separate service account or role.")
+            Text("Sign in through your browser. Chats for this project on this Mac can reuse encrypted access until it expires. Deployments can use a separate service account or role.")
                 .font(.callout).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             HStack {
@@ -55,6 +55,7 @@ struct ProjectAccountsView: View {
         .background(WindowFocusBridge())
         .task(id: refreshID) {
             loading = true
+            defaults = nil
             do {
                 let value = try await model.projectLogins(for: project.id)
                 try Task.checkCancellation()
@@ -73,6 +74,9 @@ struct ProjectAccountsView: View {
                 guard !Task.isCancelled else { return }
                 accounts = nil
                 loading = false
+                if let clientError = error as? HypervibeClientError, clientError == .appOlderThanData {
+                    message = clientError.errorDescription
+                }
             }
         }
         .task(id: pending) {
@@ -83,10 +87,28 @@ struct ProjectAccountsView: View {
                 message = "Selected \(user) for \(accounts.project)."
             } catch {
                 guard !Task.isCancelled else { return }
-                message = "Couldn’t confirm sign-in. Check the account below and try again."
+                message = signInMessage(for: error)
             }
+            loading = true
             pending = nil
             refreshID = UUID()
+        }
+    }
+
+    private func signInMessage(for error: Error) -> String {
+        switch error {
+        case HypervibeClientError.tool(_, let message, _) where message.contains("Google Cloud CLI"):
+            return "Google sign-in requires the Google Cloud CLI with this build. Install it and try again."
+        case HypervibeClientError.tool(_, let message, _) where message.contains("timed out"):
+            fallthrough
+        case HypervibeClientError.timedOut:
+            return "Sign-in timed out. Close the old browser tab and try again."
+        case HypervibeClientError.invalidExecutable, HypervibeClientError.appOlderThanData:
+            return "Check that the project uses an up-to-date Hypervibe installation."
+        case HypervibeClientError.malformedResponse:
+            return "Couldn’t confirm the project and account. Refresh before trying again."
+        default:
+            return "Couldn’t confirm sign-in. Check the current account and try again."
         }
     }
 
@@ -105,6 +127,7 @@ struct ProjectAccountsView: View {
             if pending == provider {
                 ProgressView().controlSize(.small)
                 Button("Cancel") {
+                    loading = true
                     pending = nil
                     message = "Sign-in stopped. Check your current account before retrying."
                     refreshID = UUID()

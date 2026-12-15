@@ -144,7 +144,7 @@ struct CurrentCoreStatusContractTests {
         let accounts = try HypervibeResponseMapper.decodeProjectLogins(refreshFixture("projectLogins"))
         #expect(accounts.project == "companion-refresh")
         #expect(accounts[.cloudrun].account == "pat@example.org")
-        #expect(accounts[.cloudrun].status == .selected)
+        #expect(accounts[.cloudrun].status == .signedIn)
         #expect(accounts[.aws].status == .default)
         #expect(accounts[.azure].status == .default)
         let reply = try refreshFixture("projectLogin")
@@ -155,6 +155,10 @@ struct CurrentCoreStatusContractTests {
         }
         #expect(throws: HypervibeClientError.self) {
             try HypervibeResponseMapper.decodeProjectLogin(reply, project: accounts.project, provider: .azure)
+        }
+        let waiting = try refreshFixture("loginWaiting")
+        #expect(throws: HypervibeClientError.timedOut("signing in")) {
+            try HypervibeResponseMapper.decodeProjectLogin(waiting, project: accounts.project, provider: .aws)
         }
     }
 

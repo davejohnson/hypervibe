@@ -289,6 +289,9 @@ enum HypervibeResponseMapper {
             let account: String?
         }
         let envelope: ToolEnvelope<Result> = try decodeEnvelope(data)
+        if envelope.data?.status == "waiting" {
+            throw HypervibeClientError.timedOut("signing in")
+        }
         guard let result = envelope.data, result.status == "signed_in",
             result.project == project, result.provider == provider,
             let account = result.account, !account.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

@@ -311,7 +311,10 @@ an active session or permission to deploy.
 An explicit sign-in rechecks the project and provider before asking
 Hypervibe to open the browser with `hv_connections action="login"`. The
 app waits for a matching result and refreshes the account. Cancelling
-stops the sign-in process. The app never receives a cloud token. Open
+stops the sign-in process. The app never receives a cloud token. The
+server encrypts temporary access for that account, project and provider.
+Chats using the same local store can reuse it until expiry. Switching one
+project leaves the others alone. Open
 **Deployment connections** to inspect saved credentials separately.
 
 ### Cloud accounts on this Mac

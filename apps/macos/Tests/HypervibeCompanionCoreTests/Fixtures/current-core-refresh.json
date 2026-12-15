@@ -3776,7 +3776,7 @@
       "project": "companion-refresh",
       "projectId": "00000000-0000-4000-8000-000000000001",
       "cloudrun": {
-        "status": "selected",
+        "status": "signed_in",
         "account": "pat@example.org"
       },
       "aws": {
@@ -3785,6 +3785,14 @@
       "azure": {
         "status": "default"
       }
+    }
+  },
+  "loginWaiting": {
+    "ok": true,
+    "data": {
+      "status": "waiting",
+      "url": "http://127.0.0.1/connect/example",
+      "message": "Sign in"
     }
   }
 }

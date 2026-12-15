@@ -34,10 +34,11 @@ The current v0 slice contains:
 - status checks at launch and about every 15 minutes, with a notification when
   an app stops or resumes responding (both can be turned off in Settings);
 - recent plan/apply activity from `hv_runs`;
-- Open **Cloud Accounts** from a project to choose your Google Cloud, AWS or
-  Azure account in the browser. The window stays with that project when you
-  switch projects in the menu. **Mac defaults** shows the accounts available
-  before choosing one for a project. **Deployment connections** shows saved
+- **Cloud Accounts** in the menu bar panel, even before adding a project.
+  Choose your Google Cloud, AWS or Azure account for the selected project in
+  the browser. Chats using that project's local store can reuse encrypted
+  access until it expires. The window stays with the project you opened.
+  **Mac defaults** shows machine accounts. **Deployment connections** shows
   credentials that can be separate from your personal sign-in.
 - the accounts this project needs and whether this Mac has each, from
   `hv_connections view="requirements"`; credentials saved for other projects

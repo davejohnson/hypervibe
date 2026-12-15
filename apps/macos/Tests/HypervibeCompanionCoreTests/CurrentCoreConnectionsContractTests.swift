@@ -17,7 +17,7 @@ struct CurrentCoreConnectionsContractTests {
         #expect(accounts.gcp == .signedIn(user: "ci@example.iam.gserviceaccount.com", accountID: nil))
     }
 
-    @Test(arguments: ["refresh", "catalog", "browser-github", "project-logins"])
+    @Test(arguments: ["refresh", "catalog", "browser-github"])
     func savedConnectionsFromTheCurrentServer(_ operation: String) async throws {
         let fixture = try #require(ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"])
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -44,12 +44,6 @@ struct CurrentCoreConnectionsContractTests {
             #expect(refresh.connections.first?.status == .unverified)
             #expect(refresh.connections.last?.status == .missing)
             #expect(refresh.connections.last?.purposes == ["hosting"])
-        } else if operation == "project-logins" {
-            let logins = try await client.projectLogins(project: project)
-            #expect(logins.project == "companion-contract")
-            #expect(logins.cloudrun.status == .default)
-            #expect(logins.azure.status == .default)
-            #expect(logins.aws.status == .default)
         } else if operation == "browser-github" {
             let result = try await client.connectGitHub(project: project, projectName: "companion-contract")
             guard case let .connected(login, _, access) = result else { Issue.record("Missing sign-in"); return }
@@ -67,6 +61,11 @@ struct CurrentCoreConnectionsContractTests {
             #expect(github.requiresAgentSetup)
             #expect(github.localSetup?.connectionAction == "connect")
             #expect(github.setupLinks.isEmpty)
+            let logins = try await client.projectLogins(project: project)
+            #expect(logins.project == "companion-contract")
+            #expect(logins.cloudrun.status == .default)
+            #expect(logins.azure.status == .default)
+            #expect(logins.aws.status == .default)
         }
     }
 }
