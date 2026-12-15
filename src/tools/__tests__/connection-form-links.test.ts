@@ -34,8 +34,10 @@ describe('contextual credential forms through MCP', () => {
         const result = action === 'describe' ? body.data : body.error?.details;
         expect(result).toMatchObject({ connectionSetup: {
           recommendedSetupUrl: expect.stringContaining('https://' + host + '/'),
+          setupDocsUrl: expect.stringMatching(/^https:\/\//),
         } });
         expect(body.agentInstruction).toMatchObject({ action: 'ask_user', message: expect.stringContaining('recommendedSetupUrl') });
+        expect(body.agentInstruction?.message).toContain('setupDocsUrl');
         expect(body.agentInstruction?.message).toContain('Never use browser automation');
       }
     });
@@ -50,6 +52,7 @@ describe('contextual credential forms through MCP', () => {
         expect(guidance).toContain('before presenting a credential form');
         expect(guidance).toContain('Do not supply credentials, credentialsRef or confirmation to describe');
         expect(guidance).toContain('Copy the returned recommendedSetupUrl verbatim');
+        expect(guidance).toContain('setupDocsUrl');
         expect(guidance).toContain('Do not initialize a project solely to obtain setup guidance');
       }
       expect(hint).toContain('not completed scoped setup');
@@ -133,6 +136,7 @@ describe('contextual credential forms through MCP', () => {
       expect(form.searchParams.get('description')).toBe('storefront: HYPERVIBE_GITHUB_PACKAGES_TOKEN (read:packages)');
       expect(form.searchParams.get('scopes')).toBe('read:packages');
       expect(message).toContain('Railway needs one pasted GitHub key (read:packages) to pull the app\'s private image.');
+      expect(message).toContain('https://docs.github.com/en/packages/');
       // The key goes on the sign-in, which has no scope.
       expect(message).toContain('hv_connections project="storefront" provider="github" action="connect" role="packageReadToken"');
     }
@@ -152,6 +156,7 @@ describe('contextual credential forms through MCP', () => {
     expect(form.searchParams.get('accountId')).toBe(accountId);
     expect(form.searchParams.get('zoneId')).toBe('all');
     expect(requirement.reason).not.toContain('cfat_fake_test_credential');
+    expect(requirement.reason).toContain('https://developers.cloudflare.com/');
     const accountForm = new URL(connectionSetupUrl(CLOUDFLARE_TOKEN_URLS.account, { accountId }));
     expect(accountForm.searchParams.has('accountId')).toBe(false);
     expect(accountForm.searchParams.has('zoneId')).toBe(false);

@@ -5,10 +5,11 @@ import { connectionSetupDetails } from '../../domain/services/connection-guidanc
 
 describe('command presentation', () => {
   it('keeps handoff links intact for people and agents reading text only', () => {
-    const key = { key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys' };
+    const key = { key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys', setupDocsUrl: 'https://docs.stripe.com/keys' };
     const waiting = formatCommandResult('hv_secrets', commandSuccess({ status: 'needs_secrets', keySetup: [key] }));
     expect.soft(waiting).toContain('SECRETS PENDING');
     expect.soft(waiting).toContain(key.recommendedSetupUrl);
+    expect.soft(waiting).toContain(key.setupDocsUrl);
     expect.soft(formatCommandResult('hv_cloud_connections', commandSuccess({ status: 'partial' }))).toContain('CONNECTIONS PARTIAL');
     const review = 'https://hypervibe.dev/app/workflow-access?source=a%2Fb&target=a%2Fc&workflow=test.yml';
     const setup = connectionSetupDetails('github', { project: 'demo', requiredCredentialKeys: ['packageReadToken'] });
@@ -18,6 +19,21 @@ describe('command presentation', () => {
     }));
     expect.soft(ci).toContain(review);
     expect.soft(ci).toContain(setup.recommendedSetupUrl);
+    expect.soft(ci).toContain(setup.setupDocsUrl);
+  });
+
+  it('keeps sign-in order and resource scope visible when several connections are missing', () => {
+    const connectionSetup = [
+      connectionSetupDetails('railway'),
+      connectionSetupDetails('github', { requiredCredentialKeys: ['apiToken', 'packageReadToken'] }),
+      connectionSetupDetails('cloudflare', { scope: 'demo.org' }),
+    ];
+    const result = commandSuccess({ blocked: [{ provider: 'railway' }], connectionSetup });
+    const text = formatCommandResult('hv_plan', result);
+    expect(result.agentInstruction?.message).toContain('after sign-in');
+    expect(text).toContain('role="packageReadToken"');
+    expect(text).toContain('Specific zone');
+    expect(text).toContain('Specific account');
   });
 
   it.each(['running', 'failed', 'unknown', 'succeeded'])('names the actual CI run outcome for %s', phase => {

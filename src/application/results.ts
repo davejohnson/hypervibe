@@ -249,24 +249,33 @@ function hasConnectionSetup(data: Record<string, unknown>): boolean {
 
 export const CREDENTIAL_HANDOFF = 'Never use browser automation to open, inspect, fill or submit credential or secret forms. Only the person may create, view or enter a key. Keep secrets out of chat and URLs.';
 
-const FORM_LINK_INSTRUCTION = `For each required form, lead with the exact clickable setup links from recommendedSetupUrl. Preserve the complete query string, including the name and description. Mention only permissions and choices left to the person. If a link is missing, get scoped hv_connections action="describe" guidance or report the gap. Never guess a link. ${CREDENTIAL_HANDOFF}`;
+export const ISSUER_LINK_GUIDANCE = 'Only when a new key is needed, read setupDocsUrl (public provider docs) once for that key type. Never fetch the form. Recheck if the link or fields fail. If the guide moved, search official docs by provider and key type alone. Copy the returned recommendedSetupUrl verbatim unless the provider documents a newer HTTPS form or better prefill for the same key, scope and permissions. Preserve the complete query string, including the name and description, where supported. Encode only known non-secret fields. Offline, keep the suggestion. For a known broken link, give verified manual steps or report the gap.';
 
-const CONNECTION_SETUP_AGENT_MESSAGE = `Stop before dependent work. Use connectionSetup. ${FORM_LINK_INSTRUCTION} Run the complete credentialExample for action="connect". For sign-in, just share the returned link and code. For a file reference, show the command with the real local path. Never summarize this as a vague "Hypervibe credential flow".`;
+const FORM_LINK_INSTRUCTION = `${ISSUER_LINK_GUIDANCE} Lead with the exact clickable setup links for required forms and explain remaining choices. If a form is missing, get scoped hv_connections action="describe" guidance. ${CREDENTIAL_HANDOFF}`;
 
 function connectionSetupAgentMessage(data: Record<string, unknown>): string {
   const setups = (Array.isArray(data.connectionSetup) ? data.connectionSetup : [data.connectionSetup]).filter(isRecord);
-  if (setups.some(setup => isCredentialForm(setup.setupMethod))) return CONNECTION_SETUP_AGENT_MESSAGE;
-  if (setups.some(setup => setup.setupMethod === 'sign-in')) {
-    return `Start the browser sign-in using credentialExample. Share the returned link and any code. Let the person sign in and approve, then repeat the command to finish. Only if a separate key role is listed, share its exact creationUrl afterwards. Use existing access or bootstrap for other entries. ${CREDENTIAL_HANDOFF}`;
+  const signIns = setups.filter(setup => setup.setupMethod === 'sign-in');
+  const steps: string[] = [];
+  if (signIns.length) {
+    steps.push('Start the browser sign-in using credentialExample. Share the returned link and any code. Let the person sign in and approve, then repeat the command to finish.');
+    if (signIns.some(setup => isNonEmptyArrayField(setup, 'roles'))) {
+      steps.push('Only after sign-in, run the separate key command in the notes and follow its form guidance.');
+    }
   }
-  return `Use the existing access or supported bootstrap in connectionSetup first. Ask only for the missing access or private reference. ${CREDENTIAL_HANDOFF}`;
+  if (setups.some(setup => isCredentialForm(setup.setupMethod))) {
+    steps.push(`For required forms, use connectionSetup. ${FORM_LINK_INSTRUCTION} Run the complete credentialExample for action="connect". For a file reference, show the command with the real local path. Never summarize this as a vague "Hypervibe credential flow".`);
+  } else {
+    steps.push(`Use existing access or supported bootstrap for other entries. Ask only for missing access or a private reference. ${CREDENTIAL_HANDOFF}`);
+  }
+  return `Stop before dependent work. ${steps.join(' ')}`;
 }
 
 /** A provider URL and a private page can both be present. The person must know which takes the key. */
 function credentialRequest(data: Record<string, unknown>): string | undefined {
   if (data.status === 'needs_secrets' || (data.status === 'waiting' && Array.isArray(data.keySetup))) {
     const page = data.url ? 'Share data.url for private entry.' : 'Follow the returned instructions. There is no active entry page.';
-    const form = isNonEmptyArrayField(data, 'keySetup') ? ' If a new key is needed, share its exact clickable keySetup[].recommendedSetupUrl.' : '';
+    const form = isNonEmptyArrayField(data, 'keySetup') ? ` For new keys in keySetup, share one clickable issuer link per key. ${ISSUER_LINK_GUIDANCE}` : '';
     return `${page}${form} Never guess an issuer or link. ${CREDENTIAL_HANDOFF}`;
   }
   if (isRecord(data.connectionSetup) && isCredentialForm(data.connectionSetup.setupMethod)) {
@@ -737,6 +746,7 @@ function formatArray(key: string, values: unknown[]): string[] {
     for (const entry of values.filter(isRecord)) {
       const label = key === 'keySetup' ? entry.key : `${entry.workflow} → ${entry.target} (${entry.secretName})`;
       lines.push(`  - ${label}${entry.recommendedSetupUrl ? `: ${entry.recommendedSetupUrl}` : ''}`);
+      if (key === 'keySetup' && entry.setupDocsUrl) lines.push(`    Provider guide (setupDocsUrl): ${entry.setupDocsUrl}`);
     }
     return lines;
   }
@@ -805,6 +815,7 @@ function formatConnectionSetup(value: unknown): string[] {
       : undefined;
     const setupUrls = Array.isArray(entry.setupUrls) ? entry.setupUrls.filter((item): item is string => typeof item === 'string') : [];
     setupUrls.slice(0, 4).forEach((url) => lines.push(setupLink(url, recommendedSetupUrl)));
+    if (entry.setupDocsUrl) lines.push(`  - Provider guide (setupDocsUrl): ${entry.setupDocsUrl}`);
     if (typeof entry.credentialExample === 'string') {
       lines.push(`  - Connect with hv_connections: ${entry.credentialExample}`);
     }
@@ -812,12 +823,11 @@ function formatConnectionSetup(value: unknown): string[] {
       lines.push(`  - Token Type: ${entry.tokenType}`);
     }
     const notes = Array.isArray(entry.notes) ? entry.notes.filter((item): item is string => typeof item === 'string') : [];
-    notes.slice(0, 3).forEach((note) => lines.push(`  - Note: ${note}`));
+    notes.forEach((note) => lines.push(`  - Note: ${note}`));
     const permissions = Array.isArray(entry.requiredPermissions)
       ? entry.requiredPermissions.filter((item): item is string => typeof item === 'string')
       : [];
-    permissions.slice(0, 8).forEach((permission) => lines.push(`  - Permission: ${permission}`));
-    if (permissions.length > 8) lines.push(`  - Permission: ... ${permissions.length - 8} more`);
+    permissions.forEach((permission) => lines.push(`  - Permission: ${permission}`));
   }
   if (validEntries.length > 6) lines.push(`  - ... ${validEntries.length - 6} more`);
   return lines;

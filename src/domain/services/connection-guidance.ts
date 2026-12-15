@@ -1,4 +1,4 @@
-import { CREDENTIAL_PAGES, connectionRoles, isCredentialForm, type CredentialRole } from './connection-roles.js';
+import { CREDENTIAL_PAGES, connectionRoles, isCredentialForm, type CredentialPage, type CredentialRole } from './connection-roles.js';
 import { z } from 'zod';
 import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import { recaptchaProvider, scopedRecaptchaProject } from '../spec/recaptcha.js';
@@ -17,6 +17,8 @@ const CLOUDFLARE_DNS_TOKEN_PERMISSIONS = [
   { key: 'dynamic_redirect', type: 'edit' },
 ];
 const CLOUDFLARE_DNS_PERMISSION_QUERY = encodeURIComponent(JSON.stringify(CLOUDFLARE_DNS_TOKEN_PERMISSIONS));
+
+const CLOUDFLARE_TOKEN_GUIDE = 'https://developers.cloudflare.com/fundamentals/api/how-to/account-owned-token-template/';
 
 /** Official Cloudflare template URLs with Hypervibe's base DNS permissions pre-selected. */
 export const CLOUDFLARE_TOKEN_URLS = {
@@ -44,8 +46,8 @@ export type ConnectionGuidance = {
   credentialExample: string;
   notes?: string[];
 } & (
-  | { setupMethod: 'manual' | 'prefilled'; setupUrl: string }
-  | { setupMethod: 'sign-in' | 'bootstrap' | 'native' | 'reference'; setupUrl?: string }
+  | ({ setupMethod: 'manual' | 'prefilled' } & CredentialPage)
+  | { setupMethod: 'sign-in' | 'bootstrap' | 'native' | 'reference'; setupUrl?: string; setupDocsUrl?: never }
 );
 
 /** Non-secret context only; repository identity is a label, not an access grant. */
@@ -68,6 +70,7 @@ export interface ConnectionSetupDetails {
   displayName?: string;
   tokenType?: string;
   recommendedSetupUrl?: string;
+  setupDocsUrl?: string;
   setupUrls: string[];
   requiredPermissions: string[];
   credentialExample: string;
@@ -233,7 +236,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'appstoreconnect',
     displayName: 'App Store Connect',
     tokenType: 'App Store Connect team API key (keyId + issuerId + .p8 private key)',
-    setupUrl: CREDENTIAL_PAGES.appstoreconnect,
+    ...CREDENTIAL_PAGES.appstoreconnect,
     permissions: [
       'Create a Team Key under Users and Access -> Integrations (only Account Holder or Admin can generate one).',
       'App Manager role covers TestFlight groups/testers, builds, metadata, and App Store submissions.',
@@ -250,11 +253,11 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'aws-secrets',
     displayName: 'AWS Secrets Manager',
     tokenType: 'AWS SDK default credential chain or explicit IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)',
-    setupUrl: 'https://console.aws.amazon.com/iam/home#/security_credentials',
+    setupUrl: CREDENTIAL_PAGES.aws.setupUrl,
     setupUrls: [
       {
         label: 'Open IAM security credentials to create or rotate an access key',
-        url: 'https://console.aws.amazon.com/iam/home#/security_credentials',
+        url: CREDENTIAL_PAGES.aws.setupUrl,
       },
       {
         label: 'Review the AWS access-key security guidance',
@@ -281,11 +284,11 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'azure-postgres',
     displayName: 'Azure Database for PostgreSQL',
     tokenType: 'Microsoft Entra application service principal (tenantId, clientId, and clientSecret) for one Azure subscription',
-    setupUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+    ...CREDENTIAL_PAGES.azure,
     setupUrls: [
       {
         label: 'Create or review the Microsoft Entra application',
-        url: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+        url: CREDENTIAL_PAGES.azure.setupUrl,
       },
       {
         label: 'Microsoft Entra service-principal setup guide',
@@ -320,11 +323,11 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'azureblob',
     displayName: 'Azure Blob Storage',
     tokenType: 'Azure default credential chain (including Azure CLI login), or a Microsoft Entra service principal for unattended automation',
-    setupUrl: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+    setupUrl: CREDENTIAL_PAGES.azure.setupUrl,
     setupUrls: [
       {
         label: 'Create or review the Microsoft Entra application',
-        url: 'https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade',
+        url: CREDENTIAL_PAGES.azure.setupUrl,
       },
       {
         label: 'Microsoft Entra service-principal setup guide',
@@ -354,6 +357,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     displayName: 'Cloudflare',
     tokenType: 'Cloudflare User API Token as apiToken for simple DNS, custom domains, email routing, and Registrar/domain purchase; or Cloudflare Account API Token as apiToken for durable DNS, custom domains, and email routing automation, with a separate User API Token only when that account-token setup also buys domains',
     setupUrl: CLOUDFLARE_TOKEN_URLS.user,
+    setupDocsUrl: CLOUDFLARE_TOKEN_GUIDE,
     setupUrls: [
       {
         label: 'Create pre-filled User API Token for DNS/custom domains; add optional Registrar or email permissions below',
@@ -394,7 +398,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'cloudrun',
     displayName: 'Google Cloud Run',
     tokenType: 'Google Cloud service account JSON key',
-    setupUrl: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
+    setupUrl: CREDENTIAL_PAGES.gcp.setupUrl,
     permissions: [
       'Grant roles/run.admin on the target Google Cloud project so Hypervibe can create/update Cloud Run services and jobs.',
       'Grant roles/iam.serviceAccountUser on the runtime service account.',
@@ -426,7 +430,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'cloudsql',
     displayName: 'Google Cloud SQL',
     tokenType: 'Google Cloud service account JSON key',
-    setupUrl: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
+    ...CREDENTIAL_PAGES.gcp,
     permissions: [
       'Grant roles/cloudsql.viewer to the connected service account so connection verification can list and inspect Cloud SQL instances.',
       'Grant roles/cloudsql.client to the connected service account so hv_db_query can open its operation-scoped authenticated connector.',
@@ -441,7 +445,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'memorystore',
     displayName: 'Google Cloud Memorystore',
     tokenType: 'Compatible verified Cloud Run Google identity, or a standalone Google Cloud service account JSON key',
-    setupUrl: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
+    ...CREDENTIAL_PAGES.gcp,
     permissions: [
       'Grant roles/redis.viewer for connection verification and live observation of Memorystore instances.',
       'Grant roles/redis.admin when Hypervibe should create and delete Memorystore instances through hv_plan/hv_apply.',
@@ -507,11 +511,11 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'gcs',
     displayName: 'Google Cloud Storage',
     tokenType: 'Google Application Default Credentials, or service-account JSON for unattended automation',
-    setupUrl: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
+    setupUrl: CREDENTIAL_PAGES.gcp.setupUrl,
     setupUrls: [
       {
         label: 'Create or review a dedicated Google Cloud service account',
-        url: 'https://console.cloud.google.com/iam-admin/serviceaccounts',
+        url: CREDENTIAL_PAGES.gcp.setupUrl,
       },
       {
         label: 'Cloud Storage IAM roles',
@@ -559,7 +563,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'rds',
     displayName: 'Amazon RDS',
     tokenType: 'AWS IAM access key (accessKeyId/secretAccessKey, plus sessionToken for temporary STS credentials)',
-    setupUrl: 'https://console.aws.amazon.com/iam/home#/security_credentials',
+    ...CREDENTIAL_PAGES.aws,
     permissions: [
       'For verification and observation: rds:DescribeDBInstances, rds:DescribeDBSubnetGroups, ec2:DescribeVpcs, ec2:DescribeSubnets, ec2:DescribeSecurityGroups, and ec2:DescribeSecurityGroupRules.',
       'For operation-scoped hv_db_query access: ec2:AuthorizeSecurityGroupIngress and ec2:RevokeSecurityGroupIngress on the database security group.',
@@ -579,11 +583,11 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 's3',
     displayName: 'Amazon S3',
     tokenType: 'AWS default credential chain (AWS CLI profile, SSO, environment, or instance identity), or an explicit access-key pair for automation',
-    setupUrl: 'https://console.aws.amazon.com/iam/home#/security_credentials',
+    setupUrl: CREDENTIAL_PAGES.aws.setupUrl,
     setupUrls: [
       {
         label: 'Create or rotate an IAM access key',
-        url: 'https://console.aws.amazon.com/iam/home#/security_credentials',
+        url: CREDENTIAL_PAGES.aws.setupUrl,
       },
       {
         label: 'Amazon S3 API permissions reference',
@@ -609,14 +613,14 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'railway',
     displayName: 'Railway',
     tokenType: 'Railway Account API token (create with "No workspace" selected)',
-    setupUrl: CREDENTIAL_PAGES.railway,
+    ...CREDENTIAL_PAGES.railway,
     permissions: [
       'Account tokens act with your access across workspaces; Hypervibe needs one that can create projects, services, environments, variables, databases, domains, and deployments in the target workspace.',
     ],
     credentialExample: 'hv_connections provider="railway" action="connect"',
     notes: [
       'action="connect" opens a local page that takes the token and stores it encrypted; it is never pasted in chat or kept in the app\'s .env. A token already kept in a private file still works: credentialsRef="dotenv:/absolute/path/.env#HYPERVIBE_RAILWAY_TOKEN".',
-      `Create the token at ${CREDENTIAL_PAGES.railway} and select "No workspace" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.`,
+      `Create the token at ${CREDENTIAL_PAGES.railway.setupUrl} and select "No workspace" so it is an account token. Hypervibe verifies with the GraphQL me query, which Railway documents as unusable with workspace or project tokens — workspace-scoped tokens fail verification.`,
       'Do NOT use a Project token (from a project\'s settings page): project tokens are scoped to one environment, use a different auth header, and cannot call the account-level API Hypervibe needs.',
       'If multiple workspaces are visible, keep the token in a private file instead and include workspaceId: credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiToken":"HYPERVIBE_RAILWAY_TOKEN","workspaceId":"RAILWAY_WORKSPACE_ID"} so projects are created in the right workspace.',
     ],
@@ -626,7 +630,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'sendgrid',
     displayName: 'SendGrid',
     tokenType: 'SendGrid management API key (Restricted Access for domain authentication; separate from the application sending key)',
-    setupUrl: CREDENTIAL_PAGES.sendgrid,
+    ...CREDENTIAL_PAGES.sendgrid,
     permissions: [
       'For domain authentication: whitelabel.read, whitelabel.create, whitelabel.update (SendGrid still names these scopes "whitelabel" even though the UI says Sender Authentication).',
       'For single-sender verification: SendGrid publishes no restricted scope for the /verified_senders API — use a Full Access key for this path; hypervibe checks user.email.* as a best-effort signal.',
@@ -645,10 +649,10 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     provider: 'stripe',
     displayName: 'Stripe',
     tokenType: 'Stripe server API key for one environment: a restricted key (rk_test_... for a named sandbox or rk_live_... for production) is preferred; unrestricted sk_test_.../sk_live_... keys also work. Pass it in secretKey with the optional matching publishableKey (pk_test_.../pk_live_...). Legacy global sandboxSecretKey/liveSecretKey fields remain supported',
-    setupUrl: CREDENTIAL_PAGES.stripe,
+    ...CREDENTIAL_PAGES.stripe,
     setupUrls: [
       { label: 'Create or replace a named development sandbox', url: 'https://dashboard.stripe.com/' },
-      { label: 'Create the selected sandbox API key', url: CREDENTIAL_PAGES.stripe },
+      { label: 'Create the selected sandbox API key', url: CREDENTIAL_PAGES.stripe.setupUrl },
       { label: 'Stripe sandbox setup guide', url: 'https://docs.stripe.com/sandboxes/dashboard/manage' },
     ],
     permissions: [
@@ -724,7 +728,7 @@ export function connectionSetupUrl(
 }
 
 export function cloudflareTokenForm(kind: 'user' | 'account', context: ConnectionGuidanceContext, permissions?: string): string {
-  const url = connectionSetupUrl(CLOUDFLARE_TOKEN_URLS[kind], context);
+  const url = `${connectionSetupUrl(CLOUDFLARE_TOKEN_URLS[kind], context)} (provider guide: ${CLOUDFLARE_TOKEN_GUIDE})`;
   if (permissions) return `Create a replacement token using this pre-filled form (${permissions}): ${url}`;
   return kind === 'account'
     ? `Create or review Account API Tokens in Cloudflare at Manage Account > Account API Tokens: ${url}`
@@ -846,6 +850,7 @@ export function connectionSetupDetails(
   });
   const keyUrl = githubKey ? roles[0]?.creationUrl : undefined;
   const recommendedSetupUrl = onlyPackage ? keyUrl : guidance.setupUrl ?? guidance.setupUrls?.[0]?.url;
+  const setupDocsUrl = githubKey ? CREDENTIAL_PAGES.githubPackages.setupDocsUrl : guidance.setupDocsUrl;
   const notes = onlyPackage ? [`${roles[0]!.description}.`]
     : [...guidance.notes ?? [], ...(keyUrl ? [`Railway also needs one pasted key to pull the app's private image. After signing in, run this command so the person can enter it privately. ${credentialExample(guidance, { ...options, scope: undefined, requiredCredentialKeys: ['packageReadToken'] })}`] : [])];
 
@@ -857,6 +862,7 @@ export function connectionSetupDetails(
     displayName: guidance.displayName,
     setupMethod: onlyPackage ? 'prefilled' : guidance.setupMethod,
     tokenType: onlyPackage ? 'GitHub classic key with read:packages, pasted once so Railway can pull the app\'s private image' : guidance.tokenType,
+    ...(setupDocsUrl ? { setupDocsUrl } : {}),
     ...(recommendedSetupUrl
       ? { recommendedSetupUrl }
       : {}),
@@ -931,6 +937,7 @@ export function formatConnectionGuidance(
     guidance.setupUrls?.length
       ? `${pageLabel}: ${guidance.setupUrls.map((entry) => `${entry.label}: ${entry.url}`).join('; ')}.`
       : guidance.setupUrl ? `${pageLabel}: ${guidance.setupUrl}.` : undefined,
+    guidance.setupDocsUrl ? `Public provider guide (setupDocsUrl): ${guidance.setupDocsUrl}.` : undefined,
     `Required permissions: ${guidance.permissions.join(' ')}`,
     guidance.notes?.length ? `Notes: ${guidance.notes.join(' ')}` : undefined,
     `Connect with: ${credentialExample(guidance, options)}.`,

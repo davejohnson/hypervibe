@@ -92,7 +92,7 @@ export function missingProviderSecretsMessage(provider: string, missingProviderS
     const setup = connectionSetupDetails('github', { project: options.project, scope: signedIn ? pull.scope : options.scope,
       requiredCredentialKeys: pull.requiredCredentialKeys });
     parts.push(signedIn
-      ? `${displayName} needs one pasted GitHub key (read:packages) to pull the app's private image. Share ${setup.recommendedSetupUrl} and run ${setup.credentialExample} so the person can enter the key privately.`
+      ? `${displayName} needs one pasted GitHub key (read:packages) to pull the app's private image. Suggested form: ${setup.recommendedSetupUrl} (provider guide: ${setup.setupDocsUrl}). Run ${setup.credentialExample} so the person can enter the key privately.`
       : `Sign in to GitHub with ${setup.credentialExample}. ${displayName} then needs one pasted GitHub key (read:packages) to pull the app's private image; run hv_plan again after signing in and Hypervibe shows how to add it.`);
   }
   return parts.join(' ');

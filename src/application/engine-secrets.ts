@@ -16,6 +16,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import { contextRows } from './local-connect-page.js';
 import { escapeHtml, serveMultiPastePage, type PasteField } from './local-paste-page.js';
+import { keySetupFor } from '../domain/services/connection-roles.js';
 import { checkKnownSecret, keyHintHtml, KNOWN_SECRETS } from './local-secret-page.js';
 import { supportsCloudRuntimeKeylessProvider, WORKLOAD_IDENTITY_PROVIDERS, workloadIdentityProviderForKey, type CloudRuntimeHostingProvider } from '../domain/services/workload-identity-federation.js';
 import { serveRevealPage } from './local-reveal-page.js';
@@ -162,7 +163,7 @@ export function localKeyValues(directory: string | undefined, environmentName: s
 
 export type CollectResult =
   | { status: 'collected'; keys: string[] }
-  | { status: 'needs_secrets'; keys: string[]; url?: string; message: string; keySetup?: { key: string; recommendedSetupUrl: string }[] }
+  | { status: 'needs_secrets'; keys: string[]; url?: string; message: string; keySetup?: ReturnType<typeof keySetupFor>[] }
   | { status: 'blocked'; message: string; nextCall?: SafeNextCall };
 
 /**
@@ -211,12 +212,14 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
   const local: Record<string, { file: string; value: string }> = keys.length ? localKeyValues(params.sourceDirectory, params.environmentName, keys) : {};
   const companionOf = (key: string) => Object.entries(KNOWN_SECRETS).find(([, known]) => known.companions?.some((companion) => companion.key === key));
   const optional = (key: string) => { const declared = params.spec.secrets?.[key]; return Boolean(declared && 'required' in declared && declared.required === false); };
+  const keySetup: ReturnType<typeof keySetupFor>[] = [];
   const fields: PasteField[] = keys.map((key) => {
     const fromFile = {
       ...(local[key] ? { fromFile: path.resolve(params.sourceDirectory ?? '.', local[key]!.file) } : {}), ...(optional(key) ? { optional: true } : {}) };
     const parent = companionOf(key);
     if (parent) return { id: key, ...fromFile, noteHtml: parent[1].companions!.find((companion) => companion.key === key)!.hintHtml };
     const known = KNOWN_SECRETS[key];
+    if (known) keySetup.push(keySetupFor(key, known));
     const wifProvider = workloadIdentityProviderForKey(key);
     const hostingProvider = environmentSpec.hosting.provider;
     const supportsKeyless = Boolean(
@@ -230,7 +233,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
         : `<br><strong>Keyless option:</strong> You can also configure <a href="${escapeHtml(WORKLOAD_IDENTITY_PROVIDERS[wifProvider].setupUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(WORKLOAD_IDENTITY_PROVIDERS[wifProvider].serviceName)} Workload Identity Federation</a> and record its non-secret IDs in <code>hv_spec</code> with <code>ownership: "federated"</code> instead of storing a static key.`
       : '';
     return known
-      ? { id: key, ...fromFile, link: { url: known.url, label: `Open ${known.service}'s key page`, hintHtml: keyHintHtml(known) + wifNoteHtml, copy: { label: 'Name it', value: `${domain}-${params.environmentName}` } } }
+      ? { id: key, ...fromFile, link: { url: known.setupUrl, label: `Open ${known.service}'s key page`, hintHtml: keyHintHtml(known) + wifNoteHtml, copy: { label: 'Name it', value: `${domain}-${params.environmentName}` } } }
       : { id: key, ...fromFile };
   });
   const agent = requestingAgent();
@@ -261,8 +264,6 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
     },
   });
   if (collected.status !== 'connected') {
-    // Only forward reviewed issuer links. The fields can also contain local paths and private file choices.
-    const keySetup = fields.flatMap(field => field.link ? [{ key: field.id, recommendedSetupUrl: field.link.url }] : []);
     return { status: 'needs_secrets', keys, ...(collected.url ? { url: collected.url } : {}), ...(keySetup.length && { keySetup }),
       message: collected.message ?? `Ask the person to add ${keys.join(', ')} privately on the page, then run the same command again.` };
   }

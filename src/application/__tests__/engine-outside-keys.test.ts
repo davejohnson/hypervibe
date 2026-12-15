@@ -35,7 +35,7 @@ describe('outside keys on OpenTofu environments', () => {
     expect(result).toMatchObject({
       status: 'needs_secrets', keys: ['ACME_API_KEY', 'STRIPE_SECRET_KEY'],
       url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:/),
-      keySetup: [{ key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys' }],
+      keySetup: [{ key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys', setupDocsUrl: 'https://docs.stripe.com/keys' }],
     });
     expect(store.written).toEqual({});
   });

@@ -39,13 +39,13 @@ import {
 import type { ConnectionGuidance, ConnectionGuidanceContext, CredentialFieldDescriptor } from '../domain/services/connection-guidance.js';
 import type { CommandContext } from '../application/context.js';
 import { projectField, confirmField } from './schemas.js';
-import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall, CREDENTIAL_HANDOFF } from '../application/results.js';
+import { commandSuccess, commandError, wrapCommandHandler, HvError, invalidCall, CREDENTIAL_HANDOFF, ISSUER_LINK_GUIDANCE } from '../application/results.js';
 import { suppliedOptionNames } from '../application/command-options.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { detectGitRemoteUrl, normalizeGitRemoteIdentity } from '../lib/git-remote.js';
 import { currentWorkspaceDirectories, primaryWorkspaceDirectory, runWithWorkspaceDirectories } from '../lib/workspace-context.js';
 
-const CONTEXTUAL_SETUP_HINT = 'Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Copy the returned recommendedSetupUrl verbatim with its complete query string; do not construct or edit credential URLs yourself. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance.' + ' ' + CREDENTIAL_HANDOFF;
+const CONTEXTUAL_SETUP_HINT = 'Provider-owned bootstrap takes precedence. When the provider is known and a human form is needed, call hv_connections with action="describe", provider and the known non-secret scope before presenting a credential form; include project only if already known, and omit unknown optional fields. Do not supply credentials, credentialsRef or confirmation to describe; the read-only contextual call returns connectionSetup guidance. Do not repeat a generic provider list as a substitute. Do not initialize a project solely to obtain setup guidance.' + ` ${ISSUER_LINK_GUIDANCE} ${CREDENTIAL_HANDOFF}`;
 
 const MIGRATION_ACCESS_OPTIONS = new Set(['action', 'provider', 'project', 'environment', 'migrationAccess',
   'migrationSourceEnvironment', 'migrationStorage', 'gcpProjectId', 'region', 'confirm', 'gcpSetupPlanId']);

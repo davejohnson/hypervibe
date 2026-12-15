@@ -602,13 +602,15 @@ describe that gap rather than claiming a proven live path.
 - If a provider credential form needs setup guidance, request it through
   `hv_connections action="describe"` with the known `provider` and `scope`, plus `project` only
   when already initialized. Generic provider discovery is not completed scoped
-  setup. Lead with the tool's direct clickable URL.
-  Preserve its entire query string, including meaningful name and description
-  fields. Show the recommended link and only the remaining manual fields,
-  review, or consent. Do not replace a prepared form with dashboard navigation,
-  invent unsupported parameters, or put secrets in a URL. If an applicable
-  supported prefill is missing, report the guidance gap rather than claiming it
-  is already filled.
+  setup.
+- Only when a new key is needed, check the public guide at `setupDocsUrl`
+  for that key type. Read it directly, without searching or fetching the form.
+  Lead with one clickable `recommendedSetupUrl` and the remaining choices.
+  Preserve the entire query string, including name and description, unless
+  current provider docs confirm a newer official HTTPS form or better prefill
+  for exactly the same permissions and scope. Never guess parameters or put
+  secrets in a URL. [If a link or field fails](references/onboarding-and-connections.md#checking-a-key-form),
+  recheck the guide before offering a correction.
 - Share the exact `verificationUrl` and any `userCode` or `comparisonCode`
   for pending approvals. Leave approval, credential and secret forms to the person. Never use
   browser automation to open, inspect, fill or submit them. Run Hypervibe's
