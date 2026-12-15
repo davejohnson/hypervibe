@@ -156,6 +156,7 @@ it('captures the other answers the companion refresh decodes', async () => {
         { date: '2026-11-16T00:00:00Z', product: 'actions', sku: 'Actions macOS', unitType: 'Minutes', quantity: 150, pricePerUnit: 0.08, grossAmount: 12, discountAmount: 4, netAmount: 8, repositoryName: 'another-project' },
       ] });
       if (String(url).includes('/actions/workflows')) return Response.json({ total_count: 1, workflows: [{ id: 101, name: 'Hypervibe / release', path: '.github/workflows/hypervibe-release.yml', state: 'active' }] });
+      if (String(url).endsWith('/contents/.github/workflows/hypervibe-release.yml')) return Response.json({ sha: 'a'.repeat(40), content: Buffer.from('jobs: {}').toString('base64') });
       if (String(url).endsWith('/repos/example/companion-refresh')) return Response.json({ id: 4242, node_id: 'R_synthetic', full_name: 'example/companion-refresh', name: 'companion-refresh', owner: { login: 'example' }, default_branch: 'main', private: true });
       return Response.json({ message: 'Not Found' }, { status: 404 });
     }));

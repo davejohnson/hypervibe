@@ -59,10 +59,10 @@ import {
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
-import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment } from './engine-shared.js';
+import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
 import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
-import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
+import { incidentEmailSuggestions, monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevocation } from './gcp-runtime-observer.js';
 import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
@@ -72,7 +72,7 @@ import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/d
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel, workerWakeQueueName } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
-import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { configuredWorkerMode, isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan, reviewDedicatedSetupInstance, reviewDedicatedSetupLogin } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
@@ -1199,6 +1199,8 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   const declared = params.spec.environments[name];
   const handoff = domainHandoffBlocker(params.spec, name, ctx.repos.environments.findByProjectAndName(params.project.id, name), true);
   if (handoff) return { blocked: [handoff] };
+  const blocker = teardownSpecBlocker(params);
+  if (blocker) return { blocked: [blocker] };
   if (!declared) return { blocked: [`Environment ${name} is not in the spec.`] };
   const owner = ctx.repos.environments.findByProjectAndName(params.project.id, name);
   const dependants = owner ? hostDependants(ctx, params.project, params.spec, owner) : [];
@@ -1838,7 +1840,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   // Releases push to the repository in this environment's region; project setup made only one.
-  const repository = await observeImageRepository(token, context.gcpProjectId, context.region);
+  const repository = await observeImageRepository(token, context.gcpProjectId, context.region, fetch, !options.teardown && !engineBinding.kind);
   if (repository.state === 'unknown') return { blocked: [repository.reason] };
   let imageRepository: { planId: string; state: EngineStateIdentity } | undefined;
   let imageRepositoryActions: PlanAction[] = [];
@@ -1999,6 +2001,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     : [];
   const warnings = [
     ...(!options.teardown ? residencyWarnings(spec, environmentName, context.environment) : []),
+    ...(!options.teardown ? incidentEmailSuggestions(spec, environmentName) : []),
     ...(regions?.warnings ?? []), ...secretScope.warnings,
     gcpInfrastructureNotes.release,
     ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)] : []),
@@ -2178,6 +2181,10 @@ export async function applyInfrastructureEngine(ctx: CommandContext, params: Eng
   const review = document.engine as { projectManagement?: unknown; teardown?: boolean; serverRemoval?: boolean };
   if (document.scope === 'project-engine-state') {
     return (await import('./project-management-state.js')).applyProjectManagement(ctx, params, name, review.projectManagement, cloud.projectManagement);
+  }
+  if (review.teardown === true) {
+    const blocker = teardownSpecBlocker({ ...params, environmentName: name });
+    if (blocker) return { kind: 'blocked', reason: blocker };
   }
   if (review.serverRemoval !== true && cloud.observeDomain && cloudDomainRemovalPending(environment, declared, review.teardown === true)) {
     return { kind: 'blocked', reason: 'A custom hostname still routes to this environment. Review its DNS removal before changing the hosting resources.' };
@@ -3318,7 +3325,7 @@ export async function prepareGcpRollback(ctx: CommandContext, params: EngineRoll
 
 export interface EngineWorkerStatus {
   service: string;
-  mode: 'on-demand' | 'always-on' | 'pause-requested';
+  mode: ReturnType<typeof configuredWorkerMode>;
   instances?: number;
   waker?: { lastRunAt?: string; state?: string; pendingWork?: number; readError?: WakerReadFailure };
   queue?: { wakeQueue: string; fallbackSchedule: 'ENABLED' | 'PAUSED' | 'ABSENT' | 'UNKNOWN' };
@@ -3343,9 +3350,9 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
     if (service.workloadKind !== 'worker') continue;
+    const status: EngineWorkerStatus = { service: name, mode: configuredWorkerMode(service) };
     if (isQueueOnDemandWorker(service)) {
       const resource = bound[name]?.serviceId;
-      const status: EngineWorkerStatus = { service: name, mode: 'on-demand' };
       if (resource) {
         const fallbackSchedule = await readFallbackScheduleState(token, context, resource);
         status.queue = { wakeQueue: workerWakeQueueName(resource), fallbackSchedule };
@@ -3359,7 +3366,6 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
       continue;
     }
     const resource = bound[name]?.workerPoolName;
-    const status: EngineWorkerStatus = { service: name, mode: service.workerPaused ? 'pause-requested' : service.onDemand ? 'on-demand' : 'always-on' };
     if (resource) {
       const pool = await cloudRunGet(token, context.gcpProjectId, context.region, resource, 'workerPools');
       if (pool.state === 'present') {

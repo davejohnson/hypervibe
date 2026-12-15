@@ -39,34 +39,4 @@ export function resolveProject(opts: {
   return null;
 }
 
-/**
- * Like resolveProject but returns an error response object when resolution fails,
- * suitable for direct return from MCP tool handlers.
- */
-export function resolveProjectOrError(opts: {
-  projectId?: string;
-  projectName?: string;
-}): { project: Project } | { error: { content: Array<{ type: 'text'; text: string }> } } {
-  const project = resolveProject(opts);
-  if (project) return { project };
-
-  const all = projectRepo.findAll();
-  const errorMessage = all.length === 0
-    ? 'No projects found'
-    : `Multiple projects found. Specify projectName.`;
-
-  return {
-    error: {
-      content: [{
-        type: 'text' as const,
-        text: JSON.stringify({
-          success: false,
-          error: errorMessage,
-          ...(all.length > 1 ? { projects: all.map((p) => ({ id: p.id, name: p.name })) } : {}),
-        }),
-      }],
-    },
-  };
-}
-
 export { detectGitRemoteUrl };

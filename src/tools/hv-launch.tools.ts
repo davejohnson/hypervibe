@@ -1,4 +1,5 @@
 import { commandEnvironment } from '../application/command-environment.js';
+import { dailyBucketBackupGuidance } from '../application/cloud-bucket-backups.js';
 import { residencyWarnings } from '../application/data-residency.js';
 import { z } from 'zod';
 import { LocalReviewCatalog } from '../adapters/storage/local-review-catalog.js';
@@ -167,15 +168,16 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           const waiting = domains.filter(item => item.status === 'certificate_pending');
           const live = result.primaryUrl ? `The app is live at ${result.primaryUrl}.` : 'The app is live.';
           const review = waiting.length ? undefined : redirectReviewStep({ project, spec: specResult.spec, environmentName }, domains);
+          const domainStep = waiting.length ? `HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.` : review?.hint;
+          const backup = dailyBucketBackupGuidance(specResult.spec.environments[environmentName]!);
           return commandSuccess({ ...result, ...review?.details }, {
             ...(result.ciWorkflow?.filesToCommit?.length ? { warnings: [
               ...(result.ciWorkflow.deployNotice ? [result.ciWorkflow.deployNotice] : []),
               `Commit and push ${result.ciWorkflow.filesToCommit.join(' and ')} to ${result.ciWorkflow.branch} so teammates can use this release workflow for rollback.`,
             ] } : {}),
-            hint: waiting.length ? `${live} HTTPS is still pending for ${waiting.map(item => item.name).join(', ')}. Check hv_plan for the next domain step.`
-              : review ? `${live} ${review.hint}` : live,
+            hint: [live, domainStep, backup].filter(Boolean).join(' '),
             agentInstruction: review?.agentInstruction,
-            next: review?.next ?? (waiting.length ? ['hv_plan'] : ['hv_health', 'hv_logs']),
+            next: review?.next ?? (waiting.length ? ['hv_plan'] : [...(backup ? ['hv_status'] : []), 'hv_health', 'hv_logs']),
           });
         }
       }

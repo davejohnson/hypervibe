@@ -126,6 +126,41 @@ describe('explicit secret-only plans', () => {
     return { wire, project, environment, production, spec, file, input, plan, apply };
   }
 
+  it.each([false, true])('checks exactly the approved site key on Railway when already present is %s', async present => {
+    const f = await fixture();
+    const site = { siteKeySlot: 'SITE_KEY', googleProjectId: 'fixture-project', allowedDomains: ['app.example.org'] };
+    const current = new SpecStore().merge(f.project, {
+      secrets: { SITE_KEY: { ownership: 'delegated', principal: 'vendor:google', environments: ['staging'] } },
+      environments: { staging: { recaptcha: site } },
+    });
+    const target = {project:f.project, spec:current.spec, environmentName:'staging', specRevision:current.revision};
+    const { previewRecaptchaDelivery } = await import('../recaptcha-delivery.js');
+    const verify = vi.spyOn(await import('../recaptcha.js'), 'verifyRecaptchaInstallSource').mockResolvedValue(true);
+    const values = {siteKey:'synthetic-google-site'};
+    if (present) {
+      for (const variables of f.wire.variables.values()) {
+        if (variables.KEEP_ME === 'unchanged') variables.SITE_KEY = values.siteKey;
+      }
+    }
+    const preview = () => previewRecaptchaDelivery(ctx, target, site, values);
+    const plan = await preview();
+    if (plan.kind !== 'railway') throw new Error('Missing Railway review');
+    expect(plan.confirmActions).toEqual(['secret:SITE_KEY']);
+    expect(plan.actions[0]?.change).toMatch(/fixture-project.*fingerprint [a-f0-9]{12}.*SITE_KEY.*staging.*Railway.*deploy/i);
+    expect(JSON.stringify(ctx.repos.runs.findById(plan.planId)?.plan)).toContain(plan.actions[0]?.change);
+    expect(JSON.stringify(plan)).not.toContain(values.siteKey);
+    const result = await executePlanApply(ctx, {...target, planId:plan.planId, confirmActions:plan.confirmActions});
+    expect(result).toMatchObject({kind:'executed', result:{success:true}});
+    expect(verify).toHaveBeenCalledWith(ctx, target, values);
+    expect(f.wire.mutations).toHaveLength(present ? 0 : 2);
+    for (const service of ['web', 'worker']) {
+      expect(f.wire.variables.get(`staging-${service}/${stagingId}`)).toEqual({
+        KEEP_ME:'unchanged', OPENAI_API_KEY:'synthetic-old-value', SITE_KEY:values.siteKey,
+      });
+    }
+    expect(await preview()).toMatchObject({kind:'railway', confirmActions:[], changedSlots:[]});
+  });
+
   it('requires exact approval and re-verifies the Google pair before staging it only in the reviewed Railway environment', async () => {
     const f = await fixture();
     const slots = { siteKeySlot: 'RECAPTCHA_SITE_KEY', legacySecretSlot: 'RECAPTCHA_SECRET_KEY' };

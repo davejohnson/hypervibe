@@ -221,6 +221,36 @@ describe('bootstrap action receipt mapping', () => {
 });
 
 describe('hv_spec', () => {
+  it('reports private files that need attention without exposing commented values in the response', async () => {
+    const cwd = process.cwd();
+    const root = realpathSync(mkdtempSync(path.join(tmpdir(), 'hv-private-')));
+    const project = path.basename(root);
+    const t = await makeClient();
+    vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      process.chdir(root);
+      const cloud = { hosting: { provider: 'cloudrun' }, services: { web: {} } };
+      const saved = await t.call('hv_spec', { project, spec: { environments: { production: cloud, preview: cloud, old: cloud } } });
+      expect(saved.ok, JSON.stringify(saved)).toBe(true);
+      writeFileSync('.env.preview', '# cHJpdmF0ZQ==\n');
+      mkdirSync('.env.old');
+      const result = await t.call('hv_spec', { project, spec: { environments: { preview: null, old: null } } });
+      expect(result.ok, JSON.stringify(result)).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('cHJpdmF0ZQ');
+      expect(result.warnings).toContainEqual(expect.stringContaining('kept .env.preview'));
+      expect(result.warnings).toContainEqual(expect.stringContaining('could not check .env.old'));
+      expect(result.data.removedEnvironmentEnvFiles).toContainEqual(
+        expect.objectContaining({ path: path.join(root, '.env.old'), removed: false, unverified: true }));
+      expect(readFileSync('.env.preview', 'utf8')).toBe('# cHJpdmF0ZQ==\n');
+    } finally {
+      process.chdir(cwd);
+      vi.unstubAllEnvs();
+      await t.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('gives a new cloud preview its own Google project and a database on the live app server', async () => {
     const t = await makeClient();
     const project = 'shared-site';
@@ -504,6 +534,51 @@ describe('hv_spec', () => {
       await t.close();
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it('declines incident email without enabling monitoring on an older project', async () => {
+    const t = await makeClient();
+    const project = 'app-without-monitoring';
+    try {
+      const saved = await t.call('hv_spec', { project, spec: { projectCare: { backups: false }, environments: {
+        live: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+      } } });
+      expect(saved.ok, JSON.stringify(saved)).toBe(true);
+      const before = await t.call('hv_spec', { project });
+      expect(before.data.spec.environments.live.alarms).toBeUndefined();
+      expect(before.hint).toContain('set only alarmEmail to false');
+      expect(await t.call('hv_spec', { project, spec: { environments: { live: { alarmEmail: false } } } })).toMatchObject({ ok: true });
+      const after = await t.call('hv_spec', { project });
+      expect(after.data.spec.environments.live).toEqual({ ...before.data.spec.environments.live, alarmEmail: false });
+      expect(after.warnings ?? []).not.toContainEqual(expect.stringMatching(/incident email/i));
+    } finally { await t.close(); }
+  });
+
+  it('offers GCP incident email during setup and respects the saved choice on the next read', async () => {
+    const t = await makeClient();
+    const project = 'app-notices';
+    const save = (env: object) => t.call('hv_spec', { project, spec: { environments: { live: env } } });
+    try {
+      const created = await save({ hosting: { provider: 'cloudrun' }, services: { web: {} },
+        spendWarning: { monthlyAmount: 15, ownerEmail: 'billing@example.org' } });
+      expect(created.ok, JSON.stringify(created)).toBe(true);
+      expect(created.warnings).toContainEqual(expect.stringMatching(/live.*incident email/i));
+      const read = await t.call('hv_spec', { project });
+      expect(read.data.spec.environments.live).not.toHaveProperty('alarmEmail');
+      expect(read.warnings).toContainEqual(expect.stringMatching(/live.*incident email/i));
+      for (const alarmEmail of ['no-mailbox', 'a${name}@example.org', true, ['ops@example.org']]) {
+        expect(await save({ alarms: true, alarmEmail })).toMatchObject({ ok: false });
+      }
+      expect(await save({ alarms: true, alarmEmail: 'ops@example.org' })).toMatchObject({ ok: true });
+      const optedIn = await t.call('hv_spec', { project });
+      expect(optedIn.data.spec.environments.live.alarmEmail).toBe('ops@example.org');
+      expect(optedIn.warnings ?? []).not.toContainEqual(expect.stringMatching(/incident email/i));
+      expect(await save({ alarms: false })).toMatchObject({ ok: false });
+      expect(await save({ alarmEmail: false })).toMatchObject({ ok: true });
+      const optedOut = await t.call('hv_spec', { project });
+      expect(optedOut.data.spec.environments.live.alarms).toBe(true);
+      expect(optedOut.warnings ?? []).not.toContainEqual(expect.stringMatching(/incident email/i));
+    } finally { await t.close(); }
   });
 
   it('persists native backups and source-aware monitoring on a fresh cloud project and respects later exclusions', async () => {

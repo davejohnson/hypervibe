@@ -7,6 +7,12 @@ export function dailyBucketNames(environment: EnvironmentSpec): string[] {
   return Object.entries(environment.storage ?? {}).filter(([, bucket]) => bucket.automatedBackups).map(([name]) => name).sort();
 }
 
+export function dailyBucketBackupGuidance(environment: EnvironmentSpec): string | undefined {
+  const names = dailyBucketNames(environment);
+  if (!names.length) return;
+  return `Use hv_status after deployment to check the latest daily file backups for ${names.join(', ')}. If a copy is overdue or unverified, review the schedule and archive with hv_plan scope="backups". Changes need separate approval.`;
+}
+
 // Daily provider jobs may finish at a different time each day.
 export function dailyBackupStatus(timestamp: string) {
   const age = Date.now() - Date.parse(timestamp);

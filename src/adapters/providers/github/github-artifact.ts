@@ -70,14 +70,6 @@ export function readReleaseArtifactFilesZip(bytes: Buffer, expandedLimit = RELEA
   }
 }
 
-export function readReleaseArtifactZip(bytes: Buffer, filename: string): unknown {
-  const files = readReleaseArtifactFilesZip(bytes);
-  try {
-    if (Object.keys(files).length !== 1 || !Object.hasOwn(files, filename)) throw new Error();
-    return JSON.parse(files[filename]);
-  } catch { throw new Error('Invalid release artifact: expected one bounded JSON file in a valid ZIP.'); }
-}
-
 export async function readBoundedArtifactBody(response: Response, signal: AbortSignal,
   options = { maxBytes: RELEASE_ARTIFACT_ARCHIVE_LIMIT, name: 'Release artifact' }): Promise<Buffer> {
   const reader = response.body?.getReader();

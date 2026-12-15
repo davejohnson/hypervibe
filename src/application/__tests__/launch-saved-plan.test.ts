@@ -24,6 +24,8 @@ import { launchEnvironment } from '../launch.js';
 import { CommandRegistry } from '../commands.js';
 import { registerHvLaunchTools } from '../../tools/hv-launch.tools.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { applyProjectCareDefaults } from '../../domain/spec/project-care.js';
+import { gcpEngine } from '../cloud-engines.js';
 import * as infrastructure from '../infrastructure-engine.js';
 import { buildCiReleaseConfiguration, ciWorkloadIdentityProvider, ciReleaseIdentity } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import * as setup from '../../domain/services/gcp-project-setup.service.js';
@@ -77,17 +79,65 @@ function fixture(secrets: Record<string, unknown> = {}) {
 }
 
 describe('launch exact saved-plan approval', () => {
-  it('preserves a Google HTTPS frontend’s observed readiness for the default www review', async () => {
+  it.each(['serving', 'pending'] as const)('picks the live link and next step when the Google HTTPS frontend is %s', async status => {
     const f = fixture();
     const hostname = 'example.org';
+    const url = 'https://web.example.run.app';
     f.spec.environments.staging.googleHttpsLoadBalancer = { hostname, service: 'web',
       dns: { provider: 'cloudflare', zone: { id: 'zone', name: hostname, accountId: 'owner' } } };
     new ProjectSpecRepository().insert(f.project.id, 2, f.spec);
-    f.plan.mockResolvedValue({ actions: [], customDomains: [{ name: hostname, status: 'serving' }] } as never);
-    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released' }] } as never);
+    f.plan.mockResolvedValue({ actions: [], customDomains: [{ name: hostname, status }] } as never);
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', url }] } as never);
     const launched = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' });
+    const primaryUrl = status === 'serving' ? `https://${hostname}` : url;
+    expect(launched.data).toMatchObject({ status: 'live', primaryUrl, urls: { web: url } });
+    expect(launched.hint).toContain(`live at ${primaryUrl}`);
+    if (status === 'pending') {
+      expect(launched.hint).toContain('HTTPS is still pending');
+      expect(launched.data).not.toHaveProperty('suggestedCall');
+      return;
+    }
     expect(launched.data).toMatchObject({ status: 'live', domains: [{ name: hostname, status: 'serving' }],
       suggestedCall: { command: 'hv_plan', input: { scope: 'domain-redirects' } } });
+  });
+
+  it.each([true, false])('offers a separate file backup check after launch when project backups are %s', async backups => {
+    const f = fixture();
+    const spec = projectSpecSchema.parse({ ...f.spec, projectCare: { backups }, environments: { staging: {
+      ...f.spec.environments.staging, storage: { uploads: { provider: 'gcs', type: 'bucket', region: 'us-central1', injectInto: [] } },
+    } } });
+    await applyProjectCareDefaults(spec, null, async () => undefined);
+    new ProjectSpecRepository().insert(f.project.id, 2, spec);
+    vi.spyOn(CloudRunAdapter.prototype, 'engineConnection').mockReturnValue({ projectId: 'fixture-project', credentials: '{}' });
+    vi.spyOn(cloudPrepare, 'isCloudPreparedForStorage').mockReturnValue(true);
+    const observe = vi.spyOn(gcpEngine, 'observeBucketBackup');
+    const plan = vi.spyOn(gcpEngine, 'planBucketBackups');
+    const url = 'https://web.example.run.app';
+    f.plan.mockResolvedValue({ actions: [], warnings: [] } as never);
+    vi.spyOn(infrastructure, 'releaseEngineServices').mockResolvedValue({ results: [{ service: 'web', status: 'released', url }] } as never);
+    const input = { project: f.project.name, env: 'staging' };
+    const launched = await f.commands.execute('hv_launch', input);
+    expect(launched.data).toMatchObject({ status: 'live', primaryUrl: url });
+    expect(launched.hint).toContain(url);
+    expect(observe).not.toHaveBeenCalled();
+    expect(plan).not.toHaveBeenCalled();
+    if (!backups) {
+      expect(launched.next).toEqual(['hv_health', 'hv_logs']);
+      expect(launched.hint).not.toContain('backup');
+      return;
+    }
+    expect(launched.next?.[0]).toBe('hv_status');
+    expect(launched.hint).toMatch(/hv_status.*uploads.*hv_plan scope="backups".*separate approval/i);
+    registerCoreTools(f.commands, f.ctx);
+    observe.mockResolvedValueOnce(undefined).mockResolvedValueOnce({
+      source: 'uploads-id', archive: 'archive-id', latestAt: new Date().toISOString(),
+    });
+    for (const status of ['unknown', 'current']) {
+      expect(await f.commands.execute('hv_status', input)).toMatchObject({
+        data: { nativeBackups: { buckets: [{ storageName: 'uploads', status }] } },
+      });
+    }
+    expect(plan).not.toHaveBeenCalled();
   });
 
   const currentProject = 'example-customer-preview';
@@ -383,9 +433,14 @@ describe('launch exact saved-plan approval', () => {
       } });
       const { reviewUrl, waitForApproval } = review.data as { reviewUrl: string; waitForApproval: { planId: string; reviewDigest: string } };
       const check = () => f.commands.execute('hv_review_wait', { ...waitForApproval, waitSeconds: 0 });
+      expect(await check()).toMatchObject({ data: { status: 'pending', suggestedCall: {
+        command: 'hv_review_wait', input: { ...waitForApproval, waitSeconds: 45 },
+      } } });
       const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
       try {
-        expect(await check()).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+        const expired = await check();
+        expect(expired).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+        expect(expired.data).not.toHaveProperty('suggestedCall');
       } finally { later.mockRestore(); }
       vi.unstubAllGlobals();
       const html = await (await fetch(reviewUrl)).text();

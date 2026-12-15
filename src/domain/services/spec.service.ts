@@ -3,13 +3,9 @@ import type { ProjectSpec } from '../spec/spec.schema.js';
 import { legacyDeployBranch } from './legacy-deploy-branch.js';
 import { parseHostingBindings } from '../ports/hosting.port.js';
 import { EnvironmentRepository } from '../../adapters/db/repositories/environment.repository.js';
-import { ComponentRepository } from '../../adapters/db/repositories/component.repository.js';
-import { buildDatabaseEnvVarsFromComponent } from './database-env.js';
-import type { Component } from '../entities/component.entity.js';
 import type { BuildConfig, WorkloadKind } from '../entities/service.entity.js';
 
 const envRepo = new EnvironmentRepository();
-const componentRepo = new ComponentRepository();
 
 export interface DesiredState {
   environmentName: string;
@@ -76,14 +72,6 @@ export function resolveLegacyDeployBranch(project: { id?: string; gitRemoteUrl?:
 }
 
 export type DesiredCronConfig = NonNullable<DesiredState['crons']>[string];
-
-export interface ExistingDatabaseState {
-  status: 'missing' | 'match' | 'mismatch';
-  component?: Component;
-  provider?: string;
-  envVars?: Record<string, string>;
-  connectionUrl?: string;
-}
 
 export function normalizeServices(services: Array<string | undefined | null>): string[] {
   const seen = new Set<string>();
@@ -239,74 +227,6 @@ export function normalizeEnvVars(envVars: unknown): Record<string, string> | und
   }
 
   return Object.keys(normalized).length > 0 ? normalized : undefined;
-}
-
-function getComponentProvider(component: Component | null): string | undefined {
-  if (!component) return undefined;
-  const bindings = component.bindings as Record<string, unknown>;
-  return typeof bindings.provider === 'string' && bindings.provider.length > 0 ? bindings.provider : undefined;
-}
-
-function buildEnvVarsFromComponent(component: Component): { envVars: Record<string, string>; connectionUrl?: string } {
-  return buildDatabaseEnvVarsFromComponent(component);
-}
-
-export function resolveExistingDatabaseState(
-  environmentId: string,
-  desiredProvider: string
-): ExistingDatabaseState {
-  const component = componentRepo.findByEnvironmentAndType(environmentId, 'postgres');
-  if (!component) {
-    return { status: 'missing' };
-  }
-
-  const provider = getComponentProvider(component);
-  if (provider === desiredProvider) {
-    const { envVars, connectionUrl } = buildEnvVarsFromComponent(component);
-    return {
-      status: 'match',
-      component,
-      provider,
-      envVars,
-      connectionUrl,
-    };
-  }
-
-  return {
-    status: 'mismatch',
-    component,
-    provider,
-  };
-}
-
-export function inferExistingDatabaseProvider(
-  projectId: string,
-  environmentName: string | undefined
-): string | undefined {
-  if (!environmentName) return undefined;
-  const environment = envRepo.findByProjectAndName(projectId, environmentName);
-  if (!environment) {
-    return undefined;
-  }
-
-  const component = componentRepo.findByEnvironmentAndType(environment.id, 'postgres');
-  const provider = getComponentProvider(component);
-  if (!provider) {
-    return undefined;
-  }
-
-  return provider;
-}
-
-export function resolveDatabaseProviderForProject(
-  project: { id: string },
-  policyState: Partial<DesiredState> | undefined,
-  overrides: { environmentName?: string; databaseProvider?: string }
-): string {
-  return overrides.databaseProvider
-    ?? policyState?.databaseProvider
-    ?? inferExistingDatabaseProvider(project.id, legacyEnvironmentName(project.id, overrides.environmentName ?? policyState?.environmentName))
-    ?? 'railway';
 }
 
 export function resolveDesiredState(

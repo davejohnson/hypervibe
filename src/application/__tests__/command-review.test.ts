@@ -12,9 +12,9 @@ const pending = { digest: 'ab'.repeat(32) };
 const approved = { ...pending, approvedAt: '2026-01-01T00:00:00Z' };
 
 describe('where a saved plan can be approved', () => {
-  it('resumes the browser-approved HTTPS setup using the saved identity', () => {
+  it.each([{ frontendAccess: 'lifecycle' }, { recaptchaAccess: 'assessments' }])('resumes browser-approved access with the saved identity for %o', (access) => {
     const id = 'setup-' + planId;
-    const guidance = approvalGuidance('hv_connections', id, { planId: id }, { action: 'prepare', provider: 'cloudrun', frontendAccess: 'lifecycle' }, pending)!;
+    const guidance = approvalGuidance('hv_connections', id, { planId: id }, { action: 'prepare', provider: 'cloudrun', ...access }, pending)!;
     expect(guidance.hint).toContain(id);
     expect(guidance.hint).not.toContain('adminAuth');
   });
@@ -25,6 +25,8 @@ describe('where a saved plan can be approved', () => {
     // The plan is shown in chat, not only linked.
     expect(guidance.agentInstruction.message).toContain('Show the user this plan in chat');
     expect(guidance.agentInstruction.message).toContain('They can approve in either place');
+    expect(guidance.agentInstruction.message).toContain('Skip the wait if the user already approved this exact plan in chat');
+    expect(guidance.agentInstruction.message).toContain('Only while undecided, call hv_review_wait');
     expect(guidance.agentInstruction.message).toContain(`call hv_apply with planId ${planId} and confirmActions exactly ["database:postgres","service:old"].`);
     expect(guidance.agentInstruction.message).toContain(`call hv_apply with planId ${planId} and useBrowserApproval=true.`);
     expect(guidance.hint).toContain('in chat or on the review page');
@@ -51,6 +53,7 @@ describe('where a saved plan can be approved', () => {
     for (const id of ['setup-1b2c3d4e-0000-4000-8000-000000000000', 'probe-1b2c3d4e-0000-4000-8000-000000000000']) {
       const guidance = approvalGuidance('hv_connections', id, { planId: id, confirmActions: ['x'] }, { action: 'prepare' }, pending)!;
       expect(guidance.agentInstruction.message).toMatch(/^Share the review link so the user can approve this plan in their browser\./);
+      expect(guidance.agentInstruction.message).not.toContain('Skip the wait');
       expect(guidance.agentInstruction.message).not.toContain('in chat');
       expect(guidance.hint).toMatch(/^After browser approval, /);
     }

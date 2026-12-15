@@ -9,9 +9,9 @@ import {
   keyAddress, keyConverged, recaptchaConfiguration, recaptchaState, reviewRecaptchaPlan, type GoogleKeyIntent,
 } from '../adapters/providers/gcp/tofu/recaptcha-key.js';
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
-import { recaptchaAction, type RecaptchaDecision } from '../domain/plan/recaptcha.contract.js';
+import { recaptchaAction, recaptchaActionType, type RecaptchaDecision } from '../domain/plan/recaptcha.contract.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
-import { recaptchaApiSetupGuidance, type RecaptchaSpec } from '../domain/spec/recaptcha.js';
+import { recaptchaApiSetupGuidance, type RecaptchaSpec, type RecaptchaValues } from '../domain/spec/recaptcha.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import type { EnginePlanParams } from './cloud-engines.js';
@@ -22,12 +22,11 @@ import { engineGcpAdapter } from './infrastructure-engine.js';
 import { currentLocalReviewOrigin, localReviewUrl } from './local-review-service.js';
 import { applyRecaptchaDelivery, previewRecaptchaDelivery } from './recaptcha-delivery.js';
 
-type Pair = { siteKey: string; legacySecret: string };
 type Segment = Omit<EngineActionSegment, 'addresses'>;
 type PrivateReview = {
   environmentId: string; projectId: string; specRevision: number; decision: RecaptchaDecision;
   projectNumber: string; intent: GoogleKeyIntent; artifact?: { planId: string; segment: Segment };
-  delivery?: { pair: Pair; evidence: string };
+  delivery?: { pair: RecaptchaValues; evidence: string };
 };
 type Target = EnginePlanParams;
 type Scope = 'recaptcha' | 'recaptcha-install';
@@ -44,7 +43,7 @@ function blocked(error: unknown, target: Target): string {
 async function access(ctx: CommandContext, target: Target) {
   const { project, spec, environmentName } = target;
   const selected = spec.environments[environmentName]?.recaptcha;
-  if (!selected) return stop('Declare the Google project, allowed domains and two delegated runtime secret slots in this environment’s recaptcha settings.');
+  if (!selected) return stop('Declare the Google project, allowed domains and website key setting in this environment’s recaptcha settings.');
   const repository = parseGitHubRepoFromRemote(spec.gitRemoteUrl ?? project.gitRemoteUrl);
   const recorded = parseGitHubRepoFromRemote(project.gitRemoteUrl);
   if (recorded && recorded.toLowerCase() !== repository?.toLowerCase()) return stop('The declared repository differs from this app’s saved repository. Verify the project identity before using its Google access.');
@@ -125,17 +124,21 @@ function reasonFor(decision: RecaptchaDecision, target: Target, selected: Recapt
     case 'manage': return `Manage the selected website SCORE key for ${context}${identified}. Require domain validation and set its complete allowed hostname list to ${domains} (including their subdomains). Record this environment as its owner. Prior domain rule: ${intent.before?.allowAll ? 'all domains' : (intent.before?.domains.join(', ') || 'none')}.`;
     case 'verified': return `Google verified the website SCORE key for ${context}${identified} and its allowed domains: ${domains}.`;
     case 'prepare': return `Privately read the selected website key and its legacy secret for ${context}${identified} to prepare a separate runtime installation review for ${selected.siteKeySlot} and ${selected.legacySecretSlot}. Runtime settings stay as they are during this read.`;
-    case 'install': return `Install the approved Google reCAPTCHA values in the declared ${target.spec.environments[target.environmentName]!.hosting.provider} runtime secret store for ${target.environmentName}. Update ${changed!.join(', ')}; release activation is separate.`;
+    case 'matched': return `The ${selected.siteKeySlot} setting already matches the verified website key for ${context}${identified}. No changes are needed.`;
+    case 'install':
+      if (!selected.legacySecretSlot) return `Save the verified website key for ${context}${identified} as ${selected.siteKeySlot}. This leaves any legacy secret untouched and does not deploy the app.`;
+      return `Install the approved Google reCAPTCHA values in the declared ${target.spec.environments[target.environmentName]!.hosting.provider} runtime secret store for ${target.environmentName}. Update ${changed!.join(', ')}. Release activation is separate.`;
   }
 }
 
 function save(ctx: CommandContext, target: Target, review: PrivateReview, changed?: string[]) {
   const { decision, intent } = review;
-  const scope: Scope = decision === 'prepare' || decision === 'install' ? 'recaptcha-install' : 'recaptcha';
+  const scope: Scope = ['prepare', 'install', 'matched'].includes(decision) ? 'recaptcha-install' : 'recaptcha';
   const encrypted = ctx.secretStore.encryptObject(review);
   const reviewDigest = canonicalJsonSha256(encrypted);
+  const type = recaptchaActionType(decision);
   const action = recaptchaAction.parse({ id: `recaptcha:${decision}:${reviewDigest}`, verified: true,
-    type: decision === 'create' ? 'create' : decision === 'verified' ? 'noop' : 'update', requiresConfirm: decision !== 'verified',
+    type, requiresConfirm: type !== 'noop',
     resource: { kind: 'environment', provider: 'google-recaptcha', name: target.environmentName },
     metadata: { operation: 'googleRecaptcha', decision, environmentId: review.environmentId, reviewDigest },
     reason: reasonFor(decision, target, target.spec.environments[target.environmentName]!.recaptcha!, intent, changed) });
@@ -157,7 +160,17 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
       if (intent.stage !== 'manage' || !intent.before || !keyConverged(intent.before, source.selected, source.owner)) {
         return { blocked: 'First review and apply scope="recaptcha" until Google verifies the selected key, its owner and its allowed domains.' };
       }
-      return save(ctx, target, { ...base, decision: 'prepare' });
+      if (source.selected.legacySecretSlot) return save(ctx, target, { ...base, decision: 'prepare' });
+      // Google already returned the public site key. No private retrieval or separate read approval is needed.
+      const pair = { siteKey: intent.before.siteKey };
+      const result = await previewRecaptchaDelivery(ctx, target, source.selected, pair);
+      if (result.kind === 'blocked') return { blocked: result.message };
+      if (result.kind === 'railway') {
+        const { planId, confirmActions, actions } = result;
+        return { planId, confirmActions, actions };
+      }
+      if (!result.changedSlots.length) return save(ctx, target, { ...base, decision: 'matched' });
+      return save(ctx, target, { ...base, decision: 'install', delivery: { pair, evidence: result.evidence } }, result.changedSlots);
     }
     const planId = randomUUID();
     const native = await source.engine.plan({ ...source.common, planId, configuration: recaptchaConfiguration(intent),
@@ -173,17 +186,18 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
   } catch (error) { return { blocked: blocked(error, target) }; }
 }
 
-async function verifiedPair(source: Source, intent: GoogleKeyIntent): Promise<Pair> {
+async function verifiedValues(source: Source, intent: GoogleKeyIntent): Promise<RecaptchaValues> {
   if (intent.stage !== 'manage' || !intent.before || !keyConverged(intent.before, source.selected, source.owner)) {
     return stop('The source key or its allowed domains changed. Review the Google key again.');
   }
+  if (!source.selected.legacySecretSlot) return { siteKey: intent.before.siteKey };
   return source.google.pair(intent.before.siteKey);
 }
 
-export async function verifyRecaptchaInstallSource(ctx: CommandContext, target: Target, pair: Pair): Promise<boolean> {
+export async function verifyRecaptchaInstallSource(ctx: CommandContext, target: Target, pair: RecaptchaValues): Promise<boolean> {
   try {
     const source = await access(ctx, target);
-    const fresh = await verifiedPair(source, await keyIntent(source, target));
+    const fresh = await verifiedValues(source, await keyIntent(source, target));
     return fresh.siteKey === pair.siteKey && fresh.legacySecret === pair.legacySecret;
   } catch { return false; }
 }
@@ -198,7 +212,8 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
     }
     const slots = { siteKeySlot: source.selected.siteKeySlot, legacySecretSlot: source.selected.legacySecretSlot };
     if (review.decision === 'prepare' || review.decision === 'install') {
-      const pair = await verifiedPair(source, fresh);
+      if (review.decision === 'prepare' && !slots.legacySecretSlot) return stop('The legacy secret setting changed. Review the website key again.');
+      const pair = await verifiedValues(source, fresh);
       if (review.decision === 'install') {
         const frozen = review.delivery;
         if (!frozen || frozen.pair.siteKey !== pair.siteKey || frozen.pair.legacySecret !== pair.legacySecret) return stop('The Google values changed. Prepare a new installation review.');
@@ -207,7 +222,7 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
       const result = await previewRecaptchaDelivery(ctx, target, slots, pair);
       if (result.kind === 'blocked') return stop(result.message);
       if (!result.changedSlots.length) return { success: true, message: 'The declared runtime secret slots already match the verified Google pair.' };
-      const next = result.kind === 'railway' ? { planId: result.planId, confirmActions: result.changedSlots.map(key => 'secret:' + key) } : save(ctx, target,
+      const next = result.kind === 'railway' ? result : save(ctx, target,
         { ...review, decision: 'install', delivery: { pair, evidence: result.evidence } }, result.changedSlots);
       const origin = await currentLocalReviewOrigin().catch(() => undefined);
       return { success: true, message: 'The private read completed. Open the destination plan with hv_runs and review its exact slot changes before approving the installation.',

@@ -914,6 +914,41 @@ describe('hv_connections', () => {
     await t.close();
   });
 
+  it('binds assessment access to one declared website project and the browser decision', async () => {
+    const project = new ProjectRepository().create({ name: 'web-app', defaultPlatform: 'cloudrun' });
+    const hosting = { provider: 'cloudrun', gcpProjectId: 'web-app-project' };
+    const recaptcha = { googleProjectId: 'web-app-project', allowedDomains: ['example.org'],
+      siteKeySlot: 'SITE_KEY', legacySecretSlot: 'LEGACY_SECRET' };
+    const slot = { ownership: 'delegated', principal: 'app-owner', environments: ['live', 'other'] };
+    new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name,
+      secrets: { SITE_KEY: slot, LEGACY_SECRET: slot }, environments: {
+      live: { hosting, recaptcha, services: { web: {} } },
+      other: { hosting, recaptcha: { ...recaptcha, googleProjectId: 'other-project' }, services: { web: {} } },
+      empty: { hosting, services: {} },
+    } });
+    const input = { project: project.name, environment: 'live', provider: 'cloudrun', action: 'prepare', recaptchaAccess: 'assessments' };
+    const planId = 'setup-16a21ebf-67bb-4363-9774-d625a84c5b13';
+    const prepare = vi.spyOn(cloudPrepare, 'runCloudPrepare').mockResolvedValue({ success: true, mode: 'preview', planId });
+    const client = await makeClient();
+    try {
+      for (const other of [{ confirm: true }, { confirm: true, gcpSetupPlanId: planId }, { environment: 'other' },
+        { environment: 'empty' }, { environment: undefined }, { workerAccess: 'check' }, { provider: 'railway' },
+        { deployServiceAccountEmail: 'other@web-app-project.iam.gserviceaccount.com' }]) {
+        expect((await client.call('hv_connections', { ...input, ...other })).ok).toBe(false);
+      }
+      expect(prepare).not.toHaveBeenCalled();
+      const preview = await client.call('hv_connections', input);
+      expect(preview.ok, preview.error?.message).toBe(true);
+      expect(preview.confirmation.retryInput).toEqual({ ...input, gcpSetupPlanId: planId });
+      expect(preview.confirmation.message).toContain('may charge');
+      prepare.mockResolvedValueOnce({ success: true, mode: 'confirm' });
+      const applied = await client.call('hv_connections', preview.confirmation.retryInput);
+      expect(applied.ok, applied.error?.message).toBe(true);
+      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, requireBrowserApproval: true,
+        recaptchaAccess: 'assessments', adminAuth: 'default', environmentProjectId: 'web-app-project', gcpSetupPlanId: planId }));
+    } finally { prepare.mockRestore(); await client.close(); }
+  });
+
   it('uses only the selected environment and the browser decision for Google frontend permissions', async () => {
     const project = new ProjectRepository().create({ name: 'web-app', defaultPlatform: 'cloudrun' });
     new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name, environments: {
