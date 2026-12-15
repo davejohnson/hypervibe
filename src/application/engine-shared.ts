@@ -26,7 +26,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { removeReleaseWorkflow } from './infrastructure-engine-ci.js';
-import { removeRepoEnvironmentLocalEnv } from '../domain/spec/repo-env-file.js';
+import { repoEnvFileRemovalWarning } from '../domain/spec/repo-env-file.js';
 import { localRepositoryFor } from './local-repository.js';
 import type { InfrastructurePlanResult } from './infrastructure-engine.js';
 
@@ -56,10 +56,7 @@ export function specWithoutEnvironment(spec: ProjectSpec, environmentName: strin
     ...(Object.keys(secrets).length ? { secrets } : {}), ...Object.fromEntries(main) };
 }
 
-/**
- * The last step of every cloud's teardown: removes the environment from the spec, so the next plan does not recreate
- * it, and deletes its release workflow and its private .env.<name> file from the local repository. Returns a sentence about them, or ''.
- */
+/** Removing the environment from the spec prevents the next plan from recreating it. */
 export function forgetTornDownEnvironment(project: Project, spec: ProjectSpec, environmentName: string): string {
   const saved = new SpecStore().merge(project, specWithoutEnvironment(spec, environmentName));
   let root: string | undefined;
@@ -68,12 +65,9 @@ export function forgetTornDownEnvironment(project: Project, spec: ProjectSpec, e
     return ` Hypervibe could not confirm this folder is the project's repository, so it did not look for ${environmentName}'s release workflow. Delete .github/workflows/hypervibe-release-${environmentName}.yml from the project's repository if it exists.`;
   }
   if (!root) return '';
-  // The environment and its secrets are destroyed, so its private file goes too, values included.
-  let envFile = '';
-  try {
-    if (removeRepoEnvironmentLocalEnv(root, environmentName, { evenWithValues: true })?.removed) envFile = ` Hypervibe deleted .env.${environmentName}.`;
-  } catch { envFile = ` Hypervibe could not delete .env.${environmentName}; delete it yourself.`; }
-  return removeReleaseWorkflow(root, environmentName) + envFile;
+  // The spec writer already removes empty slots. Local values may exist nowhere else.
+  const file = saved.removedEnvironmentEnvFiles?.find(item => path.basename(item.path) === `.env.${environmentName}`);
+  return removeReleaseWorkflow(root, environmentName) + (file && !file.removed ? ' ' + repoEnvFileRemovalWarning(file) : '');
 }
 
 export type CloudProjectRemovalTarget =
