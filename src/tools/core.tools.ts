@@ -1,4 +1,5 @@
 import { renameEnvironment } from '../application/environment-rename.js';
+import { transferGitHubRepository } from '../application/github-transfer.js';
 import { recordedVersions, versionDisagreements } from '../domain/spec/software-versions.js';
 import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/spec/environment-names.js';
 import path from 'node:path';
@@ -458,10 +459,17 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       spec: z.record(z.string(), z.unknown()).optional().describe('Full ProjectSpec or partial patch. Omit to read the current spec. Main fields are project, runtime, github, secrets, primaryEnvironment and environments; a secret may list services so only those services receive it and only their cloud identities can read it (Google Cloud, AWS and Azure; refused where hosting cannot enforce it; on Google Cloud hv_plan names one administrator setup step); environment resources include hosting, services, databases, caches, storage, queues, domains, email, deploy, migrations, and iOS.'),
       renameEnvironment: z.object({ from: z.string().min(1), to: z.string().regex(/^[a-z][a-z0-9-]{0,62}$/) }).strict().optional()
         .describe('Change the public name of an existing environment. Its release, secret, provider and history keys stay in place. Use alone with optional project.'),
+      githubTransfer: z.object({ from: z.string().min(1), confirm: z.string().regex(/^[a-f0-9]{64}$/).optional() }).strict().optional()
+        .describe('After GitHub moves a repository, preview with its previous owner/name. Use alone with project. Show the owner the verified move and affected connections. Only after approval repeat with the returned confirmation in confirm.'),
       replace: z.boolean().optional().describe('Replace the entire spec instead of merging'),
       confirmNativeDeploy: z.boolean().optional().describe('Required when introducing deploy.trigger="native"; acknowledges provider-native deploys are provider-specific and may require external repository-app access.'),
     },
-    wrapCommandHandler(async ({ project: projectRef, spec, replace, confirmNativeDeploy, renameEnvironment: rename }) => {
+    wrapCommandHandler(async ({ project: projectRef, spec, replace, confirmNativeDeploy, renameEnvironment: rename, githubTransfer }) => {
+      if (githubTransfer) {
+        if (!projectRef || rename || spec || replace !== undefined || confirmNativeDeploy !== undefined)
+          return commandError('VALIDATION', 'Use githubTransfer alone with the project name.');
+        return transferGitHubRepository(ctx, projectRef, githubTransfer);
+      }
       if (rename) {
         if (spec || replace !== undefined || confirmNativeDeploy !== undefined) return commandError('VALIDATION', 'Use renameEnvironment in its own settings change.');
         const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 
 const region = z.string().regex(/^[a-z][a-z0-9-]{1,40}$/);
 const bucket = z.string().regex(/^hv-state-[a-f0-9]{24}$/);
@@ -38,6 +39,21 @@ export const projectStateBindingSchema = z.object({
     return [operator.deployment, operator.runtime].every(account => account.email.endsWith(domain) && account.email !== 'hypervibe-release' + domain);
   }, {message: 'The Google operator and runtime references must identify separate project service accounts.'});
 export type ProjectStateBinding = z.infer<typeof projectStateBindingSchema>;
+
+// The original slug remains part of the physical store name. Only a locally
+// verified transfer can change which checkout owns that exact store.
+export function storeIdentity(binding: ProjectStateBinding) {
+  const { repository, project, environment, store } = binding;
+  return canonicalJsonSha256({ repository, project, environment, store });
+}
+
+const transferSchema = z.object({ repositoryId: z.number().int().positive(), repository: z.string().min(1), store: z.string() }).strict();
+export function stateRepository(binding: ProjectStateBinding, local?: Record<string, unknown>) {
+  if (local?.githubTransfer === undefined) return binding.repository;
+  const receipt = transferSchema.parse(local.githubTransfer);
+  if (receipt.store !== storeIdentity(binding)) throw new Error('The transferred repository belongs to a different state store.');
+  return receipt.repository.toLowerCase();
+}
 
 export const projectStateReviewSchema = z.object({ step: z.enum(['setup', 'transfer', 'reuse']), existingStore: z.string().regex(/^[a-f0-9]{64}$/).optional(), configuration: z.string(), setupPlanId: z.uuid().optional(),
   repository: z.string(), sources: z.array(z.object({ environmentId: z.string(), partition: z.enum(['environment', 'project-shared']), digest: z.string(), ownershipDigest: z.string().regex(/^[0-9a-f]{64}$/).optional() }).strict()),

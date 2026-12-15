@@ -1,7 +1,7 @@
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { engineStateKey, type EngineStateIdentity, type ProjectEngineState, type EngineAuthentication } from '../../domain/ports/infrastructure-engine.port.js';
 import type { Environment } from '../../domain/entities/environment.entity.js';
-import { projectStateBindingSchema, type ProjectStateBinding, type ProjectStore } from '../../domain/spec/project-engine-state.js';
+import { projectStateBindingSchema, stateRepository, type ProjectStateBinding, type ProjectStore } from '../../domain/spec/project-engine-state.js';
 import { azureStateGroup, azureProjectStateNames, isAzureDomainStateId } from './azure/tofu/azure-state-names.js';
 import { azureVaultUri } from './azure/azure-ops.client.js';
 
@@ -70,12 +70,12 @@ export function isDedicatedAwsDatabasePartition(identity: EngineStateIdentity, b
 }
 
 export function withProjectState(auth: EngineAuthentication,
-  environment: Environment, repository: string | null,
+  environment: Pick<Environment, 'id' | 'projectId' | 'platformBindings'>, repository: string | null,
   scope: ProjectCloudScope, projectName: string,
   afterWrite?: (state: EngineStateIdentity, lineage: string) => void): EngineAuthentication {
   if (environment.platformBindings?.projectState === undefined) return auth;
   const binding = projectStateBindingSchema.parse(environment.platformBindings.projectState);
-  if (binding.project !== environment.projectId || binding.environment !== environment.id || binding.repository !== repository?.toLowerCase()
+  if (binding.project !== environment.projectId || binding.environment !== environment.id || stateRepository(binding, environment.platformBindings) !== repository?.toLowerCase()
     || Object.entries(scope).some(([key, value]) => (binding.store as Record<string, unknown>)[key] !== value)) {
     throw new Error('The project state reference does not match this repository and cloud connection.');
   }

@@ -11,7 +11,7 @@ import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
-import { withProjectLogin } from '../project-login.js';
+import { projectGoogleLogin, withProjectLogin } from '../project-login.js';
 import { readLocalCloudLogin } from '../cloud-login.js';
 import { awsSignIns, signInToAws } from '../aws-sign-in.js';
 import { azureSignIns } from '../azure-sign-in.js';
@@ -63,6 +63,7 @@ it('keeps two personal Google logins across commands, renews only the expired on
   answer('alice');
   const first = await login(shop.name);
   expect(first).toMatchObject({ ok: true, data: { account: 'alice@example.org' } });
+  expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'signed_in', account: 'alice@example.org' });
   vi.advanceTimersByTime(30 * 60_000);
   answer('bob');
   expect(await login(blog.id)).toMatchObject({ ok: true, data: { account: 'bob@example.org' } });

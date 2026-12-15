@@ -29,6 +29,13 @@ export class EnvironmentRepository {
     ) !== null;
   }
   create(input: CreateEnvironmentInput): Environment {
+    const environment = this.importRecorded(input);
+    this.syncRepoBindings(environment);
+    return environment;
+  }
+
+  /** Import an existing export without publishing back into the checkout. */
+  importRecorded(input: CreateEnvironmentInput): Environment {
     const db = getDb();
     const shared = input.platformBindings?.projectState === undefined ? undefined : projectStateBindingSchema.parse(input.platformBindings.projectState);
     if (shared && shared.project !== input.projectId) throw new Error('The shared environment belongs to a different project.');
@@ -47,9 +54,7 @@ export class EnvironmentRepository {
       now
     );
 
-    const environment = this.findById(id)!;
-    this.syncRepoBindings(environment);
-    return environment;
+    return this.findById(id)!;
   }
 
   findById(id: string): Environment | null {

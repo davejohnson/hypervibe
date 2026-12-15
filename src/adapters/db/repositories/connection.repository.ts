@@ -228,6 +228,13 @@ export class ConnectionRepository {
     return this.dedupeSemanticScopes(rows);
   }
 
+  moveScope(expected: Connection, scope: string): void {
+    const update = getDb().prepare(`UPDATE connections SET scope = ?, updated_at = ?
+      WHERE id = ? AND provider = ? AND scope = ? AND status = ? AND credentials_encrypted = ?`);
+    if (update.run(scope, new Date().toISOString(), expected.id, expected.provider, expected.scope,
+      expected.status, expected.credentialsEncrypted).changes !== 1) throw new Error('The reviewed connection changed.');
+  }
+
   updateStatus(id: string, status: ConnectionStatus): Connection | null {
     const db = getDb();
     const now = new Date().toISOString();
