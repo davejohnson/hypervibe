@@ -54,7 +54,7 @@ result choose the next step**. A failed provider call, a help URL or
 | Evidence | What the command returns | What the agent does |
 | --- | --- | --- |
 | A provider connection is missing | Use `connectionSetupOptions(provider, context)` for `error.details.connectionSetup`. For discovery, waiting pages and plan blockers use `connectionSetupDetails` in `data.connectionSetup` (one entry or a list). | Follow the method for each entry. Stop work that depends on missing access. |
-| A saved connection needs verification | Use `connectionVerificationMessage` with the saved provider and scope. For adapter failures, use `connectionFailureOptions`. Only set `connectionMissing` on confirmed absence. | Verify that connection first. Never infer a replacement key from an adapter failure. |
+| A saved connection needs verification | Use `requireVerifiedConnection` for standard scoped lookups or `connectionVerificationMessage` for a provider-specific selection. For adapter failures, use `connectionFailureOptions`. Only set `connectionMissing` on confirmed absence. | Verify that connection first. Never infer a replacement key from an adapter failure. |
 | A hosted approval is pending | Return `status: pending` or `approval_required`, `verificationUrl` and `userCode` or `comparisonCode`. Put the exact next action after approval in `hint`. | Share the intact link and code. The owner checks the scope and approves. Never operate the page. |
 | Access was rejected or expired | Return the scoped recovery action. For credential requests, `error.details.suggestedCall` uses `hv_cloud_requests` with `action="authorize"`. | Restore access only. Check status before resuming. Never replay a confirmed write, invitation or one-time import. |
 
@@ -62,8 +62,9 @@ Declare `setupMethod` in [connection guidance](../src/domain/services/connection
 For `sign-in`, run the returned sign-in command and share any code and link.
 For `native`, `bootstrap` and `reference`, use existing access, the supported
 setup flow or a private reference respectively. Only `manual` and `prefilled`
-select a credential form. They require a reviewed direct link. Add roles and
-issuer URLs to the [shared catalog](../src/domain/services/connection-roles.ts).
+select a credential form. They require a reviewed direct link. Keep each role,
+issuer URL and private page wording together in the [shared catalog](../src/domain/services/connection-roles.ts).
+Only management keys can be selected by default.
 Pass known project, environment, scope and required keys into the builder.
 Reuse its URL verbatim on the private page. Keep secret values out of all links.
 

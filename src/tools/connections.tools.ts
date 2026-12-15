@@ -5,7 +5,7 @@ import { selectedWorkerOperator } from '../application/project-management-state.
 import { recaptchaConnectionScope, recaptchaCredentialScopeProblem } from '../application/recaptcha-connection.js';
 import { recaptchaProvider } from '../domain/spec/recaptcha.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
-import { connectionRoles } from '../domain/services/connection-roles.js';
+import { connectionRoles, keyPageProviders, pastedKeyRole } from '../domain/services/connection-roles.js';
 import { requiredConnectionChecklist, usesGitHubImageKey } from '../application/spec-connections.js';
 import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../application/cloud-engines.js';
 import { readLocalCloudAccounts } from '../application/cloud-login.js';
@@ -25,7 +25,7 @@ import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/servi
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
-import { connectCloudflareInBrowser, connectProviderKeyInBrowser, keyPageProviders, pastedKeyRole } from '../application/local-connect-page.js';
+import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
 import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -513,8 +513,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
       // One key pasted on Hypervibe's local page: a provider's management key, or the GitHub package key when it is named.
       const requestedKey = credentialsKey?.trim() || (typeof role === 'string' ? role : role?.length === 1 ? role[0] : undefined);
-      const keyRole = requestedAction === 'connect' && (provider !== 'github' || requestedKey === 'packageReadToken')
-        ? pastedKeyRole(provider, requestedKey) : undefined;
+      const keyRole = requestedAction === 'connect' ? pastedKeyRole(provider, requestedKey) : undefined;
       if (keyRole) {
         const { project: contextProject } = provider === 'github' ? await resolveGuidanceContext(true)
           : await resolveGuidanceContext().catch(() => ({ project: undefined }));

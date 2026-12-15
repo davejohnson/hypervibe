@@ -2,7 +2,7 @@ import { CloudflareAdapter } from '../adapters/providers/cloudflare/cloudflare.a
 import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
 import { connectionSetupDetails, type ConnectionSetupDetails } from '../domain/services/connection-guidance.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
-import { connectionRoles, type CredentialRole } from '../domain/services/connection-roles.js';
+import { pastedKeyRole, type PastedKeyRole } from '../domain/services/connection-roles.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
@@ -122,36 +122,13 @@ export async function connectCloudflareInBrowser(params: {
 
 // ---------------------------------------------------------------- Keys for Hypervibe's own connections
 
-/** What each pasted key lets Hypervibe do, as a phrase after "to", and anything to watch for when creating it. */
-const KEY_PAGE_WORDS: Record<string, { purpose: string; hint?: string }> = {
-  'github:packageReadToken': { purpose: "let Railway pull your app's private image from GitHub" },
-  'sendgrid:apiKey': { purpose: 'set up email sending for your app in SendGrid',
-    hint: 'Give it the permissions your agent listed for this setup. This is not the key your app sends email with.' },
-  'railway:apiToken': { purpose: 'deploy and manage your app on Railway',
-    hint: 'Select "No workspace" so it is an account token.' },
-};
-
-/** Providers whose connect page takes their main key, in the order shown to people. */
-export function keyPageProviders(): Array<{ provider: string; issuer: string }> {
-  return Object.keys(KEY_PAGE_WORDS).flatMap((entry) => {
-    const [provider, credentialKey] = entry.split(':');
-    const role = connectionRoles(provider, [credentialKey])[0];
-    return role && role.destinationRole === 'provider-management' ? [{ provider, issuer: role.issuer }] : [];
-  });
-}
-
-/** The key a provider's connect page takes: the one named, or the provider's only management key. */
-export function pastedKeyRole(provider: string, credentialKey?: string): CredentialRole | undefined {
-  return connectionRoles(provider).find((role) => role.credentialKey && Object.hasOwn(KEY_PAGE_WORDS, `${provider}:${role.credentialKey}`)
-    && (!credentialKey || role.credentialKey === credentialKey));
-}
 
 /**
  * Checks a pasted key with its provider, then saves and verifies the connection.
  * A key the provider rejects is never saved, so a working connection stays as it was.
  */
-async function saveProviderKey(role: CredentialRole, provider: string, value: string, scope?: string): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
-  const credentials = { [role.credentialKey!]: value };
+async function saveProviderKey(role: PastedKeyRole, provider: string, value: string, scope?: string): Promise<{ ok: true; message: string } | { ok: false; error: string }> {
+  const credentials = { [role.credentialKey]: value };
   const registered = providerRegistry.get(provider);
   const source = { credentialsSource: 'local-connect-page' };
   // A key added to an existing connection (GitHub's package key) is checked by the save itself, which writes nothing on failure.
@@ -196,7 +173,7 @@ export async function connectProviderKeyInBrowser(params: {
   if (!role?.credentialKey) throw new Error(`Hypervibe has no connect page for ${params.provider}${params.credentialKey ? ` ${params.credentialKey}` : ''}.`);
   const scope = normalizeConnectionScope(params.scope) ?? undefined;
   const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
-  const words = KEY_PAGE_WORDS[`${params.provider}:${role.credentialKey}`];
+  const words = role.page;
   // The same pre-filled provider link and key name that action="describe" returns.
   const connectionSetup = keyPageSetup(params.provider, role.credentialKey, context, scope);
   const described = connectionSetup.roles?.find((entry) => entry.credentialKey === role.credentialKey);
