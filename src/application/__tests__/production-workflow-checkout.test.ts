@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -76,7 +76,7 @@ function fixture({ handoff = false, host = false, liveName = 'production' } = {}
   const commands = createCommandRegistry(ctx);
   const execute = (command: string, args: Record<string, unknown>, workspace = checkout) =>
     runWithWorkspaceDirectories([workspace], () => commands.execute(command, args));
-  return { app, ctx, spec, git, stagingOnly, setupRevision, released, execute };
+  return { app, ctx, spec, git, checkout, stagingOnly, setupRevision, released, execute };
 }
 
 function hostedDatabaseFixture() {
@@ -100,6 +100,15 @@ function hostedDatabaseFixture() {
   vi.spyOn(databaseHost, 'resolveDatabaseHost').mockResolvedValue({ receipt, cloud: child => child } as databaseHost.ResolvedHost);
   vi.spyOn(databaseHost, 'freshHostConsumer').mockResolvedValue(true);
   return { ...f, owner, staging };
+}
+
+function hostedLoginFixture() {
+  const f = hostedDatabaseFixture();
+  vi.spyOn(databaseHost, 'hostPrerequisite').mockResolvedValue({ id: 'database-host:logins', type: 'update', verified: true, requiresConfirm: true,
+    resource: { kind: 'environment', provider: 'gcp', name: f.owner.name }, reason: 'Create the tenant logins.', metadata: { operation: 'gcpDatabaseHostLogins' } });
+  const exportBindings = (id: string, bindings: Record<string, unknown>) => runWithWorkspaceDirectories([f.checkout],
+    async () => f.ctx.repos.environments.updatePlatformBindings(id, bindings));
+  return { ...f, exportBindings };
 }
 
 function github(ctx: ReturnType<typeof createCommandContext>) {
@@ -210,9 +219,7 @@ describe('published source for production workflows and shared plans', () => {
   });
 
   it('saves the production host commit when previewing tenant logins for staging and rejects it after the branch advances', async () => {
-    const { app, ctx, git, released, execute, owner } = hostedDatabaseFixture();
-    vi.spyOn(databaseHost, 'hostPrerequisite').mockResolvedValue({ id: 'database-host:logins', type: 'update', verified: true, requiresConfirm: true,
-      resource: { kind: 'environment', provider: 'gcp', name: owner.name }, reason: 'Create the tenant logins.', metadata: { operation: 'gcpDatabaseHostLogins' } });
+    const { app, ctx, git, released, execute, owner } = hostedLoginFixture();
     const preview = await execute('hv_plan', { project, env: 'staging', scope: 'infrastructure' });
     expect(preview).toMatchObject({ ok: true, data: { environment: 'staging', confirmActions: ['database-host:logins'] } });
     const { planId } = preview.data as { planId: string };
@@ -234,6 +241,71 @@ describe('published source for production workflows and shared plans', () => {
     expect(applied).toMatchObject({ ok: true, data: { applied: true, receipts: [{ actionId: 'database-host:logins', status: 'succeeded' }] } });
     expect(applyLogins).toHaveBeenCalledOnce();
     expect(applyLogins.mock.calls[0]?.[4]).toEqual(['database-host:logins']);
+  });
+
+  it('continues staging after a DNS export and rechecks the production host before applying', async () => {
+    const { checkout, ctx, git, execute, owner, staging, exportBindings } = hostedLoginFixture();
+    const exportDns = (state: string) => exportBindings(staging.id, { dnsEngine: {
+      version: 1, connectionScope: 'example.com', ownedOwners: ['hosting-domain'],
+      recordsEncrypted: state, ownersEncrypted: state, configurationEncrypted: state,
+    } });
+    await exportBindings(owner.id, { projectId: 'host-project' });
+    await exportDns('before');
+    git('add', '.hypervibe/bindings.json');
+    git('commit', '-qm', 'Publish the original environment bindings');
+    git('push', '-q', 'origin', 'release');
+    const commit = git('rev-parse', 'HEAD');
+    await exportDns('after');
+
+    const plan = (env: string) => execute('hv_plan', { project, env, scope: 'infrastructure' });
+    const preview = await plan(staging.name);
+    expect(preview, JSON.stringify(preview.error)).toMatchObject({ ok: true, data: { environment: staging.name } });
+    const { planId } = preview.data as { planId: string };
+    expect(ctx.repos.runs.findById(planId)?.plan).toMatchObject({ lockEnvironmentIds: [owner.id], productionSource: { environment: owner.name, branch: 'release', commit } });
+    const apply = () => execute('hv_apply', { project, planId, confirmActions: ['database-host:logins'] });
+    const blocked = { ok: false, error: { message: expect.stringContaining('Publish the changed project setup') } };
+    expect(await plan(owner.name)).toMatchObject(blocked);
+    await exportBindings(owner.id, { projectId: 'other-project' });
+    expect(await plan(staging.name)).toMatchObject(blocked);
+    expect(await apply()).toMatchObject(blocked);
+    await exportBindings(owner.id, { projectId: 'host-project' });
+    const file = path.join(checkout, '.hypervibe/bindings.json');
+    const exported = readFileSync(file, 'utf8');
+    writeFileSync(file, exported.replace('"after"', '"edited"'));
+    expect(await apply()).toMatchObject(blocked);
+    writeFileSync(file, exported);
+    const shared = path.join(checkout, '.github/workflows/shared.yml');
+    mkdirSync(path.dirname(shared), { recursive: true });
+    writeFileSync(shared, 'name: shared\n');
+    expect(await apply()).toMatchObject(blocked);
+    rmSync(shared);
+
+    vi.spyOn(install, 'ensureEngineBinary').mockResolvedValue({ ok: true, binary: '/unused' });
+    vi.spyOn(hostLogins, 'applyHostLogins').mockResolvedValue({ success: true, message: 'Created the reviewed tenant logins.' });
+    const applied = await apply();
+    expect(applied, JSON.stringify(applied.error)).toMatchObject({ ok: true, data: { applied: true } });
+  });
+
+  it('stops accepting a first staging export if the published setup makes staging live before apply', async () => {
+    const { git, execute, owner, staging, spec, exportBindings } = hostedLoginFixture();
+    await exportBindings(owner.id, { projectId: 'host-project' });
+    git('add', '.hypervibe/bindings.json');
+    git('commit', '-qm', 'Publish only the host binding');
+    git('push', '-q', 'origin', 'release');
+    await exportBindings(staging.id, { provider: 'cloudrun', projectId: 'child-project', environmentId: 'us-central1' });
+    const preview = await execute('hv_plan', { project, env: staging.name, scope: 'infrastructure' });
+    expect(preview, JSON.stringify(preview.error)).toMatchObject({ ok: true });
+
+    const teammate = path.join(directory, 'teammate');
+    git('clone', '-q', git('remote', 'get-url', 'origin'), teammate);
+    writeFileSync(path.join(teammate, '.hypervibe/spec.json'), JSON.stringify({ ...spec, environments: {
+      ...spec.environments, staging: { ...spec.environments.staging, production: true, deploy: { strategy: 'branch', branch: 'release' } },
+    } }));
+    getGit(teammate)('commit', '-qam', 'Make staging live');
+    getGit(teammate)('push', '-q', 'origin', 'trunk');
+    const { planId } = preview.data as { planId: string };
+    const result = await execute('hv_apply', { project, planId, confirmActions: ['database-host:logins'] });
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringContaining('Publish the changed project setup') } });
   });
 
   it('can still preview staging-only DNS from a feature branch once its database host prerequisites are met', async () => {

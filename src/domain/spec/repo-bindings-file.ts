@@ -522,15 +522,16 @@ export function sameReleaseTargets(a: Record<string, unknown>, b: Record<string,
   return isDeepStrictEqual(releaseTargets(a), releaseTargets(b));
 }
 
-function matchesLocalBindingExport(root: string, project: string, environment: Environment,
+/** Only the selected environment may differ from the published file, and only by its exact recorded export. */
+export function matchesLocalBindingExport(root: string, project: string, environment: Environment,
   published: string, recorded: Record<string, unknown>,
-  permitted: (before: Record<string, unknown>, after: Record<string, unknown>) => boolean): boolean {
+  permitted?: (before: Record<string, unknown>, after: Record<string, unknown>) => boolean): boolean {
   const file = bindingsPath(root);
   const raw = bindingGit(root, ['show', published + ':' + HYPERVIBE_DIR + '/' + BINDINGS_FILE]);
   const original = repoBindingsFileSchema.parse(parseBindingsJson(raw, file));
   const previous = original.environments[environment.name];
-  if (original.project !== project || !previous || isDeepStrictEqual(previous.platformBindings, recorded)
-    || !permitted(previous.platformBindings, recorded)) return false;
+  if (original.project !== project || isDeepStrictEqual(previous?.platformBindings, recorded)
+    || permitted && (!previous || !permitted(previous.platformBindings, recorded))) return false;
   original.environments[environment.name] = { platformBindings: recorded };
   return readExistingBindingsFile(file) === JSON.stringify(original, null, 2) + '\n';
 }
