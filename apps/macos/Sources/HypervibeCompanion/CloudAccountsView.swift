@@ -16,7 +16,7 @@ struct CloudAccountsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("Default cloud accounts")
+                Text("Sign-ins on this Mac")
                     .font(.title3.weight(.semibold))
                 Spacer()
                 if case .checking = state {
@@ -58,6 +58,9 @@ struct CloudAccountsView: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(20)
+        .frame(width: 520)
+        .background(WindowFocusBridge())
         .task(id: refreshID) {
             state = .checking
             do {

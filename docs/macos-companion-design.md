@@ -299,7 +299,7 @@ an indefinite observing state.
 
 ### Cloud accounts on this Mac
 
-Opening **Access → On this Mac**, opening **Cloud Accounts** before setup,
+Opening **Access → Cloud Accounts**, opening **Cloud Accounts** before setup,
 or clicking **Refresh** in the account view calls
 `hv_connections view="cloud-accounts"` through the bundled server with a
 temporary data directory and no repository. The three rows show the default

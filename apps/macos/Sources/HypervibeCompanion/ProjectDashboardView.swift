@@ -10,7 +10,6 @@ struct ProjectDashboardView: View {
     @State private var githubExpanded = false
     @State private var costsExpanded = false
     @State private var actionsUsage: ActionsUsage?
-    @State private var accountsExpanded = false
     @State private var showAllEvents = false
     @State private var copiedPromptID: String?
 
@@ -21,7 +20,6 @@ struct ProjectDashboardView: View {
     let connections: [ConnectionNeed]?
     let activity: ProjectActivity?
     let loadUsage: () async throws -> ActionsUsage
-    let loadAccounts: () async throws -> CloudAccounts
     let refreshError: String?
     @Binding var selectedEnvironment: String?
 
@@ -530,11 +528,15 @@ struct ProjectDashboardView: View {
     @ViewBuilder
     private func moreCard(snapshot: ProjectSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("Access").font(.headline)
-            FoldingSection(title: "On this Mac", isExpanded: $accountsExpanded) {
-                Text("Default cloud accounts").font(.caption).foregroundStyle(.secondary)
-            } content: {
-                CloudAccountsView(load: loadAccounts)
+            HStack {
+                Text("Access").font(.headline)
+                Spacer()
+                Button("Cloud Accounts…") {
+                    let menuPanel = NSApplication.shared.keyWindow
+                    openWindow(id: "cloud-accounts", value: project.id.uuidString)
+                    menuPanel?.orderOut(nil)
+                }
+                .clickTargetCursor()
             }
             Divider()
             connectionsSection(connections)

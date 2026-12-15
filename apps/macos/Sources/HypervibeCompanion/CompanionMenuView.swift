@@ -28,7 +28,6 @@ struct CompanionMenuView: View {
                         connections: model.selectedConnections,
                         activity: model.activity[project.id],
                         loadUsage: { try await model.actionsUsage(for: project) },
-                        loadAccounts: model.cloudAccounts,
                         refreshError: model.refreshErrors[project.id],
                         selectedEnvironment: Binding(
                             get: { model.selectedEnvironments[project.id.uuidString] },
@@ -87,7 +86,7 @@ struct CompanionMenuView: View {
             if model.selectedSnapshot == nil {
                 Button("Cloud Accounts…") {
                     let menuPanel = NSApplication.shared.keyWindow
-                    openWindow(id: "cloud-accounts", value: "local")
+                    openWindow(id: "cloud-accounts", value: model.selectedProject?.id.uuidString ?? "local")
                     menuPanel?.orderOut(nil)
                 }
                 .fixedSize()
