@@ -449,6 +449,16 @@ describe('cost review and worker approval text', () => {
     expect(azCosts.items.find((line) => line.item.includes('Private Postgres'))?.item).toMatch(/ZoneRedundant HA/i);
   });
 
+  it('does not promise a fixed instance count for a queue worker in approval text', () => {
+    const spec = gcpSpec({ services: { worker: { workloadKind: 'worker', mode: 'on-demand' } } });
+    const field = 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count';
+    const actions = [{ id: 'service:worker', type: 'update' as const, verified: true,
+      resource: { kind: 'service' as const, name: 'worker', provider: 'cloudrun' },
+      reason: 'Update the worker.', diff: [{ field }] }];
+    describeFixedWorkerCountChanges(actions, spec.environments.production!, field);
+    expect(actions[0].reason).toBe('Update the worker.');
+  });
+
   it('reports accurate worker count in approval text', () => {
     const spec = gcpSpec({
       services: { worker: { workloadKind: 'worker', mode: 'continuous', minInstances: 5 } },

@@ -1,5 +1,6 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
 import { environmentName } from '../domain/spec/environment-names.js';
+import { configuredWorkerMode } from '../domain/spec/worker-mode.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { environmentDomains } from '../domain/services/infrastructure-engine-selection.js';
 import { actionTitle, buildReportMap, isNamedResource, lanes as reportLanes, providerName } from './plan-report-map.js';
@@ -229,11 +230,12 @@ function pctTone(pct: number): NodeTone {
 }
 
 function formatServiceStatus(
-  kind: 'web' | 'worker' | 'cron',
+  service: EnvironmentSpec['services'][string],
+  maintenancePaused: boolean,
   live?: LiveServiceRuntime,
-  specFlags?: { alwaysOn?: boolean; onDemand?: boolean; workerPaused?: boolean; cronSchedule?: string; maintenancePaused?: boolean },
 ): { icon: string; tone: NodeTone; summary: string; paused?: boolean } {
-  if (specFlags?.maintenancePaused) {
+  const kind = service.workloadKind;
+  if (maintenancePaused) {
     if (live && (live.activity === 'running' || (live.running !== undefined && live.running > 0))) {
       const instances = live.running !== undefined && live.desired !== undefined ? ` ${live.running}/${live.desired}` : '';
       return { icon: '▲', tone: 'err', summary: `running (maint on!)${instances}`, paused: false };
@@ -271,10 +273,10 @@ function formatServiceStatus(
     }
     return { icon: '◌', tone: 'muted', summary: label(live.status ?? 'Status unknown') + instances };
   }
-  if (specFlags?.workerPaused) return { icon: '○', tone: 'muted', summary: 'paused', paused: true };
-  if (kind === 'cron') return { icon: '◷', tone: 'info', summary: specFlags?.cronSchedule ? label(specFlags.cronSchedule) : 'scheduled' };
-  if (kind === 'worker') return { icon: '●', tone: 'default', summary: specFlags?.onDemand ? 'on-demand' : 'always-on' };
-  return { icon: '●', tone: 'info', summary: specFlags?.alwaysOn ? 'always-on' : 'web service' };
+  if (service.workerPaused) return { icon: '○', tone: 'muted', summary: 'pause requested', paused: true };
+  if (kind === 'cron') return { icon: '◷', tone: 'info', summary: service.cronSchedule ? label(service.cronSchedule) : 'scheduled' };
+  if (kind === 'worker') return { icon: '●', tone: 'default', summary: configuredWorkerMode(service) };
+  return { icon: '●', tone: 'info', summary: service.alwaysOn ? 'always-on' : 'web service' };
 }
 
 function dnsProviderBadge(provider: string): string {
@@ -469,13 +471,7 @@ export function buildEnvironmentDiagramModel(
     const kind = service.workloadKind;
     const badge = ({ web: 'WEB', worker: 'WORKER', cron: 'CRON' } as const)[kind];
     const svcLive = live?.services?.[name];
-    const status = formatServiceStatus(kind, svcLive, {
-      alwaysOn: service.alwaysOn,
-      onDemand: Boolean(service.onDemand),
-      workerPaused: service.workerPaused,
-      cronSchedule: service.cronSchedule,
-      maintenancePaused: Boolean(maint),
-    });
+    const status = formatServiceStatus(service, Boolean(maint), svcLive);
 
     if (svcLive) {
       if (status.tone === 'ok') onlineCount++;
@@ -553,8 +549,7 @@ export function buildEnvironmentDiagramModel(
       ...(domainsByService.get(name)?.length ? [`Domains: ${domainsByService.get(name)!.join(', ')}`] : []),
       ...(resourcesMeta ? [`Sizing: ${resourcesMeta}`] : []),
       ...(service.alwaysOn ? ['Mode: always-on'] : []),
-      ...(service.onDemand ? ['Mode: on-demand worker'] : []),
-      ...(service.workerPaused ? ['Mode: paused'] : []),
+      ...(kind === 'worker' ? [service.workerPaused ? 'Mode: pause requested' : `Mode: ${configuredWorkerMode(service)} worker`] : []),
       ...(service.cronSchedule ? [`Schedule: ${label(service.cronSchedule)}${service.timeZone ? ` (${label(service.timeZone)})` : ''}`] : []),
       ...(service.healthCheckPath ? [`Health check: ${label(service.healthCheckPath)}`] : []),
       ...(service.volume ? [`Volume: ${label(service.volume.mountPath)}`] : []),

@@ -4,6 +4,7 @@ import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/s
 import path from 'node:path';
 import { recordNewRegions } from '../domain/services/scaling-availability.service.js';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
+import { configuredWorkerMode } from '../domain/spec/worker-mode.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { recordNewCacheVersion, recordNewDatabaseSettings } from '../application/new-database-settings.js';
 import { readRepoBindingsFile } from '../domain/spec/repo-bindings-file.js';
@@ -1527,7 +1528,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               ...row?.runtime, ...(row?.reason ? { reason: row.reason } : {}) };
           });
           const workers = workloads.filter(row => row.kind === 'worker').map(row => ({ ...row,
-            mode: envSpec.services[row.service]!.workerPaused ? 'pause-requested' : envSpec.services[row.service]!.onDemand ? 'on-demand' : 'always-on',
+            mode: configuredWorkerMode(envSpec.services[row.service]!),
             ...(row.desired !== undefined ? { instances: row.desired } : {}) }));
           const engineWarnings = workloads.filter(row => row.activity === 'unknown').map(row => `Current activity for ${row.service} is unknown.`);
           engineWarnings.push(...residencyWarnings(specResult.spec, envName, retainedEnvironment, { database }));

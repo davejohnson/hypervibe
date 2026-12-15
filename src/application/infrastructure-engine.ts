@@ -72,7 +72,7 @@ import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/d
 import crypto from 'crypto';
 import { fetchWithRetry } from '../utils/fetch-retry.js';
 import { S3_COMPATIBLE_SECRET_KEYS, domainEngineKey, gcpWorkloadLabel, workerWakeQueueName } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
-import { isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { configuredWorkerMode, isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
 import { GCP_DATABASE_SETUP_ADDRESS, iamDatabaseUser, reviewDedicatedBackupPlan, reviewDedicatedSetupInstance, reviewDedicatedSetupLogin } from '../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { databaseSetupLoginInState, retainedDatabaseSetupLogin } from './gcp-database-setup-state.js';
 import { retainedCloudSqlBackup } from '../adapters/providers/gcp/cloud-sql-backup-run.js';
@@ -3319,7 +3319,7 @@ export async function prepareGcpRollback(ctx: CommandContext, params: EngineRoll
 
 export interface EngineWorkerStatus {
   service: string;
-  mode: 'on-demand' | 'always-on' | 'pause-requested';
+  mode: ReturnType<typeof configuredWorkerMode>;
   instances?: number;
   waker?: { lastRunAt?: string; state?: string; pendingWork?: number; readError?: WakerReadFailure };
   queue?: { wakeQueue: string; fallbackSchedule: 'ENABLED' | 'PAUSED' | 'ABSENT' | 'UNKNOWN' };
@@ -3344,9 +3344,9 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
   for (const [name, service] of Object.entries(environmentSpec.services)) {
     if (service.workloadKind !== 'worker') continue;
+    const status: EngineWorkerStatus = { service: name, mode: configuredWorkerMode(service) };
     if (isQueueOnDemandWorker(service)) {
       const resource = bound[name]?.serviceId;
-      const status: EngineWorkerStatus = { service: name, mode: 'on-demand' };
       if (resource) {
         const fallbackSchedule = await readFallbackScheduleState(token, context, resource);
         status.queue = { wakeQueue: workerWakeQueueName(resource), fallbackSchedule };
@@ -3360,7 +3360,6 @@ export async function engineWorkerStatus(ctx: CommandContext, project: Project, 
       continue;
     }
     const resource = bound[name]?.workerPoolName;
-    const status: EngineWorkerStatus = { service: name, mode: service.workerPaused ? 'pause-requested' : service.onDemand ? 'on-demand' : 'always-on' };
     if (resource) {
       const pool = await cloudRunGet(token, context.gcpProjectId, context.region, resource, 'workerPools');
       if (pool.state === 'present') {
