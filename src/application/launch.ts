@@ -420,10 +420,12 @@ async function runLaunch(ctx: CommandContext, params: {
   const primary = environmentSpec.domain ? domains[0] : undefined;
   const publicService = desiredDomainServiceName(environmentSpec);
   const serviceUrl = publicService && urls[publicService];
-  if (primary?.status === 'serving' && !Object.hasOwn(environmentSpec.services, 'custom')) urls.custom = `https://${primary.name}`;
+  const preferred = primary ?? (publicService && routes.length === 1 && routes[0]?.service === publicService ? domains[0] : undefined);
+  const customUrl = preferred?.status === 'serving' ? `https://${preferred.name}` : undefined;
+  if (customUrl && !Object.hasOwn(environmentSpec.services, 'custom')) urls.custom = customUrl;
   const edge = environmentSpec.edgeDomain ? await publicEdgeStatus(ctx, params) : undefined;
   if (edge?.state === 'serving' && !Object.hasOwn(environmentSpec.services, 'edge')) urls.edge = edge.publicUrl;
-  const primaryUrl = edge?.state === 'serving' ? edge.publicUrl : primary?.status === 'serving' ? `https://${primary.name}` : serviceUrl;
+  const primaryUrl = edge?.state === 'serving' ? edge.publicUrl : customUrl ?? serviceUrl;
   return {
     status: 'live',
     ...(primaryUrl && { primaryUrl }),

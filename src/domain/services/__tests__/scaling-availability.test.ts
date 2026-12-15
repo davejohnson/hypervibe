@@ -413,7 +413,7 @@ describe('OpenTofu configuration generation across GCP, AWS, and Azure', () => {
 });
 
 describe('cost review and worker approval text', () => {
-  it('reflects warm minInstances (published idle memory rate) and regional DB standby in cost reviews', () => {
+  it('reflects warm minInstances, idle memory and regional DB standby in cost reviews', () => {
     const gcp = gcpSpec({
       hosting: { provider: 'cloudrun', region: 'us-central1' },
       services: {
@@ -426,8 +426,8 @@ describe('cost review and worker approval text', () => {
     const warmWebLine = gcpCosts.items.find((line) => line.item.includes('Web service web'));
     const alwaysOnApiLine = gcpCosts.items.find((line) => line.item.includes('Web service api'));
     const dbLine = gcpCosts.items.find((line) => line.item.includes('Cloud SQL Postgres'));
-    expect(warmWebLine?.fixedMonthlyUsd).toBe(33); // 1 vCPU + 4 GiB idle = $32.85/mo rounded
-    expect(alwaysOnApiLine?.fixedMonthlyUsd).toBeGreaterThan(80);
+    expect(warmWebLine?.fixedMonthlyUsd).toBe(35);
+    expect(alwaysOnApiLine?.fixedMonthlyUsd).toBe(100);
     expect(dbLine?.fixedMonthlyUsd).toBe(100);
 
     const aws = awsSpec({
@@ -447,6 +447,16 @@ describe('cost review and worker approval text', () => {
     const azCosts = azureCostReview(az.environments.production!, 'production', az);
     expect(azCosts.items.find((line) => line.item.includes('Container App'))?.item).toMatch(/min 2/i);
     expect(azCosts.items.find((line) => line.item.includes('Private Postgres'))?.item).toMatch(/ZoneRedundant HA/i);
+  });
+
+  it('does not promise a fixed instance count for a queue worker in approval text', () => {
+    const spec = gcpSpec({ services: { worker: { workloadKind: 'worker', mode: 'on-demand' } } });
+    const field = 'google_cloud_run_v2_worker_pool.scaling.0.manual_instance_count';
+    const actions = [{ id: 'service:worker', type: 'update' as const, verified: true,
+      resource: { kind: 'service' as const, name: 'worker', provider: 'cloudrun' },
+      reason: 'Update the worker.', diff: [{ field }] }];
+    describeFixedWorkerCountChanges(actions, spec.environments.production!, field);
+    expect(actions[0].reason).toBe('Update the worker.');
   });
 
   it('reports accurate worker count in approval text', () => {

@@ -170,6 +170,13 @@ describe('Google Cloud daily bucket backups', () => {
       service_account_id: '${google_service_account.' + account + '.name}', role: 'roles/iam.serviceAccountViewer', member: 'serviceAccount:' + source.deployEmail,
     }])));
   });
+  it('can still inspect backups after granting assessment access to the app', async () => {
+    const f = fixture(false);
+    f.replies.set(projectPolicyUrl, { etag: 'live', version: 3, bindings: [
+      { role: 'roles/recaptchaenterprise.agent', members: ['serviceAccount:' + source.runtimeEmail] }
+    ] });
+    await expect(f.observe()).resolves.toBeDefined();
+  });
   it('does not accept an archive the application can overwrite through its normal inherited project storage grant', async () => {
     const setup = defaultGcpPreparationInput(source.projectId, source.deployEmail, source.runtimeEmail);
     const generated = buildGcpPreparationConfiguration({ ...setup, runtimeGrantRoles: [...CLOUD_RUN_RUNTIME_STORAGE_ROLES] });

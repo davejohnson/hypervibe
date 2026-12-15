@@ -20,6 +20,7 @@ import { createToolContext } from '../../application/context.js';
 import { registerHvDevxTools } from '../hv-devx.tools.js';
 import { CommandRegistry } from '../../application/commands.js';
 import { runCli } from '../../interfaces/cli/run.js';
+import { formatCommandResult } from '../../application/presentation.js';
 
 let tempDir: string;
 
@@ -67,6 +68,141 @@ async function seedRuns() {
 }
 
 describe('hv_runs', () => {
+  it('waits for recorded changes, returns promptly for missed steps and stops on a pending outcome', async () => {
+    const { project, environment } = await seedRuns();
+    const ctx = createToolContext();
+    const registry = new CommandRegistry(ctx);
+    registerHvDevxTools(registry, ctx);
+    const runs = ctx.repos.runs;
+    const scope = { projectId: project.id, environmentId: environment.id };
+    const run = runs.create({ ...scope, type: 'deploy' });
+    runs.updateStatus(run.id, 'running');
+    const follow = (afterReceipt: number) => registry.execute('hv_runs', {
+      action: 'progress', runId: run.id, afterReceipt, waitSeconds: 25,
+    });
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const watching = follow(0);
+      await vi.advanceTimersByTimeAsync(1000);
+      runs.create({ ...scope, type: 'deploy' });
+      runs.addReceipt(run.id, { step: 'deploy', status: 'success', timestamp: new Date().toISOString() });
+      await vi.advanceTimersByTimeAsync(1000);
+      const changed = await watching;
+      expect(changed).toMatchObject({ data: { runId: run.id, receiptCount: 1 } });
+      expect(formatCommandResult('hv_runs', changed)).toContain('DEPLOY · RUNNING');
+      expect(formatCommandResult('hv_runs', changed)).toContain(`--run-id ${run.id} --after-receipt 1 --wait-seconds 25`);
+      expect(await follow(0)).toEqual(changed);
+      const quiet = follow(1);
+      await vi.advanceTimersByTimeAsync(25000);
+      expect(await quiet).toEqual(changed);
+      const finishing = follow(1);
+      await vi.advanceTimersByTimeAsync(1000);
+      runs.updateStatus(run.id, 'pending');
+      await vi.advanceTimersByTimeAsync(1000);
+      const stopped = await finishing;
+      expect(stopped).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+      expect(formatCommandResult('hv_runs', stopped)).toContain('STOPPED WITH WORK PENDING');
+      expect(formatCommandResult('hv_runs', stopped)).toContain(`--action get --run-id ${run.id}`);
+      expect(await follow(1)).toEqual(stopped);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('keeps a concurrent retry separate from the attempt being watched', async () => {
+    const { project, environment } = await seedRuns();
+    const ctx = createToolContext();
+    const registry = new CommandRegistry(ctx);
+    registerHvDevxTools(registry, ctx);
+    const runs = ctx.repos.runs;
+    const scope = { projectId: project.id, environmentId: environment.id };
+    const plan = runs.create({ ...scope, type: 'plan' });
+    runs.updateStatus(plan.id, 'succeeded');
+    const start = () => {
+      const result = runs.reserveApply({ ...scope, planRunId: plan.id, specRevision: 1, environmentName: environment.name });
+      if (!result.reserved) throw new Error('Expected an apply');
+      return result.run.id;
+    };
+    const progress = { action: 'progress', planId: plan.id, waitSeconds: 10 };
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    try {
+      const waiting = registry.execute('hv_runs', progress);
+      await vi.advanceTimersByTimeAsync(1000);
+      const first = start();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await waiting).toMatchObject({ data: { runId: first, status: 'running' } });
+      const watching = registry.execute('hv_runs', progress);
+      await vi.advanceTimersByTimeAsync(1000);
+      runs.updateStatus(first, 'failed');
+      const next = start();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await watching).toMatchObject({ data: { runId: first, status: 'failed' } });
+      runs.updateStatus(next, 'succeeded');
+      const ended = await registry.execute('hv_runs', progress);
+      expect(ended).toMatchObject({ data: { runId: next, status: 'succeeded' } });
+      expect(ended.data).not.toHaveProperty('suggestedCall');
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('follows the exact apply from its saved plan and gives MCP and CLI a compact, read-only snapshot', async () => {
+    const { project, environment } = await seedRuns();
+    const runs = new RunRepository();
+    const scope = { projectId: project.id, environmentId: environment.id };
+    const plan = runs.create({ ...scope, type: 'plan' });
+    runs.updateStatus(plan.id, 'succeeded');
+    const client = await makeClient();
+    try {
+      const input = { action: 'progress', project: project.name, env: environment.name, planId: plan.id };
+      expect(await client.call('hv_runs', input)).toMatchObject({ ok: true, data: { status: 'no_apply_recorded' } });
+      const reservation = runs.reserveApply({ ...scope, planRunId: plan.id, environmentName: environment.name, specRevision: 1 });
+      if (!reservation.reserved) throw new Error('Expected the first apply to start');
+      const runId = reservation.run.id;
+      const step = { step: 'service:web', status: 'success' as const, timestamp: '2026-01-01T00:00:00Z' };
+      runs.addReceipt(runId, { ...step, result: { log: 'private-provider-detail'.repeat(1000) } });
+      const before = runs.findById(runId);
+      const progress = await client.call('hv_runs', input);
+      expect(progress).toMatchObject({ ok: true, data: {
+        runId, project: project.name, environment: environment.name, type: 'apply', status: 'running',
+        receiptCount: 1, lastStep: step,
+        suggestedCall: { command: 'hv_runs', input: { action: 'progress', runId, afterReceipt: 1, waitSeconds: 25 } },
+      } });
+      expect(JSON.stringify(progress)).not.toMatch(/private-provider-detail|planRunId|reviewUrl|\bowner\b/);
+      expect(runs.findById(runId)).toEqual(before);
+      const output: string[] = [];
+      const registry = new CommandRegistry();
+      registerHvDevxTools(registry, createToolContext());
+      const exit = await runCli(['runs', '--action', 'progress', '--run-id', runId, '--wait-seconds', '0', '--json'], {
+        registry, initialize: false, io: { writeOut: line => { output.push(line); }, writeErr: vi.fn(),
+          readStdin: async () => '', confirm: async () => false, stdinIsTTY: false },
+      });
+      expect(exit).toBe(0);
+      expect(JSON.parse(output.join('')).data).toEqual(progress.data);
+      runs.updateStatus(runId, 'failed', 'private failure detail');
+      const failed = await client.call('hv_runs', progress.data.suggestedCall.input);
+      expect(failed).toMatchObject({ data: { status: 'failed' }, agentInstruction: { action: 'stop_and_report' } });
+      expect(JSON.stringify(failed)).not.toMatch(/private failure|suggestedCall/);
+    } finally { await client.close(); }
+  });
+
+  it('rejects mismatched scopes and invalid wait selectors without switching runs', async () => {
+    const { older } = await seedRuns();
+    const other = new ProjectRepository().create({ name: 'other-progress-app' });
+    const client = await makeClient();
+    try {
+      const valid = { action: 'progress', runId: older.id };
+      for (const args of [{ project: other.name }, { env: 'production' }, { runId: 'missing' }]) {
+        expect(await client.call('hv_runs', { ...valid, ...args })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } });
+      }
+      for (const args of [{ action: 'progress' }, { ...valid, planId: older.id }, { ...valid, limit: 1 },
+        { ...valid, action: 'get', waitSeconds: 1 }, { ...valid, resourceType: 'project' },
+        { action: 'progress', planId: older.id }, { action: 'list', afterReceipt: 1 }]) {
+        expect(await client.call('hv_runs', args)).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+      }
+      const registry = new CommandRegistry();
+      registerHvDevxTools(registry, createToolContext());
+      expect(await registry.execute('hv_runs', { ...valid, waitSeconds: 46 })).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+    } finally { await client.close(); }
+  });
+
   it('exports an earlier saved plan by its exact ID even when it predates HTML reports', async () => {
     const { project, environment, older } = await seedRuns();
     const oldId = '2aa09059-899d-4bab-b8f0-e5b2aba13316';

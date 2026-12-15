@@ -274,6 +274,16 @@ export class RunRepository {
     return row ? this.mapRow(row) : null;
   }
 
+  latestApplyForPlan(plan: Run): Run | null {
+    const row = getDb().prepare(`
+      SELECT * FROM runs
+      WHERE environment_id = ? AND project_id = ? AND type = 'apply'
+        AND json_valid(plan) AND json_extract(plan, '$.planRunId') = ?
+      ORDER BY rowid DESC LIMIT 1
+    `).get(plan.environmentId, plan.projectId, plan.id) as Record<string, unknown> | undefined;
+    return row ? this.mapRow(row) : null;
+  }
+
   /** Preserve receipts and the unknown outcome. Current and foreign owner records follow the normal reservation path. */
   markLegacyApplyInterrupted(run: Run): Run | undefined {
     if (run.type !== 'apply' || 'owner' in run.plan || !('planRunId' in run.plan) || typeof run.plan.planRunId !== 'string') return;

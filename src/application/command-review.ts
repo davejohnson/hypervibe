@@ -37,7 +37,7 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
     } else if (command === 'hv_connections') {
       if (input.action === 'bootstrap' && !options.bootstrapConnection) return undefined;
       browser = 'Continue the same hv_connections call with gcpSetupPlanId ' + id + ', omitting confirm and recoverProjectState.';
-      if (input.action === 'prepare' && input.provider === 'cloudrun' && !input.migrationAccess && !input.frontendAccess) browser += ' Use adminAuth="default" to use the existing Google login.';
+      if (input.action === 'prepare' && input.provider === 'cloudrun' && !input.migrationAccess && !input.frontendAccess && !input.recaptchaAccess) browser += ' Use adminAuth="default" to use the existing Google login.';
     } else {
       browser = 'Resume the original setup or access-check command with gcpSetupPlanId ' + id + ' and its original scope.';
     }
@@ -57,10 +57,12 @@ export function approvalGuidance(command: string, id: string, data: Fields, inpu
         + wait + 'When approved, ' + lower(browser) } };
   }
   return {
-    hint: 'The user can approve in chat or on the review page. In chat: ' + lower(chat) + ' On the review page: after they approve there, ' + lower(browser),
-    agentInstruction: { action: 'continue', message: 'Show the user this plan in chat in plain words: what it adds, changes and deletes, what costs money, and what needs their OK. '
+    hint: 'The user can approve in chat or on the review page. After chat approval, ' + lower(chat) + ' After browser approval, ' + lower(browser),
+    agentInstruction: { action: 'continue', message: 'Show the user this plan in chat. Explain what it adds, changes and deletes, what costs money, and what needs their OK. '
       + (data.accessChanges ? 'Explain the planned access changes and any changes in declared secret recipients before asking for approval. ' : '')
-      + 'Also share the review link, which shows the same plan. They can approve in either place. ' + wait + 'If they say yes in chat, ' + lower(chat)
+      + 'Also share the review link, which shows the same plan. They can approve in either place. '
+      + 'Skip the wait if the user already approved this exact plan in chat. Only while undecided, call hv_review_wait with waitForApproval. '
+      + 'Stop waiting on a chat decision. Stop work if they decline. If they say yes in chat, ' + lower(chat)
       + ' If they approve on the review page instead, ' + lower(browser) },
   };
 }

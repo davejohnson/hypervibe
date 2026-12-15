@@ -244,6 +244,27 @@ describe('GitHub Actions release evidence', () => {
     );
   });
 
+  it('follows the canonical repository and binds job details to the exact attempt', async () => {
+    const repository = { provider: 'github', nativeId: '1', instanceScope: 'https://github.com', canonicalScope: 'https://github.com/dave/app',
+      path: 'dave/app', defaultBranch: 'main', webUrl: 'https://github.com/dave/app', cloneUrls: ['https://github.com/dave/app.git'] };
+    const run = { id: 42, run_attempt: 2, repository: { full_name: 'dave/app' }, head_sha: 'abc', head_branch: 'main',
+      path: '.github/workflows/deploy.yml', status: 'completed', conclusion: 'success' };
+    const request = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response(run))
+      .mockResolvedValueOnce(response({ total_count: 1, jobs: [
+        { id: 12, run_id: 42, run_attempt: 2, head_sha: 'abc', name: 'Release', status: 'completed', conclusion: 'success' },
+      ] }))
+      .mockResolvedValueOnce(response({ ...run, run_attempt: 3 }));
+    const operations = new GitHubActionsOperationsAdapter(connectedAdapter());
+    await expect(operations.progress(repository, '42')).resolves.toMatchObject({ phase: 'succeeded', attempt: '2', jobs: [{ id: '12' }] });
+    await expect(operations.progress(repository, '42', '2')).rejects.toThrow(/attempt 2.*attempt 3.*github.com\/dave\/app\/actions\/runs\/42\/attempts\/2/i);
+    expect(request.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://api.github.com/repos/dave/app/actions/runs/42',
+      'https://api.github.com/repos/dave/app/actions/runs/42/attempts/2/jobs?per_page=100',
+      'https://api.github.com/repos/dave/app/actions/runs/42',
+    ]);
+  });
+
   it('honors the canonical artifact limit for a run-scoped read', async () => {
     const artifacts = [1, 2, 3].map((id) => ({
       id,

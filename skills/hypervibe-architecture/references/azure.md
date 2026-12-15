@@ -5,11 +5,10 @@ Use this sheet when designing or evolving an app on Azure
 
 ## Cost baseline and compute shapes (`eastus2` reference)
 
-Azure Container Apps web and on-demand workers scale to zero (`$0` idle
-compute), **but** every Azure project carries a **~$55/month project-shared
-fixed baseline**: ~$26/mo private network/load balancer/public IPs + ~$5/mo
-Basic Container Registry + ~$24/mo default shared PostgreSQL Flexible Server
-(which does not auto-pause). Surface this baseline upfront before provisioning.
+Azure Container Apps web and on-demand workers can scale to zero. Plan for
+about $30 a month per project for the private network, load balancer, public IPs
+and Basic Container Registry. The default shared PostgreSQL server adds about
+$25 a month and stays on. Show these shared costs once before provisioning.
 
 | Component | Spec configuration | Azure resources | Idle fixed cost / notes |
 | --- | --- | --- | --- |
@@ -17,7 +16,7 @@ Basic Container Registry + ~$24/mo default shared PostgreSQL Flexible Server
 | **Web (always-on)** | `alwaysOn: true` | Container App (`min_replicas: 1`) | Keeps 1 replica billed continuously. |
 | **Worker (recommended)** | `workloadKind: "worker"`, `mode: "on-demand"` | Private internal Container App (`external_enabled: false`, 0–1 replicas, `concurrent_requests: "1"`) + 5-min Container Apps Job fallback (`*/5 * * * *`, pinned Node 24 image, zero secrets) | `$0` fixed compute at zero replicas. ~1–5s internal HTTP doorbell wake (`http://<worker>/_hypervibe/drain` inside VNet; no auth SDK needed), up to 5 min fallback. |
 | **Worker (legacy SQL poll)** | `onDemand.pendingWorkQuery` | Container App (0–1 replicas) + KEDA PostgreSQL scaler (`HV_WAKER_URL`) polling every 1 min | `$0` at zero replicas; ~3¢/hr active at 0.25 vCPU; up to ~1 min wake. |
-| **Worker (continuous)** | `mode: "continuous"` (or omitted `mode` without `onDemand`) | Container App (`min_replicas: 1`, `max_replicas: 1`) | 1 replica billed continuously after monthly free grant. Instant wake; surface baseline first. |
+| **Worker (continuous)** | `mode: "continuous"` (or omitted `mode` without `onDemand`) | Container App | Allow roughly $5–$20/month per default replica from idle to active, before free grants. Show the plan’s range for all replicas before choosing continuous operation. |
 | **Scheduled job** | `workloadKind: "cron"` | Container Apps Job (**UTC schedules only**) | `$0` while idle; billed while each execution runs. |
 
 ## Databases (PostgreSQL Flexible Server)
@@ -28,12 +27,12 @@ Basic Container Registry + ~$24/mo default shared PostgreSQL Flexible Server
   and save it in `database.version`.
 - **Shared app server (`database.placement: "app"` — default):**
   Environments share one private Flexible Server per project (`B_Standard_B1ms`,
-  32 GiB auto-growing storage, ~$24/mo, does **not** auto-pause), with separate
+  32 GiB auto-growing storage, ~$25/mo, does **not** auto-pause), with separate
   databases and logins per environment and no per-environment connection cap.
   Adjust shared SKU/storage once in `databaseServers.azure`.
 - **Dedicated server (`database.placement: "dedicated"`):**
   Available when production requires an isolated server for compliance, load,
-  or independent upgrades (adds another ~$24+/mo server baseline).
+  or independent upgrades (adds another ~$25/mo at the default size).
 - **Private access & backups:** Managed servers default to private-only network
   access (direct external SQL inspection is refused unless an existing public
   endpoint is reachable). Automated backups default to 7-day retention;

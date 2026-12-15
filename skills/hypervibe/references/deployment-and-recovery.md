@@ -410,14 +410,28 @@ account.
 
 ## Monitor an environment with native cloud alarms
 
-When the user wants cloud monitoring alerts, set `alarms: true` on the selected
-Cloud Run, AWS ECS or Azure Container Apps environment through `hv_spec`.
+Include native monitoring in the regular setup of Cloud Run, AWS ECS and
+Azure Container Apps. Respect explicit opt-outs. On Google Cloud, offer
+incident email without waiting for the owner to ask. Name the app and
+environments, suggest a team inbox and explain that the address can appear
+in Git. Ask once for the selected environments, with dashboard only as
+an alternative for existing alarms. A missing answer must never block launch
+or select an address. If the owner declines, set only `alarmEmail: false`
+and preserve the current monitoring and cost settings.
+
+With permission, use `hv_spec` to set `alarms: true` and `alarmEmail` to the
+chosen address per Google Cloud environment. Set `alarmEmail: false` for
+dashboard only. Show who will receive incident opening and closing messages.
+Email-enabled web alerts require three or more 5xx responses per service
+in five minutes. Charts include individual failures. Job, worker and data
+alerts retain their thresholds. Never infer delivery from a quiet alarm.
 Use `hv_launch stopAfter="infrastructure"` (or `hv_plan` / `hv_apply`) to
 review and apply native dashboards and alert policies. Plan again after a
 Google Cloud infrastructure change to review monitoring for its applied targets.
 `hv_status` reads alarm state on demand with no scheduled GitHub Actions cron.
 Show the plan’s coverage gaps and any cloud monitoring charges when reviewing
-costs. To retire alarms, set `alarms: false` and apply the reviewed removal.
+costs. To retire alarms, clear any incident recipient, set `alarms: false`
+and apply the reviewed removal.
 
 ## Diagnose, inspect, and adopt
 

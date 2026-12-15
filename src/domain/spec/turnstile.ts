@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { recaptchaHostname, type RecaptchaSpec } from './recaptcha.js';
+import { recaptchaHostname, type RecaptchaSlots } from './recaptcha.js';
 import type { EnvironmentSpec } from './spec.schema.js';
 
 const slot = z.string().regex(/^[A-Z_][A-Z0-9_]*$/, 'Select a declared runtime secret name.');
@@ -24,14 +24,15 @@ export const turnstileSpecSchema = z.object({
 });
 export type TurnstileSpec = z.infer<typeof turnstileSpecSchema>;
 
-/** A provider that issues a public site key together with a server-side secret. */
+/** A provider of a website key and, when required, a server-side secret. */
 export type IssuedPairSource = 'recaptcha' | 'turnstile';
 export const issuedPairLabel: Record<IssuedPairSource, string> = { recaptcha: 'Google reCAPTCHA', turnstile: 'Cloudflare Turnstile' };
-export type IssuedPairSlots = Pick<RecaptchaSpec, 'siteKeySlot' | 'legacySecretSlot'>;
-
-/** The two runtime slots an environment declares for one issuer. The second always holds the server-side secret. */
-export function issuedPairSlots(env: EnvironmentSpec | undefined, source: IssuedPairSource): IssuedPairSlots | undefined {
-  if (source === 'recaptcha') return env?.recaptcha && { siteKeySlot: env.recaptcha.siteKeySlot, legacySecretSlot: env.recaptcha.legacySecretSlot };
+export function issuedPairSlots(env: EnvironmentSpec | undefined, source: IssuedPairSource): RecaptchaSlots | undefined {
+  if (source === 'recaptcha') {
+    if (!env?.recaptcha) return;
+    const { siteKeySlot, legacySecretSlot } = env.recaptcha;
+    return legacySecretSlot ? { siteKeySlot, legacySecretSlot } : { siteKeySlot };
+  }
   return env?.turnstile && { siteKeySlot: env.turnstile.siteKeySlot, legacySecretSlot: env.turnstile.secretKeySlot };
 }
 

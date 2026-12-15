@@ -26,19 +26,28 @@ function spec(project: string, environments: string[]) {
 describe('the private file of an environment that left the spec', () => {
   it('is deleted when it holds only empty slots', () => {
     const dir = repo();
-    writeFileSync(path.join(dir, '.env.staging'), '# a slot\nAPI_KEY=\n# OTHER=value\n');
+    writeFileSync(path.join(dir, '.env.staging'), '# Hypervibe: Required delegated secret for web\nAPI_KEY=\n# OTHER=\n');
     expect(removeRepoEnvironmentLocalEnv(dir, 'staging')).toEqual({ path: path.join(dir, '.env.staging'), removed: true });
     expect(existsSync(path.join(dir, '.env.staging'))).toBe(false);
   });
 
-  it('is left, with its keys named, when it still holds values, unless the environment was destroyed', () => {
+  it('is left, with its keys named, when it still holds values, even on repeated cleanup', () => {
     const dir = repo();
     const file = path.join(dir, '.env.staging');
     writeFileSync(file, 'API_KEY=kept-value\nEMPTY=\n');
     expect(removeRepoEnvironmentLocalEnv(dir, 'staging')).toEqual({ path: file, removed: false, keptValues: ['API_KEY'] });
     expect(readFileSync(file, 'utf8')).toContain('kept-value');
-    expect(removeRepoEnvironmentLocalEnv(dir, 'staging', { evenWithValues: true })).toEqual({ path: file, removed: true });
-    expect(existsSync(file)).toBe(false);
+    expect(removeRepoEnvironmentLocalEnv(dir, 'staging')).toEqual({ path: file, removed: false, keptValues: ['API_KEY'] });
+    expect(readFileSync(file, 'utf8')).toBe('API_KEY=kept-value\nEMPTY=\n');
+  });
+
+  it.each(['# OTHER=value\n', 'local.setting=value\n', '# local.setting=value\n', '# archived-token=still-needed\n',
+    '# owner note\n'])('preserves settings outside active slots (%s)', content => {
+    const dir = repo();
+    const file = path.join(dir, '.env.staging');
+    writeFileSync(file, content);
+    expect(removeRepoEnvironmentLocalEnv(dir, 'staging')).toMatchObject({ path: file, removed: false });
+    expect(readFileSync(file, 'utf8')).toBe(content);
   });
 
   it('never looks outside the repository and reports nothing when there is no file', () => {

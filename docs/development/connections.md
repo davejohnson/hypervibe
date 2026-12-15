@@ -88,6 +88,8 @@ Redacting a failed provider observation must preserve a closed, locally classifi
 
 Generated dotenv placeholders must be commented, idempotent, value-free, and receipt-bearing: never overwrite an existing value, never write before proving each exact private env path is untracked and repository-ignored, never make an ignored template trackable until every assignment is proven empty, reject symlinks and special files, remove group/world access without adding owner permissions, treat blanks as missing, and never copy provider credentials into runtime or environment-specific deploy files. A plan reads existing private, Git-ignored default files and combines eligible base and environment-specific values in memory. After editing an input file, run `hv_plan` and review the new plan before applying. Setup writes protect those files. If an existing default file allows group or other access, explain how to restrict it before loading it. Explicitly selected arbitrary files remain owner-controlled. Refresh Hypervibe-owned guidance when its source contract changes, while leaving owner comments and values intact. Write these fill-in slots only for environments that read their values from local files (Railway). Google Cloud, AWS and Azure environments collect outside keys on the local page and keep them in the cloud's secret store, so they get no slots and no empty `.env.<environment>` file; a value already saved in such a file stays and is still offered on the page. When a key leaves the setup, remove its empty slot and the Hypervibe comment above it from the private files and the template; a line that holds a value, a slot under the owner's own comment and a connection key's slot stay. Keys for Hypervibe's own connections that a local page takes (the SendGrid management key, the Railway token, the GitHub package key and the Cloudflare API token) get no slot: `hv_connections action="connect"` opens the page, checks the key with the provider and stores it encrypted, so it never sits in the app's files. A slot is still written for such a key only when the same connection also needs a value the page cannot take (a Cloudflare account ID or registrar token), because one file reference then reads them together. When Hypervibe next prepares `.env`, remove the empty slot an earlier version wrote for these keys, under either Hypervibe comment form; never touch a line that holds a value or sits under the owner's own comment. A key already kept in a private file keeps working through its `credentialsRef`. Test the composed scaffold-then-load path so a generated empty slot cannot mask a selected base value.
 
+When an environment leaves the spec, including after cloud teardown, remove its private file only if it is empty or contains only empty slots and their generated guidance. Keep local values, owner notes and unfamiliar lines. Tell the owner which file needs attention if it was kept or cleanup could not be verified. Never include comment contents or values in that report.
+
 ## DG-094
 
 Provider-declared local credential inputs must have one opinionated env slot per credential role, and every such slot must be classified as control-plane-only by the deploy-env boundary. Keep compatibility aliases out of generated placeholder lists. A role Hypervibe takes on its local page keeps its declared name, so a value already in a file stays control-plane-only, but gets no generated slot (DG-093).
@@ -187,22 +189,41 @@ switch environments, mutate services or rotate credentials; the operator perform
 those actions explicitly and then renews the verified Hypervibe connection.
 
 
-## Google accounts in separate sessions
+## Personal cloud accounts
 
-Two trusted operators or agents on the same computer can select separate
-[Google logins per process](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer).
-An explicit `GOOGLE_APPLICATION_CREDENTIALS` file (including the Google library's
-lowercase spelling) selects the local credential source. If that file cannot
-supply a token, stop and ask for renewal in that session. Opening a browser
-could select a different principal. Keep the ordinary browser flow available
-when there is no explicit file. Keep both spellings and `CLOUDSDK_CONFIG` out
-of app environment imports. A setup retry after authentication always starts
-with a fresh preview. Never include confirmation in the suggested retry.
+Use [project sign-in](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
+to choose an operator for Google Cloud, AWS or Azure. Store only the encrypted
+provider identity for that project on this computer. Keep it out of the
+spec, repository bindings, plans and CI. Two teammates can choose different
+logins for the same infrastructure. This is account selection for trusted
+users, not isolation between processes that can read each other's files.
 
-This selection grants no authority over a project. Continue to verify the
-actual target, connection and access on every operation. It neither overrides
-stored deployment credentials nor isolates agents that can read each other's
-files.
+Only an explicit login action can replace a choice. A cancelled sign-in or
+a late callback from a superseded choice must leave the newer choice alone.
+Separate pending pages and live sessions by project. Keep tokens in memory
+and verify the returning identity before using it or presenting a setup
+review. The command may open a browser when it needs personal access.
+Reading the account list, decorating a result or checking a transfer must
+never open one. Sign-in grants no permission, creates no deployment key and
+cannot replay an approval. Start a fresh preview after changing accounts.
+
+A project choice takes precedence for personal access. Existing saved
+deployment connections, including explicitly configured SDK credential
+chains, keep their own sources. Keep checking the target, ownership and
+authority using the actual deployment identity. Without a choice, existing
+credentials still work. If an explicit Google user file expires, only renew
+in the browser when the file names the account and Google verifies that
+email. Otherwise offer explicit login. Never replace the file or fall back
+to a different account. Keep both spellings of `GOOGLE_APPLICATION_CREDENTIALS`
+and `CLOUDSDK_CONFIG` out of app environment imports.
+
+Google browser login uses the desktop registration when available. On a
+build without one, project sign-in can use an already installed Google Cloud
+CLI for [browser authentication](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login)
+in a fresh private [configuration directory](https://docs.cloud.google.com/sdk/docs/configurations).
+Delete the temporary credentials on completion or failure. Never change
+the user's Google defaults, use the CLI for cloud operations or return
+its output to the agent.
 
 ## Release configuration for Google browser sign-in
 

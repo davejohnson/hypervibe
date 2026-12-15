@@ -147,6 +147,12 @@ defines SCORE integration, domain enforcement and subdomain inheritance.
 is an independent private read for legacy third-party integrations. It does not
 issue a new key.
 
+For [native assessments](https://docs.cloud.google.com/recaptcha/docs/create-assessment-website),
+Google documents the [Enterprise Agent role](https://docs.cloud.google.com/recaptcha/docs/access-control)
+for creating and annotating assessments. The separate Cloud Run access review
+targets the saved app identity in the key's project. It leaves API enablement
+with the existing key setup and makes no assessment request.
+
 Required CI exercises the pinned provider against a local Google API fixture
 and the shared command workflow with synthetic credentials. It proves the
 review and state transitions against those contracts. It does not establish

@@ -308,8 +308,8 @@ export const planRunDocumentSchema = z.object({
   const recaptchaRuntime = document.overrides?.recaptchaRuntimePairEncrypted;
   const markedPair = document.actions.filter(action => action.metadata?.privatePairSource === 'recaptcha');
   if ((recaptchaRuntime || markedPair.length) && (document.scope !== 'secrets' || !recaptchaRuntime || document.overrides?.delegatedSecretVarsEncrypted
-    || markedPair.length !== 2 || document.actions.length !== 2)) {
-    ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires its two reviewed Railway secret actions and an encrypted pair.' });
+    || ![1, 2].includes(markedPair.length) || document.actions.length !== markedPair.length)) {
+    ctx.addIssue({ code: 'custom', message: 'Private reCAPTCHA installation requires exactly the reviewed Railway settings and encrypted values.' });
   }
 
   if (document.scope === 'pause-autodeploy' || document.actions.some(action => action.metadata?.operation === PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION)) {
@@ -348,7 +348,7 @@ export const planRunDocumentSchema = z.object({
       || action.data.resource.name !== document.environmentName || !Array.isArray(document.reviewConfirmActions)
       || (action.data.type === 'noop' ? document.reviewConfirmActions.length !== 0 :
         document.reviewConfirmActions.length !== 1 || document.reviewConfirmActions[0] !== action.data.id)
-      || (document.scope === 'recaptcha-install') !== ['prepare', 'install'].includes(action.data.metadata.decision)) {
+      || (document.scope === 'recaptcha-install') !== ['prepare', 'install', 'matched'].includes(action.data.metadata.decision)) {
       ctx.addIssue({ code: 'custom', message: 'A reCAPTCHA plan requires one exact environment operation and its private review.' });
     }
     return;

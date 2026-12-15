@@ -58,3 +58,22 @@ describe('Google browser sign-in', () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 });
+
+it('cannot save a Google login when the person cancelled during the token exchange', async () => {
+  let url = '';
+  let release!: (value: Response) => void;
+  const exchange = new Promise<Response>(resolve => { release = resolve; });
+  const accept = vi.fn();
+  const fetchImpl = vi.fn(() => exchange);
+  const signIn = signInWithGoogle({ client: { clientId: 'test' }, openBrowser: value => { url = value; }, fetchImpl, accept });
+  const cancelled = expect(signIn).rejects.toThrow(/cancelled/);
+  await vi.waitFor(() => expect(url).not.toBe(''));
+  const callback = fetch(callbackFrom(url));
+  await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+  expect((await fetch(callbackFrom(url))).status).toBe(409);
+  expect(fetchImpl).toHaveBeenCalledOnce();
+  await fetch(callbackFrom(url, { code: null, error: 'access_denied' }));
+  release(Response.json({ access_token: 'late' }));
+  await Promise.all([cancelled, callback]);
+  expect(accept).not.toHaveBeenCalled();
+});

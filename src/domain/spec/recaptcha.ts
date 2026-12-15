@@ -19,7 +19,7 @@ export const recaptchaSpecSchema = z.object({
   allowedDomains: z.array(recaptchaHostname).min(1).max(250)
     .refine(domains => new Set(domains).size === domains.length, 'Declare each allowed domain once.'),
   siteKeySlot: slot,
-  legacySecretSlot: slot,
+  legacySecretSlot: slot.optional(),
 }).strict().superRefine((value, ctx) => {
   const parent = value.existingKey?.split('/')[1];
   if (parent && !/^[0-9]+$/.test(parent) && parent !== value.googleProjectId) {
@@ -30,6 +30,17 @@ export const recaptchaSpecSchema = z.object({
   }
 });
 export type RecaptchaSpec = z.infer<typeof recaptchaSpecSchema>;
+export type RecaptchaSlots = Pick<RecaptchaSpec, 'siteKeySlot' | 'legacySecretSlot'>;
+export type RecaptchaValues = { siteKey: string; legacySecret?: string };
+
+/** Limit installation to the settings declared by the app. */
+export function recaptchaRuntimeValues({ siteKeySlot, legacySecretSlot }: RecaptchaSlots,
+  { siteKey, legacySecret }: RecaptchaValues): Record<string, string> | undefined {
+  if (!siteKey?.trim()) return;
+  if (legacySecretSlot === undefined) return legacySecret === undefined ? { [siteKeySlot]: siteKey } : undefined;
+  if (!legacySecret?.trim() || siteKey === legacySecret || siteKeySlot === legacySecretSlot) return;
+  return { [siteKeySlot]: siteKey, [legacySecretSlot]: legacySecret };
+}
 
 /** Names issued by infrastructure that must never receive values from a website key. */
 export function recaptchaReservedNames(env: EnvironmentSpec): Set<string> {
@@ -66,5 +77,5 @@ export function recaptchaApiSetupGuidance(project: string, target: { scope: stri
 
 export function recaptchaInputGuidance(selected: RecaptchaSpec | undefined, missing: readonly string[], environment: string): string | undefined {
   if (!selected || !missing.some(key => key === selected.siteKeySlot || key === selected.legacySecretSlot)) return;
-  return `Google issues the declared reCAPTCHA values for ${environment}. Use hv_plan scope="recaptcha" to verify its website key, then hv_plan scope="recaptcha-install" to review private delivery. Resume the original plan after installation.`;
+  return `Google provides the reCAPTCHA ${selected.legacySecretSlot ? 'website key and legacy secret' : 'website key'} for ${environment}. Use hv_plan scope="recaptcha" to verify its website key, then hv_plan scope="recaptcha-install" to review installation. Resume the original plan after installation.`;
 }

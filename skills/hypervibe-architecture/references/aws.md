@@ -7,14 +7,15 @@ Use this sheet when designing or evolving an app on AWS
 
 AWS has a higher fixed baseline for public web services (ECS Express keeps at
 least one running task plus a shared load balancer), while shared Aurora
-Serverless v2 and `mode: "on-demand"` workers both scale to `$0` idle compute.
+Serverless v2 can pause. Check the plan for recurring worker launches even
+when the app receives no traffic.
 
 | Component | Spec configuration | AWS resources | Idle fixed cost / notes |
 | --- | --- | --- | --- |
 | **Web** | `workloadKind: "web"` | ECS Express Mode service + shared ALB | Always keeps ≥ 1 task running (~$15/mo per web service + ~$25/mo shared load balancer). Avoid splitting web into multiple services unless justified. |
 | **Worker (recommended)** | `workloadKind: "worker"`, `mode: "on-demand"` | Self-draining Fargate task definition (no always-on ECS service) + Step Functions Express wake doorbell (`WORKER_WAKE_URL` = state machine ARN) + 5-min EventBridge Scheduler fallback + `jobs_finished` trigger when crons exist | `$0` fixed compute while idle when gated by auto-pausing Aurora + public web traffic; otherwise ~$3/mo per worker for unconditional 5-minute fallback launches (~8,760 starts × 1-minute Fargate minimum = ~146 task-hours/mo). ~1–2¢/hr active; ~10–30s cold start on doorbell wake. |
 | **Worker (legacy SQL poll)** | `onDemand.pendingWorkQuery` | ECS Fargate service scaled 0↔1 + Step Functions Express + Aurora Data API + EventBridge Scheduler (`nextWorkAtQuery` required with DB) | `$0` fixed compute while idle; ~1–2¢/hr active; up to ~1 min wake. |
-| **Worker (continuous)** | `mode: "continuous"` (or omitted `mode` without `onDemand`) | Always-on ECS Fargate service (`desired_count: 1`) | ~$13/mo per env (0.25 vCPU, 0.5 GB + public IPv4). Instant wake; surface baseline first. |
+| **Worker (continuous)** | `mode: "continuous"` (or omitted `mode` without `onDemand`) | ECS Fargate service | Allow roughly $15/month per small task including its public address. Show the plan’s total for all tasks before choosing continuous operation. |
 | **Scheduled job** | `workloadKind: "cron"` | ECS Fargate task definition + EventBridge Scheduler | `$0` while idle; billed while each scheduled run executes. |
 
 ## Databases (Aurora Serverless v2 PostgreSQL)

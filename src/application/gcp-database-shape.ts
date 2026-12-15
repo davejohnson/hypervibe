@@ -6,8 +6,7 @@ import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
  * declarations retain the original interpretation of their omitted fields.
  * Existing native backup policy and PITR are preserved by the engine lifecycle.
  *
- * Prices are Cloud SQL Enterprise list prices for the instance alone in a US
- * region, rounded up; storage and backups are billed on top by the gigabyte.
+ * Monthly ballparks cover US compute. Storage and backups cost extra.
  */
 export interface GcpDatabaseShape {
   tier: string;
@@ -28,20 +27,22 @@ const SIZES = {
   large: { tier: 'db-custom-4-15360', label: '4 vCPU, 15 GB', monthlyUsd: 200 },
 } as const;
 
-/** The cheapest instance Google offers, with the same list price the plan quotes for it elsewhere. */
+/** Shared servers and dedicated micro instances use the same compute estimate. */
 export function gcpSmallestDatabaseSize(): { tier: string; label: string; monthlyUsd: number } {
   return SIZES.micro;
 }
 
 export function gcpDatabaseShape(database: NonNullable<EnvironmentSpec['database']>): GcpDatabaseShape {
   const size = SIZES[database.size ?? newCloudSqlSettings.size];
+  const regional = database.resilience?.availability === 'regional';
+  const monthlyUsd = size.monthlyUsd * (regional ? 2 : 1);
   const deletionProtection = database.deletionProtection ?? newCloudSqlSettings.deletionProtection;
   const retainedBackups = 14;
   const transactionLogDays = 7;
   return {
-    tier: size.tier, monthlyUsd: size.monthlyUsd, deletionProtection, retainedBackups, transactionLogDays,
+    tier: size.tier, monthlyUsd, deletionProtection, retainedBackups, transactionLogDays,
     preserveTier: database.size === undefined, preserveProtection: database.deletionProtection === undefined,
-    summary: `Database: ${size.label}, about US$${size.monthlyUsd} a month plus storage. `
+    summary: `Database: ${size.label}, about US$${monthlyUsd} a month${regional ? ' for the primary and standby' : ''} plus storage. `
       + (database.automatedBackups
         ? `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery. Automated backups stay enabled. Existing backup retention, location and point-in-time recovery settings are preserved. `
         : `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery; existing backup and recovery settings are preserved. `)

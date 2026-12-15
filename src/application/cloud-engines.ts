@@ -206,8 +206,7 @@ const aws: CloudEngine = {
     return (await import('./aws-spend.js')).applyAwsSpend(ctx, params, review);
   },
   observeDomain: async (ctx, params, domain) => (await import('./aws-engine-domain.js')).observeAwsEngineDomain(ctx, params, domain),
-  planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
-    ?? (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
+  planTeardown: async (ctx, params) => (await import('./infrastructure-engine-aws.js')).planAwsTeardown(ctx, params),
   removeProject: async ({ project, cloudProjectId, previewId, confirm }) => ({ ...await (await import('./aws-setup-removal.js')).runAwsSetupRemoval({ project, awsAccountId: cloudProjectId, previewId, confirm }) }),
   projectRemoval: {
     idInput: 'awsAccountId', failure: 'Hypervibe\'s setup was not removed from the AWS account.',
@@ -236,8 +235,7 @@ const azure: CloudEngine = {
   projectManagement: async (...args) => (await import('./azure-project-management.js')).prepareAzureProjectState(...args),
   plan: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureInfrastructureEngine(ctx, params),
   observeDomain: async (ctx, params, domain) => (await import('./infrastructure-engine-azure.js')).observeAzureEngineDomain(ctx, params, domain),
-  planTeardown: async (ctx, params) => (await (await import('./cloud-domain.js')).planCloudDomainRemoval(ctx, params, true))
-    ?? (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
+  planTeardown: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).planAzureTeardown(ctx, params),
   apply: async (ctx, params) => (await import('./infrastructure-engine-azure.js')).applyAzureInfrastructureEngine(ctx, params),
   release: async (ctx, params) => (await import('./infrastructure-engine-azure-release.js')).releaseAzureEngineServices(ctx, params),
   secretStore: async (ctx, project, spec, environmentName) => (await import('./infrastructure-engine-azure.js')).azureSecretStore(ctx, project, spec, environmentName),

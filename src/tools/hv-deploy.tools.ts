@@ -1,6 +1,7 @@
 import { commandEnvironment, infrastructurePlanCall } from '../application/command-environment.js';
 import { isEngineManaged, releaseEngineServices } from '../application/infrastructure-engine.js';
 import type { CommandRegistrar } from '../application/commands.js';
+import { progressCall } from '../application/run-progress.js';
 import { z } from 'zod';
 import { localRepositoryFor } from '../application/local-repository.js';
 import { releaseNativeServices } from '../application/native-commit-release.js';
@@ -306,9 +307,10 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
       if (!outcome.result.success && !outcome.result.applyRunId) {
         const conflict = outcome.result.conflict;
         return commandError('VALIDATION', outcome.result.error ?? 'Deploy apply was rejected.', {
-          ...(conflict ? { details: { applyConflict: conflict } } : {}),
+          ...(conflict ? { details: { applyConflict: conflict,
+            ...(conflict.kind !== 'already_applied' && { suggestedCall: progressCall(conflict.runId) }) } } : {}),
           hint: conflict && conflict.kind !== 'already_applied'
-            ? `Inspect apply run "${conflict.runId}" with hv_runs action="get". Do not start another deploy until that run is no longer running.`
+            ? `Follow the existing run with hv_runs action="progress" runId="${conflict.runId}". Do not start another deploy.`
             : 'Create and inspect a fresh plan before retrying the deployment.',
           next: conflict && conflict.kind !== 'already_applied' ? ['hv_runs'] : ['hv_plan'],
         });
