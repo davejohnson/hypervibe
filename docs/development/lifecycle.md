@@ -301,9 +301,11 @@ partition per app environment. The exact Google project, immutable key ID and
 ownership label bind changes independently of hosting. A name match blocks
 creation and never authorizes adoption. Import an explicitly selected key in
 place before reviewing ownership and allowed-domain changes. Disallow destroy
-and replacement. Private legacy-secret retrieval and installation into the two
-declared runtime slots have separate approvals. Verify actual Google settings
-and both runtime values before reporting convergence. See the
+and replacement. Native assessments use only the website key. Review the
+destination change directly and leave existing server secrets untouched.
+Declaring a legacy secret keeps separate approvals for private retrieval and
+installation. Verify Google settings and all declared runtime values before
+reporting convergence. See the
 [customer workflow](../../skills/hypervibe/references/onboarding-and-connections.md#google-recaptcha-for-a-website).
 
 Cloudflare Turnstile widgets follow the same shape: a separate encrypted local

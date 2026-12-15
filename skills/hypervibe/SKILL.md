@@ -158,10 +158,10 @@ the only deployed service or the unique web service. If several remain,
 ask the user which listed service to check and wait for their answer.
 Name the selected service and environment in every update, result or error.
 
-For a declared website reCAPTCHA key, use the private Google issuer flow.
-Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
-with `hv_plan scope="recaptcha-install"`. The approved private read returns the
-destination plan for separate approval. See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
+For Google reCAPTCHA assessments declare just `siteKeySlot`. Verify the key
+with `hv_plan scope="recaptcha"`, then review `hv_plan scope="recaptcha-install"`.
+Only apps that declare `legacySecretSlot` need a separate private read approval.
+See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
 
 For a declared Cloudflare Turnstile widget, use `hv_plan scope="turnstile"`,
 then `hv_plan scope="turnstile-install"` the same way. Never report bot

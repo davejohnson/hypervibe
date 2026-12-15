@@ -253,15 +253,14 @@ Google project. Usage may cost money. Continue only with the saved browser
 approval. This grants access alone. Keep the site key and any secret needed
 by the current release until the app has switched and passed a real form check.
 
-Use this flow when the app needs a website SCORE key and the legacy secret for
-an existing third-party integration. Google owns the key even if another cloud
+Use this flow for website SCORE keys. Google owns the key even if another cloud
 hosts the app. Keep its control-plane identity out of runtime. Ask which Google
 project and environment should own the key if the repository does not identify
 them. An existing verified Cloud Run connection for this repository and the
 same Google project can also supply access.
 
-1. In `hv_spec`, declare both runtime slots under project `secrets` with
-   `ownership: "delegated"`, their principal and the selected environment.
+1. For native assessments, declare just the website key under project `secrets`
+   with `ownership: "delegated"`, its principal and the selected environment.
    Choose names dedicated to reCAPTCHA. Database, cache and Azure worker login
    names stay reserved even after the corresponding resource leaves the spec.
    Set that environment’s `recaptcha` declaration, for example:
@@ -270,10 +269,19 @@ same Google project can also supply access.
    {
      "googleProjectId": "my-app-staging",
      "allowedDomains": ["staging.example.com"],
-     "siteKeySlot": "RECAPTCHA_SITE_KEY",
-     "legacySecretSlot": "RECAPTCHA_SECRET_KEY"
+     "siteKeySlot": "RECAPTCHA_SITE_KEY"
    }
    ```
+
+   If the app still uses legacy verification, also declare its delegated
+   server secret and set `legacySecretSlot` to that setting’s name. Existing
+   declarations with both settings keep the same behavior. When moving to
+   native assessments, first check current and rollback releases for uses
+   of the old secret. In an `hv_spec` patch, set `legacySecretSlot` to
+   `null` to remove it. Omitting it from a patch preserves it. Remove the
+   old secret requirement only for environments that no longer need it.
+   Review any proposed secret retirement in the infrastructure plan
+   separately. Website key installation leaves existing secrets untouched.
 
    If the app already uses a Google key, include its exact public resource name
    as `existingKey` in the form `projects/PROJECT_ID/keys/SITE_KEY`. The numeric
@@ -296,10 +304,12 @@ same Google project can also supply access.
    Google project and action. Apply only after approval. Adoption first records
    the existing key in private state. Plan again to review its ownership label
    and domain changes. Continue until the plan verifies the key with no changes.
-4. Run `hv_plan scope="recaptcha-install"`. Approval permits the private read
-   of this exact key and its legacy secret to prepare installation. The apply
-   receipt either confirms matching values or identifies a destination plan.
-   Review that plan and approve its slot changes separately with `hv_apply`.
+4. Run `hv_plan scope="recaptcha-install"`. For native assessments, review
+   only the website key. A matching key needs no change. Railway can still
+   ask you to accept a matching key for its declared owner. When
+   `legacySecretSlot` is declared, approve the private read separately. Its
+   receipt confirms matching values or identifies the installation plan.
+   Use `hv_apply` only for approved changes to the selected destination.
    Activate the values through the app’s normal release workflow.
 5. The private installation path uses environment-wide delegated runtime
    slots. Railway requires an existing managed-CI environment. Google Cloud,
@@ -317,7 +327,7 @@ in the browser, then verify the reCAPTCHA connection again.
 Its connected identity needs project read, key read, and permission for each
 requested operation: key listing/creation for a new key, update for domain and
 owner-label changes, and `recaptchaenterprise.keys.retrievelegacysecretkey` for
-private installation. This workflow does not grant IAM roles or enable billing.
+legacy secret retrieval only. This workflow does not grant IAM roles or enable billing.
 Google can charge for assessment usage. [Google website keys](https://docs.cloud.google.com/recaptcha/docs/create-key-website)
 and [legacy secret retrieval](https://docs.cloud.google.com/recaptcha/docs/reference/rest/v1/projects.keys/retrieveLegacySecretKey).
 
