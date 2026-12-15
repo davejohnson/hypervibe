@@ -118,6 +118,13 @@ lands after preview, update the checkout and preview production again.
    review. When a prerequisite stage succeeds and the requested work includes
    the next stage, prepare its plan yourself and present any changes that need
    approval. Preparing the preview does not authorize applying it.
+   To follow a local operation, use `hv_runs action="progress"` with its
+   `runId`. If missing, find the latest apply with `planId` or list runs for
+   the project and environment. Match the attempt to the original command.
+   Use the returned `suggestedCall` to wait for changes while the operation runs.
+   Report new information only. Never restart a quiet operation or read
+   internal files for progress. A local run can be one part of a larger
+   operation. Check the original result before reporting completion.
 4. Verify with the appropriate Hypervibe status, health, logs, or CI commands.
    Report what the evidence establishes and what remains pending or unchecked.
    A successful request is not proof of a healthy deployment or a tested restore.

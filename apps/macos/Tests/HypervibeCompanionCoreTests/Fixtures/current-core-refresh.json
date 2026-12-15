@@ -129,7 +129,7 @@
         }
       ]
     },
-    "hint": "Latest run is succeeded (deploy). Use hv_runs action=\"get\" runId=\"00000000-0000-4000-8000-000000000002\" for plan and receipts."
+    "hint": "Latest run 00000000-0000-4000-8000-000000000002 is succeeded (deploy). Use hv_runs action=\"progress\" with the intended runId to follow it, or \"get\" for full details."
   },
   "connections": {
     "ok": true,

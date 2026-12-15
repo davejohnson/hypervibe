@@ -28,6 +28,7 @@ import {
 import { planApiPolicy } from '../domain/services/api-policy.js';
 import { collectProjectDeploymentHealth } from '../domain/services/health.service.js';
 import type { CommandRegistrar } from '../application/commands.js';
+import { progressCall } from '../application/run-progress.js';
 import { z } from 'zod';
 import { databaseTeardownVolumeProvider, providerRegistry } from '../domain/registry/provider.registry.js';
 import { canonicalizeLegacyGitHubSpec, deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
@@ -2029,7 +2030,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
 
   commands.register(
     'hv_apply',
-    'Apply a saved current plan. Pass useBrowserApproval=true to require its exact saved browser approval, or provide the confirmed action IDs. Existing scope, expiry and staleness checks still apply.',
+    'Apply a saved current plan. Pass useBrowserApproval=true to require its exact saved browser approval, or provide the confirmed action IDs. Existing scope, expiry and staleness checks still apply. Follow an active apply with hv_runs action="progress" and planId.',
     {
       project: projectField,
       planId: z.string().describe('Plan id returned by hv_plan'),
@@ -2100,9 +2101,9 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if (result.conflict) {
           const inProgress = result.conflict.kind !== 'already_applied';
           return commandError('VALIDATION', result.error ?? 'Apply rejected', {
-            details: { applyConflict: result.conflict },
+            details: { applyConflict: result.conflict, ...(inProgress && { suggestedCall: progressCall(result.conflict.runId) }) },
             hint: inProgress
-              ? `Inspect apply run "${result.conflict.runId}" with hv_runs action="get". Do not start another apply until that run is no longer running.`
+              ? `Follow the existing run with hv_runs action="progress" runId="${result.conflict.runId}". Do not start another apply.`
               : 'This persisted plan has already succeeded. Create a fresh plan from current observed state before applying again.',
             next: inProgress ? ['hv_runs'] : ['hv_plan'],
           });
