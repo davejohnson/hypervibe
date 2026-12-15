@@ -1,3 +1,4 @@
+import { operatorScope } from '../../lib/operator-login.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -164,6 +165,16 @@ async function confirmed(aws: Account) {
 }
 
 describe('removing Hypervibe\'s setup from an AWS account', () => {
+  it('refuses a removal preview after changing the project login', async () => {
+    const cloud = account();
+    const preview = await operatorScope.run(() => ({ project: 'demo', key: 'alice' }), () => run(cloud));
+    expect(preview.success).toBe(true);
+    const confirm = await operatorScope.run(() => ({ project: 'demo', key: 'bob' }), () =>
+      run(cloud, { previewId: preview.previewId, confirm: true }));
+    expect(confirm.status).toBe('blocked');
+    untouched(cloud);
+  });
+
   it('previews exactly what it will delete and changes nothing', async () => {
     const aws = account();
     const preview = await run(aws);

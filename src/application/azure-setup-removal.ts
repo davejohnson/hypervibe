@@ -1,3 +1,4 @@
+import { removalOperator } from '../lib/operator-login.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -184,7 +185,7 @@ export async function runAzureSetupRemoval(
   if (seen.sameNameApplication) leftBehind.push(`An app registration named ${target.appName} (${seen.sameNameApplication}) is not the one Hypervibe's setup saved, so it is left alone.`);
 
   const previewFile = path.join(deps.dataDir ?? getDataDir(), 'azure-setup-removal', `${params.project.id.replace(/[^A-Za-z0-9_-]/g, '_')}.json`);
-  const reviewedPlan = JSON.stringify([tenantId, subscriptionId, resourceGroup, clientId, deployPrincipalId, ...steps.map((step) => step.id)]);
+  const reviewedPlan = JSON.stringify([removalOperator(params.project, 'azure'), tenantId, subscriptionId, resourceGroup, clientId, deployPrincipalId, ...steps.map((step) => step.id)]);
   const willDelete = steps.filter((step) => step !== purgeStep).map((step) => step.text);
   const willPurge = purge ? [purgeStep.text] : [];
   const forget = (): string[] => saved.flatMap((entry) => {

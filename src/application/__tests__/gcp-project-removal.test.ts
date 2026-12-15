@@ -1,3 +1,4 @@
+import { operatorScope } from '../../lib/operator-login.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -78,6 +79,16 @@ function run(cloud: Cloud, input: { previewId?: string; confirm?: boolean } = {}
 const untouched = (cloud: Cloud) => { expect(cloud.calls.filter((call) => call.startsWith('DELETE'))).toEqual([]); expect(connections).toHaveLength(4); };
 
 describe('removing a Google project Hypervibe created', () => {
+  it('refuses a removal preview after changing the project login', async () => {
+    const cloud = google();
+    const preview = await operatorScope.run(() => ({ project: 'demo', key: 'alice' }), () => run(cloud));
+    expect(preview.success).toBe(true);
+    const confirm = await operatorScope.run(() => ({ project: 'demo', key: 'bob' }), () =>
+      run(cloud, { previewId: preview.previewId, confirm: true }));
+    expect(confirm.status).toBe('blocked');
+    untouched(cloud);
+  });
+
   it('previews an empty project without changing anything, then deletes it and forgets its access on confirm', async () => {
     const cloud = google({ lists: { 'storage.googleapis.com': json(200, { items: [{ name: `${GCP}-hv-build-source` }] }) } });
     const preview = await run(cloud);

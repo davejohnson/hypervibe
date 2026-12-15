@@ -1,3 +1,4 @@
+import { removalOperator } from '../lib/operator-login.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -221,14 +222,15 @@ export async function runGcpProjectRemoval(
     return { success: true, mode, gcpProjectId, projectNumber, removedConnections,
       message: `Google project ${gcpProjectId} is scheduled for deletion and its resources are shut down. Google keeps it for 30 days, during which it can be restored in the Google Cloud console. Hypervibe removed its saved access to the project.` };
   };
-  const stale = 'That preview is missing, expired or for a different project. Preview the removal again.';
+  const stale = 'That preview is missing, expired or for a different project or account. Preview the removal again.';
   const reviewed = (authorizesDelete = false): boolean => {
     // Claim this one preview atomically, including across processes. A concurrent preview keeps its own file.
     const claimed = previewFile + '.' + randomUUID();
     try { fs.renameSync(previewFile, claimed); } catch { return false; }
     try {
       const saved = readPreview(claimed);
-      return Boolean(saved && saved.previewId === params.previewId && saved.gcpProjectId === gcpProjectId && saved.projectNumber === projectNumber
+      return Boolean(saved && saved.previewId === params.previewId && saved.operator === removalOperator(params.project, 'cloudrun')
+        && saved.gcpProjectId === gcpProjectId && saved.projectNumber === projectNumber
         && saved.expiresAt >= deps.now() && !(authorizesDelete && saved.finishOnly));
     } finally { fs.rmSync(claimed, { force: true }); }
   };
@@ -306,10 +308,11 @@ export async function runGcpProjectRemoval(
   function savePreview(finishOnly = false): { previewId: string } {
     const previewId = randomUUID();
     fs.mkdirSync(paths.plans, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(previewFile, JSON.stringify({ previewId, gcpProjectId, projectNumber, ...(finishOnly && { finishOnly }), expiresAt: deps.now() + PREVIEW_MINUTES * 60_000 }), { mode: 0o600 });
+    fs.writeFileSync(previewFile, JSON.stringify({ previewId, operator: removalOperator(params.project, 'cloudrun'),
+      gcpProjectId, projectNumber, ...(finishOnly && { finishOnly }), expiresAt: deps.now() + PREVIEW_MINUTES * 60_000 }), { mode: 0o600 });
     return { previewId };
   }
-  function readPreview(file: string): { previewId?: string; gcpProjectId?: string; projectNumber?: string; expiresAt: number; finishOnly?: boolean } | undefined {
+  function readPreview(file: string): { previewId?: string; operator?: string; gcpProjectId?: string; projectNumber?: string; expiresAt: number; finishOnly?: boolean } | undefined {
     try {
       const value = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
       return typeof value.expiresAt === 'number' ? value as never : undefined;

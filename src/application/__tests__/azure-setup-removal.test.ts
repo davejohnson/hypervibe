@@ -1,3 +1,4 @@
+import { operatorScope } from '../../lib/operator-login.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -196,6 +197,16 @@ const ALL_CHANGES = [
 ];
 
 describe('removing Hypervibe\'s Azure setup for a project', () => {
+  it('refuses a removal preview after changing the project login', async () => {
+    const cloud = azure();
+    const preview = await operatorScope.run(() => ({ project: 'demo', key: 'alice' }), () => run(cloud));
+    expect(preview.success).toBe(true);
+    const confirm = await operatorScope.run(() => ({ project: 'demo', key: 'bob' }), () =>
+      run(cloud, { previewId: preview.previewId, confirm: true }));
+    expect(confirm.status).toBe('blocked');
+    untouched(cloud);
+  });
+
   it('previews exactly what it will delete without changing anything, then removes it in dependency order on confirm', async () => {
     const cloud = azure();
     const preview = await run(cloud);
