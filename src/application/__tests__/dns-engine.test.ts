@@ -745,4 +745,61 @@ describe('DNS shared application authority', () => {
     expect(Object.values(result.outcomes)).toEqual(['unknown']);
     expect(f.fresh().platformBindings.dnsEngine).toHaveProperty('attempt');
   });
+  it('reads retired dnsEngine_* slots by exact key so primary dnsEngine does not self-collide on retirement', async () => {
+    const f = fixture('cloudflare');
+    const cname = { key: 'gcp_domain_cname', name, type: 'CNAME' as const, purpose: 'traffic' as const, values: ['ghs.googlehosted.com'], ttl: 300, proxied: false };
+    const first = await f.prepare([cname], 'gcp-domain');
+    const address = engineSegmentOf(first.actions[0])!.addresses[0];
+    const nativeId = `${cfZoneId}/${cfRecordId}`;
+    f.engineState(address, nativeId);
+    f.effects(() => f.observe(['ghs.googlehosted.com'], nativeId, 'CNAME'));
+    expect(Object.values((await f.execute(first)).outcomes)).toEqual(['succeeded']);
+
+    // Attach a retired dnsEngine_test-inbound-email slot on the same environment in the same zone.
+    const retiredRecordId = `${cfZoneId}/${'a'.repeat(32)}`;
+    const primaryBinding = f.fresh().platformBindings.dnsEngine as Record<string, unknown>;
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, {
+      'dnsEngine_test-inbound-email': {
+        ...primaryBinding,
+        domain: 'inbox.example.com',
+        ownedOwners: ['test-inbound-email'],
+        ownerDomains: { 'test-inbound-email': 'inbox.example.com' },
+        recordsEncrypted: f.ctx.secretStore.encryptObject([{
+          owner: 'test-inbound-email',
+          address: 'cloudflare_dns_record.record_retired_mx',
+          intent: {
+            key: 'test-inbound-email:mx.0', name: 'inbox.example.com', type: 'MX', values: ['10 mx.example.net'], ttl: 300,
+            authority: { kind: 'managed', nativeId: retiredRecordId, preserveValues: [] },
+          },
+        }]),
+        ownersEncrypted: f.ctx.secretStore.encryptObject({
+          'test-inbound-email': [{ key: 'test-inbound-email:mx.0', name: 'inbox.example.com', type: 'MX', values: ['10 mx.example.net'], ttl: 300 }],
+        }),
+      },
+    });
+
+    // readDnsOwnedRecords reads each slot once by its exact key instead of aliasing back to dnsEngine.
+    const ownedRecords = readDnsOwnedRecords(f.ctx, f.fresh());
+    expect(ownedRecords).toHaveLength(2);
+    expect(ownedRecords.map(r => `${r.owner}:${r.name}:${r.type}`).sort()).toEqual([
+      `gcp-domain:${name}:CNAME`,
+      'test-inbound-email:inbox.example.com:MX',
+    ]);
+
+    // Retiring the primary gcp-domain record must succeed instead of self-colliding with dnsEngine.
+    f.actionType('destroy');
+    const retired = await f.prepare([], 'gcp-domain', true);
+    expect(retired.blocked).toBeUndefined();
+    expect(retired.actions.some(action => action.type === 'destroy')).toBe(true);
+
+    // Records actually owned by the retired slot remain protected against competing adoption.
+    f.actionType('create');
+    f.observations.set('inbox.example.com|MX', {
+      status: 'present',
+      value: [{ nativeId: retiredRecordId, name: 'inbox.example.com.', type: 'MX', values: ['10 mx.example.net'], ttl: 300 }],
+    });
+    f.spec.dns!.adoptRecords = [{ id: retiredRecordId, name: 'inbox.example.com', type: 'MX', values: ['10 mx.example.net'] }];
+    const colliding = await f.prepare([{ key: 'mx', name: 'inbox.example.com', type: 'MX', values: ['10 mx.example.net'], ttl: 300 }], 'gcp-domain');
+    expect(colliding.blocked?.[0]).toContain('Another Hypervibe environment owns or is recovering this exact DNS record set');
+  });
 });

@@ -177,12 +177,15 @@ export function gcpDomainDnsOwner(environment: Environment, domain: string, prim
   if (!reserved.size && normalized(primary ?? '') === domain) return 'gcp-domain';
   return extra;
 }
-function binding(environment: Environment, owner?: string): DnsBinding | undefined {
-  const value = environment.platformBindings[bindingKey(owner)] as DnsBinding | undefined;
+function bindingByKey(environment: Environment, key: string): DnsBinding | undefined {
+  const value = environment.platformBindings[key] as DnsBinding | undefined;
   if (value === undefined) return undefined;
   if (!value || value.version !== 1 || !value.zone || typeof value.recordsEncrypted !== 'string'
     || typeof value.ownersEncrypted !== 'string' || typeof value.configurationEncrypted !== 'string') throw new Error('The saved DNS ownership record is unreadable; preserve it before continuing.');
   return value;
+}
+function binding(environment: Environment, owner?: string): DnsBinding | undefined {
+  return bindingByKey(environment, bindingKey(owner));
 }
 export function getDnsBindingIdentity(environment: Environment, owner?: string): DnsZoneIdentity | undefined { return binding(environment, owner)?.zone; }
 export function importedTrafficClaim(environment: Environment, hostname: string): string | undefined {
@@ -235,8 +238,8 @@ function owned(ctx: CommandContext, saved: DnsBinding | undefined): ManagedRecor
 }
 /** Safe native identities only. Never returns TXT tokens, credential values or raw engine state. */
 export function readDnsOwnedRecords(ctx: CommandContext, environment: Environment, owner?: string): Array<{ nativeId: string; name: string; type: DnsRecordType; address: string; owner: string; retainedOnly?: true }> {
-  const slots = owner ? [owner] : [undefined, ...Object.keys(environment.platformBindings).filter(key => key.startsWith('dnsEngine_')).map(key => key.slice(10))];
-  return slots.flatMap(slot => owned(ctx, binding(environment, slot))).filter(record => !owner || record.owner === owner).map(record => ({
+  const keys = owner ? [bindingKey(owner)] : Object.keys(environment.platformBindings).filter(key => key === 'dnsEngine' || key.startsWith('dnsEngine_'));
+  return keys.flatMap(key => owned(ctx, bindingByKey(environment, key))).filter(record => !owner || record.owner === owner).map(record => ({
     nativeId: record.intent.authority.kind === 'managed' ? record.intent.authority.nativeId : '',
     name: record.intent.name, type: record.intent.type, address: record.address, owner: record.owner,
     ...(record.intent.values.length === 0 ? { retainedOnly: true as const } : {}),
@@ -346,7 +349,7 @@ function otherOwnership(ctx: CommandContext, environment: Environment, owner: st
   for (const project of ctx.repos.projects.findAll()) for (const candidate of ctx.repos.environments.findByProjectId(project.id)) {
     for (const key of Object.keys(candidate.platformBindings).filter(key => key === 'dnsEngine' || key.startsWith('dnsEngine_'))) {
       if (candidate.id === environment.id && key === bindingKey(owner)) continue;
-      const saved = binding(candidate, key === 'dnsEngine' ? undefined : key.slice(10));
+      const saved = bindingByKey(candidate, key);
       if (!saved || !sameZone(saved.zone, zone)) continue;
       const inventory = owned(ctx, saved);
       const uncertain = saved.attempt ? ctx.secretStore.decryptObject<DnsPayload>(saved.attempt.payloadEncrypted).records : [];
