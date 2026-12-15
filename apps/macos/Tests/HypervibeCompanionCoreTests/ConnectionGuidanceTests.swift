@@ -65,6 +65,33 @@ struct ConnectionGuidanceTests {
     }
 }
 
+struct CurrentCoreProviderPickerTests {
+    @Test
+    func emptyProviderListAllowsRetryAndKeepsSavedConnectionsReadable() async throws {
+        let fixture = try ConnectionGuidanceFixture(initialized: true)
+        defer { fixture.remove() }
+        let client = HypervibeMCPClient(clientVersion: "test")
+        var empty = fixture.project
+        empty.hypervibeArguments?.append(#"{"connections":[],"availableProviders":{}}"#)
+        do {
+            _ = try await client.connectionCatalog(project: empty)
+            Issue.record("A list with no providers or connections would open a blank picker")
+        } catch HypervibeClientError.malformedResponse(let message) {
+            #expect(message.contains("providers"))
+        }
+
+        var saved = fixture.project
+        saved.hypervibeArguments?.append(#"{"connections":[{"provider":"github","scope":"global","status":"verified"}]}"#)
+        let existing = try await client.connectionCatalog(project: saved)
+        #expect(existing.connections.first?.provider == "github")
+        #expect(existing.providers.isEmpty)
+
+        let retry = try await client.connectionCatalog(project: fixture.project)
+        #expect(retry.providers.first?.name == "cloudflare")
+        #expect(retry.connections.isEmpty)
+    }
+}
+
 // The fixture speaks MCP over the actual subprocess/Swift SDK boundary.
 // Its static form fields follow Cloudflare's documented token-template contract; no
 // request-derived provider response or live credential operation is involved.
@@ -98,6 +125,7 @@ private struct ConnectionGuidanceFixture {
             fs.appendFileSync(process.argv[2],JSON.stringify(request.params)+'\n');
             const description={provider:catalog.availableProviders.deployment[0],connectionSetup:{project:'storefront',scope:'example.com',recommendedSetupUrl:process.argv[3],credentialExample:'hv_connections provider=cloudflare scope=example.com credentialsRef=env:CLOUDFLARE_API_TOKEN'}};
             const envelope={ok:true,data:request.params.name==='hv_spec'?{project:{name:'storefront'},revision:1,spec:{environments:{}}}:request.params.arguments?.action==='describe'?description:catalog};
+            if(process.argv[4])envelope.data=JSON.parse(process.argv[4]);
             result={content:[{type:'text',text:JSON.stringify(envelope)}],structuredContent:envelope};
           }else result={};
           process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:request.id,result})+'\n');
