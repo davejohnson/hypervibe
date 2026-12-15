@@ -4,7 +4,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/operator-login.js';
 import { signInToAws } from './aws-sign-in.js';
 import { signInToAzure } from './azure-sign-in.js';
-import { chooseGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
+import { chooseGoogleLogin, currentGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
 import { commandError, commandSuccess } from './results.js';
 
 const preference = z.object({ projectId: z.string(), provider: z.string(), identity: z.string().min(1) });
@@ -21,6 +21,14 @@ function choice(ctx: CommandContext, project: Project, provider: LoginProvider):
   catch { throw recovery; }
   if (account.projectId !== project.id || account.provider !== provider) throw recovery;
   return { project: project.name, key, identity: account.identity };
+}
+
+/** A remembered Google ID does not establish a current session or email. */
+export function projectGoogleLogin(ctx: CommandContext, project: Project | null) {
+  const login = project && choice(ctx, project, 'cloudrun');
+  const session = login && currentGoogleLogin(login);
+  return session ? { status: 'signed_in', account: session.email }
+    : { status: 'not_signed_in', accountSelected: Boolean(login?.identity) };
 }
 
 /** Resolve lazily. A command using saved deployment access needs no personal login. */

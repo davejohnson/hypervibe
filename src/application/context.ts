@@ -13,7 +13,7 @@ import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { AuditRepository } from '../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { privateEngineProjectPath } from '../adapters/engine/opentofu/workspace.js';
-import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
+import { projectStateBindingSchema, stateRepository } from '../domain/spec/project-engine-state.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER } from '../domain/entities/project.entity.js';
@@ -99,10 +99,11 @@ export function createCommandContext(): CommandContext {
         for (const [name, entry] of Object.entries(bindings.document.environments)) {
           if (entry.platformBindings.projectState === undefined) continue;
           const identity = projectStateBindingSchema.parse(entry.platformBindings.projectState);
-          if (identity.repository !== repository) throw new Error('Project state bindings must identify this checkout’s Git remote.');
           const existing = project && repos.environments.findByProjectAndName(project.id, name);
+          const owner = stateRepository(identity, existing?.platformBindings);
+          if (owner !== repository) throw new Error('Project state bindings must identify this checkout’s Git remote.');
           if (seen.has(identity.environment) || project && (identity.project !== project.id ||
-            identity.repository !== parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase()) ||
+            owner !== parseGitHubRepoFromRemote(project.gitRemoteUrl)?.toLowerCase()) ||
             (existing ? existing.id !== identity.environment : repos.environments.findById(identity.environment))) {
             throw new Error('The shared cloud state belongs to a different recorded repository or environment.');
           }

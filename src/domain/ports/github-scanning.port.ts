@@ -1,4 +1,5 @@
 export interface GitHubRepositoryInfo {
+  permissions?: { admin?: boolean };
   id?: number;
   owner?: { id?: number };
   full_name?: string;

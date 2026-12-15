@@ -23,7 +23,6 @@ export { estimateMonthlyCost, estimateAwsMonthlyCost, estimateAzureMonthlyCost, 
 import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { createHash } from 'node:crypto';
 import { strictHealthCheck } from '../domain/services/release-health.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
@@ -45,7 +44,7 @@ import { discoverDnsZone } from '../adapters/dns-observation/discover-zone.js';
 import { DNS_CONNECTION_PROVIDERS, resolveDnsConnection } from '../adapters/dns-observation/connections.js';
 import { dnsZoneIdentity } from '../domain/services/dns-policy.service.js';
 import { applyDnsPlan } from './dns-hosting.js';
-import { gcpCiReleaseScopes } from './gcp-ci-release-scope.js';
+import { gcpCiReleaseScopes, gcpReleaseTrust } from './gcp-ci-release-scope.js';
 import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, savedSecretScopeIdentities, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
@@ -818,7 +817,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
     }] : gcpCiReleaseScopes(ctx, params.project, params.spec, repository, params.environmentName, context.gcpProjectId);
     const access = { projectId: params.project.id, gcpProjectId: context.gcpProjectId, repository: observed.full_name!, repositoryId, releases,
       runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, ...(scoped && { scoped }) };
-    const trust = createHash('sha256').update(JSON.stringify([repositoryId, repository, releases, ...(scoped ? [scoped] : [])])).digest('hex');
+    const trust = gcpReleaseTrust(repositoryId, repository, releases, scoped);
     const browser = browserAccessPlan(params, 'ci-release');
     if (browser || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
       const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;

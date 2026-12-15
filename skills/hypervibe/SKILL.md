@@ -464,6 +464,23 @@ the run instead. Explain that the separate server contains every database on
 the source and incurs charges until removed. Keep app traffic on its existing
 database unless the user separately asks to switch it.
 
+## After a GitHub repository transfer
+
+For active Google Cloud project stores, open the new origin with the published
+settings and bindings. Preview with `hv_spec`, the project name and
+`githubTransfer: { from: "previous-owner/repo" }`. GitHub must still resolve both
+names to the same repository and confirm administrator access. Moving a recorded
+project requires matching Google release history. Show the repository ID, old
+and new names, settings edit, Google projects, project sign-in status and every
+local connection whose scope will move. A saved preference does not verify an
+active sign-in. Get approval for that exact list before
+repeating with the returned `confirmation` in `githubTransfer.confirm`.
+
+Publish the settings change for teammates. Each computer verifies the transfer
+independently. Keep the original state bucket names and release evidence.
+This does not change Google sign-in, cloud resources or deployment permissions.
+Review release access separately before relying on deployments from the new owner.
+
 ## Moving to another computer
 
 Clone the project repository and connect GitHub and the project’s cloud account

@@ -47,6 +47,7 @@ const LOCAL_ONLY_BINDING_KEYS = new Set([
   'runtimeObserverCleanup',
   'delegatedActionsBindings',
   'repositoryVariableOwnership',
+  'githubTransfer',
   'serviceInstanceCreateHistory',
 ]);
 // Retired local-only keys that older Hypervibe databases may still hold. Keep
@@ -169,6 +170,7 @@ export function mergeRepoPlatformBindings(
   if (Object.hasOwn(repoEngine ?? {}, 'runtimeSecretGrantOrigins') || (Object.hasOwn(repoBindings, 'engine') && !repoEngine
     && Object.hasOwn(asRecord(existing.engine) ?? {}, 'runtimeSecretGrantOrigins'))) throw new Error('Runtime secret grant ownership is local only and cannot be imported.');
   if (Object.hasOwn(repoBindings, 'serviceInstanceCreateHistory')) throw new Error('Service instance attempt history is private local evidence and cannot be imported.');
+  if (Object.hasOwn(repoBindings, 'githubTransfer')) throw new Error('GitHub transfers must be verified on this computer.');
   if (Object.hasOwn(repoBindings, 'repositoryVariableOwnership')) throw new Error('Repository-variable ownership and recovery state are local only and cannot be imported.');
   if (Object.hasOwn(repoBindings, 'credentialUpdates')) throw new Error('Credential acceptance and recovery state are local only and cannot be imported.');
   if (Object.hasOwn(repoBindings, 'runtimeRollouts')) throw new Error('Runtime configuration expectations and activation requirements are local only and cannot be imported.');

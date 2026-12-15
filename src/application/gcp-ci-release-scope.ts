@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { CloudRunCredentialsSchema } from '../adapters/providers/gcp/cloudrun.adapter.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import type { Project } from '../domain/entities/project.entity.js';
@@ -9,6 +10,11 @@ import type { GcpCiReleaseScope } from '../adapters/providers/gcp/tofu/gcp-ci.ba
 import { gcpUnboundStateConflict } from './infrastructure-engine.js';
 import { gcpRuntimeBinding, needsGcpRuntime } from './gcp-environment-runtime.js';
 import type { CommandContext } from './context.js';
+
+/** Preserve the digest recorded when release access was granted, including field order. */
+export function gcpReleaseTrust(repositoryId: string, repository: string, releases: GcpCiReleaseScope[], scoped?: { environmentId: string; region: string }) {
+  return createHash('sha256').update(JSON.stringify([repositoryId, repository, releases, ...(scoped ? [scoped] : [])])).digest('hex');
+}
 
 /** Match the engine's exact repository connection. A selected environment may instead use its own portable store. */
 function repositoryProject(ctx: CommandContext, repository: string): string | undefined {
