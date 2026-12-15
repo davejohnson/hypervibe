@@ -27,9 +27,10 @@ export function artifactRegistryEngineAddress(region: string): string {
  * test/provider-contracts/gcp/artifact-registry. Existing images outlive any one
  * environment; both engine and provider deletion guards preserve the repository.
  */
-export function buildArtifactRegistryConfiguration(input: { projectId: string; region: string }): EngineConfiguration {
+export function buildArtifactRegistryConfiguration(input: { projectId: string; region: string; repository?: string }): EngineConfiguration {
   assertScope(input.projectId, input.region);
-  const address = artifactRegistryEngineAddress(input.region);
+  if (input.repository && !/^hv-ci-[a-f0-9]{18}$/.test(input.repository)) throw new Error('The environment image repository ID is invalid.');
+  const address = artifactRegistryEngineAddress(input.region) + (input.repository ? `_${input.repository.replaceAll('-', '_')}` : '');
   const key = address.split('.')[1]!;
   return {
     files: {
@@ -39,7 +40,7 @@ export function buildArtifactRegistryConfiguration(input: { projectId: string; r
             [key]: {
               project: input.projectId,
               location: input.region,
-              repository_id: GCP_ARTIFACT_REPOSITORY,
+              repository_id: input.repository ?? GCP_ARTIFACT_REPOSITORY,
               format: 'DOCKER',
               mode: 'STANDARD_REPOSITORY',
               description: 'Container images built by Hypervibe',
@@ -51,7 +52,7 @@ export function buildArtifactRegistryConfiguration(input: { projectId: string; r
       },
     },
     resources: {
-      [address]: { actionId: `artifact-repository:${input.region}`, kind: 'repo', name: 'release images', billable: true, dataBearing: true },
+      [address]: { actionId: `artifact-repository:${input.region}${input.repository ? ':' + input.repository : ''}`, kind: 'repo', name: 'release images', billable: true, dataBearing: true },
     },
   };
 }

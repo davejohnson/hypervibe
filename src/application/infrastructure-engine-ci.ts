@@ -21,8 +21,8 @@ import path from 'path';
  * hv_deploy, so a release and an infrastructure apply can never overwrite
  * each other.
  */
-import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
-import { reviewCiIdentityAdoption, type RecordedCiIdentity } from '../adapters/providers/gcp/gcp-ci-identity-adoption.js';
+import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider, scopedCiId, scopedCiContribution } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
+import { reviewCiIdentityAdoption, verifyScopedReleaseBoundary, type RecordedCiIdentity } from '../adapters/providers/gcp/gcp-ci-identity-adoption.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { getGcpProjectSetupContribution, getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
@@ -33,15 +33,25 @@ export interface CiReleaseAccessPreview {
   grants: string[];
 }
 
-export function previewCiReleaseAccess(gcpProjectId: string, repository: string, runtimeServiceAccountEmail: string, releases: GcpCiReleaseScope[]): CiReleaseAccessPreview {
+export function previewCiReleaseAccess(gcpProjectId: string, repository: string, runtimeServiceAccountEmail: string, releases: GcpCiReleaseScope[],
+  scoped?: CiReleaseAccess['scoped']): CiReleaseAccessPreview {
+  const releaseIdentity = ciReleaseIdentity(gcpProjectId, scoped ? scopedCiId(scoped.environmentId) : undefined);
+  const workflows = releases.map(scope => `${repository}/.github/workflows/hypervibe-release-${scope.environmentName}.yml on ${scope.branch}, environment ${scope.environmentName} (${scope.autoDeploy ? 'push or manual' : 'manual only'}), may use ${releaseIdentity}`);
+  if (scoped) {
+    const environment = releases[0]!.environmentName;
+    return { releaseIdentity, repository, grants: [
+      ...workflows,
+      `Let that workflow publish images only to the ${environment} image repository and deploy only the ${environment} workloads.`,
+    ] };
+  }
   return {
-    releaseIdentity: ciReleaseIdentity(gcpProjectId),
+    releaseIdentity,
     repository,
     grants: [
-      ...releases.map(scope => `${repository}/.github/workflows/hypervibe-release-${scope.environmentName}.yml on ${scope.branch}, environment ${scope.environmentName} (${scope.autoDeploy ? 'push or manual' : 'manual only'}), may use ${ciReleaseIdentity(gcpProjectId)}`),
-      ...CI_RELEASE_PROJECT_ROLES.map((role) => `${ciReleaseIdentity(gcpProjectId)}: ${role}`),
-      `${ciReleaseIdentity(gcpProjectId)} may read a scheduled job's schedule and switch it on after releasing the job`,
-      `${ciReleaseIdentity(gcpProjectId)} may deploy revisions that run as ${runtimeServiceAccountEmail}`,
+      ...workflows,
+      ...CI_RELEASE_PROJECT_ROLES.map((role) => `${releaseIdentity}: ${role}`),
+      `${releaseIdentity} may read a scheduled job's schedule and switch it on after releasing the job`,
+      `${releaseIdentity} may deploy revisions that run as ${runtimeServiceAccountEmail}`,
     ],
   };
 }
@@ -53,17 +63,21 @@ interface CiReleaseAccess {
   repositoryId: string;
   releases: GcpCiReleaseScope[];
   runtimeServiceAccountEmail: string;
+  scoped?: { environmentId: string; region: string };
 }
 
 /** An environment's older receipt can match its desired scopes while a later launch widened the project provider. */
 export function matchesAppliedCiReleaseAccess(access: CiReleaseAccess,
-  receipt: { provider: string; releaseIdentity: string }) {
+  receipt: { provider: string; releaseIdentity: string; imageRepository?: string }) {
   const number = receipt.provider.split('/')[1];
-  if (!number || !/^[1-9][0-9]*$/.test(number) || receipt.provider !== ciWorkloadIdentityProvider(number)
-    || receipt.releaseIdentity !== ciReleaseIdentity(access.gcpProjectId)) return false;
-  const verified = getVerifiedGcpCiRelease(access.projectId, access.gcpProjectId);
+  const scope = access.scoped && scopedCiId(access.scoped.environmentId);
+  if (!number || !/^[1-9][0-9]*$/.test(number) || receipt.provider !== ciWorkloadIdentityProvider(number, scope)
+    || receipt.releaseIdentity !== ciReleaseIdentity(access.gcpProjectId, scope)
+    || receipt.imageRepository !== scope) return false;
+  const contributionId = access.scoped ? scopedCiContribution(access.scoped.environmentId) : undefined;
+  const verified = getVerifiedGcpCiRelease(access.projectId, access.gcpProjectId, undefined, contributionId);
   if (!verified) return false;
-  const desired = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: number });
+  const desired = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: number }, access.scoped);
   return verified === configurationDigest(desired);
 }
 
@@ -84,9 +98,13 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
     throw new Error('The CI setup project identity could not be verified.');
   }
   const projectNumber = body.name!.slice('projects/'.length);
-  const configuration = buildCiReleaseConfiguration({ ...params, projectId: params.gcpProjectId, projectNumber });
-  const previous = getGcpProjectSetupContribution(params.projectId, params.gcpProjectId, 'ci-release');
-  const adoption = await reviewCiIdentityAdoption({
+  const scope = params.scoped && scopedCiId(params.scoped.environmentId);
+  const contributionId = params.scoped ? scopedCiContribution(params.scoped.environmentId) : 'ci-release';
+  const configuration = buildCiReleaseConfiguration({ ...params, projectId: params.gcpProjectId, projectNumber }, params.scoped);
+  const previous = getGcpProjectSetupContribution(params.projectId, params.gcpProjectId, contributionId);
+  if (params.scoped) await verifyScopedReleaseBoundary({ number: projectNumber, token: params.adminToken, repository: params.repository,
+    repositoryId: params.repositoryId, environmentName: params.releases[0]!.environmentName });
+  const adoption: Awaited<ReturnType<typeof reviewCiIdentityAdoption>> = params.scoped ? { existingResourceAddresses: [] } : await reviewCiIdentityAdoption({
     ...params, project: params.gcpProjectId, number: projectNumber, token: params.adminToken, configuration,
     recordedIdentities: params.recordedIdentities ?? [], previouslySubmitted: !!previous,
   });
@@ -98,16 +116,18 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   const result = await runGcpProjectSetup({
     projectId: params.projectId, projectName: params.projectName, gcpProjectId: params.gcpProjectId,
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: params.adminToken }, redact: [params.adminToken] },
-    contribution: { id: 'ci-release', configuration }, confirm: params.confirm, ...adoption,
+    contribution: { id: contributionId, configuration }, confirm: params.confirm, ...adoption,
     ciReleaseAccess: [
       `GitHub repository ${params.repository} (ID ${params.repositoryId}).`,
       ...(adoption.legacy ? ['Google currently trusts workflows by repository name. Approval restricts that trust to this numeric repository ID and the listed release workflows.'] : []),
-      ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases).grants,
+      ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases, params.scoped).grants,
     ],
     ...(params.gcpSetupPlanId && { gcpSetupPlanId: params.gcpSetupPlanId, requireBrowserApproval: params.requireBrowserApproval }),
   });
   if (!result.success) throw new Error(result.error ?? 'CI infrastructure setup did not complete.');
-  return { ...result, projectNumber, provider: ciWorkloadIdentityProvider(projectNumber), releaseIdentity: ciReleaseIdentity(params.gcpProjectId) };
+  return { ...result, projectNumber, provider: ciWorkloadIdentityProvider(projectNumber, scope),
+    releaseIdentity: ciReleaseIdentity(params.gcpProjectId, scope),
+    ...(scope && { imageRepository: scope }) };
 }
 
 export interface ReleaseWorkflowInput {

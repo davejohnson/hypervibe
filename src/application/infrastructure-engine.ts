@@ -42,7 +42,7 @@ import { environmentDomains, routeEnvironment, engineEnvironmentProblems } from 
 import { secretTargetsService } from '../domain/services/secret-service-scope.js';
 import { buildDatabaseAliasEnvVars, databaseEnvAliasKeys } from '../domain/services/database-env.js';
 import { gcpReleaseServiceName } from '../domain/services/gcp-runtime-env.js';
-import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD } from './gcp-secret-scope.js';
+import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD, type GcpSecretScopeGate } from './gcp-secret-scope.js';
 import { recordAppliedWorkloads } from '../adapters/providers/gcp/secret-scope-state.js';
 import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js';
 import { databaseRemovalBlocker, gcpDatabaseShape } from './gcp-database-shape.js';
@@ -67,6 +67,9 @@ import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevoca
 import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
 export { ENGINE_PLAN_SCOPE, missingOutsideKeysMessage } from './engine-shared.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
+import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
+import { gcpRuntimeBinding, gcpRuntimeSecretScopeBlocker, needsGcpRuntime } from './gcp-environment-runtime.js';
+import { scopedCiId } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { registerEngineWebServiceResolver } from '../domain/services/domain-target.service.js';
 import { domainHandoffBlocker, forwardedDirectRoute } from '../domain/services/domain-handoff-guard.js';
 import crypto from 'crypto';
@@ -83,7 +86,7 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { buildSourceBucketName } from '../domain/services/cloud-prepare.execute.js';
 import { residencyWarnings } from './data-residency.js';
-import { isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, vertexAiPreparationBlocker, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
+import { gcpPreparationProjectId, isCloudPreparedForBudgets, isCloudPreparedForCache, queuePreparationBlocker, vertexAiPreparationBlocker, isCloudPreparedForQueueWorker, isCloudPreparedForStorage, isCloudPreparedForWorkerWake } from '../domain/services/cloud-prepare.js';
 import { buildQueueEnvVars, pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 
 const execFileAsync = promisify(execFile);
@@ -241,7 +244,7 @@ export interface EngineBinding {
   /** Non-secret credential metadata bound to an acknowledged exact Secret Manager version. */
   secretMetadata?: Record<string, { gcpProjectId: string; version: string; labels: Record<string, string> }>;
   /** Keyless CI release trust granted for this exact repository. */
-  ci?: { repository: string; trust?: string; provider: string; releaseIdentity: string };
+  ci?: { repository: string; trust?: string; provider: string; releaseIdentity: string; imageRepository?: string };
   /** Current copy evidence is cleared before replacement; prior evidence is historical only. */
   migration?: MigrationCopyEvidence & {
     from: string;
@@ -264,8 +267,13 @@ export interface EngineContext {
   adapter: CloudRunAdapter;
   environment: Environment;
   gcpProjectId: string;
+  /** Project ID for scoped setup state, absent when using the existing repository setup. */
+  preparationProjectId?: string;
   region: string;
   runtimeServiceAccountEmail: string;
+  /** The base project account invokes scheduled Workflows for an isolated environment. */
+  schedulerServiceAccountEmail?: string;
+  ciReleaseAccount?: string;
   auth: EngineAuthentication;
   state: EngineStateIdentity;
 }
@@ -285,7 +293,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
   // Preserve portable operator access when no explicit project key was saved.
   if (project.id && project.name && (!connection || connection.status !== 'verified' || environmentProjectId && connection.scope === repository)) {
     const projectName = project.name;
-    const environments = selectedEnvironment ? [selectedEnvironment] : new EnvironmentRepository().findByProjectId(project.id);
+    const environments = selectedEnvironment?.platformBindings.projectState ? [selectedEnvironment] : new EnvironmentRepository().findByProjectId(project.id);
     const eligible = environments.flatMap(environment => {
       if (!environment.platformBindings.projectState) return [];
       const binding = projectStateBindingSchema.parse(environment.platformBindings.projectState);
@@ -364,7 +372,8 @@ export async function resolveEngineContext(
   environmentName: string
 ): Promise<EngineContext | { blocked: string }> {
   const environmentSpec = spec.environments[environmentName]!;
-  const environmentProjectId = environmentSpec.hosting.gcpProjectId;
+  const environmentProjectId = gcpEnvironmentProject(spec, environmentName,
+    name => ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings);
   const region = googleHostingRegion(environmentSpec);
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   if (environmentProjectId) {
@@ -373,7 +382,7 @@ export async function resolveEngineContext(
     if (conflict) return { blocked: conflict };
   }
   let adapter;
-  try { adapter = await engineGcpAdapter(project, environmentSpec.hosting, existing); }
+  try { adapter = await engineGcpAdapter(project, { ...environmentSpec.hosting, gcpProjectId: environmentProjectId }, existing); }
   catch (error) { return { blocked: error instanceof Error ? error.message : 'Google project sign-in could not be verified.' }; }
   if (!adapter) {
     if (environmentProjectId) return { blocked: `Run hv_launch for ${environmentName} to connect its selected Google Cloud project ${environmentProjectId}.` };
@@ -388,6 +397,10 @@ export async function resolveEngineContext(
   }
   if (!connection.runtimeServiceAccountEmail) {
     return { blocked: 'The GCP connection has no separate runtime identity. Re-run the GCP bootstrap so services never run as the deployment identity.' };
+  }
+  if (needsGcpRuntime(ctx, project, spec, environmentName, connection.projectId, existing)) {
+    return { blocked: gcpRuntimeSecretScopeBlocker(spec, environmentName)
+      ?? `Run hv_launch to prepare the runtime account for ${environmentName} in Google project ${connection.projectId}.` };
   }
   const environment = existing ?? ctx.repos.environments.create({ projectId: project.id, name: environmentName });
   const bindings = environment.platformBindings as { provider?: string; projectId?: string; environmentId?: string; engine?: { kind?: string } };
@@ -404,12 +417,18 @@ export async function resolveEngineContext(
   } catch (error) {
     return { blocked: error instanceof Error ? error.message : String(error) };
   }
+  const runtime = gcpRuntimeBinding(environment, connection.projectId);
   return {
     adapter,
     environment,
     gcpProjectId: connection.projectId,
+    preparationProjectId: gcpPreparationProjectId(project, environmentProjectId, environmentSpec.hosting.gcpProjectId),
     region,
-    runtimeServiceAccountEmail: connection.runtimeServiceAccountEmail,
+    runtimeServiceAccountEmail: runtime?.email ?? connection.runtimeServiceAccountEmail,
+    ...(runtime && { schedulerServiceAccountEmail: connection.runtimeServiceAccountEmail }),
+    ...(runtime?.ci && environmentSpec.deploy?.strategy === 'branch' && {
+      ciReleaseAccount: `${scopedCiId(environment.id)}@${connection.projectId}.iam.gserviceaccount.com`,
+    }),
     auth: withProjectState(auth, environment, parseGitHubRepoFromRemote(project.gitRemoteUrl), { provider: 'gcp', project: connection.projectId, region }, project.name, recordProjectStateLineage(ctx, environment.id)),
     state: gcpEnvironmentState(environment),
   };
@@ -438,6 +457,8 @@ function frontendBudgetProblem(ctx: CommandContext, project: Project, spec: Proj
 }
 
 export function buildEngineInput(spec: ProjectSpec, environmentName: string, context: Pick<EngineContext, 'gcpProjectId' | 'region' | 'runtimeServiceAccountEmail'> & {
+  schedulerServiceAccountEmail?: string;
+  ciReleaseAccount?: string;
   resourceNameFor: (service: string) => string;
   databaseWired?: boolean;
   cacheWired?: boolean;
@@ -523,7 +544,10 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
       budgetDisplayName: `Hypervibe ${spec.project} / ${environmentName}`.slice(0, 60).replace(/[$%]\{/g, '(') } : {}),
     projectId: context.gcpProjectId,
     region: context.region,
-    ...(environmentSpec.hosting.gcpRuntimeSecretGrants ? { gcpRuntimeSecretGrants: environmentSpec.hosting.gcpRuntimeSecretGrants } : {}),
+    ...(context.schedulerServiceAccountEmail ? {
+      gcpRuntimeSecretGrants: 'per-secret' as const, isolatedRuntime: true as const, schedulerServiceAccountEmail: context.schedulerServiceAccountEmail,
+    } : environmentSpec.hosting.gcpRuntimeSecretGrants ? { gcpRuntimeSecretGrants: environmentSpec.hosting.gcpRuntimeSecretGrants } : {}),
+    ...(context.ciReleaseAccount && { ciReleaseAccount: context.ciReleaseAccount }),
     services,
     ...(command && primary ? { releaseJob: {
       ...primary, logicalName: 'release', resourceName: context.resourceNameFor('release-command'), workload: 'worker' as const,
@@ -1237,16 +1261,16 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (problems.length) return { blocked: problems };
   const budget = environmentSpec?.googleHttpsLoadBalancer && frontendBudgetProblem(ctx, project, spec);
   if (budget) return { blocked: [budget] };
-  const context = await resolveEngineContext(ctx, project, spec, environmentName);
-  if ('blocked' in context) return { blocked: [context.blocked] };
   // The spec check above reads declarations; where the source database really is comes from its saved record.
-  const copy = environmentSpec!.dataMigration;
+  const copy = environmentSpec?.dataMigration;
   const copySource = copy?.include.database ? ctx.repos.environments.findByProjectAndName(project.id, copy.fromEnvironment) : undefined;
   if (copySource && gcpDatabaseOnSharedServer((copySource.platformBindings as { engine?: EngineBinding }).engine)) {
     return { blocked: [`dataMigration copies the database of ${copySource.name}, which is on the app's shared database server. That is not available yet.`] };
   }
+  const context = await resolveEngineContext(ctx, project, spec, environmentName);
+  if ('blocked' in context) return { blocked: [context.blocked] };
   const preparation = ctx.repos.projects.findById(project.id) ?? project;
-  const environmentProjectId = environmentSpec!.hosting.gcpProjectId;
+  const environmentProjectId = context.preparationProjectId;
   if (environmentSpec!.spendWarning && !isCloudPreparedForBudgets(preparation, environmentProjectId)) {
     return { blocked: ['Review Google project billing warning access with hv_launch, or hv_connections provider="cloudrun" action="prepare" budgetAccess=true.'] };
   }
@@ -1281,7 +1305,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   // Secrets limited to named services: each named service needs its own verified identity, or nothing is planned.
-  const secretScope = await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
+  const secretScopeBlocker = context.schedulerServiceAccountEmail && gcpRuntimeSecretScopeBlocker(spec, environmentName);
+  if (secretScopeBlocker) return { blocked: [secretScopeBlocker] };
+  const secretScope: GcpSecretScopeGate = context.schedulerServiceAccountEmail ? { active: false, identities: {}, warnings: [] }
+    : await gcpSecretScopeGate(ctx, project, spec, environmentName, { gcpProjectId: context.gcpProjectId,
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     accessToken: () => context.adapter.engineAccessToken(),
     runtimeSecretGrantOrigins: (context.environment.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
@@ -1341,7 +1368,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>) => {
     const save = () => recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName,
       specRevision: params.specRevision, actions, warnings, ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
-      engine: { ...engine, ...(host && { databaseHost: host.receipt }) } });
+      engine: { ...engine, ...(host && { databaseHost: host.receipt }),
+        ...(context.schedulerServiceAccountEmail && { runtimeAccount: context.runtimeServiceAccountEmail }) } });
     // Use the same host that this plan locks, including a recorded host during removal.
     // Independent stages such as DNS save their own plans without the host lock.
     return host ? withProductionCheckout(ctx, 'hv_plan', { project: project.id, env: environmentName }, save, [host.receipt.identity.name]) : save();
@@ -2216,6 +2244,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const document = params.document as PlanRunDocument & { engine: { planId: string; state: EngineStateIdentity; gcpProjectId: string; region: string; observedGenerations?: Record<string, string>; database?: { instanceName: string }; cache?: { instanceName: string };
     teardown?: boolean; teardownResourceIds?: string[]; workerSettingsFingerprint?: string; databaseHost?: HostReceipt; setupLogin?: 'create' | 'present'; retiredSetupLoginInstance?: string; databaseAliasImports?: string[];
     runtimeGrants?: Record<string, ReviewedRuntimeSecretGrant>;
+    runtimeAccount?: string;
     frontend?: Pick<FrontendObservation, 'phase' | 'fingerprint'>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
@@ -2232,6 +2261,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const reviewedDatabase = gcpDatabaseLocation(reviewed.gcpProjectId, reviewed);
   if (reviewed.state.environmentId !== context.environment.id || reviewed.gcpProjectId !== context.gcpProjectId || reviewed.region !== context.region) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different environment, GCP project or region. Re-run hv_plan.' };
+  }
+  if (!reviewed.teardown && reviewed.runtimeAccount !== (context.schedulerServiceAccountEmail ? context.runtimeServiceAccountEmail : undefined)) {
+    return { kind: 'blocked', reason: 'The environment’s runtime account changed after review. Re-run hv_plan.' };
   }
   if (!reviewed.teardown && document.actions.some(action => action.type !== 'noop')) {
     const saved = context.environment.platformBindings.engine as EngineBinding | undefined;
@@ -2285,7 +2317,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     const access = await checkHmacCreateAccess(token, context.gcpProjectId);
     if (access.state !== 'granted') return { kind: 'blocked', reason: access.state === 'missing' ? storageS3AccessMessage(access.message, environmentName) : access.message };
   }
-  const claimTarget = () => claimGcpApplyTarget(ctx, context, params.spec.environments[environmentName]?.hosting.gcpProjectId);
+  const claimTarget = () => claimGcpApplyTarget(ctx, context, context.preparationProjectId);
   const applyToTarget = (change: () => Promise<ActionResult> | ActionResult): Promise<ActionResult> | ActionResult => {
     const conflict = claimTarget();
     return conflict ? { success: false, status: 'blocked', message: conflict } : change();
@@ -2496,7 +2528,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const addresses = [...new Set(members.flatMap((member) => engineSegmentOf(member)?.addresses ?? []))];
       const stop = (reason: string) => ({ outcomes: Object.fromEntries(addresses.map(address => [address, 'not_started' as const])), diagnostics: [reason] });
       if (reviewed.imageRepository && segment.id === `opentofu:${reviewed.imageRepository.planId}`) {
-        if (JSON.stringify(reviewed.imageRepository.state) !== JSON.stringify(imageRepositoryState(params.project.id, context.region, params.spec.environments[environmentName]?.hosting.gcpProjectId))) {
+        if (JSON.stringify(reviewed.imageRepository.state) !== JSON.stringify(imageRepositoryState(params.project.id, context.region, context.preparationProjectId))) {
           return stop('The reviewed image repository targets a different Google Cloud project or region. Re-run hv_plan.');
         }
         const conflict = claimTarget();

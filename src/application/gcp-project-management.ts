@@ -22,10 +22,10 @@ export const prepareGoogleProjectState: PrepareProjectState = async (ctx, params
   const alone = await inspectGoogleOrganization(named, token) === 'none';
   const store = alone ? { ...named, denyPolicy: 'no-organization' as const } : named;
   const notice = `Google Cloud project ${project} has no Google organization, so the rule that keeps the app’s own identities out of the infrastructure records bucket cannot be created. The app’s own identities may be able to read or change these records.`;
-  const operator = await readGoogleProjectOperator(project, projectNumber, email, context.runtimeServiceAccountEmail, token);
+  const operator = await readGoogleProjectOperator(project, projectNumber, email, context.schedulerServiceAccountEmail ?? context.runtimeServiceAccountEmail, token);
   const prerequisite = kms === 'disabled' ? 'cloudkms.googleapis.com' : !operator.apiEnabled ? 'iamcredentials.googleapis.com' : undefined;
   return { googleOperator: operator.identities, environment: context.environment, backend: gcpEngineBackend, auth: { ...context.auth, projectState: undefined },
-    partitions: [context.state, imageRepositoryState(params.project.id, region, params.spec.environments[params.environmentName]?.hosting.gcpProjectId)],
+    partitions: [context.state, imageRepositoryState(params.project.id, region, context.preparationProjectId)],
     configuration: prerequisite ? googleProjectStateApiConfiguration(store, prerequisite) : googleProjectStoreConfiguration(store, email, projectNumber),
     ...(prerequisite ? { prerequisiteId: prerequisite, prerequisite: 'Enable ' + prerequisite + ' in ' + project + ' for encrypted state and operator sign-in. Review the storage and key in the following plan.' } : {}),
     label: `Google Cloud Storage bucket ${bucket} and Cloud KMS key engine in ${project}/${region}`,

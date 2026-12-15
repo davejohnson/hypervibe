@@ -45,6 +45,16 @@ identities out of the state bucket; this path has fake-store tests only and
 its first live setup (2026-12-03, #1090) has not yet been finished.
 [Infrastructure management from a clone](../opentofu-engine.md#infrastructure-management-from-a-clone)
 
+A new Cloud Run environment can share the app's Google project with a separate
+runtime account and its own secret, bucket and queue grants. GitHub releases for
+that environment use a separate deploy account, workload permissions and image
+repository. Existing deployments keep their project and accounts. If multiple
+new environments share a project and none is clearly primary, each gets its
+own runtime account regardless of the order in the spec. The shared project
+release path has been exercised offline. Removing the environment removes its
+workload permissions. Its image repository stays with the Google project for
+release history.
+
 | Capability | GCP | AWS | Azure |
 | --- | --- | --- | --- |
 | Manage existing infrastructure from a teammate’s clone | Project state in Cloud Storage, personal Google sign-in; without an organization the app’s own identities are not kept out of the state bucket | Project state in S3, personal AWS sign-in | Project state in Blob Storage, individually issued Azure credentials |

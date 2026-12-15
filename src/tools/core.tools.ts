@@ -4,6 +4,7 @@ import { environmentKey, mapSpecEnvironmentNames, publicSpec } from '../domain/s
 import path from 'node:path';
 import { recordNewRegions } from '../domain/services/scaling-availability.service.js';
 import { recordEnvironmentPurpose } from '../domain/spec/environment-purpose.js';
+import { recordGcpProjectDefaults } from '../domain/spec/gcp-environment-defaults.js';
 import { configuredWorkerMode } from '../domain/spec/worker-mode.js';
 import { commandEnvironment } from '../application/command-environment.js';
 import { recordNewCacheVersion, recordNewDatabaseSettings } from '../application/new-database-settings.js';
@@ -660,9 +661,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const installedEnvironments = new Set(retained.map(env => env.name));
         recordNewRegions(candidateSpec, previous, installedEnvironments);
         recordNewCacheVersion(candidateSpec, previous);
+        const bindings = Object.fromEntries(retained.map(env => [env.name, env.platformBindings]));
+        recordGcpProjectDefaults(candidateSpec, new Set([...Object.keys(existingEnvironments), ...Object.keys(bindings)]), name => bindings[name]);
         if (Object.values(candidateSpec.environments).some(env => env.database && isEngineManaged(env))) {
-          recordNewDatabaseSettings(candidateSpec, previous,
-            Object.fromEntries(retained.map(env => [env.name, env.platformBindings])), project?.gitRemoteUrl ?? newProject?.gitRemoteUrl);
+          recordNewDatabaseSettings(candidateSpec, previous, bindings);
         }
         if (newProject && !existingRepositorySpec) {
           candidateSpec.projectCare ??= { alarms: true, backups: true };

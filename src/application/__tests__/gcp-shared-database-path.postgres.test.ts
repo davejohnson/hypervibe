@@ -5,6 +5,8 @@
  * disposable PostgreSQL. Google's interfaces are answered by an in-memory fake
  * and the lifecycle engine by a stand-in; no cloud is contacted.
  */
+import { gcpRuntimeEmail } from '../gcp-environment-runtime.js';
+import type { Environment } from '../../domain/entities/environment.entity.js';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -169,12 +171,12 @@ function standInPlan({ configuration, state, planId, verifyPlannedChanges }: Par
 let directory: string | undefined;
 let ctx: CommandContext;
 let project: ReturnType<CommandContext['repos']['projects']['create']>;
-const environments: Record<string, { id: string }> = {};
+const environments: Record<string, Environment> = {};
 const stopServer = () => {
   if (directory && existsSync(path.join(directory, 'data/postmaster.pid'))) spawnSync(`${bin}/pg_ctl`, ['-D', path.join(directory, 'data'), '-m', 'fast', '-w', 'stop'], { stdio: 'pipe' });
 };
 
-const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, environments: Object.fromEntries(
+const specFor = (databases: Record<string, Record<string, unknown> | undefined>) => projectSpecSchema.parse({ version: 1, project: project.name, primaryEnvironment: 'production', environments: Object.fromEntries(
   Object.entries(databases).map(([name, database]) => [name, { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, ...(database ? { database: { provider: 'cloudsql', placement: 'app', version: 16, ...database } } : {}) }])) });
 let revision = 0;
 async function plan(spec: ReturnType<typeof specFor>, environmentName: string, teardown = false) {
@@ -247,7 +249,14 @@ beforeAll(async () => {
     credentials: JSON.stringify({ type: 'service_account', project_id: GCP, client_email: `deployer@${GCP}.iam.gserviceaccount.com`, private_key: 'synthetic-key' }) }) });
   ctx.repos.connections.updateStatus(connection.id, 'verified');
   for (const name of ['production', 'staging']) environments[name] = ctx.repos.environments.create({ projectId: project.id, name });
+  prepareRuntime(environments.staging!);
 }, 60_000);
+
+function prepareRuntime(environment: (typeof environments)[string]) {
+  ctx.repos.environments.updatePlatformBindings(environment.id, {
+    gcpRuntime: { projectId: GCP, email: gcpRuntimeEmail(GCP, environment), queues: false, onDemand: false },
+  });
+}
 
 afterAll(async () => {
   try {
@@ -338,7 +347,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
   });
 
   it('refuses a declared data copy out of a database that is on the shared server, even after "placement" left the spec', async () => {
-    ctx.repos.environments.create({ projectId: project.id, name: 'copy' });
+    prepareRuntime(ctx.repos.environments.create({ projectId: project.id, name: 'copy' }));
     const spec = projectSpecSchema.parse({ version: 1, project: project.name, environments: {
       staging: { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, database: { provider: 'cloudsql' } },
       copy: { hosting: { provider: 'cloudrun', region: REGION }, services: { web: {} }, database: { provider: 'cloudsql' }, dataMigration: { id: 'copy-1', fromEnvironment: 'staging', include: { database: true } } } } });
@@ -347,7 +356,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
 
   it('plans nothing when Google\'s list of servers is incomplete', async () => {
     google.listWarning = true;
-    ctx.repos.environments.create({ projectId: project.id, name: 'preview' });
+    prepareRuntime(ctx.repos.environments.create({ projectId: project.id, name: 'preview' }));
     await expect(plan(specFor({ production: {}, staging: {}, preview: {} }), 'preview')).rejects.toThrow(/could not reach every region.*list may be incomplete/);
     await expect(plan(both(), 'production')).rejects.toThrow(/could not reach every region/);
     google.listWarning = false;
@@ -462,6 +471,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
   it('routes the saved consumer plan and releases its data before forgetting the owner lock', async () => {
     const owner = ctx.repos.environments.create({ projectId: project.id, name: 'host' });
     const child = ctx.repos.environments.create({ projectId: project.id, name: 'consumer' });
+    prepareRuntime(child);
     const hostSpec = { hosting: { provider: 'cloudrun', region: REGION }, services: {}, database: { provider: 'cloudsql', appAccess: 'database-only' } };
     const childSpec = { hosting: { provider: 'cloudrun', region: REGION },
       services: { web: { databaseEnvAliases: { JOB_DB_URL: 'DATABASE_URL' } } }, database: { provider: 'cloudsql', hostEnvironment: 'host' } };
@@ -478,7 +488,7 @@ describe.runIf(major >= 15)('a shared database through plan, the saved-plan chec
     ctx.repos.environments.updatePlatformBindings(child.id, { engine: {} });
 
     const identity = { id: owner.id, name: owner.name, gcpProjectId: 'owner-project', instanceName: 'original-instance', region: REGION, createdAt: '2026-01-01T00:00:00Z' };
-    const runtimeEmail = 'runtime@demo-project.iam.gserviceaccount.com';
+    const runtimeEmail = gcpRuntimeEmail(GCP, child);
     const receipt = { identity, consumerProjectId: GCP, runtimeServiceAccountEmail: runtimeEmail, clientAccounts: [runtimeEmail], onDemand: false };
     const saved = (ctx.repos.environments.findById(child.id)!.platformBindings.engine ?? {}) as Record<string, unknown>;
     expect(saved.database).toBeUndefined();
