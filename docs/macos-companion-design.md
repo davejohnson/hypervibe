@@ -299,8 +299,7 @@ an indefinite observing state.
 
 ### Cloud accounts on this Mac
 
-Opening **Access → Cloud Accounts**, opening **Cloud Accounts** before setup,
-or clicking **Refresh** in the account view calls
+Opening **Cloud Accounts** or clicking **Refresh** calls
 `hv_connections view="cloud-accounts"` through the bundled server with a
 temporary data directory and no repository. The three rows show the default
 AWS, Azure and Google Cloud identities available to that process. A missing
@@ -308,6 +307,9 @@ sign-in and a failed lookup have different labels. The result stays in the
 window and says nothing about access to a specific deployment target.
 
 ### Provider connection management
+
+Open **Cloud Accounts** under **Access** once the dashboard loads. The
+menu header offers the same window while waiting for the first snapshot.
 
 Connections are explicitly project-scoped because each configured project can
 use a different `HYPERVIBE_DATA_DIR` and therefore a different Hypervibe

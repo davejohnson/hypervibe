@@ -83,18 +83,23 @@ struct CompanionMenuView: View {
                     .foregroundStyle(troubled == 0 ? Color.secondary : CompanionColor.warning)
             }
 
-            if model.selectedSnapshot == nil {
-                Button("Cloud Accounts…") {
-                    let menuPanel = NSApplication.shared.keyWindow
-                    openWindow(id: "cloud-accounts", value: model.selectedProject?.id.uuidString ?? "local")
-                    menuPanel?.orderOut(nil)
-                }
-                .fixedSize()
-                .clickTargetCursor()
-            }
+            accountsBeforeDashboard
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+    }
+
+    @ViewBuilder
+    private var accountsBeforeDashboard: some View {
+        if model.selectedSnapshot == nil {
+            Button("Cloud Accounts…") {
+                let menuPanel = NSApplication.shared.keyWindow
+                openWindow(id: "cloud-accounts", value: "local")
+                menuPanel?.orderOut(nil)
+            }
+            .fixedSize()
+            .clickTargetCursor()
+        }
     }
 
     private var emptyState: some View {

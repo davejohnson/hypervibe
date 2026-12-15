@@ -38,7 +38,7 @@ The current v0 slice contains:
   requests and GitHub release runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
-- **Access → Cloud Accounts** or **Cloud Accounts** before adding a project.
+- **Cloud Accounts** in the menu bar panel, even before adding a project.
   Open it or click **Refresh** to see the default AWS user or role and account
   number, Azure user or application, and Google Cloud user or service account
   available on this Mac. A browser session alone may not appear here.
