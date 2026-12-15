@@ -92,7 +92,7 @@ struct CompanionSettingsView: View {
             preferenceRow(
                 systemImage: "arrow.clockwise.circle",
                 title: "Keep status up to date",
-                detail: "Checks every project about every \(CompanionPreferences.checkIntervalMinutes) minutes. Each check opens your app's address once, which can wake an app that sleeps when idle.",
+                detail: "Checks one environment per project about every \(CompanionPreferences.checkIntervalMinutes) minutes. Opening public addresses can wake sleeping apps.",
                 isOn: $automaticChecks
             )
             preferenceRow(

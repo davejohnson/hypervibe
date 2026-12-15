@@ -28,6 +28,12 @@ struct CurrentCoreDeploymentContractTests {
         // Only the selected environment should be contacted, even on first launch.
         #expect(snapshot.environments.filter { $0.observation != nil }.map(\.name) == ["blue"])
         #expect(snapshot.environments.filter { $0.name != "blue" }.allSatisfy { $0.publicEndpointHealth == nil })
+        let staging = try #require(snapshot.environments.first { $0.name == "staging" })
+        let switched = try await client.refresh(project: project, previous: snapshot, environmentKey: staging.releaseKey)
+        #expect(switched.snapshot.environments.filter { $0.observation != nil }.map(\.name) == ["staging"])
+        #expect(switched.snapshot.environments.filter { $0.name != "staging" }.allSatisfy { $0.publicEndpointHealth == nil })
+        let removed = try await client.refresh(project: project, environmentKey: "deleted")
+        #expect(removed.snapshot.environments.allSatisfy { $0.observation == nil && $0.publicEndpointHealth == nil })
         func environment(_ name: String) throws -> EnvironmentSnapshot {
             try #require(snapshot.environments.first { $0.name == name })
         }

@@ -7,6 +7,36 @@ struct CurrentCoreProjectStatusTests {
     private let appURL = URL(string: "https://app.example.com")!
 
     @Test
+    func connectionBadgesOnlyVerifyTheSelectedEnvironmentAndRequireEveryScope() {
+        let live = environment("blue", health: .inSync)
+        let shared = ConnectionNeed(provider: "github", status: .verified)
+        let dev = ConnectionNeed(provider: "github", status: .missing, environments: ["dev"])
+        let saved = ConnectionNeed(provider: "github", status: .unverified, environments: ["blue"])
+        #expect(ConnectionNeed.combinedStatus([]) == nil)
+        #expect(ConnectionNeed.combinedStatus([shared, dev].filter { $0.applies(to: live) }) == .verified)
+        #expect(ConnectionNeed.combinedStatus([shared, saved].filter { $0.applies(to: live) }) == .unverified)
+        #expect(ConnectionNeed.combinedStatus([shared, saved, dev]) == .missing)
+    }
+
+    @Test
+    func focusFollowsTheSpecOrAnExplicitChoiceWithoutGuessingFromNames() {
+        let preview = environment("production", health: .failed, production: false)
+        let loneCandidate = environment("north", health: .inSync)
+        let live = environment("public", health: .inSync, production: true)
+        let other = environment("blue", health: .inSync, production: true)
+        let snapshot = snapshot([preview, loneCandidate, live])
+        #expect(snapshot.selectedEnvironment() == live)
+        #expect(snapshot.selectedEnvironment(preview.releaseKey) == preview)
+        #expect(snapshot.selectedEnvironment("removed") == nil)
+        #expect(self.snapshot([preview]).selectedEnvironment() == preview)
+        #expect(self.snapshot([preview, loneCandidate]).selectedEnvironment() == loneCandidate)
+        #expect(self.snapshot([live, other]).selectedEnvironment() == nil)
+        #expect(self.snapshot([preview, environment("preview", health: .inSync, production: false)])
+            .selectedEnvironment() == nil)
+        #expect(self.snapshot([]).selectedEnvironment() == nil)
+    }
+
+    @Test
     func aRespondingAppIsReportedAsRunningWithItsAddress() {
         let status = evaluate([
             environment("product-review", health: .inSync, endpointOK: true, production: false),

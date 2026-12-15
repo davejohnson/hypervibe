@@ -109,7 +109,9 @@ public actor HypervibeMCPClient {
 
     public func refresh(
         project: CompanionProject,
-        previous: ProjectSnapshot? = nil
+        previous: ProjectSnapshot? = nil,
+        environmentKey: String? = nil,
+        progress: (@MainActor @Sendable (ProjectSnapshot) async -> Void)? = nil
     ) async throws -> CompanionRefresh {
         try await withSession(
             project: project,
@@ -126,37 +128,33 @@ public actor HypervibeMCPClient {
             )
             let topology = try HypervibeResponseMapper.decodeTopology(specData)
             let enabled = project.enabledEnvironments.map(Set.init)
-            let selectedEnvironments = topology.environments.filter {
-                enabled?.contains($0.name) ?? true
-            }
+            let environments = topology.environments.filter { enabled?.contains($0.name) ?? true }
             let attemptedAt = Date()
-            var environments: [EnvironmentSnapshot] = []
+            let spec = ProjectSnapshot(projectID: project.id, projectName: topology.projectName,
+                generatedAt: attemptedAt, environments: environments, recentRuns: [], github: topology.github)
+            let target = spec.selectedEnvironment(environmentKey)
+            try Task.checkCancellation()
+            await progress?(spec)
 
-            for environment in selectedEnvironments {
-                let previousObservation = previous?.environments
-                    .first(where: { $0.releaseKey == environment.releaseKey })?
-                    .observation
-                let observation: ObservationSummary
-                do {
-                    let statusData = try await self.call(
-                        client: client,
-                        tool: "hv_status",
-                        arguments: [
-                            "project": .string(topology.projectName),
-                            "env": .string(environment.name),
-                        ]
-                    )
-                    observation = try HypervibeResponseMapper.decodeObservation(
-                        statusData,
-                        attemptedAt: attemptedAt,
-                        previous: previousObservation
-                    )
-                } catch {
-                    observation = HypervibeResponseMapper.failedObservation(
-                        attemptedAt: attemptedAt,
-                        previous: previousObservation
-                    )
-                }
+            func snapshot(health: [PublicEndpointHealth], observation: ObservationSummary? = nil,
+                          runs: [RecentRunSummary] = []) -> ProjectSnapshot {
+                guard let target else { return spec }
+                let checked = EnvironmentSnapshot(
+                    name: target.name, environmentKey: target.environmentKey,
+                    specRevision: target.specRevision, resources: target.resources,
+                    production: target.production, isPrimary: target.isPrimary,
+                    deployment: target.deployment, observation: observation,
+                    publicEndpointHealth: health
+                )
+                return ProjectSnapshot(projectID: project.id, projectName: topology.projectName,
+                    generatedAt: attemptedAt, environments: environments.map { $0.id == target.id ? checked : $0 },
+                    recentRuns: runs, github: topology.github)
+            }
+
+            var result = spec
+            var runs: [RecentRunSummary]? = []
+            if let environment = target {
+                let previousObservation = previous?.selectedEnvironment(environment.releaseKey)?.observation
                 var endpointHealth: [PublicEndpointHealth] = []
                 for resource in environment.resources where
                     resource.kind == .service
@@ -170,7 +168,7 @@ public actor HypervibeMCPClient {
                                 "env": .string(environment.name),
                                 "service": .string(resource.name),
                                 "publicEndpointOnly": true,
-                            ]
+                            ], timeout: .seconds(6)
                         )
                         endpointHealth.append(
                             try HypervibeResponseMapper.decodePublicEndpointHealth(
@@ -179,42 +177,56 @@ public actor HypervibeMCPClient {
                                 checkedAt: attemptedAt
                             )
                         )
+                        await progress?(snapshot(health: endpointHealth))
                     } catch {
                         // Missing checks appear by name as unverified, never as an outage.
                         try Task.checkCancellation()
                     }
                 }
 
-                environments.append(
-                    EnvironmentSnapshot(
-                        name: environment.name,
-                        environmentKey: environment.environmentKey,
-                        specRevision: topology.specRevision,
-                        resources: environment.resources,
-                        production: environment.production,
-                        isPrimary: environment.isPrimary,
-                        deployment: environment.deployment,
-                        observation: observation,
-                        publicEndpointHealth: endpointHealth
+                let observation: ObservationSummary
+                do {
+                    let statusData = try await self.call(
+                        client: client,
+                        tool: "hv_status",
+                        arguments: [
+                            "project": .string(topology.projectName),
+                            "env": .string(environment.name),
+                        ], timeout: .seconds(15)
                     )
-                )
-            }
+                    observation = try HypervibeResponseMapper.decodeObservation(
+                        statusData,
+                        attemptedAt: attemptedAt,
+                        previous: previousObservation
+                    )
+                } catch {
+                    try Task.checkCancellation()
+                    observation = HypervibeResponseMapper.failedObservation(
+                        attemptedAt: attemptedAt,
+                        previous: previousObservation
+                    )
+                }
+                result = snapshot(health: endpointHealth, observation: observation)
+                await progress?(result)
 
-            // Ancillary reads must never discard a completed service check.
-            let names = Set(environments.map(\.name))
-            let runs: [RecentRunSummary]?
-            do {
-                let data = try await self.call(client: client, tool: "hv_runs",
-                    arguments: ["action": "list", "project": .string(topology.projectName), "limit": 10])
-                runs = try HypervibeResponseMapper.decodeRuns(data)
-            } catch {
-                try Task.checkCancellation()
-                runs = nil
+                // Ancillary reads must never hold up or discard a service check.
+                do {
+                    let data = try await self.call(client: client, tool: "hv_runs",
+                        arguments: ["action": "list", "project": .string(topology.projectName),
+                                    "env": .string(environment.name), "limit": 10], timeout: .seconds(5))
+                    let recent = try HypervibeResponseMapper.decodeRuns(data)
+                    runs = recent
+                    result = snapshot(health: endpointHealth, observation: observation, runs: recent)
+                } catch {
+                    try Task.checkCancellation()
+                    runs = nil
+                }
             }
+            let names = Set([target?.name].compactMap { $0 })
             let connections: [ConnectionNeed]?
             do {
                 let data = try await self.call(client: client, tool: "hv_connections",
-                    arguments: Self.connectionNeedsArguments(projectName: topology.projectName))
+                    arguments: Self.connectionNeedsArguments(projectName: topology.projectName), timeout: .seconds(5))
                 connections = try HypervibeResponseMapper.decodeConnectionNeeds(data)
             } catch {
                 try Task.checkCancellation()
@@ -234,14 +246,7 @@ public actor HypervibeMCPClient {
             if runs == nil { activity.unavailable.append("Local activity") }
             activity.includeDeployments(runs ?? [], environments: names)
             return CompanionRefresh(
-                snapshot: ProjectSnapshot(
-                    projectID: project.id,
-                    projectName: topology.projectName,
-                    generatedAt: attemptedAt,
-                    environments: environments,
-                    recentRuns: runs ?? [],
-                    github: topology.github
-                ),
+                snapshot: result,
                 connections: connections ?? [],
                 connectionsChecked: connections != nil,
                 activity: activity
@@ -743,6 +748,7 @@ public actor HypervibeMCPClient {
         arguments: [String: Value]?,
         timeout: Duration? = nil
     ) async throws -> Data {
+        try Task.checkCancellation()
         let request = CallTool.request(
             .init(name: tool, arguments: arguments)
         )

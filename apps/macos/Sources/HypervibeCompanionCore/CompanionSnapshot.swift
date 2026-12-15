@@ -465,6 +465,16 @@ public struct ConnectionNeed: Equatable, Identifiable, Sendable {
         self.environments = environments
     }
 
+    public func applies(to environment: EnvironmentSnapshot) -> Bool {
+        environments.isEmpty || environments.contains(environment.name)
+    }
+
+    public static func combinedStatus(_ needs: [ConnectionNeed]) -> Status? {
+        if needs.contains(where: { $0.status == .missing }) { return .missing }
+        if needs.contains(where: { $0.status == .unverified }) { return .unverified }
+        return needs.first?.status
+    }
+
     /// Whether a saved connection plausibly serves this need. Used only to
     /// sort the saved list; Hypervibe decides what is actually used.
     public func mayUse(_ connection: ConnectionSummary) -> Bool {
