@@ -112,5 +112,5 @@ fi
 rm -rf "$MOUNT_POINT/.fseventsd"
 detach
 
-hdiutil convert "$WRITABLE_DMG" -format UDZO -ov -o "$DMG" >/dev/null
+"$ROOT/scripts/compress-macos-dmg.sh" "$WRITABLE_DMG" "$DMG"
 rm -f "$WRITABLE_DMG"

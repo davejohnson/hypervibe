@@ -289,6 +289,11 @@ and expose the core tools before producing the DMG. Build Apple
 Silicon and Intel artifacts on matching Mac architectures; cross-architecture
 packaging is intentionally rejected.
 
+The app includes the server's JavaScript and the SQLite and sodium libraries
+for the target Mac. Packaging leaves out TypeScript files, source maps, SQLite
+build sources and native binaries for other platforms. For a full installer,
+the build compresses the disk image with LZMA and verifies it before signing.
+
 Tagged repository releases run the installer build on matching GitHub-hosted
 Apple Silicon and Intel runners. After the npm package and both installer jobs
 succeed, the release workflow creates a public GitHub Release containing:

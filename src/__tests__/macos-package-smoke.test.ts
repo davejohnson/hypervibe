@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { execFile, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -88,6 +88,28 @@ child.on('error',()=>process.exit(1));child.on('exit',code=>process.exit(code??1
 }
 
 describe('macOS packaged launcher smoke', () => {
+  it.each(['darwin-arm64', 'darwin-x64'])('keeps only the runtime files for %s', target => {
+    const stage = mkdtempSync(path.join(tmpdir(), 'hypervibe-macos-runtime-'));
+    const server = path.join(stage, 'server');
+    try {
+      for (const name of ['better-sqlite3', 'sodium-native', 'zod']) {
+        cpSync(path.join(root, 'node_modules', name), path.join(stage, 'node_modules', name), { recursive: true });
+      }
+      mkdirSync(path.join(stage, 'dist'));
+      for (const name of ['mcp.js', 'mcp.js.map', 'mcp.d.ts']) writeFileSync(path.join(stage, 'dist', name), '');
+      execFileSync(process.execPath, [path.join(root, 'scripts/copy-macos-runtime.mjs'), stage, server, target]);
+      const modules = path.join(server, 'node_modules');
+      expect(readdirSync(path.join(server, 'dist'))).toEqual(['mcp.js']);
+      expect(readdirSync(path.join(modules, 'better-sqlite3/prebuilds'))).toEqual([target + '.node']);
+      expect(readdirSync(path.join(modules, 'sodium-native/prebuilds'))).toEqual([target]);
+      expect(existsSync(path.join(modules, 'better-sqlite3/deps'))).toBe(false);
+      expect(existsSync(path.join(modules, 'zod/index.d.ts'))).toBe(false);
+      expect(existsSync(path.join(modules, 'zod/index.js'))).toBe(true);
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+    }
+  });
+
   it.concurrent.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version', 'wrong-google-registration',
     'missing-guidance', 'missing-form-label', 'false-current-check'])(
     'rejects %s despite a valid MCP handshake and core tools', async fault => {
