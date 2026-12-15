@@ -186,8 +186,8 @@ describe('hv_ci_status', () => {
     const workflow = [
       'on: { schedule: [{ cron: "17 13 * * *" }] }',
       'jobs:', '  compare:', '    runs-on: ubuntu-latest', '    steps:',
-      '      - uses: actions/checkout@v4',
-      '      - uses: actions/checkout@v4', '        with:',
+      '      - uses: actions/checkout@v6',
+      '      - uses: actions/checkout@v6', '        with:',
       '          repository: example/client', '          token: ${{ secrets.CLIENT_READ || github.token }}',
     ].join('\n');
     const requests: string[] = [];

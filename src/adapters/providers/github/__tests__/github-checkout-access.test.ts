@@ -15,7 +15,7 @@ describe('GitHub checkout access warnings', () => {
     'leaves secret mapping to the caller for on: %s', async event => {
       const reader = fixture({ [path]: [
         'on: ' + event,
-        'jobs:', '  check:', '    steps:', '      - uses: actions/checkout@v4',
+        'jobs:', '  check:', '    steps:', '      - uses: actions/checkout@v6',
         '        with: {repository: team/client, token: "${{ secrets.CLIENT_READ }}"}',
       ].join('\n') });
       expect(await checkoutWarnings(reader, 'team', 'app', [workflow])).toEqual([]);
@@ -26,19 +26,19 @@ describe('GitHub checkout access warnings', () => {
   it('ignores ordinary checkouts, other actions, computed selectors and unrelated secrets without requesting the inventory', async () => {
     const reader = fixture({ [path]: [
       'jobs:', '  test:', '    steps:',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: TEAM/APP, token: "${{ secrets.LOCAL }}"}',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: example/public}',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: example/open, token: "${{ secrets.GITHUB_TOKEN }}"}',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: "${{ matrix.repo }}", token: "${{ secrets.READ }}"}',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: example/private, token: "${{ steps.app.outputs.token }}"}',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: example/private, token: "${{ secrets.READ }}", github-server-url: "https://ghe.example.org"}',
-      '      - uses: actions/checkout@v4',
+      '      - uses: actions/checkout@v6',
       '        with: {repository: example/private, token: "${{ secrets.READ }}", GITHUB-SERVER-URL: "${{ inputs.server }}"}',
       '      - uses: other/checkout@v4',
       '        with: {repository: example/tools, token: "${{ secrets.OTHER }}"}',
