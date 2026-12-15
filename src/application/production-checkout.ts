@@ -10,7 +10,7 @@ import { ProjectSpecRepository } from '../adapters/db/repositories/spec.reposito
 import { projectSpecSchema, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { stripRetiredSpecFields } from '../domain/spec/retired-spec-fields.js';
 import type { CommandContext } from './context.js';
-import { environmentBindingsUnchanged, matchesLocalHandoffDnsExport, matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
+import { environmentBindingsUnchanged, matchesLocalBindingExport, matchesLocalHandoffDnsExport, matchesLocalReleaseExport, publicPlatformBindings } from '../domain/spec/repo-bindings-file.js';
 import { handoffReviewSchema, type HandoffReview } from '../domain/plan/domain-handoff.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { HvError } from './results.js';
@@ -123,12 +123,14 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
   const projectName = project?.name ?? input.project;
   const expectedRepository = repositoryIdentity(project?.gitRemoteUrl) ?? reviewed?.repository;
   const savedEnvironment = saved && ctx.repos.environments.findById(saved.environmentId)?.name;
-  const savedTargets = [reviewed?.environment, savedEnvironment, plan?.environmentName, ...relatedEnvironments];
-  if (Array.isArray(plan?.lockEnvironmentIds)) {
-    for (const id of plan.lockEnvironmentIds) {
-      if (typeof id === 'string') savedTargets.push(ctx.repos.environments.findById(id)?.name);
-    }
-  }
+  const locked = Array.isArray(plan?.lockEnvironmentIds) ? plan.lockEnvironmentIds.map(id =>
+    typeof id === 'string' ? ctx.repos.environments.findById(id)?.name : undefined) : [];
+  const savedTargets = [reviewed?.environment, savedEnvironment, plan?.environmentName, ...relatedEnvironments, ...locked];
+  // The planner supplies the database host. Apply must recover the same relationship from the reviewed plan.
+  const host = command === 'hv_plan' && relatedEnvironments.length === 1 ? relatedEnvironments[0]
+    : command === 'hv_apply' && plan?.scope === 'infrastructure-engine' && savedEnvironment === plan.environmentName
+      && locked.length === 1 && locked[0] === reviewed?.environment ? reviewed?.environment : undefined;
+  const consumerName = command === 'hv_apply' ? savedEnvironment : input.env;
   const knownTargets = [...savedTargets, input.env, input.from, input.to];
   const crossEnvironment = ['credentials', 'domain-handoff', 'shared-database'].includes(String(input.scope));
 
@@ -178,7 +180,14 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
     const handoffTarget = command === 'hv_plan' && input.scope === 'domain-handoff' && spec
       ? commandEnvironment(spec, typeof input.env === 'string' ? input.env : undefined, 'domain-handoff') : handoff?.targetEnvironment;
     const localHandoffExport = matched && spec && handoffTarget ? checkHandoffDnsExport(ctx, root, matched, spec, handoffTarget, handoff) : undefined;
+    // A staging step can export its own bindings between plans. Everything else must still match the host's release commit.
+    const consumer = host && matched && typeof consumerName === 'string' && consumerName !== host
+      && file?.spec.environments[consumerName]?.production === false
+      && published?.spec?.environments[consumerName]?.production === false
+      ? ctx.repos.environments.findByProjectAndName(matched.id, consumerName) : undefined;
     for (const environment of names) {
+      const consumerExport = consumer && environment === host ? (commit: string) =>
+        matchesLocalBindingExport(root, name, consumer, commit, publicPlatformBindings(consumer)) : undefined;
       const checkRelease = command === 'hv_rollback' && matched ? (commit: string) => {
         const env = ctx.repos.environments.findByProjectAndName(matched.id, environment);
         return !!env && matchesLocalReleaseExport(root, name, env, commit,
@@ -198,7 +207,10 @@ export async function checkedProductionSource(ctx: CommandContext, command: stri
         },
         bindingsUnchanged: (commit: string) => environmentBindingsUnchanged(root, name, environment, commit),
       } : undefined;
-      const source = await verifyProductionCheckout(root, name, environment, reviewed, { published, localBindingExport: checkRelease ?? localHandoffExport, ownWrites, teardownTarget, moveHint: command === 'hv_apply' || command === 'hv_launch' });
+      const source = await verifyProductionCheckout(root, name, environment, reviewed, {
+        published, localBindingExport: checkRelease ?? localHandoffExport ?? consumerExport, ownWrites, teardownTarget,
+        moveHint: command === 'hv_apply' || command === 'hv_launch',
+      });
       if (verified && (source.repository !== verified.repository || source.commit !== verified.commit || source.branch !== verified.branch)) {
         throw new HvError('VALIDATION', 'These production targets use different sources. Select one production environment for this change.');
       }

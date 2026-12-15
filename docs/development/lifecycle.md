@@ -212,6 +212,8 @@ Local edits, inspection and staging can use a feature branch or an older checkou
 
 Record the repository, branch and commit in a checkout-backed production plan. Recheck them when applying the saved plan, including after the checkout has pulled newer work. If the branch advanced, review a fresh plan. Existing checkout-backed plans made before this check also need a fresh preview. Local builds use the admitted commit. Managed production CI checks the branch again as described in [CI](ci.md).
 
+When staging uses a production database host, planning and applying still check the host’s published commit. If the local and published setup both mark staging as non-production, the only unpublished change allowed for that host check is this device’s exact export of staging’s bindings. This lets a DNS cleanup continue without publishing an intermediate commit. A direct production change still requires the staging export to be published.
+
 A committed Git revert can restore an earlier desired setup. A new clone can import committed provider bindings offline. When an existing device would replace recorded provider identities, check that the published bindings descend from the version that device imported.
 
 Track publication separately for each environment. When a private update leaves the environment’s public values unchanged, keep its previous publication evidence, including any pending export. A change to the exported identities invalidates that baseline even if an older checkout happens to match the new values. Matching the recorded values with the published bindings establishes it again.
