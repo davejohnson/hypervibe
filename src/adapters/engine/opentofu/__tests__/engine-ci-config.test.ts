@@ -61,14 +61,14 @@ describe.concurrent('CI identity graphs with pinned provider binaries', () => {
       runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
     expect(await engine.validate(gcpSetupBackend, setup)).toEqual({ ok: true });
   }, 300_000);
-  it('validates the Cloud Run dashboard and service, database, cache, storage and queue alarms together', async () => {
+  it.each([undefined, 'oncall@example.org'])('validates the Cloud Run dashboard and service, database, cache, storage and queue alarms together (email %s)', async alarmEmail => {
     const key = observerKey('demo-project', ci.environmentName);
     const services = Object.fromEntries((['web', 'worker', 'cron'] as const).map(workloadKind => [workloadKind, {
       region: 'us-central1', workloadKind,
       serviceId: 'projects/demo-project/locations/us-central1/' + ({ web: 'services', worker: 'workerPools', cron: 'jobs' })[workloadKind] + '/demo-' + workloadKind,
     }]));
     const base = buildGcpPreparationConfiguration({ gcpProjectId: 'demo-project', deployServiceAccountEmail: '', enableApis: ['monitoring.googleapis.com'], grantRoles: [], runtimeGrantRoles: [], runtimeServiceAccountGrantRoles: [] });
-    const dashboard = buildGcpObservationDashboard({ repository: 'owner/app', environmentName: ci.environmentName, services, gcp: { projectId: 'demo-project' } }, key,
+    const dashboard = buildGcpObservationDashboard({ repository: 'owner/app', environmentName: ci.environmentName, services, gcp: { projectId: 'demo-project' }, alarmEmail }, key,
       [...(['database', 'cache', 'storage', 'queue'] as const).map(kind => ({ kind, name: kind, native: 'demo-' + kind, region: 'us-central1' })),
         { kind: 'database', name: 'tenant', native: 'demo-shared-pg', region: 'us-central1', tenantDatabase: 'demo_app' }]);
     expect(await engine.validate(gcpSetupBackend, { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } })).toEqual({ ok: true });

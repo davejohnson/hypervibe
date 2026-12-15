@@ -122,6 +122,7 @@ import { buildManagedDatabaseEnvVars } from '../domain/services/database-env.js'
 import { buildCacheEnvVarsFromComponent } from '../domain/services/cache-env.js';
 import type { ObservedState } from '../domain/ports/observe.port.js';
 import { environmentResourceWarnings } from '../domain/services/environment-resource-parity.service.js';
+import { incidentEmailSuggestions } from '../domain/spec/runtime-observation.js';
 import {
   environmentVariableCoverage,
   introducedEnvironmentVariableCoverageIssues,
@@ -347,11 +348,13 @@ function projectWithSpecGitRemoteUrl(project: Project, spec: ProjectSpec): Proje
     : project;
 }
 
-function repositoryPlanHint(spec: ProjectSpec): string | undefined {
+function repositoryPlanHint(spec: ProjectSpec, offerEmail: boolean): string | undefined {
+  const hints: string[] = [];
+  if (offerEmail) hints.push('Offer incident email without blocking launch. Never infer the recipient. With consent, use hv_spec to set alarms to true and alarmEmail to the chosen address in each selected environment. To decline, set only alarmEmail to false. Preview changes with hv_plan.');
   if (githubCanonicalEnvironment(spec) && Object.values(spec.environments).some(isEngineManaged)) {
-    return 'Review GitHub files and settings with hv_plan scope="repository". Use hv_plan without a scope to review cloud infrastructure.';
+    hints.push('Review GitHub files and settings with hv_plan scope="repository". Use hv_plan without a scope to review cloud infrastructure.');
   }
-  return undefined;
+  return hints.join(' ') || undefined;
 }
 
 function mergeLocalEnvWrites(
@@ -516,12 +519,14 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const checkRuntimeIssues = result.spec.github
           ? unresolvedGitHubCheckRuntimeIssues(result.spec.github, result.spec.runtime)
           : [];
+        const emailOffer = incidentEmailSuggestions(result.spec);
         const warnings = [
           ...(result.adopted && result.source?.kind === 'repo'
             ? [`${result.source.path} changed outside hypervibe; recorded as revision ${result.revision}.`] : []),
           ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
           ...checkRuntimeIssues,
           ...environmentResourceWarnings(result.spec),
+          ...emailOffer,
           ...residencyWarnings(result.spec),
         ];
         return commandSuccess({
@@ -533,7 +538,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           repositoryRuntime,
           runtimeReview,
           connections: requiredConnectionChecklist(ctx, result.spec, { gitRemoteUrl: project.gitRemoteUrl }),
-        }, { warnings, hint: repositoryPlanHint(result.spec) });
+        }, { warnings, hint: repositoryPlanHint(result.spec, emailOffer.length > 0) });
       }
 
       const specProject = typeof spec.project === 'string' && spec.project.trim()
@@ -736,9 +741,11 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         ? unresolvedGitHubCheckRuntimeIssues(result.spec.github, result.spec.runtime)
         : [];
       const nativeDeploys = providerNativeDeployChanges(result.spec, null);
+      const emailOffer = incidentEmailSuggestions(result.spec);
       const warnings = [
         ...careWarnings,
         ...environmentResourceWarnings(result.spec),
+        ...emailOffer,
         ...residencyWarnings(result.spec),
         ...(nativeDeploys.length > 0 ? [nativeDeployConfirmationHint(nativeDeploys)] : []),
         ...(runtimeReview.status === 'review-required' ? [runtimeReview.message] : []),
@@ -765,7 +772,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           connections,
         },
         {
-          hint: [repositoryPlanHint(result.spec), connections.missing.length > 0
+          hint: [repositoryPlanHint(result.spec, emailOffer.length > 0), connections.missing.length > 0
             ? 'Follow each returned connectionAction with hv_connections. For other missing connections use action="describe" with the provider, project and scope.'
             : undefined].filter(Boolean).join(' ') || undefined,
           warnings,
