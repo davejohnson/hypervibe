@@ -25,8 +25,10 @@ export async function waitForReview(planId: string, reviewDigest: string, waitSe
         return commandSuccess({ planId, status: 'pending' }, { agentInstruction: { action: 'stop_and_report',
           message: 'Stop waiting. The review is still open. Leave its link in chat. When the user returns, check this same review for a decision.' } });
       }
-      return commandSuccess({ planId, status: 'pending' }, { agentInstruction: { action: 'continue',
-        message: 'The review is still open. Repeat hv_review_wait using the original waitForApproval fields. Stop if the user declines.' } });
+      return commandSuccess({ planId, status: 'pending', suggestedCall: {
+        command: 'hv_review_wait', input: { planId, reviewDigest, waitUntil, waitSeconds: 45 },
+      } }, { agentInstruction: { action: 'continue',
+        message: 'While awaiting browser approval, use suggestedCall. Keep the original deadline. Stop if the user declines.' } });
     }
     await delay(Math.min(1000, remaining));
   }

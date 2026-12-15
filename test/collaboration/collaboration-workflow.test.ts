@@ -382,5 +382,6 @@ describe('two-user collaboration workflow (isolated installations + shared Git r
     const carolConflict = await carol.run('hv_spec', { project: 'bindings-sync', spec: {} });
     expect(carolConflict.ok).toBe(false);
     expect(carolConflict.error?.message).toMatch(/bindings conflict/i);
+    expect(carolConflict.hint).toMatch(/hv_runs.*progress.*checkout/i);
   }, 30_000);
 });

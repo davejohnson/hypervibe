@@ -383,9 +383,14 @@ describe('launch exact saved-plan approval', () => {
       } });
       const { reviewUrl, waitForApproval } = review.data as { reviewUrl: string; waitForApproval: { planId: string; reviewDigest: string } };
       const check = () => f.commands.execute('hv_review_wait', { ...waitForApproval, waitSeconds: 0 });
+      expect(await check()).toMatchObject({ data: { status: 'pending', suggestedCall: {
+        command: 'hv_review_wait', input: { ...waitForApproval, waitSeconds: 45 },
+      } } });
       const later = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 6 * 60_000);
       try {
-        expect(await check()).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+        const expired = await check();
+        expect(expired).toMatchObject({ data: { status: 'pending' }, agentInstruction: { action: 'stop_and_report' } });
+        expect(expired.data).not.toHaveProperty('suggestedCall');
       } finally { later.mockRestore(); }
       vi.unstubAllGlobals();
       const html = await (await fetch(reviewUrl)).text();
