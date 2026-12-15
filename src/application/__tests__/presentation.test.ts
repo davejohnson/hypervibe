@@ -1,8 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { formatCommandResult, PRESENTED_COMMAND_IDS } from '../presentation.js';
 import { commandError, commandSuccess } from '../results.js';
+import { connectionSetupDetails } from '../../domain/services/connection-guidance.js';
 
 describe('command presentation', () => {
+  it('keeps handoff links intact for people and agents reading text only', () => {
+    const key = { key: 'STRIPE_SECRET_KEY', recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys' };
+    const waiting = formatCommandResult('hv_secrets', commandSuccess({ status: 'needs_secrets', keySetup: [key] }));
+    expect.soft(waiting).toContain('SECRETS PENDING');
+    expect.soft(waiting).toContain(key.recommendedSetupUrl);
+    expect.soft(formatCommandResult('hv_cloud_connections', commandSuccess({ status: 'partial' }))).toContain('CONNECTIONS PARTIAL');
+    const review = 'https://hypervibe.dev/app/workflow-access?source=a%2Fb&target=a%2Fc&workflow=test.yml';
+    const setup = connectionSetupDetails('github', { project: 'demo', requiredCredentialKeys: ['packageReadToken'] });
+    const ci = formatCommandResult('hv_ci_status', commandSuccess({
+      workflowAccess: [{ workflow: 'test.yml', target: 'a/c', secretName: 'READ', recommendedSetupUrl: review }],
+      diagnostics: [{ code: 'GHCR_IMAGE_PULL_FORBIDDEN', connectionSetup: setup }],
+    }));
+    expect.soft(ci).toContain(review);
+    expect.soft(ci).toContain(setup.recommendedSetupUrl);
+  });
+
   it.each(['running', 'failed', 'unknown', 'succeeded'])('names the actual CI run outcome for %s', phase => {
     const text = formatCommandResult('hv_ci_status', commandSuccess({
       project: 'storefront', repository: 'owner/shop', runId: '42', attempt: '2', phase, sha: 'abcdef', definition: 'live.yml',

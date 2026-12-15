@@ -255,7 +255,7 @@ const CONNECTION_SETUP_AGENT_MESSAGE = `Stop before dependent work. Use connecti
 
 function connectionSetupAgentMessage(data: Record<string, unknown>): string {
   const setups = (Array.isArray(data.connectionSetup) ? data.connectionSetup : [data.connectionSetup]).filter(isRecord);
-  if (setups.some(setup => !setup.setupMethod || isCredentialForm(setup.setupMethod))) return CONNECTION_SETUP_AGENT_MESSAGE;
+  if (setups.some(setup => isCredentialForm(setup.setupMethod))) return CONNECTION_SETUP_AGENT_MESSAGE;
   if (setups.some(setup => setup.setupMethod === 'sign-in')) {
     return `Start the browser sign-in using credentialExample. Share the returned link and any code. Let the person sign in and approve, then repeat the command to finish. Only if a separate key role is listed, share its exact creationUrl afterwards. Use existing access or bootstrap for other entries. ${CREDENTIAL_HANDOFF}`;
   }
@@ -269,16 +269,17 @@ function credentialRequest(data: Record<string, unknown>): string | undefined {
     const form = isNonEmptyArrayField(data, 'keySetup') ? ' If a new key is needed, share its exact clickable keySetup[].recommendedSetupUrl.' : '';
     return `${page}${form} Never guess an issuer or link. ${CREDENTIAL_HANDOFF}`;
   }
-  if (isRecord(data.connectionSetup)) {
+  if (isRecord(data.connectionSetup) && isCredentialForm(data.connectionSetup.setupMethod)) {
     if (data.status === 'waiting' || data.status === 'needs_connection') {
       return `Use connectionSetup for the provider form. ${FORM_LINK_INSTRUCTION} Share data.url separately for private entry when present. Otherwise follow the returned instructions to reopen the page. Wait for the person to finish.`;
     }
-    if (isCredentialForm(data.connectionSetup.setupMethod)) return FORM_LINK_INSTRUCTION;
+    return FORM_LINK_INSTRUCTION;
   }
   const review = isNonEmptyArrayField(data, 'workflowAccess')
     ? 'Check for existing organization or environment access first. If both repositories are private, share the exact clickable workflowAccess[].recommendedSetupUrl for owner review when present. If the target is private and review is unavailable, ask how the job gets access. Never infer a personal token requirement from a missing secret.'
     : '';
-  if (Array.isArray(data.diagnostics) && data.diagnostics.some(entry => isRecord(entry) && entry.connectionSetup)) {
+  if (Array.isArray(data.diagnostics) && data.diagnostics.some(entry =>
+    isRecord(entry) && isRecord(entry.connectionSetup) && isCredentialForm(entry.connectionSetup.setupMethod))) {
     return `${review} Use diagnostics[].connectionSetup for the separate provider credential. ${FORM_LINK_INSTRUCTION}`.trim();
   }
   return review ? `${review} ${CREDENTIAL_HANDOFF}` : undefined;
@@ -304,6 +305,13 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
       message: 'Part of this did not complete, and retrying or taking a different path needs the user to agree. Read the receipts, weigh them against what the user asked for, and tell them in two or three plain sentences what is now live, what did not happen and what you recommend, then offer to do it. Leave out resource names and internals they do not need to act on.',
     };
   }
+  if ((data.status === 'pending' || data.status === 'approval_required') && typeof data.verificationUrl === 'string') {
+    const code = typeof data.comparisonCode === 'string' ? ' and comparisonCode' : typeof data.userCode === 'string' ? ' and userCode' : '';
+    return {
+      action: 'ask_user',
+      message: `Share the exact clickable verificationUrl${code}. Ask the owner to check the scope and any code before approving. Never open or operate the page for them. Wait for approval. It covers only this step.`,
+    };
+  }
   const request = credentialRequest(data);
   return request ? { action: 'ask_user', message: request } : undefined;
 }
@@ -318,13 +326,13 @@ function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvel
   if (code === 'CONFIRM_REQUIRED') {
     return {
       action: 'ask_user',
-      message: 'Stop here. Report the confirmation requirement and ask the user before rerunning with confirm=true or confirmActions.',
+      message: 'Stop here. Explain the exact action and ask for the required approval. Follow the returned confirmation steps. Never assume a flag can replace an owner review.',
     };
   }
   if (code === 'MISSING_CONNECTION') {
     return {
       action: 'ask_user',
-      message: CONNECTION_SETUP_AGENT_MESSAGE,
+      message: `Stop dependent work. Explain what access is missing. Follow the returned recovery instructions. Do not assume a new key is needed. ${CREDENTIAL_HANDOFF}`,
     };
   }
   return {
@@ -724,6 +732,18 @@ function formatArray(key: string, values: unknown[]): string[] {
   if (values.length === 0) return [`${titleForKey(key)}: none`];
   if (key === 'logs') return formatLogs(values);
   const lines = [`${titleForKey(key)}: ${values.length}`];
+  // Text-only clients need the same usable links as structuredContent. Table cells clip URLs.
+  if (key === 'keySetup' || key === 'workflowAccess') {
+    for (const entry of values.filter(isRecord)) {
+      const label = key === 'keySetup' ? entry.key : `${entry.workflow} → ${entry.target} (${entry.secretName})`;
+      lines.push(`  - ${label}${entry.recommendedSetupUrl ? `: ${entry.recommendedSetupUrl}` : ''}`);
+    }
+    return lines;
+  }
+  if (key === 'diagnostics') {
+    const setups = values.filter(isRecord).map(entry => entry.connectionSetup).filter(isRecord);
+    if (setups.length) lines.push(...formatConnectionSetup(setups));
+  }
   const preserveAsRows = ['actions', 'drift', 'unmanaged', 'blocked', 'actionScopedBlocked', 'storage', 'receipts', 'required', 'missing'];
   if (!preserveAsRows.includes(key)) {
     const table = formatRecordTable(key, values);
@@ -861,6 +881,8 @@ function formatRecordLines(record: Record<string, unknown>): string[] {
       lines.push(...formatConnections(value));
     } else if (key === 'connectionSetup') {
       lines.push(...formatConnectionSetup(value));
+    } else if (key === 'suggestedCall' && isRecord(value)) {
+      lines.push(`Suggested Call: ${JSON.stringify(value)}`);
     } else if (key === 'observed' && isRecord(value)) {
       lines.push(`${titleForKey(key)}: ${summarizeValue(value)}`);
       const simpleEntries = Object.entries(value)

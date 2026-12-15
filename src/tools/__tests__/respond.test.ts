@@ -111,22 +111,19 @@ describe('toolSuccess', () => {
 
   it('tells agents to hand the user concrete connection setup links', () => {
     const body = parse(toolSuccess({
-      blocked: [{ provider: 'github', scope: 'davejohnson/livetrainer' }],
+      blocked: [{ provider: 'stripe', scope: 'development' }],
       connectionSetup: [{
-        provider: 'github',
-        recommendedSetupUrl: 'https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages',
-        setupUrls: [
-          'Create recommended combined classic token: https://github.com/settings/tokens/new?scopes=repo,workflow,read:packages',
-        ],
-        requiredPermissions: ['repo, workflow, read:packages'],
-        credentialExample: 'hv_connections project="livetrainer" provider="github" scope="davejohnson/livetrainer" credentialsRef="dotenv:/absolute/path/.env#NODE_AUTH_TOKEN"',
+        provider: 'stripe',
+        setupMethod: 'manual',
+        recommendedSetupUrl: 'https://dashboard.stripe.com/apikeys',
+        credentialExample: 'hv_connections provider="stripe" scope="development" credentialsRef="dotenv:/absolute/path/.env#STRIPE_SECRET_KEY"',
       }],
     }));
 
     expect(body.agentInstruction).toMatchObject({ action: 'ask_user' });
     expect(body.agentInstruction?.message).toContain('exact clickable setup links');
     expect(body.agentInstruction?.message).toContain('Never use browser automation');
-    expect(body.agentInstruction?.message).toContain('credentialExample');
+    expect(body.agentInstruction?.message).toContain('complete credentialExample');
     expect(body.agentInstruction?.message).toContain('real local path');
     expect(body.agentInstruction?.message).toContain('Never summarize this as a vague');
   });
@@ -206,14 +203,14 @@ describe('toolError', () => {
     expect(rendered(response)).not.toContain('**');
   });
 
-  it('defaults missing connection errors to stop-and-ask guidance', () => {
+  it('stops without inventing a form or a command when setup details are absent', () => {
     const response = toolError('MISSING_CONNECTION', 'No Cloudflare connection');
     const body = parse(response);
     expect(body.agentInstruction).toMatchObject({
       action: 'ask_user',
     });
     expect(rendered(response)).toContain('Never use browser automation');
-    expect(rendered(response)).toContain('complete credentialExample');
+    expect(rendered(response)).not.toMatch(/recommendedSetupUrl|credentialExample/);
   });
 
   it('renders connection setup details as visible bullets instead of one long paragraph', () => {
@@ -221,6 +218,7 @@ describe('toolError', () => {
       details: {
         connectionSetup: {
           provider: 'cloudflare',
+          setupMethod: 'prefilled',
           scope: 'hlspropertycare.com',
           tokenType: 'Cloudflare Account API Token for DNS',
           recommendedSetupUrl: 'https://dash.cloudflare.com/?to=/:account/api-tokens',

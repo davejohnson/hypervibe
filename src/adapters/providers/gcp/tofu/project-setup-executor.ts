@@ -539,7 +539,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
           || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
             || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)
             || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])))) {
-          return { ...fail('This exact setup and its connection scope still need approval. Open the saved review before continuing.'),
+          return { ...fail('This exact setup and its connection scope still need approval. Share the saved review and wait for the owner to approve it.'),
             ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
         }
       }

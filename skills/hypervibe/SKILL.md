@@ -578,12 +578,11 @@ describe that gap rather than claiming a proven live path.
 
 ## Present the next step accurately
 
-- Every manual provider step comes with a clickable deep link to the exact
-  page or pre-filled form (for example the Cloudflare token form with its
-  permissions already selected), never only a list of settings to find by
-  hand. When a result names missing permissions without a link, get one from
-  `hv_connections action="describe"` before replying.
-- For a form the user must complete, first request contextual guidance through
+- Follow `connectionSetup.setupMethod`. Use sign-in, existing native access,
+  bootstrap or a private reference when indicated. Only `manual` and
+  `prefilled` select a credential form. Verify a saved connection first.
+  A failed check alone is no reason to request a new key.
+- If a provider credential form needs setup guidance, request it through
   `hv_connections action="describe"` with the known `provider` and `scope`, plus `project` only
   when already initialized. Generic provider discovery is not completed scoped
   setup. Lead with the tool's direct clickable URL.
@@ -593,7 +592,8 @@ describe that gap rather than claiming a proven live path.
   invent unsupported parameters, or put secrets in a URL. If an applicable
   supported prefill is missing, report the guidance gap rather than claiming it
   is already filled.
-- Share links and leave credential and secret forms to the person. Never use
+- Share the exact `verificationUrl` and any `userCode` or `comparisonCode`
+  for pending approvals. Leave approval, credential and secret forms to the person. Never use
   browser automation to open, inspect, fill or submit them. Run Hypervibe's
   sign-in or private entry command when requested. Its local `url` is separate
   from the issuer's `recommendedSetupUrl`. Use `keySetup` for known app keys.
@@ -611,10 +611,10 @@ describe that gap rather than claiming a proven live path.
   [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and
-  chooses repositories, then call it again. Never ask the person to create or
-  paste a GitHub token. For a Railway deployment that pulls its image from GitHub, when
-  `connectionSetup` asks for the `read:packages` key Railway needs to pull the
-  app's private image, run its exact command
+  chooses repositories, then call it again. Repository sign-in needs no
+  personal token. Only when `connectionSetup` requests a separate
+  `read:packages` key for Railway to pull a private image, share the
+  prefilled link and run its exact command
   (`hv_connections provider="github" action="connect" role="packageReadToken"`);
   the person pastes the key on the local page it opens.
 - SendGrid, Railway and Cloudflare: `hv_connections provider="sendgrid"`,

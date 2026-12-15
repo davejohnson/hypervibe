@@ -38,13 +38,17 @@ function publicConnectionSummary(connection: VerifiedHypervibeCloudConnection) {
   };
 }
 
-function publicPendingSummary(connection: PendingHypervibeCloudConnection) {
-  return {
+function pendingPairing(connection: PendingHypervibeCloudConnection, retryAfterSeconds?: number) {
+  return commandSuccess({
     status: connection.status, repository: connection.repository, userCode: connection.userCode,
     verificationUrl: connection.verificationUrl, expiresAt: connection.expiresAt,
+    ...(retryAfterSeconds !== undefined && { retryAfterSeconds }),
     ...(connection.localSource ? { localSource: connection.localSource } : {}),
     ...(connection.sourceBranch ? { sourceBranch: connection.sourceBranch } : {}),
-  };
+  }, {
+    hint: 'After the owner approves reporting for this repository, check pairing with action="status".',
+    next: ['hv_cloud_pair'],
+  });
 }
 
 function decryptConnection(
@@ -128,13 +132,7 @@ export function registerHvCloudTools(
         assertPendingSourceBranch(requestedBranch, connection.sourceBranch);
         const result = await createClient(baseUrl).exchange(connection.deviceCode);
         if (result.status === 'pending') {
-          return commandSuccess({
-            ...publicPendingSummary(connection),
-            retryAfterSeconds: result.retryAfterSeconds,
-          }, {
-            hint: 'Approve this repository in the browser, then run hypervibe cloud pair --action status again.',
-            next: ['hv_cloud_pair'],
-          });
+          return pendingPairing(connection, result.retryAfterSeconds);
         }
 
         const verified: VerifiedHypervibeCloudConnection = {
@@ -169,10 +167,7 @@ export function registerHvCloudTools(
         && new Date(connection.expiresAt).getTime() > now().getTime()
       ) {
         assertPendingSourceBranch(requestedBranch, connection.sourceBranch);
-        return commandSuccess(publicPendingSummary(connection), {
-          hint: 'Open the approval link, then run hypervibe cloud pair --action status.',
-          next: ['hv_cloud_pair'],
-        });
+        return pendingPairing(connection);
       }
 
       const sourceBranch = resolveCloudSourceBranch(primaryWorkspaceDirectory(), requestedBranch, connection?.status === 'pending' ? connection : undefined);
@@ -201,17 +196,12 @@ export function registerHvCloudTools(
           if (row?.status === 'verified' && winner.status === 'verified') return commandSuccess(publicConnectionSummary(winner));
           if (row?.status === 'pending' && winner.status === 'pending' && Date.parse(winner.expiresAt) > now().getTime()) {
             assertPendingSourceBranch(requestedBranch, winner.sourceBranch);
-            return commandSuccess(publicPendingSummary(winner), {
-              hint: 'Open the active approval link, then run hypervibe cloud pair --action status.', next: ['hv_cloud_pair'],
-            });
+            return pendingPairing(winner);
           }
         }
         throw new HvError('VALIDATION', 'The saved pairing changed while starting browser approval. Check the current pairing status.');
       }
-      return commandSuccess(publicPendingSummary(pending), {
-        hint: 'Open the approval link, then run hypervibe cloud pair --action status.',
-        next: ['hv_cloud_pair'],
-      });
+      return pendingPairing(pending);
     })
   );
 }

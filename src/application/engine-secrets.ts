@@ -264,7 +264,7 @@ export async function collectOutsideKeys(ctx: CommandContext, params: {
     // Only forward reviewed issuer links. The fields can also contain local paths and private file choices.
     const keySetup = fields.flatMap(field => field.link ? [{ key: field.id, recommendedSetupUrl: field.link.url }] : []);
     return { status: 'needs_secrets', keys, ...(collected.url ? { url: collected.url } : {}), ...(keySetup.length && { keySetup }),
-      message: collected.message ?? `Open the page and add ${keys.join(', ')}; then run the same command again.` };
+      message: collected.message ?? `Ask the person to add ${keys.join(', ')} privately on the page, then run the same command again.` };
   }
   return { status: 'collected', keys };
 }

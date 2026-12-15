@@ -36,7 +36,7 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         .describe('Exact confirmActions from a needs_confirmation result, passed only after the user approved them.'),
     },
     wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, setupPreviewId, planId, confirmActions, approveAccess }) => {
-      if (approveAccess?.includes('ci-release')) return commandError('VALIDATION', 'Open the saved CI release access review and continue using its browser approval.');
+      if (approveAccess?.includes('ci-release')) return commandError('VALIDATION', 'Share the saved CI release access review with the owner and wait for their browser approval.');
       if (browserAccess === 'ci-release' && stopAfter && stopAfter !== 'ci-workflow') {
         return commandError('VALIDATION', 'This browser approval is for preparing the release workflow. Continue with stopAfter=ci-workflow.');
       }

@@ -76,7 +76,7 @@ async function runSavedCheck(input: AccessProbeRequest) {
   );
   if (input.requireBrowserApproval) {
     if (!saved || !planId || !readReviewApproval(getDataDir(), planId, reviewDigest('probe', project.id, target.projectId, planId, saved.plan))) {
-      return { success: false, planId, error: 'This exact access check still needs browser approval. Open the saved review before continuing.' };
+      return { success: false, planId, error: 'This exact access check still needs browser approval. Share the saved review and wait for the owner to approve it.' };
     }
   }
   if (saved?.run.status === 'passed')

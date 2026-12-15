@@ -2085,7 +2085,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       }
       if (outcome.kind === 'blocked') {
         if (outcome.reviewPlanId) return commandError('VALIDATION', 'This exact saved plan has no current browser approval.', {
-          details: { planId: outcome.reviewPlanId }, hint: 'Open its review to see its current status. An expired or changed plan needs a new review.',
+          details: { planId: outcome.reviewPlanId }, hint: 'Share the review link so the owner can check the current status. An expired or changed plan needs a new review.',
           next: ['hv_runs'],
         });
         const recovery = planBlockRecovery(outcome.applyBlocked, { project: project.name, gitRemoteUrl: project.gitRemoteUrl, nextCall: outcome.nextCall,

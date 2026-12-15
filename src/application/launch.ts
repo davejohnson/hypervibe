@@ -501,7 +501,7 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     if (conflict) return { status: 'blocked', message: conflict };
     if (!params.billingAccountName) {
       if (accounts.length === 0) {
-        return { status: 'blocked', message: 'Your Google login cannot see any open billing account. Open https://console.cloud.google.com/billing to create one or get access, then run hv_launch again.' };
+        return { status: 'blocked', message: 'Your Google login cannot see any open billing account. Share https://console.cloud.google.com/billing with the owner. Once they create an account or get access, run hv_launch again.' };
       }
       const bundledIds = new Set(bootstrapAddons.map((addon) => addon.id === 'cache' ? 'memorystore' : addon.id));
       const remainingResourceAccess = resourceAccess.filter((entry) => !bundledIds.has(entry.id as never));

@@ -202,7 +202,7 @@ export async function buildImage(target: AwsBuildTarget, source: AwsBuildSource,
     if (refused.name !== 'AccountLimitExceededException' || !/more than 0 /.test(refused.message ?? '')) throw error;
     // The quota page for small Linux builds, the size Hypervibe uses. The general support form leads to a chat assistant instead.
     const quotaUrl = `https://${region}.console.aws.amazon.com/servicequotas/home/services/codebuild/quotas/L-9D07B6EF`;
-    return { error: `AWS does not let this account run builds yet: its limit in ${region} is zero, which is common for a new account. Open ${quotaUrl}, choose "Request increase at account level" and ask for 5 (free), then run this again once AWS approves it.` };
+    return { error: `AWS does not let this account run builds yet: its limit in ${region} is zero, which is common for a new account. Ask the account owner to visit ${quotaUrl}, choose "Request increase at account level" and request 5 (free). Run this again once AWS approves it.` };
   }
   const id = started.build?.id;
   if (!id) return { error: 'CodeBuild did not start the build.' };

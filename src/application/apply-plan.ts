@@ -840,7 +840,7 @@ export async function executePlanApply(ctx: CommandContext, params: {
   if (params.useBrowserApproval) {
     const confirmed = browserApprovedRunActions(loaded.run, project.id);
     if (!confirmed) return { kind: 'blocked', ...(loaded.run.projectId === project.id && { reviewPlanId: planId }), applyBlocked: [{ category: 'prerequisite', provider: 'hypervibe',
-      reason: 'This exact saved plan still needs browser approval. Open the review before applying it.' }] };
+      reason: 'This exact saved plan still needs browser approval. Share the review and wait for the owner to approve it.' }] };
     params = { ...params, confirmActions: confirmed };
   }
   // Older persisted plans may put GitHub secret writes before reviewed file
