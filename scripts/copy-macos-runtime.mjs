@@ -1,7 +1,8 @@
 import { cpSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 
-const [dist, modules, server, target] = process.argv.slice(2);
+const [stage, server, target] = process.argv.slice(2);
+const modules = join(stage, 'node_modules');
 const sqlite = join('better-sqlite3', 'prebuilds');
 const sodium = join('sodium-native', 'prebuilds');
 const sqliteBinary = join(sqlite, target + '.node');
@@ -9,7 +10,7 @@ const sodiumBinary = join(sodium, target, 'sodium-native.node');
 
 // TypeScript, source maps and build metadata are never loaded by the packaged server.
 const runtimeFile = file => !/\.(?:[cm]?ts|map|tsbuildinfo)$/.test(file);
-cpSync(dist, join(server, 'dist'), { recursive: true, filter: runtimeFile });
+cpSync(join(stage, 'dist'), join(server, 'dist'), { recursive: true, filter: runtimeFile });
 cpSync(modules, join(server, 'node_modules'), {
   recursive: true,
   verbatimSymlinks: true,

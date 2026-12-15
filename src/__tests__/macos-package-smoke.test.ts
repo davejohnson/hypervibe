@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { execFile, execFileSync, spawnSync } from 'node:child_process';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -36,18 +36,13 @@ function bundle(fault = '') {
   const callerHome = path.join(directory, 'caller-home');
   const calls = path.join(directory, 'calls.jsonl');
   for (const location of [server, runtime, path.dirname(launcher), consumer, callerHome]) mkdirSync(location, { recursive: true });
-  if (fault) {
-    cpSync(compiled, path.join(server, 'dist'), { recursive: true });
-    symlinkSync(path.join(root, 'node_modules'), path.join(server, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
-  } else {
-    execFileSync(process.execPath, [path.join(root, 'scripts/copy-macos-runtime.mjs'),
-      compiled, path.join(root, 'node_modules'), server, process.platform + '-' + process.arch]);
-  }
+  cpSync(compiled, path.join(server, 'dist'), { recursive: true });
   if (fault === 'wrong-google-registration') {
     writeFileSync(path.join(server, 'dist/adapters/providers/gcp/google-desktop-client.json'), '{"clientId":"mismatched-registration"}');
   }
   cpSync(path.join(root, 'package.json'), path.join(server, 'package.json'));
   if (fault !== 'missing-runtime-template') cpSync(path.join(root, 'templates'), path.join(server, 'templates'), { recursive: true });
+  symlinkSync(path.join(root, 'node_modules'), path.join(server, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
   symlinkSync(process.execPath, path.join(runtime, 'node'));
   if (fault !== 'missing-skill') cpSync(path.join(root, 'skills'), path.join(server, 'skills'), { recursive: true });
   if (fault === 'modified-skill') writeFileSync(path.join(server, 'skills/hypervibe/SKILL.md'), 'Incomplete bundled workflow\n');
@@ -93,6 +88,28 @@ child.on('error',()=>process.exit(1));child.on('exit',code=>process.exit(code??1
 }
 
 describe('macOS packaged launcher smoke', () => {
+  it.each(['darwin-arm64', 'darwin-x64'])('keeps only the runtime files for %s', target => {
+    const stage = mkdtempSync(path.join(tmpdir(), 'hypervibe-macos-runtime-'));
+    const server = path.join(stage, 'server');
+    try {
+      for (const name of ['better-sqlite3', 'sodium-native', 'zod']) {
+        cpSync(path.join(root, 'node_modules', name), path.join(stage, 'node_modules', name), { recursive: true });
+      }
+      mkdirSync(path.join(stage, 'dist'));
+      for (const name of ['mcp.js', 'mcp.js.map', 'mcp.d.ts']) writeFileSync(path.join(stage, 'dist', name), '');
+      execFileSync(process.execPath, [path.join(root, 'scripts/copy-macos-runtime.mjs'), stage, server, target]);
+      const modules = path.join(server, 'node_modules');
+      expect(readdirSync(path.join(server, 'dist'))).toEqual(['mcp.js']);
+      expect(readdirSync(path.join(modules, 'better-sqlite3/prebuilds'))).toEqual([target + '.node']);
+      expect(readdirSync(path.join(modules, 'sodium-native/prebuilds'))).toEqual([target]);
+      expect(existsSync(path.join(modules, 'better-sqlite3/deps'))).toBe(false);
+      expect(existsSync(path.join(modules, 'zod/index.d.ts'))).toBe(false);
+      expect(existsSync(path.join(modules, 'zod/index.js'))).toBe(true);
+    } finally {
+      rmSync(stage, { recursive: true, force: true });
+    }
+  });
+
   it.concurrent.each(['missing-runtime-template', 'missing-skill', 'modified-skill', 'wrong-package-version', 'wrong-server-version', 'wrong-google-registration',
     'missing-guidance', 'missing-form-label', 'false-current-check'])(
     'rejects %s despite a valid MCP handshake and core tools', async fault => {
@@ -114,10 +131,6 @@ describe('macOS packaged launcher smoke', () => {
   it.concurrent('checks and installs the canonical bundled skill through the launcher in an isolated home', async () => {
     const fixture = bundle();
     try {
-      const modules = path.join(fixture.server, 'node_modules');
-      expect(existsSync(path.join(modules, 'better-sqlite3/deps/sqlite3/sqlite3.c'))).toBe(false);
-      expect(existsSync(path.join(modules, 'sodium-native/prebuilds/android-arm64'))).toBe(false);
-      expect(existsSync(path.join(modules, 'zod/index.d.ts'))).toBe(false);
       const result = await fixture.run();
       expect(result.status, result.stderr || result.stdout).toBe(0);
       expect(result.stdout).toContain('Bundled Hypervibe MCP smoke passed');
