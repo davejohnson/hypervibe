@@ -45,6 +45,7 @@ chains of checks that verify one another.
 | Cloud scope, installation or support claims | [Common journey and acceptance evidence](docs/development/user-journey.md), [support matrix](docs/development/support-matrix.md) |
 | New features, scope decisions or customer-facing changes | [Personas and scope gates](docs/development/product.md#who-we-build-and-write-for), [persona review skill](.agents/skills/hypervibe-personas/SKILL.md), and the `product-design` skill for substantive design |
 | Provider APIs or resource changes | [Provider evidence](docs/development/provider-evidence.md), [lifecycle](docs/development/lifecycle.md) |
+| Tool results, agent instructions, credential requests or approval recovery | [Agent handoff contract](docs/connection-form-links.md#agent-handoff-contract). Return structured setup or approval data. Let the shared command result choose the instruction. |
 | Access, deployment or recovery | [Connections](docs/development/connections.md), [CI](docs/development/ci.md) or [recovery](docs/development/recovery.md) |
 | Interfaces, macOS, PRs or releases | [Development workflow](docs/development/workflow.md) |
 

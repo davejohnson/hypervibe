@@ -266,6 +266,10 @@ merely because a newly chosen default differs.
 
 ## Connections And Secrets
 
+The [agent handoff contract](docs/connection-form-links.md#agent-handoff-contract)
+defines how commands distinguish sign-in, credential forms, private entry,
+approval and recovery. MCP and CLI present the same redacted result.
+
 Discover required access early. Prefer verified scoped connections, supported
 browser sign-in and safe credential references. Cloud login, billing attachment,
 secret import and runtime credential delivery are different authorities.

@@ -35,22 +35,53 @@ not additional claims about their browser-form schemas.
 The agent shares the exact clickable link. The person reviews permissions,
 creates the key and enters it privately. Never use browser automation to open,
 inspect, fill or submit a credential or secret page. Hypervibe can still start
-its own sign-in and private entry pages. A missing link is a guidance gap.
+its own sign-in and private entry pages. A missing link for a `manual` or
+`prefilled` provider form is a guidance gap.
 
 | What the person needs | What the tool returns |
 | --- | --- |
-| Connect a provider | Use `connectionSetup.recommendedSetupUrl` for the provider form. The same setup accompanies a pending key page. Its separate `url` is where the person pastes the key. |
+| Connect a provider | Follow `connectionSetup.setupMethod`. When a key is required, share `recommendedSetupUrl` for the provider form. A separate `url` is where the person enters the key privately. |
 | Add app keys | `keySetup` pairs known keys with each issuer's `recommendedSetupUrl`. The private page can also offer existing file values. Unknown issuers get no invented link. |
 | Let a workflow read a second repository | Check for existing access. Share the [owner review](github-infrastructure.md#let-a-workflow-read-a-second-private-repository) from `workflowAccess` when eligible. A missing secret alone never calls for creating a personal token. |
 | Replace the GitHub key for Railway image pulls | A matching log diagnostic includes `connectionSetup` only when the project uses that key. Use its project-labelled form and private connection command. |
 
-Declare the provider’s `setupMethod` in the shared connection guidance.
-Use `prefilled` for a reviewed template and `manual` for a direct setup page.
-For `sign-in`, `native`, `bootstrap` or `reference`, start with that access
-method. A documentation link alone is no reason to ask for a key.
-Keep new credential roles and issuer links in the shared catalog. Return
-the setup data so the command result can give the agent the same instructions
-across tools.
+## Agent handoff contract
+
+When changing a command, **return what Hypervibe knows and let the shared
+result choose the next step**. A failed provider call, a help URL or
+`MISSING_CONNECTION` alone cannot establish that a person needs a new key.
+
+| Evidence | What the command returns | What the agent does |
+| --- | --- | --- |
+| A provider connection is missing | Use `connectionSetupOptions(provider, context)` for `error.details.connectionSetup`. For discovery, waiting pages and plan blockers use `connectionSetupDetails` in `data.connectionSetup` (one entry or a list). | Follow the method for each entry. Stop work that depends on missing access. |
+| A saved connection needs verification | Use `connectionVerificationMessage` with the saved provider and scope. For adapter failures, use `connectionFailureOptions`. Only set `connectionMissing` on confirmed absence. | Verify that connection first. Never infer a replacement key from an adapter failure. |
+| A hosted approval is pending | Return `status: pending` or `approval_required`, `verificationUrl` and `userCode` or `comparisonCode`. Put the exact next action after approval in `hint`. | Share the intact link and code. The owner checks the scope and approves. Never operate the page. |
+| Access was rejected or expired | Return the scoped recovery action. For credential requests, `error.details.suggestedCall` uses `hv_cloud_requests` with `action="authorize"`. | Restore access only. Check status before resuming. Never replay a confirmed write, invitation or one-time import. |
+
+Declare `setupMethod` in [connection guidance](../src/domain/services/connection-guidance.ts).
+For `sign-in`, run the returned sign-in command and share any code and link.
+For `native`, `bootstrap` and `reference`, use existing access, the supported
+setup flow or a private reference respectively. Only `manual` and `prefilled`
+select a credential form. They require a reviewed direct link. Add roles and
+issuer URLs to the [shared catalog](../src/domain/services/connection-roles.ts).
+Pass known project, environment, scope and required keys into the builder.
+Reuse its URL verbatim on the private page. Keep secret values out of all links.
+
+For example, missing GitHub repository access selects `sign-in`. Only a
+configured Railway image pull can require the separate `packageReadToken`
+role. If both are missing, finish sign-in first. Never turn a checkout warning
+into a request for that key.
+
+Use [command results](../src/application/results.ts) for the redacted MCP
+and CLI envelope. An explicit `agentInstruction` overrides the default.
+Reserve it for a distinct decision or recovery step. Use `continue` for a
+safe next call, `ask_user` for a human decision and `stop_and_report` when
+an outcome is uncertain. Keep sign-in, billing, invitation, import and apply
+approvals separate. A hint, client prompt or skill must agree with the result.
+
+Check both structured data and the text shown by `formatCommandResult`.
+Keep URLs, approval codes and the full redacted `suggestedCall` intact.
+Waiting, partial and blocked results must never be labelled complete.
 
 ## Validation
 
@@ -58,6 +89,10 @@ The provider check covers registered providers, secret managers and their
 credential roles. The architecture check flags common hardcoded token URLs
 and requests outside shared guidance and private forms. Review new wording
 and provider-specific URLs that the check might miss.
+
+Before shipping a new path, check the returned fields and the rendered
+instruction together. Extend an existing command test with the nearest case
+where no form is needed. Local fixtures cannot establish live provider behavior.
 
 `src/tools/__tests__/connection-form-links.test.ts` exercises the real MCP server
 and serialized SDK transport for discovery, first setup, and reconnect guidance.
