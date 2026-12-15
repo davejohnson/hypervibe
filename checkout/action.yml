@@ -1,0 +1,35 @@
+name: Hypervibe private checkout
+description: Read one approved private repository from a GitHub-hosted job
+inputs:
+  repository:
+    description: Approved owner/repository
+    required: true
+  path:
+    description: Destination relative to the workspace
+    required: true
+  ref:
+    description: Branch, tag or SHA (defaults to the target's default branch)
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Request temporary read access
+      id: issue
+      shell: bash
+      env:
+        CHECKOUT_REPOSITORY: ${{ inputs.repository }}
+      run: node "$GITHUB_ACTION_PATH/access.cjs" issue
+    - name: Check out approved repository
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        repository: ${{ inputs.repository }}
+        path: ${{ inputs.path }}
+        ref: ${{ inputs.ref }}
+        token: ${{ steps.issue.outputs.token }}
+        persist-credentials: false
+    - name: Revoke temporary read access
+      if: always() && steps.issue.outputs.token != ''
+      shell: bash
+      env:
+        CHECKOUT_TOKEN: ${{ steps.issue.outputs.token }}
+      run: node "$GITHUB_ACTION_PATH/access.cjs" revoke

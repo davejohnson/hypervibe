@@ -306,6 +306,48 @@ Add an IANA timezone such as `America/Vancouver`; omitted timezones default to
 
 Use `hv_status` after a successful deploy workflow to verify the actual service.
 
+## Let a workflow read a second private repository
+
+For a scheduled or manually started job, ask your agent to check GitHub CI
+with `hv_ci_status`. If it finds a missing checkout secret for a repository
+under the same owner, it can offer a prefilled Hypervibe access link. Opening
+the link grants nothing. Check first whether the job already has access
+through an organization secret.
+
+1. The Hypervibe account owner opens the link and selects both private
+   repositories in the same Hypervibe GitHub App installation. GitHub checks
+   that the owner can read the workflow and administers the target.
+2. Review the source workflow, default branch and target. Approve only if
+   you trust everyone who can change the source default branch. Future edits
+   to the approved workflow can read the target's **entire contents and history**.
+3. Hand the task on the confirmation page to your coding agent. Keep the
+   source checkout and existing job permissions. Add `id-token: write` to
+   that job and replace just the target checkout, keeping its path and any
+   required ref. For example, a read-only job could use this configuration.
+
+```yaml
+permissions:
+  contents: read
+  id-token: write
+steps:
+  - uses: davejohnson/hypervibe/checkout@7f8d69cc2a25ded321f1444d7c48ac9e7064525b
+    with:
+      repository: team/client
+      path: external/client
+      ref: main
+```
+
+After the workflow change merges, start a **new run** at the current default
+branch tip. Use a direct GitHub-hosted job with Bash and Node, without a
+GitHub environment. Pull requests, reusable jobs, other branches and reruns
+cannot request access. The action requests temporary read access through
+hosted Hypervibe, disables persisted Git credentials and attempts revocation
+even if checkout fails. No personal access token or app key is needed.
+
+Revoke access under **Account → Workflow access** to block new requests.
+Already issued [installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+expire after an hour. Revocation cannot remove files already copied.
+
 ## Runtime error visibility
 
 GitHub workflow autofix repairs failed checks; it does not poll production
