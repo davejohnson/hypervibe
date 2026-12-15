@@ -191,6 +191,11 @@ node "$SERVER_STAGE/scripts/smoke-macos-mcp.mjs" \
 
 codesign --verify --deep --strict --verbose=2 "$APP"
 
+if [ "${1:-}" = "--app-only" ]; then
+    echo "Built $APP"
+    exit 0
+fi
+
 "$ROOT/scripts/build-macos-dmg.sh" "$APP" "$DMG" "$WORK_DIR"
 
 if [ "$CODESIGN_IDENTITY" != "-" ]; then
