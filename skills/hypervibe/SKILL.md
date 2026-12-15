@@ -431,8 +431,11 @@ on an already-provisioned Cloud SQL database is not supported in place; choose t
 placement when creating the environment (or provision a fresh environment).
 
 To tear down an OpenTofu-managed environment on Google Cloud, AWS or Azure, run
-`hv_plan project="<name>" env="<env>" scope="teardown"` and apply with all
-returned `confirmActions`. Teardown removes every resource in that environment,
+`hv_plan project="<name>" env="<env>" scope="teardown"`. If another environment
+still needs it, resolve the dependency first. For example, verify traffic has
+moved or finish the data copy before clearing the old reference with `hv_spec`.
+Plan again and get approval for the returned `confirmActions` before applying.
+Teardown removes the reviewed resources in that environment,
 removes it from the spec, and deletes its `hypervibe-release-<env>.yml` workflow
 locally (commit and push that cleanup so GitHub stops running it). On AWS the
 database keeps a final snapshot by default; pass `deleteFinalSnapshot=true` on

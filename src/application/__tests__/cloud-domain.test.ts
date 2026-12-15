@@ -6,6 +6,7 @@ import * as dns from '../dns-engine.js';
 import * as hosting from '../dns-hosting.js';
 import * as network from '../../utils/fetch-retry.js';
 import type { CommandContext } from '../context.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
 
 const domain = 'shop.example.org';
 const environment = { id: 'env-id', name: 'site', platformBindings: {} };
@@ -127,6 +128,26 @@ it.each(['aws', 'azure'] as const)('collects all %s suggestedDns record adoption
       { hostname: second, dns: secondSuggested },
     ],
   });
+});
+
+it.each(['aws', 'azure'] as const)('protects %s traffic before planning or applying teardown DNS removal', async provider => {
+  const input = params(provider);
+  input.spec = projectSpecSchema.parse({ version: 1, project: 'example', environments: {
+    site: { hosting: { provider }, services: { web: {} } },
+    live: { hosting: { provider: 'railway' }, services: { web: {} }, domain: 'live.example.org', domainProxy: true,
+      domainTarget: { environment: 'site', service: 'web' }, maintenance: { enabled: true, mode: 'application', page: 'off' } },
+  } });
+  const engine = cloudEngineFor(input.spec, 'site')!;
+  vi.spyOn(dns, 'ownedCloudDnsDomains').mockReturnValue([domain]);
+  const prepare = vi.spyOn(dns, 'prepareDnsEnginePlan').mockResolvedValue({ actions: [], ready: false, descriptor: {} as never });
+  vi.spyOn(hosting, 'persistDnsPlanRun').mockReturnValue(saved);
+  const descriptor = { owner: dns.cloudDomainDnsOwner(provider, domain), domain } as dns.DnsPlanDescriptor;
+  const source = { kind: 'cloud-domain', provider, domain, operation: 'teardown' };
+  const blocked = /live.*traffic.*site/i;
+  expect.soft(await verifyCloudDomainDns(ctx, input, descriptor, source, engine.observeDomain)).toMatch(blocked);
+  expect(await engine.planTeardown!(ctx, input)).toEqual({ blocked: [expect.stringMatching(blocked)] });
+  expect(prepare).not.toHaveBeenCalled();
+  expect(await verifyCloudDomainDns(ctx, input, descriptor, { ...source, operation: 'remove' }, engine.observeDomain)).toBeUndefined();
 });
 
 it('batches multiple retired hostnames into one DNS removal plan', async () => {
