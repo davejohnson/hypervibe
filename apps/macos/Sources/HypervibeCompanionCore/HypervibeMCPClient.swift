@@ -274,7 +274,11 @@ public actor HypervibeMCPClient {
                 tool: "hv_connections",
                 arguments: ["repositoryContext": .bool(true)]
             )
-            return try HypervibeResponseMapper.decodeConnectionCatalog(data)
+            let catalog = try HypervibeResponseMapper.decodeConnectionCatalog(data)
+            guard !catalog.providers.isEmpty || !catalog.connections.isEmpty else {
+                throw HypervibeClientError.malformedResponse("Hypervibe returned no providers for this project.")
+            }
+            return catalog
         }
     }
 

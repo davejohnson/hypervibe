@@ -9,7 +9,6 @@ struct ConnectionsView: View {
 
     @State private var showingAdd = false
     @State private var showingOtherConnections = false
-    @State private var didResolveInitialRoute = false
     @State private var busyConnections: Set<String> = []
     @State private var pendingDelete: ConnectionSummary?
     @State private var notice: ConnectionNotice?
@@ -30,11 +29,6 @@ struct ConnectionsView: View {
         .background(WindowFocusBridge())
         .task(id: project.id) {
             await model.loadConnectionCatalog(projectID: project.id)
-            guard !didResolveInitialRoute else { return }
-            didResolveInitialRoute = true
-            // The dashboard plus button opens without a provider; provider cards
-            // open the management list focused on their existing connection.
-            showingAdd = preselectedProvider == nil
         }
         .sheet(isPresented: $showingAdd) {
             AddConnectionView(
@@ -158,10 +152,6 @@ struct ConnectionsView: View {
                         Label("No provider connections", systemImage: "point.3.connected.trianglepath.dotted")
                     } description: {
                         Text("Connect hosting, source control, DNS, email, and other providers for this project.")
-                    } actions: {
-                        Button("Add Connection…") { showingAdd = true }
-                            .buttonStyle(.borderedProminent)
-                            .clickTargetCursor()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
@@ -207,14 +197,20 @@ struct ConnectionsView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer()
-            Button {
-                showingAdd = true
-            } label: {
-                Label("Add Connection", systemImage: "plus")
+            if let catalog, catalog.providers.isEmpty {
+                Button("Refresh providers") {
+                    Task { await model.loadConnectionCatalog(projectID: project.id) }
+                }
+                .disabled(model.loadingConnectionCatalogIDs.contains(project.id))
+            } else if catalog != nil {
+                Button {
+                    showingAdd = true
+                } label: {
+                    Label("Add Connection", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .clickTargetCursor()
             }
-            .buttonStyle(.borderedProminent)
-            .clickTargetCursor()
-            .disabled(catalog == nil)
         }
         .padding(14)
     }
@@ -408,6 +404,11 @@ private struct AddConnectionView: View {
                     }
                 }
                 Spacer()
+                if selectedProvider == nil {
+                    Button("Cancel", role: .cancel) { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                        .clickTargetCursor()
+                }
             }
             .padding(16)
             Divider()
@@ -417,6 +418,11 @@ private struct AddConnectionView: View {
                     connect: onGitHubSignIn, back: clearCredentialState, close: { dismiss() })
             } else if let provider = selectedProvider {
                 providerForm(provider)
+            } else if providers.isEmpty {
+                ContentUnavailableView(
+                    "No providers available", systemImage: "exclamationmark.triangle",
+                    description: Text("Cancel and refresh the connection list to try again.")
+                )
             } else {
                 providerPicker
             }
@@ -581,7 +587,9 @@ private struct AddConnectionView: View {
             }
             Divider()
             HStack {
-                Button("Cancel") { clearCredentialState(); dismiss() }.clickTargetCursor()
+                Button("Cancel", role: .cancel) { clearCredentialState(); dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .clickTargetCursor()
                 Spacer()
                 if submitting {
                     ProgressView().controlSize(.small)
