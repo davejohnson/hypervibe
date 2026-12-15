@@ -235,6 +235,24 @@ HYPERVIBE_COMPANION_TEST_ARGUMENTS=/absolute/hypervibe/dist/index.js \
 swift test --package-path apps/macos --filter HypervibeMCPClientLiveTests
 ```
 
+## Pull, build and open the Mac app
+
+Run this in the Hypervibe checkout on your Mac with `main` selected.
+
+```sh
+./scripts/run-macos.sh
+```
+
+The command fast-forwards from `origin/main` and builds a local copy with
+the bundled server. You need Swift 6 developer tools and network access.
+The build supplies Node and npm and skips the disk image.
+
+After verification it asks the menu bar app to quit and replaces it with
+an ad hoc signed build, even if the old copy was a signed release. It
+opens the new copy automatically. It prefers an app in `~/Applications`, then one in
+`/Applications`. A first install goes in `~/Applications`. If the pull or
+build fails, your installed app keeps running.
+
 ## Build the installer
 
 Build an ad-hoc-signed DMG for the current Mac architecture with one command.
