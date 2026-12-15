@@ -96,7 +96,7 @@
         ]
       }
     },
-    "hint": "Offer incident email without blocking launch. Never infer the recipient. With consent, use hv_spec to set alarms to true and alarmEmail to the chosen address in each selected environment. To decline, set only alarmEmail to false. Preview changes with hv_plan.",
+    "hint": "Offer incident email without blocking launch. Never infer recipients. With consent, use hv_spec to set alarms to true and alarmEmail to one address or a list of 2–16 distinct addresses in each selected environment. To decline, set only alarmEmail to false. Preview changes with hv_plan.",
     "warnings": [
       "/repo/.hypervibe/spec.json changed outside hypervibe; recorded as revision 1.",
       "companion-refresh (production) — Would you like incident emails when problems start and end? HTTP alerts start at three server errors per service in five minutes. Google may charge for monitoring. Choose a team inbox that can appear in the repository, or keep current settings. Delivery starts only after approval."
