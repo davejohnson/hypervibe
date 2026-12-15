@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, type BrowserSignInState } from './browser-sign-in.js';
+import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, ProjectSignIns, type RememberLogin } from './browser-sign-in.js';
 import { AWS_SIGN_OUT_URL, awsAuthorizeUrl, exchangeAwsCode, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 export { dpopProof, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 import type { ConnectContext } from './local-connect-page.js';
@@ -15,11 +15,11 @@ export type AwsSignInResult = BrowserSignInResult<AwsSignInSession>;
 /** What the person approves on the page right after signing in, so setup needs one sign-in and one click. */
 export type AwsSignInReview = BrowserSignInReview;
 
-const held: BrowserSignInState<AwsSignInSession> = {};
+export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', session => /^arn:aws[^:]*:(iam|sts)::\d{12}:.+/.test(session.identityArn) ? session.identityArn : '');
 
 /** Permit a fresh browser choice when the previous sign-in is for the wrong account or no longer authorized. */
 export function discardAwsSignInSession(session: AwsSignInSession) {
-  if (held.current === session) held.current = undefined;
+  awsSignIns.discard(session);
 }
 
 /**
@@ -28,8 +28,10 @@ export function discardAwsSignInSession(session: AwsSignInSession) {
  * sign-in that finished after the wait.
  */
 export async function signInToAws(params: { region: string; context?: Partial<ConnectContext>; waitMs?: number; openBrowser?: (url: string) => void; /** Skip Hypervibe's intro page and open AWS's sign-in directly. */ direct?: boolean;
+  remember?: RememberLogin;
   review?: (session: AwsSignInSession) => Promise<AwsSignInReview | undefined> }): Promise<AwsSignInResult> {
   const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
+  const { held, accept, isCurrent } = awsSignIns.forProject(params.context?.project, params.remember);
   return browserSignIn<AwsSignInSession>({
     cloud: 'AWS', identityProvider: 'AWS', logName: 'aws', reuseMarginMs: 60_000,
     // A UUID, as the AWS CLI sends.
@@ -45,5 +47,5 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
 <p class="muted small">AWS shows <em>400 Bad Request</em>? That is an AWS bug with an expired AWS session in this browser. <a href="${AWS_SIGN_OUT_URL}" target="_blank" rel="noopener noreferrer">Sign out of AWS ↗</a>, then click Sign in with AWS again.</p>`,
     sessionLabel: (session) => `account ${session.accountId}`,
     sessionSummary: (session) => `Account ${session.accountId}`,
-  }, held, params);
+  }, held, { ...params, accept, isCurrent });
 }

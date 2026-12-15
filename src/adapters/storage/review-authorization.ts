@@ -1,3 +1,4 @@
+import { operatorLogin } from '../../lib/operator-login.js';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -171,7 +172,9 @@ export function savedAccessReviews(dataDir: string, wanted?: string): ReviewArti
  */
 export function reviewChatSetup(project: Project, provider: AccessProvider, plan: unknown, display: AccessReviewDisplay, submittedId?: string):
   { approved: boolean; setupPreviewId: string } {
-  const digest = setupDataDigest({ version: HYPERVIBE_VERSION, projectName: project.name, plan });
+  const login = operatorLogin(provider, project.name);
+  if (login?.isCurrent && !login.isCurrent()) throw new Error('Your account choice changed. Preview setup again.');
+  const digest = setupDataDigest({ version: HYPERVIBE_VERSION, projectName: project.name, plan, ...(login?.identity && { operator: login.key }) });
   const db = journal(getDataDir(), true)!;
   try {
     return db.transaction(() => {

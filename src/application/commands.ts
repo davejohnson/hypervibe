@@ -1,3 +1,4 @@
+import { withProjectLogin } from './project-login.js';
 import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
@@ -212,9 +213,12 @@ export class CommandRegistry implements CommandRegistrar {
       const args = parsed.data;
       const compact = compactOperations.has(id) && args.compact === true;
       if (compactOperations.has(id)) delete args.compact;
-      const reviewed = await withCommandReview(id, args, await definition.execute(args));
-      const envelope = compact ? compactOperation(reviewed, args.project) : reviewed;
-      return this.readCloudLogin ? await withCloudLogin(envelope, this.readCloudLogin) : envelope;
+      const run = async () => {
+        const reviewed = await withCommandReview(id, args, await definition.execute(args));
+        const envelope = compact ? compactOperation(reviewed, args.project) : reviewed;
+        return this.readCloudLogin ? withCloudLogin(envelope, this.readCloudLogin) : envelope;
+      };
+      return await (this.context ? withProjectLogin(this.context, args, run) : run());
     } catch (error) {
       return commandErrorFromUnknown(error);
     }

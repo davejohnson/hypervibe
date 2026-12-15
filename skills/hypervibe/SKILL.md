@@ -596,6 +596,12 @@ describe that gap rather than claiming a proven live path.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.
+- To choose or switch a personal cloud login, open the browser with
+  `hv_connections project="<name>" provider="cloudrun" action="login"`.
+  Use `aws` or `azure` for those clouds. Each project remembers its choice
+  on this computer. Let the person sign in. Never ask for a password or
+  change the machine's default account. After a switch get a fresh preview.
+  [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and
   chooses repositories, then call it again. Never ask the person to create or
