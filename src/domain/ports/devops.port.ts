@@ -117,6 +117,12 @@ export interface CiJobSummary {
   webUrl?: string;
 }
 
+export interface CiProgress extends CiRunSummary {
+  attempt: string;
+  totalJobs: number;
+  jobs: (CiJobSummary & { step?: string })[];
+}
+
 export interface CiArtifactSummary {
   id: string;
   name: string;
@@ -135,6 +141,7 @@ export interface CiDispatchRequest {
 }
 
 export interface CiOperationsPort {
+  progress?(repository: CodeRepositoryIdentity, runId: string, attempt?: string): Promise<CiProgress>;
   listDefinitions(repository: CodeRepositoryIdentity): Promise<CiDefinitionSummary[]>;
   listRuns(repository: CodeRepositoryIdentity, definition: string, limit: number): Promise<CiRunSummary[]>;
   listJobs(repository: CodeRepositoryIdentity, runId: string, limit: number): Promise<CiJobSummary[]>;
