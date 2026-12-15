@@ -24,6 +24,10 @@ struct CurrentCoreDeploymentContractTests {
         )
         let client = HypervibeMCPClient(clientVersion: "integration-test")
         let snapshot = try await client.refresh(project: project).snapshot
+        // The spec marks blue as primary alongside two other production targets.
+        // Only the selected environment should be contacted, even on first launch.
+        #expect(snapshot.environments.filter { $0.observation != nil }.map(\.name) == ["blue"])
+        #expect(snapshot.environments.filter { $0.name != "blue" }.allSatisfy { $0.publicEndpointHealth == nil })
         func environment(_ name: String) throws -> EnvironmentSnapshot {
             try #require(snapshot.environments.first { $0.name == name })
         }
