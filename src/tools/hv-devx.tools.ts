@@ -1,5 +1,6 @@
 import { nativeId } from '../adapters/storage/local-review-files.js';
 import { waitForReview } from '../application/wait-for-review.js';
+import { runProgress } from '../application/run-progress.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import type { CommandContext } from '../application/context.js';
@@ -55,11 +56,14 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
   );
   commands.register(
     'hv_runs',
-    'Inspect run history. action="list" (default) shows recent runs, "get" returns a run and receipts, "report" writes a local plan review with its URL and export path, and "audit" lists audit events. Use "mark-interrupted" only for an older local apply with no process ID after the operator confirms it stopped. It preserves receipts and leaves the cloud outcome unknown.',
+    'Follow local operations with action="progress" and runId, or planId for its latest apply. Use suggestedCall to wait for changes. "list" (default) shows recent runs, "get" returns full details, "report" exports a plan review, and "audit" lists events. Use "mark-interrupted" only for an older local apply with no process ID after the operator confirms it stopped. It preserves receipts and leaves the cloud outcome unknown.',
     {
-      action: z.enum(['list', 'get', 'audit', 'report', 'mark-interrupted']).optional().describe('Operation (default: list)'),
+      action: z.enum(['list', 'get', 'progress', 'audit', 'report', 'mark-interrupted']).optional().describe('Operation (default: list)'),
       confirmStopped: z.boolean().optional().describe('For mark-interrupted only. Confirm the original apply ran on this Mac with this local database, and the deployment process and its provider operations stopped.'),
-      runId: z.string().optional().describe('Exact run ID for get or mark-interrupted, or saved plan ID for report.'),
+      runId: z.string().optional().describe('Exact run ID for progress, get or mark-interrupted, or saved plan ID for report.'),
+      planId: z.string().min(1).optional().describe('Progress only. Follow the latest apply of this saved plan until you have its runId.'),
+      waitSeconds: z.number().int().min(0).max(45).optional().describe('Progress only. Wait up to this many seconds for a change (default 0).'),
+      afterReceipt: z.number().int().nonnegative().optional().describe('Progress only. Return immediately if the receipt count has changed for this runId.'),
       project: projectField.describe('Filter or constrain runs by project. Required with gcpProjectId for a Google Cloud setup or transfer access report.'),
       env: envField.describe('Filter or constrain ordinary runs by environment name.'),
       gcpProjectId: z.string().min(1).optional().describe('Google Cloud project ID for a saved setup or transfer access plan. Only used with action="report" and project.'),
@@ -68,13 +72,22 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       resourceId: z.string().optional().describe('Audit filter: resource id (used with resourceType)'),
       auditAction: z.string().optional().describe('Audit filter: action name (e.g. deploy.started)'),
     },
-    wrapCommandHandler(async ({ action = 'list', runId, project: projectRef, env, gcpProjectId, limit, resourceType, resourceId, auditAction, confirmStopped }) => {
+    wrapCommandHandler(async ({ action = 'list', runId, planId, waitSeconds, afterReceipt, project: projectRef, env, gcpProjectId, limit, resourceType, resourceId, auditAction, confirmStopped }) => {
       if (action === 'mark-interrupted' && (!confirmStopped || !runId || !projectRef || !env)) {
         return commandError('VALIDATION', 'Choose the exact project, environment and run, and confirm the original apply has stopped.');
       }
       if (action !== 'mark-interrupted' && confirmStopped !== undefined) return commandError('VALIDATION', 'confirmStopped applies only to mark-interrupted.');
       if (gcpProjectId !== undefined && action !== 'report') {
         throw new HvError('VALIDATION', 'gcpProjectId is only used for a Google Cloud setup or transfer access report.');
+      }
+      if (action === 'progress') {
+        if ([limit, resourceType, resourceId, auditAction].some(value => value !== undefined)) {
+          return commandError('VALIDATION', 'Progress does not accept list or audit filters.', { agentInstruction: CORRECT_CALL });
+        }
+        return runProgress(ctx, { runId, planId, project: projectRef, env, waitSeconds, afterReceipt });
+      }
+      if ([planId, waitSeconds, afterReceipt].some(value => value !== undefined)) {
+        return commandError('VALIDATION', 'planId, waitSeconds and afterReceipt require action="progress".', { agentInstruction: CORRECT_CALL });
       }
       if (action === 'audit') {
         const invalid = [
@@ -217,7 +230,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       const max = limit ?? 20;
       let runs;
       if (projectRef) {
-        const project = ctx.resolveProjectOrThrow({ project: projectRef });
+        const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'identity' });
         if (env) {
           const environment = ctx.resolveEnvironmentOrThrow(project, env);
           runs = ctx.repos.runs.findByEnvironmentId(environment.id, max);
@@ -234,7 +247,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       const latest = enriched[0] ?? null;
       return commandSuccess(
         { count: enriched.length, latest, runs: enriched },
-        latest ? { hint: `Latest run is ${latest.status} (${latest.type}). Use hv_runs action="get" runId="${latest.id}" for plan and receipts.` } : undefined
+        latest ? { hint: `Latest run ${latest.id} is ${latest.status} (${latest.type}). Use hv_runs action="progress" with the intended runId to follow it, or "get" for full details.` } : undefined
       );
     })
   );

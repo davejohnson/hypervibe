@@ -56,17 +56,14 @@ function directHealth(hostname: string, path: string, address: string): Promise<
 export async function observeGoogleHttps(context: EngineContext, selected: Desired, path: string, engine: Pick<OpenTofuEngine, 'inspectState'>, probe = directHealth, trafficHostname = selected.hostname): Promise<FrontendObservation> {
   const project = context.gcpProjectId;
   const short = googleFrontendName(context.environment.id, selected.hostname);
-  const certificateRoot = 'projects/' + project + '/locations/global';
-  const authId = certificateRoot + '/dnsAuthorizations/' + short;
+  const authorizationPath = 'dnsAuthorizations/' + short;
+  const authId = 'projects/' + project + '/locations/global/' + authorizationPath;
   const google = new GoogleHttpsFrontendReader(project, context.region, short, await context.adapter.engineAccessToken());
   const auth = await google.read('dnsAuthorizations');
   if (!auth) return { phase: 'authorize', records: [], fingerprint: 'absent', publicReady: false };
   const parsed = authSchema.safeParse(auth);
   if (!parsed.success || parsed.data.domain !== selected.hostname) throw new Error(proofError);
-  const nativeProject = parsed.data.name.split('/')[1];
-  if (!nativeProject || nativeProject !== project && !/^\d+$/.test(nativeProject)
-    || parsed.data.name !== 'projects/' + nativeProject + '/locations/global/dnsAuthorizations/' + short) throw new Error(proofError);
-  const certMatches = (value: string, suffix: string) => google.matchesCertificateResource(value, nativeProject, suffix);
+  if (!await google.matchesCertificateResource(parsed.data.name, authorizationPath)) throw new Error(proofError);
   const proof = parsed.data.dnsResourceRecord;
   const label = name(proof.name);
   if (!label.endsWith('.' + selected.hostname) || !/^_acme-challenge_[a-z0-9-]+\./.test(label) || !name(proof.data).endsWith('.authorize.certificatemanager.goog')) throw new Error(proofError);
@@ -83,7 +80,7 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   const forward = await google.read('forwardingRules');
   const c = cert === undefined ? undefined : certSchema.parse(cert).managed;
   if (c && (c.domains.length !== 1 || c.domains[0] !== selected.hostname || c.dnsAuthorizations.length !== 1
-    || !certMatches(c.dnsAuthorizations[0]!, 'dnsAuthorizations/' + short))) throw new Error(proofError);
+    || !await google.matchesCertificateResource(c.dnsAuthorizations[0]!, authorizationPath))) throw new Error(proofError);
   stamp.push(c?.state ?? 'no-certificate', String(forward !== undefined));
   const result: FrontendObservation = { phase: 'serve', publicReady: false, records, fingerprint: fingerprint(stamp) };
   // With per-project DNS authorization the certificate can be issued before the paid IPv4 listener exists.
@@ -116,8 +113,8 @@ export async function observeGoogleHttps(context: EngineContext, selected: Desir
   ]);
   const { serviceResourceName } = await import('./infrastructure-engine.js');
   const linked = (value: string, path: string) => value.endsWith('/projects/' + project + '/' + path + '/' + short);
-  if (!certMatches(proxy.certificateMap, 'certificateMaps/' + short) || entry.hostname !== selected.hostname
-    || !certMatches(entry.certificates[0]!, 'certificates/' + short) || !linked(proxy.urlMap, 'global/urlMaps')
+  if (!await google.matchesCertificateResource(proxy.certificateMap, 'certificateMaps/' + short) || entry.hostname !== selected.hostname
+    || !await google.matchesCertificateResource(entry.certificates[0]!, 'certificates/' + short) || !linked(proxy.urlMap, 'global/urlMaps')
     || urlMap.hostRules.length || !linked(urlMap.defaultService, 'global/backendServices') || !linked(backend.backends[0]!.group, 'regions/' + context.region + '/networkEndpointGroups')
     || neg.cloudRun.service !== serviceResourceName(context, context.environment.name, selected.service) || neg.cloudRun.tag || neg.cloudRun.urlMask) {
     throw new Error('The Google HTTPS frontend no longer points exclusively to the reviewed Cloud Run service and managed certificate. Preserve its DNS.');

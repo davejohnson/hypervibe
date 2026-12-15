@@ -26,7 +26,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir,{recursive:true,force:true});
 });
 
-it('previews Google retrieval without reading a secret, then privately prepares and verifies a separately approved AWS installation', async () => {
+async function website(legacy: boolean) {
   const dir = mkdtempSync(path.join(tmpdir(),'hv-key-workflow-')); dirs.push(dir);
   vi.stubEnv('HYPERVIBE_DATA_DIR',dir);
   SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(dir,'state.db')).migrate();
@@ -40,7 +40,10 @@ it('previews Google retrieval without reading a secret, then privately prepares 
     return out.data as { applied?:boolean; planId:string;confirmActions:string[];htmlPath?:string;
       receipts?:{status:string;data?:{destinationPlanId:string;confirmActions:string[];changedSlots:string[];htmlPath?:string}}[] };
   };
-  await call('hv_spec',{spec:{gitRemoteUrl:'https://github.com/example/website.git',environments:{staging:environment},secrets:fields}});
+  const { legacySecretSlot, ...siteOnly } = selected;
+  await call('hv_spec',{spec:{gitRemoteUrl:'https://github.com/example/website.git',
+    environments:{staging:legacy ? environment : {...environment,recaptcha:siteOnly}},
+    secrets:legacy ? fields : { WEBSITE_ID:fields.WEBSITE_ID }}});
   const owner = canonicalJsonSha256(['example/website','staging']).slice(0,48);
   const native = { name:`projects/${number}/keys/${siteKey}`,displayName:'Existing website',createTime:'2025-11-04T16:30:00Z',
     labels:{'hypervibe-recaptcha-owner':owner}, webSettings:{integrationType:'SCORE',allowedDomains:selected.allowedDomains} };
@@ -69,15 +72,62 @@ it('previews Google retrieval without reading a secret, then privately prepares 
   const blocked = await commands.execute('hv_plan', { project, env: 'staging', scope: 'recaptcha-install' });
   expect(blocked.error?.message).toContain('hv_connections action="prepare" provider="google-recaptcha" project="website" environment="staging"');
   apiEnabled = true;
+  return { ctx, commands, call, values, native, reads: () => privateReads };
+}
+
+it('upgrades an existing declaration without reusing its private read approval or changing either stored value', async () => {
+  const { commands, call, values, reads } = await website(true);
+  values.set('WEBSITE_ID', siteKey);
+  values.set('SERVER_KEY', legacySecret);
+  const plan = () => call('hv_plan', {env:'staging', scope:'recaptcha-install'});
+  const old = await plan();
+  expect(old.confirmActions).toHaveLength(1);
+  await call('hv_spec', {spec:{
+    environments:{staging:{recaptcha:{legacySecretSlot:null}}},
+    secrets:{SERVER_KEY:null},
+  }});
+  const stale = await commands.execute('hv_apply', {project, planId:old.planId, confirmActions:old.confirmActions});
+  expect(stale).toMatchObject({ok:false, error:{code:'VALIDATION', message:expect.stringMatching(/spec.*changed/i)}});
+  const current = await plan();
+  expect(current.confirmActions).toEqual([]);
+  expect(values).toEqual(new Map([['WEBSITE_ID',siteKey],['SERVER_KEY',legacySecret]]));
+  expect(reads()).toBe(0);
+});
+
+it('installs just the verified website key with one approval and never retrieves a legacy secret', async () => {
+  const { call, values, reads, native } = await website(false);
+  const plan = () => call('hv_plan',{env:'staging',scope:'recaptcha-install'});
+  const first = await plan();
+  expect(first.confirmActions).toHaveLength(1);
+  const html = readFileSync(first.htmlPath ?? '', 'utf8');
+  expect(html).toContain('WEBSITE_ID');
+  expect(html).not.toContain('SERVER_KEY');
+  expect(html).not.toContain(siteKey);
+  expect((await call('hv_apply',{planId:first.planId,confirmActions:[]})).receipts?.[0]?.status).toBe('skipped_requires_confirm');
+  expect(values.size).toBe(0);
+  const stale = await plan();
+  native.webSettings.allowedDomains = ['elsewhere.example.org'];
+  expect((await call('hv_apply',{planId:stale.planId,confirmActions:stale.confirmActions})).applied).toBe(false);
+  expect(values.size).toBe(0);
+  native.webSettings.allowedDomains = selected.allowedDomains;
+  const approved = await plan();
+  expect((await call('hv_apply',{planId:approved.planId,confirmActions:approved.confirmActions})).applied).toBe(true);
+  expect(values).toEqual(new Map([['WEBSITE_ID',siteKey]]));
+  expect((await plan()).confirmActions).toEqual([]);
+  expect(reads()).toBe(0);
+});
+
+it('previews Google retrieval without reading a secret, then privately prepares and verifies a separately approved AWS installation', async () => {
+  const { ctx, call, values, reads } = await website(true);
   const prepare = await call('hv_plan',{env:'staging',scope:'recaptcha-install'});
-  expect(privateReads).toBe(0);
+  expect(reads()).toBe(0);
   const denied = await call('hv_apply',{planId:prepare.planId,confirmActions:[]});
   expect(denied.receipts?.[0]?.status).toBe('skipped_requires_confirm');
-  expect(privateReads).toBe(0);
+  expect(reads()).toBe(0);
   const approvedRead = await call('hv_plan',{env:'staging',scope:'recaptcha-install'});
   const prepared = await call('hv_apply',{planId:approvedRead.planId,confirmActions:approvedRead.confirmActions});
   expect(prepared.applied,JSON.stringify(prepared)).toBe(true);
-  expect(privateReads).toBe(1);
+  expect(reads()).toBe(1);
   const destination = prepared.receipts![0]!.data!;
   expect(new Set(destination.changedSlots)).toEqual(new Set(['WEBSITE_ID','SERVER_KEY']));
   expect(values.size).toBe(0);
@@ -90,7 +140,7 @@ it('previews Google retrieval without reading a secret, then privately prepares 
   const installed = await call('hv_apply',{planId:destination.destinationPlanId,confirmActions:destination.confirmActions});
   expect(installed.applied,JSON.stringify(installed)).toBe(true);
   expect(values).toEqual(new Map([['WEBSITE_ID',siteKey],['SERVER_KEY',legacySecret]]));
-  expect(privateReads).toBe(2);
+  expect(reads()).toBe(2);
 });
 
 it('validates exact native Google scope, separate identities and distinct declared runtime roles', () => {

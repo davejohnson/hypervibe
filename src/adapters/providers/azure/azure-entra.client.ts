@@ -16,6 +16,7 @@ export interface AzureSignInSession {
   tenantId: string;
   /** Absent for personal Microsoft accounts in a directory; nothing depends on it. */
   userObjectId?: string;
+  subject?: string;
   /** For example someone@example.com. */
   username: string;
   expiresAt: string;
@@ -55,7 +56,7 @@ export async function exchangeAzureCode(params: { code: string; verifier: string
     const reason = entraReason(body);
     throw new Error(`Microsoft sign-in did not return tokens (HTTP ${body.status}${reason ? `, ${reason}` : ''}).`);
   }
-  type Claims = { tid?: string; oid?: string; preferred_username?: string; email?: string; upn?: string; unique_name?: string };
+  type Claims = { sub?: string; tid?: string; oid?: string; preferred_username?: string; email?: string; upn?: string; unique_name?: string };
   const decode = (token: string): Claims => {
     try { return JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')) as Claims; } catch { return {}; }
   };
@@ -70,7 +71,7 @@ export async function exchangeAzureCode(params: { code: string; verifier: string
     throw new Error(`Microsoft sign-in returned tokens without a tenant (ID token fields: ${Object.keys(idClaims).sort().join(', ') || 'none'}; access token fields: ${Object.keys(accessClaims).sort().join(', ') || 'none'}).`);
   }
   return {
-    accessToken: body.access_token, refreshToken: body.refresh_token, tenantId: claims.tid, ...(claims.oid ? { userObjectId: claims.oid } : {}),
+    accessToken: body.access_token, refreshToken: body.refresh_token, tenantId: claims.tid, ...(claims.oid ? { userObjectId: claims.oid } : { subject: idClaims.sub }),
     username: claims.preferred_username ?? claims.email ?? claims.upn ?? claims.unique_name ?? claims.oid ?? 'your Microsoft account', expiresAt: new Date(Date.now() + (body.expires_in ?? 3600) * 1000).toISOString(),
   };
 }

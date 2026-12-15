@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, type BrowserSignInState } from './browser-sign-in.js';
+import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, ProjectSignIns, type RememberLogin } from './browser-sign-in.js';
 import type { ConnectContext } from './local-connect-page.js';
 
 /**
@@ -7,7 +7,7 @@ import type { ConnectContext } from './local-connect-page.js';
  * authorization-code flow with PKCE against Microsoft Entra ID, using the
  * Azure CLI's public client and a loopback redirect, which is what `az login`
  * does. The person signs in on Microsoft's own page; Hypervibe keeps the
- * tokens in memory only and uses them once for setup.
+ * tokens in memory only for the selected project.
  */
 import { azureAuthorizeUrl, exchangeAzureCode, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';
 export { ARM_SCOPE, AZURE_CLI_CLIENT_ID, GRAPH_SCOPE, azureAuthorizeUrl, azureTokenFor, exchangeAzureCode, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';
@@ -19,12 +19,14 @@ type Fetch = typeof fetch;
 /** What the person approves on the page right after signing in, so setup needs one sign-in and one click. */
 export type AzureSignInReview = BrowserSignInReview;
 
-const held: BrowserSignInState<AzureSignInSession> = {};
+export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', session => {
+  const person = session.userObjectId ?? session.subject;
+  return person ? JSON.stringify([session.tenantId, person]) : '';
+});
 
 /** Forgets the in-memory sign-in (tests, or after setup finished). */
 export function resetAzureSignIn(): void {
-  held.current = undefined;
-  held.pending = undefined;
+  azureSignIns.clear();
 }
 
 /**
@@ -36,9 +38,11 @@ export async function signInToAzure(params: {
   context?: Partial<ConnectContext>;
   waitMs?: number;
   openBrowser?: (url: string) => void;
+  remember?: RememberLogin;
   review?: (session: AzureSignInSession) => Promise<AzureSignInReview | undefined>;
   fetchImpl?: Fetch;
 }): Promise<AzureSignInResult> {
+  const { held, accept, isCurrent } = azureSignIns.forProject(params.context?.project, params.remember);
   return browserSignIn<AzureSignInSession>({
     cloud: 'Azure', identityProvider: 'Microsoft', logName: 'azure', reuseMarginMs: 5 * 60_000,
     newState: () => crypto.randomBytes(24).toString('base64url'),
@@ -50,11 +54,10 @@ export async function signInToAzure(params: {
     exchange: (exchange) => exchangeAzureCode(exchange, params.fetchImpl),
     defaultPurpose: 'set up Hypervibe on your Azure subscription',
     signInLink: 'start', retryLink: 'start',
-    connectNotesHtml: '<p class="muted small">Opens Microsoft\'s own sign-in page (login.microsoftonline.com). Use the account that owns the subscription your app should run in. Microsoft names the app "Microsoft Azure CLI"; Hypervibe uses that sign-in so you have nothing to install.</p>',
+    connectNotesHtml: '<p class="muted small">Opens Microsoft\'s own sign-in page (login.microsoftonline.com). Use your own Microsoft account with access to this subscription. Microsoft names the app "Microsoft Azure CLI"; Hypervibe uses that sign-in so you have nothing to install.</p>',
     errorDescription: (description) => description.split(/\r?\n/)[0]!,
     sessionLabel: (session) => session.username,
     sessionSummary: (session) => session.username,
     logReviewFailure: true,
-  }, held, { ...(params.context ? { context: params.context } : {}), ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
-    ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}), ...(params.review ? { review: params.review } : {}) });
+  }, held, { ...params, accept, isCurrent });
 }

@@ -237,11 +237,14 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
     ...databaseEnvAliasKeys(params.sourceSpec),
     ...databaseEnvAliasKeys(targetSpec),
   ]);
-  // Provider-issued pairs and build credentials have their own installation flows.
+  // A native Google destination must not import the old installation's server secret.
+  const siteOnly = targetSpec.recaptcha && !targetSpec.recaptcha.legacySecretSlot;
+  // Provider-issued keys and build credentials have their own installation flows.
   // Compare native secret IDs too: distinct variable names can share a destination.
   const reserved = retainedAliasMatcher([
     ...(params.retainedDatabaseAliasImports ?? []), ...BUILD_TOKEN_KEYS,
     ...Object.values(issuedPairSlots(targetSpec, 'recaptcha') ?? {}),
+    ...(siteOnly ? ['RECAPTCHA_SITE_KEY', 'RECAPTCHA_SECRET_KEY', ...Object.values(issuedPairSlots(params.sourceSpec, 'recaptcha') ?? {})] : []),
     ...Object.values(issuedPairSlots(targetSpec, 'turnstile') ?? {}),
   ], params.secretId);
   const canImport = (key: string) => !declared.has(key) && !MANAGED_KEY.test(key) && !reserved(key);

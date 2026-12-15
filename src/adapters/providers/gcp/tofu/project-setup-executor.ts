@@ -308,9 +308,9 @@ export function composeGcpProjectConfiguration(contributions: Record<string, Eng
   if (Object.keys(merged.imports!).length) merged.files['setup-imports.tf.json'] = {
     import: Object.entries(merged.imports!).map(([to, id]) => ({ to, id })),
   };
-  // An HTTPS access review owns only its APIs and IAM members. Preserve the current payer
+  // These access reviews own only their APIs and IAM members. Preserve the current payer
   // in the one saved engine plan, without editing the durable bootstrap contribution.
-  if (purpose === 'prepare-https-frontend' && merged.files['bootstrap.tf.json']) {
+  if ((purpose === 'prepare-https-frontend' || purpose === 'prepare-recaptcha-assessments') && merged.files['bootstrap.tf.json']) {
     merged.files['bootstrap.tf.json'] = structuredClone(merged.files['bootstrap.tf.json']);
     const project = configuredBootstrapProject(merged);
     const lifecycle = project.lifecycle as { prevent_destroy?: boolean; ignore_changes?: string[] | 'all' } | undefined;

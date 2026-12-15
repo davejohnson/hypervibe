@@ -1,10 +1,10 @@
 import { GitHubAdapter, GitHubApiError } from './github.adapter.js';
+import { phase } from './github-actions-progress.js';
 import type {
   CiArtifactSummary,
   CiDispatchRequest,
   CiJobSummary,
   CiOperationsPort,
-  CiPhase,
   CiRunSummary,
   CodeHostIdentityPort,
   CodeRepositoryIdentity,
@@ -15,23 +15,6 @@ function repositoryParts(identity: CodeRepositoryIdentity): [string, string] {
   const parts = identity.path.split('/');
   if (parts.length !== 2 || !parts[0] || !parts[1]) throw new Error(`Invalid GitHub repository identity ${identity.path}`);
   return [parts[0], parts[1]];
-}
-
-function phase(status: string, conclusion?: string | null): CiPhase {
-  if (status === 'queued' || status === 'waiting' || status === 'pending' || status === 'requested') return 'queued';
-  if (status === 'in_progress') return 'running';
-  if (status !== 'completed') return 'unknown';
-  switch (conclusion) {
-    case 'success': return 'succeeded';
-    case 'failure':
-    case 'timed_out':
-    case 'action_required':
-    case 'startup_failure': return 'failed';
-    case 'cancelled': return 'canceled';
-    case 'skipped':
-    case 'neutral': return 'skipped';
-    default: return 'unknown';
-  }
 }
 
 export class GitHubCodeHostIdentityAdapter implements CodeHostIdentityPort {
@@ -72,6 +55,11 @@ export class GitHubCodeHostIdentityAdapter implements CodeHostIdentityPort {
 
 export class GitHubActionsOperationsAdapter implements CiOperationsPort {
   constructor(private readonly adapter: GitHubAdapter) {}
+
+  progress(repository: CodeRepositoryIdentity, runId: string, attempt?: string) {
+    const [owner, repo] = repositoryParts(repository);
+    return this.adapter.workflowProgress(owner, repo, runId, attempt);
+  }
 
   async listDefinitions(repository: CodeRepositoryIdentity) {
     const [owner, repo] = repositoryParts(repository);

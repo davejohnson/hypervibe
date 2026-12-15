@@ -44,6 +44,7 @@ export interface ReleaseArtifact {
 }
 
 export interface WorkflowAttemptJob {
+  steps?: { name: string; status: string; conclusion: string | null }[];
   id: number;
   run_id: number;
   run_attempt?: number;

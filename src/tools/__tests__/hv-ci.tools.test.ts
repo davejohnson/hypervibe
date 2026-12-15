@@ -69,6 +69,80 @@ async function makeClient() {
 }
 
 describe('hv_ci_status', () => {
+  const run = { id: 42, path: '.github/workflows/live.yml', status: 'in_progress', conclusion: null, head_sha: 'abc',
+    head_branch: 'main', event: 'workflow_dispatch', run_attempt: 2,
+    repository: { full_name: 'davejohnson/billforge' }, head_repository: { full_name: 'davejohnson/billforge' } };
+  const job = { id: 17, run_id: 42, run_attempt: 2, head_sha: 'abc', name: 'deploy', status: 'in_progress',
+    conclusion: null, started_at: '2026-01-01T00:00:00Z', completed_at: null,
+    steps: [{ name: 'Prepare', status: 'completed', conclusion: 'success' }, { name: 'Upload', status: 'in_progress', conclusion: null }] };
+  const progress = { project: 'billforge', include: ['progress'], runId: '42' };
+
+  it('follows one run and attempt, shows only active steps and stops at a rerun', async () => {
+    seedProject();
+    const read = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowRun').mockResolvedValue(run);
+    const jobs = vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunAttemptJobs').mockResolvedValue({ total_count: 1, jobs: [job] });
+    const t = await makeClient();
+    const first = await t.call('hv_ci_status', progress);
+    expect(first).toMatchObject({ ok: true, data: { repository: 'davejohnson/billforge', runId: '42', attempt: '2',
+      phase: 'running', sha: 'abc', jobs: [{ name: 'deploy', step: 'Upload' }],
+      suggestedCall: { command: 'hv_ci_status', input: { ...progress, attempt: '2', waitSeconds: 25 } } } });
+    expect(JSON.stringify(first)).not.toContain('Prepare');
+    expect(jobs).toHaveBeenCalledExactlyOnceWith('davejohnson', 'billforge', 42, 2);
+    read.mockResolvedValue({ ...run, run_attempt: 3, status: 'completed', conclusion: 'success' });
+    const next = await t.call('hv_ci_status', { ...first.data.suggestedCall.input, waitSeconds: 0 });
+    expect(next).toMatchObject({ ok: false, error: { message: expect.stringMatching(/attempt/i) } });
+    expect(jobs).toHaveBeenCalledTimes(1);
+    await t.close();
+  });
+
+  it('reports failure with a targeted log lookup and never infers success from job count', async () => {
+    seedProject();
+    const read = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowRun').mockResolvedValue({ ...run, status: 'completed', conclusion: 'failure' });
+    const jobs = vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunAttemptJobs').mockResolvedValue({ total_count: 1, jobs: [
+      { ...job, status: 'completed', conclusion: 'failure', steps: [{ name: 'Upload', status: 'completed', conclusion: 'failure' }] },
+    ] });
+    const t = await makeClient();
+    const failed = await t.call('hv_ci_status', progress);
+    expect(failed.data).toMatchObject({ phase: 'failed', jobs: [{ name: 'deploy', step: 'Upload' }],
+      suggestedCall: { input: { include: ['logs'], runId: '42', jobId: '17' } } });
+    read.mockResolvedValue({ ...run, status: 'completed', conclusion: null });
+    jobs.mockResolvedValue({ total_count: 0, jobs: [] });
+    const unclear = await t.call('hv_ci_status', progress);
+    expect(unclear.data.phase).toBe('unknown');
+    expect(unclear.data.suggestedCall).toBeUndefined();
+    await t.close();
+  });
+
+  it('keeps a failed job visible in a busy run and flags incomplete provider coverage', async () => {
+    seedProject();
+    vi.spyOn(GitHubAdapter.prototype, 'getWorkflowRun').mockResolvedValue(run);
+    vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunAttemptJobs').mockResolvedValue({
+      total_count: 101, jobs: [...Array.from({ length: 99 }, (_, i) => ({ ...job, id: i + 1 })),
+        { ...job, id: 100, name: 'Build', status: 'completed', conclusion: 'failure', steps: [] }],
+    });
+    const t = await makeClient();
+    const current = await t.call('hv_ci_status', progress);
+    expect(current.data.jobs).toHaveLength(5);
+    expect(current.data.jobs[0]).toMatchObject({ id: '100', phase: 'failed' });
+    expect(current.data).toMatchObject({ phase: 'running', totalJobs: 101, additionalJobs: 95 });
+    expect(current.warnings).toContainEqual(expect.stringMatching(/incomplete/i));
+    await t.close();
+  });
+
+  it('refuses ambiguous selectors and mismatched job evidence', async () => {
+    seedProject();
+    const read = vi.spyOn(GitHubAdapter.prototype, 'getWorkflowRun').mockResolvedValue(run);
+    vi.spyOn(GitHubAdapter.prototype, 'listWorkflowRunAttemptJobs').mockResolvedValue({ total_count: 1, jobs: [{ ...job, run_id: 41 }] });
+    const t = await makeClient();
+    for (const input of [{ include: ['progress'] }, { ...progress, include: ['progress', 'logs'] },
+      { ...progress, definition: 'other.yml' }, { include: ['jobs'], runId: '42', waitSeconds: 2 }]) {
+      expect(await t.call('hv_ci_status', { project: 'billforge', ...input })).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+    }
+    expect(read).not.toHaveBeenCalled();
+    expect(await t.call('hv_ci_status', progress)).toMatchObject({ ok: false, error: { message: expect.stringMatching(/job/i) } });
+    await t.close();
+  });
+
   it('returns project-scoped setup for every CI command when GitHub is missing', async () => {
     seedProject();
     const connections = new ConnectionRepository();

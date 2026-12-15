@@ -16,7 +16,7 @@ export type LocalCloudLogin =
   | { status: 'not_signed_in' }
   | { status: 'unknown'; reason: string };
 
-type GoogleLogin = { token: string; serviceAccount?: string };
+type GoogleLogin = { token: string; email?: string; serviceAccount?: string };
 
 export interface LocalCloudLoginSources {
   googleLogin(projectId?: string): Promise<GoogleLogin>;
@@ -25,7 +25,7 @@ export interface LocalCloudLoginSources {
   fetch: typeof fetch;
 }
 
-const machineLogins: LocalCloudLoginSources = {
+export const machineLogins: LocalCloudLoginSources = {
   async googleLogin(projectId) {
     // Without a project the library spends seconds detecting one (a gcloud subprocess and a metadata-server probe).
     const auth = new GoogleAuth({ ...(projectId && { projectId }), scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
@@ -51,7 +51,7 @@ async function namedTarget(response: Response, user: string, cloud: string): Pro
 }
 
 async function googleUser(login: GoogleLogin, sources: LocalCloudLoginSources) {
-  if (login.serviceAccount) return login.serviceAccount;
+  if (login.email || login.serviceAccount) return login.email ?? login.serviceAccount;
   const response = await sources.fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
     headers: { Authorization: `Bearer ${login.token}`, Accept: 'application/json' },
   });

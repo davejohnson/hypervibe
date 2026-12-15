@@ -92,8 +92,10 @@ lands after preview, update the checkout and preview production again.
    Also show the plan in chat in plain words. The user may approve in chat or in
    the browser; either way, use the returned continuation. Google Cloud setup and
    access checks are approved in the browser only.
-   After sharing the link, call `hv_review_wait` with the returned
-   `waitForApproval` fields. Follow the returned instruction. The agent watches
+   When chat approval is allowed and the user has approved this exact plan,
+   follow the chat continuation without waiting for a browser click.
+   Otherwise share the link and call `hv_review_wait` with the returned
+   `waitForApproval` fields. Follow its `suggestedCall` while waiting. The agent watches
    for up to five minutes. If the user leaves the review open, stop waiting and
    leave the link available. On a later return, check the same review. When approved, use the
    original command’s browser continuation immediately, without asking the user
@@ -118,7 +120,24 @@ lands after preview, update the checkout and preview production again.
    review. When a prerequisite stage succeeds and the requested work includes
    the next stage, prepare its plan yourself and present any changes that need
    approval. Preparing the preview does not authorize applying it.
+   Prefer `compact=true` (CLI `--compact`) on `hv_plan`, `hv_apply`, `hv_deploy`
+   and `hv_status` for routine work. Costs, changes, warnings and approval
+   requirements still apply. For access history, read full `hv_status`. For
+   detailed receipts use `hv_runs action="get"` with the saved run ID.
+   Never repeat a write to get more detail.
+   To follow a local operation, use `hv_runs action="progress"` with its
+   `runId`. If missing, find the latest apply with `planId` or list runs for
+   the project and environment. Match the attempt to the original command.
+   Use the returned `suggestedCall` to wait for changes while the operation runs.
+   Report new information only. Never restart a quiet operation or read
+   internal files for progress. A local run can be one part of a larger
+   operation. Check the original result before reporting completion.
 4. Verify with the appropriate Hypervibe status, health, logs, or CI commands.
+   For GitHub Actions, find the run for the requested workflow, branch and
+   commit with `hv_ci_status include=["runs"]` and its `definition`. Follow
+   that exact `runId` with `include=["progress"]`. Use its `suggestedCall`
+   to wait or read a failed job's logs. Stop if the attempt changes. Never
+   assume the latest run belongs to this release.
    Report what the evidence establishes and what remains pending or unchecked.
    A successful request is not proof of a healthy deployment or a tested restore.
 
@@ -151,10 +170,10 @@ the only deployed service or the unique web service. If several remain,
 ask the user which listed service to check and wait for their answer.
 Name the selected service and environment in every update, result or error.
 
-For a declared website reCAPTCHA key, use the private Google issuer flow.
-Review the key with `hv_plan scope="recaptcha"`, then prepare runtime delivery
-with `hv_plan scope="recaptcha-install"`. The approved private read returns the
-destination plan for separate approval. See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
+For Google reCAPTCHA assessments declare just `siteKeySlot`. Verify the key
+with `hv_plan scope="recaptcha"`, then review `hv_plan scope="recaptcha-install"`.
+Only apps that declare `legacySecretSlot` need a separate private read approval.
+See [Google reCAPTCHA for a website](references/onboarding-and-connections.md#google-recaptcha-for-a-website).
 
 For a declared Cloudflare Turnstile widget, use `hv_plan scope="turnstile"`,
 then `hv_plan scope="turnstile-install"` the same way. Never report bot
@@ -171,6 +190,8 @@ This describes implemented GCP commands, not a verified complete journey on ever
 cloud. Full launch, migration and recovery need evidence for the actual installed
 release and requested scope. Never infer support from a command name or a successful
 infrastructure step. `hv_launch` supports Google Cloud, AWS and Azure; follow the cloud-specific stop points below.
+When launch reports `live`, share its `primaryUrl` if present. Tell the owner
+which hostnames still need HTTPS and follow any pending domain step first.
 For an existing cloud environment, `hv_launch stopAfter="ci-workflow"` prepares
 its branch release workflow without deploying the app. Wait for the exact Google
 CI access review in the browser when requested, then review the generated files.
@@ -223,8 +244,10 @@ unconditionally—wakes within seconds via the injected `WORKER_WAKE_URL`
 doorbell, and runs a 5-minute fallback check against `POST /_hypervibe/drain`;
 on AWS with auto-pausing Aurora and public web, quiet periods with zero web
 traffic skip the fallback to preserve database auto-pause). Use `mode: "continuous"` only when the worker must
-listen continuously and show its monthly baseline cost first, especially in
-non-production environments. Existing specs using `onDemand.pendingWorkQuery`
+listen continuously. Show the monthly ballpark for the whole worker count,
+especially outside production. Use the plan's estimate once per worker service.
+Keep shared costs separate from per-environment costs and actual spend.
+Existing specs using `onDemand.pendingWorkQuery`
 (one read-only `SELECT count(*)` polled once a minute) remain supported. See
 the `hypervibe-architecture` skill (`references/workers.md` and its cloud
 reference sheets `gcp.md`, `aws.md`, `azure.md`) for the portable drain
@@ -271,13 +294,25 @@ database is refused; the copy's own check is its proof. Historical receipts
 record what matched at the time of the copy. Report these limits before
 requesting a maintenance window.
 
-New AWS, Azure and Google Cloud projects use `projectCare` to request native data protection and 15-minute runtime observation for supported resources. Review the regular infrastructure plan for native database backups and monitoring. Review application-bucket archives separately with `hv_plan scope="backups"`. Use `hv_status` to check the latest recovery-point evidence per resource. Report unknown freshness and unsupported isolated restore drills explicitly. When GitHub branch discovery was deferred, connect the repository and retry `hv_spec` with an empty patch.
+New AWS, Azure and Google Cloud projects use `projectCare` for native backups,
+alarms and dashboards. Existing projects opt in. Review alarms and PostgreSQL
+backups (`database.automatedBackups: true`) in the environment's infrastructure
+plan. Check alarms on demand with `hv_status`. On Google Cloud,
+[offer incident email](references/deployment-and-recovery.md#monitor-an-environment-with-native-cloud-alarms)
+during setup or when an existing app has no choice recorded. Never infer a
+recipient from sign-in or billing. Budget emails require a separate
+`spendWarning`. When GitHub branch discovery was deferred, connect the
+repository and retry `hv_spec` with an empty patch.
 
-For cloud-managed PostgreSQL backups on Google Cloud, AWS or Azure, set
-`database.automatedBackups: true` and review the environment's infrastructure
-plan. For uploaded files, set `automatedBackups: true` on each application
-storage entry and review `hv_plan scope="backups"`. The destination settings
-govern ongoing backups. Keep the source archive for earlier recovery points.
+For uploaded files, set `automatedBackups: true` on the buckets the owner
+wants protected. After launch, use `hv_status` in the same environment to check
+the latest database recovery point and the last completed copy for each
+requested bucket. Report unknown freshness. If a file backup is overdue or
+unverified, review the schedule and archive with `hv_plan scope="backups"`
+and get separate approval for changes. A recovery point does not prove a
+successful restore. Scheduled isolated restore drills are unsupported.
+After migration, the destination settings govern ongoing backups.
+Keep the source archive for earlier recovery points.
 To recover one file, use `hv_backup_file` to list available dates, browse the
 original files for the chosen date, and download the file to a new local path.
 
@@ -396,8 +431,11 @@ on an already-provisioned Cloud SQL database is not supported in place; choose t
 placement when creating the environment (or provision a fresh environment).
 
 To tear down an OpenTofu-managed environment on Google Cloud, AWS or Azure, run
-`hv_plan project="<name>" env="<env>" scope="teardown"` and apply with all
-returned `confirmActions`. Teardown removes every resource in that environment,
+`hv_plan project="<name>" env="<env>" scope="teardown"`. If another environment
+still needs it, resolve the dependency first. For example, verify traffic has
+moved or finish the data copy before clearing the old reference with `hv_spec`.
+Plan again and get approval for the returned `confirmActions` before applying.
+Teardown removes the reviewed resources in that environment,
 removes it from the spec, and deletes its `hypervibe-release-<env>.yml` workflow
 locally (commit and push that cleanup so GitHub stops running it). On AWS the
 database keeps a final snapshot by default; pass `deleteFinalSnapshot=true` on
@@ -558,6 +596,12 @@ describe that gap rather than claiming a proven live path.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.
+- To choose or switch a personal cloud login, open the browser with
+  `hv_connections project="<name>" provider="cloudrun" action="login"`.
+  Use `aws` or `azure` for those clouds. Each project remembers its choice
+  on this computer. Let the person sign in. Never ask for a password or
+  change the machine's default account. After a switch get a fresh preview.
+  [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and
   chooses repositories, then call it again. Never ask the person to create or

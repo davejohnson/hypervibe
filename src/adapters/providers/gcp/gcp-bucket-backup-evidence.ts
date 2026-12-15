@@ -104,6 +104,7 @@ const metadata = z.object({ name: text, id: text, projectNumber: numeric, timeCr
 const policy = z.object({ etag: text, version: z.number().optional(), bindings: z.array(z.object({ role: text, members: z.array(text).min(1), condition: record.optional() })).optional() });
 const oauthScope = 'https://www.googleapis.com/auth/cloud-platform';
 const harmlessApplicationRoles = new Set(['roles/cloudsql.client','roles/cloudsql.instanceUser','roles/secretmanager.secretAccessor',
+  'roles/recaptchaenterprise.agent',
   'roles/pubsub.publisher','roles/pubsub.subscriber','roles/workflows.invoker','roles/run.invoker','roles/storage.objectViewer','roles/storage.legacyBucketReader','roles/browser']);
 function originalExportCondition(expression: string, projectId: string) {
   const start = 'resource.type != "storage.googleapis.com/Object" || !resource.name.startsWith(';

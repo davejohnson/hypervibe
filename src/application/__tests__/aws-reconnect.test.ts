@@ -1,3 +1,5 @@
+import { withProjectLogin } from '../project-login.js';
+import * as setup from '../../adapters/providers/aws/aws-setup.client.js';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -250,4 +252,18 @@ it('keeps the first-installation path available without a saved deployment key',
   if (review.status !== 'needs_approval') throw new Error('Expected a setup review');
   expect(review.changes.some(change => /replace.*key/i.test(change.change))).toBe(false);
   expect(await f.run(review.setupPreviewId)).toMatchObject({ status: 'connected' });
+});
+
+it('does not borrow a different AWS account for a new project after the person chose one', async () => {
+  const { ctx, project } = fixture();
+  ctx.repos.connections.updateStatus(ctx.repos.connections.findByProviderAndScope('aws', project.name)!.id, 'verified');
+  const shop = ctx.repos.projects.create({ name: 'shop' });
+  const selected = ctx.secretStore.encryptObject({ provider: 'aws', projectId: shop.id, identity: 'arn:aws:iam::987654321012:user/bob' });
+  ctx.repos.projects.updatePolicies(shop.id, () => ({ 'localLogin.aws': selected }));
+  const borrow = vi.spyOn(setup, 'awsDeploymentKeyUserId').mockResolvedValue(undefined);
+  vi.mocked(login.signInToAws).mockResolvedValue({ status: 'failed', message: 'Stopped at sign-in' });
+  const result = await withProjectLogin(ctx, { project: shop.id }, () => connectAws({ project: shop }));
+  expect(result).toMatchObject({ message: 'Stopped at sign-in' });
+  expect(borrow).not.toHaveBeenCalled();
+  expect(ctx.repos.connections.findByProviderAndScope('aws', shop.name)).toBeNull();
 });

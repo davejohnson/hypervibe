@@ -223,7 +223,7 @@ function redactForResponse(value: unknown, keyHint?: string, seen = new WeakSet<
   return output;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
+export function isRecord(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 

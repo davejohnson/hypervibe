@@ -3,7 +3,7 @@ import { continuousWorkerWarnings } from './environment-costs.js';
 import { applyDatabaseAliasImports, databaseAliasImportReview, databaseAliasProblems, retainedAliasConflict, reviewedDatabaseAliasesMatch } from './engine-database-alias-imports.js';
 import { awsDomainResource } from '../domain/services/aws-domain-resource.js';
 import { observeAwsDomainRoutes, awsDomainRoutes, awsDomainIntent, reviewAwsAliasTraffic, updateAwsDomainBindings, type AwsDomainBindings, type AwsDomainReview } from './aws-engine-domain.js';
-import { cloudDomainRemovalPending } from './cloud-domain.js';
+import { cloudDomainRemovalPending, planCloudDomainRemoval } from './cloud-domain.js';
 import { addAwsCustomDomain } from '../adapters/providers/aws/tofu/aws-custom-domain.config.js';
 import { isDeepStrictEqual } from 'node:util';
 import { HvError } from './results.js';
@@ -23,7 +23,7 @@ import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
+import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
@@ -616,6 +616,10 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   deleteFinalSnapshot?: boolean;
 }): Promise<InfrastructurePlanResult | { blocked: string[] }> {
   const { project, spec, environmentName } = params;
+  const blocker = teardownSpecBlocker(params);
+  if (blocker) return { blocked: [blocker] };
+  const dns = await planCloudDomainRemoval(ctx, params, true);
+  if (dns) return dns;
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   const tornDown = existing ? awsBinding(existing) : {};
   if (!spec.environments[environmentName]) {

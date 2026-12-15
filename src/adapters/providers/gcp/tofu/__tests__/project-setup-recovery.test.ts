@@ -153,10 +153,10 @@ describe('recovery after a protected Google project was created before billing w
     expect((await f.preview({ contribution, observedUnlinkedProject: undefined, observedLinkedProject: linked })).success).toBe(true);
   });
 
-  it('preserves the current payer in a frontend permission plan without changing the saved bootstrap configuration', () => {
+  it.each(['prepare-https-frontend', 'prepare-recaptcha-assessments'])('preserves the current payer for %s without changing the saved bootstrap configuration', (purpose) => {
     const original = bootstrap('222222-333333-444444');
     const saved = structuredClone(original);
-    const setup = composeGcpProjectConfiguration({ bootstrap: original }, 'prepare-https-frontend');
+    const setup = composeGcpProjectConfiguration({ bootstrap: original }, purpose);
     expect(configuredBootstrapProject(setup).lifecycle).toMatchObject({ prevent_destroy: true, ignore_changes: expect.arrayContaining(['billing_account']) });
     expect(original).toEqual(saved);
     expect(configuredBootstrapProject(composeGcpProjectConfiguration({ bootstrap: original }, 'bootstrap'))).toEqual(configuredBootstrapProject(saved));
