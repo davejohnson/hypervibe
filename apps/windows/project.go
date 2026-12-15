@@ -41,8 +41,9 @@ func (p projectSpec) key(name string) string {
 	return cmp.Or(p.EnvironmentKeys[name], name)
 }
 
-// Mirror the Mac companion's selection rules. An explicit but missing selection
-// must not silently start probing a different environment.
+// Mirror the Mac companion: open on the primary environment, else production,
+// else the first by name. An explicit but missing selection must not silently
+// start probing a different environment.
 func (p projectSpec) selectEnvironment(selected string) string {
 	envs := p.Spec.Environments
 	if selected != "" {
@@ -53,32 +54,24 @@ func (p projectSpec) selectEnvironment(selected string) string {
 		}
 		return ""
 	}
-	if len(envs) == 1 {
-		for name := range envs {
-			return name
-		}
+	if _, ok := envs[p.Spec.PrimaryEnvironment]; ok {
+		return p.Spec.PrimaryEnvironment
 	}
-	if primary := p.Spec.PrimaryEnvironment; primary != "" {
-		if _, ok := envs[primary]; ok {
-			return primary
+	rank := func(name string) int {
+		switch production := envs[name].Production; {
+		case production == nil:
+			return 1
+		case *production:
+			return 0
 		}
+		return 2
+	}
+	names := slices.Sorted(maps.Keys(envs))
+	slices.SortStableFunc(names, func(a, b string) int { return rank(a) - rank(b) })
+	if len(names) == 0 {
 		return ""
 	}
-	var live, unmarked []string
-	for name, env := range envs {
-		if env.Production == nil {
-			unmarked = append(unmarked, name)
-		} else if *env.Production {
-			live = append(live, name)
-		}
-	}
-	if len(live) == 1 {
-		return live[0]
-	}
-	if len(live) == 0 && len(unmarked) == 1 {
-		return unmarked[0]
-	}
-	return ""
+	return names[0]
 }
 
 func (p projectSpec) hosting(name string) string {
@@ -121,9 +114,9 @@ func checkProject(ctx context.Context, call command, selected string, publish fu
 	}
 	s := menuState{Project: p.Project.Name, Choices: slices.Sorted(maps.Keys(p.Spec.Environments)), Keys: p.EnvironmentKeys, Target: p.selectEnvironment(selected)}
 	if s.Target == "" {
-		s.Health = "Choose an environment"
+		s.Health = "Environment removed · Choose another"
 		if len(s.Choices) == 0 {
-			s.Health = "No environments configured"
+			s.Health = "No environments yet"
 		}
 		publish(s)
 		return

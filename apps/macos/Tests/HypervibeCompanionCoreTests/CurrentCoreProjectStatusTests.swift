@@ -19,7 +19,7 @@ struct CurrentCoreProjectStatusTests {
     }
 
     @Test
-    func focusFollowsTheSpecOrAnExplicitChoiceWithoutGuessingFromNames() {
+    func focusOpensOnPrimaryThenProductionAndKeepsAnExplicitChoice() {
         let preview = environment("production", health: .failed, production: false)
         let loneCandidate = environment("north", health: .inSync)
         let live = environment("public", health: .inSync, production: true)
@@ -30,9 +30,9 @@ struct CurrentCoreProjectStatusTests {
         #expect(snapshot.selectedEnvironment("removed") == nil)
         #expect(self.snapshot([preview]).selectedEnvironment() == preview)
         #expect(self.snapshot([preview, loneCandidate]).selectedEnvironment() == loneCandidate)
-        #expect(self.snapshot([live, other]).selectedEnvironment() == nil)
+        #expect(self.snapshot([live, other]).selectedEnvironment() == other)
         #expect(self.snapshot([preview, environment("preview", health: .inSync, production: false)])
-            .selectedEnvironment() == nil)
+            .selectedEnvironment()?.name == "preview")
         #expect(self.snapshot([]).selectedEnvironment() == nil)
     }
 

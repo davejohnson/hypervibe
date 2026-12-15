@@ -305,22 +305,20 @@ public struct ProjectStatus: Equatable, Sendable {
 }
 
 public extension ProjectSnapshot {
-    /// Mirror the spec's primaryEnvironment rule. An explicit selection that
-    /// disappeared must not silently redirect the check to another environment.
+    /// Always open on something useful: the primary environment, else production,
+    /// else the first by name. An explicit selection that disappeared must not
+    /// silently redirect the check to another environment.
     func selectedEnvironment(_ key: String? = nil) -> EnvironmentSnapshot? {
         if let key { return environments.first { $0.releaseKey == key } }
-        if environments.count == 1 { return environments.first }
-        let primary = environments.filter(\.isPrimary)
-        if !primary.isEmpty { return primary.count == 1 ? primary.first : nil }
-        let live = environments.filter(\.isProductionTarget)
-        let candidates = live.isEmpty ? environments.filter { $0.production != false } : live
-        return candidates.count == 1 ? candidates.first : nil
+        return orderedEnvironments.first
     }
 
     var orderedEnvironments: [EnvironmentSnapshot] {
         environments.sorted {
             if $0.isPrimary != $1.isPrimary { return $0.isPrimary }
-            return $0.isProductionTarget && !$1.isProductionTarget
+            if $0.isProductionTarget != $1.isProductionTarget { return $0.isProductionTarget }
+            if ($0.production == nil) != ($1.production == nil) { return $0.production == nil }
+            return $0.name < $1.name
         }
     }
 }
