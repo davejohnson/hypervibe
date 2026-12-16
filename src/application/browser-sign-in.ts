@@ -6,13 +6,15 @@ import { startLocalWebServer, type LocalWebServer } from './local-web-server.js'
 import { requestingAgent, servingMcpClient } from './requesting-agent.js';
 import { SIGN_IN_CALLBACK_UNAVAILABLE } from '../utils/sign-in-callback.js';
 import { renderContextList, renderDoneCard } from '../presentation/local-page-shell.js';
+import { saveSignIn, savedSession, type SavedSignInCloud } from './saved-sign-ins.js';
 
 /**
  * The loopback browser sign-in every cloud shares: an OAuth authorization-code
  * flow with PKCE, served on Hypervibe's shared local task server behind an
- * unguessable path. The person signs in on the cloud's own page; Hypervibe keeps
- * the session in memory only. A cloud supplies its authorize URL, code exchange
- * and wording.
+ * unguessable path. The person signs in on the cloud's own page. A cloud that
+ * can renew keeps the session for the project's chosen account on this
+ * computer; otherwise it stays in memory. A cloud supplies its authorize URL,
+ * code exchange and wording.
  */
 export type BrowserSignInResult<TSession> =
   | { status: 'signed_in'; session: TSession; /** Set when the person approved the review on the page. */ applied?: { ok: boolean; message: string } }
@@ -46,12 +48,15 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     const key = remember ? 'choose:' + remember.key : login?.key ?? JSON.stringify([project]);
     const held: BrowserSignInState<T> = this.sessions.get(key) ?? {};
     this.sessions.set(key, held);
+    // Known once an account is chosen for the project: before sign-in, or by this sign-in.
+    let chosen = login?.identity;
     return {
-      held, isCurrent: login?.isCurrent,
+      held, isCurrent: login?.isCurrent, identity: () => chosen,
       accept: (session: T) => {
         if (!remember && !login?.identity) return;
         const identity = this.identity(session);
         requireSameOperator(login?.identity, identity, this.provider);
+        chosen = identity;
         if (remember) {
           const saved = remember.save(identity);
           this.sessions.delete(key);
@@ -65,6 +70,8 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     const session = this.sessions.get(login.key)?.current;
     return session && Date.parse(session.expiresAt) > Date.now() ? session : undefined;
   }
+
+  forget(login: OperatorLogin) { this.sessions.delete(login.key); }
 
   discard(session: T) {
     for (const [key, held] of this.sessions) if (held.current === session) this.sessions.delete(key);
@@ -104,6 +111,8 @@ export interface BrowserSignInCloud<TSession extends { expiresAt: string }> {
   /** Shown alone on the confirmation page, for example "Account 123456789012". */
   sessionSummary: (session: TSession) => string;
   logReviewFailure?: boolean;
+  /** Present when the cloud can renew a sign-in, which is then shared across processes. */
+  saved?: SavedSignInCloud<TSession>;
 }
 
 const base64url = (value: Buffer) => value.toString('base64url');
@@ -117,6 +126,8 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
   context?: Partial<ConnectContext>;
   isCurrent?: () => boolean;
   accept?: (session: TSession) => void;
+  /** The project's chosen account, when it has one. */
+  identity?: () => string | undefined;
   remember?: RememberLogin;
   waitMs?: number;
   openBrowser?: (url: string) => void;
@@ -126,6 +137,17 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
 }): Promise<BrowserSignInResult<TSession>> {
   type Result = BrowserSignInResult<TSession>;
   if (held.current && Date.parse(held.current.expiresAt) - Date.now() > cloud.reuseMarginMs) return { status: 'signed_in', session: held.current };
+  // Renewing needs nobody, so a read-only command may do it.
+  const identity = params.identity?.();
+  if (cloud.saved && identity) {
+    let saved: TSession | undefined;
+    try { saved = await savedSession(cloud.logName, identity, cloud.saved, cloud.reuseMarginMs); }
+    catch (error) { return { status: 'failed', message: error instanceof Error ? error.message : `${cloud.cloud} sign-in could not be renewed.` }; }
+    if (saved) {
+      held.current = saved;
+      return { status: 'signed_in', session: saved };
+    }
+  }
   const blocked = signInNeeded(cloud.logName);
   if (blocked) return { status: 'failed', message: blocked };
   // Publish the pending attempt before the listener binds so concurrent retries share it.
@@ -165,7 +187,9 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
               tabTitle: `Sign in to ${cloud.cloud}`,
               body,
               agent: context.agent,
-              storedWhere: params.remember ? 'Your account choice is saved on this computer. Sign-in tokens stay in memory'
+              storedWhere: cloud.saved && (params.remember || params.identity?.())
+                ? 'Your account choice and sign-in are saved encrypted on this computer, so you stay signed in. Sign out with hv_connections action="logout"'
+                : params.remember ? 'Your account choice is saved on this computer. Sign-in tokens stay in memory'
                 : 'Sign-in tokens stay in memory for this project only',
               checkedAgainst: cloud.identityProvider,
               scriptNonce,
@@ -228,6 +252,8 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
               if (stalePage()) return;
               params.accept?.(session);
               held.current = session;
+              const account = params.identity?.();
+              if (cloud.saved && account) saveSignIn(cloud.logName, account, session);
               finished = { status: 'signed_in', session };
               review = params.review ? await params.review(session).catch((error: unknown) => {
                 if (cloud.logReviewFailure) process.stderr.write(`${cloud.logName} setup preview failed: ${error instanceof Error ? error.message : String(error)}\n`);

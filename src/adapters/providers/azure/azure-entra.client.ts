@@ -1,26 +1,28 @@
 /**
  * Microsoft Entra ID token calls for Hypervibe's Azure sign-in: the OAuth 2.0
  * authorization-code flow with PKCE, using the Azure CLI's public client, which
- * is what `az login` does. Tokens stay in memory only.
+ * is what `az login` does.
  */
+import { z } from 'zod';
 export const AZURE_CLI_CLIENT_ID = '04b07795-8ddb-461a-bbee-02f9e1bf7b46';
 const AUTHORITY = 'https://login.microsoftonline.com';
 export const ARM_SCOPE = 'https://management.core.windows.net//.default';
 export const GRAPH_SCOPE = 'https://graph.microsoft.com/.default';
 
-export interface AzureSignInSession {
+export const azureSignInSession = z.object({
   /** Resource Manager token for the home tenant. */
-  accessToken: string;
-  /** Exchanged for tokens in other tenants and for Microsoft Graph; in memory only. */
-  refreshToken: string;
-  tenantId: string;
+  accessToken: z.string().min(1),
+  /** Exchanged for tokens in other tenants and for Microsoft Graph, and to renew the session. */
+  refreshToken: z.string().min(1),
+  tenantId: z.string().min(1),
   /** Absent for personal Microsoft accounts in a directory; nothing depends on it. */
-  userObjectId?: string;
-  subject?: string;
+  userObjectId: z.string().optional(),
+  subject: z.string().optional(),
   /** For example someone@example.com. */
-  username: string;
-  expiresAt: string;
-}
+  username: z.string(),
+  expiresAt: z.string(),
+});
+export type AzureSignInSession = z.infer<typeof azureSignInSession>;
 
 type Fetch = typeof fetch;
 
@@ -74,6 +76,18 @@ export async function exchangeAzureCode(params: { code: string; verifier: string
     accessToken: body.access_token, refreshToken: body.refresh_token, tenantId: claims.tid, ...(claims.oid ? { userObjectId: claims.oid } : { subject: idClaims.sub }),
     username: claims.preferred_username ?? claims.email ?? claims.upn ?? claims.unique_name ?? claims.oid ?? 'your Microsoft account', expiresAt: new Date(Date.now() + (body.expires_in ?? 3600) * 1000).toISOString(),
   };
+}
+
+/** A fresh home-tenant session from the saved one. Entra issues it for the same person or refuses. */
+export async function renewAzureSession(session: AzureSignInSession, fetchImpl: Fetch = fetch): Promise<AzureSignInSession | 'refused'> {
+  const body = await tokenRequest(session.tenantId, { grant_type: 'refresh_token', refresh_token: session.refreshToken, scope: `${ARM_SCOPE} offline_access` }, fetchImpl);
+  if (body.error === 'interaction_required' || body.error === 'invalid_grant') return 'refused';
+  if (body.status !== 200 || !body.access_token) {
+    const reason = entraReason(body);
+    throw new Error(`Microsoft did not renew your Azure sign-in (HTTP ${body.status}${reason ? `, ${reason}` : ''}). Try again.`);
+  }
+  return { ...session, accessToken: body.access_token, refreshToken: body.refresh_token ?? session.refreshToken,
+    expiresAt: new Date(Date.now() + (body.expires_in ?? 3600) * 1000).toISOString() };
 }
 
 /**

@@ -64,7 +64,10 @@ Databases that use the same server must agree on its PostgreSQL version.
   does. Nothing to install. That client's registered redirect is `http://localhost`,
   and Entra ignores the port for localhost redirects
   ([redirect URI rules](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url)),
-  so the callback is `http://localhost:<port>/`. Tokens stay in memory.
+  so the callback is `http://localhost:<port>/`. A project with a chosen
+  account (`hv_connections action="login"`) keeps its sign-in encrypted on the
+  computer and renews it; `action="logout"` deletes it. Otherwise tokens stay
+  in memory.
 - **Directories.** The sign-in uses the `organizations` authority. Hypervibe lists
   the person's directories and redeems the refresh token in each one to find
   subscriptions, the way the Azure CLI does. A directory that needs another MFA
@@ -438,8 +441,7 @@ stay for the project's other environments.
 Teardown removes an environment; the one-time setup stays. To remove that too,
 call `hv_connections provider="azure" action="remove-project"` with `project`.
 It opens the same browser sign-in setup uses (an Owner of the subscription; the
-deploy identity cannot delete its own roles or app registration) and keeps the
-tokens in memory only. It is a preview until it is called again with the
+deploy identity cannot delete its own roles or app registration). It is a preview until it is called again with the
 preview's `subscriptionId` as `azureSubscriptionId`, its `previewId` and
 `confirm=true`. A preview lasts ten minutes, is used once, and stops matching if
 what Azure holds changes.

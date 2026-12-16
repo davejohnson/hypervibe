@@ -1,0 +1,158 @@
+import http from 'http';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { getDb, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import { readOnlyScope } from '../../lib/operator-login.js';
+import { resetAzureSignIn, signInToAzure } from '../azure-sign-in.js';
+import { createCommandRegistry } from '../commands.js';
+import { createCommandContext } from '../context.js';
+import { withProjectLogin } from '../project-login.js';
+import { saveSignIn, savedSession } from '../saved-sign-ins.js';
+
+let directory: string;
+beforeEach(() => {
+  directory = mkdtempSync(join(tmpdir(), 'hv-saved-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+  SecretStore.resetInstance();
+  SqliteAdapter.resetInstance();
+  SqliteAdapter.getInstance(join(directory, 'test.db')).migrate();
+});
+afterEach(() => {
+  resetAzureSignIn();
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+  SecretStore.resetInstance();
+  SqliteAdapter.resetInstance();
+  rmSync(directory, { recursive: true, force: true });
+});
+
+const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const idToken = (claims: Record<string, unknown>) => `e30.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.sig`;
+const get = (port: number, path: string, host = `127.0.0.1:${port}`) => new Promise<{ status: number; location?: string }>((resolve, reject) => {
+  http.request({ host: '127.0.0.1', port, path, headers: { host } }, res => {
+    res.resume();
+    res.on('end', () => resolve({ status: res.statusCode ?? 0, ...(res.headers.location ? { location: res.headers.location } : {}) }));
+  }).on('error', reject).end();
+});
+
+/** A project whose Azure account is chosen, plus a stand-in for Microsoft's token endpoint. */
+function fixture() {
+  const ctx = createCommandContext();
+  const shop = ctx.repos.projects.create({ name: 'shop' });
+  ctx.repos.projects.updatePolicies(shop.id, () => ({
+    'localLogin.azure': ctx.secretStore.encryptObject({ projectId: shop.id, provider: 'azure', identity: JSON.stringify(['t1', 'alice']) }),
+  }));
+  const grants: string[] = [];
+  let answer: (grant: URLSearchParams) => Response = grant => json(200, {
+    access_token: 'arm-' + (grants.length), refresh_token: 'rt-' + grants.length, expires_in: 3600,
+    ...(grant.get('grant_type') === 'authorization_code' ? { id_token: idToken({ tid: 't1', oid: 'alice', preferred_username: 'alice@example.org' }) } : {}),
+  });
+  const fetchImpl: typeof fetch = async (_url, init) => {
+    const grant = new URLSearchParams(String(init?.body));
+    grants.push(grant.get('grant_type') === 'refresh_token' ? 'renew:' + grant.get('refresh_token') : 'code');
+    return answer(grant);
+  };
+  const opened = vi.fn();
+  const signIn = () => withProjectLogin(createCommandContext(), { project: shop.name },
+    () => signInToAzure({ context: { project: shop.name }, waitMs: 1, openBrowser: opened, fetchImpl }));
+  const finishInBrowser = async () => {
+    const waiting = await signIn();
+    if (waiting.status !== 'waiting') throw new Error('Expected a sign-in page, got ' + waiting.status);
+    const page = new URL(waiting.url);
+    const port = Number(page.port);
+    const start = await get(port, page.pathname.replace('/connect/', '/start/'));
+    const state = new URL(start.location!).searchParams.get('state');
+    expect((await get(port, '/?code=x&state=' + state, 'localhost:' + port)).status).toBe(200);
+  };
+  const stored = () => getDb().prepare('SELECT status, version, session_encrypted FROM cloud_sign_ins').all() as { status: string; version: number; session_encrypted: string | null }[];
+  return { ctx, shop, grants, opened, signIn, finishInBrowser, stored, refuse: () => { answer = () => json(400, { error: 'invalid_grant' }); },
+    fail: () => { answer = () => { throw new Error('offline'); }; } };
+}
+
+it('keeps an Azure sign-in across a restart and renews it without a browser, even for a read-only command', async () => {
+  const { signIn, finishInBrowser, grants, opened, stored } = fixture();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  await finishInBrowser();
+  expect(opened).toHaveBeenCalledTimes(1);
+  // Nothing readable is left beside the record: no token, no account.
+  expect(readFileSync(join(directory, 'test.db')).toString('latin1')).not.toMatch(/arm-1|rt-1|alice/);
+
+  // A new process starts with nothing in memory.
+  resetAzureSignIn();
+  expect(await signIn()).toMatchObject({ status: 'signed_in', session: { accessToken: 'arm-1', username: 'alice@example.org' } });
+  expect(grants).toEqual(['code']);
+
+  // Past expiry the saved credential is exchanged for a new one, and the newest is what is kept.
+  vi.advanceTimersByTime(61 * 60_000);
+  resetAzureSignIn();
+  expect(await readOnlyScope.run(true, signIn)).toMatchObject({ status: 'signed_in', session: { accessToken: 'arm-2', refreshToken: 'rt-2' } });
+  resetAzureSignIn();
+  vi.advanceTimersByTime(61 * 60_000);
+  expect(await signIn()).toMatchObject({ status: 'signed_in', session: { accessToken: 'arm-3' } });
+  expect(grants).toEqual(['code', 'renew:rt-1', 'renew:rt-2']);
+  expect(opened).toHaveBeenCalledTimes(1);
+  expect(stored()).toMatchObject([{ status: 'active', version: 3 }]);
+});
+
+it('asks the person only when Microsoft refuses renewal, and never from a read-only command', async () => {
+  const { signIn, finishInBrowser, grants, opened, stored, refuse } = fixture();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  await finishInBrowser();
+  vi.advanceTimersByTime(61 * 60_000);
+  resetAzureSignIn();
+  refuse();
+  expect(await readOnlyScope.run(true, signIn)).toMatchObject({ status: 'failed', message: expect.stringMatching(/action="login" provider="azure"/) });
+  expect(stored()).toEqual([{ status: 'needs_person', version: 2, session_encrypted: null }]);
+  // The refusal is remembered: the dead credential is not offered to Microsoft again.
+  expect((await signIn()).status).toBe('waiting');
+  expect(grants).toEqual(['code', 'renew:rt-1']);
+  expect(opened).toHaveBeenCalledTimes(2);
+});
+
+it('treats an unreachable Microsoft as a failed check, not as a reason to sign in again', async () => {
+  const { signIn, finishInBrowser, opened, stored, fail } = fixture();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  await finishInBrowser();
+  const before = stored();
+  vi.advanceTimersByTime(61 * 60_000);
+  resetAzureSignIn();
+  fail();
+  expect(await signIn()).toMatchObject({ status: 'failed', message: 'offline' });
+  expect(stored()).toEqual(before);
+  expect(opened).toHaveBeenCalledTimes(1);
+});
+
+it('never lets a slower renewal overwrite a newer one or undo it with a refusal', async () => {
+  const session = z.object({ token: z.string(), expiresAt: z.string() });
+  const fresh = (token: string) => ({ token, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
+  const expired = { token: 'old', expiresAt: new Date(0).toISOString() };
+  const kept = async () => savedSession('azure', 'alice', { schema: session, renew: async () => { throw new Error('must not renew a usable session'); } }, 0);
+  for (const slow of [fresh('slow'), 'refused' as const]) {
+    saveSignIn('azure', 'alice', expired);
+    let release!: () => void;
+    const held = new Promise<void>(done => { release = done; });
+    // Both start from the same expired record; the slow one finishes last.
+    const slower = savedSession('azure', 'alice', { schema: session, renew: async () => { await held; return slow; } }, 0);
+    expect(await savedSession('azure', 'alice', { schema: session, renew: async () => fresh('fast') }, 0)).toMatchObject({ token: 'fast' });
+    release();
+    expect(await slower).toMatchObject({ token: 'fast' });
+    expect(await kept()).toMatchObject({ token: 'fast' });
+  }
+});
+
+it('signs out by deleting the saved sign-in and keeping the account choice', async () => {
+  const { ctx, shop, signIn, finishInBrowser, opened, stored } = fixture();
+  await finishInBrowser();
+  const commands = createCommandRegistry(ctx);
+  expect(await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'azure' }))
+    .toMatchObject({ ok: true, data: { status: 'signed_out' } });
+  expect(stored()).toEqual([]);
+  expect(ctx.repos.projects.findById(shop.id)?.policies['localLogin.azure']).toBeTruthy();
+  expect((await signIn()).status).toBe('waiting');
+  expect(opened).toHaveBeenCalledTimes(2);
+  expect(await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'aws' })).toMatchObject({ ok: false });
+});
