@@ -458,6 +458,12 @@ the chosen environment. The override lasts until leaving the project or
 restarting the app. Keep the last up/down result for other environments
 for notifications only. Each public request can wake a sleeping app.
 
+With more than one project, open on all of them: a verdict line, then one row
+per app with its cloud, sorted worst first. A focused app leads with its name,
+cloud and account, then status. Show a problem with the request to copy for
+the coding agent. Show deploys, merges and other services only when there is
+something to report or fix; the rest lives in **Details**.
+
 **Live** and latency describe the public address. Link to the
 site and show issues as other checks return. **Latest deploy** is scoped
 to the environment. **Latest merge** covers the repository. Cloud and

@@ -5,17 +5,28 @@ import SwiftUI
 struct CompanionMenuView: View {
     @ObservedObject var model: CompanionAppModel
     @Environment(\.openWindow) private var openWindow
+    /// With several apps the panel opens on all of them; one click focuses an app.
+    @State private var focused = false
+
+    private var showsFleet: Bool { model.projects.count > 1 && !focused }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 10) {
-                header
+                brandBar
                 if let loadError = model.loadError {
                     hero(loadError, color: CompanionColor.warning) { EmptyView() }
                 } else if model.projects.isEmpty {
                     emptyState
                     macAccounts
+                } else if showsFleet {
+                    FleetView(rows: model.projects.map(fleetRow), addProject: showProjectSetup) { id in
+                        model.selectedProjectID = id
+                        focused = true
+                        Task { await model.refreshSelectedProjectIfStale() }
+                    }
                 } else if let project = model.selectedProject {
+                    identity(project)
                     overview(project)
                 }
             }
@@ -42,23 +53,42 @@ struct CompanionMenuView: View {
 
     /// The whole panel takes on the colour of the project's state.
     private var glow: Color {
-        guard let project = model.selectedProject else { return CompanionColor.accent }
-        let level = model.status(for: project).level
-        return level == .unknown ? CompanionColor.accent : level.color
+        let level = showsFleet
+            ? model.projects.map { model.status(for: $0).level }.max()
+            : model.selectedProject.map { model.status(for: $0).level }
+        guard let level, level != .unknown else { return CompanionColor.accent }
+        return level.color
     }
 
-    private var header: some View {
-        HStack(spacing: 6) {
-            if let project = model.selectedProject {
-                ProjectMenu(
-                    projects: model.projects.map { ($0, model.status(for: $0).level) },
-                    selected: project, level: model.status(for: project).level,
-                    selection: $model.selectedProjectID, addProject: showProjectSetup
-                )
-                if let snapshot = model.snapshot(for: project.id), !snapshot.environments.isEmpty {
-                    EnvironmentPicker(model: model, snapshot: snapshot)
-                }
-                Spacer(minLength: 0)
+    private func fleetRow(_ project: CompanionProject) -> FleetRow {
+        let status = model.status(for: project)
+        var summary = status.headline
+        if model.refreshErrors[project.id] == nil, let environment = model.environment(for: project.id) {
+            let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
+            // The row is already about one app's default environment.
+            summary = (state.issues.first?.title ?? state.label)
+                .replacingOccurrences(of: " in \(environment.name)", with: "")
+            if state.level == .good, let check = environment.appCheck { summary += " · \(check.latencyMs) ms" }
+        }
+        return FleetRow(
+            id: project.id, name: project.displayName, level: status.level, summary: summary,
+            provider: model.environment(for: project.id)?.resources.first { $0.kind == .service }?.desiredProvider
+        )
+    }
+
+    private var brandBar: some View {
+        HStack(spacing: 8) {
+            RocketIcon(alert: false)
+                .foregroundStyle(.white)
+                .padding(5)
+                .frame(width: 24, height: 24)
+                .background(CompanionColor.brand, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .accessibilityHidden(true)
+            Text("hypervibe")
+                .font(.system(size: 16, weight: .heavy, design: .rounded))
+                .foregroundStyle(CompanionColor.brand)
+            Spacer(minLength: 0)
+            if !showsFleet, model.selectedProject != nil {
                 Button {
                     Task {
                         await model.refreshSelectedProject()
@@ -76,9 +106,62 @@ struct CompanionMenuView: View {
                 .accessibilityLabel("Refresh")
                 .help("Refresh")
                 .disabled(isRefreshing)
-            } else {
-                Text("Hypervibe").font(.system(size: 14, weight: .bold, design: .rounded))
-                Spacer()
+            }
+        }
+    }
+
+    private func hosting(_ project: CompanionProject) -> (provider: String, needs: [ConnectionNeed])? {
+        guard let environment = model.environment(for: project.id) else { return nil }
+        let needs = model.connections[project.id]?.filter { $0.applies(to: environment) } ?? []
+        guard let provider = environment.resources.first(where: { $0.kind == .service })?.desiredProvider
+            ?? needs.first(where: { $0.purposes.contains("hosting") })?.provider else { return nil }
+        let cloud = ProviderLogo.displayName(for: provider)
+        return (provider, needs.filter { ProviderLogo.displayName(for: $0.provider) == cloud })
+    }
+
+    /// What this is, where it runs and as whom, before any status. The account
+    /// is this Mac's sign-in; a project access problem is spelled out beside it.
+    private func identity(_ project: CompanionProject) -> some View {
+        let hosting = hosting(project)
+        let cloud = hosting.map { ProviderLogo.displayName(for: $0.provider) }
+        let state = accessState(hosting?.needs ?? [])
+        let account: String? = cloud.flatMap { model.cloudAccounts?.account(for: $0) }.flatMap {
+            if case .signedIn(let user, _) = $0 { user } else { nil }
+        }
+        let verified = ConnectionNeed.combinedStatus(hosting?.needs ?? []) == .verified
+        return HStack(spacing: 8) {
+            if model.projects.count > 1 {
+                Button { focused = false } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(CompanionIconButtonStyle())
+                    .accessibilityLabel("All apps")
+                    .help("All apps")
+            }
+            Button {
+                showConnections(project, provider: hosting?.needs.first?.provider ?? hosting?.provider)
+            } label: {
+                HStack(spacing: 10) {
+                    if let hosting { ProviderLogo(provider: hosting.provider, size: 36) }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(project.displayName)
+                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .lineLimit(1).truncationMode(.middle)
+                        if let cloud {
+                            (Text(cloud).foregroundStyle(.primary)
+                                + Text(verbatim: account.map { " · \($0)" } ?? "")
+                                + Text(verified ? "" : " · \(state.title)").foregroundStyle(state.color))
+                                .font(.callout).foregroundStyle(.secondary)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .clickTargetCursor()
+            .help(cloud.map { "Runs on \($0). Click to manage access." } ?? "Manage access")
+            Spacer(minLength: 0)
+            if let snapshot = model.snapshot(for: project.id), snapshot.environments.count > 1 {
+                EnvironmentPicker(model: model, snapshot: snapshot)
             }
         }
     }
@@ -96,7 +179,7 @@ struct CompanionMenuView: View {
             .help(error)
         } else if let environment = model.environment(for: project.id) {
             health(project, environment)
-            activity(project, hasGitHub: snapshot?.github != nil)
+            activity(project)
             access(environment, project: project)
         } else if project.readiness == .uninitialized {
             hero(status.headline, color: CompanionColor.accent) {
@@ -151,6 +234,22 @@ struct CompanionMenuView: View {
             color: waiting || state.level == .unknown ? CompanionColor.idle : state.level.color,
             value: environment.appCheck.map { "\($0.latencyMs) ms" }
         ) {
+            if !waiting, let issue = state.issues.first {
+                // A failed check has nothing to add to the headline.
+                if !issue.id.hasSuffix("|check-failed") {
+                    Text(issue.title).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                }
+                if let prompt = issue.chatPrompt {
+                    HStack(spacing: 8) {
+                        CopyPromptButton(prompt: prompt, title: "Copy fix request")
+                            .buttonStyle(.borderedProminent)
+                            .tint(state.level.color.opacity(0.85))
+                        if state.issues.count > 1 {
+                            Text("+\(state.issues.count - 1) more in Details")
+                        }
+                    }
+                }
+            }
             HStack(spacing: 6) {
                 if let url = environment.appURL, let host = url.host() {
                     Link(destination: url) {
@@ -170,44 +269,43 @@ struct CompanionMenuView: View {
         }
     }
 
-    private func activity(_ project: CompanionProject, hasGitHub: Bool) -> some View {
+    private func activity(_ project: CompanionProject) -> some View {
         let activity = model.activity[project.id]
         let deploy = activity?.events.first { $0.status != nil }
         let merge = activity?.events.first { $0.status == nil }
-        return VStack(spacing: 0) {
-            eventRow("Deploy", icon: "shippingbox.fill", event: deploy,
-                     unavailable: activity?.unavailable.contains { $0 != "Pull requests" } == true)
-            if hasGitHub || merge != nil || activity?.unavailable.contains("GitHub activity") == true {
-                Rectangle().fill(CompanionColor.hairline).frame(height: 1)
-                eventRow("Merge", icon: "arrow.triangle.merge", event: merge,
-                         unavailable: activity?.unavailable.contains { $0 == "GitHub activity" || $0 == "Pull requests" } == true)
+        return Group {
+            if deploy != nil || merge != nil {
+                VStack(spacing: 0) {
+                    if let deploy { eventRow("Deploy", icon: "shippingbox.fill", event: deploy) }
+                    if deploy != nil, merge != nil {
+                        Rectangle().fill(CompanionColor.hairline).frame(height: 1)
+                    }
+                    if let merge { eventRow("Merge", icon: "arrow.triangle.merge", event: merge) }
+                }
+                .padding(.horizontal, 12)
+                .companionCardSurface(cornerRadius: 12)
             }
         }
-        .padding(.horizontal, 12)
-        .companionCardSurface(cornerRadius: 12)
     }
 
-    private func eventRow(_ label: String, icon: String, event: ProjectActivity.Event?,
-                          unavailable: Bool) -> some View {
+    private func eventRow(_ label: String, icon: String, event: ProjectActivity.Event) -> some View {
         let row = HStack(spacing: 9) {
             Image(systemName: icon)
                 .font(.system(size: 12))
-                .foregroundStyle(event?.status?.color ?? Color.secondary)
+                .foregroundStyle(event.status?.color ?? Color.secondary)
                 .frame(width: 16)
             Text(label).fontWeight(.medium).layoutPriority(1)
             Spacer(minLength: 0)
             Group {
-                if let event, let run = event.status {
+                if let run = event.status {
                     Text("\(run.rawValue.capitalized) · \(event.date, style: .relative) ago")
-                } else if let event {
-                    Text(event.title.replacingOccurrences(of: " merged", with: ""))
                 } else {
-                    Text(isRefreshing ? "…" : (unavailable ? "Unavailable" : "None yet"))
+                    Text(event.title.replacingOccurrences(of: " merged", with: ""))
                 }
             }
             .font(.callout)
             .foregroundStyle(.secondary)
-            if event?.url != nil {
+            if event.url != nil {
                 Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.tertiary)
             }
         }
@@ -215,44 +313,47 @@ struct CompanionMenuView: View {
         .frame(height: 34)
         .contentShape(Rectangle())
         return Group {
-            if let url = event?.url {
+            if let url = event.url {
                 Link(destination: url) { row }.buttonStyle(.plain).clickTargetCursor()
             } else {
                 row
             }
         }
-        .help(event?.title ?? label)
+        .help(event.title)
     }
 
+    /// Other services appear only when one needs the user, named in words.
     @ViewBuilder
     private func access(_ environment: EnvironmentSnapshot, project: CompanionProject) -> some View {
-        let needs = model.connections[project.id]?.filter { $0.applies(to: environment) }
-        let groups = Dictionary(grouping: needs ?? []) { ProviderLogo.displayName(for: $0.provider) }
-        let hosting = environment.resources.first { $0.kind == .service }?.desiredProvider
-            ?? needs?.first { $0.purposes.contains("hosting") }?.provider
-        let cloud = hosting.map { ProviderLogo.displayName(for: $0) }
-        let others = groups.keys.filter { $0 != cloud }.sorted()
-        if hosting == nil && others.isEmpty {
-            macAccounts
-        } else {
-            VStack(alignment: .leading, spacing: 0) {
-                if let hosting, let cloud {
-                    cloudRow(hosting, name: cloud, needs: groups[cloud] ?? [], project: project)
-                }
-                if hosting != nil && !others.isEmpty {
-                    Rectangle().fill(CompanionColor.hairline).frame(height: 1)
-                }
-                if !others.isEmpty {
-                    HStack(spacing: 8) {
-                        ForEach(others, id: \.self) { name in
-                            integrationChip(name, needs: groups[name] ?? [], project: project)
+        let needs = model.connections[project.id]?.filter { $0.applies(to: environment) } ?? []
+        let cloud = hosting(project).map { ProviderLogo.displayName(for: $0.provider) }
+        let groups = Dictionary(grouping: needs) { ProviderLogo.displayName(for: $0.provider) }
+        let waiting = groups.keys.filter { $0 != cloud && ConnectionNeed.combinedStatus(groups[$0] ?? []) != .verified }.sorted()
+        if !waiting.isEmpty {
+            VStack(spacing: 0) {
+                ForEach(waiting, id: \.self) { name in
+                    Button {
+                        showConnections(project, provider: groups[name]?.first?.provider)
+                    } label: {
+                        HStack(spacing: 9) {
+                            ProviderLogo(provider: groups[name]?.first?.provider ?? name, size: 22)
+                            Text(name).fontWeight(.medium)
+                            Spacer(minLength: 0)
+                            Text(accessState(groups[name] ?? []).title)
+                                .font(.callout).foregroundStyle(CompanionColor.warning)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                         }
+                        .frame(height: 36)
+                        .contentShape(Rectangle())
                     }
-                    .padding(.vertical, 9)
+                    .buttonStyle(.plain)
+                    .clickTargetCursor()
                 }
             }
             .padding(.horizontal, 12)
             .companionCardSurface(cornerRadius: 12)
+        } else if cloud == nil {
+            macAccounts
         }
     }
 
@@ -263,64 +364,6 @@ struct CompanionMenuView: View {
         case .unverified: ("Unverified", CompanionColor.warning)
         case nil: (isRefreshing ? "Checking…" : "Not checked", CompanionColor.idle)
         }
-    }
-
-    /// The hosting cloud with the account this Mac is signed in to. The light
-    /// reports the project's own access, which can use a different account.
-    private func cloudRow(_ provider: String, name: String, needs: [ConnectionNeed],
-                          project: CompanionProject) -> some View {
-        let state = accessState(needs)
-        let account = model.cloudAccounts?.account(for: name)
-        let identity = account.map(Self.identity) ?? state.title
-        return Button {
-            showConnections(project, provider: needs.first?.provider ?? provider)
-        } label: {
-            HStack(spacing: 10) {
-                ProviderLogo(provider: provider, size: 30)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(name).fontWeight(.semibold)
-                    Text(verbatim: identity)
-                        .font(.callout).foregroundStyle(.secondary)
-                        .lineLimit(1).truncationMode(.middle)
-                }
-                Spacer(minLength: 4)
-                // The account line already says who; spell out only a problem.
-                if account != nil, ConnectionNeed.combinedStatus(needs) != .verified {
-                    Text(state.title).font(.callout).foregroundStyle(state.color)
-                }
-                StatusLight(color: state.color, size: 7)
-                Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-            }
-            .frame(height: 50)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .clickTargetCursor()
-        .accessibilityLabel("\(name), \(identity). Project access: \(state.title)")
-        .help("This Mac: \(identity)\n\(project.displayName) access: \(state.title)")
-    }
-
-    private func integrationChip(_ name: String, needs: [ConnectionNeed],
-                                 project: CompanionProject) -> some View {
-        let state = accessState(needs)
-        let verified = ConnectionNeed.combinedStatus(needs) == .verified
-        return Button {
-            showConnections(project, provider: needs.first?.provider)
-        } label: {
-            ProviderLogo(provider: needs.first?.provider ?? name, size: 24)
-                .overlay(alignment: .bottomTrailing) {
-                    // Shape changes with state so colour is never the only signal.
-                    Image(systemName: verified ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(state.color)
-                        .background(Circle().fill(CompanionColor.canvas).padding(1))
-                        .offset(x: 4, y: 4)
-                }
-        }
-        .buttonStyle(.plain)
-        .clickTargetCursor()
-        .accessibilityLabel("\(name): \(state.title)")
-        .help("\(name): \(state.title)")
     }
 
     /// Without a project cloud to show, list the clouds this Mac is signed in to.
@@ -358,7 +401,7 @@ struct CompanionMenuView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            if let project = model.selectedProject {
+            if !showsFleet, let project = model.selectedProject {
                 Button { showDetails(project) } label: {
                     HStack(spacing: 4) {
                         Text("Details").fontWeight(.medium)
@@ -437,7 +480,6 @@ struct CompanionMenuView: View {
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            RocketIcon(alert: false).frame(width: 34, height: 34).foregroundStyle(CompanionColor.accent)
             Text("No projects yet").font(.system(size: 17, weight: .bold, design: .rounded))
             Button("Add Project…") { showProjectSetup() }
                 .buttonStyle(.borderedProminent)
@@ -485,7 +527,10 @@ struct EnvironmentPicker: View {
                 }
             }
         } label: {
-            Text(title).lineLimit(1).truncationMode(.middle)
+            HStack(spacing: 4) {
+                Text(title).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+            }
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
@@ -498,39 +543,78 @@ struct EnvironmentPicker: View {
     }
 }
 
-/// The project's name is the control: click it to switch project or add one.
-struct ProjectMenu: View {
-    let projects: [(project: CompanionProject, level: StatusLevel)]
-    let selected: CompanionProject
+struct FleetRow: Identifiable {
+    let id: UUID
+    let name: String
     let level: StatusLevel
-    @Binding var selection: UUID?
+    let summary: String
+    let provider: String?
+}
+
+/// Every app at once, worst first, under one verdict.
+struct FleetView: View {
+    let rows: [FleetRow]
     let addProject: () -> Void
+    let open: (UUID) -> Void
+
+    private var verdict: (text: String, color: Color) {
+        let needy = rows.filter { $0.level > .unknown }.count
+        let unchecked = rows.filter { $0.level == .unknown }.count
+        if needy > 0 {
+            let worst = rows.map(\.level).max() ?? .attention
+            return (needy == 1 ? "1 app needs you" : "\(needy) apps need you", worst.color)
+        }
+        if unchecked > 0 {
+            return ("\(rows.count - unchecked) live · \(unchecked) not checked", CompanionColor.idle)
+        }
+        return ("All \(rows.count) apps live", CompanionColor.success)
+    }
 
     var body: some View {
-        HStack(spacing: 7) {
-            StatusLight(color: level == .unknown ? CompanionColor.idle : level.color, size: 7)
-            Menu {
-                Picker("Project", selection: $selection) {
-                    ForEach(projects, id: \.project.id) { entry in
-                        Label(entry.project.displayName, systemImage: entry.level.systemImage)
-                            .tag(Optional(entry.project.id))
-                    }
-                }
-                .pickerStyle(.inline)
-                .labelsHidden()
-                Divider()
-                Button("Add Project…", action: addProject)
-            } label: {
-                Text(selected.displayName)
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .lineLimit(1).truncationMode(.middle)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 9) {
+                StatusLight(color: verdict.color, size: 10)
+                Text(verdict.text).font(.system(size: 19, weight: .bold, design: .rounded))
+                Spacer(minLength: 0)
+                Button(action: addProject) { Image(systemName: "plus") }
+                    .buttonStyle(CompanionIconButtonStyle())
+                    .accessibilityLabel("Add project")
+                    .help("Add project")
             }
-            .menuStyle(.button)
-            .buttonStyle(.plain)
+            .padding(.leading, 2)
+            let sorted = rows.sorted { ($0.level, $1.name) > ($1.level, $0.name) }
+            VStack(spacing: 0) {
+                ForEach(sorted) { row in
+                    if row.id != sorted.first?.id {
+                        Rectangle().fill(CompanionColor.hairline).frame(height: 1)
+                    }
+                    Button { open(row.id) } label: {
+                        HStack(spacing: 9) {
+                            if let provider = row.provider { ProviderLogo(provider: provider, size: 28) }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(row.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
+                                Text(row.level > .unknown ? row.summary : [row.provider.map { ProviderLogo.displayName(for: $0) }, row.summary]
+                                    .compactMap { $0 }.joined(separator: " · "))
+                                    .font(.callout)
+                                    .foregroundStyle(row.level > .unknown ? row.level.color : Color.secondary)
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            Spacer(minLength: 4)
+                            StatusLight(color: row.level == .unknown ? CompanionColor.idle : row.level.color, size: 8)
+                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                        }
+                        .padding(.vertical, 7)
+                        .frame(minHeight: 52)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .clickTargetCursor()
+                    .accessibilityLabel("\(row.name): \(row.summary)")
+                }
+            }
+            .padding(.horizontal, 12)
+            .companionCardSurface(cornerRadius: 12)
         }
-        .companionChip()
-        .help("Switch project or add another")
-        .accessibilityLabel("Project: \(selected.displayName)")
-        .clickTargetCursor()
     }
 }

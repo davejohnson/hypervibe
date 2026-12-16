@@ -2,8 +2,17 @@ import SwiftUI
 
 /// One dark look for every surface, whatever the system appearance.
 enum CompanionColor {
-    static let canvas = Color(red: 0.043, green: 0.047, blue: 0.063)
-    static let accent = Color(red: 0.431, green: 0.608, blue: 1.0)
+    static let canvas = Color(red: 0.047, green: 0.043, blue: 0.078)
+    static let accent = Color(red: 0.655, green: 0.545, blue: 0.98)
+    /// The app icon's sunrise: violet through magenta to orange.
+    static let brand = LinearGradient(
+        colors: [
+            Color(red: 0.486, green: 0.227, blue: 0.929),
+            Color(red: 0.851, green: 0.275, blue: 0.937),
+            Color(red: 0.984, green: 0.573, blue: 0.235),
+        ],
+        startPoint: .topLeading, endPoint: .bottomTrailing
+    )
     static let success = Color(red: 0.310, green: 0.776, blue: 0.525)
     static let warning = Color(red: 0.98, green: 0.75, blue: 0.28)
     static let failure = Color(red: 0.99, green: 0.47, blue: 0.47)

@@ -23,6 +23,9 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
+- with several projects, a first screen listing every app, worst first, under
+  one verdict such as **1 app needs you**. Each row names its cloud. Click an
+  app to focus it. A problem shows **Copy fix request** for your coding agent.
 - a menu focused on the selected project's primary or only live environment.
   Use the environment name to check another one. With no primary, the menu
   opens on production, then the first environment by name. Returning to the
@@ -47,9 +50,10 @@ The current v0 slice contains:
   requests and GitHub release runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
-- the hosting cloud's logo and the account this Mac is signed in to (AWS user
+- beside the project name, the hosting cloud's logo, its name and the account this Mac is signed in to (AWS user
   or role, Azure user or application, Google Cloud user or service account),
-  beside a light for the project's own access. Before a project is added, the
+  with any project access problem spelled out. Other services appear only
+  when one needs access. Before a project is added, the
   panel lists every cloud this Mac is signed in to. A browser session alone
   may not appear. The app keeps the results in memory. Projects can deploy
   with different accounts.
