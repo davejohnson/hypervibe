@@ -299,12 +299,13 @@ an indefinite observing state.
 
 ### Cloud accounts on this Mac
 
-Opening **Cloud Accounts** or clicking **Refresh** calls
+Opening the menu (at most every five minutes) or clicking refresh calls
 `hv_connections view="cloud-accounts"` through the bundled server with a
-temporary data directory and no repository. The three rows show the default
-AWS, Azure and Google Cloud identities available to that process. A missing
-sign-in and a failed lookup have different labels. The result stays in the
-window and says nothing about access to a specific deployment target.
+temporary data directory and no repository. The hosting row shows the cloud's
+logo and the default identity available to that process. A missing sign-in
+and a failed lookup have different labels. The identity says nothing about
+access to a specific deployment target: the row's light reports the
+project's own connection. Without a project cloud, list the signed-in clouds.
 
 ### Provider connection management
 
@@ -314,9 +315,8 @@ choose from, and keep saved connections visible even if the provider list is
 missing. The chooser has a **Cancel** button outside the scrolling list and
 can be dismissed with Escape.
 
-The menu always offers **Cloud Accounts** above the bottom bar, including
-before the first snapshot. It is also available under **Access** in
-**Project Details**. Update status, Settings and Quit stay in the bottom bar.
+**Details**, Settings and Quit stay in the bottom bar. Update status appears
+there only when an update is available, installing or its check failed.
 
 Connections are explicitly project-scoped because each configured project can
 use a different `HYPERVIBE_DATA_DIR` and therefore a different Hypervibe
@@ -374,8 +374,10 @@ duplicate observed infrastructure or local bindings.
 
 ### Public endpoint health
 
-For each public web service in the selected environment, call `hv_health`
-with `publicEndpointOnly`. Core resolves that service's own binding, without
+For each public web service in the selected environment and in every
+production environment, call `hv_health` with `publicEndpointOnly`. Other
+environments are not called, because a request wakes a sleeping app; they
+report what the cloud says ("Running") instead of "Live". Core resolves that service's own binding, without
 falling back to a shared hostname or checking deployments across the project.
 Missing checks appear as unchecked and failed responses as down. For each result
 retain only service name, sanitized URL, success, status, latency, and check
@@ -389,7 +391,10 @@ the person who controls that provider.
 
 ### Live status
 
-Call `hv_status` only for the selected environment, after publishing public checks. Its response is the source for:
+Call `hv_status` for every environment, the selected one first, so each
+environment tab has a state without being opened. An environment that has
+handed its address on is skipped. Activity and local runs stay with the
+selected environment. Its response is the source for:
 
 - verified versus unverified;
 - in-sync versus drifted;
@@ -463,14 +468,31 @@ Opening the menu or selecting another project refreshes the project if its last
 attempt was more than two minutes ago. Manual refresh checks it immediately.
 
 Use the enabled environment list in the spec to populate the switcher.
-Choose the explicit primary, a sole enabled environment, a unique production
-target, or the only remaining candidate whose production flag is unset.
-Ask the user to choose if the result is ambiguous. Switching checks only
+Always open on an environment: the explicit primary, else production, else
+one whose production flag is unset, else the first by name. A production
+environment whose address has been handed to another (`domainTarget`) is paused
+on purpose: it ranks after the production that receives its visitors, reports
+"Paused · visitors go to …" instead of a fault, and the address is shown on
+the environment that serves it. Only an explicit
+choice that has since been removed asks the user to pick. Switching checks only
 the chosen environment. The override lasts until leaving the project or
 restarting the app. Keep the last up/down result for other environments
 for notifications only. Each public request can wake a sleeping app.
 
-**Web responding** and latency describe the public address. Link to the
+List every project as a bar with its own icon and a one-line status; the
+selected one is open and can be folded. An open app shows one tab per
+environment, each with the mark of its cloud, because environments can run on
+different clouds; then the chosen environment's cloud and account, then status.
+The wordmark sits in the footer with the controls. Show a problem with the request to copy for
+the coding agent. Show deploys, merges and other services only when there is
+something to report or fix; the rest lives in **Details**.
+
+A running site is the normal case, so it gets one quiet line: its address,
+latency and the time of the check. The large slot is for the single most
+important thing to look at (a service down, a failed worker, an alert,
+missing access, waiting changes, a failed deploy), with its next step.
+
+The address line's ✓ and latency describe the public address. Link to the
 site and show issues as other checks return. **Latest deploy** is scoped
 to the environment. **Latest merge** covers the repository. Cloud and
 integration indicators describe project connections, independently of
@@ -478,7 +500,7 @@ the Mac's default accounts. **Project Details** stays with its project ID
 and includes service details, prompts, deployment review and usage reports.
 
 If refresh fails, show a warning with the last refresh time when available
-and **Retry**. Hover for the summary or use **Project Details**
+and retry from the refresh button. Hover for the summary or use **Details**
 for recovery steps and the diagnosis. A settings validation error
 alone cannot distinguish unsupported fields from a typo.
 
@@ -499,9 +521,14 @@ action-authority, CI-definition and exact-SHA checks remain authoritative.
 Keep destructive, data-bearing, blocked and confirmation/input-required content
 visible. Show environment-variable key names only; `billable` means possible
 charges, not a price estimate. Receipt counts describe completed work. Color
-cannot be the only signal. Use an opaque light or dark menu with matching
-system surfaces for cards in separate windows. Use small muted dots alongside
-plain status labels. Keep numbers, links and headings legible in both appearances.
+cannot be the only signal. Every surface follows the Hypervibe site
+(Hypercloud's `assets/styles/app.css`) whatever the system appearance: ink
+canvas with the faint green grid, framed square-cornered panels, the green
+signal colour, the mono wordmark, and the terminal face for machine values
+such as status words, addresses, timings and environments. Status carries the
+site's badge symbols (✓ ○ ! ✕). The project's own icon, read from its folder,
+leads; the cloud is a small mark beside its name. Controls that an icon
+explains carry no text.
 The app does not reproduce apply precondition logic.
 
 ## Failure model

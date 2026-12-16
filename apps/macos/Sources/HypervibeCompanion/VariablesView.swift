@@ -85,6 +85,7 @@ struct VariablesView: View {
         }
         .frame(minWidth: 620, idealWidth: 680, minHeight: 440, idealHeight: 520)
         .background(WindowFocusBridge())
+        .companionBackdrop()
         .task(id: inventoryKey) {
             await loadVariables()
         }

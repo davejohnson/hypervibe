@@ -59,6 +59,7 @@ func TestRefreshContract(t *testing.T) {
 func TestTargetSelection(t *testing.T) {
 	yes, no := true, false
 	live, preview, unknown := environment{Production: &yes}, environment{Production: &no}, environment{}
+	handedOver := environment{Production: &yes, DomainTarget: &struct{ Environment string }{"prod-next"}}
 	for _, tc := range []struct {
 		name               string
 		envs               map[string]environment
@@ -68,8 +69,10 @@ func TestTargetSelection(t *testing.T) {
 		{"primary", map[string]environment{"blue": live, "green": live}, "green", "", "green"},
 		{"production", map[string]environment{"prod": preview, "blue": live}, "", "", "blue"},
 		{"unmarked", map[string]environment{"a": preview, "b": unknown}, "", "", "b"},
-		{"ambiguous", map[string]environment{"prod": live, "blue": live}, "", "", ""},
-		{"name alone is not a signal", map[string]environment{"prod": unknown, "test": unknown}, "", "", ""},
+		{"first production by name", map[string]environment{"prod": live, "blue": live}, "", "", "blue"},
+		{"address handed over", map[string]environment{"prod": handedOver, "prod-next": live}, "", "", "prod-next"},
+		{"first by name", map[string]environment{"prod": unknown, "test": unknown}, "", "", "prod"},
+		{"missing primary", map[string]environment{"prod": live, "test": preview}, "gone", "", "prod"},
 		{"explicit", map[string]environment{"prod": live, "test": preview}, "prod", "test", "test"},
 		{"renamed", map[string]environment{"blue": live, "test": preview}, "", "stable", "blue"},
 		{"removed", map[string]environment{"test": preview}, "", "stable", ""},
@@ -99,11 +102,11 @@ func TestEnvironmentBoundary(t *testing.T) {
 	}
 	var state menuState
 	capture := func(s menuState) { state = s }
-	checkProject(t.Context(), call, "", capture)
+	checkProject(t.Context(), call, "removed", capture)
 	if !slices.Equal(commands, []string{"spec"}) || state.Target != "" {
 		t.Fatal(commands, state)
 	}
-	checkProject(t.Context(), call, "a", capture)
+	checkProject(t.Context(), call, "", capture)
 	if !slices.Equal(commands, []string{"spec", "spec", "health", "runs"}) || state.Health != "web · Check unavailable" || state.Deploy != "Deploy history unavailable" || strings.Contains(state.Hosting, "Verified") {
 		t.Fatal(commands, state)
 	}
@@ -130,7 +133,7 @@ func TestCancelledProjectCannotPublishLate(t *testing.T) {
 	})
 	<-finish
 	r.stop()
-	if !slices.Equal(states, []string{"Reading project…", "Reading project…", "No environments configured"}) {
+	if !slices.Equal(states, []string{"Reading project…", "Reading project…", "No environments yet"}) {
 		t.Fatal(states)
 	}
 }

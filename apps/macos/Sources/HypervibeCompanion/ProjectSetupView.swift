@@ -140,7 +140,7 @@ struct ProjectSetupView: View {
                             .scrollContentBackground(.hidden)
                             .padding(5)
                             .frame(width: 450, height: 72)
-                            .background(.background, in: RoundedRectangle(cornerRadius: 6))
+                            .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 6))
                             .overlay {
                                 RoundedRectangle(cornerRadius: 6)
                                     .stroke(.separator)
@@ -169,7 +169,7 @@ struct ProjectSetupView: View {
                 }
             }
             .padding(12)
-            .companionCardSurface(cornerRadius: 9)
+            .companionCardSurface()
 
             Text(setupHelp)
                 .font(.caption)
@@ -221,6 +221,7 @@ struct ProjectSetupView: View {
         .padding(22)
         .frame(width: 650)
         .background(WindowFocusBridge())
+        .companionBackdrop()
     }
 
     private var completionView: some View {
@@ -243,7 +244,7 @@ struct ProjectSetupView: View {
                     .textSelection(.enabled)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .companionCardSurface(cornerRadius: 9)
+                    .companionCardSurface()
             }
 
             HStack {
@@ -262,6 +263,7 @@ struct ProjectSetupView: View {
         .padding(22)
         .frame(width: 650)
         .background(WindowFocusBridge())
+        .companionBackdrop()
     }
 
     private var starterPrompt: String { ChatPrompts.starter }

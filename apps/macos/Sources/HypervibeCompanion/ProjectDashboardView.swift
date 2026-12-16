@@ -42,12 +42,14 @@ struct ProjectDashboardView: View {
             Button {
                 Task { await model.refresh(projectID: project.id) }
             } label: {
-                Label(refreshError == nil ? "Refresh" : "Retry check", systemImage: "arrow.clockwise")
-                    .labelStyle(.titleAndIcon)
+                Image(systemName: "arrow.clockwise")
             }
+            .accessibilityLabel("Refresh")
+            .help("Refresh")
             .disabled(model.refreshingProjectIDs.contains(project.id))
         }
         .background(WindowFocusBridge())
+        .companionBackdrop()
     }
 
     @ViewBuilder
@@ -90,7 +92,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     // MARK: Is it OK, and what needs me
@@ -163,7 +165,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     /// Limits on what was checked. Shown only when they apply, so the headline
@@ -275,7 +277,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func issueRow(_ issue: StatusIssue, showsTitle: Bool) -> some View {
@@ -357,7 +359,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func resourceRow(
@@ -448,19 +450,11 @@ struct ProjectDashboardView: View {
 
     private var accessCard: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text("Access").font(.headline)
-                Spacer()
-                Button("Cloud Accounts…") {
-                    openWindow(id: "cloud-accounts", value: project.id.uuidString)
-                }
-                .clickTargetCursor()
-            }
-            Divider()
             connectionsSection(connections)
         }
-        .padding(12)
-        .companionCardSurface(cornerRadius: 12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .companionCardSurface()
     }
 
     private func moreCard(snapshot: ProjectSnapshot) -> some View {
@@ -494,7 +488,7 @@ struct ProjectDashboardView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func recentRunsSection(
@@ -765,7 +759,7 @@ struct CopyPromptButton: View {
             if !Task.isCancelled { copied = false }
         }
         .controlSize(.small)
-        .help("Copies a request to paste into your coding agent:\n\(prompt)")
+        .help("Copy a request for your coding agent to find the cause and fix it")
         .clickTargetCursor()
     }
 }
@@ -995,7 +989,7 @@ extension RecentRunStatus {
     var color: Color {
         switch self {
         case .succeeded: CompanionColor.success
-        case .running: .blue
+        case .running: CompanionColor.accent
         case .pending: CompanionColor.warning
         case .failed, .blocked: CompanionColor.failure
         case .cancelled, .unknown: .secondary

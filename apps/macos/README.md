@@ -23,16 +23,21 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
+- every project as a bar with its own icon and a one-line status. The selected
+  one is open: a tab per environment with the mark of the cloud it runs on,
+  then that cloud and the account this Mac is signed in to, then status. A
+  problem shows **Copy fix request** for your coding agent.
 - a menu focused on the selected project's primary or only live environment.
-  Use the environment name to check another one. An ambiguous project asks
-  you to choose. Returning to the project restores its default.
-- **Web responding** and response time appear as the public check completes.
+  Use the environment name to check another one. With no primary, the menu
+  opens on production, then the first environment by name. Returning to the
+  project restores its default.
+- **Live** and response time appear as the public check completes.
   Other checks report worker failures and issues with cloud settings. Open
   the hostname to visit the site or **Project Details** for services, alerts,
   deployment options and chat prompts. The window stays with that project.
-- failed refreshes show **Retry** and the time of the last refresh if known.
-  Hover over the warning for a summary. **Project Details** opens troubleshooting
-  guidance. **Cloud Accounts** opens the local sign-ins on this Mac.
+- failed refreshes show a warning and the time of the last good check if known.
+  Hover over the warning for a summary and use the refresh button to retry.
+  **details** opens troubleshooting guidance.
 - a plain "update Hypervibe" message when the app's bundled server is older
   than the Hypervibe data on the Mac, instead of an exit code;
 - every waiting change listed by name with Hypervibe's reason for it, grouped
@@ -51,11 +56,13 @@ The current v0 slice contains:
   requests, GitHub releases and test runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
-- **Cloud Accounts** in the menu bar panel, even before adding a project.
-  Open it or click **Refresh** to see the default AWS user or role and account
-  number, Azure user or application, and Google Cloud user or service account
-  available on this Mac. A browser session alone may not appear here.
-  The app keeps the results in memory. Projects can deploy with different accounts.
+- the project's own icon (found in its folder, else its initial) and name, and under them the hosting cloud's mark, its name and the account this Mac is signed in to (AWS user
+  or role, Azure user or application, Google Cloud user or service account),
+  with any project access problem spelled out. Other services appear only
+  when one needs access. Before a project is added, the
+  panel lists every cloud this Mac is signed in to. A browser session alone
+  may not appear. The app keeps the results in memory. Projects can deploy
+  with different accounts.
 - the accounts this project needs and whether this Mac has each, from
   `hv_connections view="requirements"`; credentials saved for other projects
   appear only in the connections window, folded under their own heading;
@@ -166,9 +173,9 @@ also removes that project's Hypervibe-managed entries.
 
 ## Companion updates
 
-The bottom bar shows update status on the left, with Settings and Quit on
-the right. Click **Hypervibe is up to date** to check again. An available update opens
-Settings for review. The power button quits Hypervibe (⌘Q).
+The bottom bar has **Details** on the left, with Settings and Quit on the
+right. It stays quiet when Hypervibe is up to date. An available update shows
+its version and opens Settings for review. Check again from Settings. The power button quits Hypervibe (⌘Q).
 
 Hypervibe checks the repository's latest published GitHub release and compares
 its `vX.Y.Z` tag with the installed app's `CFBundleShortVersionString`. If a

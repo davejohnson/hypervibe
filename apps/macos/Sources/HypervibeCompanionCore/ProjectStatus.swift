@@ -39,15 +39,33 @@ public struct EnvironmentStatus: Equatable, Sendable {
     public let label: String
     public let issues: [StatusIssue]
 
+    /// Down means visitors cannot reach production. Everything else that needs
+    /// dealing with, including a preview that is not loading, is attention.
     public static func evaluate(
         _ environment: EnvironmentSnapshot,
         projectName: String,
         refreshFailed: Bool = false
     ) -> EnvironmentStatus {
+        let status = assess(environment, projectName: projectName, refreshFailed: refreshFailed)
+        guard environment.production == false, status.level == .down else { return status }
+        return EnvironmentStatus(level: .attention, label: status.label, issues: status.issues.map {
+            StatusIssue(id: $0.id, level: min($0.level, .attention), title: $0.title, chatPrompt: $0.chatPrompt)
+        })
+    }
+
+    private static func assess(
+        _ environment: EnvironmentSnapshot,
+        projectName: String,
+        refreshFailed: Bool
+    ) -> EnvironmentStatus {
         if refreshFailed {
             return EnvironmentStatus(level: .unknown, label: "Unknown", issues: [])
         }
         let name = environment.name
+        // Its address serves another environment on purpose; nothing here is a fault.
+        if let target = environment.trafficTarget {
+            return EnvironmentStatus(level: .unknown, label: "Paused · visitors go to \(target)", issues: [])
+        }
         let health = environment.observation?.health
         let checks = environment.publicEndpointHealth ?? []
 
@@ -75,8 +93,10 @@ public struct EnvironmentStatus: Equatable, Sendable {
             issues.append(
                 StatusIssue(
                     id: "\(name)|failed|\(service.name)",
-                    level: .down,
-                    title: "\(service.name) failed in \(name)",
+                    // A background service failing leaves the site itself up.
+                    level: environment.resources.contains { $0.kind == .service && $0.name == service.name && $0.isPublic == false }
+                        ? .attention : .down,
+                    title: "\(service.name) isn't running in \(name)",
                     chatPrompt: "Use Hypervibe to find out why the \(service.name) service in the \(name) environment of \(projectName) failed. Check its status and recent logs, tell me in plain language what went wrong, and suggest a fix."
                 )
             )
@@ -84,7 +104,7 @@ public struct EnvironmentStatus: Equatable, Sendable {
 
         var label: String?
         if !issues.isEmpty {
-            label = "Down"
+            label = issues.contains { $0.level == .down } ? "Down" : "Needs attention"
         }
 
         for worker in environment.observation?.workers ?? [] where worker.needsAttention && health != .failed {
@@ -167,6 +187,10 @@ public struct EnvironmentStatus: Equatable, Sendable {
         let services = environment.observation?.services ?? []
         if checks.isEmpty, !services.isEmpty, services.allSatisfy({ $0.status == .empty }) {
             return EnvironmentStatus(level: .unknown, label: "Not deployed yet", issues: [])
+        }
+        // Its address was deliberately not called; the cloud's own report stands.
+        if environment.publicEndpointHealth == nil, !services.isEmpty, services.allSatisfy({ $0.status == .running }) {
+            return EnvironmentStatus(level: .good, label: "Running", issues: [])
         }
         if !environment.uncheckedServices.isEmpty {
             return EnvironmentStatus(level: .unknown, label: checks.isEmpty ? "Not checked" : "Partly checked", issues: [])
@@ -311,22 +335,21 @@ public struct ProjectStatus: Equatable, Sendable {
 }
 
 public extension ProjectSnapshot {
-    /// Mirror the spec's primaryEnvironment rule. An explicit selection that
-    /// disappeared must not silently redirect the check to another environment.
+    /// Always open on something useful: the primary environment, else the
+    /// production that still receives its visitors, else the first by name. An explicit selection that disappeared must not
+    /// silently redirect the check to another environment.
     func selectedEnvironment(_ key: String? = nil) -> EnvironmentSnapshot? {
         if let key { return environments.first { $0.releaseKey == key } }
-        if environments.count == 1 { return environments.first }
-        let primary = environments.filter(\.isPrimary)
-        if !primary.isEmpty { return primary.count == 1 ? primary.first : nil }
-        let live = environments.filter(\.isProductionTarget)
-        let candidates = live.isEmpty ? environments.filter { $0.production != false } : live
-        return candidates.count == 1 ? candidates.first : nil
+        return orderedEnvironments.first
     }
 
     var orderedEnvironments: [EnvironmentSnapshot] {
         environments.sorted {
             if $0.isPrimary != $1.isPrimary { return $0.isPrimary }
-            return $0.isProductionTarget && !$1.isProductionTarget
+            if $0.isProductionTarget != $1.isProductionTarget { return $0.isProductionTarget }
+            if ($0.trafficTarget == nil) != ($1.trafficTarget == nil) { return $0.trafficTarget == nil }
+            if ($0.production == nil) != ($1.production == nil) { return $0.production == nil }
+            return $0.name < $1.name
         }
     }
 }
@@ -334,11 +357,17 @@ public extension ProjectSnapshot {
 public extension EnvironmentSnapshot {
     var appCheck: PublicEndpointHealth? {
         guard observation?.health != .stale, let url = appURL else { return nil }
+        // A custom address may be checked through the provider's own URL.
         return publicEndpointHealth?.first { $0.ok && $0.url == url }
+            ?? publicEndpointHealth?.first { check in
+                check.ok && resources.contains { $0.kind == .service && $0.isPublic != false && $0.name == check.service }
+            }
     }
 
     /// Where this environment's app can be opened, once a public address is known.
     var appURL: URL? {
+        if trafficTarget != nil { return nil }
+        if let publicDomain, let url = URL(string: "https://\(publicDomain)") { return url }
         for resource in resources where resource.kind == .service && resource.isPublic != false {
             if let url = publicEndpointHealth?.first(where: { $0.service == resource.name })?.url
                 ?? observation?.service(named: resource.name)?.preferredURL {

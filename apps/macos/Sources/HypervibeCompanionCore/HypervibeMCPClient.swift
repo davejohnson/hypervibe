@@ -136,28 +136,39 @@ public actor HypervibeMCPClient {
             try Task.checkCancellation()
             await progress?(spec)
 
-            func snapshot(health: [PublicEndpointHealth], observation: ObservationSummary? = nil,
-                          runs: [RecentRunSummary] = []) -> ProjectSnapshot {
-                guard let target else { return spec }
-                let checked = EnvironmentSnapshot(
-                    name: target.name, environmentKey: target.environmentKey,
-                    specRevision: target.specRevision, resources: target.resources,
-                    production: target.production, isPrimary: target.isPrimary,
-                    deployment: target.deployment, observation: observation,
-                    publicEndpointHealth: health
-                )
-                return ProjectSnapshot(projectID: project.id, projectName: topology.projectName,
-                    generatedAt: attemptedAt, environments: environments.map { $0.id == target.id ? checked : $0 },
-                    recentRuns: runs, github: topology.github)
-            }
-
+            // The chosen environment first, then the rest so every tab has a status.
+            // An environment that handed its address on is paused and needs no read.
+            // A chosen environment that no longer exists checks nothing.
+            let order = target.map { target in
+                [target] + spec.orderedEnvironments.filter { $0.id != target.id && $0.trafficTarget == nil }
+            } ?? []
+            var checked: [String: EnvironmentSnapshot] = [:]
             var result = spec
             var runs: [RecentRunSummary]? = []
-            if let environment = target {
+            var recent: [RecentRunSummary] = []
+            for environment in order {
                 let previousObservation = previous?.selectedEnvironment(environment.releaseKey)?.observation
-                var endpointHealth: [PublicEndpointHealth] = []
+                // Calling an address wakes a sleeping app, so only the chosen
+                // environment and production are called; nil records the rest as not called.
+                var endpointHealth: [PublicEndpointHealth]? =
+                    environment.id == target?.id || environment.isProductionTarget ? [] : nil
+                func snapshot(_ observation: ObservationSummary?) -> ProjectSnapshot {
+                    var current = checked
+                    current[environment.id] = EnvironmentSnapshot(
+                        name: environment.name, environmentKey: environment.environmentKey,
+                        specRevision: environment.specRevision, resources: environment.resources,
+                        production: environment.production, isPrimary: environment.isPrimary,
+                        deployment: environment.deployment, observation: observation,
+                        publicEndpointHealth: endpointHealth,
+                        publicDomain: environment.publicDomain, trafficTarget: environment.trafficTarget
+                    )
+                    return ProjectSnapshot(projectID: project.id, projectName: topology.projectName,
+                        generatedAt: attemptedAt, environments: environments.map { current[$0.id] ?? $0 },
+                        recentRuns: recent, github: topology.github)
+                }
                 for resource in environment.resources where
-                    resource.kind == .service
+                    endpointHealth != nil
+                    && resource.kind == .service
                     && resource.isPublic == true {
                     do {
                         let healthData = try await self.call(
@@ -170,14 +181,14 @@ public actor HypervibeMCPClient {
                                 "publicEndpointOnly": true,
                             ], timeout: .seconds(22)
                         )
-                        endpointHealth.append(
+                        endpointHealth?.append(
                             try HypervibeResponseMapper.decodePublicEndpointHealth(
                                 healthData,
                                 fallbackService: resource.name,
                                 checkedAt: attemptedAt
                             )
                         )
-                        await progress?(snapshot(health: endpointHealth))
+                        await progress?(snapshot(nil))
                     } catch {
                         // Missing checks appear by name as unverified, never as an outage.
                         try Task.checkCancellation()
@@ -206,21 +217,24 @@ public actor HypervibeMCPClient {
                         previous: previousObservation
                     )
                 }
-                result = snapshot(health: endpointHealth, observation: observation)
+                result = snapshot(observation)
                 await progress?(result)
 
                 // Ancillary reads must never hold up or discard a service check.
-                do {
-                    let data = try await self.call(client: client, tool: "hv_runs",
-                        arguments: ["action": "list", "project": .string(topology.projectName),
-                                    "env": .string(environment.name), "limit": 10], timeout: .seconds(5))
-                    let recent = try HypervibeResponseMapper.decodeRuns(data)
-                    runs = recent
-                    result = snapshot(health: endpointHealth, observation: observation, runs: recent)
-                } catch {
-                    try Task.checkCancellation()
-                    runs = nil
+                if environment.id == target?.id {
+                    do {
+                        let data = try await self.call(client: client, tool: "hv_runs",
+                            arguments: ["action": "list", "project": .string(topology.projectName),
+                                        "env": .string(environment.name), "limit": 10], timeout: .seconds(5))
+                        recent = try HypervibeResponseMapper.decodeRuns(data)
+                        runs = recent
+                        result = snapshot(observation)
+                    } catch {
+                        try Task.checkCancellation()
+                        runs = nil
+                    }
                 }
+                checked = Dictionary(uniqueKeysWithValues: result.environments.filter { checked[$0.id] != nil || $0.id == environment.id }.map { ($0.id, $0) })
             }
             let names = Set([target?.name].compactMap { $0 })
             let connections: [ConnectionNeed]?

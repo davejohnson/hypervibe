@@ -19,7 +19,7 @@ struct CurrentCoreProjectStatusTests {
     }
 
     @Test
-    func focusFollowsTheSpecOrAnExplicitChoiceWithoutGuessingFromNames() {
+    func focusOpensOnPrimaryThenProductionAndKeepsAnExplicitChoice() {
         let preview = environment("production", health: .failed, production: false)
         let loneCandidate = environment("north", health: .inSync)
         let live = environment("public", health: .inSync, production: true)
@@ -30,10 +30,44 @@ struct CurrentCoreProjectStatusTests {
         #expect(snapshot.selectedEnvironment("removed") == nil)
         #expect(self.snapshot([preview]).selectedEnvironment() == preview)
         #expect(self.snapshot([preview, loneCandidate]).selectedEnvironment() == loneCandidate)
-        #expect(self.snapshot([live, other]).selectedEnvironment() == nil)
+        #expect(self.snapshot([live, other]).selectedEnvironment() == other)
         #expect(self.snapshot([preview, environment("preview", health: .inSync, production: false)])
-            .selectedEnvironment() == nil)
+            .selectedEnvironment()?.name == "preview")
         #expect(self.snapshot([]).selectedEnvironment() == nil)
+    }
+
+    /// Mid-move, the old production keeps the address in its settings but hands
+    /// visitors to the new one. The new one is the app; the old one is paused.
+    @Test
+    func anEnvironmentThatHandedItsAddressOnIsPausedNotBroken() throws {
+        let old = EnvironmentSnapshot(
+            name: "production", specRevision: 1,
+            resources: [ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "railway", isPublic: true)],
+            production: true,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .failed, url: nil, customDomains: []),
+            ]),
+            trafficTarget: "production-next"
+        )
+        let new = EnvironmentSnapshot(
+            name: "production-next", specRevision: 1,
+            resources: [ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "cloudrun", isPublic: true)],
+            production: true,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .running, url: appURL, customDomains: []),
+            ]),
+            publicEndpointHealth: [PublicEndpointHealth(service: "web", url: appURL, ok: true, status: 200, latencyMs: 80, checkedAt: Date(timeIntervalSince1970: 1))],
+            publicDomain: "shop.example.com"
+        )
+        #expect(snapshot([old, new]).selectedEnvironment() == new)
+
+        let paused = EnvironmentStatus.evaluate(old, projectName: "shop")
+        #expect(paused.issues.isEmpty)
+        #expect(paused.label == "Paused · visitors go to production-next")
+        #expect(old.appURL == nil)
+
+        #expect(new.appURL == URL(string: "https://shop.example.com"))
+        #expect(new.appCheck?.latencyMs == 80)
     }
 
     @Test
@@ -114,7 +148,55 @@ struct CurrentCoreProjectStatusTests {
 
         #expect(status.level == .down)
         #expect(status.label == "Down")
-        #expect(status.issues.map(\.title) == ["worker failed in production"])
+        #expect(status.issues.map(\.title) == ["worker isn't running in production"])
+    }
+
+    /// Only visitors being unable to reach production is the worst level.
+    @Test
+    func problemsThatLeaveTheSiteUpNeedAttentionButAreNotDown() {
+        let web = ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "gcp", isPublic: true)
+        let worker = ResourceSummary(id: "worker", kind: .service, name: "worker", desiredProvider: "gcp", isPublic: false)
+        let backgroundFailure = EnvironmentStatus.evaluate(EnvironmentSnapshot(
+            name: "production", specRevision: 1, resources: [web, worker], production: true,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .running, url: appURL, customDomains: []),
+                ServiceObservation(name: "worker", status: .failed, url: nil, customDomains: []),
+            ]),
+            publicEndpointHealth: [PublicEndpointHealth(service: "web", url: appURL, ok: true, status: 200,
+                                                        latencyMs: 80, checkedAt: Date(timeIntervalSince1970: 1))]
+        ), projectName: "shop")
+        #expect(backgroundFailure.level == .attention)
+        #expect(backgroundFailure.label == "Needs attention")
+        #expect(backgroundFailure.issues.map(\.title) == ["worker isn't running in production"])
+
+        let previewDown = EnvironmentStatus.evaluate(
+            environment("preview", health: .inSync, endpointOK: false, httpStatus: 500, production: false),
+            projectName: "shop"
+        )
+        #expect(previewDown.level == .attention)
+        #expect(previewDown.issues.map(\.level) == [.attention])
+
+        let siteDown = EnvironmentStatus.evaluate(
+            environment("production", health: .inSync, endpointOK: false, httpStatus: 500, production: true),
+            projectName: "shop"
+        )
+        #expect(siteDown.level == .down)
+    }
+
+    /// Other environments are read from the cloud without calling their address,
+    /// which would wake a sleeping app.
+    @Test
+    func anEnvironmentReadWithoutCallingItsAddressReportsWhatTheCloudSays() {
+        let status = EnvironmentStatus.evaluate(EnvironmentSnapshot(
+            name: "staging", specRevision: 1,
+            resources: [ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "gcp", isPublic: true)],
+            production: false,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .running, url: appURL, customDomains: []),
+            ])
+        ), projectName: "shop")
+        #expect(status.level == .good)
+        #expect(status.label == "Running")
     }
 
     @Test

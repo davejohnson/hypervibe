@@ -27,6 +27,7 @@ struct ConnectionsView: View {
         }
         .frame(minWidth: 640, idealWidth: 680, minHeight: 460, idealHeight: 520)
         .background(WindowFocusBridge())
+        .companionBackdrop()
         .task(id: project.id) {
             await model.loadConnectionCatalog(projectID: project.id)
         }
@@ -76,9 +77,8 @@ struct ConnectionsView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            RocketIcon()
-                .frame(width: 24, height: 24)
-                .foregroundStyle(.secondary)
+            HypervibeMark()
+                .foregroundStyle(CompanionColor.signal)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Provider Connections")
                     .font(.title3.weight(.semibold))
@@ -428,6 +428,7 @@ private struct AddConnectionView: View {
             }
         }
         .frame(width: 620, height: 520)
+        .companionBackdrop()
         .task(id: [selectedProviderName ?? "", scope]) { await loadGuidance() }
         .onDisappear(perform: clearCredentialState)
     }
@@ -462,7 +463,7 @@ private struct AddConnectionView: View {
                                         Spacer()
                                     }
                                     .padding(10)
-                                    .companionCardSurface(cornerRadius: 9)
+                                    .companionCardSurface()
                                 }
                                 .buttonStyle(.plain)
                                 .clickTargetCursor()

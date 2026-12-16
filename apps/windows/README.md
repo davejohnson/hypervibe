@@ -9,7 +9,7 @@ This unsigned x64 preview checks one project from the Windows notification area.
 3. Click the rocket in the notification area, including the hidden icons menu if necessary. **Project** changes folders. **Environment** temporarily changes the environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment.
 4. Choose **Refresh** for a new check. **Quit Hypervibe** stops the check and exits.
 
-The tray follows the Mac companion's [environment rules](../../docs/macos-companion-design.md#refresh-and-action-boundaries). Ambiguous projects wait for you to choose. A check can wake a sleeping public service. It runs at startup, on selection and on manual refresh. There is no background polling.
+The tray follows the Mac companion's [environment rules](../../docs/macos-companion-design.md#refresh-and-action-boundaries). With no primary it opens on production, then the first environment by name. A check can wake a sleeping public service. It runs at startup, on selection and on manual refresh. There is no background polling.
 
 - **Web responding** reports the public HTTP check at the displayed local time. A missing check is unavailable. A worker-only project has no public web check.
 - **Verified** describes the selected environment's saved hosting connection. It does not verify the current Windows cloud login. The tray uses the CLI's existing local state and makes no sign-in or deployment requests.

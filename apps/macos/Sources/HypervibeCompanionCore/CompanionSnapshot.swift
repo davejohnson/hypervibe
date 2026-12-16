@@ -336,6 +336,11 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
     public let deploymentKnown: Bool
     public let observation: ObservationSummary?
     public let publicEndpointHealth: [PublicEndpointHealth]?
+    /// The custom address visitors use for this environment, including one
+    /// another environment has handed over to it.
+    public let publicDomain: String?
+    /// Set while this environment is paused and its address serves another one.
+    public let trafficTarget: String?
 
     public init(
         name: String,
@@ -347,7 +352,9 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         deployment: DeploymentConfiguration? = nil,
         deploymentKnown: Bool = true,
         observation: ObservationSummary?,
-        publicEndpointHealth: [PublicEndpointHealth]? = nil
+        publicEndpointHealth: [PublicEndpointHealth]? = nil,
+        publicDomain: String? = nil,
+        trafficTarget: String? = nil
     ) {
         self.name = name
         self.environmentKey = environmentKey
@@ -359,10 +366,13 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         self.deploymentKnown = deploymentKnown
         self.observation = observation
         self.publicEndpointHealth = publicEndpointHealth
+        self.publicDomain = publicDomain
+        self.trafficTarget = trafficTarget
     }
 
     private enum CodingKeys: String, CodingKey {
         case name, environmentKey, production, isPrimary, specRevision, resources, deployment, deploymentKnown, observation, publicEndpointHealth
+        case publicDomain, trafficTarget
     }
 
     public init(from decoder: Decoder) throws {
@@ -377,6 +387,8 @@ public struct EnvironmentSnapshot: Codable, Equatable, Identifiable, Sendable {
         deploymentKnown = try container.decodeIfPresent(Bool.self, forKey: .deploymentKnown) ?? (deployment != nil)
         observation = try container.decodeIfPresent(ObservationSummary.self, forKey: .observation)
         publicEndpointHealth = try container.decodeIfPresent([PublicEndpointHealth].self, forKey: .publicEndpointHealth)
+        publicDomain = try container.decodeIfPresent(String.self, forKey: .publicDomain)
+        trafficTarget = try container.decodeIfPresent(String.self, forKey: .trafficTarget)
     }
 
     public var isProductionTarget: Bool {
@@ -597,7 +609,9 @@ public struct ProjectSnapshot: Codable, Equatable, Sendable {
                         engine: observation.engine,
                         workers: observation.workers
                     ),
-                    publicEndpointHealth: environment.publicEndpointHealth
+                    publicEndpointHealth: environment.publicEndpointHealth,
+                    publicDomain: environment.publicDomain,
+                    trafficTarget: environment.trafficTarget
                 )
             },
             recentRuns: recentRuns,

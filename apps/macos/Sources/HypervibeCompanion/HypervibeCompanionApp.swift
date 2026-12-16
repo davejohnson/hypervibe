@@ -37,8 +37,7 @@ struct HypervibeCompanionApp: App {
         MenuBarExtra {
             CompanionMenuView(model: model)
         } label: {
-            RocketIcon(alert: model.needsAttention)
-                .frame(width: 17, height: 17)
+            HypervibeMark(alert: model.needsAttention)
         }
         .menuBarExtraStyle(.window)
 
@@ -61,11 +60,6 @@ struct HypervibeCompanionApp: App {
             ProjectSetupView { draft, hosts in
                 try await model.addProject(draft, connectHosts: hosts)
             }
-        }
-        .windowResizability(.contentSize)
-
-        WindowGroup("Cloud Accounts", id: "cloud-accounts", for: String.self) { _ in
-            CloudAccountsView(load: model.cloudAccounts)
         }
         .windowResizability(.contentSize)
 
