@@ -77,9 +77,8 @@ struct ConnectionsView: View {
 
     private var header: some View {
         HStack(spacing: 12) {
-            RocketIcon()
-                .frame(width: 24, height: 24)
-                .foregroundStyle(.secondary)
+            HypervibeMark()
+                .foregroundStyle(CompanionColor.signal)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Provider Connections")
                     .font(.title3.weight(.semibold))

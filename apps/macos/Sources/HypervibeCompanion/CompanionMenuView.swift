@@ -121,6 +121,7 @@ struct CompanionMenuView: View {
                     LinearGradient(colors: [summary.level.color, summary.level.color.opacity(0)],
                                    startPoint: .leading, endPoint: .trailing)
                         .frame(height: 2)
+                    ScanLine(color: summary.level.color)
                 }
                 .allowsHitTesting(false)
             }
@@ -260,11 +261,11 @@ struct CompanionMenuView: View {
             }
         }
         let down = environment.publicEndpointHealth?.contains { !$0.ok } == true
-        let tone = waiting ? CompanionColor.muted : (down ? CompanionColor.failure
-            : (environment.appCheck != nil ? CompanionColor.signal : CompanionColor.muted))
         HStack(spacing: 8) {
-            Text(waiting ? "○" : (down ? "✕" : (environment.appCheck != nil ? "✓" : "○")))
-                .font(.terminal(12, weight: .bold)).foregroundStyle(tone)
+            // A site that is down is already announced above; only good news gets a mark.
+            if !waiting, !down, environment.appCheck != nil {
+                Text("✓").font(.terminal(12, weight: .bold)).foregroundStyle(CompanionColor.signal)
+            }
             if let url = environment.appURL, let host = url.host() {
                 Link(destination: url) {
                     HStack(spacing: 4) {
@@ -288,7 +289,8 @@ struct CompanionMenuView: View {
                 Text(state.label.lowercased())
             }
             if !isRefreshing, environment.observation != nil, let snapshot = model.snapshots[project.id] {
-                Text("· \(snapshot.generatedAt, style: .relative) ago").monospacedDigit().lineLimit(1)
+                Text("· " + snapshot.generatedAt.formatted(.relative(presentation: .numeric, unitsStyle: .narrow)))
+                    .monospacedDigit().lineLimit(1).fixedSize()
             }
         }
         .font(.terminal(11))
@@ -603,6 +605,27 @@ struct EnvironmentPicker: View {
         .accessibilityLabel("Environment: \(title)")
         .help("Switch environment")
         .clickTargetCursor()
+    }
+}
+
+/// A soft band of light sweeping along a troubled app's bar, like a scanner.
+private struct ScanLine: View {
+    let color: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var swept = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            LinearGradient(colors: [.clear, color.opacity(0.28), .clear], startPoint: .leading, endPoint: .trailing)
+                .frame(width: 90)
+                .offset(x: swept ? proxy.size.width : -90)
+        }
+        .clipped()
+        .opacity(reduceMotion ? 0 : 1)
+        .onAppear {
+            guard !reduceMotion else { return }
+            withAnimation(.linear(duration: 2.6).delay(0.6).repeatForever(autoreverses: false)) { swept = true }
+        }
     }
 }
 
