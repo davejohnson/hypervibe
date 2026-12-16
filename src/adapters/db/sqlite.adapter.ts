@@ -481,6 +481,13 @@ migrations.push({
     );`,
 });
 
+// One renewal reaches the cloud at a time: a renewal credential may work only once.
+migrations.push({
+  version: 19,
+  name: 'cloud_sign_in_renewal_claim',
+  up: 'ALTER TABLE cloud_sign_ins ADD COLUMN renewal_claimed_at TEXT;',
+});
+
 export class SqliteAdapter {
   private db: Database.Database;
   private dbPath: string;

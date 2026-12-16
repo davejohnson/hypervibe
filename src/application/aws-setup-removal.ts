@@ -118,7 +118,7 @@ export async function runAwsSetupRemoval(
   if (signedIn.status === 'waiting') return blocked(`Sign in to AWS account ${accountId} as an administrator, then run this again: ${signedIn.url}`, { signInUrl: signedIn.url });
   if (signedIn.status !== 'signed_in') return blocked('The AWS sign-in did not finish. Run this again to sign in.');
   if (signedIn.session.accountId !== accountId) {
-    return blocked(`You are signed in to AWS account ${signedIn.session.accountId}, not ${accountId}. Nothing was changed. Run this again once that sign-in has ended, and sign in to ${accountId}.`);
+    return blocked(`You are signed in to AWS account ${signedIn.session.accountId}, not ${accountId}. Nothing was changed. Choose the right account with hv_connections action="login" provider="aws" for this project, then run this again.`);
   }
   const clients = deps.clients(signedIn.session);
 

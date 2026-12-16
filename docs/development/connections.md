@@ -208,14 +208,19 @@ identity before using it or presenting a setup review.
 
 A sign-in for a project's chosen account is saved once per cloud account in
 the local encrypted database (`cloud_sign_ins`), shared by every Hypervibe
-process on the computer, where the cloud can renew it: Azure and Google Cloud today, with
-[the rest tracked](https://github.com/davejohnson/hypervibe/issues/1348). Any
+process on the computer, for Google Cloud, AWS and Azure
+([open gaps](https://github.com/davejohnson/hypervibe/issues/1348)). AWS
+renews only for the length of its console session, 12 hours unless the
+account's administrator changed it, then asks for a new sign-in. Any
 other sign-in stays in memory. A saved record is `active` or `needs_person`;
 `hv_connections action="logout"` deletes it, and every process drops its
 in-memory copy at its next use. Choosing an account deletes saved sign-ins
 that no project points at any more. Renew quietly, including from a
-read-only command. Write a renewal only if the record is unchanged since it
-was read, so a slower process never replaces a newer credential. Only the
+read-only command. One renewal reaches the cloud at a time, because a renewal
+credential may work only once (AWS): a caller claims the record for at most
+30 seconds and others wait for its answer. Write the answer only if the
+record is unchanged since the claim, so a sign-out or a newer browser
+sign-in stands. Only the
 cloud refusing renewal moves a record to `needs_person`; an unreachable cloud
 changes nothing. Saved sign-ins never enter the spec, plans, results, logs,
 backups of app data or the credentials shared with hosted Hypervibe. The command may open a browser when it needs personal access.

@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import http from 'http';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,7 @@ import { z } from 'zod';
 import { getDb, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { readOnlyScope } from '../../lib/operator-login.js';
+import { awsSignIns, signInToAws } from '../aws-sign-in.js';
 import { resetAzureSignIn, signInToAzure } from '../azure-sign-in.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
@@ -23,6 +25,8 @@ beforeEach(() => {
 });
 afterEach(() => {
   resetAzureSignIn();
+  awsSignIns.clear();
+  vi.unstubAllGlobals();
   vi.unstubAllEnvs();
   vi.useRealTimers();
   SecretStore.resetInstance();
@@ -98,7 +102,8 @@ it('keeps an Azure sign-in across a restart and renews it without a browser, eve
   expect(await signIn()).toMatchObject({ status: 'signed_in', session: { accessToken: 'arm-3' } });
   expect(grants).toEqual(['code', 'renew:rt-1', 'renew:rt-2']);
   expect(opened).toHaveBeenCalledTimes(1);
-  expect(stored()).toMatchObject([{ status: 'active', version: 3 }]);
+  // The version counts every write, and a renewal is two: taking the turn, then the answer.
+  expect(stored()).toMatchObject([{ status: 'active', version: 5 }]);
 });
 
 it('asks the person only when Microsoft refuses renewal, and never from a read-only command', async () => {
@@ -109,7 +114,7 @@ it('asks the person only when Microsoft refuses renewal, and never from a read-o
   resetAzureSignIn();
   refuse();
   expect(await readOnlyScope.run(true, signIn)).toMatchObject({ status: 'failed', message: expect.stringMatching(/action="login" provider="azure"/) });
-  expect(stored()).toEqual([{ status: 'needs_person', version: 2, session_encrypted: null }]);
+  expect(stored()).toEqual([{ status: 'needs_person', version: 3, session_encrypted: null }]);
   // The refusal is remembered: the dead credential is not offered to Microsoft again.
   expect((await signIn()).status).toBe('waiting');
   expect(grants).toEqual(['code', 'renew:rt-1']);
@@ -125,37 +130,55 @@ it('treats an unreachable Microsoft as a failed check, not as a reason to sign i
   resetAzureSignIn();
   fail();
   expect(await signIn()).toMatchObject({ status: 'failed', message: 'offline' });
-  expect(stored()).toEqual(before);
+  // The same sign-in, still active; only the turn was taken and given back.
+  expect(stored()).toEqual([{ ...before[0], version: 3 }]);
   expect(opened).toHaveBeenCalledTimes(1);
 });
 
-it('never lets a slower renewal overwrite a newer one or undo it with a refusal', async () => {
+it('lets one renewal reach the cloud at a time, and never undoes a newer sign-in', async () => {
   const session = z.object({ token: z.string(), expiresAt: z.string() });
   const fresh = (token: string) => ({ token, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
   const expired = { token: 'old', expiresAt: new Date(0).toISOString() };
   const cloud = { schema: session, identity: () => 'alice' };
-  const kept = async () => savedSession('azure', 'alice', { ...cloud, renew: async () => { throw new Error('must not renew a usable session'); } }, 0);
-  for (const slow of [fresh('slow'), 'refused' as const]) {
-    saveSignIn('azure', 'alice', expired);
+  const never = async () => { throw new Error('a second renewal reached the cloud'); };
+  const kept = async () => savedSession('azure', 'alice', { ...cloud, renew: never }, 0);
+  const holding = () => {
     let release!: () => void;
     const held = new Promise<void>(done => { release = done; });
-    // Both start from the same expired record; the slow one finishes last.
-    const slower = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return slow; } }, 0);
-    expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('fast') }, 0)).toMatchObject({ token: 'fast' });
+    return { held, release };
+  };
+
+  // A renewal credential may work only once, so a second caller waits for the first one's answer.
+  for (const answer of [fresh('first'), 'refused' as const]) {
+    saveSignIn('azure', 'alice', expired);
+    const { held, release } = holding();
+    const first = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return answer; } }, 0);
+    const second = kept();
+    await new Promise(done => setTimeout(done, 250));
     release();
-    expect(await slower).toMatchObject({ token: 'fast' });
-    expect(await kept()).toMatchObject({ token: 'fast' });
+    const expected = answer === 'refused' ? undefined : { token: 'first' };
+    expect(await first).toEqual(expected && expect.objectContaining(expected));
+    expect(await second).toEqual(expected && expect.objectContaining(expected));
   }
 
-  // A refusal recorded first does not hide a renewal that succeeded.
+  // A browser sign-in finished during a renewal is newer and stands.
   saveSignIn('azure', 'alice', expired);
-  let release!: () => void;
-  const held = new Promise<void>(done => { release = done; });
-  const succeeding = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return fresh('good'); } }, 0);
-  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => 'refused' as const }, 0)).toBeUndefined();
-  release();
-  expect(await succeeding).toMatchObject({ token: 'good' });
-  expect(await kept()).toMatchObject({ token: 'good' });
+  const during = holding();
+  const slow = savedSession('azure', 'alice', { ...cloud, renew: async () => { await during.held; return fresh('slow'); } }, 0);
+  saveSignIn('azure', 'alice', fresh('browser'));
+  during.release();
+  expect(await slow).toMatchObject({ token: 'browser' });
+  expect(await kept()).toMatchObject({ token: 'browser' });
+
+  // A renewal that never got an answer gives its turn back at once.
+  saveSignIn('azure', 'alice', expired);
+  await expect(savedSession('azure', 'alice', { ...cloud, renew: async () => { throw new Error('offline'); } }, 0)).rejects.toThrow('offline');
+  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('retried') }, 0)).toMatchObject({ token: 'retried' });
+
+  // A process that stopped mid-renewal holds its turn only briefly.
+  saveSignIn('azure', 'alice', expired);
+  getDb().prepare('UPDATE cloud_sign_ins SET renewal_claimed_at = ?').run(new Date(Date.now() - 31_000).toISOString());
+  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('taken over') }, 0)).toMatchObject({ token: 'taken over' });
 
   // A sign-out during a renewal wins: nothing is handed out and nothing comes back.
   saveSignIn('azure', 'alice', expired);
@@ -182,7 +205,80 @@ it('signs out by deleting the saved sign-in and keeping the account choice', asy
   expect(ctx.repos.projects.findById(shop.id)?.policies['localLogin.azure']).toBeTruthy();
   expect((await signIn()).status).toBe('waiting');
   expect(opened).toHaveBeenCalledTimes(2);
+  // Nothing is chosen for AWS on this project, so there is nothing to sign out of.
   expect(await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'aws' })).toMatchObject({ ok: false });
+});
+
+it('keeps an AWS sign-in across a restart, renews it with the credential AWS last issued and stops when AWS ends the session', async () => {
+  const ctx = createCommandContext();
+  const shop = ctx.repos.projects.create({ name: 'shop' });
+  const alice = 'arn:aws:iam::123456789012:user/alice';
+  ctx.repos.projects.updatePolicies(shop.id, () => ({
+    'localLogin.aws': ctx.secretStore.encryptObject({ projectId: shop.id, provider: 'aws', identity: alice }),
+  }));
+  const requests: string[] = [];
+  let ended = false;
+  let down = false;
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+    expect(url).toBe('https://us-east-1.signin.aws.amazon.com/v1/token');
+    // AWS accepts a request only with a proof signed by the key the sign-in started with.
+    const [header, payload, signature] = String((init.headers as Record<string, string>).DPoP).split('.');
+    const jwk = JSON.parse(Buffer.from(header!, 'base64url').toString()).jwk;
+    expect(crypto.verify('sha256', Buffer.from(`${header}.${payload}`), { key: crypto.createPublicKey({ key: jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature!, 'base64url'))).toBe(true);
+    const body = JSON.parse(String(init.body)) as { grantType: string; refreshToken?: string };
+    requests.push([body.grantType, body.refreshToken, jwk.x].filter(Boolean).join(' '));
+    if (down) return json(500, { error: 'server_error', message: 'try later' });
+    if (ended) return json(400, { error: 'TOKEN_EXPIRED', message: 'session ended' });
+    const n = requests.length;
+    return json(200, { tokenOutput: { accessToken: { accessKeyId: 'AK' + n, secretAccessKey: 'secret' + n, sessionToken: 'st' + n }, refreshToken: 'rt-' + n, expiresIn: 900,
+      ...(body.grantType === 'authorization_code' ? { idToken: idToken({ sub: alice }) } : {}) } });
+  }));
+  const opened = vi.fn();
+  const signIn = () => withProjectLogin(createCommandContext(), { project: shop.name },
+    () => signInToAws({ region: 'us-east-1', context: { project: shop.name }, waitMs: 1, openBrowser: opened }));
+  const stored = () => getDb().prepare('SELECT status, session_encrypted FROM cloud_sign_ins').all() as { status: string; session_encrypted: string | null }[];
+  vi.useFakeTimers({ toFake: ['Date'] });
+
+  const waiting = await signIn();
+  if (waiting.status !== 'waiting') throw new Error('Expected a sign-in page, got ' + waiting.status);
+  const page = new URL(waiting.url);
+  const port = Number(page.port);
+  const start = await get(port, page.pathname.replace('/connect/', '/start/'));
+  expect((await get(port, '/oauth/callback?code=x&state=' + new URL(start.location!).searchParams.get('state'))).status).toBe(200);
+  expect(stored()).toMatchObject([{ status: 'active', session_encrypted: expect.not.stringMatching(/rt-1|secret1|alice|"d"/) }]);
+  const key = requests[0]!.split(' ').at(-1);
+
+  // A new process, 15 minutes on: renewed without a browser, with the same key, even from a status check.
+  awsSignIns.clear();
+  vi.advanceTimersByTime(16 * 60_000);
+  expect(await readOnlyScope.run(true, signIn)).toMatchObject({ status: 'signed_in', session: { accessKeyId: 'AK2', identityArn: alice, accountId: '123456789012' } });
+  // AWS replaces the renewal credential each time; the next renewal must send the new one.
+  awsSignIns.clear();
+  vi.advanceTimersByTime(16 * 60_000);
+  expect(await signIn()).toMatchObject({ status: 'signed_in', session: { accessKeyId: 'AK3' } });
+  expect(requests).toEqual([`authorization_code ${key}`, `refresh_token rt-1 ${key}`, `refresh_token rt-2 ${key}`]);
+  expect(opened).toHaveBeenCalledTimes(1);
+
+  // AWS being unreachable changes nothing and opens nothing.
+  awsSignIns.clear();
+  vi.advanceTimersByTime(16 * 60_000);
+  down = true;
+  expect(await signIn()).toMatchObject({ status: 'failed', message: expect.stringMatching(/did not renew/) });
+  expect(stored()).toMatchObject([{ status: 'active' }]);
+  expect(opened).toHaveBeenCalledTimes(1);
+
+  // After the console session ends (12 hours unless the administrator changed it) only the person can continue.
+  down = false;
+  ended = true;
+  expect(await readOnlyScope.run(true, signIn)).toMatchObject({ status: 'failed', message: expect.stringMatching(/action="login"/) });
+  expect(stored()).toEqual([{ status: 'needs_person', session_encrypted: null }]);
+  expect(opened).toHaveBeenCalledTimes(1);
+  expect((await signIn()).status).toBe('waiting');
+  expect(opened).toHaveBeenCalledTimes(2);
+
+  expect(await createCommandRegistry(ctx).execute('hv_connections', { action: 'logout', project: shop.name, provider: 'aws' }))
+    .toMatchObject({ ok: true, data: { status: 'signed_out' } });
+  expect(stored()).toEqual([]);
 });
 
 it('ends a sign-in held by another running process once the person signs out', async () => {

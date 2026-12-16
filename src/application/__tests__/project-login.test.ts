@@ -18,6 +18,7 @@ import { readLocalCloudLogin } from '../cloud-login.js';
 import { awsSignIns, signInToAws } from '../aws-sign-in.js';
 import { azureSignIns, signInToAzure } from '../azure-sign-in.js';
 import { commandSuccess } from '../results.js';
+import { saveSignIn } from '../saved-sign-ins.js';
 
 let directory: string;
 beforeEach(() => {
@@ -230,7 +231,9 @@ it('refuses a different AWS principal or Microsoft tenant before the sign-in can
     expect(() => first.accept(aws('bob'))).toThrow(/account/);
     first.accept(aws('alice'));
     first.held.current = aws('alice');
-    expect(await signInToAws({ region: 'us-east-1', context: { project: shop.name } })).toMatchObject({ session: { identityArn: aws('alice').identityArn } });
+    // A completed sign-in for a chosen account is also saved; one signed out elsewhere would not be reused.
+    saveSignIn('aws', aws('alice').identityArn, aws('alice'));
+    expect(await signInToAws({ region: 'us-east-1', context: { project: shop.name }, openBrowser: vi.fn(), waitMs: 1 })).toMatchObject({ session: { identityArn: aws('alice').identityArn } });
     const second = azureSignIns.forProject(shop.name);
     expect(() => second.accept(azure('unrelated'))).toThrow(/account/);
     second.accept(azure('home'));

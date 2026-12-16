@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, ProjectSignIns, type RememberLogin } from './browser-sign-in.js';
-import { AWS_SIGN_OUT_URL, awsAuthorizeUrl, exchangeAwsCode, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
+import { AWS_SIGN_OUT_URL, awsAuthorizeUrl, awsSignInSession, exchangeAwsCode, renewAwsSession, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 export { dpopProof, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 import type { ConnectContext } from './local-connect-page.js';
 
@@ -8,14 +8,16 @@ import type { ConnectContext } from './local-connect-page.js';
  * Hypervibe's own AWS browser sign-in (no AWS CLI): the documented AWS
  * Sign-In OAuth flow used by `aws login` (same-device client, PKCE, DPoP).
  * The person signs in on AWS's own page; Hypervibe receives short-lived
- * credentials for one-time setup and keeps them in memory only.
+ * credentials. A sign-in for a project's chosen account is saved encrypted
+ * and renewed for as long as AWS allows; any other stays in memory.
  */
 export type AwsSignInResult = BrowserSignInResult<AwsSignInSession>;
 
 /** What the person approves on the page right after signing in, so setup needs one sign-in and one click. */
 export type AwsSignInReview = BrowserSignInReview;
 
-export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', session => /^arn:aws[^:]*:(iam|sts)::\d{12}:.+/.test(session.identityArn) ? session.identityArn : '');
+const awsIdentity = (session: AwsSignInSession) => /^arn:aws[^:]*:(iam|sts)::\d{12}:.+/.test(session.identityArn) ? session.identityArn : '';
+export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', awsIdentity);
 
 /** Permit a fresh browser choice when the previous sign-in is for the wrong account or no longer authorized. */
 export function discardAwsSignInSession(session: AwsSignInSession) {
@@ -31,7 +33,7 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
   remember?: RememberLogin;
   review?: (session: AwsSignInSession) => Promise<AwsSignInReview | undefined> }): Promise<AwsSignInResult> {
   const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const { held, accept, isCurrent } = awsSignIns.forProject(params.context?.project, params.remember);
+  const { held, accept, isCurrent, identity } = awsSignIns.forProject(params.context?.project, params.remember);
   return browserSignIn<AwsSignInSession>({
     cloud: 'AWS', identityProvider: 'AWS', logName: 'aws', reuseMarginMs: 60_000,
     // A UUID, as the AWS CLI sends.
@@ -47,5 +49,6 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
 <p class="muted small">AWS shows <em>400 Bad Request</em>? That is an AWS bug with an expired AWS session in this browser. <a href="${AWS_SIGN_OUT_URL}" target="_blank" rel="noopener noreferrer">Sign out of AWS ↗</a>, then click Sign in with AWS again.</p>`,
     sessionLabel: (session) => `account ${session.accountId}`,
     sessionSummary: (session) => `Account ${session.accountId}`,
-  }, held, { ...params, accept, isCurrent });
+    saved: { schema: awsSignInSession, identity: awsIdentity, renew: renewAwsSession },
+  }, held, { ...params, accept, isCurrent, identity });
 }
