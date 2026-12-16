@@ -38,6 +38,15 @@ export class CloudSignInRepository {
       .run(sessionEncrypted, sessionEncrypted === null ? 'needs_person' : 'active', new Date().toISOString(), id, version).changes === 1;
   }
 
+  /** Deletes sign-ins for accounts no project points at any more. */
+  removeExcept(provider: LoginProvider, identities: string[]): void {
+    const keep = new Set(identities.map(identity => hash(provider, identity)));
+    const db = getDb();
+    const rows = z.array(z.object({ id: z.string(), identity_hash: z.string() }))
+      .parse(db.prepare('SELECT id, identity_hash FROM cloud_sign_ins WHERE provider = ?').all(provider));
+    for (const saved of rows) if (!keep.has(saved.identity_hash)) db.prepare('DELETE FROM cloud_sign_ins WHERE id = ?').run(saved.id);
+  }
+
   remove(provider: LoginProvider, identity: string): boolean {
     return getDb().prepare('DELETE FROM cloud_sign_ins WHERE provider = ? AND identity_hash = ?')
       .run(provider, hash(provider, identity)).changes === 1;

@@ -1,5 +1,5 @@
 import http from 'http';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -11,7 +11,7 @@ import { resetAzureSignIn, signInToAzure } from '../azure-sign-in.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
 import { withProjectLogin } from '../project-login.js';
-import { saveSignIn, savedSession } from '../saved-sign-ins.js';
+import { keepOnlySignIns, removeSignIn, saveSignIn, savedSession } from '../saved-sign-ins.js';
 
 let directory: string;
 beforeEach(() => {
@@ -79,7 +79,10 @@ it('keeps an Azure sign-in across a restart and renews it without a browser, eve
   await finishInBrowser();
   expect(opened).toHaveBeenCalledTimes(1);
   // Nothing readable is left beside the record: no token, no account.
-  expect(readFileSync(join(directory, 'test.db')).toString('latin1')).not.toMatch(/arm-1|rt-1|alice/);
+  expect(stored()[0]!.session_encrypted).toEqual(expect.not.stringMatching(/arm-1|rt-1|alice/));
+  for (const file of readdirSync(directory).filter(name => name.startsWith('test.db'))) {
+    expect(readFileSync(join(directory, file)).toString('latin1')).not.toMatch(/arm-1|rt-1|alice/);
+  }
 
   // A new process starts with nothing in memory.
   resetAzureSignIn();
@@ -130,18 +133,43 @@ it('never lets a slower renewal overwrite a newer one or undo it with a refusal'
   const session = z.object({ token: z.string(), expiresAt: z.string() });
   const fresh = (token: string) => ({ token, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
   const expired = { token: 'old', expiresAt: new Date(0).toISOString() };
-  const kept = async () => savedSession('azure', 'alice', { schema: session, renew: async () => { throw new Error('must not renew a usable session'); } }, 0);
+  const cloud = { schema: session, identity: () => 'alice' };
+  const kept = async () => savedSession('azure', 'alice', { ...cloud, renew: async () => { throw new Error('must not renew a usable session'); } }, 0);
   for (const slow of [fresh('slow'), 'refused' as const]) {
     saveSignIn('azure', 'alice', expired);
     let release!: () => void;
     const held = new Promise<void>(done => { release = done; });
     // Both start from the same expired record; the slow one finishes last.
-    const slower = savedSession('azure', 'alice', { schema: session, renew: async () => { await held; return slow; } }, 0);
-    expect(await savedSession('azure', 'alice', { schema: session, renew: async () => fresh('fast') }, 0)).toMatchObject({ token: 'fast' });
+    const slower = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return slow; } }, 0);
+    expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('fast') }, 0)).toMatchObject({ token: 'fast' });
     release();
     expect(await slower).toMatchObject({ token: 'fast' });
     expect(await kept()).toMatchObject({ token: 'fast' });
   }
+
+  // A refusal recorded first does not hide a renewal that succeeded.
+  saveSignIn('azure', 'alice', expired);
+  let release!: () => void;
+  const held = new Promise<void>(done => { release = done; });
+  const succeeding = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return fresh('good'); } }, 0);
+  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => 'refused' as const }, 0)).toBeUndefined();
+  release();
+  expect(await succeeding).toMatchObject({ token: 'good' });
+  expect(await kept()).toMatchObject({ token: 'good' });
+
+  // A sign-out during a renewal wins: nothing is handed out and nothing comes back.
+  saveSignIn('azure', 'alice', expired);
+  let finish!: () => void;
+  const waiting = new Promise<void>(done => { finish = done; });
+  const late = savedSession('azure', 'alice', { ...cloud, renew: async () => { await waiting; return fresh('late'); } }, 0);
+  removeSignIn('azure', 'alice');
+  finish();
+  expect(await late).toBeUndefined();
+  expect(await kept()).toBeUndefined();
+
+  // A record filed under one account never serves another.
+  saveSignIn('azure', 'bob', fresh('alices'));
+  expect(await savedSession('azure', 'bob', { ...cloud, renew: async () => 'refused' as const }, 0)).toBeUndefined();
 });
 
 it('signs out by deleting the saved sign-in and keeping the account choice', async () => {
@@ -155,4 +183,26 @@ it('signs out by deleting the saved sign-in and keeping the account choice', asy
   expect((await signIn()).status).toBe('waiting');
   expect(opened).toHaveBeenCalledTimes(2);
   expect(await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'aws' })).toMatchObject({ ok: false });
+});
+
+it('ends a sign-in held by another running process once the person signs out', async () => {
+  const { signIn, finishInBrowser, opened, stored } = fixture();
+  await finishInBrowser();
+  expect((await signIn()).status).toBe('signed_in');
+  // Another process deletes the record; this one still holds the session in memory.
+  removeSignIn('azure', JSON.stringify(['t1', 'alice']));
+  expect(stored()).toEqual([]);
+  expect((await signIn()).status).toBe('waiting');
+  expect(opened).toHaveBeenCalledTimes(2);
+});
+
+it('deletes the saved sign-in of an account no project uses any more', async () => {
+  const { finishInBrowser, stored } = fixture();
+  await finishInBrowser();
+  const alice = JSON.stringify(['t1', 'alice']);
+  // Still some project's account: kept. Nobody's: deleted.
+  keepOnlySignIns('azure', [alice, JSON.stringify(['t1', 'bob'])]);
+  expect(stored()).toHaveLength(1);
+  keepOnlySignIns('azure', [JSON.stringify(['t1', 'bob'])]);
+  expect(stored()).toEqual([]);
 });

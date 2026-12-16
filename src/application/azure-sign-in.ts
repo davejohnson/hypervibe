@@ -20,10 +20,11 @@ type Fetch = typeof fetch;
 /** What the person approves on the page right after signing in, so setup needs one sign-in and one click. */
 export type AzureSignInReview = BrowserSignInReview;
 
-export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', session => {
+const azureIdentity = (session: AzureSignInSession) => {
   const person = session.userObjectId ?? session.subject;
   return person ? JSON.stringify([session.tenantId, person]) : '';
-});
+};
+export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', azureIdentity);
 
 /** Forgets the in-memory sign-in (tests, or after setup finished). */
 export function resetAzureSignIn(): void {
@@ -60,6 +61,6 @@ export async function signInToAzure(params: {
     sessionLabel: (session) => session.username,
     sessionSummary: (session) => session.username,
     logReviewFailure: true,
-    saved: { schema: azureSignInSession, renew: session => renewAzureSession(session, params.fetchImpl) },
+    saved: { schema: azureSignInSession, identity: azureIdentity, renew: session => renewAzureSession(session, params.fetchImpl) },
   }, held, { ...params, accept, isCurrent, identity });
 }

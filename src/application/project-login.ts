@@ -4,7 +4,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/operator-login.js';
 import { signInToAws } from './aws-sign-in.js';
 import { azureSignIns, signInToAzure } from './azure-sign-in.js';
-import { removeSignIn } from './saved-sign-ins.js';
+import { keepOnlySignIns, removeSignIn } from './saved-sign-ins.js';
 import { chooseGoogleLogin, currentGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
 import { commandError, commandSuccess } from './results.js';
 
@@ -81,7 +81,7 @@ export function signOutProjectLogin(ctx: CommandContext, project: Project, provi
   removeSignIn(provider, login.identity);
   // Entra has no call that revokes one sign-in; its own sign-out pages end the browser session.
   return commandSuccess({ project: project.name, provider, status: 'signed_out' }, {
-    hint: 'The saved sign-in is deleted from this computer. Other projects using the same account must sign in again too.' });
+    hint: 'The saved sign-in is deleted from this computer. Every project using this account asks you to sign in again at its next command.' });
 }
 
 /** Sign-in cannot bootstrap, grant access, change a target or replay an approval. */
@@ -93,6 +93,12 @@ export async function chooseProjectLogin(ctx: CommandContext, project: Project, 
       if (current.policies[field] !== project.policies[field]) throw new Error('Another sign-in finished first. Choose your account again.');
       return { ...current.policies, [field]: saved };
     });
+    // The account this project left, or one a deleted project used, may now be nobody's.
+    if (provider === 'azure') {
+      keepOnlySignIns(provider, [identity, ...ctx.repos.projects.findAll().flatMap(other => {
+        try { return other.id === project.id ? [] : [choice(ctx, other, provider).identity ?? []].flat(); } catch { return []; }
+      })]);
+    }
     return { key: JSON.stringify([project.id, provider, saved]), project: project.name, identity };
   };
   const context = { project: project.name };

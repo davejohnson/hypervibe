@@ -211,7 +211,9 @@ the local encrypted database (`cloud_sign_ins`), shared by every Hypervibe
 process on the computer, where the cloud can renew it: Azure today, with
 [the rest tracked](https://github.com/davejohnson/hypervibe/issues/1348). Any
 other sign-in stays in memory. A saved record is `active` or `needs_person`;
-`hv_connections action="logout"` deletes it. Renew quietly, including from a
+`hv_connections action="logout"` deletes it, and every process drops its
+in-memory copy at its next use. Choosing an account deletes saved sign-ins
+that no project points at any more. Renew quietly, including from a
 read-only command. Write a renewal only if the record is unchanged since it
 was read, so a slower process never replaces a newer credential. Only the
 cloud refusing renewal moves a record to `needs_person`; an unreachable cloud

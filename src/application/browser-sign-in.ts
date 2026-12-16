@@ -6,7 +6,7 @@ import { startLocalWebServer, type LocalWebServer } from './local-web-server.js'
 import { requestingAgent, servingMcpClient } from './requesting-agent.js';
 import { SIGN_IN_CALLBACK_UNAVAILABLE } from '../utils/sign-in-callback.js';
 import { renderContextList, renderDoneCard } from '../presentation/local-page-shell.js';
-import { saveSignIn, savedSession, type SavedSignInCloud } from './saved-sign-ins.js';
+import { saveSignIn, savedSession, signInIsSaved, type SavedSignInCloud } from './saved-sign-ins.js';
 
 /**
  * The loopback browser sign-in every cloud shares: an OAuth authorization-code
@@ -136,9 +136,11 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
   review?: (session: TSession) => Promise<BrowserSignInReview | undefined>;
 }): Promise<BrowserSignInResult<TSession>> {
   type Result = BrowserSignInResult<TSession>;
+  const identity = params.identity?.();
+  // A sign-out in any process on this computer ends the copy held here too.
+  if (cloud.saved && identity && held.current && !signInIsSaved(cloud.logName, identity)) held.current = undefined;
   if (held.current && Date.parse(held.current.expiresAt) - Date.now() > cloud.reuseMarginMs) return { status: 'signed_in', session: held.current };
   // Renewing needs nobody, so a read-only command may do it.
-  const identity = params.identity?.();
   if (cloud.saved && identity) {
     let saved: TSession | undefined;
     try { saved = await savedSession(cloud.logName, identity, cloud.saved, cloud.reuseMarginMs); }

@@ -81,7 +81,8 @@ export async function exchangeAzureCode(params: { code: string; verifier: string
 /** A fresh home-tenant session from the saved one. Entra issues it for the same person or refuses. */
 export async function renewAzureSession(session: AzureSignInSession, fetchImpl: Fetch = fetch): Promise<AzureSignInSession | 'refused'> {
   const body = await tokenRequest(session.tenantId, { grant_type: 'refresh_token', refresh_token: session.refreshToken, scope: `${ARM_SCOPE} offline_access` }, fetchImpl);
-  if (body.error === 'interaction_required' || body.error === 'invalid_grant') return 'refused';
+  // Entra names a credential it will not honour with an OAuth error on a 400 or 401; anything else is a failed call.
+  if ((body.status === 400 || body.status === 401) && body.error && body.error !== 'temporarily_unavailable') return 'refused';
   if (body.status !== 200 || !body.access_token) {
     const reason = entraReason(body);
     throw new Error(`Microsoft did not renew your Azure sign-in (HTTP ${body.status}${reason ? `, ${reason}` : ''}). Try again.`);
