@@ -93,7 +93,14 @@ struct CompanionMenuView: View {
             VStack(spacing: 0) {
                 eventRow("Latest deploy", icon: "shippingbox", event: deploy,
                          unavailable: activity?.unavailable.contains { $0 != "Pull requests" } == true)
-                if snapshot?.github != nil || merge != nil || activity?.unavailable.contains("GitHub activity") == true {
+                if snapshot?.github != nil || merge != nil || activity?.tests != nil || activity?.unavailable.contains("GitHub activity") == true {
+                    if let tests = activity?.tests, !tests.isEmpty {
+                        ForEach(tests) { group in
+                            if let run = group.summary { testRow(group.title, run: run) }
+                        }
+                    } else {
+                        eventRow("GitHub tests", icon: "checkmark.circle", event: nil, unavailable: activity?.tests == nil)
+                    }
                     eventRow("Latest merge", icon: "arrow.triangle.branch", event: merge,
                              unavailable: activity?.unavailable.contains { $0 == "GitHub activity" || $0 == "Pull requests" } == true)
                 }
@@ -182,6 +189,22 @@ struct CompanionMenuView: View {
             .foregroundStyle(.secondary)
         }
         .padding(.horizontal, 3)
+    }
+
+    private func testRow(_ title: String, run: ProjectActivity.TestRun) -> some View {
+        Link(destination: run.url) {
+            HStack(spacing: 9) {
+                Image(systemName: run.indicator.systemImage)
+                    .foregroundStyle(run.indicator.color).frame(width: 16)
+                Text(title).fontWeight(.medium).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Text(run.label).font(.callout).layoutPriority(1)
+                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.secondary)
+            }
+            .lineLimit(1).frame(minHeight: 29).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).clickTargetCursor()
+        .help("\(title) · Open \(run.workflow) in GitHub Actions")
     }
 
     private func eventRow(_ label: String, icon: String, event: ProjectActivity.Event?,

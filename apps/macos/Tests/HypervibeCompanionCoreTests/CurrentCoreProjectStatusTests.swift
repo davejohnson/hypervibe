@@ -369,6 +369,39 @@ struct CurrentCoreProjectStatusTests {
             == ["web", "api", "worker", "cron", "database", "documents", "example.com", "deploy"])
     }
 
+    @Test
+    func failingTestsFlagTheProjectUntilTheSameSuitePassesWithoutChangingWebHealth() throws {
+        let web = environment("production", health: .inSync, endpointOK: true)
+        let live = snapshot([web])
+        func run(_ status: RecentRunStatus, afterFailure: Bool = false, current: Bool = true) -> ProjectActivity.TestRun {
+            .init(id: 10, workflow: "unit-tests", url: appURL, date: live.generatedAt, status: status,
+                  current: current, previousFailure: afterFailure ? .init(url: appURL, date: live.generatedAt) : nil)
+        }
+        let passed = ProjectActivity.TestRun(id: 11, workflow: "integration-tests", url: appURL,
+            date: live.generatedAt, status: .succeeded, current: true, previousFailure: nil)
+        var activity = ProjectActivity()
+        for issue in [run(.failed), run(.blocked), run(.running, afterFailure: true),
+                      run(.pending, afterFailure: true), run(.cancelled, afterFailure: true), run(.failed, current: false)] {
+            activity.tests = [.init(title: "Tests on main", runs: [passed, issue])]
+            #expect(activity.tests?.first?.summary == issue)
+            #expect(AggregateHealth.needsAttention(snapshots: [live], hasRefreshFailure: false, activity: [projectID: activity]))
+            let status = ProjectStatus.evaluate(snapshot: live, refreshError: nil, isInitialized: true, tests: activity.tests)
+            #expect(status.level == .attention)
+            #expect(status.issues.map(\.id) == ["github-tests"])
+        }
+        #expect(EnvironmentStatus.evaluate(web, projectName: "shop").level == .good)
+        let fixed = run(.succeeded, afterFailure: true)
+        activity.tests = [.init(title: "Tests on main", runs: [passed, fixed])]
+        #expect(activity.tests?.first?.summary == fixed)
+        #expect(!AggregateHealth.needsAttention(snapshots: [live], hasRefreshFailure: false, activity: [projectID: activity]))
+        for incomplete in [run(.running), run(.pending), run(.cancelled), run(.unknown), run(.succeeded, current: false)] {
+            activity.tests = [.init(title: "Tests on main", runs: [passed, incomplete])]
+            #expect(activity.tests?.first?.summary == incomplete)
+            #expect(incomplete.indicator != .succeeded)
+            #expect(!incomplete.needsAttention)
+        }
+    }
+
     private func evaluate(_ environments: [EnvironmentSnapshot]) -> ProjectStatus {
         ProjectStatus.evaluate(
             snapshot: snapshot(environments),

@@ -426,10 +426,22 @@ charges. GitHub Actions billing is a separate account report, read on demand.
 
 Filter `hv_runs action="list"` to the chosen environment for local history. For GitHub
 projects, `hv_ci_status include=["activity"]` reads a bounded sample of recent
-merged pull requests and release workflows. Match push runs by exact merge
+merged pull requests, releases and tests. Match release push runs by exact merge
 commit only. A manual dispatch can promote a different revision. Show who
 merged only when GitHub identifies them. Keep GitHub activity in memory and
 preserve service health if either activity source is unavailable.
+
+For tests, use default-branch pushes and scheduled tests among the last 50 repository runs.
+Recognize enabled Hypervibe test checks and workflow files named `test`
+or `tests`, optionally prefixed with `unit-`, `integration-`, `e2e-` or
+`run-` (also underscores), plus workflows whose names end in the word
+“tests”. Group by workflow ID and trigger. Compare pushes with the default
+branch tip and show the latest scheduled run separately. Order by creation time so a late finish on an
+older revision cannot supersede the current result. A failed or blocked run
+keeps the menu bar indicator on until that workflow passes within the observed
+history. Keep tests separate from site availability and deployment history.
+Show unavailable when the branch or runs cannot be read and distinguish a
+successful read with no matching runs.
 
 Use `hv_runs action="get"` only through a strict decoding allowlist. Unknown
 fields are discarded before caching.
