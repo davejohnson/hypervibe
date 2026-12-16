@@ -246,6 +246,15 @@ public actor HypervibeMCPClient {
                 try Task.checkCancellation()
                 connections = nil
             }
+            let signIns: ProjectSignIns?
+            do {
+                let data = try await self.call(client: client, tool: "hv_connections",
+                    arguments: ["view": "sign-ins", "project": .string(topology.projectName)], timeout: .seconds(5))
+                signIns = try HypervibeResponseMapper.decodeProjectSignIns(data)
+            } catch {
+                try Task.checkCancellation()
+                signIns = nil
+            }
             var activity = ProjectActivity()
             if topology.hasGitHub {
                 do {
@@ -264,8 +273,32 @@ public actor HypervibeMCPClient {
                 snapshot: result,
                 connections: connections ?? [],
                 connectionsChecked: connections != nil,
-                activity: activity
+                activity: activity,
+                signIns: signIns
             )
+        }
+    }
+
+    /// Opens the cloud's sign-in page and waits for the person to finish. The page is served by
+    /// this session, so the session stays open until the sign-in ends or five minutes pass.
+    public func signIn(project: CompanionProject, projectName: String, provider: String) async throws {
+        try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
+            for _ in 0..<60 {
+                let data = try await self.call(client: client, tool: "hv_connections", arguments: [
+                    "action": "login", "project": .string(projectName), "provider": .string(provider),
+                ])
+                if try HypervibeResponseMapper.decodeSignInFinished(data) { return }
+                try await Task.sleep(for: .seconds(5))
+            }
+            throw HypervibeClientError.malformedResponse("The sign-in was not finished. Try again.")
+        }
+    }
+
+    public func signOut(project: CompanionProject, projectName: String, provider: String) async throws {
+        try await withSession(project: project, requiredTools: ["hv_connections"]) { client in
+            _ = try await self.call(client: client, tool: "hv_connections", arguments: [
+                "action": "logout", "project": .string(projectName), "provider": .string(provider),
+            ])
         }
     }
 

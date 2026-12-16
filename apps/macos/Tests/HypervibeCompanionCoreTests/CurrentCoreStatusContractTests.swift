@@ -148,6 +148,17 @@ struct CurrentCoreStatusContractTests {
     }
 
     @Test
+    func projectSignInsSeparateSignedInFromNeededAndNotChosen() throws {
+        let signIns = try HypervibeResponseMapper.decodeProjectSignIns(refreshFixture("signIns"))
+        #expect(signIns.gcp == .signedIn(account: "pat@example.org"))
+        #expect(signIns.aws == .signInNeeded(account: "user/pat · 123456789012"))
+        #expect(signIns.azure == .noAccount)
+        #expect(signIns.state(forCloud: "AWS")?.login == "aws")
+        #expect(signIns.state(forCloud: "Google Cloud")?.login == "cloudrun")
+        #expect(signIns.state(forCloud: "Railway") == nil)
+    }
+
+    @Test
     func refreshDecodesTheCurrentSpecRunsAndConnections() throws {
         let topology = try HypervibeResponseMapper.decodeTopology(refreshFixture("spec"))
         #expect(topology.projectName == "companion-refresh")

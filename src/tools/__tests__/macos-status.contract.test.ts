@@ -1,6 +1,7 @@
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import '../../application/providers.js';
 import { afterEach, expect, it, vi } from 'vitest';
+import { saveSignIn } from '../../application/saved-sign-ins.js';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -112,6 +113,13 @@ it('captures the other answers the companion refresh decodes', async () => {
       azure: { status: 'not_signed_in' }, gcp: { status: 'unknown' },
     });
     captures.cloudAccounts = await commands.execute('hv_connections', { view: 'cloud-accounts' });
+    // One cloud signed in, one whose sign-in is still to be made, one with no account chosen.
+    const chose = (provider: string, identity: string) => ctx.secretStore.encryptObject({ projectId: project.id, provider, identity });
+    ctx.repos.projects.updatePolicies(project.id, current => ({ ...current.policies,
+      'localLogin.cloudrun': chose('cloudrun', '42'), 'localLogin.aws': chose('aws', 'arn:aws:iam::123456789012:user/pat') }));
+    const session = { id: '42', email: 'pat@example.org', expiresAt: '2026-11-17T12:00:00.000Z' };
+    saveSignIn('cloudrun', '42', session);
+    captures.signIns = await commands.execute('hv_connections', { view: 'sign-ins', project: project.name });
     captures.catalog = await commands.execute('hv_connections', { repositoryContext: true });
     const origin = 'https://github.com/example/companion-refresh.git';
     execFileSync('git', ['-C', directory, 'remote', 'add', 'origin', origin]);

@@ -1,4 +1,4 @@
-import type { z } from 'zod';
+import { z } from 'zod';
 import { CloudSignInRepository } from '../adapters/db/repositories/cloud-sign-in.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import type { LoginProvider } from '../lib/operator-login.js';
@@ -37,6 +37,23 @@ export function keepOnlySignIns(provider: LoginProvider, identities: string[]): 
 export function signInIsSaved(provider: LoginProvider, identity: string): boolean {
   return repository.find(provider, identity)?.status === 'active';
 }
+
+/**
+ * The name to show for a saved sign-in, or undefined when the person must sign in. Reads only:
+ * a session past its expiry still counts, because the next command renews it quietly.
+ */
+export function savedSignInName(provider: LoginProvider, identity: string): string | undefined {
+  const row = repository.find(provider, identity);
+  if (!row || row.sessionEncrypted === null) return undefined;
+  let stored: unknown;
+  try { stored = getSecretStore().decryptObject(row.sessionEncrypted); } catch { return undefined; }
+  const names = z.object({ email: z.string().optional(), username: z.string().optional(), identityArn: z.string().optional() }).safeParse(stored);
+  if (!names.success) return undefined;
+  return names.data.email || names.data.username || (names.data.identityArn && awsName(names.data.identityArn)) || undefined;
+}
+
+/** arn:aws:iam::123456789012:user/alice reads as "user/alice · 123456789012". */
+export const awsName = (arn: string) => `${arn.split(':').slice(5).join(':')} · ${arn.split(':')[4]}`;
 
 function read<TSession extends { expiresAt: string }>(provider: LoginProvider, identity: string, cloud: SavedSignInCloud<TSession>) {
   const row = repository.find(provider, identity);

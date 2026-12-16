@@ -1852,6 +1852,22 @@
       }
     }
   },
+  "signIns": {
+    "ok": true,
+    "data": {
+      "gcp": {
+        "status": "signed_in",
+        "account": "pat@example.org"
+      },
+      "aws": {
+        "status": "sign_in_needed",
+        "account": "user/pat · 123456789012"
+      },
+      "azure": {
+        "status": "no_account"
+      }
+    }
+  },
   "catalog": {
     "ok": true,
     "data": {

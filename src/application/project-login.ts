@@ -4,7 +4,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/operator-login.js';
 import { awsSignIns, signInToAws } from './aws-sign-in.js';
 import { azureSignIns, signInToAzure } from './azure-sign-in.js';
-import { keepOnlySignIns, removeSignIn } from './saved-sign-ins.js';
+import { awsName, keepOnlySignIns, removeSignIn, savedSignInName } from './saved-sign-ins.js';
 import { chooseGoogleLogin, currentGoogleLogin, forgetGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
 import { commandError, commandSuccess } from './results.js';
 
@@ -69,6 +69,26 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
     }
     return choices.get(provider);
   }, run);
+}
+
+export type ProjectSignIn = { status: 'signed_in'; account: string } | { status: 'sign_in_needed'; account?: string } | { status: 'no_account' };
+
+/**
+ * For each cloud, the account this project chose on this computer and whether its saved sign-in
+ * still works. Reads the saved record only, so it is right after a restart and opens nothing.
+ */
+export function projectSignIns(ctx: CommandContext, project: Project): Record<'gcp' | 'aws' | 'azure', ProjectSignIn> {
+  const read = (provider: LoginProvider): ProjectSignIn => {
+    let login: OperatorLogin;
+    // An unreadable choice is repaired the same way as an ended sign-in: by signing in.
+    try { login = choice(ctx, project, provider); } catch { return { status: 'sign_in_needed' }; }
+    if (!login.identity) return { status: 'no_account' };
+    const account = savedSignInName(provider, login.identity);
+    if (account) return { status: 'signed_in', account };
+    // Only AWS's account ID is itself a name a person recognises.
+    return { status: 'sign_in_needed', ...(provider === 'aws' && { account: awsName(login.identity) }) };
+  };
+  return { gcp: read('cloudrun'), aws: read('aws'), azure: read('azure') };
 }
 
 /** Deletes the saved sign-in for the project's account on this computer. The account choice stays, so signing in again offers the same account. */

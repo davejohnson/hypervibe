@@ -296,6 +296,21 @@ enum HypervibeResponseMapper {
         return accounts
     }
 
+    /// False while the person still has the sign-in page open.
+    static func decodeSignInFinished(_ data: Data) throws -> Bool {
+        struct Step: Decodable { let status: String }
+        let envelope: ToolEnvelope<Step> = try decodeEnvelope(data)
+        return envelope.data?.status != "waiting"
+    }
+
+    static func decodeProjectSignIns(_ data: Data) throws -> ProjectSignIns {
+        let envelope: ToolEnvelope<ProjectSignIns> = try decodeEnvelope(data)
+        guard let signIns = envelope.data else {
+            throw HypervibeClientError.malformedResponse("Hypervibe returned no project sign-ins.")
+        }
+        return signIns
+    }
+
     static func decodeConnections(_ data: Data) throws -> [ConnectionSummary] {
         try decodeConnectionCatalog(data).connections
     }
