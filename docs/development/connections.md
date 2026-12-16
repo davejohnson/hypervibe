@@ -203,9 +203,22 @@ users, not isolation between processes that can read each other's files.
 
 Only an explicit login action can replace a choice. A cancelled sign-in or
 a late callback from a superseded choice must leave the newer choice alone.
-Separate pending pages and live sessions by project. Keep tokens in memory
-and verify the returning identity before using it or presenting a setup
-review. The command may open a browser when it needs personal access.
+Separate pending pages and live sessions by project. Verify the returning
+identity before using it or presenting a setup review.
+
+A sign-in for a project's chosen account is saved once per cloud account in
+the local encrypted database (`cloud_sign_ins`), shared by every Hypervibe
+process on the computer, where the cloud can renew it: Azure today, with
+[the rest tracked](https://github.com/davejohnson/hypervibe/issues/1348). Any
+other sign-in stays in memory. A saved record is `active` or `needs_person`;
+`hv_connections action="logout"` deletes it, and every process drops its
+in-memory copy at its next use. Choosing an account deletes saved sign-ins
+that no project points at any more. Renew quietly, including from a
+read-only command. Write a renewal only if the record is unchanged since it
+was read, so a slower process never replaces a newer credential. Only the
+cloud refusing renewal moves a record to `needs_person`; an unreachable cloud
+changes nothing. Saved sign-ins never enter the spec, plans, results, logs,
+backups of app data or the credentials shared with hosted Hypervibe. The command may open a browser when it needs personal access.
 Reading the account list, decorating a result or checking a transfer must
 never open one. Sign-in grants no permission, creates no deployment key and
 cannot replay an approval. Start a fresh preview after changing accounts.

@@ -462,6 +462,25 @@ migrations.push({
     );`,
 });
 
+// One row per cloud account a person signed in to on this computer. Projects
+// keep pointing at an account by identity; the credentials live only here.
+migrations.push({
+  version: 18,
+  name: 'cloud_sign_ins',
+  up: `CREATE TABLE cloud_sign_ins (
+      id TEXT PRIMARY KEY,
+      provider TEXT NOT NULL CHECK (provider IN ('cloudrun', 'aws', 'azure')),
+      identity_hash TEXT NOT NULL,
+      session_encrypted TEXT,
+      status TEXT NOT NULL CHECK (status IN ('active', 'needs_person')),
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      UNIQUE (provider, identity_hash),
+      CHECK ((status = 'active') = (session_encrypted IS NOT NULL))
+    );`,
+});
+
 export class SqliteAdapter {
   private db: Database.Database;
   private dbPath: string;

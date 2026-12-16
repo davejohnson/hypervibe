@@ -6,10 +6,11 @@ import type { ConnectContext } from './local-connect-page.js';
  * Hypervibe's own Azure browser sign-in (no Azure CLI): the OAuth 2.0
  * authorization-code flow with PKCE against Microsoft Entra ID, using the
  * Azure CLI's public client and a loopback redirect, which is what `az login`
- * does. The person signs in on Microsoft's own page; Hypervibe keeps the
- * tokens in memory only for the selected project.
+ * does. The person signs in on Microsoft's own page. A project with a chosen
+ * account keeps its sign-in on this computer and renews it; any other sign-in
+ * stays in memory.
  */
-import { azureAuthorizeUrl, exchangeAzureCode, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';
+import { azureAuthorizeUrl, azureSignInSession, exchangeAzureCode, renewAzureSession, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';
 export { ARM_SCOPE, AZURE_CLI_CLIENT_ID, GRAPH_SCOPE, azureAuthorizeUrl, azureTokenFor, exchangeAzureCode, type AzureSignInSession } from '../adapters/providers/azure/azure-entra.client.js';
 
 export type AzureSignInResult = BrowserSignInResult<AzureSignInSession>;
@@ -19,10 +20,11 @@ type Fetch = typeof fetch;
 /** What the person approves on the page right after signing in, so setup needs one sign-in and one click. */
 export type AzureSignInReview = BrowserSignInReview;
 
-export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', session => {
+const azureIdentity = (session: AzureSignInSession) => {
   const person = session.userObjectId ?? session.subject;
   return person ? JSON.stringify([session.tenantId, person]) : '';
-});
+};
+export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', azureIdentity);
 
 /** Forgets the in-memory sign-in (tests, or after setup finished). */
 export function resetAzureSignIn(): void {
@@ -42,7 +44,7 @@ export async function signInToAzure(params: {
   review?: (session: AzureSignInSession) => Promise<AzureSignInReview | undefined>;
   fetchImpl?: Fetch;
 }): Promise<AzureSignInResult> {
-  const { held, accept, isCurrent } = azureSignIns.forProject(params.context?.project, params.remember);
+  const { held, accept, isCurrent, identity } = azureSignIns.forProject(params.context?.project, params.remember);
   return browserSignIn<AzureSignInSession>({
     cloud: 'Azure', identityProvider: 'Microsoft', logName: 'azure', reuseMarginMs: 5 * 60_000,
     newState: () => crypto.randomBytes(24).toString('base64url'),
@@ -59,5 +61,6 @@ export async function signInToAzure(params: {
     sessionLabel: (session) => session.username,
     sessionSummary: (session) => session.username,
     logReviewFailure: true,
-  }, held, { ...params, accept, isCurrent });
+    saved: { schema: azureSignInSession, identity: azureIdentity, renew: session => renewAzureSession(session, params.fetchImpl) },
+  }, held, { ...params, accept, isCurrent, identity });
 }

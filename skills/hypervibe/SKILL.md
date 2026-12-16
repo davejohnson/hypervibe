@@ -629,6 +629,8 @@ describe that gap rather than claiming a proven live path.
   change the machine's default account. After a switch get a fresh preview.
   Read-only commands such as `hv_status` and `hv_health` never open a
   sign-in page; they say a sign-in is needed, and this command provides it.
+  An Azure sign-in for a chosen account is saved encrypted on the computer
+  and renewed without a browser. `action="logout"` deletes it.
   [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and

@@ -26,6 +26,7 @@ beforeEach(() => {
     DROP TABLE owner_restore_reviews;
     DROP TABLE project_owner_derivations;
     DROP TABLE restored_owner_plans;
+    DROP TABLE cloud_sign_ins;
     ALTER TABLE project_specs DROP COLUMN writer_version;
     ALTER TABLE project_specs DROP COLUMN writer_schema;
     DELETE FROM schema_migrations WHERE version > 11;
@@ -88,6 +89,7 @@ describe('historical migration reconciliation', () => {
     const companionRows = companion ? db.prepare('SELECT * FROM companion_meta').all() : null;
 
     const upgraded = adapter.migrate().map(({ version, name }) => ({ version, name }));
+    expect(upgraded.pop()).toEqual({ version: 18, name: 'cloud_sign_ins' });
     expect(upgraded.pop()).toEqual({ version: 17, name: 'retire_portable_workspace_runs' });
     expect(upgraded).toEqual([
       { version: 13, name: 'reconcile_historical_apply_serialization' },
