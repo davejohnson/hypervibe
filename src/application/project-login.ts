@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/operator-login.js';
-import { signInToAws } from './aws-sign-in.js';
+import { awsSignIns, signInToAws } from './aws-sign-in.js';
 import { azureSignIns, signInToAzure } from './azure-sign-in.js';
 import { keepOnlySignIns, removeSignIn } from './saved-sign-ins.js';
 import { chooseGoogleLogin, currentGoogleLogin, forgetGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
@@ -73,15 +73,14 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
 
 /** Deletes the saved sign-in for the project's account on this computer. The account choice stays, so signing in again offers the same account. */
 export function signOutProjectLogin(ctx: CommandContext, project: Project, provider: LoginProvider) {
-  // AWS sign-ins are not kept on this computer yet.
-  if (provider === 'aws') return commandError('VALIDATION', 'AWS sign-ins are not saved on this computer. They end when Hypervibe stops.');
   const login = choice(ctx, project, provider);
   if (!login.identity) return commandError('VALIDATION', `No ${provider} account is chosen for ${project.name}, so nothing is saved to sign out of.`);
   if (provider === 'azure') azureSignIns.forget(login);
+  else if (provider === 'aws') awsSignIns.forget(login);
   else forgetGoogleLogin(login);
   removeSignIn(provider, login.identity);
-  // Deleting the only copy ends the sign-in here. Entra cannot revoke one sign-in, and revoking at
-  // Google could end the same person's sign-in on their other computers.
+  // Deleting the only copy ends the sign-in here. Entra and AWS cannot revoke one sign-in, and revoking
+  // at Google could end the same person's sign-in on their other computers.
   return commandSuccess({ project: project.name, provider, status: 'signed_out' }, {
     hint: 'The saved sign-in is deleted from this computer. Every project using this account asks you to sign in again at its next command.' });
 }
@@ -96,11 +95,9 @@ export async function chooseProjectLogin(ctx: CommandContext, project: Project, 
       return { ...current.policies, [field]: saved };
     });
     // The account this project left, or one a deleted project used, may now be nobody's.
-    if (provider !== 'aws') {
-      keepOnlySignIns(provider, [identity, ...ctx.repos.projects.findAll().flatMap(other => {
-        try { return other.id === project.id ? [] : [choice(ctx, other, provider).identity ?? []].flat(); } catch { return []; }
-      })]);
-    }
+    keepOnlySignIns(provider, [identity, ...ctx.repos.projects.findAll().flatMap(other => {
+      try { return other.id === project.id ? [] : [choice(ctx, other, provider).identity ?? []].flat(); } catch { return []; }
+    })]);
     return { key: JSON.stringify([project.id, provider, saved]), project: project.name, identity };
   };
   const context = { project: project.name };

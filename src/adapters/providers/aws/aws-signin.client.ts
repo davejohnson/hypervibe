@@ -1,19 +1,24 @@
 import crypto from 'crypto';
+import { z } from 'zod';
 
 /**
  * AWS Sign-In calls for Hypervibe's browser sign-in: the documented OAuth flow
- * `aws login` uses (same-device client, PKCE, DPoP). Credentials are short-lived
- * and stay in memory only.
+ * `aws login` uses (same-device client, PKCE, DPoP). Credentials last 15
+ * minutes. AWS renews them for the length of the console session (12 hours
+ * unless the account's administrator changed it), then asks for a new sign-in.
  */
-export interface AwsSignInSession {
-  accessKeyId: string;
-  secretAccessKey: string;
-  sessionToken: string;
-  accountId: string;
+export const awsSignInSession = z.object({
+  accessKeyId: z.string(),
+  secretAccessKey: z.string(),
+  sessionToken: z.string(),
+  accountId: z.string(),
   /** The signed-in identity, for example arn:aws:iam::123456789012:root. */
-  identityArn: string;
-  expiresAt: string;
-}
+  identityArn: z.string(),
+  expiresAt: z.string(),
+  /** What renews the credentials: AWS binds the refresh token to the sign-in's own key and region. */
+  renewal: z.object({ refreshToken: z.string().min(1), region: z.string().min(1), key: z.record(z.string(), z.unknown()) }).optional(),
+});
+export type AwsSignInSession = z.infer<typeof awsSignInSession>;
 
 const CLIENT_ID = 'arn:aws:signin:::devtools/same-device';
 /**
@@ -39,8 +44,7 @@ export async function exchangeAwsCode(params: { region: string; code: string; ve
     body: JSON.stringify({ clientId: CLIENT_ID, grantType: 'authorization_code', code: params.code, codeVerifier: params.verifier, redirectUri: params.redirectUri }),
     signal: AbortSignal.timeout(20_000),
   });
-  type TokenOutput = { accessToken?: { accessKeyId?: string; secretAccessKey?: string; sessionToken?: string }; idToken?: string; expiresIn?: number };
-  const raw = (await response.json().catch(() => ({}))) as TokenOutput & { tokenOutput?: TokenOutput; error?: string; message?: string };
+  const raw = (await response.json().catch(() => ({}))) as TokenResponse;
   // The service wraps the token in tokenOutput; accept the bare shape too.
   const body = raw.tokenOutput ?? raw;
   const token = body.accessToken;
@@ -55,6 +59,42 @@ export async function exchangeAwsCode(params: { region: string; code: string; ve
     accessKeyId: token.accessKeyId, secretAccessKey: token.secretAccessKey, sessionToken: token.sessionToken,
     accountId: identityArn.split(':')[4] ?? '', identityArn,
     expiresAt: new Date(Date.now() + (body.expiresIn ?? 900) * 1000).toISOString(),
+    ...(body.refreshToken && { renewal: { refreshToken: body.refreshToken, region: params.region, key: { ...params.key.export({ format: 'jwk' }) } } }),
+  };
+}
+
+type TokenOutput = { accessToken?: { accessKeyId?: string; secretAccessKey?: string; sessionToken?: string }; idToken?: string; refreshToken?: string; expiresIn?: number };
+type TokenResponse = TokenOutput & { tokenOutput?: TokenOutput; error?: string; message?: string };
+
+/** The errors with which AWS says a sign-in is over and only the person can start another. */
+const SIGN_IN_ENDED = ['TOKEN_EXPIRED', 'USER_CREDENTIALS_CHANGED', 'INSUFFICIENT_PERMISSIONS', 'invalid_grant'];
+
+/**
+ * Fresh credentials for a saved sign-in, without a browser. AWS issues a new
+ * refresh token each time and names no identity, so the account stays the one
+ * that signed in. 'refused' means the person must sign in again.
+ */
+export async function renewAwsSession(session: AwsSignInSession): Promise<AwsSignInSession | 'refused'> {
+  if (!session.renewal) return 'refused';
+  const { region, refreshToken, key } = session.renewal;
+  const url = `https://${region}.signin.aws.amazon.com/v1/token`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', DPoP: dpopProof(crypto.createPrivateKey({ key: key as crypto.JsonWebKey, format: 'jwk' }), url) },
+    body: JSON.stringify({ clientId: CLIENT_ID, grantType: 'refresh_token', refreshToken }),
+    redirect: 'error', signal: AbortSignal.timeout(20_000),
+  });
+  const raw = (await response.json().catch(() => ({}))) as TokenResponse;
+  if (!response.ok && raw.error && SIGN_IN_ENDED.includes(raw.error)) return 'refused';
+  const body = raw.tokenOutput ?? raw;
+  const token = body.accessToken;
+  if (!response.ok || !token?.accessKeyId || !token.secretAccessKey || !token.sessionToken || !body.refreshToken) {
+    throw new Error(`AWS did not renew your sign-in (HTTP ${response.status}${raw.error ? `, ${raw.error.slice(0, 60)}` : ''}). Try again.`);
+  }
+  return {
+    ...session, accessKeyId: token.accessKeyId, secretAccessKey: token.secretAccessKey, sessionToken: token.sessionToken,
+    expiresAt: new Date(Date.now() + (body.expiresIn ?? 900) * 1000).toISOString(),
+    renewal: { ...session.renewal, refreshToken: body.refreshToken },
   };
 }
 
