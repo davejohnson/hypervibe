@@ -770,6 +770,31 @@ struct ActivityList: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
+            ForEach(activity.tests ?? []) { tests in
+                Text(tests.title).font(.subheadline.weight(.medium))
+                ForEach(tests.runs) { run in
+                    HStack(spacing: 8) {
+                        Image(systemName: run.indicator.systemImage)
+                            .foregroundStyle(run.indicator.color).frame(width: 16)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Link(destination: run.url) { Text("\(run.workflow) · \(run.label)") }
+                                .buttonStyle(.plain).help("Open this run on GitHub").clickTargetCursor()
+                            if let failure = run.previousFailure {
+                                Link(destination: failure.url) {
+                                    Text("Earlier failure · \(failure.date.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption).foregroundStyle(.tint)
+                                }
+                                .buttonStyle(.plain).clickTargetCursor()
+                            }
+                        }
+                        Spacer(minLength: 4)
+                        Text(run.date, style: .relative).font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary).fixedSize()
+                    }
+                    .font(.callout)
+                }
+                Divider()
+            }
             let events = activity.events.prefix(limit)
             ForEach(events) { event in
                 HStack(spacing: 8) {

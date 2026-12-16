@@ -107,7 +107,8 @@ final class CompanionAppModel: ObservableObject {
     var needsAttention: Bool {
         AggregateHealth.needsAttention(
             snapshots: projects.compactMap { focusedSnapshot(for: $0) },
-            hasRefreshFailure: loadError != nil || !refreshErrors.isEmpty
+            hasRefreshFailure: loadError != nil || !refreshErrors.isEmpty,
+            activity: activity
         )
     }
 
@@ -123,7 +124,8 @@ final class CompanionAppModel: ObservableObject {
         ProjectStatus.evaluate(
             snapshot: focusedSnapshot(for: project),
             refreshError: refreshErrors[project.id],
-            isInitialized: project.readiness == .initialized
+            isInitialized: project.readiness == .initialized,
+            tests: activity[project.id]?.tests
         )
     }
 

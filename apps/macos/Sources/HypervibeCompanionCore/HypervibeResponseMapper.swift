@@ -334,6 +334,22 @@ enum HypervibeResponseMapper {
                 let repository: String
                 let merges: [Merge]?
                 let releases: [Release]?
+                struct Tests: Decodable {
+                    struct Run: Decodable {
+                        enum Trigger: String, Decodable { case push, schedule }
+                        let id: Int
+                        let event: Trigger
+                        let workflow: String
+                        let status: RecentRunStatus
+                        let current: Bool
+                        struct Failure: Decodable { let id: Int; let at: String }
+                        let previousFailure: Failure?
+                        let at: String
+                    }
+                    let branch: String
+                    let runs: [Run]
+                }
+                let tests: Tests?
             }
             let activity: Activity
         }
@@ -344,6 +360,23 @@ enum HypervibeResponseMapper {
             throw HypervibeClientError.malformedResponse("Missing GitHub repository for recent activity.")
         }
         var result = ProjectActivity()
+        if let tests = activity.tests {
+            result.tests = try [Answer.Activity.Tests.Run.Trigger.push, .schedule].compactMap { trigger in
+                let runs = try tests.runs.filter { $0.event == trigger }.map { run -> ProjectActivity.TestRun in
+                    guard let date = parseDate(run.at) else { throw HypervibeClientError.malformedResponse("Invalid test time.") }
+                    let previous = try run.previousFailure.map { failure -> ProjectActivity.TestRun.Failure in
+                        guard let at = parseDate(failure.at) else { throw HypervibeClientError.malformedResponse("Invalid test failure time.") }
+                        return .init(url: repository.appendingPathComponent("actions/runs/\(failure.id)"), date: at)
+                    }
+                    return .init(id: run.id, workflow: run.workflow,
+                        url: repository.appendingPathComponent("actions/runs/\(run.id)"),
+                        date: date, status: run.status, current: trigger == .schedule || run.current,
+                        previousFailure: previous)
+                }
+                guard !runs.isEmpty else { return nil }
+                return .init(title: trigger == .push ? "Tests on \(tests.branch)" : "Scheduled tests", runs: runs)
+            }
+        }
         if activity.merges == nil { result.unavailable.append("Pull requests") }
         if activity.releases == nil { result.unavailable.append("Release runs") }
         for merge in activity.merges ?? [] {

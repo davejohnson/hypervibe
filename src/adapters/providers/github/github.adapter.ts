@@ -396,12 +396,13 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     });
   }
 
-  async recentMerges(owner: string, repo: string) {
+  async recentMergeActivity(owner: string, repo: string) {
     // Pull request authors and the people or bots that merged them can differ.
     const result = await this.request<unknown>('POST', '/graphql', {
       query: `query($owner: String!, $repo: String!) {
         repository(owner: $owner, name: $repo) {
           nameWithOwner
+          defaultBranchRef { name target { oid } }
           pullRequests(states: [MERGED], first: 30, orderBy: { field: UPDATED_AT, direction: DESC }) {
             nodes { number mergedAt mergedBy { login } mergeCommit { oid } }
           }
@@ -411,6 +412,9 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
     });
     const { data } = z.object({ errors: z.never().optional(), data: z.object({ repository: z.object({
       nameWithOwner: z.string(),
+      defaultBranchRef: z.object({
+        name: z.string().min(1), target: z.object({ oid: z.string().regex(/^[0-9a-f]{40}$/) }),
+      }).nullable(),
       pullRequests: z.object({ nodes: z.array(z.object({
         number: z.int().positive(), mergedAt: z.iso.datetime(),
         mergedBy: z.object({ login: z.string().max(100) }).nullable(),
@@ -418,13 +422,14 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       })) }),
     }) }) }).parse(result);
     if (data.repository.nameWithOwner.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) throw new Error('GitHub repository changed.');
-    return data.repository.pullRequests.nodes;
+    return { merges: data.repository.pullRequests.nodes, branch: data.repository.defaultBranchRef };
   }
 
   async recentWorkflowRuns(owner: string, repo: string) {
     const result = await this.request<unknown>('GET', `/repos/${owner}/${repo}/actions/runs?per_page=50`);
     return z.object({ workflow_runs: z.array(z.object({
       id: z.int().positive(), path: z.string(), event: z.string(), head_sha: z.string(),
+      workflow_id: z.int().positive(), name: z.string().nullable(), head_branch: z.string().nullable(), created_at: z.iso.datetime(),
       status: z.string(), conclusion: z.string().nullable(), updated_at: z.iso.datetime(),
     })) }).parse(result).workflow_runs;
   }

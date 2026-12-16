@@ -45,10 +45,15 @@ The current v0 slice contains:
 - the selected project checks on launch. Automatic checks cover one
   environment per project about every 15 minutes. Turn off background
   checks or notifications for outages and recoveries in Settings.
-- **Latest deploy** covers the chosen environment. **Latest merge** covers
-  the repository. **Project Details** shows more recent activity.
+- **Latest deploy** covers the chosen environment. **Latest merge** and
+  **Tests** cover the repository. The menu flags failed or blocked tests on
+  the default branch. **Scheduled tests** have their own row so an overnight
+  pass cannot clear a push failure. A later pass of the same workflow on the
+  current commit shows **Passed after failure**. Open the row for the run on GitHub,
+  or **Project Details** for each workflow and its previous failure.
+  A queued or cancelled run does not clear an earlier failure.
   The app combines local deployments from `hv_runs` with merged pull
-  requests and GitHub release runs from `hv_ci_status include=["activity"]`.
+  requests, GitHub releases and test runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
 - the project's own icon (found in its folder, else its initial) and name, and under them the hosting cloud's mark, its name and the account this Mac is signed in to (AWS user

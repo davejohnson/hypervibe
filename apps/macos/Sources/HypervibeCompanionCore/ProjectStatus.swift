@@ -216,7 +216,8 @@ public struct ProjectStatus: Equatable, Sendable {
     public static func evaluate(
         snapshot: ProjectSnapshot?,
         refreshError: String?,
-        isInitialized: Bool
+        isInitialized: Bool,
+        tests: [ProjectActivity.TestGroup]? = nil
     ) -> ProjectStatus {
         if let refreshError {
             let headline: String
@@ -263,8 +264,13 @@ public struct ProjectStatus: Equatable, Sendable {
         let environments = snapshot.environments.map {
             EnvironmentStatus.evaluate($0, projectName: snapshot.projectName)
         }
+        var findings = environments.flatMap(\.issues)
+        if let group = tests?.first(where: { $0.summary?.needsAttention == true }) {
+            findings.append(StatusIssue(id: "github-tests", level: .attention,
+                title: "\(group.title) need attention", chatPrompt: nil))
+        }
         // Stable sort: worst first, otherwise environment order.
-        let issues = environments.flatMap(\.issues).enumerated()
+        let issues = findings.enumerated()
             .sorted { ($0.element.level, $1.offset) > ($1.element.level, $0.offset) }
             .map(\.element)
 

@@ -3726,7 +3726,40 @@
             "status": "succeeded",
             "pullRequest": 12
           }
-        ]
+        ],
+        "tests": {
+          "branch": "trunk",
+          "runs": [
+            {
+              "id": 57,
+              "workflow": "test",
+              "at": "2026-11-17T11:05:00Z",
+              "status": "succeeded",
+              "event": "push",
+              "current": true,
+              "previousFailure": {
+                "id": 52,
+                "at": "2026-11-17T11:10:00Z"
+              }
+            },
+            {
+              "id": 68,
+              "workflow": "test",
+              "at": "2026-11-17T11:05:00Z",
+              "status": "failed",
+              "event": "schedule",
+              "current": true
+            },
+            {
+              "id": 69,
+              "workflow": "nightly",
+              "at": "2026-11-17T11:05:00Z",
+              "status": "succeeded",
+              "event": "schedule",
+              "current": false
+            }
+          ]
+        }
       }
     }
   },
@@ -3750,7 +3783,8 @@
             "at": "2026-11-17T11:05:00Z",
             "status": "succeeded"
           }
-        ]
+        ],
+        "tests": null
       }
     }
   },

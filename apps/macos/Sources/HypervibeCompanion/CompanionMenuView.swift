@@ -61,6 +61,8 @@ struct CompanionMenuView: View {
             .flatMap { EnvironmentStatus.evaluate($0, projectName: project.displayName).issues }
             .max { $0.level < $1.level }
         if let worst, worst.level > state.level { return (worst.level, worst.title) }
+        // Failing tests mark the app even when every environment is fine.
+        if let top = status.issues.first, top.level > state.level { return (top.level, top.title) }
         var text = (state.issues.first?.title ?? state.label.lowercased())
             .replacingOccurrences(of: " in \(environment.name)", with: "")
         if state.level == .good, let check = environment.appCheck { text += " · \(check.latencyMs) ms" }
@@ -250,6 +252,15 @@ struct CompanionMenuView: View {
                         .buttonStyle(CompanionIconButtonStyle())
                 }
             }
+        } else if !waiting, let group = model.activity[project.id]?.tests?
+            .first(where: { $0.summary?.needsAttention == true }), let run = group.summary {
+            attention("\(group.title): \(run.label.lowercased())", tone: CompanionColor.warning, more: 0) {
+                Link(destination: run.url) { Image(systemName: "arrow.up.right") }
+                    .buttonStyle(CompanionIconButtonStyle())
+                    .clickTargetCursor()
+                    .accessibilityLabel("Open the run")
+                    .help("Open \(run.workflow) in GitHub Actions")
+            }
         } else if !waiting, let failedDeploy {
             attention("The latest deploy failed", tone: CompanionColor.failure, more: 0) {
                 if let url = failedDeploy.url {
@@ -326,11 +337,20 @@ struct CompanionMenuView: View {
         let activity = model.activity[project.id]
         let deploy = activity?.events.first { $0.status != nil }
         let merge = activity?.events.first { $0.status == nil }
+        let tests = (activity?.tests ?? []).filter { $0.summary != nil }
         return Group {
-            if deploy != nil || merge != nil {
+            if deploy != nil || merge != nil || !tests.isEmpty {
                 VStack(spacing: 0) {
                     if let deploy { eventRow("Deploy", event: deploy) }
-                    if deploy != nil, merge != nil {
+                    ForEach(tests) { group in
+                        if let run = group.summary {
+                            if deploy != nil || group.id != tests.first?.id {
+                                Rectangle().fill(CompanionColor.hairline).frame(height: 1)
+                            }
+                            testRow(group.title, run: run)
+                        }
+                    }
+                    if deploy != nil || !tests.isEmpty, merge != nil {
                         Rectangle().fill(CompanionColor.hairline).frame(height: 1)
                     }
                     if let merge { eventRow("Merge", event: merge) }
@@ -339,6 +359,25 @@ struct CompanionMenuView: View {
                 .companionCardSurface()
             }
         }
+    }
+
+    private func testRow(_ title: String, run: ProjectActivity.TestRun) -> some View {
+        Link(destination: run.url) {
+            HStack(spacing: 9) {
+                Text(title).eyebrow().lineLimit(1).truncationMode(.middle)
+                Spacer(minLength: 0)
+                Text(run.label.lowercased()).font(.terminal(11))
+                    .foregroundStyle(run.needsAttention ? CompanionColor.warning : CompanionColor.muted)
+                    .layoutPriority(1)
+                Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.tertiary)
+            }
+            .lineLimit(1)
+            .frame(height: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .clickTargetCursor()
+        .help("\(title) · Open \(run.workflow) in GitHub Actions")
     }
 
     private func eventRow(_ label: String, event: ProjectActivity.Event) -> some View {

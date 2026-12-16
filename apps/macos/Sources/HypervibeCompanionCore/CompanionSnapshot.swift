@@ -303,14 +303,16 @@ public struct ObservationSummary: Codable, Equatable, Sendable {
 public enum AggregateHealth {
     public static func needsAttention(
         snapshots: [ProjectSnapshot],
-        hasRefreshFailure: Bool
+        hasRefreshFailure: Bool,
+        activity: [UUID: ProjectActivity] = [:]
     ) -> Bool {
         if hasRefreshFailure { return true }
         return snapshots.contains {
             ProjectStatus.evaluate(
                 snapshot: $0,
                 refreshError: nil,
-                isInitialized: true
+                isInitialized: true,
+                tests: activity[$0.projectID]?.tests
             ).level >= .attention
         }
     }
