@@ -49,21 +49,22 @@ struct CompanionMenuView: View {
         model.selectedProject.map { model.refreshingProjectIDs.contains($0.id) } == true
     }
 
-    /// One line on an app's default environment, for its bar.
-    private func summary(_ project: CompanionProject) -> (level: StatusLevel, text: String) {
+    /// One line on an app's chosen environment, for its bar. An open app states
+    /// its problem in full below, so its bar keeps to the short word.
+    private func summary(_ project: CompanionProject, open: Bool) -> (level: StatusLevel, text: String) {
         let status = model.status(for: project)
         guard model.refreshErrors[project.id] == nil, let environment = model.environment(for: project.id) else {
             return (status.level, status.headline)
         }
         let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
-        var text = (state.issues.first?.title ?? state.label.lowercased())
+        var text = ((open ? nil : state.issues.first?.title) ?? state.label.lowercased())
             .replacingOccurrences(of: " in \(environment.name)", with: "")
         if state.level == .good, let check = environment.appCheck { text += " · \(check.latencyMs) ms" }
         return (status.level, text)
     }
 
     private func bar(_ project: CompanionProject, open: Bool) -> some View {
-        let summary = summary(project)
+        let summary = summary(project, open: open)
         return HStack(spacing: 6) { Button {
             if project.id == model.selectedProject?.id {
                 folded.toggle()
@@ -217,7 +218,9 @@ struct CompanionMenuView: View {
             .flatMap { $0.status == .failed ? $0 : nil }
         if !waiting, let issue = state.issues.first {
             attention(
-                issue.id.hasSuffix("|check-failed") ? "Hypervibe couldn't check \(environment.name)" : issue.title,
+                // The tab or the bar already names the environment.
+                issue.id.hasSuffix("|check-failed") ? "Hypervibe couldn't check this environment"
+                    : issue.title.replacingOccurrences(of: " in \(environment.name)", with: ""),
                 tone: state.level.tone, symbol: state.level.symbol, more: state.issues.count - 1
             ) {
                 if let prompt = issue.chatPrompt {
