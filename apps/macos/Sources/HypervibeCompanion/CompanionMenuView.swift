@@ -278,7 +278,6 @@ struct CompanionMenuView: View {
         _ title: String, tone: Color, symbol: String, more: Int, @ViewBuilder action: () -> Action
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Look at this first").eyebrow()
             HStack(alignment: .top, spacing: 8) {
                 Text(symbol).font(.terminal(15, weight: .bold)).foregroundStyle(tone)
                 Text(title)
