@@ -107,31 +107,35 @@ struct CompanionMenuView: View {
         return (provider, needs.filter { ProviderLogo.displayName(for: $0.provider) == cloud })
     }
 
-    /// Where the chosen environment runs and as whom. The account is this
-    /// Mac's sign-in; a project access problem is spelled out beside it.
+    /// Who this Mac is signed in as for the chosen environment's cloud, with any
+    /// project access problem beside it. The cloud is named here only when no
+    /// environment tab already shows it.
     @ViewBuilder
-    private func cloudLine(_ project: CompanionProject) -> some View {
+    private func cloudLine(_ project: CompanionProject, namesCloud: Bool) -> some View {
         if let hosting = hosting(project) {
             let cloud = ProviderLogo.displayName(for: hosting.provider)
             let state = accessState(hosting.needs)
-            let account: String? = model.cloudAccounts?.account(for: cloud).flatMap {
-                if case .signedIn(let user, _) = $0 { user } else { nil }
-            }
+            let account: String? = model.cloudAccounts?.account(for: cloud).map(Self.identity)
             // Only a known problem is worth words here.
             let status = ConnectionNeed.combinedStatus(hosting.needs)
             Button {
                 showConnections(project, provider: hosting.needs.first?.provider ?? hosting.provider)
             } label: {
-                HStack(spacing: 6) {
-                    ProviderLogo(provider: hosting.provider, size: 16)
-                    (Text(cloud).foregroundStyle(CompanionColor.text)
-                        + Text(verbatim: account.map { " · \($0)" } ?? "")
-                        + Text(status == nil || status == .verified ? "" : " · \(state.title)").foregroundStyle(state.color))
-                        .font(.terminal(11)).foregroundStyle(CompanionColor.muted)
-                        .lineLimit(1).truncationMode(.tail)
+                let problem = status == nil || status == .verified ? nil : state.title
+                let parts = [namesCloud ? cloud : nil, account].compactMap { $0 }
+                if !parts.isEmpty || problem != nil { HStack(spacing: 6) {
+                    if namesCloud {
+                        ProviderLogo(provider: hosting.provider, size: 16)
+                    } else if account != nil {
+                        Image(systemName: "person.fill").font(.system(size: 10)).foregroundStyle(CompanionColor.muted)
+                    }
+                    (Text(verbatim: parts.joined(separator: " · ")).foregroundStyle(CompanionColor.text)
+                        + Text(problem.map { (parts.isEmpty ? "" : " · ") + $0 } ?? "").foregroundStyle(state.color))
+                        .font(.terminal(11))
+                        .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                 }
-                .contentShape(Rectangle())
+                .contentShape(Rectangle()) }
             }
             .buttonStyle(.plain)
             .clickTargetCursor()
@@ -143,10 +147,11 @@ struct CompanionMenuView: View {
     private func overview(_ project: CompanionProject) -> some View {
         let snapshot = model.snapshot(for: project.id)
         let status = model.status(for: project)
-        if let snapshot, snapshot.environments.count > 1 {
+        let tabbed = (snapshot?.environments.count ?? 0) > 1
+        if let snapshot, tabbed {
             EnvironmentTabs(model: model, snapshot: snapshot)
         }
-        cloudLine(project)
+        cloudLine(project, namesCloud: !tabbed)
         if let error = model.refreshErrors[project.id] {
             hero(isRefreshing ? "checking…" : status.headline, color: CompanionColor.warning, symbol: "!") {
                 if let previous = model.snapshots[project.id] {
