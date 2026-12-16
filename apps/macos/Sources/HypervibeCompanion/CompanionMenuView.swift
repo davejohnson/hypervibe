@@ -64,7 +64,7 @@ struct CompanionMenuView: View {
 
     private func bar(_ project: CompanionProject, open: Bool) -> some View {
         let summary = summary(project)
-        return Button {
+        return HStack(spacing: 6) { Button {
             if project.id == model.selectedProject?.id {
                 folded.toggle()
             } else {
@@ -88,7 +88,7 @@ struct CompanionMenuView: View {
                 Image(systemName: open ? "chevron.up" : "chevron.down")
                     .font(.system(size: 9, weight: .bold)).foregroundStyle(CompanionColor.muted)
             }
-            .padding(.horizontal, 12)
+            .padding(.leading, 12)
             .padding(.vertical, 9)
             .contentShape(Rectangle())
         }
@@ -96,6 +96,13 @@ struct CompanionMenuView: View {
         .clickTargetCursor()
         .accessibilityLabel("\(project.displayName): \(summary.text)")
         .accessibilityValue(open ? "Expanded" : "Collapsed")
+        if open {
+            Button { showDetails(project) } label: { Image(systemName: "macwindow") }
+                .buttonStyle(CompanionIconButtonStyle())
+                .accessibilityLabel("Open details")
+                .help("Open \(project.displayName) details")
+        } }
+        .padding(.trailing, 12)
     }
 
     private func hosting(_ project: CompanionProject) -> (provider: String, needs: [ConnectionNeed])? {
@@ -163,15 +170,6 @@ struct CompanionMenuView: View {
             health(project, environment)
             activity(project)
             access(environment, project: project)
-            Button { showDetails(project) } label: {
-                HStack(spacing: 4) {
-                    Text("details").font(.terminal(11, weight: .medium))
-                    Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-                }
-                .companionChip()
-            }
-            .buttonStyle(.plain)
-            .clickTargetCursor()
         } else if project.readiness == .uninitialized {
             hero(status.headline, color: CompanionColor.accent) {
                 if let detail = status.detail { Text(detail).fixedSize(horizontal: false, vertical: true) }
@@ -224,7 +222,8 @@ struct CompanionMenuView: View {
             ) {
                 if let prompt = issue.chatPrompt {
                     CopyPromptButton(prompt: prompt, title: "Copy fix request")
-                        .buttonStyle(CompanionActionButtonStyle(tone: state.level.tone))
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(CompanionIconButtonStyle())
                 }
             }
         } else if !waiting, let failedDeploy {
@@ -280,17 +279,16 @@ struct CompanionMenuView: View {
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Look at this first").eyebrow()
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
                 Text(symbol).font(.terminal(15, weight: .bold)).foregroundStyle(tone)
                 Text(title)
                     .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                     .fixedSize(horizontal: false, vertical: true)
-            }
-            HStack(spacing: 8) {
+                Spacer(minLength: 4)
                 action()
-                if more > 0 {
-                    Text("+\(more) more in details").font(.terminal(11)).foregroundStyle(CompanionColor.muted)
-                }
+            }
+            if more > 0 {
+                Text("+\(more) more in details").font(.terminal(11)).foregroundStyle(CompanionColor.muted)
             }
         }
         .padding(12)
