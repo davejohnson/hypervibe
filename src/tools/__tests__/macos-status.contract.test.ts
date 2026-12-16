@@ -131,19 +131,37 @@ it('captures the other answers the companion refresh decodes', async () => {
     connect.mockRestore();
 
     let canReadMerges = true;
+    let includeOtherChecks = false;
     vi.stubGlobal('fetch', vi.fn(async (url: unknown, init: RequestInit = {}) => {
       if (String(url).endsWith('/graphql') && !canReadMerges) return Response.json({ errors: [{ message: 'No pull request access.' }] });
       if (String(url).endsWith('/graphql')) return Response.json({ data: { repository: {
-        nameWithOwner: repository, pullRequests: { nodes: [
+        nameWithOwner: repository, defaultBranchRef: { name: 'trunk', target: { oid: 'a'.repeat(40) } }, pullRequests: { nodes: [
           { number: 12, mergedAt: '2026-11-17T11:00:00Z', mergeCommit: { oid: 'a'.repeat(40) }, mergedBy: { login: 'automation-bot' } },
           { number: 9, mergedAt: '2026-11-14T10:00:00Z', mergeCommit: null, mergedBy: null },
         ] },
       } } });
       if (String(url).includes('/repos/example/companion-refresh/actions/runs?')) {
         const run = { id: 56, path: '.github/workflows/hypervibe-release-production.yml', event: 'push', head_sha: 'a'.repeat(40),
+          workflow_id: 1, name: 'Release', head_branch: 'trunk', created_at: '2026-11-17T11:01:00Z',
           status: 'completed', conclusion: 'success', updated_at: '2026-11-17T11:05:00Z' };
+        const test = { ...run, id: 57, workflow_id: 2, path: '.github/workflows/test.yml' };
         return Response.json({ workflow_runs: [run,
-          { ...run, id: 57, path: '.github/workflows/unit-tests.yml' },
+          // The failed run finished late. Only a later push of the same workflow can resolve it.
+          { ...test, id: 52, head_sha: 'b'.repeat(40), created_at: '2026-11-17T10:00:00Z',
+            conclusion: 'failure', updated_at: '2026-11-17T11:10:00Z' },
+          test,
+          { ...test, id: 61, event: 'pull_request', conclusion: 'failure' },
+          { ...test, id: 62, head_branch: 'main', conclusion: 'failure' },
+          { ...test, id: 63, event: 'workflow_dispatch', conclusion: 'failure' },
+          { ...test, id: 68, event: 'schedule', conclusion: 'failure' },
+          { ...test, id: 69, event: 'schedule', workflow_id: 6, path: '.github/workflows/nightly.yml',
+            name: 'Nightly browser tests', head_sha: 'b'.repeat(40) },
+          ...(includeOtherChecks ? [
+            { ...test, id: 64, workflow_id: 3, path: '.github/workflows/unit-tests.yaml', conclusion: 'failure' },
+            { ...test, id: 65, workflow_id: 3, path: '.github/workflows/unit-tests.yaml', status: 'in_progress', conclusion: null },
+            { ...test, id: 66, workflow_id: 4, path: '.github/workflows/integration-tests.yml', head_sha: 'd'.repeat(40) },
+            { ...test, id: 67, workflow_id: 5, path: '.github/workflows/deploy-test.yml', conclusion: 'failure' },
+          ] : []),
           { ...run, id: 58, event: 'pull_request' },
           { ...run, id: 59, event: 'workflow_dispatch', conclusion: 'failure', updated_at: '2026-11-17T11:06:00Z' },
           { ...run, id: 60, path: '.github/workflows/hypervibe-release-other.yml' },
@@ -171,11 +189,25 @@ it('captures the other answers the companion refresh decodes', async () => {
     ], releases: [
       { id: 59, environment: 'production', status: 'failed' },
       { id: 56, environment: 'production', status: 'succeeded', pullRequest: 12 },
-    ] } } });
+    ], tests: { branch: 'trunk', runs: [
+      { id: 57, workflow: 'test', event: 'push', status: 'succeeded', current: true, previousFailure: { id: 52, at: '2026-11-17T11:10:00Z' } },
+      { id: 68, event: 'schedule', status: 'failed' },
+      { id: 69, event: 'schedule', status: 'succeeded', current: false },
+    ] } } } });
     expect(captures.activity).not.toHaveProperty('data.activity.releases.0.pullRequest');
+    includeOtherChecks = true;
+    expect(await commands.execute('hv_ci_status', { project: project.name, include: ['activity'] })).toMatchObject({
+      ok: true, data: { activity: { tests: { runs: [
+        { id: 57, current: true, status: 'succeeded', previousFailure: { id: 52, at: '2026-11-17T11:10:00Z' } },
+        { id: 68, event: 'schedule', status: 'failed' },
+        { id: 69, event: 'schedule', status: 'succeeded', current: false },
+        { id: 65, current: true, status: 'running', previousFailure: { id: 64 } },
+        { id: 66, current: false, status: 'succeeded' },
+      ] } } },
+    });
     canReadMerges = false;
     captures.partialActivity = await commands.execute('hv_ci_status', { project: project.name, include: ['activity'] });
-    expect(captures.partialActivity).toMatchObject({ ok: true, data: { activity: { merges: null, releases: [{ id: 59 }, { id: 56 }] } } });
+    expect(captures.partialActivity).toMatchObject({ ok: true, data: { activity: { merges: null, tests: null, releases: [{ id: 59 }, { id: 56 }] } } });
     expect(await commands.execute('hv_ci_status', { project: project.name, include: ['activity'], repo: 'other/project' }))
       .toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
     vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'cloudrun', variables: { API_KEY: 'provider-secret-value' } });
