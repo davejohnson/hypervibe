@@ -208,49 +208,94 @@ struct CompanionMenuView: View {
         .companionCardSurface(border: color.opacity(0.45))
     }
 
+    /// A running site is the normal case, so it gets one quiet line. The large
+    /// slot is kept for the single most important thing to look at, if any.
+    @ViewBuilder
     private func health(_ project: CompanionProject, _ environment: EnvironmentSnapshot) -> some View {
         let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
         let waiting = isRefreshing && (environment.observation?.health == .stale ||
             (environment.observation == nil && environment.publicEndpointHealth == nil))
-        return hero(
-            waiting ? "checking…" : state.label.lowercased(),
-            color: waiting ? CompanionColor.muted : state.level.tone,
-            symbol: waiting ? "○" : state.level.symbol,
-            value: environment.appCheck.map { "\($0.latencyMs) ms" }
-        ) {
-            if !waiting, let issue = state.issues.first {
-                // A failed check has nothing to add to the headline.
-                if !issue.id.hasSuffix("|check-failed") {
-                    Text(issue.title).font(.callout).foregroundStyle(CompanionColor.text)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+        let failedDeploy = model.activity[project.id]?.events.first { $0.status != nil }
+            .flatMap { $0.status == .failed ? $0 : nil }
+        if !waiting, let issue = state.issues.first {
+            attention(
+                issue.id.hasSuffix("|check-failed") ? "Hypervibe couldn't check \(environment.name)" : issue.title,
+                tone: state.level.tone, symbol: state.level.symbol, more: state.issues.count - 1
+            ) {
                 if let prompt = issue.chatPrompt {
-                    HStack(spacing: 8) {
-                        CopyPromptButton(prompt: prompt, title: "Copy fix request")
-                            .buttonStyle(CompanionActionButtonStyle(tone: state.level.tone))
-                        if state.issues.count > 1 {
-                            Text("+\(state.issues.count - 1) more in Details")
-                        }
-                    }
+                    CopyPromptButton(prompt: prompt, title: "Copy fix request")
+                        .buttonStyle(CompanionActionButtonStyle(tone: state.level.tone))
                 }
             }
-            HStack(spacing: 6) {
-                if let url = environment.appURL, let host = url.host() {
-                    Link(destination: url) {
-                        HStack(spacing: 4) {
-                            Text(host).truncationMode(.middle).lineLimit(1)
-                            Image(systemName: "arrow.up.right").font(.caption)
-                        }
-                    }
-                    .help(url.absoluteString)
-                    .clickTargetCursor()
-                }
-                Spacer(minLength: 0)
-                if !isRefreshing, environment.observation != nil, let snapshot = model.snapshots[project.id] {
-                    Text("\(snapshot.generatedAt, style: .relative) ago").monospacedDigit()
+        } else if !waiting, let failedDeploy {
+            attention("The latest deploy failed", tone: CompanionColor.failure, symbol: "✕", more: 0) {
+                if let url = failedDeploy.url {
+                    Link(destination: url) { Text("Open the run ↗") }
+                        .buttonStyle(CompanionActionButtonStyle(tone: CompanionColor.failure))
+                        .clickTargetCursor()
                 }
             }
         }
+        let down = environment.publicEndpointHealth?.contains { !$0.ok } == true
+        let tone = waiting ? CompanionColor.muted : (down ? CompanionColor.failure
+            : (environment.appCheck != nil ? CompanionColor.signal : CompanionColor.muted))
+        HStack(spacing: 8) {
+            Text(waiting ? "○" : (down ? "✕" : (environment.appCheck != nil ? "✓" : "○")))
+                .font(.terminal(12, weight: .bold)).foregroundStyle(tone)
+            if let url = environment.appURL, let host = url.host() {
+                Link(destination: url) {
+                    HStack(spacing: 4) {
+                        Text(host).truncationMode(.middle).lineLimit(1)
+                        Image(systemName: "arrow.up.right").font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(CompanionColor.text)
+                }
+                .layoutPriority(1)
+                .help(url.absoluteString)
+                .clickTargetCursor()
+            } else {
+                Text(waiting ? "checking…" : state.label.lowercased()).foregroundStyle(CompanionColor.text)
+            }
+            Spacer(minLength: 0)
+            if waiting {
+                Text("checking…")
+            } else if let check = environment.appCheck {
+                Text("\(check.latencyMs) ms")
+            } else if environment.appURL != nil, state.issues.isEmpty {
+                Text(state.label.lowercased())
+            }
+            if !isRefreshing, environment.observation != nil, let snapshot = model.snapshots[project.id] {
+                Text("· \(snapshot.generatedAt, style: .relative) ago").monospacedDigit().lineLimit(1)
+            }
+        }
+        .font(.terminal(11))
+        .foregroundStyle(CompanionColor.muted)
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+        .companionCardSurface()
+    }
+
+    private func attention<Action: View>(
+        _ title: String, tone: Color, symbol: String, more: Int, @ViewBuilder action: () -> Action
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Look at this first").eyebrow()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(symbol).font(.terminal(15, weight: .bold)).foregroundStyle(tone)
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                action()
+                if more > 0 {
+                    Text("+\(more) more in details").font(.terminal(11)).foregroundStyle(CompanionColor.muted)
+                }
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .companionCardSurface(border: tone.opacity(0.5))
     }
 
     private func activity(_ project: CompanionProject) -> some View {

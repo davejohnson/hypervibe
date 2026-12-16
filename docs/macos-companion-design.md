@@ -466,7 +466,12 @@ The wordmark sits in the footer with the controls. Show a problem with the reque
 the coding agent. Show deploys, merges and other services only when there is
 something to report or fix; the rest lives in **Details**.
 
-**Live** and latency describe the public address. Link to the
+A running site is the normal case, so it gets one quiet line: its address,
+latency and the time of the check. The large slot is for the single most
+important thing to look at (a service down, a failed worker, an alert,
+missing access, waiting changes, a failed deploy), with its next step.
+
+The address line's ✓ and latency describe the public address. Link to the
 site and show issues as other checks return. **Latest deploy** is scoped
 to the environment. **Latest merge** covers the repository. Cloud and
 integration indicators describe project connections, independently of
