@@ -13,7 +13,9 @@ import (
 // Only the fields displayed in the menu cross the command boundary.
 type environment struct {
 	Production *bool
-	Hosting    struct{ Provider string }
+	// Set while this environment is paused and its address serves another one.
+	DomainTarget *struct{ Environment string }
+	Hosting      struct{ Provider string }
 	Services   map[string]struct {
 		WorkloadKind string
 		Public       *bool
@@ -41,8 +43,8 @@ func (p projectSpec) key(name string) string {
 	return cmp.Or(p.EnvironmentKeys[name], name)
 }
 
-// Mirror the Mac companion: open on the primary environment, else production,
-// else the first by name. An explicit but missing selection must not silently
+// Mirror the Mac companion: open on the primary environment, else the
+// production that still receives its visitors, else the first by name. An explicit but missing selection must not silently
 // start probing a different environment.
 func (p projectSpec) selectEnvironment(selected string) string {
 	envs := p.Spec.Environments
@@ -60,11 +62,13 @@ func (p projectSpec) selectEnvironment(selected string) string {
 	rank := func(name string) int {
 		switch production := envs[name].Production; {
 		case production == nil:
-			return 1
-		case *production:
+			return 2
+		case *production && envs[name].DomainTarget == nil:
 			return 0
+		case *production:
+			return 1
 		}
-		return 2
+		return 3
 	}
 	names := slices.Sorted(maps.Keys(envs))
 	slices.SortStableFunc(names, func(a, b string) int { return rank(a) - rank(b) })

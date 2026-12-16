@@ -59,6 +59,7 @@ func TestRefreshContract(t *testing.T) {
 func TestTargetSelection(t *testing.T) {
 	yes, no := true, false
 	live, preview, unknown := environment{Production: &yes}, environment{Production: &no}, environment{}
+	handedOver := environment{Production: &yes, DomainTarget: &struct{ Environment string }{"prod-next"}}
 	for _, tc := range []struct {
 		name               string
 		envs               map[string]environment
@@ -69,6 +70,7 @@ func TestTargetSelection(t *testing.T) {
 		{"production", map[string]environment{"prod": preview, "blue": live}, "", "", "blue"},
 		{"unmarked", map[string]environment{"a": preview, "b": unknown}, "", "", "b"},
 		{"first production by name", map[string]environment{"prod": live, "blue": live}, "", "", "blue"},
+		{"address handed over", map[string]environment{"prod": handedOver, "prod-next": live}, "", "", "prod-next"},
 		{"first by name", map[string]environment{"prod": unknown, "test": unknown}, "", "", "prod"},
 		{"missing primary", map[string]environment{"prod": live, "test": preview}, "gone", "", "prod"},
 		{"explicit", map[string]environment{"prod": live, "test": preview}, "prod", "test", "test"},

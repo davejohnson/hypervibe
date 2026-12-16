@@ -144,7 +144,8 @@ public actor HypervibeMCPClient {
                     specRevision: target.specRevision, resources: target.resources,
                     production: target.production, isPrimary: target.isPrimary,
                     deployment: target.deployment, observation: observation,
-                    publicEndpointHealth: health
+                    publicEndpointHealth: health,
+                    publicDomain: target.publicDomain, trafficTarget: target.trafficTarget
                 )
                 return ProjectSnapshot(projectID: project.id, projectName: topology.projectName,
                     generatedAt: attemptedAt, environments: environments.map { $0.id == target.id ? checked : $0 },

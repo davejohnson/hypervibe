@@ -616,9 +616,13 @@ private struct ScanLine: View {
 
     var body: some View {
         GeometryReader { proxy in
-            LinearGradient(colors: [.clear, color.opacity(0.28), .clear], startPoint: .leading, endPoint: .trailing)
-                .frame(width: 90)
-                .offset(x: swept ? proxy.size.width : -90)
+            // A short trailing glow behind a hard leading edge.
+            HStack(spacing: 0) {
+                LinearGradient(colors: [.clear, color.opacity(0.22)], startPoint: .leading, endPoint: .trailing)
+                Rectangle().fill(color.opacity(0.95)).frame(width: 1.5)
+            }
+            .frame(width: 36)
+            .offset(x: swept ? proxy.size.width : -36)
         }
         .clipped()
         .opacity(reduceMotion ? 0 : 1)

@@ -759,7 +759,7 @@ struct CopyPromptButton: View {
             if !Task.isCancelled { copied = false }
         }
         .controlSize(.small)
-        .help("Copies a request to paste into your coding agent:\n\(prompt)")
+        .help("Copy a request for your coding agent to find the cause and fix it")
         .clickTargetCursor()
     }
 }

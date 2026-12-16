@@ -36,6 +36,40 @@ struct CurrentCoreProjectStatusTests {
         #expect(self.snapshot([]).selectedEnvironment() == nil)
     }
 
+    /// Mid-move, the old production keeps the address in its settings but hands
+    /// visitors to the new one. The new one is the app; the old one is paused.
+    @Test
+    func anEnvironmentThatHandedItsAddressOnIsPausedNotBroken() throws {
+        let old = EnvironmentSnapshot(
+            name: "production", specRevision: 1,
+            resources: [ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "railway", isPublic: true)],
+            production: true,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .failed, url: nil, customDomains: []),
+            ]),
+            trafficTarget: "production-next"
+        )
+        let new = EnvironmentSnapshot(
+            name: "production-next", specRevision: 1,
+            resources: [ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "cloudrun", isPublic: true)],
+            production: true,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .running, url: appURL, customDomains: []),
+            ]),
+            publicEndpointHealth: [PublicEndpointHealth(service: "web", url: appURL, ok: true, status: 200, latencyMs: 80, checkedAt: Date(timeIntervalSince1970: 1))],
+            publicDomain: "shop.example.com"
+        )
+        #expect(snapshot([old, new]).selectedEnvironment() == new)
+
+        let paused = EnvironmentStatus.evaluate(old, projectName: "shop")
+        #expect(paused.issues.isEmpty)
+        #expect(paused.label == "Paused · visitors go to production-next")
+        #expect(old.appURL == nil)
+
+        #expect(new.appURL == URL(string: "https://shop.example.com"))
+        #expect(new.appCheck?.latencyMs == 80)
+    }
+
     @Test
     func aRespondingAppIsReportedAsRunningWithItsAddress() {
         let status = evaluate([
@@ -114,7 +148,7 @@ struct CurrentCoreProjectStatusTests {
 
         #expect(status.level == .down)
         #expect(status.label == "Down")
-        #expect(status.issues.map(\.title) == ["worker failed in production"])
+        #expect(status.issues.map(\.title) == ["worker isn't running in production"])
     }
 
     @Test

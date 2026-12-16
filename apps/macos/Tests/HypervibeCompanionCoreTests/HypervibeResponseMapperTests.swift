@@ -186,6 +186,35 @@ struct HypervibeResponseMapperTests {
     }
 
     @Test
+    func topologyGivesAHandedOverAddressToTheEnvironmentThatServesIt() throws {
+        let data = Data(
+            """
+            {
+              "ok": true,
+              "data": {
+                "revision": 1,
+                "project": { "name": "shop" },
+                "spec": {
+                  "environments": {
+                    "production": {
+                      "production": true, "hosting": { "provider": "railway" }, "services": {},
+                      "domain": "shop.example.com",
+                      "domainTarget": { "environment": "production-next", "service": "web" }
+                    },
+                    "production-next": { "production": true, "hosting": { "provider": "cloudrun" }, "services": {} }
+                  }
+                }
+              }
+            }
+            """.utf8
+        )
+
+        let environments = try HypervibeResponseMapper.decodeTopology(data).environments
+        #expect(environments.map(\.trafficTarget) == ["production-next", nil])
+        #expect(environments.map(\.publicDomain) == [nil, "shop.example.com"])
+    }
+
+    @Test
     func observationCountsDriftWithoutRetainingActionPayloads() throws {
         let attemptedAt = Date(timeIntervalSince1970: 500)
         let data = Data(

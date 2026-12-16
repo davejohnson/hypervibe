@@ -452,7 +452,11 @@ attempt was more than two minutes ago. Manual refresh checks it immediately.
 
 Use the enabled environment list in the spec to populate the switcher.
 Always open on an environment: the explicit primary, else production, else
-one whose production flag is unset, else the first by name. Only an explicit
+one whose production flag is unset, else the first by name. A production
+environment whose address has been handed to another (`domainTarget`) is paused
+on purpose: it ranks after the production that receives its visitors, reports
+"Paused · visitors go to …" instead of a fault, and the address is shown on
+the environment that serves it. Only an explicit
 choice that has since been removed asks the user to pick. Switching checks only
 the chosen environment. The override lasts until leaving the project or
 restarting the app. Keep the last up/down result for other environments

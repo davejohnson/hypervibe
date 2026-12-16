@@ -38,7 +38,12 @@ enum HypervibeResponseMapper {
                             promoteFrom: $0.promoteFrom
                         )
                     },
-                    observation: nil
+                    observation: nil,
+                    publicDomain: environment.domainTarget == nil
+                        ? environment.domain ?? payload.spec.environments.values
+                            .first { $0.domainTarget?.environment == name }?.domain
+                        : nil,
+                    trafficTarget: environment.domainTarget?.environment
                 )
             }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
@@ -791,8 +796,11 @@ private struct DesiredEnvironment: Decodable {
     let storage: [String: Storage]
     let queues: [String: IgnoredObject]
     let domain: String?
+    let domainTarget: DomainTarget?
     let domainRegistration: DomainRegistration?
     let deploy: Deploy?
+
+    struct DomainTarget: Decodable { let environment: String }
     let ios: IOS?
 
     private enum CodingKeys: String, CodingKey {
@@ -803,6 +811,7 @@ private struct DesiredEnvironment: Decodable {
         case storage
         case queues
         case domain
+        case domainTarget
         case domainRegistration
         case deploy
         case ios
@@ -826,6 +835,7 @@ private struct DesiredEnvironment: Decodable {
             forKey: .queues
         ) ?? [:]
         domain = try container.decodeIfPresent(String.self, forKey: .domain)
+        domainTarget = try container.decodeIfPresent(DomainTarget.self, forKey: .domainTarget)
         domainRegistration = try container.decodeIfPresent(
             DomainRegistration.self,
             forKey: .domainRegistration
