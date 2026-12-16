@@ -162,16 +162,24 @@ it('keeps a Google sign-in across a restart, renews it without a browser and end
   expect(await status(shop.name)).toBe('token-alice-renewed1');
   expect(renewals).toEqual(['refresh_token refresh-alice test']);
   expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'signed_in', account: 'alice@example.org' });
-  // Another project has no claim on it.
-  expect(await status(blog.name)).toMatch(/action="login"/);
+  // A project that chose another account has no claim on it and renews only its own.
+  browser.mockImplementationOnce(async options => {
+    await options.accept!('token-bob-first', 3600, undefined, { clientId: 'test', refreshToken: 'refresh-bob' });
+    return 'token-bob-first';
+  });
+  expect((await login(blog.name)).ok).toBe(true);
+  expect(await status(blog.name)).toBe('token-bob-first');
+  expect(await status(shop.name)).toBe('token-alice-renewed1');
+  expect(stored()).toHaveLength(2);
 
   // Google refusing renewal asks the person, but never from a status check.
   vi.advanceTimersByTime(61 * 60_000);
   resetGoogleLogins();
   refuse = true;
   expect(await status(shop.name)).toMatch(/action="login"/);
-  expect(stored()).toEqual([{ status: 'needs_person', session_encrypted: null }]);
-  expect(browser).toHaveBeenCalledTimes(1);
+  expect(stored()).toContainEqual({ status: 'needs_person', session_encrypted: null });
+  expect(renewals.at(-1)).toBe('refresh_token refresh-alice test');
+  expect(browser).toHaveBeenCalledTimes(2);
 
   // Signing in again restores it; signing out deletes it and ends the copy in memory.
   refuse = false;
@@ -181,8 +189,14 @@ it('keeps a Google sign-in across a restart, renews it without a browser and end
   });
   expect(await token(shop.name)).toBe('token-alice-again');
   expect(await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'cloudrun' })).toMatchObject({ ok: true, data: { status: 'signed_out' } });
-  expect(stored()).toEqual([]);
+  expect(stored()).toHaveLength(1);
   expect(await status(shop.name)).toMatch(/action="login"/);
+
+  // A sign-out by another process, which cannot reach this one's memory, ends the copy held here too.
+  expect(await status(blog.name)).toMatch(/renewed/);
+  expect(renewals.at(-1)).toBe('refresh_token refresh-bob test');
+  getDb().prepare('DELETE FROM cloud_sign_ins').run();
+  expect(await status(blog.name)).toMatch(/action="login"/);
 });
 
 it('never accepts confirmation or credentials on login, and keeps the previous choice after a cancelled switch', async () => {

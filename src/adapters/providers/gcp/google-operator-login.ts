@@ -28,8 +28,9 @@ async function renewGoogleSession(session: SavedGoogleSession): Promise<SavedGoo
   });
   const body = z.object({ access_token: z.string().min(1).optional(), expires_in: z.number().optional(), error: z.string().optional() })
     .safeParse(await response.json().catch(() => null));
-  // Google names a credential it will not honour (expired, revoked, re-authentication required) with an OAuth error on a 400 or 401.
-  if ((response.status === 400 || response.status === 401) && body.success && body.data.error) return 'refused';
+  // Google names a credential it will not honour (expired, revoked, blocked by policy) with an OAuth error on a client-error status.
+  // Treating one too many as a refusal costs a sign-in; treating one too few leaves every command failing.
+  if (response.status >= 400 && response.status < 500 && response.status !== 429 && body.success && body.data.error) return 'refused';
   if (!response.ok || !body.success || !body.data.access_token) throw new Error(`Google did not renew your sign-in (HTTP ${response.status}). Try again.`);
   return { ...session, token: body.data.access_token, expiresAt: new Date(Date.now() + (body.data.expires_in ?? 3600) * 1000).toISOString() };
 }

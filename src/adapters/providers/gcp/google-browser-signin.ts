@@ -116,8 +116,8 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
       handle: async (ctx) => {
         if (ctx.url.pathname !== '/callback') { ctx.sendStatus(404); return; }
         if (ctx.method !== 'GET') { ctx.sendStatus(405); return; }
-        const send = (status: number, title: string, message: string, done = false) => {
-          const rendered = renderGoogleCallbackPage(title, message, done, options.offline);
+        const send = (status: number, title: string, message: string, done = false, saved = false) => {
+          const rendered = renderGoogleCallbackPage(title, message, done, saved);
           ctx.sendHtml(rendered.html, rendered.csp, status);
         };
         if (ctx.url.searchParams.get('state') !== state) {
@@ -150,7 +150,7 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
           const message = await options.accept?.(body.access_token, body.expires_in, () => !settled,
             body.refresh_token ? { ...options.client, refreshToken: body.refresh_token } : undefined);
           if (settled) { ctx.sendStatus(409); return; }
-          send(200, 'Signed in', message || 'You can close this tab and return to your assistant.', true);
+          send(200, 'Signed in', message || 'You can close this tab and return to your assistant.', true, Boolean(options.offline && body.refresh_token));
           finish(null, body.access_token, true);
         } catch (error) {
           send(200, 'Sign-in failed', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
