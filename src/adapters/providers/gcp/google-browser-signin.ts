@@ -9,8 +9,9 @@ import packagedClient from './google-desktop-client.json' with { type: 'json' };
 /**
  * One-time Google sign-in for GCP setup without gcloud: the OAuth 2.0
  * installed-app flow with a loopback redirect and PKCE (RFC 8252). The user
- * signs in in their own browser; Hypervibe receives a short-lived access
- * token in memory and never stores it or a refresh token.
+ * signs in in their own browser. Setup receives a short-lived access token
+ * in memory. A sign-in for a project's chosen account also asks for a renewal
+ * credential, which the caller keeps encrypted on this computer.
  *
  * Requires Hypervibe's registered "Desktop app" OAuth client. Google treats
  * desktop client secrets as non-confidential; PKCE protects the exchange.
@@ -29,7 +30,7 @@ export function configuredGoogleOAuthClient(env: NodeJS.ProcessEnv = process.env
   return { clientId, ...(clientSecret ? { clientSecret } : {}) };
 }
 
-export function buildAuthorizationUrl(params: { client: GoogleOAuthClient; redirectUri: string; state: string; codeChallenge: string; loginHint?: string }): string {
+export function buildAuthorizationUrl(params: { client: GoogleOAuthClient; redirectUri: string; state: string; codeChallenge: string; loginHint?: string; offline?: boolean }): string {
   const url = new URL('https://accounts.google.com/o/oauth2/v2/auth');
   url.searchParams.set('client_id', params.client.clientId);
   url.searchParams.set('redirect_uri', params.redirectUri);
@@ -38,9 +39,9 @@ export function buildAuthorizationUrl(params: { client: GoogleOAuthClient; redir
   url.searchParams.set('state', params.state);
   url.searchParams.set('code_challenge', params.codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
-  // Online access: no refresh token is issued, so nothing long-lived exists to protect.
-  url.searchParams.set('access_type', 'online');
-  url.searchParams.set('prompt', 'select_account');
+  // Online access issues nothing long-lived. Google returns a renewal credential only with offline access and fresh consent.
+  url.searchParams.set('access_type', params.offline ? 'offline' : 'online');
+  url.searchParams.set('prompt', params.offline ? 'select_account consent' : 'select_account');
   if (params.loginHint) url.searchParams.set('login_hint', params.loginHint);
   return url.toString();
 }
@@ -50,7 +51,7 @@ function openInBrowser(url: string): void {
   execFile(command, [url], () => { /* the URL is also returned for manual opening */ });
 }
 
-function renderGoogleCallbackPage(title: string, body: string, done = false) {
+function renderGoogleCallbackPage(title: string, body: string, done = false, saved = false) {
   const panelBody = done
     ? renderDoneCard({ title, messageHtml: escapeHtml(body) })
     : `<p class="eyebrow">Google Cloud sign-in</p><h1>${escapeHtml(title)}</h1><p>${escapeHtml(body)}</p>`;
@@ -58,7 +59,9 @@ function renderGoogleCallbackPage(title: string, body: string, done = false) {
     tabTitle: title,
     mainHtml: `<div class="task-panel">${panelBody}</div>`,
     afterMainHtml: renderTrustPanel({
-      storedWhere: 'Sign-in tokens stay in memory. If you choose an account for a project, Hypervibe remembers that choice on this computer',
+      storedWhere: saved
+        ? 'Your account choice and sign-in are saved encrypted on this computer, so you stay signed in. Sign out with hv_connections action="logout"'
+        : 'Sign-in tokens stay in memory. If you choose an account for a project, Hypervibe remembers that choice on this computer',
       agent: requestingAgent(),
       checkedAgainst: 'Google',
     }),
@@ -66,10 +69,15 @@ function renderGoogleCallbackPage(title: string, body: string, done = false) {
   });
 }
 
+/** What renews a Google sign-in: the client that obtained it and its refresh token. */
+export interface GoogleRenewal { clientId: string; clientSecret?: string; refreshToken: string }
+
 export interface BrowserSignInOptions {
   client: GoogleOAuthClient;
   loginHint?: string;
-  accept?: (token: string, expiresIn?: number, active?: () => boolean) => Promise<string | void>;
+  accept?: (token: string, expiresIn?: number, active?: () => boolean, renewal?: GoogleRenewal) => Promise<string | void>;
+  /** Ask Google for a renewal credential, for a sign-in the caller will keep. */
+  offline?: boolean;
   /** Called with the sign-in URL so callers can also show it as a link. */
   onUrl?: (url: string) => void;
   openBrowser?: (url: string) => void;
@@ -108,8 +116,8 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
       handle: async (ctx) => {
         if (ctx.url.pathname !== '/callback') { ctx.sendStatus(404); return; }
         if (ctx.method !== 'GET') { ctx.sendStatus(405); return; }
-        const send = (status: number, title: string, message: string, done = false) => {
-          const rendered = renderGoogleCallbackPage(title, message, done);
+        const send = (status: number, title: string, message: string, done = false, saved = false) => {
+          const rendered = renderGoogleCallbackPage(title, message, done, saved);
           ctx.sendHtml(rendered.html, rendered.csp, status);
         };
         if (ctx.url.searchParams.get('state') !== state) {
@@ -136,12 +144,13 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
               ...(options.client.clientSecret ? { client_secret: options.client.clientSecret } : {}),
             }),
           });
-          const body = await exchange.json() as { access_token?: string; expires_in?: number; error?: string };
+          const body = await exchange.json() as { access_token?: string; refresh_token?: string; expires_in?: number; error?: string };
           if (!exchange.ok || !body.access_token) throw new Error(`Google did not complete sign-in (${body.error ?? exchange.status}).`);
           if (settled) { ctx.sendStatus(409); return; }
-          const message = await options.accept?.(body.access_token, body.expires_in, () => !settled);
+          const message = await options.accept?.(body.access_token, body.expires_in, () => !settled,
+            body.refresh_token ? { ...options.client, refreshToken: body.refresh_token } : undefined);
           if (settled) { ctx.sendStatus(409); return; }
-          send(200, 'Signed in', message || 'You can close this tab and return to your assistant.', true);
+          send(200, 'Signed in', message || 'You can close this tab and return to your assistant.', true, Boolean(options.offline && body.refresh_token));
           finish(null, body.access_token, true);
         } catch (error) {
           send(200, 'Sign-in failed', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
@@ -154,7 +163,7 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
   }
   timer = setTimeout(() => finish(new Error('Google sign-in timed out. Ask your assistant to try again.')), options.timeoutMs ?? 5 * 60 * 1000);
   const redirectUri = `${server.origin}/callback`;
-  const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge, loginHint: options.loginHint });
+  const url = buildAuthorizationUrl({ client: options.client, redirectUri, state, codeChallenge: challenge, loginHint: options.loginHint, offline: options.offline });
   options.onUrl?.(url);
   (options.openBrowser ?? openInBrowser)(url);
   return result;

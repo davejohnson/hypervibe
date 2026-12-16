@@ -59,6 +59,32 @@ describe('Google browser sign-in', () => {
   });
 });
 
+it('asks Google for a renewal credential only for a sign-in that will be kept, and hands it on', async () => {
+  const accept = vi.fn();
+  let authUrl = '';
+  let page: Promise<string> | undefined;
+  await signInWithGoogle({
+    client: { clientId: 'client', clientSecret: 'shh' }, offline: true, accept,
+    fetchImpl: (async () => Response.json({ access_token: 'access', refresh_token: 'renew-me', expires_in: 3600 })) as typeof fetch,
+    openBrowser: url => { authUrl = url; page = fetch(callbackFrom(url)).then(response => response.text()); },
+  });
+  const params = new URL(authUrl).searchParams;
+  expect(params.get('access_type')).toBe('offline');
+  expect(params.get('prompt')).toContain('consent');
+  expect(accept).toHaveBeenCalledWith('access', 3600, expect.any(Function), { clientId: 'client', clientSecret: 'shh', refreshToken: 'renew-me' });
+  expect(await page).toContain('saved encrypted on this computer');
+  expect(await page).not.toMatch(/renew-me|shh/);
+
+  // Google returned nothing to renew with: the page does not claim the sign-in is saved.
+  await signInWithGoogle({
+    client: { clientId: 'client' }, offline: true, accept,
+    fetchImpl: (async () => Response.json({ access_token: 'access' })) as typeof fetch,
+    openBrowser: url => { page = fetch(callbackFrom(url)).then(response => response.text()); },
+  });
+  expect(await page).toContain('Signed in');
+  expect(await page).not.toContain('saved encrypted on this computer');
+});
+
 it('cannot save a Google login when the person cancelled during the token exchange', async () => {
   let url = '';
   let release!: (value: Response) => void;

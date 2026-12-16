@@ -5,7 +5,7 @@ import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/op
 import { signInToAws } from './aws-sign-in.js';
 import { azureSignIns, signInToAzure } from './azure-sign-in.js';
 import { keepOnlySignIns, removeSignIn } from './saved-sign-ins.js';
-import { chooseGoogleLogin, currentGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
+import { chooseGoogleLogin, currentGoogleLogin, forgetGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
 import { commandError, commandSuccess } from './results.js';
 
 const preference = z.object({ projectId: z.string(), provider: z.string(), identity: z.string().min(1) });
@@ -73,13 +73,15 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
 
 /** Deletes the saved sign-in for the project's account on this computer. The account choice stays, so signing in again offers the same account. */
 export function signOutProjectLogin(ctx: CommandContext, project: Project, provider: LoginProvider) {
-  // Only Azure sign-ins are kept on this computer so far.
-  if (provider !== 'azure') return commandError('VALIDATION', 'Only Azure sign-ins are saved on this computer. Other sign-ins end when Hypervibe stops.');
+  // AWS sign-ins are not kept on this computer yet.
+  if (provider === 'aws') return commandError('VALIDATION', 'AWS sign-ins are not saved on this computer. They end when Hypervibe stops.');
   const login = choice(ctx, project, provider);
   if (!login.identity) return commandError('VALIDATION', `No ${provider} account is chosen for ${project.name}, so nothing is saved to sign out of.`);
-  azureSignIns.forget(login);
+  if (provider === 'azure') azureSignIns.forget(login);
+  else forgetGoogleLogin(login);
   removeSignIn(provider, login.identity);
-  // Entra has no call that revokes one sign-in; its own sign-out pages end the browser session.
+  // Deleting the only copy ends the sign-in here. Entra cannot revoke one sign-in, and revoking at
+  // Google could end the same person's sign-in on their other computers.
   return commandSuccess({ project: project.name, provider, status: 'signed_out' }, {
     hint: 'The saved sign-in is deleted from this computer. Every project using this account asks you to sign in again at its next command.' });
 }
@@ -94,7 +96,7 @@ export async function chooseProjectLogin(ctx: CommandContext, project: Project, 
       return { ...current.policies, [field]: saved };
     });
     // The account this project left, or one a deleted project used, may now be nobody's.
-    if (provider === 'azure') {
+    if (provider !== 'aws') {
       keepOnlySignIns(provider, [identity, ...ctx.repos.projects.findAll().flatMap(other => {
         try { return other.id === project.id ? [] : [choice(ctx, other, provider).identity ?? []].flat(); } catch { return []; }
       })]);

@@ -7,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { GoogleAuth, UserRefreshClient } from 'google-auth-library';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import * as google from '../../adapters/providers/gcp/google-browser-signin.js';
+import { resetGoogleLogins } from '../../adapters/providers/gcp/google-operator-login.js';
+import { getDb } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
 import { createCommandContext } from '../context.js';
@@ -26,6 +28,7 @@ beforeEach(() => {
   SqliteAdapter.getInstance(join(directory, 'test.db')).migrate();
 });
 afterEach(() => {
+  resetGoogleLogins();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -116,6 +119,86 @@ it('never opens a sign-in page from a read-only command on any cloud', async () 
   expect(await token(shop.name)).toBe('token-alice-renewed');
 });
 
+it('keeps a Google sign-in across a restart, renews it without a browser and ends it on sign-out', async () => {
+  const { ctx, shop, blog, login, token, browser } = fixture();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('no local login'));
+  const renewals: string[] = [];
+  let refuse = false;
+  const userinfo = vi.mocked(fetch).getMockImplementation()!;
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init: RequestInit) => {
+    if (String(url) !== 'https://oauth2.googleapis.com/token') return userinfo(url, init);
+    const form = new URLSearchParams(String(init.body));
+    renewals.push([form.get('grant_type'), form.get('refresh_token'), form.get('client_id')].join(' '));
+    return refuse ? Response.json({ error: 'invalid_grant' }, { status: 400 })
+      : Response.json({ access_token: 'token-alice-renewed' + renewals.length, expires_in: 3600 });
+  }));
+  // Google hands a renewal credential only to a sign-in that asked for one.
+  browser.mockImplementationOnce(async options => {
+    expect(options.offline).toBe(true);
+    await options.accept!('token-alice-first', 3600, undefined, { clientId: 'test', refreshToken: 'refresh-alice' });
+    return 'token-alice-first';
+  });
+  expect((await login(shop.name)).ok).toBe(true);
+  const stored = () => getDb().prepare('SELECT status, session_encrypted FROM cloud_sign_ins').all() as { status: string; session_encrypted: string | null }[];
+  expect(stored()).toMatchObject([{ status: 'active', session_encrypted: expect.not.stringMatching(/refresh-alice|token-alice|alice@/) }]);
+
+  // A new process: the saved session is used as it is, then renewed once it expires, even by a status check.
+  resetGoogleLogins();
+  expect(await token(shop.name)).toBe('token-alice-first');
+  vi.advanceTimersByTime(61 * 60_000);
+  resetGoogleLogins();
+  const commands = createCommandRegistry(ctx);
+  // Command results redact tokens, so the status check reports what it obtained out of band.
+  const status = async (project: string) => {
+    let obtained = '';
+    vi.spyOn(commands.get('hv_status')!, 'execute').mockImplementationOnce(async () => {
+      obtained = await getDefaultAdminAccessToken().catch((error: Error) => error.message);
+      return commandSuccess({});
+    });
+    await commands.execute('hv_status', { project });
+    return obtained;
+  };
+  expect(await status(shop.name)).toBe('token-alice-renewed1');
+  expect(renewals).toEqual(['refresh_token refresh-alice test']);
+  expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'signed_in', account: 'alice@example.org' });
+  // A project that chose another account has no claim on it and renews only its own.
+  browser.mockImplementationOnce(async options => {
+    await options.accept!('token-bob-first', 3600, undefined, { clientId: 'test', refreshToken: 'refresh-bob' });
+    return 'token-bob-first';
+  });
+  expect((await login(blog.name)).ok).toBe(true);
+  expect(await status(blog.name)).toBe('token-bob-first');
+  expect(await status(shop.name)).toBe('token-alice-renewed1');
+  expect(stored()).toHaveLength(2);
+
+  // Google refusing renewal asks the person, but never from a status check.
+  vi.advanceTimersByTime(61 * 60_000);
+  resetGoogleLogins();
+  refuse = true;
+  expect(await status(shop.name)).toMatch(/action="login"/);
+  expect(stored()).toContainEqual({ status: 'needs_person', session_encrypted: null });
+  expect(renewals.at(-1)).toBe('refresh_token refresh-alice test');
+  expect(browser).toHaveBeenCalledTimes(2);
+
+  // Signing in again restores it; signing out deletes it and ends the copy in memory.
+  refuse = false;
+  browser.mockImplementationOnce(async options => {
+    await options.accept!('token-alice-again', 3600, undefined, { clientId: 'test', refreshToken: 'refresh-alice-2' });
+    return 'token-alice-again';
+  });
+  expect(await token(shop.name)).toBe('token-alice-again');
+  expect(await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'cloudrun' })).toMatchObject({ ok: true, data: { status: 'signed_out' } });
+  expect(stored()).toHaveLength(1);
+  expect(await status(shop.name)).toMatch(/action="login"/);
+
+  // A sign-out by another process, which cannot reach this one's memory, ends the copy held here too.
+  expect(await status(blog.name)).toMatch(/renewed/);
+  expect(renewals.at(-1)).toBe('refresh_token refresh-bob test');
+  getDb().prepare('DELETE FROM cloud_sign_ins').run();
+  expect(await status(blog.name)).toMatch(/action="login"/);
+});
+
 it('never accepts confirmation or credentials on login, and keeps the previous choice after a cancelled switch', async () => {
   const { shop, login, token, browser, answer } = fixture();
   for (const extra of [{ confirm: true }, { credentials: { key: 'secret' } }, { provider: 'github' }, { scope: '*' }]) {
@@ -202,6 +285,9 @@ printf '%s' '{"type":"authorized_user","client_id":"fake","client_secret":"fake"
   expect(process.env.GOOGLE_APPLICATION_CREDENTIALS).toBe('existing-file');
   expect(existsSync(readFileSync(join(directory, 'observed'), 'utf8'))).toBe(false);
   expect(await token(shop.name)).toBe('token-alice-cli');
+  // The temporary file is gone; what renews the sign-in is kept only encrypted.
+  expect(getDb().prepare('SELECT status, session_encrypted FROM cloud_sign_ins').all())
+    .toMatchObject([{ status: 'active', session_encrypted: expect.not.stringMatching(/temporary|token-alice/) }]);
 });
 
 it('keeps the first completed choice if an older browser tab finishes later', async () => {
