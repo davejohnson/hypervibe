@@ -75,9 +75,17 @@ struct CompanionMenuView: View {
             HStack(spacing: 10) {
                 ProjectLogo(project: project, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(project.displayName)
-                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                        .lineLimit(1).truncationMode(.middle)
+                    HStack(spacing: 6) {
+                        Text(project.displayName)
+                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                            .lineLimit(1).truncationMode(.middle)
+                        // Beside the name, where it cannot be taken for a close button.
+                        if summary.level > .unknown {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11)).foregroundStyle(summary.level.color)
+                                .accessibilityHidden(true)
+                        }
+                    }
                     // An open app says all of this below; its bar keeps the symbol only.
                     if !open {
                         Text(summary.text)
@@ -87,7 +95,6 @@ struct CompanionMenuView: View {
                     }
                 }
                 Spacer(minLength: 4)
-                Text(summary.level.symbol).font(.terminal(13, weight: .bold)).foregroundStyle(summary.level.tone)
                 Image(systemName: open ? "chevron.up" : "chevron.down")
                     .font(.system(size: 9, weight: .bold)).foregroundStyle(CompanionColor.muted)
             }
@@ -106,6 +113,18 @@ struct CompanionMenuView: View {
                 .help("Open \(project.displayName) details")
         } }
         .padding(.trailing, 12)
+        .background(alignment: .bottom) {
+            // A troubled app glows along the bottom edge of its bar.
+            if summary.level > .unknown {
+                ZStack(alignment: .bottom) {
+                    LinearGradient(colors: [summary.level.color.opacity(0.16), .clear], startPoint: .bottom, endPoint: .top)
+                    LinearGradient(colors: [summary.level.color, summary.level.color.opacity(0)],
+                                   startPoint: .leading, endPoint: .trailing)
+                        .frame(height: 2)
+                }
+                .allowsHitTesting(false)
+            }
+        }
     }
 
     private func hosting(_ project: CompanionProject) -> (provider: String, needs: [ConnectionNeed])? {
@@ -223,7 +242,7 @@ struct CompanionMenuView: View {
                 // The tab or the bar already names the environment.
                 issue.id.hasSuffix("|check-failed") ? "Hypervibe couldn't check this environment"
                     : issue.title.replacingOccurrences(of: " in \(environment.name)", with: ""),
-                tone: state.level.tone, symbol: state.level.symbol, more: state.issues.count - 1
+                tone: state.level.tone, more: state.issues.count - 1
             ) {
                 if let prompt = issue.chatPrompt {
                     CopyPromptButton(prompt: prompt, title: "Copy fix request")
@@ -232,7 +251,7 @@ struct CompanionMenuView: View {
                 }
             }
         } else if !waiting, let failedDeploy {
-            attention("The latest deploy failed", tone: CompanionColor.failure, symbol: "✕", more: 0) {
+            attention("The latest deploy failed", tone: CompanionColor.failure, more: 0) {
                 if let url = failedDeploy.url {
                     Link(destination: url) { Text("Open the run ↗") }
                         .buttonStyle(CompanionActionButtonStyle(tone: CompanionColor.failure))
@@ -280,11 +299,13 @@ struct CompanionMenuView: View {
     }
 
     private func attention<Action: View>(
-        _ title: String, tone: Color, symbol: String, more: Int, @ViewBuilder action: () -> Action
+        _ title: String, tone: Color, more: Int, @ViewBuilder action: () -> Action
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 8) {
-                Text(symbol).font(.terminal(15, weight: .bold)).foregroundStyle(tone)
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 13)).foregroundStyle(tone).padding(.top, 2)
+                    .accessibilityHidden(true)
                 Text(title)
                     .font(.system(size: 15, weight: .semibold)).foregroundStyle(.white)
                     .fixedSize(horizontal: false, vertical: true)
