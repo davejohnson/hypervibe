@@ -374,8 +374,10 @@ duplicate observed infrastructure or local bindings.
 
 ### Public endpoint health
 
-For each public web service in the selected environment, call `hv_health`
-with `publicEndpointOnly`. Core resolves that service's own binding, without
+For each public web service in the selected environment and in every
+production environment, call `hv_health` with `publicEndpointOnly`. Other
+environments are not called, because a request wakes a sleeping app; they
+report what the cloud says ("Running") instead of "Live". Core resolves that service's own binding, without
 falling back to a shared hostname or checking deployments across the project.
 Missing checks appear as unchecked and failed responses as down. For each result
 retain only service name, sanitized URL, success, status, latency, and check
@@ -389,7 +391,10 @@ the person who controls that provider.
 
 ### Live status
 
-Call `hv_status` only for the selected environment, after publishing public checks. Its response is the source for:
+Call `hv_status` for every environment, the selected one first, so each
+environment tab has a state without being opened. An environment that has
+handed its address on is skipped. Activity and local runs stay with the
+selected environment. Its response is the source for:
 
 - verified versus unverified;
 - in-sync versus drifted;

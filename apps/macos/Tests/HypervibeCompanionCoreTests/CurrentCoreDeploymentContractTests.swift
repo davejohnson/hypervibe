@@ -25,13 +25,15 @@ struct CurrentCoreDeploymentContractTests {
         let client = HypervibeMCPClient(clientVersion: "integration-test")
         let snapshot = try await client.refresh(project: project).snapshot
         // The spec marks blue as primary alongside two other production targets.
-        // Only the selected environment should be contacted, even on first launch.
-        #expect(snapshot.environments.filter { $0.observation != nil }.map(\.name) == ["blue"])
-        #expect(snapshot.environments.filter { $0.name != "blue" }.allSatisfy { $0.publicEndpointHealth == nil })
+        // Every environment's cloud status is read so each has a state, but an
+        // address is called only for the chosen environment and production:
+        // calling a preview's address would wake a sleeping app.
+        #expect(snapshot.environments.allSatisfy { $0.observation != nil })
+        #expect(snapshot.environments.filter { $0.publicEndpointHealth == nil }.map(\.name).sorted() == ["product-review", "staging"])
         let staging = try #require(snapshot.environments.first { $0.name == "staging" })
         let switched = try await client.refresh(project: project, previous: snapshot, environmentKey: staging.releaseKey)
-        #expect(switched.snapshot.environments.filter { $0.observation != nil }.map(\.name) == ["staging"])
-        #expect(switched.snapshot.environments.filter { $0.name != "staging" }.allSatisfy { $0.publicEndpointHealth == nil })
+        #expect(switched.snapshot.environments.allSatisfy { $0.observation != nil })
+        #expect(switched.snapshot.environments.filter { $0.publicEndpointHealth == nil }.map(\.name) == ["product-review"])
         let removed = try await client.refresh(project: project, environmentKey: "deleted")
         #expect(removed.snapshot.environments.allSatisfy { $0.observation == nil && $0.publicEndpointHealth == nil })
         func environment(_ name: String) throws -> EnvironmentSnapshot {

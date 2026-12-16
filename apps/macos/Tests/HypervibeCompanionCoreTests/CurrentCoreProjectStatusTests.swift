@@ -151,6 +151,54 @@ struct CurrentCoreProjectStatusTests {
         #expect(status.issues.map(\.title) == ["worker isn't running in production"])
     }
 
+    /// Only visitors being unable to reach production is the worst level.
+    @Test
+    func problemsThatLeaveTheSiteUpNeedAttentionButAreNotDown() {
+        let web = ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "gcp", isPublic: true)
+        let worker = ResourceSummary(id: "worker", kind: .service, name: "worker", desiredProvider: "gcp", isPublic: false)
+        let backgroundFailure = EnvironmentStatus.evaluate(EnvironmentSnapshot(
+            name: "production", specRevision: 1, resources: [web, worker], production: true,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .running, url: appURL, customDomains: []),
+                ServiceObservation(name: "worker", status: .failed, url: nil, customDomains: []),
+            ]),
+            publicEndpointHealth: [PublicEndpointHealth(service: "web", url: appURL, ok: true, status: 200,
+                                                        latencyMs: 80, checkedAt: Date(timeIntervalSince1970: 1))]
+        ), projectName: "shop")
+        #expect(backgroundFailure.level == .attention)
+        #expect(backgroundFailure.label == "Needs attention")
+        #expect(backgroundFailure.issues.map(\.title) == ["worker isn't running in production"])
+
+        let previewDown = EnvironmentStatus.evaluate(
+            environment("preview", health: .inSync, endpointOK: false, httpStatus: 500, production: false),
+            projectName: "shop"
+        )
+        #expect(previewDown.level == .attention)
+        #expect(previewDown.issues.map(\.level) == [.attention])
+
+        let siteDown = EnvironmentStatus.evaluate(
+            environment("production", health: .inSync, endpointOK: false, httpStatus: 500, production: true),
+            projectName: "shop"
+        )
+        #expect(siteDown.level == .down)
+    }
+
+    /// Other environments are read from the cloud without calling their address,
+    /// which would wake a sleeping app.
+    @Test
+    func anEnvironmentReadWithoutCallingItsAddressReportsWhatTheCloudSays() {
+        let status = EnvironmentStatus.evaluate(EnvironmentSnapshot(
+            name: "staging", specRevision: 1,
+            resources: [ResourceSummary(id: "web", kind: .service, name: "web", desiredProvider: "gcp", isPublic: true)],
+            production: false,
+            observation: observation(.inSync, services: [
+                ServiceObservation(name: "web", status: .running, url: appURL, customDomains: []),
+            ])
+        ), projectName: "shop")
+        #expect(status.level == .good)
+        #expect(status.label == "Running")
+    }
+
     @Test
     func aRespondingAppIsLiveWithoutClaimingItsCloudSettingsWereChecked() {
         let live = EnvironmentStatus.evaluate(

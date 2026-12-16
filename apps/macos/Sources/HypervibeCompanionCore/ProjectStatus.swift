@@ -39,10 +39,24 @@ public struct EnvironmentStatus: Equatable, Sendable {
     public let label: String
     public let issues: [StatusIssue]
 
+    /// Down means visitors cannot reach production. Everything else that needs
+    /// dealing with, including a preview that is not loading, is attention.
     public static func evaluate(
         _ environment: EnvironmentSnapshot,
         projectName: String,
         refreshFailed: Bool = false
+    ) -> EnvironmentStatus {
+        let status = assess(environment, projectName: projectName, refreshFailed: refreshFailed)
+        guard environment.production == false, status.level == .down else { return status }
+        return EnvironmentStatus(level: .attention, label: status.label, issues: status.issues.map {
+            StatusIssue(id: $0.id, level: min($0.level, .attention), title: $0.title, chatPrompt: $0.chatPrompt)
+        })
+    }
+
+    private static func assess(
+        _ environment: EnvironmentSnapshot,
+        projectName: String,
+        refreshFailed: Bool
     ) -> EnvironmentStatus {
         if refreshFailed {
             return EnvironmentStatus(level: .unknown, label: "Unknown", issues: [])
@@ -79,7 +93,9 @@ public struct EnvironmentStatus: Equatable, Sendable {
             issues.append(
                 StatusIssue(
                     id: "\(name)|failed|\(service.name)",
-                    level: .down,
+                    // A background service failing leaves the site itself up.
+                    level: environment.resources.contains { $0.kind == .service && $0.name == service.name && $0.isPublic == false }
+                        ? .attention : .down,
                     title: "\(service.name) isn't running in \(name)",
                     chatPrompt: "Use Hypervibe to find out why the \(service.name) service in the \(name) environment of \(projectName) failed. Check its status and recent logs, tell me in plain language what went wrong, and suggest a fix."
                 )
@@ -88,7 +104,7 @@ public struct EnvironmentStatus: Equatable, Sendable {
 
         var label: String?
         if !issues.isEmpty {
-            label = "Down"
+            label = issues.contains { $0.level == .down } ? "Down" : "Needs attention"
         }
 
         for worker in environment.observation?.workers ?? [] where worker.needsAttention && health != .failed {
@@ -171,6 +187,10 @@ public struct EnvironmentStatus: Equatable, Sendable {
         let services = environment.observation?.services ?? []
         if checks.isEmpty, !services.isEmpty, services.allSatisfy({ $0.status == .empty }) {
             return EnvironmentStatus(level: .unknown, label: "Not deployed yet", issues: [])
+        }
+        // Its address was deliberately not called; the cloud's own report stands.
+        if environment.publicEndpointHealth == nil, !services.isEmpty, services.allSatisfy({ $0.status == .running }) {
+            return EnvironmentStatus(level: .good, label: "Running", issues: [])
         }
         if !environment.uncheckedServices.isEmpty {
             return EnvironmentStatus(level: .unknown, label: checks.isEmpty ? "Not checked" : "Partly checked", issues: [])

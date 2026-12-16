@@ -56,10 +56,15 @@ struct CompanionMenuView: View {
             return (status.level, status.headline)
         }
         let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
+        // Another environment's trouble still marks the app, named with its environment.
+        let worst = model.snapshot(for: project.id)?.environments
+            .flatMap { EnvironmentStatus.evaluate($0, projectName: project.displayName).issues }
+            .max { $0.level < $1.level }
+        if let worst, worst.level > state.level { return (worst.level, worst.title) }
         var text = (state.issues.first?.title ?? state.label.lowercased())
             .replacingOccurrences(of: " in \(environment.name)", with: "")
         if state.level == .good, let check = environment.appCheck { text += " · \(check.latencyMs) ms" }
-        return (status.level, text)
+        return (max(status.level, state.level), text)
     }
 
     private func bar(_ project: CompanionProject, open: Bool) -> some View {
@@ -75,17 +80,9 @@ struct CompanionMenuView: View {
             HStack(spacing: 10) {
                 ProjectLogo(project: project, size: 30)
                 VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(project.displayName)
-                            .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
-                            .lineLimit(1).truncationMode(.middle)
-                        // Beside the name, where it cannot be taken for a close button.
-                        if summary.level > .unknown {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.system(size: 11)).foregroundStyle(summary.level.color)
-                                .accessibilityHidden(true)
-                        }
-                    }
+                    Text(project.displayName)
+                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                        .lineLimit(1).truncationMode(.middle)
                     // An open app says all of this below; its bar keeps the symbol only.
                     if !open {
                         Text(summary.text)
@@ -153,10 +150,11 @@ struct CompanionMenuView: View {
             } label: {
                 let problem = status == nil || status == .verified ? nil : state.title
                 let parts = [namesCloud ? cloud : nil, account].compactMap { $0 }
-                if !parts.isEmpty || problem != nil { HStack(spacing: 6) {
+                // Held open while the sign-in is read, so nothing below it moves.
+                if namesCloud || problem != nil || ["Google Cloud", "AWS", "Azure"].contains(cloud) { HStack(spacing: 6) {
                     if namesCloud {
                         ProviderLogo(provider: hosting.provider, size: 16)
-                    } else if account != nil {
+                    } else {
                         Image(systemName: "person.fill").font(.system(size: 10)).foregroundStyle(CompanionColor.muted)
                     }
                     (Text(verbatim: parts.joined(separator: " · ")).foregroundStyle(CompanionColor.text)
@@ -165,6 +163,7 @@ struct CompanionMenuView: View {
                         .lineLimit(1).truncationMode(.middle)
                     Spacer(minLength: 0)
                 }
+                .frame(height: 16)
                 .contentShape(Rectangle()) }
             }
             .buttonStyle(.plain)
@@ -652,6 +651,12 @@ struct EnvironmentTabs: View {
                                 ProviderLogo(provider: provider, size: 13)
                             }
                             Text(environment.name).font(.terminal(11, weight: .medium))
+                            let level = EnvironmentStatus.evaluate(environment, projectName: snapshot.projectName).level
+                            if level > .unknown {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 9)).foregroundStyle(level.color)
+                                    .accessibilityLabel(level == .down ? "down" : "needs attention")
+                            }
                         }
                         .foregroundStyle(on ? CompanionColor.signal : CompanionColor.muted)
                         .padding(.horizontal, 9)
