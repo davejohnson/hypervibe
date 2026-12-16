@@ -89,6 +89,7 @@ describe('historical migration reconciliation', () => {
     const companionRows = companion ? db.prepare('SELECT * FROM companion_meta').all() : null;
 
     const upgraded = adapter.migrate().map(({ version, name }) => ({ version, name }));
+    expect(upgraded.pop()).toEqual({ version: 19, name: 'cloud_sign_in_renewal_claim' });
     expect(upgraded.pop()).toEqual({ version: 18, name: 'cloud_sign_ins' });
     expect(upgraded.pop()).toEqual({ version: 17, name: 'retire_portable_workspace_runs' });
     expect(upgraded).toEqual([

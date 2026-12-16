@@ -216,8 +216,11 @@ other sign-in stays in memory. A saved record is `active` or `needs_person`;
 `hv_connections action="logout"` deletes it, and every process drops its
 in-memory copy at its next use. Choosing an account deletes saved sign-ins
 that no project points at any more. Renew quietly, including from a
-read-only command. Write a renewal only if the record is unchanged since it
-was read, so a slower process never replaces a newer credential. Only the
+read-only command. One renewal reaches the cloud at a time, because a renewal
+credential may work only once (AWS): a caller claims the record for at most
+30 seconds and others wait for its answer. Write the answer only if the
+record is unchanged since the claim, so a sign-out or a newer browser
+sign-in stands. Only the
 cloud refusing renewal moves a record to `needs_person`; an unreachable cloud
 changes nothing. Saved sign-ins never enter the spec, plans, results, logs,
 backups of app data or the credentials shared with hosted Hypervibe. The command may open a browser when it needs personal access.

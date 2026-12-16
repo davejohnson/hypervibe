@@ -102,7 +102,8 @@ it('keeps an Azure sign-in across a restart and renews it without a browser, eve
   expect(await signIn()).toMatchObject({ status: 'signed_in', session: { accessToken: 'arm-3' } });
   expect(grants).toEqual(['code', 'renew:rt-1', 'renew:rt-2']);
   expect(opened).toHaveBeenCalledTimes(1);
-  expect(stored()).toMatchObject([{ status: 'active', version: 3 }]);
+  // The version counts every write, and a renewal is two: taking the turn, then the answer.
+  expect(stored()).toMatchObject([{ status: 'active', version: 5 }]);
 });
 
 it('asks the person only when Microsoft refuses renewal, and never from a read-only command', async () => {
@@ -113,7 +114,7 @@ it('asks the person only when Microsoft refuses renewal, and never from a read-o
   resetAzureSignIn();
   refuse();
   expect(await readOnlyScope.run(true, signIn)).toMatchObject({ status: 'failed', message: expect.stringMatching(/action="login" provider="azure"/) });
-  expect(stored()).toEqual([{ status: 'needs_person', version: 2, session_encrypted: null }]);
+  expect(stored()).toEqual([{ status: 'needs_person', version: 3, session_encrypted: null }]);
   // The refusal is remembered: the dead credential is not offered to Microsoft again.
   expect((await signIn()).status).toBe('waiting');
   expect(grants).toEqual(['code', 'renew:rt-1']);
@@ -129,37 +130,55 @@ it('treats an unreachable Microsoft as a failed check, not as a reason to sign i
   resetAzureSignIn();
   fail();
   expect(await signIn()).toMatchObject({ status: 'failed', message: 'offline' });
-  expect(stored()).toEqual(before);
+  // The same sign-in, still active; only the turn was taken and given back.
+  expect(stored()).toEqual([{ ...before[0], version: 3 }]);
   expect(opened).toHaveBeenCalledTimes(1);
 });
 
-it('never lets a slower renewal overwrite a newer one or undo it with a refusal', async () => {
+it('lets one renewal reach the cloud at a time, and never undoes a newer sign-in', async () => {
   const session = z.object({ token: z.string(), expiresAt: z.string() });
   const fresh = (token: string) => ({ token, expiresAt: new Date(Date.now() + 3_600_000).toISOString() });
   const expired = { token: 'old', expiresAt: new Date(0).toISOString() };
   const cloud = { schema: session, identity: () => 'alice' };
-  const kept = async () => savedSession('azure', 'alice', { ...cloud, renew: async () => { throw new Error('must not renew a usable session'); } }, 0);
-  for (const slow of [fresh('slow'), 'refused' as const]) {
-    saveSignIn('azure', 'alice', expired);
+  const never = async () => { throw new Error('a second renewal reached the cloud'); };
+  const kept = async () => savedSession('azure', 'alice', { ...cloud, renew: never }, 0);
+  const holding = () => {
     let release!: () => void;
     const held = new Promise<void>(done => { release = done; });
-    // Both start from the same expired record; the slow one finishes last.
-    const slower = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return slow; } }, 0);
-    expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('fast') }, 0)).toMatchObject({ token: 'fast' });
+    return { held, release };
+  };
+
+  // A renewal credential may work only once, so a second caller waits for the first one's answer.
+  for (const answer of [fresh('first'), 'refused' as const]) {
+    saveSignIn('azure', 'alice', expired);
+    const { held, release } = holding();
+    const first = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return answer; } }, 0);
+    const second = kept();
+    await new Promise(done => setTimeout(done, 250));
     release();
-    expect(await slower).toMatchObject({ token: 'fast' });
-    expect(await kept()).toMatchObject({ token: 'fast' });
+    const expected = answer === 'refused' ? undefined : { token: 'first' };
+    expect(await first).toEqual(expected && expect.objectContaining(expected));
+    expect(await second).toEqual(expected && expect.objectContaining(expected));
   }
 
-  // A refusal recorded first does not hide a renewal that succeeded.
+  // A browser sign-in finished during a renewal is newer and stands.
   saveSignIn('azure', 'alice', expired);
-  let release!: () => void;
-  const held = new Promise<void>(done => { release = done; });
-  const succeeding = savedSession('azure', 'alice', { ...cloud, renew: async () => { await held; return fresh('good'); } }, 0);
-  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => 'refused' as const }, 0)).toBeUndefined();
-  release();
-  expect(await succeeding).toMatchObject({ token: 'good' });
-  expect(await kept()).toMatchObject({ token: 'good' });
+  const during = holding();
+  const slow = savedSession('azure', 'alice', { ...cloud, renew: async () => { await during.held; return fresh('slow'); } }, 0);
+  saveSignIn('azure', 'alice', fresh('browser'));
+  during.release();
+  expect(await slow).toMatchObject({ token: 'browser' });
+  expect(await kept()).toMatchObject({ token: 'browser' });
+
+  // A renewal that never got an answer gives its turn back at once.
+  saveSignIn('azure', 'alice', expired);
+  await expect(savedSession('azure', 'alice', { ...cloud, renew: async () => { throw new Error('offline'); } }, 0)).rejects.toThrow('offline');
+  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('retried') }, 0)).toMatchObject({ token: 'retried' });
+
+  // A process that stopped mid-renewal holds its turn only briefly.
+  saveSignIn('azure', 'alice', expired);
+  getDb().prepare('UPDATE cloud_sign_ins SET renewal_claimed_at = ?').run(new Date(Date.now() - 31_000).toISOString());
+  expect(await savedSession('azure', 'alice', { ...cloud, renew: async () => fresh('taken over') }, 0)).toMatchObject({ token: 'taken over' });
 
   // A sign-out during a renewal wins: nothing is handed out and nothing comes back.
   saveSignIn('azure', 'alice', expired);

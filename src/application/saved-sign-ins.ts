@@ -55,18 +55,36 @@ const usable = (session: { expiresAt: string }, marginMs: number) => Date.parse(
 export async function savedSession<TSession extends { expiresAt: string }>(
   provider: LoginProvider, identity: string, cloud: SavedSignInCloud<TSession>, marginMs: number,
 ): Promise<TSession | undefined> {
-  const saved = read(provider, identity, cloud);
-  if (!saved) return undefined;
-  if (usable(saved.session, marginMs)) return saved.session;
-  const renewed = await cloud.renew(saved.session);
-  const encrypted = renewed === 'refused' ? null : getSecretStore().encryptObject(renewed);
-  if (repository.replaceIfUnchanged(saved.row.id, saved.row.version, encrypted)) return renewed === 'refused' ? undefined : renewed;
-  // Someone else wrote first. A newer usable session stands. A sign-out stands: the record is gone and
-  // this renewal is dropped. A refusal recorded by another process does not outrank a renewal that succeeded.
-  const row = repository.find(provider, identity);
-  if (!row || row.id !== saved.row.id) return undefined;
-  const latest = read(provider, identity, cloud);
-  if (latest && usable(latest.session, marginMs)) return latest.session;
-  if (renewed === 'refused') return undefined;
-  return row.status === 'needs_person' && repository.replaceIfUnchanged(row.id, row.version, encrypted) ? renewed : undefined;
+  // A second round only when a claim turned out to be free or abandoned after waiting on it.
+  for (let round = 0; round < 2; round++) {
+    const saved = read(provider, identity, cloud);
+    if (!saved) return undefined;
+    if (usable(saved.session, marginMs)) return saved.session;
+    const { id, version } = saved.row;
+    if (repository.claimRenewal(id, version, new Date(Date.now() - CLAIM_MS).toISOString())) {
+      let renewed: TSession | 'refused';
+      try { renewed = await cloud.renew(saved.session); } catch (error) {
+        repository.releaseRenewal(id, version + 1);
+        throw error;
+      }
+      const written = repository.replaceIfUnchanged(id, version + 1, renewed === 'refused' ? null : getSecretStore().encryptObject(renewed));
+      if (written) return renewed === 'refused' ? undefined : renewed;
+      // A sign-out or a fresh browser sign-in happened meanwhile and stands; this renewal is dropped.
+      const latest = read(provider, identity, cloud);
+      return latest && usable(latest.session, marginMs) ? latest.session : undefined;
+    }
+    // Another caller is renewing. Its answer is the only one the cloud will give, so wait for it.
+    for (let step = 0; step < CLAIM_MS / WAIT_MS; step++) {
+      await new Promise(done => setTimeout(done, WAIT_MS));
+      const now = read(provider, identity, cloud);
+      if (!now) return undefined;
+      if (usable(now.session, marginMs)) return now.session;
+      if (!now.row.renewalClaimedAt || Date.parse(now.row.renewalClaimedAt) < Date.now() - CLAIM_MS) break;
+    }
+  }
+  return undefined;
 }
+
+/** Longer than any cloud's renewal call may take, so a live claim is never taken over. */
+const CLAIM_MS = 30_000;
+const WAIT_MS = 100;

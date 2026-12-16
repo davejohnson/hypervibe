@@ -66,9 +66,6 @@ export async function exchangeAwsCode(params: { region: string; code: string; ve
 type TokenOutput = { accessToken?: { accessKeyId?: string; secretAccessKey?: string; sessionToken?: string }; idToken?: string; refreshToken?: string; expiresIn?: number };
 type TokenResponse = TokenOutput & { tokenOutput?: TokenOutput; error?: string; message?: string };
 
-/** The errors with which AWS says a sign-in is over and only the person can start another. */
-const SIGN_IN_ENDED = ['TOKEN_EXPIRED', 'USER_CREDENTIALS_CHANGED', 'INSUFFICIENT_PERMISSIONS', 'invalid_grant'];
-
 /**
  * Fresh credentials for a saved sign-in, without a browser. AWS issues a new
  * refresh token each time and names no identity, so the account stays the one
@@ -78,14 +75,19 @@ export async function renewAwsSession(session: AwsSignInSession): Promise<AwsSig
   if (!session.renewal) return 'refused';
   const { region, refreshToken, key } = session.renewal;
   const url = `https://${region}.signin.aws.amazon.com/v1/token`;
+  let signingKey: crypto.KeyObject;
+  // A key that cannot be read back can never renew anything.
+  try { signingKey = crypto.createPrivateKey({ key: key as crypto.JsonWebKey, format: 'jwk' }); } catch { return 'refused'; }
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', DPoP: dpopProof(crypto.createPrivateKey({ key: key as crypto.JsonWebKey, format: 'jwk' }), url) },
+    headers: { 'content-type': 'application/json', DPoP: dpopProof(signingKey, url) },
     body: JSON.stringify({ clientId: CLIENT_ID, grantType: 'refresh_token', refreshToken }),
     redirect: 'error', signal: AbortSignal.timeout(20_000),
   });
   const raw = (await response.json().catch(() => ({}))) as TokenResponse;
-  if (!response.ok && raw.error && SIGN_IN_ENDED.includes(raw.error)) return 'refused';
+  // AWS rejecting the request itself (ended session, changed password, a credential already used) will not change
+  // on a retry, so the person signs in again. Throttling and server errors are failed calls that change nothing.
+  if (response.status >= 400 && response.status < 500 && response.status !== 429) return 'refused';
   const body = raw.tokenOutput ?? raw;
   const token = body.accessToken;
   if (!response.ok || !token?.accessKeyId || !token.secretAccessKey || !token.sessionToken || !body.refreshToken) {
