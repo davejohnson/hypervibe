@@ -458,9 +458,11 @@ the chosen environment. The override lasts until leaving the project or
 restarting the app. Keep the last up/down result for other environments
 for notifications only. Each public request can wake a sleeping app.
 
-With more than one project, open on all of them: a verdict line, then one row
-per app with its cloud, sorted worst first. A focused app leads with its own icon and
-name, then its cloud and account, then status. Show a problem with the request to copy for
+List every project as a bar with its own icon and a one-line status; the
+selected one is open and can be folded. An open app shows one tab per
+environment, each with the mark of its cloud, because environments can run on
+different clouds; then the chosen environment's cloud and account, then status.
+The wordmark sits in the footer with the controls. Show a problem with the request to copy for
 the coding agent. Show deploys, merges and other services only when there is
 something to report or fix; the rest lives in **Details**.
 

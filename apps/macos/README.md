@@ -23,9 +23,10 @@ The current v0 slice contains:
   `hv_status`;
 - public endpoint health from `hv_health`, displayed independently from
   credentialed provider drift;
-- with several projects, a first screen listing every app, worst first, under
-  one verdict such as **1 app needs you**. Each row names its cloud. Click an
-  app to focus it. A problem shows **Copy fix request** for your coding agent.
+- every project as a bar with its own icon and a one-line status. The selected
+  one is open: a tab per environment with the mark of the cloud it runs on,
+  then that cloud and the account this Mac is signed in to, then status. A
+  problem shows **Copy fix request** for your coding agent.
 - a menu focused on the selected project's primary or only live environment.
   Use the environment name to check another one. With no primary, the menu
   opens on production, then the first environment by name. Returning to the

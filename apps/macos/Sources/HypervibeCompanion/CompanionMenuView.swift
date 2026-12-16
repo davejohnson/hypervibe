@@ -5,33 +5,31 @@ import SwiftUI
 struct CompanionMenuView: View {
     @ObservedObject var model: CompanionAppModel
     @Environment(\.openWindow) private var openWindow
-    /// With several apps the panel opens on all of them; one click focuses an app.
-    @State private var focused = false
-
-    private var showsFleet: Bool { model.projects.count > 1 && !focused }
+    /// Every app is a bar; the selected one stays open unless folded by hand.
+    @State private var folded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 10) {
-                brandBar
-                if let loadError = model.loadError {
-                    hero(loadError, color: CompanionColor.warning) { EmptyView() }
-                } else if model.projects.isEmpty {
+            if let loadError = model.loadError {
+                hero(loadError, color: CompanionColor.warning) { EmptyView() }.padding(12)
+            } else if model.projects.isEmpty {
+                VStack(spacing: 10) {
                     emptyState
                     macAccounts
-                } else if showsFleet {
-                    FleetView(rows: model.projects.map(fleetRow), addProject: showProjectSetup) { id in
-                        model.selectedProjectID = id
-                        focused = true
-                        Task { await model.refreshSelectedProjectIfStale() }
+                }
+                .padding(12)
+            } else {
+                ForEach(model.projects) { project in
+                    let open = project.id == model.selectedProject?.id && !folded
+                    bar(project, open: open)
+                    if open {
+                        VStack(alignment: .leading, spacing: 10) { overview(project) }
+                            .padding(12)
+                            .background(CompanionColor.signal.opacity(0.03))
                     }
-                } else if let project = model.selectedProject {
-                    identity(project)
-                    overview(project)
+                    Rectangle().fill(CompanionColor.hairline).frame(height: 1)
                 }
             }
-            .padding(12)
-            Rectangle().fill(CompanionColor.hairline).frame(height: 1)
             footer
         }
         .frame(width: 340)
@@ -51,48 +49,53 @@ struct CompanionMenuView: View {
         model.selectedProject.map { model.refreshingProjectIDs.contains($0.id) } == true
     }
 
-    private func fleetRow(_ project: CompanionProject) -> FleetRow {
+    /// One line on an app's default environment, for its bar.
+    private func summary(_ project: CompanionProject) -> (level: StatusLevel, text: String) {
         let status = model.status(for: project)
-        var summary = status.headline
-        if model.refreshErrors[project.id] == nil, let environment = model.environment(for: project.id) {
-            let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
-            // The row is already about one app's default environment.
-            summary = (state.issues.first?.title ?? state.label.lowercased())
-                .replacingOccurrences(of: " in \(environment.name)", with: "")
+        guard model.refreshErrors[project.id] == nil, let environment = model.environment(for: project.id) else {
+            return (status.level, status.headline)
         }
-        return FleetRow(
-            id: project.id, project: project, level: status.level, summary: summary,
-            provider: model.environment(for: project.id)?.resources.first { $0.kind == .service }?.desiredProvider
-        )
+        let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
+        var text = (state.issues.first?.title ?? state.label.lowercased())
+            .replacingOccurrences(of: " in \(environment.name)", with: "")
+        if state.level == .good, let check = environment.appCheck { text += " · \(check.latencyMs) ms" }
+        return (status.level, text)
     }
 
-    private var brandBar: some View {
-        HStack(spacing: 8) {
-            Wordmark()
-            Spacer(minLength: 0)
-            if !showsFleet, let project = model.selectedProject {
-                if let snapshot = model.snapshot(for: project.id), snapshot.environments.count > 1 {
-                    EnvironmentPicker(model: model, snapshot: snapshot)
-                }
-                Button {
-                    Task {
-                        await model.refreshSelectedProject()
-                        await model.refreshCloudAccounts(force: true)
-                    }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .rotationEffect(.degrees(isRefreshing ? 360 : 0))
-                        .animation(
-                            isRefreshing ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default,
-                            value: isRefreshing
-                        )
-                }
-                .buttonStyle(CompanionIconButtonStyle())
-                .accessibilityLabel("Refresh")
-                .help("Refresh")
-                .disabled(isRefreshing)
+    private func bar(_ project: CompanionProject, open: Bool) -> some View {
+        let summary = summary(project)
+        return Button {
+            if project.id == model.selectedProject?.id {
+                folded.toggle()
+            } else {
+                model.selectedProjectID = project.id
+                folded = false
             }
+        } label: {
+            HStack(spacing: 10) {
+                ProjectLogo(project: project, size: 30)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project.displayName)
+                        .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
+                        .lineLimit(1).truncationMode(.middle)
+                    Text(summary.text)
+                        .font(.terminal(11))
+                        .foregroundStyle(summary.level > .unknown ? summary.level.color : CompanionColor.muted)
+                        .lineLimit(open ? 1 : 2).multilineTextAlignment(.leading)
+                }
+                Spacer(minLength: 4)
+                Text(summary.level.symbol).font(.terminal(13, weight: .bold)).foregroundStyle(summary.level.tone)
+                Image(systemName: open ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 9, weight: .bold)).foregroundStyle(CompanionColor.muted)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .clickTargetCursor()
+        .accessibilityLabel("\(project.displayName): \(summary.text)")
+        .accessibilityValue(open ? "Expanded" : "Collapsed")
     }
 
     private func hosting(_ project: CompanionProject) -> (provider: String, needs: [ConnectionNeed])? {
@@ -104,53 +107,35 @@ struct CompanionMenuView: View {
         return (provider, needs.filter { ProviderLogo.displayName(for: $0.provider) == cloud })
     }
 
-    /// What this is, where it runs and as whom, before any status. The account
-    /// is this Mac's sign-in; a project access problem is spelled out beside it.
-    private func identity(_ project: CompanionProject) -> some View {
-        let hosting = hosting(project)
-        let cloud = hosting.map { ProviderLogo.displayName(for: $0.provider) }
-        let state = accessState(hosting?.needs ?? [])
-        let account: String? = cloud.flatMap { model.cloudAccounts?.account(for: $0) }.flatMap {
-            if case .signedIn(let user, _) = $0 { user } else { nil }
-        }
-        // Only a known problem is worth words here.
-        let status = ConnectionNeed.combinedStatus(hosting?.needs ?? [])
-        let verified = status == nil || status == .verified
-        return HStack(spacing: 8) {
-            if model.projects.count > 1 {
-                Button { focused = false } label: { Image(systemName: "chevron.left") }
-                    .buttonStyle(CompanionIconButtonStyle())
-                    .accessibilityLabel("All apps")
-                    .help("All apps")
+    /// Where the chosen environment runs and as whom. The account is this
+    /// Mac's sign-in; a project access problem is spelled out beside it.
+    @ViewBuilder
+    private func cloudLine(_ project: CompanionProject) -> some View {
+        if let hosting = hosting(project) {
+            let cloud = ProviderLogo.displayName(for: hosting.provider)
+            let state = accessState(hosting.needs)
+            let account: String? = model.cloudAccounts?.account(for: cloud).flatMap {
+                if case .signedIn(let user, _) = $0 { user } else { nil }
             }
+            // Only a known problem is worth words here.
+            let status = ConnectionNeed.combinedStatus(hosting.needs)
             Button {
-                showConnections(project, provider: hosting?.needs.first?.provider ?? hosting?.provider)
+                showConnections(project, provider: hosting.needs.first?.provider ?? hosting.provider)
             } label: {
-                HStack(spacing: 10) {
-                    ProjectLogo(project: project, size: 38)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(project.displayName)
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1).truncationMode(.middle)
-                        if let hosting, let cloud {
-                            HStack(spacing: 5) {
-                                ProviderLogo(provider: hosting.provider, size: 14)
-                                (Text(cloud)
-                                    + Text(verbatim: account.map { " · \($0)" } ?? "")
-                                    + Text(verified ? "" : " · \(state.title)").foregroundStyle(state.color))
-                                    .font(.terminal(11)).foregroundStyle(CompanionColor.muted)
-                                    .lineLimit(1).truncationMode(.tail)
-                            }
-                        }
-                    }
+                HStack(spacing: 6) {
+                    ProviderLogo(provider: hosting.provider, size: 16)
+                    (Text(cloud).foregroundStyle(CompanionColor.text)
+                        + Text(verbatim: account.map { " · \($0)" } ?? "")
+                        + Text(status == nil || status == .verified ? "" : " · \(state.title)").foregroundStyle(state.color))
+                        .font(.terminal(11)).foregroundStyle(CompanionColor.muted)
+                        .lineLimit(1).truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .clickTargetCursor()
-            .help(cloud.map { "Runs on \($0). Click to manage access." } ?? "Manage access")
-            Spacer(minLength: 0)
+            .help("Runs on \(cloud). Click to manage access.")
         }
     }
 
@@ -158,6 +143,10 @@ struct CompanionMenuView: View {
     private func overview(_ project: CompanionProject) -> some View {
         let snapshot = model.snapshot(for: project.id)
         let status = model.status(for: project)
+        if let snapshot, snapshot.environments.count > 1 {
+            EnvironmentTabs(model: model, snapshot: snapshot)
+        }
+        cloudLine(project)
         if let error = model.refreshErrors[project.id] {
             hero(isRefreshing ? "checking…" : status.headline, color: CompanionColor.warning, symbol: "!") {
                 if let previous = model.snapshots[project.id] {
@@ -169,6 +158,15 @@ struct CompanionMenuView: View {
             health(project, environment)
             activity(project)
             access(environment, project: project)
+            Button { showDetails(project) } label: {
+                HStack(spacing: 4) {
+                    Text("details").font(.terminal(11, weight: .medium))
+                    Image(systemName: "chevron.right").font(.caption2.weight(.bold))
+                }
+                .companionChip()
+            }
+            .buttonStyle(.plain)
+            .clickTargetCursor()
         } else if project.readiness == .uninitialized {
             hero(status.headline, color: CompanionColor.accent) {
                 if let detail = status.detail { Text(detail).fixedSize(horizontal: false, vertical: true) }
@@ -379,20 +377,34 @@ struct CompanionMenuView: View {
 
     private var footer: some View {
         HStack(spacing: 6) {
-            if !showsFleet, let project = model.selectedProject {
-                Button { showDetails(project) } label: {
-                    HStack(spacing: 4) {
-                        Text("details").font(.terminal(11, weight: .medium))
-                        Image(systemName: "chevron.right").font(.caption2.weight(.bold))
-                    }
-                    .companionChip()
-                }
-                .buttonStyle(.plain)
-                .clickTargetCursor()
-                .help("Open \(project.displayName) details")
-            }
+            Text("~/").font(.terminal(13, weight: .bold)).foregroundStyle(CompanionColor.signal)
+                .accessibilityHidden(true)
+            Wordmark()
             updateControl
             Spacer()
+            Button(action: showProjectSetup) { Image(systemName: "plus") }
+                .buttonStyle(CompanionIconButtonStyle())
+                .accessibilityLabel("Add project")
+                .help("Add project")
+            if model.selectedProject != nil {
+                Button {
+                    Task {
+                        await model.refreshSelectedProject()
+                        await model.refreshCloudAccounts(force: true)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .rotationEffect(.degrees(isRefreshing ? 360 : 0))
+                        .animation(
+                            isRefreshing ? .linear(duration: 0.9).repeatForever(autoreverses: false) : .default,
+                            value: isRefreshing
+                        )
+                }
+                .buttonStyle(CompanionIconButtonStyle())
+                .accessibilityLabel("Refresh")
+                .help("Refresh")
+                .disabled(isRefreshing)
+            }
             SettingsLink { Image(systemName: "gearshape") }
                 .buttonStyle(CompanionIconButtonStyle())
                 .accessibilityLabel("Settings")
@@ -521,86 +533,40 @@ struct EnvironmentPicker: View {
     }
 }
 
-struct FleetRow: Identifiable {
-    let id: UUID
-    let project: CompanionProject
-    var name: String { project.displayName }
-    let level: StatusLevel
-    let summary: String
-    let provider: String?
-}
-
-/// Every app at once, worst first, under one verdict.
-struct FleetView: View {
-    let rows: [FleetRow]
-    let addProject: () -> Void
-    let open: (UUID) -> Void
-
-    private var verdict: (text: String, color: Color) {
-        let needy = rows.filter { $0.level > .unknown }.count
-        let unchecked = rows.filter { $0.level == .unknown }.count
-        if needy > 0 {
-            let worst = rows.map(\.level).max() ?? .attention
-            return (needy == 1 ? "1 app needs you" : "\(needy) apps need you", worst.color)
-        }
-        if unchecked > 0 {
-            return ("\(rows.count - unchecked) live · \(unchecked) not checked", CompanionColor.idle)
-        }
-        return ("all \(rows.count) apps live", CompanionColor.success)
-    }
+/// One tab per environment, each with the mark of the cloud it runs on.
+struct EnvironmentTabs: View {
+    @ObservedObject var model: CompanionAppModel
+    let snapshot: ProjectSnapshot
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 9) {
-                Text((rows.map(\.level).max() ?? .unknown).symbol)
-                    .font(.terminal(16, weight: .bold)).foregroundStyle(verdict.color)
-                Text(verdict.text).font(.terminal(16, weight: .semibold)).foregroundStyle(verdict.color)
-                Spacer(minLength: 0)
-                Button(action: addProject) { Image(systemName: "plus") }
-                    .buttonStyle(CompanionIconButtonStyle())
-                    .accessibilityLabel("Add project")
-                    .help("Add project")
-            }
-            .padding(.leading, 2)
-            let sorted = rows.sorted { ($0.level, $1.name) > ($1.level, $0.name) }
-            VStack(spacing: 0) {
-                ForEach(sorted) { row in
-                    if row.id != sorted.first?.id {
-                        Rectangle().fill(CompanionColor.hairline).frame(height: 1)
-                    }
-                    Button { open(row.id) } label: {
-                        HStack(spacing: 9) {
-                            ProjectLogo(project: row.project, size: 30)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(row.name).fontWeight(.semibold).foregroundStyle(.white)
-                                    .lineLimit(1).truncationMode(.middle)
-                                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                                    if let provider = row.provider {
-                                        ProviderLogo(provider: provider, size: 13).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
-                                    }
-                                    Text(row.level > .unknown ? row.summary : [row.provider.map { ProviderLogo.displayName(for: $0) }, row.summary]
-                                        .compactMap { $0 }.joined(separator: " · "))
-                                        .font(.terminal(11))
-                                        .foregroundStyle(row.level > .unknown ? row.level.color : CompanionColor.muted)
-                                        .lineLimit(2)
-                                        .multilineTextAlignment(.leading)
-                                }
+        let current = model.environment(for: snapshot.projectID)
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 0) {
+                ForEach(snapshot.orderedEnvironments) { environment in
+                    let on = environment.id == current?.id
+                    Button {
+                        model.selectEnvironment(environment.releaseKey, for: snapshot.projectID)
+                    } label: {
+                        HStack(spacing: 5) {
+                            if let provider = environment.resources.first(where: { $0.kind == .service })?.desiredProvider {
+                                ProviderLogo(provider: provider, size: 13)
                             }
-                            Spacer(minLength: 4)
-                            Text(row.level.symbol).font(.terminal(13, weight: .bold)).foregroundStyle(row.level.tone)
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
+                            Text(environment.name).font(.terminal(11, weight: .medium))
                         }
-                        .padding(.vertical, 7)
-                        .frame(minHeight: 52)
+                        .foregroundStyle(on ? CompanionColor.signal : CompanionColor.muted)
+                        .padding(.horizontal, 9)
+                        .frame(height: 28)
+                        .overlay(alignment: .bottom) {
+                            Rectangle().fill(on ? CompanionColor.signal : .clear).frame(height: 2)
+                        }
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .clickTargetCursor()
-                    .accessibilityLabel("\(row.name): \(row.summary)")
+                    .accessibilityAddTraits(on ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 12)
-            .companionCardSurface()
         }
+        .background(alignment: .bottom) { Rectangle().fill(CompanionColor.hairline).frame(height: 1) }
     }
 }
