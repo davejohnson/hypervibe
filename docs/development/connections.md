@@ -208,7 +208,7 @@ identity before using it or presenting a setup review.
 
 A sign-in for a project's chosen account is saved once per cloud account in
 the local encrypted database (`cloud_sign_ins`), shared by every Hypervibe
-process on the computer, where the cloud can renew it: Azure today, with
+process on the computer, where the cloud can renew it: Azure and Google Cloud today, with
 [the rest tracked](https://github.com/davejohnson/hypervibe/issues/1348). Any
 other sign-in stays in memory. A saved record is `active` or `needs_person`;
 `hv_connections action="logout"` deletes it, and every process drops its
@@ -237,7 +237,9 @@ Google browser login uses the desktop registration when available. On a
 build without one, project sign-in can use an already installed Google Cloud
 CLI for [browser authentication](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login)
 in a fresh private [configuration directory](https://docs.cloud.google.com/sdk/docs/configurations).
-Delete the temporary credentials on completion or failure. Never change
+Delete the temporary credentials file on completion or failure. When the
+sign-in is for a project's chosen account, its renewal credential is kept
+only as the encrypted saved sign-in described above. Never change
 the user's Google defaults, use the CLI for cloud operations or return
 its output to the agent.
 
