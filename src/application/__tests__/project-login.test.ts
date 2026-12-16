@@ -14,7 +14,8 @@ import { createCommandRegistry } from '../commands.js';
 import { projectGoogleLogin, withProjectLogin } from '../project-login.js';
 import { readLocalCloudLogin } from '../cloud-login.js';
 import { awsSignIns, signInToAws } from '../aws-sign-in.js';
-import { azureSignIns } from '../azure-sign-in.js';
+import { azureSignIns, signInToAzure } from '../azure-sign-in.js';
+import { commandSuccess } from '../results.js';
 
 let directory: string;
 beforeEach(() => {
@@ -81,6 +82,38 @@ it('keeps two personal Google logins across commands, renews only the expired on
   expect(browser).toHaveBeenCalledTimes(4);
   expect(browser.mock.calls[3]![0].loginHint).toBe('alice');
   expect(ambient).not.toHaveBeenCalled();
+});
+
+// A status check runs unattended, from the companion apps and from agents.
+// Every route to a sign-in page must stop there and say how to sign in.
+it('never opens a sign-in page from a read-only command on any cloud', async () => {
+  const { ctx, shop, blog, login, token, browser, answer } = fixture();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('no local login'));
+  answer('alice');
+  expect((await login(shop.name)).ok).toBe(true);
+  // The session is gone, as it is in every newly started server.
+  vi.advanceTimersByTime(61 * 60_000);
+  const commands = createCommandRegistry(ctx);
+  const opened = vi.fn();
+  vi.spyOn(commands.get('hv_status')!, 'execute').mockImplementation(async input => commandSuccess({
+    google: await getDefaultAdminAccessToken().catch((error: Error) => error.message),
+    aws: await signInToAws({ region: 'us-east-1', context: { project: String(input.project) }, openBrowser: opened, waitMs: 0 }),
+    azure: await signInToAzure({ context: { project: String(input.project) }, openBrowser: opened, waitMs: 0 }),
+  }));
+  // shop remembers a personal Google account; blog has no login of any kind.
+  for (const project of [shop.name, blog.name]) {
+    expect(await commands.execute('hv_status', { project })).toMatchObject({ ok: true, data: {
+      google: expect.stringMatching(/action="login" provider="cloudrun"/),
+      aws: { status: 'failed', message: expect.stringMatching(/action="login" provider="aws"/) },
+      azure: { status: 'failed', message: expect.stringMatching(/action="login" provider="azure"/) },
+    } });
+  }
+  expect(browser).toHaveBeenCalledTimes(1);
+  expect(opened).not.toHaveBeenCalled();
+  // A command the person asked to change things may still sign them in.
+  answer('alice', 'renewed');
+  expect(await token(shop.name)).toBe('token-alice-renewed');
 });
 
 it('never accepts confirmation or credentials on login, and keeps the previous choice after a cancelled switch', async () => {

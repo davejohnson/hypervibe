@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { UserRefreshClient } from 'google-auth-library';
 import { z } from 'zod';
-import { requireSameOperator, type OperatorLogin } from '../../../lib/operator-login.js';
+import { requireSameOperator, signInNeeded, type OperatorLogin } from '../../../lib/operator-login.js';
 import { configuredGoogleOAuthClient, signInWithGoogle } from './google-browser-signin.js';
 
 type Session = { token: string; email: string; expiresAt: number };
@@ -49,6 +49,8 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number) => Pro
 
 async function browserLogin(options: { previous?: OperatorLogin; project?: string; remember?: (identity: string) => OperatorLogin; email?: string }): Promise<Session> {
   const { previous, remember, email } = options;
+  const blocked = signInNeeded('cloudrun');
+  if (blocked) throw new Error(blocked);
   let accepted: Session | undefined;
   const accept = async (token: string, expiresIn?: number, active?: () => boolean) => {
     const response = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {

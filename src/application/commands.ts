@@ -1,4 +1,5 @@
 import { withProjectLogin } from './project-login.js';
+import { readOnlyScope } from '../lib/operator-login.js';
 import { withEnvironmentNames } from './named-command.js';
 import { checkoutPreview } from '../lib/workspace-context.js';
 import { withProductionCheckout } from './production-checkout.js';
@@ -218,7 +219,8 @@ export class CommandRegistry implements CommandRegistrar {
         const envelope = compact ? compactOperation(reviewed, args.project) : reviewed;
         return this.readCloudLogin ? withCloudLogin(envelope, this.readCloudLogin) : envelope;
       };
-      return await (this.context ? withProjectLogin(this.context, args, run) : run());
+      const scoped = () => this.context ? withProjectLogin(this.context, args, run) : run();
+      return await (definition.access === 'read' ? readOnlyScope.run(true, scoped) : scoped());
     } catch (error) {
       return commandErrorFromUnknown(error);
     }

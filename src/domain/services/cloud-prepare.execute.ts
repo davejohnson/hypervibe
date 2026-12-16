@@ -1,4 +1,4 @@
-import { operatorLogin } from '../../lib/operator-login.js';
+import { operatorLogin, signInNeeded } from '../../lib/operator-login.js';
 import type { GoogleProjectOperator } from '../spec/project-engine-state.js';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -714,6 +714,8 @@ export async function getDefaultAdminAccessToken(): Promise<string> {
       }
       throw new Error('Google sign-in is not available: no local Google login was found and this Hypervibe build has no Google sign-in client configured.');
     }
+    const blocked = signInNeeded('cloudrun');
+    if (blocked) throw new Error(blocked);
     return signInWithGoogle({ client: oauthClient });
   }
 }
