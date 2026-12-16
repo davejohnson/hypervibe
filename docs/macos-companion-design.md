@@ -459,8 +459,8 @@ restarting the app. Keep the last up/down result for other environments
 for notifications only. Each public request can wake a sleeping app.
 
 With more than one project, open on all of them: a verdict line, then one row
-per app with its cloud, sorted worst first. A focused app leads with its name,
-cloud and account, then status. Show a problem with the request to copy for
+per app with its cloud, sorted worst first. A focused app leads with its own icon and
+name, then its cloud and account, then status. Show a problem with the request to copy for
 the coding agent. Show deploys, merges and other services only when there is
 something to report or fix; the rest lives in **Details**.
 
@@ -493,10 +493,14 @@ action-authority, CI-definition and exact-SHA checks remain authoritative.
 Keep destructive, data-bearing, blocked and confirmation/input-required content
 visible. Show environment-variable key names only; `billable` means possible
 charges, not a price estimate. Receipt counts describe completed work. Color
-cannot be the only signal. Every surface is dark whatever the system
-appearance: a near-black canvas, a corner glow in the colour of the project's
-state and translucent cards. Pair status lights with a label or a distinct
-shape. Controls that an icon explains carry no text.
+cannot be the only signal. Every surface follows the Hypervibe site
+(Hypercloud's `assets/styles/app.css`) whatever the system appearance: ink
+canvas with the faint green grid, framed square-cornered panels, the green
+signal colour, the mono wordmark, and the terminal face for machine values
+such as status words, addresses, timings and environments. Status carries the
+site's badge symbols (✓ ○ ! ✕). The project's own icon, read from its folder,
+leads; the cloud is a small mark beside its name. Controls that an icon
+explains carry no text.
 The app does not reproduce apply precondition logic.
 
 ## Failure model

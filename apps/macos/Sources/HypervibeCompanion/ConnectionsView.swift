@@ -464,7 +464,7 @@ private struct AddConnectionView: View {
                                         Spacer()
                                     }
                                     .padding(10)
-                                    .companionCardSurface(cornerRadius: 9)
+                                    .companionCardSurface()
                                 }
                                 .buttonStyle(.plain)
                                 .clickTargetCursor()

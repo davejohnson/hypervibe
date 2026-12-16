@@ -36,7 +36,7 @@ struct CompanionMenuView: View {
         }
         .frame(width: 340)
         .fixedSize(horizontal: false, vertical: true)
-        .companionBackdrop(glow: glow)
+        .companionBackdrop()
         .task {
             await model.loadIfNeeded()
             await model.refreshCloudAccounts()
@@ -51,44 +51,29 @@ struct CompanionMenuView: View {
         model.selectedProject.map { model.refreshingProjectIDs.contains($0.id) } == true
     }
 
-    /// The whole panel takes on the colour of the project's state.
-    private var glow: Color {
-        let level = showsFleet
-            ? model.projects.map { model.status(for: $0).level }.max()
-            : model.selectedProject.map { model.status(for: $0).level }
-        guard let level, level != .unknown else { return CompanionColor.accent }
-        return level.color
-    }
-
     private func fleetRow(_ project: CompanionProject) -> FleetRow {
         let status = model.status(for: project)
         var summary = status.headline
         if model.refreshErrors[project.id] == nil, let environment = model.environment(for: project.id) {
             let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
             // The row is already about one app's default environment.
-            summary = (state.issues.first?.title ?? state.label)
+            summary = (state.issues.first?.title ?? state.label.lowercased())
                 .replacingOccurrences(of: " in \(environment.name)", with: "")
-            if state.level == .good, let check = environment.appCheck { summary += " · \(check.latencyMs) ms" }
         }
         return FleetRow(
-            id: project.id, name: project.displayName, level: status.level, summary: summary,
+            id: project.id, project: project, level: status.level, summary: summary,
             provider: model.environment(for: project.id)?.resources.first { $0.kind == .service }?.desiredProvider
         )
     }
 
     private var brandBar: some View {
         HStack(spacing: 8) {
-            RocketIcon(alert: false)
-                .foregroundStyle(.white)
-                .padding(5)
-                .frame(width: 24, height: 24)
-                .background(CompanionColor.brand, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .accessibilityHidden(true)
-            Text("hypervibe")
-                .font(.system(size: 16, weight: .heavy, design: .rounded))
-                .foregroundStyle(CompanionColor.brand)
+            Wordmark()
             Spacer(minLength: 0)
-            if !showsFleet, model.selectedProject != nil {
+            if !showsFleet, let project = model.selectedProject {
+                if let snapshot = model.snapshot(for: project.id), snapshot.environments.count > 1 {
+                    EnvironmentPicker(model: model, snapshot: snapshot)
+                }
                 Button {
                     Task {
                         await model.refreshSelectedProject()
@@ -128,7 +113,9 @@ struct CompanionMenuView: View {
         let account: String? = cloud.flatMap { model.cloudAccounts?.account(for: $0) }.flatMap {
             if case .signedIn(let user, _) = $0 { user } else { nil }
         }
-        let verified = ConnectionNeed.combinedStatus(hosting?.needs ?? []) == .verified
+        // Only a known problem is worth words here.
+        let status = ConnectionNeed.combinedStatus(hosting?.needs ?? [])
+        let verified = status == nil || status == .verified
         return HStack(spacing: 8) {
             if model.projects.count > 1 {
                 Button { focused = false } label: { Image(systemName: "chevron.left") }
@@ -140,17 +127,21 @@ struct CompanionMenuView: View {
                 showConnections(project, provider: hosting?.needs.first?.provider ?? hosting?.provider)
             } label: {
                 HStack(spacing: 10) {
-                    if let hosting { ProviderLogo(provider: hosting.provider, size: 36) }
-                    VStack(alignment: .leading, spacing: 1) {
+                    ProjectLogo(project: project, size: 38)
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(project.displayName)
-                            .font(.system(size: 15, weight: .bold, design: .rounded))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(.white)
                             .lineLimit(1).truncationMode(.middle)
-                        if let cloud {
-                            (Text(cloud).foregroundStyle(.primary)
-                                + Text(verbatim: account.map { " · \($0)" } ?? "")
-                                + Text(verified ? "" : " · \(state.title)").foregroundStyle(state.color))
-                                .font(.callout).foregroundStyle(.secondary)
-                                .lineLimit(1).truncationMode(.middle)
+                        if let hosting, let cloud {
+                            HStack(spacing: 5) {
+                                ProviderLogo(provider: hosting.provider, size: 14)
+                                (Text(cloud)
+                                    + Text(verbatim: account.map { " · \($0)" } ?? "")
+                                    + Text(verified ? "" : " · \(state.title)").foregroundStyle(state.color))
+                                    .font(.terminal(11)).foregroundStyle(CompanionColor.muted)
+                                    .lineLimit(1).truncationMode(.tail)
+                            }
                         }
                     }
                 }
@@ -160,9 +151,6 @@ struct CompanionMenuView: View {
             .clickTargetCursor()
             .help(cloud.map { "Runs on \($0). Click to manage access." } ?? "Manage access")
             Spacer(minLength: 0)
-            if let snapshot = model.snapshot(for: project.id), snapshot.environments.count > 1 {
-                EnvironmentPicker(model: model, snapshot: snapshot)
-            }
         }
     }
 
@@ -171,7 +159,7 @@ struct CompanionMenuView: View {
         let snapshot = model.snapshot(for: project.id)
         let status = model.status(for: project)
         if let error = model.refreshErrors[project.id] {
-            hero(isRefreshing ? "Checking…" : status.headline, color: CompanionColor.warning) {
+            hero(isRefreshing ? "checking…" : status.headline, color: CompanionColor.warning, symbol: "!") {
                 if let previous = model.snapshots[project.id] {
                     Text("Last good check \(previous.generatedAt, style: .relative) ago")
                 }
@@ -195,34 +183,26 @@ struct CompanionMenuView: View {
     }
 
     private func hero<Detail: View>(
-        _ title: String, color: Color, value: String? = nil, @ViewBuilder detail: () -> Detail
+        _ title: String, color: Color, symbol: String = "○", value: String? = nil, @ViewBuilder detail: () -> Detail
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 9) {
-                StatusLight(color: color, size: 10)
+            Text("Status").eyebrow()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(symbol).font(.terminal(17, weight: .bold)).foregroundStyle(color)
                 Text(title)
-                    .font(.system(size: 19, weight: .bold, design: .rounded))
+                    .font(.terminal(17, weight: .semibold))
+                    .foregroundStyle(color)
                     .lineLimit(2)
                 Spacer(minLength: 0)
                 if let value {
-                    Text(value)
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                    Text(value).font(.terminal(12)).foregroundStyle(CompanionColor.muted)
                 }
             }
-            detail().font(.callout).foregroundStyle(.secondary)
+            detail().font(.terminal(11)).foregroundStyle(CompanionColor.muted)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(colors: [color.opacity(0.18), color.opacity(0.04)],
-                           startPoint: .topLeading, endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(color.opacity(0.30), lineWidth: 1)
-        }
+        .companionCardSurface(border: color.opacity(0.45))
     }
 
     private func health(_ project: CompanionProject, _ environment: EnvironmentSnapshot) -> some View {
@@ -230,20 +210,21 @@ struct CompanionMenuView: View {
         let waiting = isRefreshing && (environment.observation?.health == .stale ||
             (environment.observation == nil && environment.publicEndpointHealth == nil))
         return hero(
-            waiting ? "Checking…" : state.label,
-            color: waiting || state.level == .unknown ? CompanionColor.idle : state.level.color,
+            waiting ? "checking…" : state.label.lowercased(),
+            color: waiting ? CompanionColor.muted : state.level.tone,
+            symbol: waiting ? "○" : state.level.symbol,
             value: environment.appCheck.map { "\($0.latencyMs) ms" }
         ) {
             if !waiting, let issue = state.issues.first {
                 // A failed check has nothing to add to the headline.
                 if !issue.id.hasSuffix("|check-failed") {
-                    Text(issue.title).foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                    Text(issue.title).font(.callout).foregroundStyle(CompanionColor.text)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let prompt = issue.chatPrompt {
                     HStack(spacing: 8) {
                         CopyPromptButton(prompt: prompt, title: "Copy fix request")
-                            .buttonStyle(.borderedProminent)
-                            .tint(state.level.color.opacity(0.85))
+                            .buttonStyle(CompanionActionButtonStyle(tone: state.level.tone))
                         if state.issues.count > 1 {
                             Text("+\(state.issues.count - 1) more in Details")
                         }
@@ -276,35 +257,32 @@ struct CompanionMenuView: View {
         return Group {
             if deploy != nil || merge != nil {
                 VStack(spacing: 0) {
-                    if let deploy { eventRow("Deploy", icon: "shippingbox.fill", event: deploy) }
+                    if let deploy { eventRow("Deploy", event: deploy) }
                     if deploy != nil, merge != nil {
                         Rectangle().fill(CompanionColor.hairline).frame(height: 1)
                     }
-                    if let merge { eventRow("Merge", icon: "arrow.triangle.merge", event: merge) }
+                    if let merge { eventRow("Merge", event: merge) }
                 }
                 .padding(.horizontal, 12)
-                .companionCardSurface(cornerRadius: 12)
+                .companionCardSurface()
             }
         }
     }
 
-    private func eventRow(_ label: String, icon: String, event: ProjectActivity.Event) -> some View {
+    private func eventRow(_ label: String, event: ProjectActivity.Event) -> some View {
         let row = HStack(spacing: 9) {
-            Image(systemName: icon)
-                .font(.system(size: 12))
-                .foregroundStyle(event.status?.color ?? Color.secondary)
-                .frame(width: 16)
-            Text(label).fontWeight(.medium).layoutPriority(1)
+            Text(label).eyebrow().frame(width: 50, alignment: .leading).layoutPriority(1)
             Spacer(minLength: 0)
             Group {
                 if let run = event.status {
-                    Text("\(run.rawValue.capitalized) · \(event.date, style: .relative) ago")
+                    Text("\(run.rawValue) · \(event.date, style: .relative) ago")
+                        .foregroundStyle(event.status?.color ?? CompanionColor.muted)
                 } else {
                     Text(event.title.replacingOccurrences(of: " merged", with: ""))
                 }
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
+            .font(.terminal(11))
+            .foregroundStyle(CompanionColor.muted)
             if event.url != nil {
                 Image(systemName: "arrow.up.right").font(.caption).foregroundStyle(.tertiary)
             }
@@ -351,7 +329,7 @@ struct CompanionMenuView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .companionCardSurface(cornerRadius: 12)
+            .companionCardSurface()
         } else if cloud == nil {
             macAccounts
         }
@@ -386,7 +364,7 @@ struct CompanionMenuView: View {
                     }
                 }
                 .padding(.horizontal, 12)
-                .companionCardSurface(cornerRadius: 12)
+                .companionCardSurface()
             }
         }
     }
@@ -404,7 +382,7 @@ struct CompanionMenuView: View {
             if !showsFleet, let project = model.selectedProject {
                 Button { showDetails(project) } label: {
                     HStack(spacing: 4) {
-                        Text("Details").fontWeight(.medium)
+                        Text("details").font(.terminal(11, weight: .medium))
                         Image(systemName: "chevron.right").font(.caption2.weight(.bold))
                     }
                     .companionChip()
@@ -441,7 +419,7 @@ struct CompanionMenuView: View {
             SettingsLink {
                 HStack(spacing: 4) {
                     Image(systemName: "arrow.down").font(.caption2.weight(.bold))
-                    Text(release.version).fontWeight(.medium)
+                    Text(release.version).font(.terminal(11, weight: .medium))
                 }
                 .foregroundStyle(CompanionColor.accent)
                 .companionChip()
@@ -480,9 +458,9 @@ struct CompanionMenuView: View {
 
     private var emptyState: some View {
         VStack(spacing: 10) {
-            Text("No projects yet").font(.system(size: 17, weight: .bold, design: .rounded))
-            Button("Add Project…") { showProjectSetup() }
-                .buttonStyle(.borderedProminent)
+            Text("no projects yet").font(.terminal(15, weight: .semibold))
+            Button("Add project…") { showProjectSetup() }
+                .buttonStyle(CompanionActionButtonStyle())
                 .clickTargetCursor()
         }
         .frame(maxWidth: .infinity)
@@ -528,13 +506,13 @@ struct EnvironmentPicker: View {
             }
         } label: {
             HStack(spacing: 4) {
-                Text(title).lineLimit(1).truncationMode(.middle)
+                Text(title).font(.terminal(11, weight: .medium)).lineLimit(1).truncationMode(.middle)
                 Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
             }
         }
         .menuStyle(.button)
         .buttonStyle(.plain)
-        .foregroundStyle(current?.isProductionTarget == true ? CompanionColor.accent : Color.secondary)
+        .foregroundStyle(current?.isProductionTarget == true ? CompanionColor.signal : CompanionColor.muted)
         .fixedSize()
         .companionChip()
         .accessibilityLabel("Environment: \(title)")
@@ -545,7 +523,8 @@ struct EnvironmentPicker: View {
 
 struct FleetRow: Identifiable {
     let id: UUID
-    let name: String
+    let project: CompanionProject
+    var name: String { project.displayName }
     let level: StatusLevel
     let summary: String
     let provider: String?
@@ -567,14 +546,15 @@ struct FleetView: View {
         if unchecked > 0 {
             return ("\(rows.count - unchecked) live · \(unchecked) not checked", CompanionColor.idle)
         }
-        return ("All \(rows.count) apps live", CompanionColor.success)
+        return ("all \(rows.count) apps live", CompanionColor.success)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 9) {
-                StatusLight(color: verdict.color, size: 10)
-                Text(verdict.text).font(.system(size: 19, weight: .bold, design: .rounded))
+                Text((rows.map(\.level).max() ?? .unknown).symbol)
+                    .font(.terminal(16, weight: .bold)).foregroundStyle(verdict.color)
+                Text(verdict.text).font(.terminal(16, weight: .semibold)).foregroundStyle(verdict.color)
                 Spacer(minLength: 0)
                 Button(action: addProject) { Image(systemName: "plus") }
                     .buttonStyle(CompanionIconButtonStyle())
@@ -590,18 +570,24 @@ struct FleetView: View {
                     }
                     Button { open(row.id) } label: {
                         HStack(spacing: 9) {
-                            if let provider = row.provider { ProviderLogo(provider: provider, size: 28) }
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(row.name).fontWeight(.semibold).lineLimit(1).truncationMode(.middle)
-                                Text(row.level > .unknown ? row.summary : [row.provider.map { ProviderLogo.displayName(for: $0) }, row.summary]
-                                    .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.callout)
-                                    .foregroundStyle(row.level > .unknown ? row.level.color : Color.secondary)
-                                    .lineLimit(2)
-                                    .multilineTextAlignment(.leading)
+                            ProjectLogo(project: row.project, size: 30)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(row.name).fontWeight(.semibold).foregroundStyle(.white)
+                                    .lineLimit(1).truncationMode(.middle)
+                                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                                    if let provider = row.provider {
+                                        ProviderLogo(provider: provider, size: 13).alignmentGuide(.firstTextBaseline) { $0[.bottom] - 2 }
+                                    }
+                                    Text(row.level > .unknown ? row.summary : [row.provider.map { ProviderLogo.displayName(for: $0) }, row.summary]
+                                        .compactMap { $0 }.joined(separator: " · "))
+                                        .font(.terminal(11))
+                                        .foregroundStyle(row.level > .unknown ? row.level.color : CompanionColor.muted)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
                             }
                             Spacer(minLength: 4)
-                            StatusLight(color: row.level == .unknown ? CompanionColor.idle : row.level.color, size: 8)
+                            Text(row.level.symbol).font(.terminal(13, weight: .bold)).foregroundStyle(row.level.tone)
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                         }
                         .padding(.vertical, 7)
@@ -614,7 +600,7 @@ struct FleetView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .companionCardSurface(cornerRadius: 12)
+            .companionCardSurface()
         }
     }
 }

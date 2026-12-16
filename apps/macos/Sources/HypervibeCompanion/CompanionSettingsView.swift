@@ -345,7 +345,7 @@ struct CompanionSettingsView: View {
                     )
                 }
                 .padding(10)
-                .companionCardSurface(cornerRadius: 9)
+                .companionCardSurface()
             }
 
             Text("Restart your coding agent after connecting or updating its guidance.")

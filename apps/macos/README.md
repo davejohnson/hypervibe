@@ -36,7 +36,7 @@ The current v0 slice contains:
   deployment options and chat prompts. The window stays with that project.
 - failed refreshes show a warning and the time of the last good check if known.
   Hover over the warning for a summary and use the refresh button to retry.
-  **Details** opens troubleshooting guidance.
+  **details** opens troubleshooting guidance.
 - a plain "update Hypervibe" message when the app's bundled server is older
   than the Hypervibe data on the Mac, instead of an exit code;
 - every waiting change listed by name with Hypervibe's reason for it, grouped
@@ -50,7 +50,7 @@ The current v0 slice contains:
   requests and GitHub release runs from `hv_ci_status include=["activity"]`.
   Open the linked pull request or run on GitHub. A successful release run
   alone does not establish which version is live.
-- beside the project name, the hosting cloud's logo, its name and the account this Mac is signed in to (AWS user
+- the project's own icon (found in its folder, else its initial) and name, and under them the hosting cloud's mark, its name and the account this Mac is signed in to (AWS user
   or role, Azure user or application, Google Cloud user or service account),
   with any project access problem spelled out. Other services appear only
   when one needs access. Before a project is added, the

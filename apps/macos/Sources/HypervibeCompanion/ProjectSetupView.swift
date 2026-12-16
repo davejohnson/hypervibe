@@ -169,7 +169,7 @@ struct ProjectSetupView: View {
                 }
             }
             .padding(12)
-            .companionCardSurface(cornerRadius: 9)
+            .companionCardSurface()
 
             Text(setupHelp)
                 .font(.caption)
@@ -244,7 +244,7 @@ struct ProjectSetupView: View {
                     .textSelection(.enabled)
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .companionCardSurface(cornerRadius: 9)
+                    .companionCardSurface()
             }
 
             HStack {

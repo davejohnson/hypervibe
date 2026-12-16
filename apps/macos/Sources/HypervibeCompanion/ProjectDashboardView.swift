@@ -49,7 +49,7 @@ struct ProjectDashboardView: View {
             .disabled(model.refreshingProjectIDs.contains(project.id))
         }
         .background(WindowFocusBridge())
-        .companionBackdrop(glow: status.level == .unknown ? CompanionColor.accent : status.level.color)
+        .companionBackdrop()
     }
 
     @ViewBuilder
@@ -92,7 +92,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     // MARK: Is it OK, and what needs me
@@ -165,7 +165,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     /// Limits on what was checked. Shown only when they apply, so the headline
@@ -277,7 +277,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func issueRow(_ issue: StatusIssue, showsTitle: Bool) -> some View {
@@ -359,7 +359,7 @@ struct ProjectDashboardView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func resourceRow(
@@ -454,7 +454,7 @@ struct ProjectDashboardView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func moreCard(snapshot: ProjectSnapshot) -> some View {
@@ -488,7 +488,7 @@ struct ProjectDashboardView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .companionCardSurface(cornerRadius: 12)
+        .companionCardSurface()
     }
 
     private func recentRunsSection(
