@@ -49,22 +49,21 @@ struct CompanionMenuView: View {
         model.selectedProject.map { model.refreshingProjectIDs.contains($0.id) } == true
     }
 
-    /// One line on an app's chosen environment, for its bar. An open app states
-    /// its problem in full below, so its bar keeps to the short word.
-    private func summary(_ project: CompanionProject, open: Bool) -> (level: StatusLevel, text: String) {
+    /// One line on an app's chosen environment, for its folded bar.
+    private func summary(_ project: CompanionProject) -> (level: StatusLevel, text: String) {
         let status = model.status(for: project)
         guard model.refreshErrors[project.id] == nil, let environment = model.environment(for: project.id) else {
             return (status.level, status.headline)
         }
         let state = EnvironmentStatus.evaluate(environment, projectName: project.displayName)
-        var text = ((open ? nil : state.issues.first?.title) ?? state.label.lowercased())
+        var text = (state.issues.first?.title ?? state.label.lowercased())
             .replacingOccurrences(of: " in \(environment.name)", with: "")
         if state.level == .good, let check = environment.appCheck { text += " · \(check.latencyMs) ms" }
         return (status.level, text)
     }
 
     private func bar(_ project: CompanionProject, open: Bool) -> some View {
-        let summary = summary(project, open: open)
+        let summary = summary(project)
         return HStack(spacing: 6) { Button {
             if project.id == model.selectedProject?.id {
                 folded.toggle()
@@ -79,10 +78,13 @@ struct CompanionMenuView: View {
                     Text(project.displayName)
                         .font(.system(size: 14, weight: .semibold)).foregroundStyle(.white)
                         .lineLimit(1).truncationMode(.middle)
-                    Text(summary.text)
-                        .font(.terminal(11))
-                        .foregroundStyle(summary.level > .unknown ? summary.level.color : CompanionColor.muted)
-                        .lineLimit(open ? 1 : 2).multilineTextAlignment(.leading)
+                    // An open app says all of this below; its bar keeps the symbol only.
+                    if !open {
+                        Text(summary.text)
+                            .font(.terminal(11))
+                            .foregroundStyle(summary.level > .unknown ? summary.level.color : CompanionColor.muted)
+                            .lineLimit(2).multilineTextAlignment(.leading)
+                    }
                 }
                 Spacer(minLength: 4)
                 Text(summary.level.symbol).font(.terminal(13, weight: .bold)).foregroundStyle(summary.level.tone)
