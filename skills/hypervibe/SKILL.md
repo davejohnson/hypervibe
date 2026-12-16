@@ -627,6 +627,8 @@ describe that gap rather than claiming a proven live path.
   Use `aws` or `azure` for those clouds. Each project remembers its choice
   on this computer. Let the person sign in. Never ask for a password or
   change the machine's default account. After a switch get a fresh preview.
+  Read-only commands such as `hv_status` and `hv_health` never open a
+  sign-in page; they say a sign-in is needed, and this command provides it.
   [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and

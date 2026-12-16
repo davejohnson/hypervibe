@@ -1,4 +1,4 @@
-import { operatorLogin, requireSameOperator, type OperatorLogin } from '../lib/operator-login.js';
+import { operatorLogin, requireSameOperator, signInNeeded, type OperatorLogin } from '../lib/operator-login.js';
 import crypto from 'crypto';
 import { contextRows, type ConnectContext } from './local-connect-page.js';
 import { escapeHtml, openInBrowser, renderTaskPage } from './local-paste-page.js';
@@ -79,7 +79,7 @@ export interface BrowserSignInCloud<TSession extends { expiresAt: string }> {
   /** Who runs the sign-in page: "AWS", "Microsoft". */
   identityProvider: string;
   /** Prefix for diagnostics on stderr: "aws", "azure". */
-  logName: string;
+  logName: 'aws' | 'azure';
   /** A session this close to expiry is not reused. */
   reuseMarginMs: number;
   newState: () => string;
@@ -126,6 +126,8 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
 }): Promise<BrowserSignInResult<TSession>> {
   type Result = BrowserSignInResult<TSession>;
   if (held.current && Date.parse(held.current.expiresAt) - Date.now() > cloud.reuseMarginMs) return { status: 'signed_in', session: held.current };
+  const blocked = signInNeeded(cloud.logName);
+  if (blocked) return { status: 'failed', message: blocked };
   // Publish the pending attempt before the listener binds so concurrent retries share it.
   const attempt = held.pending ??= openPage();
   async function openPage(): Promise<{ url: string; result: Promise<Result> } | { status: 'failed'; message: string }> {
