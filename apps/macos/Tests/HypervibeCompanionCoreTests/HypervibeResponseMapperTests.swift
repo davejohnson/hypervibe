@@ -131,7 +131,7 @@ struct HypervibeResponseMapperTests {
 
         let health = try HypervibeResponseMapper.decodePublicEndpointHealth(
             data,
-            fallbackService: "fallback",
+            fallbackService: "web",
             checkedAt: checkedAt
         )
 
