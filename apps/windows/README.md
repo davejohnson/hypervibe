@@ -4,6 +4,8 @@ This unsigned x64 preview checks one project from the Windows notification area.
 
 ## Try it
 
+Each GitHub release carries `Hypervibe-<version>-windows-x64-preview.zip` with a SHA-256 checksum beside it. It is unsigned, so Windows SmartScreen asks before the first run.
+
 1. On a Windows x64 machine with Git available, extract the entire ZIP to your own folder. Keep the files together.
 2. Open **Hypervibe.exe**. Choose the root of a trusted Git checkout containing `.hypervibe/spec.json`. On first use the folder picker appears before the tray icon.
 3. Click the rocket in the notification area, including the hidden icons menu if necessary. **Project** changes folders. **Environment** temporarily changes the environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment.
