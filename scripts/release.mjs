@@ -17,11 +17,11 @@ function usage() {
 
 Build, validate, commit, tag, and publish a Hypervibe release from main.
 Every mode publishes the npm package and verified backup helper image.
-The default mode also publishes Apple Silicon and Intel DMGs.
+The default mode also publishes Apple Silicon and Intel DMGs and the unsigned Windows preview ZIP.
 
 Options:
   --dry-run   Validate git state and print the release plan without changing files
-  --npm-only  Publish npm and the backup helper without macOS installers or a GitHub release
+  --npm-only  Publish npm and the backup helper without installers or a GitHub release
   --no-wait   Push the release without waiting for the GitHub publish workflow
   --help      Show this help
 

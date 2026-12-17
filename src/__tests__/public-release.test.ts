@@ -13,7 +13,7 @@ function releaseJobs() {
 describe('public release configuration', () => {
   it('configures the same optional desktop client before validating and building both distributions', () => {
     const jobs = releaseJobs();
-    for (const [job, build] of [['validate-package', 'npm run release:check'], ['publish-package', 'npm publish --access public --provenance'], ['build-macos', './scripts/build-macos-installer.sh']]) {
+    for (const [job, build] of [['validate-package', 'npm run release:check'], ['publish-package', 'npm publish --access public --provenance'], ['build-macos', './scripts/build-macos-installer.sh'], ['build-windows', 'node apps/windows/build.mjs']]) {
       const steps = jobs[job].steps as { run?: string; env?: Record<string, string> }[];
       const index = steps.findIndex(step => step.run === 'node scripts/configure-google-desktop-client.mjs');
       expect(index).toBeGreaterThanOrEqual(0);
@@ -153,12 +153,11 @@ describe('public release configuration', () => {
       "if: ${{ needs['release-mode'].outputs.npm_only != 'true' }}"
     );
     expect(workflow).toContain("needs['release-mode'].outputs.npm_only != 'true'");
-    expect(workflow).toContain(
-      "needs['build-macos'].result == 'skipped' && needs['release-mode'].outputs.npm_only == 'true'"
-    );
+    expect(workflow).toContain("needs['build-macos'].result == 'skipped' && needs['build-windows'].result == 'skipped' &&");
+    expect(workflow).toContain("needs['release-mode'].outputs.npm_only == 'true'");
   });
 
-  it.each([false, true])('requires validation and matching macOS build mode before npm publication; npm-only=%s', npmOnly => {
+  it.each([false, true])('requires validation and every installer in the matching build mode before npm publication; npm-only=%s', npmOnly => {
     const job = releaseJobs()['publish-package'];
     // Execute this workflow's boolean GitHub expression against both release
     // modes. The expression uses only needs, always(), &&, || and equality.
@@ -168,10 +167,14 @@ describe('public release configuration', () => {
       'release-mode': { result: 'success', outputs: { npm_only: String(npmOnly) } },
       'validate-package': { result: 'success' },
       'build-macos': { result: npmOnly ? 'skipped' : 'success' },
+      'build-windows': { result: npmOnly ? 'skipped' : 'success' },
     };
     expect(admission(needs, () => true)).toBe(true);
     expect(admission({ ...needs, 'validate-package': { result: 'failure' } }, () => true)).toBe(false);
     if (!npmOnly) expect(admission({ ...needs, 'build-macos': { result: 'skipped' } }, () => true)).toBe(false);
+    // Nothing is published when the Windows preview did not build.
+    if (!npmOnly) expect(admission({ ...needs, 'build-windows': { result: 'failure' } }, () => true)).toBe(false);
+    expect(admission({ ...needs, 'build-windows': { result: npmOnly ? 'success' : 'skipped' } }, () => true)).toBe(false);
   });
 
   it('does not declare or bind a long-lived npm publishing token', () => {
