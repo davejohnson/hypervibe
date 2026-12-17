@@ -8,7 +8,10 @@ on:
 permissions: {}
 
 concurrency:
-  group: hypervibe-release-${{ github.ref }}
+  # All tags replace the same App Installer feed. Keep the version check
+  # and publishing in one serialized run, even for closely spaced releases.
+  group: hypervibe-release
+  queue: max
   cancel-in-progress: false
 
 jobs:

@@ -186,6 +186,11 @@ describe('public release configuration', () => {
     expect(admission({ ...needs, 'build-windows': { result: npmOnly ? 'success' : 'skipped' } }, () => true)).toBe(false);
   });
 
+  it('queues release tags together so two runs cannot replace the same Windows update feed out of order', () => {
+    const workflow = parse(readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8'));
+    expect(workflow.concurrency).toEqual({ group: 'hypervibe-release', 'cancel-in-progress': false, queue: 'max' });
+  });
+
   it('preserves existing Windows update subscriptions and rejects incomplete or misdirected signing', () => {
     const directory = mkdtempSync(join(tmpdir(), 'windows-release-'));
     const release = join(directory, 'previous.json');
