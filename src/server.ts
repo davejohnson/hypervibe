@@ -41,7 +41,7 @@ class HypervibeMcpServer extends McpServer {
   }
 }
 
-export function createServer(buildCheck?: BuildCheckOptions): McpServer {
+export function createServer(buildCheck?: BuildCheckOptions, extensionFolder?: string | null): McpServer {
   const server = new HypervibeMcpServer(
     {
       name: 'hypervibe',
@@ -61,7 +61,7 @@ export function createServer(buildCheck?: BuildCheckOptions): McpServer {
   }, async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: HYPERVIBE_SERVER_INSTRUCTIONS }] }));
 
   const ctx = createCommandContext();
-  registerCommandRegistry(server, createCommandRegistry(ctx, readLocalCloudLogin));
+  registerCommandRegistry(server, createCommandRegistry(ctx, readLocalCloudLogin), extensionFolder);
 
   return server;
 }

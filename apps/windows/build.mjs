@@ -1,9 +1,11 @@
 // Build an unsigned portable Windows preview from a checkout with npm ci completed.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
+import { makeZip, packageExtension } from './extension.mjs';
+import { checkExtension } from './check-extension.mjs';
 
 const root = resolve(import.meta.dirname, '../..');
 const windows = process.platform === 'win32';
@@ -47,13 +49,17 @@ try {
   execFileSync(process.execPath, ['scripts/copy-macos-runtime.mjs', work, server, 'win32-x64'], { cwd: root });
   cpSync(join(root, 'package.json'), join(server, 'package.json'));
   cpSync(join(root, 'templates'), join(server, 'templates'), { recursive: true });
+  packageExtension(app);
   const go = { cwd: import.meta.dirname, env: { ...process.env, GOOS: 'windows', GOARCH: 'amd64', CGO_ENABLED: '0' } };
   execFileSync('go', ['build', '-mod=readonly', '-trimpath', '-ldflags=-s -w -H=windowsgui', '-o', join(app, 'Hypervibe.exe'), '.'],
     { ...go, stdio: 'inherit' });
   const licenses = join(app, 'licenses');
   mkdirSync(licenses);
   const goRoot = execFileSync('go', ['env', 'GOROOT'], go).toString().trim();
-  cpSync(join(goRoot, 'LICENSE'), join(licenses, 'Go.txt'));
+  // Homebrew puts the license next to its libexec directory.
+  const goLicense = basename(goRoot) === 'libexec' && !existsSync(join(goRoot, 'LICENSE'))
+    ? join(goRoot, '../LICENSE') : join(goRoot, 'LICENSE');
+  cpSync(goLicense, join(licenses, 'Go.txt'));
   const modules = execFileSync('go', ['list', '-deps', '-f', '{{if and .Module (not .Module.Main)}}{{.Module.Path}}|{{.Module.Dir}}{{end}}', '.'], go);
   for (const line of new Set(modules.toString().trim().split(/\r?\n/))) {
     const [module, dir] = line.split('|');
@@ -61,26 +67,33 @@ try {
   }
 
   const name = 'Hypervibe-windows-x64.zip';
-  if (windows) execFileSync('tar.exe', ['-a', '-cf', name, 'Hypervibe'], { cwd: work });
-  else execFileSync('zip', ['-qr', name, 'Hypervibe'], { cwd: work });
+  makeZip(work, name, ['Hypervibe']);
 
   // Extract outside the checkout so a missing package cannot resolve from the developer's install.
   const test = mkdtempSync(join(tmpdir(), 'hypervibe-win-'));
   try {
     const zipPath = join(work, name);
-    if (windows) execFileSync('tar.exe', ['-xf', zipPath], { cwd: test });
-    else execFileSync('unzip', ['-q', zipPath], { cwd: test });
+    function extract(file, cwd) {
+      if (windows) execFileSync('tar.exe', ['-xf', file], { cwd });
+      else execFileSync('unzip', ['-q', file], { cwd });
+    }
+    extract(zipPath, test);
+    const extension = join(test, 'Claude Extensions', 'Hypervibe');
+    mkdirSync(extension, { recursive: true });
+    extract(join(test, 'Hypervibe/Hypervibe.mcpb'), extension);
     const cwd = join(test, 'Hypervibe/server');
     if (!windows) {
       // Only the disposable smoke copy needs the host's native libraries.
       for (const pkg of ['better-sqlite3', 'sodium-native']) {
         const dir = join('node_modules', pkg, 'prebuilds');
         cpSync(join(work, dir), join(cwd, dir), { recursive: true });
+        cpSync(join(work, dir), join(extension, 'server', dir), { recursive: true });
       }
     }
     const node = windows ? join(test, 'Hypervibe/node.exe') : process.execPath;
     execFileSync(node, ['-e', "new (require('better-sqlite3'))(':memory:').close(); require('sodium-native')"], { cwd });
     execFileSync(node, ['dist/index.js', '--help'], { cwd });
+    await checkExtension(extension, test);
   } finally {
     rmSync(test, { recursive: true, force: true });
   }

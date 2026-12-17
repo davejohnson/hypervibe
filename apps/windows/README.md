@@ -1,15 +1,21 @@
 # Hypervibe for Windows
 
-This unsigned x64 preview checks one project from the Windows notification area. It includes the Go tray app and the same Hypervibe CLI used by the rest of the project. You do not need to install Node or Go to use the ZIP.
+This unsigned x64 preview connects Hypervibe to Claude Desktop and can show project status from the rocket near the Windows clock. It includes its own runtime. You don't need npm, Node.js, Claude Code, a terminal or any configuration edits.
 
-## Try it
+## Connect Claude Desktop
 
-Each GitHub release carries `Hypervibe-<version>-windows-x64-preview.zip` with a SHA-256 checksum beside it. It is unsigned, so Windows SmartScreen asks before the first run.
+1. Install [Claude Desktop for Windows](https://claude.com/download) and sign in. Extract the entire Hypervibe Windows preview ZIP to a folder you trust. Windows may warn that the preview is unsigned.
+2. Open **Hypervibe.exe** and choose **Connect**. If you chose **Later** or already use the tray app, click the rocket near the clock (check hidden icons), then **Claude Desktop settings → Connect or update…**.
+3. In Claude, review the Hypervibe extension and choose **Install**. Leave **App folder** blank to connect now. Project work requires [Git for Windows](https://git-scm.com/install/windows) and the top folder of a Git project you trust. A new project doesn't need Hypervibe settings yet. Installing the extension does not sign you in to a cloud account or deploy anything.
+4. In a new Claude chat, click **+ → Connectors** and look for **Hypervibe**. Try asking “Use Hypervibe to list the hosting providers it supports. Don’t change anything.” You can find these steps again under **Claude Desktop settings → How to check the connection…**.
 
-1. On a Windows x64 machine with Git available, extract the entire ZIP to your own folder. Keep the files together.
-2. Open **Hypervibe.exe**. Choose the root of a trusted Git checkout containing `.hypervibe/spec.json`. On first use the folder picker appears before the tray icon.
-3. Click the rocket in the notification area, including the hidden icons menu if necessary. **Project** changes folders. **Environment** temporarily changes the environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment.
-4. Choose **Refresh** for a new check. **Quit Hypervibe** stops the check and exits.
+If Windows doesn't open Claude, choose **Claude Desktop settings → Install from file…**. In Claude, open **Settings → Desktop app → Manage** next to **Extensions** (older versions use **Settings → Extensions**). Under **Advanced settings → Extension Developer**, choose **Install Extension…** and open **Hypervibe.mcpb** in the extracted folder. Finish steps 3 and 4. If your organization blocks custom extensions, ask its administrator. See [Claude's guide to desktop extensions](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop).
+
+If the extension is missing from **Connectors**, enable Hypervibe in Claude's extension settings, clear an invalid app folder and restart Claude. You can change the folder, disable the extension or uninstall it there too. Check for an existing Hypervibe connection before adding another. Claude installs its own copy. Use **Connect or update…** from the new preview to offer Claude an update.
+
+## Check a project from the rocket menu
+
+With Git available, click **Choose project…** and select a trusted checkout containing `.hypervibe/spec.json`. This starts a status check. Claude keeps its own folder choice. Check the app and environment in Claude before approving changes. **Environment** temporarily changes the tray environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment. **Refresh** runs a new check. **Quit Hypervibe** stops the check and exits.
 
 The tray follows the Mac companion's [environment rules](../../docs/macos-companion-design.md#refresh-and-action-boundaries). With no primary it opens on production, then the first environment by name. A check can wake a sleeping public service. It runs at startup, on selection and on manual refresh. There is no background polling.
 
@@ -18,7 +24,7 @@ The tray follows the Mac companion's [environment rules](../../docs/macos-compan
 - **Signed in as …** names the account this project chose on this computer, with **Sign out of <cloud>** under it. When that account is signed out the menu offers **Sign in to <cloud>…** instead, which opens the cloud's sign-in page in the browser. Being signed out is not a warning: checks keep running with the deployment's own access. A project with no chosen account shows neither row.
 - The deploy line uses recent runs for the selected environment. Recent GitHub activity can add a newer deployment and the latest repository merge. Partial history means a source could not be read.
 
-This preview has no installer or automatic updater. Windows launch, folder picking, menu behavior and an actual cloud-connected project need native validation before release. To remove the preview, quit and delete the extracted folder and the saved project path. Leave your Hypervibe project and CLI data in place.
+This preview has no installer or automatic updater. To remove it, uninstall the extension in Claude, quit the tray app and delete the extracted folder and saved project path. Leave your project and Hypervibe data in place.
 
 ## Build from source
 
@@ -29,7 +35,7 @@ npm ci --ignore-scripts
 node apps/windows/build.mjs
 ```
 
-The build writes `build/windows/Hypervibe-windows-x64.zip`. It checks the official Node archive against its published SHA-256, uses the locked production dependencies and verifies the extracted server starts. Cross-build smoke checks use the host Node and native libraries in a disposable copy.
+The build writes `build/windows/Hypervibe-windows-x64.zip`. It checks the official Node archive against its published SHA-256 and uses the locked production dependencies. It extracts both the app and the extension and checks the CLI, tool discovery and project selection. Cross-build smoke checks use the host Node and native libraries in disposable copies.
 
 To exercise the companion contract and an isolated local repository with the actual CLI, run
 
@@ -40,4 +46,4 @@ go test ./...
 go vet ./...
 ```
 
-On a supported development host with a C compiler, also run `go test -race ./...`. For a native check, try a folder with spaces, cancel the picker, change environment while checking, verify the selected target and time, then quit during a refresh. Check that there is no console window and no leftover Hypervibe child process.
+On a supported development host with a C compiler, also run `go test -race ./...`. Before release, check on Windows x64 with Claude Desktop and no developer tools. Try **Later**, reopen the app, use **Connect or update…**, cancel in Claude and retry. Verify the chat check above, then disable the extension and confirm the tools disappear. Test **Install from file…** without a file association. With an existing project, try a folder with spaces, cancel the picker, change environment while checking, verify the target and time, then quit during a refresh. Check that there is no console window and no leftover tray child process.
