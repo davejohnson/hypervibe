@@ -7,6 +7,7 @@
 
 import { HYPERVIBE_VERSION } from '../version.js';
 import { NotSupportedError } from '../domain/errors/not-supported.error.js';
+import { isSignInWaitingError } from '../lib/operator-login.js';
 import { isCredentialForm } from '../domain/services/connection-roles.js';
 import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 
@@ -322,7 +323,17 @@ function successAgentInstruction(data: unknown): CommandEnvelope['agentInstructi
     };
   }
   const request = credentialRequest(data);
-  return request ? { action: 'ask_user', message: request } : undefined;
+  if (request) return { action: 'ask_user', message: request };
+  if (data.status === 'waiting' && typeof data.url === 'string') {
+    const project = typeof data.project === 'string' && data.project ? ` for ${data.project}` : '';
+    const account = typeof data.account === 'string' && data.account ? ` as ${data.account}` : '';
+    const context = `${project}${account}`;
+    return {
+      action: 'ask_user',
+      message: `Share the exact clickable data.url in chat${context ? ` (say it is${context})` : ''}. Wait for the user to finish in their browser, then repeat this command. ${CREDENTIAL_HANDOFF}`,
+    };
+  }
+  return undefined;
 }
 
 function errorAgentInstruction(code: ErrorCode, details?: unknown): CommandEnvelope['agentInstruction'] {
@@ -1072,6 +1083,17 @@ export function describeError(error: unknown): string {
 }
 
 export function commandErrorFromUnknown(error: unknown): CommandEnvelope {
+  if (isSignInWaitingError(error)) {
+    const { provider, url, project, account } = error.details;
+    const where = project ? ` for ${project}` : '';
+    const who = account ? ` as ${account}` : '';
+    return commandSuccess(
+      { status: 'waiting', provider, url, ...(project ? { project } : {}), ...(account ? { account } : {}), message: error.message },
+      {
+        hint: `Share the sign-in link in chat so the user can sign in${where}${who}, then repeat this command.`,
+      },
+    );
+  }
   if (error instanceof HvError) {
     return commandError(error.code, error.message, error.extras);
   }

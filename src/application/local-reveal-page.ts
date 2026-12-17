@@ -1,7 +1,7 @@
 import crypto from 'crypto';
-import { escapeHtml, openInBrowser, renderTaskPage } from './local-paste-page.js';
+import { escapeHtml, launchBrowserPage, localPageWaitMs, renderTaskPage, withSshHint } from './local-paste-page.js';
 import { mountLocalTaskRoute } from './local-web-server.js';
-import { servingMcpClient } from './requesting-agent.js';
+import { canAutoOpenBrowser, preferLinkInChat } from './requesting-agent.js';
 import { renderContextList, type RenderedLocalPage } from '../presentation/local-page-shell.js';
 
 /**
@@ -82,6 +82,7 @@ export async function serveRevealPage(params: {
   openBrowser?: (url: string) => void;
 }): Promise<LocalRevealResult> {
   let entry = active.get(params.key);
+  const isNew = !entry;
   if (!entry) {
     const nonce = crypto.randomBytes(24).toString('base64url');
     let resolve!: (result: LocalRevealResult) => void;
@@ -116,15 +117,25 @@ export async function serveRevealPage(params: {
     setTimeout(() => { if (!created.settled) { mounted.dispose(); active.delete(params.key); } }, LIFETIME_MINUTES * 60 * 1000).unref();
     entry = created;
     active.set(params.key, entry);
-    (params.openBrowser ?? openInBrowser)(entry.url);
+    launchBrowserPage(entry.url, params.openBrowser);
   }
-  const waited = await Promise.race([
+  if (entry.settled) return entry.settled;
+  const waitMs = localPageWaitMs({
+    created: isNew,
+    ...(params.waitMs !== undefined ? { explicitWaitMs: params.waitMs } : {}),
+    companionMs: 60 * 1000,
+    cliMs: LIFETIME_MINUTES * 60 * 1000,
+  });
+  const waited = waitMs === 0 ? entry.settled : await Promise.race([
     entry.result,
-    new Promise<undefined>((done) => setTimeout(() => done(undefined), params.waitMs ?? (servingMcpClient() ? 60 * 1000 : LIFETIME_MINUTES * 60 * 1000)).unref()),
+    new Promise<undefined>((done) => setTimeout(() => done(undefined), waitMs).unref()),
   ]);
+  const baseMessage = !canAutoOpenBrowser() || preferLinkInChat()
+    ? `Open this link in your browser to copy ${params.spec.name}: ${entry.url} (closes in ${LIFETIME_MINUTES} minutes).`
+    : `A page to copy ${params.spec.name} is open in your browser (${entry.url}). It closes in ${LIFETIME_MINUTES} minutes.`;
   return waited ?? {
     status: 'waiting', url: entry.url,
-    message: `A page to copy ${params.spec.name} is open in your browser (${entry.url}). It closes in ${LIFETIME_MINUTES} minutes.`,
+    message: withSshHint(baseMessage, entry.url),
   };
 }
 

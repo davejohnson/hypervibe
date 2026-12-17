@@ -3,11 +3,38 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 export type LoginProvider = 'cloudrun' | 'aws' | 'azure';
 export interface OperatorLogin {
   project: string;
+  repository?: string;
   key: string;
   identity?: string;
+  /** Human-readable account label (e.g. email or AWS principal) stored encrypted beside identity. */
+  account?: string;
   isCurrent?: () => boolean;
   renewGoogleUser?: (email?: string) => Promise<string>;
+  signInGoogle?: () => Promise<string>;
   googleToken?: (interactive: boolean) => Promise<string>;
+}
+
+/**
+ * Thrown when a command needs interactive browser sign-in under a coding agent
+ * that shows links in chat instead of auto-opening browser tabs.
+ */
+export class SignInWaitingError extends Error {
+  constructor(
+    public readonly details: {
+      provider: LoginProvider;
+      url: string;
+      project?: string;
+      account?: string;
+    },
+    message: string,
+  ) {
+    super(message);
+    this.name = 'SignInWaitingError';
+  }
+}
+
+export function isSignInWaitingError(error: unknown): error is SignInWaitingError {
+  return error instanceof SignInWaitingError;
 }
 
 // A command can outlive another project's sign-in. Never switch process.env or a global active account.

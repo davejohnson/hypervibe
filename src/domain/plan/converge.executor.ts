@@ -10,6 +10,7 @@ import { projectStateReviewSchema } from '../spec/project-engine-state.js';
 import { isGitHubCollaborationAction } from '../services/repo-collaboration.service.js';
 import { isGitHubInfrastructureAction, isGitHubNativeSettingAction } from '../services/github-infrastructure.service.js';
 import { productionSourceSchema } from '../../lib/production-source.js';
+import { isSignInWaitingError } from '../../lib/operator-login.js';
 import { PROVIDER_NATIVE_AUTO_DEPLOY_OPERATION, isNativeAutoDeployAction, reviewedNativeAutoDeploy } from '../services/provider-native-deploy-source.service.js';
 import { billingReadAction } from './billing-read.contract.js';
 import { isDeepStrictEqual } from 'node:util';
@@ -1355,6 +1356,7 @@ export class ConvergeExecutor {
           recordReceipt('failed', result.message, result.error, result.data);
         }
       } catch (error) {
+        if (isSignInWaitingError(error)) throw error;
         failed = true;
         firstError ??= error instanceof Error ? error.message : String(error);
         recordReceipt('failed', undefined, error instanceof Error ? error.message : String(error));

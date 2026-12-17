@@ -72,6 +72,29 @@ button[hidden], [hidden] { display: none !important; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 `;
 
+/** Who asked and why, so the person knows exactly what they are approving or signing in for. */
+export interface ConnectContext {
+  /** Coding agent product name, for example "Claude Code" or "Codex". */
+  agent: string;
+  project?: string;
+  repository?: string;
+  environment?: string;
+  /** Expected account when re-signing into a project's chosen cloud login. */
+  account?: string;
+  /** What Hypervibe will do with the access, as a phrase after "to", for example "move staging.example.com to Google Cloud". */
+  purpose?: string;
+}
+
+/** The rows every local task page shows: who asked, for which project, environment and expected account. */
+export function contextRows(context: ConnectContext): Array<[string, string]> {
+  return [
+    ['Requested by', context.agent],
+    ...(context.project ? [['Project', context.repository ? `${context.project} (${context.repository})` : context.project] as [string, string]] : []),
+    ...(context.environment ? [['Environment', context.environment] as [string, string]] : []),
+    ...(context.account ? [['Account', context.account] as [string, string]] : []),
+  ];
+}
+
 export function renderContextList(rows: ReadonlyArray<readonly [string, string]>): string {
   if (!rows.length) return '';
   return `<dl class="context">${rows.map(([key, value]) => `<dt>${escapeHtml(key)}</dt><dd>${escapeHtml(value)}</dd>`).join('')}</dl>`;

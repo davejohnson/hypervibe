@@ -196,10 +196,19 @@ those actions explicitly and then renews the verified Hypervibe connection.
 
 Use [project sign-in](../../skills/hypervibe/references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 to choose an operator for Google Cloud, AWS or Azure. Store only the encrypted
-provider identity for that project on this computer. Keep it out of the
+provider identity and account label for that project on this computer. Keep it out of the
 spec, repository bindings, plans and CI. Two teammates can choose different
 logins for the same infrastructure. This is account selection for trusted
 users, not isolation between processes that can read each other's files.
+
+Every cloud sign-in (Google Cloud, AWS and Azure) lands on Hypervibe's own local
+project context page first—showing the requesting agent, project, repository and
+expected account—before redirecting to the cloud's sign-in screen. Coding agents
+over MCP receive the clickable link immediately in chat instead of auto-opening a
+browser tab (so parallel chats never steal focus or leave mystery login screens);
+the desktop companion app and interactive local CLI sessions still open the browser
+directly. Over SSH or headless shells, Hypervibe never attempts to launch a remote
+browser and includes a port-forwarding hint beside loopback links.
 
 Only an explicit login action can replace a choice. A cancelled sign-in or
 a late callback from a superseded choice must leave the newer choice alone.
@@ -223,9 +232,11 @@ record is unchanged since the claim, so a sign-out or a newer browser
 sign-in stands. Only the
 cloud refusing renewal moves a record to `needs_person`; an unreachable cloud
 changes nothing. Saved sign-ins never enter the spec, plans, results, logs,
-backups of app data or the credentials shared with hosted Hypervibe. The command may open a browser when it needs personal access.
+backups of app data or the credentials shared with hosted Hypervibe. Coding
+agents over MCP return a sign-in link in chat when a command needs personal
+access; the desktop companion app and interactive local CLI may open a browser.
 Reading the account list, decorating a result or checking a transfer must
-never open one. Sign-in grants no permission, creates no deployment key and
+never open or request one. Sign-in grants no permission, creates no deployment key and
 cannot replay an approval. Start a fresh preview after changing accounts.
 
 A project choice takes precedence for personal access. Existing saved

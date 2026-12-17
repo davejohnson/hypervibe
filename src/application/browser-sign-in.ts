@@ -1,11 +1,10 @@
 import { operatorLogin, requireSameOperator, signInNeeded, type OperatorLogin } from '../lib/operator-login.js';
 import crypto from 'crypto';
-import { contextRows, type ConnectContext } from './local-connect-page.js';
-import { escapeHtml, openInBrowser, renderTaskPage } from './local-paste-page.js';
+import { escapeHtml, launchBrowserPage, localPageWaitMs, renderTaskPage, withSshHint } from './local-paste-page.js';
 import { startLocalWebServer, type LocalWebServer } from './local-web-server.js';
-import { requestingAgent, servingMcpClient } from './requesting-agent.js';
+import { canAutoOpenBrowser, isNonInteractiveAgentCli, NON_INTERACTIVE_AGENT_CLI_MESSAGE, preferLinkInChat, requestingAgent } from './requesting-agent.js';
 import { SIGN_IN_CALLBACK_UNAVAILABLE } from '../utils/sign-in-callback.js';
-import { renderContextList, renderDoneCard } from '../presentation/local-page-shell.js';
+import { contextRows, renderContextList, renderDoneCard, type ConnectContext } from '../presentation/local-page-shell.js';
 import { saveSignIn, savedSession, signInIsSaved, type SavedSignInCloud } from './saved-sign-ins.js';
 
 /**
@@ -18,7 +17,7 @@ import { saveSignIn, savedSession, signInIsSaved, type SavedSignInCloud } from '
  */
 export type BrowserSignInResult<TSession> =
   | { status: 'signed_in'; session: TSession; /** Set when the person approved the review on the page. */ applied?: { ok: boolean; message: string } }
-  | { status: 'waiting'; url: string; message: string }
+  | { status: 'waiting'; url: string; project?: string; account?: string; message: string }
   | { status: 'failed'; message: string };
 
 /** What the person approves on the page right after signing in, so setup needs one sign-in and one click. */
@@ -36,11 +35,15 @@ export interface BrowserSignInState<TSession> {
   pending?: Promise<{ url: string; result: Promise<BrowserSignInResult<TSession>> } | { status: 'failed'; message: string }>;
 }
 
-export type RememberLogin = { key: string; save: (identity: string) => OperatorLogin };
+export type RememberLogin = { key: string; save: (identity: string, account?: string) => OperatorLogin };
 
 export class ProjectSignIns<T extends { expiresAt: string }> {
   private sessions = new Map<string, BrowserSignInState<T>>();
-  constructor(private provider: 'aws' | 'azure', private identity: (session: T) => string) {}
+  constructor(
+    private provider: 'aws' | 'azure',
+    private identity: (session: T) => string,
+    private account?: (session: T) => string,
+  ) {}
 
   forProject(project?: string, remember?: RememberLogin) {
     const login = remember ? undefined : operatorLogin(this.provider, project);
@@ -52,13 +55,15 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     let chosen = login?.identity;
     return {
       held, isCurrent: login?.isCurrent, identity: () => chosen,
+      expectedAccount: login?.account,
+      repository: login?.repository,
       accept: (session: T) => {
         if (!remember && !login?.identity) return;
         const identity = this.identity(session);
         requireSameOperator(login?.identity, identity, this.provider);
         chosen = identity;
         if (remember) {
-          const saved = remember.save(identity);
+          const saved = remember.save(identity, this.account?.(session));
           this.sessions.delete(key);
           this.sessions.set(saved.key, held);
         }
@@ -71,7 +76,11 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     return session && Date.parse(session.expiresAt) > Date.now() ? session : undefined;
   }
 
-  forget(login: OperatorLogin) { this.sessions.delete(login.key); }
+  forget(login: OperatorLogin) {
+    const held = this.sessions.get(login.key);
+    if (held) held.pending = undefined;
+    this.sessions.delete(login.key);
+  }
 
   discard(session: T) {
     for (const [key, held] of this.sessions) if (held.current === session) this.sessions.delete(key);
@@ -157,7 +166,11 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
   }
   const blocked = signInNeeded(cloud.logName);
   if (blocked) return { status: 'failed', message: blocked };
+  if (!params.openBrowser && params.waitMs === undefined && isNonInteractiveAgentCli()) {
+    return { status: 'failed', message: NON_INTERACTIVE_AGENT_CLI_MESSAGE };
+  }
   // Publish the pending attempt before the listener binds so concurrent retries share it.
+  const created = !held.pending;
   const attempt = held.pending ??= openPage();
   async function openPage(): Promise<{ url: string; result: Promise<Result> } | { status: 'failed'; message: string }> {
     const nonce = crypto.randomBytes(24).toString('base64url');
@@ -192,7 +205,7 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
           const scriptNonce = crypto.randomBytes(16).toString('base64');
           const sendPage = (status: number, body: string) => {
             const rendered = renderTaskPage({
-              tabTitle: `Sign in to ${cloud.cloud}`,
+              tabTitle: context.project ? `Sign in to ${cloud.cloud} · ${context.project}` : `Sign in to ${cloud.cloud}`,
               body,
               agent: context.agent,
               storedWhere: cloud.saved && (params.remember || params.identity?.())
@@ -217,12 +230,16 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
           if (ctx.url.pathname === `/start/${nonce}`) { ctx.sendRedirect(authorize); return; }
           if (ctx.url.pathname === `/connect/${nonce}`) {
             const signInHref = cloud.signInLink === 'authorize' ? escapeHtml(authorize) : `/start/${nonce}`;
+            const lead = params.remember
+              ? `Choose the account you use for ${escapeHtml(context.project ?? 'this project')} on this computer. This won’t change infrastructure or anyone else’s access.`
+              : context.account
+                ? `${escapeHtml(context.agent)} needs you to sign in as <strong>${escapeHtml(context.account)}</strong> to ${escapeHtml(context.purpose ?? cloud.defaultPurpose)}.`
+                : `${escapeHtml(context.agent)} needs one sign-in to ${escapeHtml(context.purpose ?? cloud.defaultPurpose)}.`;
             sendPage(200, finished?.status === 'signed_in'
               ? renderDoneCard({ title: `Signed in to ${cloud.cloud}`, noteHtml: closeTab })
-              : views++ > 0 && cloud.returnedHtml ? `<p class="eyebrow">Connect ${cloud.cloud}</p>${cloud.returnedHtml(signInHref)}`
+              : views++ > 0 && cloud.returnedHtml ? `<p class="eyebrow">Connect ${cloud.cloud}</p>${cloud.returnedHtml(signInHref)}${renderContextList(contextRows(context))}`
               : `<p class="eyebrow">Connect ${cloud.cloud}</p><h1>Sign in to your ${cloud.cloud} account</h1>
-<p class="lead">${params.remember ? `Choose the account you use for ${escapeHtml(context.project ?? 'this project')} on this computer. This won’t change infrastructure or anyone else’s access.`
-  : `${escapeHtml(context.agent)} needs one sign-in to ${escapeHtml(context.purpose ?? cloud.defaultPurpose)}.`}</p>
+<p class="lead">${lead}</p>
 ${renderContextList(contextRows(context))}
 <p><a class="button" href="${signInHref}">Sign in with ${cloud.identityProvider} ↗</a></p>
 ${cloud.connectNotesHtml}
@@ -301,7 +318,7 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
         close(finished ?? { status: 'failed', message: `The ${cloud.cloud} sign-in page expired.` });
       }
     }, 30 * 60 * 1000).unref();
-    (params.openBrowser ?? openInBrowser)(params.direct ? url.replace('/connect/', '/start/') : url);
+    launchBrowserPage(params.direct ? url.replace('/connect/', '/start/') : url, params.openBrowser);
     return { url, result };
   }
   const pending = await attempt;
@@ -309,6 +326,19 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
     if (held.pending === attempt) held.pending = undefined;
     return pending;
   }
-  const waited = await Promise.race([pending.result, new Promise<undefined>((done) => setTimeout(() => done(undefined), params.waitMs ?? (servingMcpClient() ? 4 * 60 * 1000 : 30 * 60 * 1000)).unref())]);
-  return waited ?? { status: 'waiting', url: pending.url, message: `${/^[AEIOU]/.test(cloud.cloud) ? 'An' : 'A'} ${cloud.cloud} sign-in page is open in your browser (${pending.url}). Sign in there, then ${requestingAgent()} continues.` };
+  const waitMs = localPageWaitMs({ created, ...(params.waitMs !== undefined ? { explicitWaitMs: params.waitMs } : {}) });
+  const waited = waitMs === 0 ? undefined : await Promise.race([pending.result, new Promise<undefined>((done) => setTimeout(() => done(undefined), waitMs).unref())]);
+  if (waited) return waited;
+  const where = params.context?.project ? ` for ${params.context.project}` : '';
+  const who = params.context?.account ? ` as ${params.context.account}` : '';
+  const baseMessage = !canAutoOpenBrowser() || preferLinkInChat()
+    ? `Open this link to sign in to ${cloud.cloud}${where}${who}: ${pending.url} — sign in there, then ${requestingAgent()} continues.`
+    : `${/^[AEIOU]/.test(cloud.cloud) ? 'An' : 'A'} ${cloud.cloud} sign-in page is open in your browser (${pending.url}). Sign in there, then ${requestingAgent()} continues.`;
+  return {
+    status: 'waiting',
+    url: pending.url,
+    ...(params.context?.project ? { project: params.context.project } : {}),
+    ...(params.context?.account ? { account: params.context.account } : {}),
+    message: withSshHint(baseMessage, pending.url),
+  };
 }

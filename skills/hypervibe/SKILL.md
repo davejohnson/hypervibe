@@ -622,16 +622,18 @@ describe that gap rather than claiming a proven live path.
 - Prefer provider-owned bootstrap and local authentication when offered. Perform
   the agent's supported setup work; leave browser consent, MFA, payment details,
   and ambiguous account or billing choices to the user.
-- To choose or switch a personal cloud login, open the browser with
+- To choose or switch a personal cloud login, run
   `hv_connections project="<name>" provider="cloudrun" action="login"`.
-  Use `aws` or `azure` for those clouds. Each project remembers its choice
-  on this computer. Let the person sign in. Never ask for a password or
-  change the machine's default account. After a switch get a fresh preview.
-  Read-only commands such as `hv_status` and `hv_health` never open a
-  sign-in page; they say a sign-in is needed, and this command provides it.
-  A sign-in for a chosen account is saved encrypted on the computer and
-  renewed without a browser. `action="logout"` deletes it. AWS asks for a
-  new sign-in after its console session ends, 12 hours by default.
+  Use `aws` or `azure` for those clouds. Share the returned sign-in link in
+  chat (it shows the project and expected account before redirecting to the
+  cloud), then call again once the person finishes. Each project remembers its
+  choice on this computer. Never ask for a password or change the machine's
+  default account. After a switch get a fresh preview. Read-only commands such
+  as `hv_status` and `hv_health` never start a sign-in; they say one is needed,
+  and this command provides the link. A sign-in for a chosen account is saved
+  encrypted on the computer and renewed without a browser. `action="logout"`
+  deletes it. AWS asks for a new sign-in after its console session ends, 12
+  hours by default.
   [Working with two accounts](references/onboarding-and-connections.md#two-google-accounts-on-one-computer)
 - GitHub: `hv_connections provider="github" action="connect"` is a browser
   sign-in. Show the short code and link it returns; the person approves and

@@ -25,6 +25,7 @@ import {
 } from '../../adapters/providers/gcp/gcp-identities.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
+import { isSignInWaitingError } from '../../lib/operator-login.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import type { Project } from '../entities/project.entity.js';
 import { providerRegistry } from '../registry/provider.registry.js';
@@ -619,6 +620,7 @@ export async function runGcpBootstrap(
       auditRecorded,
     };
   } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
     let cleanupKeyResourceName = error instanceof GcpBootstrapKeyCleanupRequiredError
       ? exactSafeKeyResourceName(
           error.keyResourceName,

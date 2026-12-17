@@ -564,7 +564,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const result = await connectGitHub({ ...(repository ? { repository } : {}) });
         if (result.status === 'failed') return commandError('PROVIDER_ERROR', result.message, { next: ['hv_connections'] });
         if (result.status === 'waiting') return commandSuccess(result, {
-          hint: `Show the user the code ${result.userCode} and the link ${result.verificationUrl} (it should have opened in their browser). They enter the code and click Authorize. Then call action="connect" provider="github" again; it waits for the approval.`,
+          hint: `Show the user the code ${result.userCode} and the link ${result.verificationUrl}. They enter the code and click Authorize. Then call action="connect" provider="github" again; it waits for the approval.`,
           agentInstruction: { action: 'ask_user', message: `Ask the user to open ${result.verificationUrl}, enter the code ${result.userCode} and click Authorize.` },
           next: ['hv_connections'],
         });

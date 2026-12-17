@@ -15,6 +15,7 @@ import {
 import { observeSecretScope, readAppliedWorkloads, readVerifiedSecretScope, recordVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
 import { ciReleaseIdentity } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { readGcpProjectNumber } from '../adapters/providers/gcp/gcp-data.client.js';
+import { isSignInWaitingError } from '../lib/operator-login.js';
 
 /** The release command's workload record; not a legal service name. */
 export const RELEASE_WORKLOAD = '@release';
@@ -229,6 +230,7 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
         : 'Service identities are ready and every limited secret is closed to the identities of other services.',
       nextSteps: ['hv_plan, then hv_apply', ...(summary.notYetEnforced.length ? [secretScopePrepareCall(project, environmentName)] : [])] };
   } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
     return { success: false, error: error instanceof Error ? error.message : 'Service identity setup failed.' };
   }
 }

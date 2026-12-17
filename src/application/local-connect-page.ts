@@ -8,6 +8,9 @@ import { providerRegistry } from '../domain/registry/provider.registry.js';
 import { dnsZoneScopeForDomain } from '../domain/services/domain-scope.js';
 import { escapeHtml, servePastePage, type LocalPasteResult } from './local-paste-page.js';
 import { requestingAgent } from './requesting-agent.js';
+import { contextRows, type ConnectContext } from '../presentation/local-page-shell.js';
+
+export { contextRows, type ConnectContext };
 
 /** A provider key pasted on Hypervibe's local page: Cloudflare's token, or one of the keys in connection-roles. */
 export type LocalConnectResult = LocalPasteResult & { connectionSetup?: ConnectionSetupDetails };
@@ -20,17 +23,6 @@ function keyPageSetup(provider: string, credentialKey: string, context: ConnectC
   return { ...setup, recommendedSetupUrl: setup.recommendedSetupUrl };
 }
 
-/** Who asked and why, so the person knows exactly what they are approving. */
-export interface ConnectContext {
-  /** Coding agent product name, for example "Claude Code" or "Codex". */
-  agent: string;
-  project?: string;
-  repository?: string;
-  environment?: string;
-  /** What Hypervibe will do with the access, as a phrase after "to", for example "move staging.example.com to Google Cloud". */
-  purpose?: string;
-}
-
 /** What the requested token can do, and why Hypervibe needs each part. */
 const CLOUDFLARE_PERMISSIONS: Array<{ name: string; why: string }> = [
   { name: 'DNS: Edit', why: 'point your domain at your app' },
@@ -39,15 +31,6 @@ const CLOUDFLARE_PERMISSIONS: Array<{ name: string; why: string }> = [
   { name: 'Single Redirect: Edit', why: 'redirect one hostname to another, such as www to the main domain' },
   { name: 'Account Settings: Read', why: 'find the Cloudflare account the domain belongs to' },
 ];
-
-/** The rows every paste page shows: who asked, for which project and environment. */
-export function contextRows(context: ConnectContext): Array<[string, string]> {
-  return [
-    ['Requested by', context.agent],
-    ...(context.project ? [['Project', context.repository ? `${context.project} (${context.repository})` : context.project] as [string, string]] : []),
-    ...(context.environment ? [['Environment', context.environment] as [string, string]] : []),
-  ];
-}
 
 /** Checks that the token can read the zone and its DNS records before anything is saved. */
 async function checkCloudflareToken(token: string, domain: string): Promise<{ ok: true; zone: string } | { ok: false; error: string }> {

@@ -3559,7 +3559,7 @@
       "action": "ask_user",
       "message": "Ask the user to open https://github.com/login/device, enter the code ABCD-EFGH and click Authorize."
     },
-    "hint": "Show the user the code ABCD-EFGH and the link https://github.com/login/device (it should have opened in their browser). They enter the code and click Authorize. Then call action=\"connect\" provider=\"github\" again; it waits for the approval.",
+    "hint": "Show the user the code ABCD-EFGH and the link https://github.com/login/device. They enter the code and click Authorize. Then call action=\"connect\" provider=\"github\" again; it waits for the approval.",
     "next": [
       "hv_connections"
     ]

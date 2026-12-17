@@ -8,7 +8,7 @@ import {
   type GitHubAccess, type GitHubAccessAnswer, type GitHubAppReach, type GitHubDeviceCode,
 } from '../adapters/providers/github/github-app-auth.js';
 import type { Connection } from '../domain/entities/connection.entity.js';
-import { openInBrowser } from './local-paste-page.js';
+import { launchBrowserPage, openInBrowser } from './local-paste-page.js';
 
 /**
  * Connecting GitHub by signing in through the browser, and keeping that access renewed.
@@ -177,7 +177,7 @@ export async function connectGitHub(params: { repository?: string; waitMs?: numb
     const code = await deps.requestCode(deps.now());
     if (!code) return { status: 'failed', message: 'GitHub did not issue a sign-in code. Try again in a moment.' };
     writePending({ ...code, nextCheckAt: deps.now().getTime() + code.intervalSeconds * 1000 });
-    deps.openBrowser(code.verificationUrl);
+    launchBrowserPage(code.verificationUrl, deps.openBrowser);
     return { status: 'waiting', userCode: code.userCode, verificationUrl: code.verificationUrl, expiresAt: code.expiresAt };
   }
   const deadline = deps.now().getTime() + (params.waitMs ?? 20_000);

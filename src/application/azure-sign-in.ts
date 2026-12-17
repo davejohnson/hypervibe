@@ -24,7 +24,7 @@ const azureIdentity = (session: AzureSignInSession) => {
   const person = session.userObjectId ?? session.subject;
   return person ? JSON.stringify([session.tenantId, person]) : '';
 };
-export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', azureIdentity);
+export const azureSignIns = new ProjectSignIns<AzureSignInSession>('azure', azureIdentity, session => session.username);
 
 /** Forgets the in-memory sign-in (tests, or after setup finished). */
 export function resetAzureSignIn(): void {
@@ -44,7 +44,12 @@ export async function signInToAzure(params: {
   review?: (session: AzureSignInSession) => Promise<AzureSignInReview | undefined>;
   fetchImpl?: Fetch;
 }): Promise<AzureSignInResult> {
-  const { held, accept, isCurrent, identity } = azureSignIns.forProject(params.context?.project, params.remember);
+  const { held, accept, isCurrent, identity, expectedAccount, repository } = azureSignIns.forProject(params.context?.project, params.remember);
+  const context: Partial<ConnectContext> = {
+    ...(repository ? { repository } : {}),
+    ...(expectedAccount ? { account: expectedAccount } : {}),
+    ...params.context,
+  };
   return browserSignIn<AzureSignInSession>({
     cloud: 'Azure', identityProvider: 'Microsoft', logName: 'azure', reuseMarginMs: 5 * 60_000,
     newState: () => crypto.randomBytes(24).toString('base64url'),
@@ -62,5 +67,5 @@ export async function signInToAzure(params: {
     sessionSummary: (session) => session.username,
     logReviewFailure: true,
     saved: { schema: azureSignInSession, identity: azureIdentity, renew: session => renewAzureSession(session, params.fetchImpl) },
-  }, held, { ...params, accept, isCurrent, identity });
+  }, held, { ...params, context, accept, isCurrent, identity });
 }

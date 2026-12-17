@@ -115,7 +115,12 @@ export async function runAwsSetupRemoval(
 
   let signedIn: AwsSignInResult;
   try { signedIn = await deps.signIn({ region: records.regions[0] ?? 'us-east-1', accountId, project: params.project.name }); } catch { return blocked('Hypervibe could not sign in to AWS.'); }
-  if (signedIn.status === 'waiting') return blocked(`Sign in to AWS account ${accountId} as an administrator, then run this again: ${signedIn.url}`, { signInUrl: signedIn.url });
+  if (signedIn.status === 'waiting') {
+    const prompt = signedIn.message.includes(signedIn.url)
+      ? signedIn.message
+      : `Sign in to AWS account ${accountId} as an administrator, then run this again: ${signedIn.url}`;
+    return blocked(prompt, { signInUrl: signedIn.url });
+  }
   if (signedIn.status !== 'signed_in') return blocked('The AWS sign-in did not finish. Run this again to sign in.');
   if (signedIn.session.accountId !== accountId) {
     return blocked(`You are signed in to AWS account ${signedIn.session.accountId}, not ${accountId}. Nothing was changed. Choose the right account with hv_connections action="login" provider="aws" for this project, then run this again.`);

@@ -122,7 +122,12 @@ export async function runAzureSetupRemoval(
 
   let signedIn: AzureSignInResult;
   try { signedIn = await deps.signIn(params.project); } catch { return blocked('Hypervibe could not open the Azure sign-in page.', base); }
-  if (signedIn.status === 'waiting') return blocked(`Sign in to Azure as an Owner of the subscription in the page that opened (${signedIn.url}), then run this again. Nothing was deleted.`, { ...base, signInUrl: signedIn.url });
+  if (signedIn.status === 'waiting') {
+    const prompt = signedIn.message.includes(signedIn.url)
+      ? `${signedIn.message} Nothing was deleted.`
+      : `Sign in to Azure as an Owner of the subscription (${signedIn.url}), then run this again. Nothing was deleted.`;
+    return blocked(prompt, { ...base, signInUrl: signedIn.url });
+  }
   if (signedIn.status !== 'signed_in') return blocked(`The Azure sign-in did not finish (${signedIn.message}). Nothing was deleted.`, base);
   let tokens: AzureRemovalTokens;
   // Entra's own reasons carry no token; azureTokenFor already strips trace ids.

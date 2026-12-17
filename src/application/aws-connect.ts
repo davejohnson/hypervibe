@@ -284,8 +284,8 @@ export async function connectAwsStep(params: { project: Project; spec?: ProjectS
       ask: `Ask the user to approve setting up Hypervibe in AWS account ${result.accountId}.` };
   }
   if (result.status === 'waiting') {
-    return { status: 'waiting', result, hint: 'Tell the user an AWS sign-in page is open in their browser (give the link). Call action="connect" again after they sign in.',
-      ask: 'Ask the user to sign in to AWS in the browser tab that opened, then continue.' };
+    return { status: 'waiting', result, hint: 'Share the AWS sign-in link in chat so the user can sign in and review the setup. Call action="connect" again after they finish.',
+      ask: `Share the AWS sign-in link for ${params.project.name} so the user can sign in and approve the setup, then continue.` };
   }
   return result.status === 'connected' ? { status: 'connected', result, next: ['hv_launch', 'hv_plan'] } : { status: 'failed', result, message: result.message };
 }

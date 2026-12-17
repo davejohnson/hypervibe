@@ -1,4 +1,4 @@
-import { operatorLogin, signInNeeded } from '../../lib/operator-login.js';
+import { isSignInWaitingError, operatorLogin, signInNeeded } from '../../lib/operator-login.js';
 import type { GoogleProjectOperator } from '../spec/project-engine-state.js';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -609,6 +609,7 @@ export async function runCloudPrepare(params: {
         ],
     };
   } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
     if (workerAccess === 'check') {
       return {
         success: false, mode: 'inspection',
@@ -716,7 +717,8 @@ export async function getDefaultAdminAccessToken(): Promise<string> {
     }
     const blocked = signInNeeded('cloudrun');
     if (blocked) throw new Error(blocked);
-    return signInWithGoogle({ client: oauthClient });
+    if (login?.signInGoogle) return login.signInGoogle();
+    return signInWithGoogle({ client: oauthClient, ...(login ? { context: { project: login.project, ...(login.repository ? { repository: login.repository } : {}) } } : {}) });
   }
 }
 
