@@ -23,7 +23,12 @@ export const prepareAwsProjectState: PrepareProjectState = async (ctx, params, r
     administrator: async () => {
       const login = await signInToAws({ region, context: { project: params.project.name, repository,
         purpose: 'create the shared project state store in this AWS account' } });
-      if (login.status !== 'signed_in') return { blocked: login.status === 'waiting' ? 'Finish AWS administrator sign-in at ' + login.url : login.message };
+      if (login.status !== 'signed_in') {
+        const blocked = login.status === 'waiting'
+          ? (login.message.includes(login.url) ? `Finish AWS administrator sign-in: ${login.message}` : `Finish AWS administrator sign-in at ${login.url}`)
+          : login.message;
+        return { blocked };
+      }
       if (login.session.accountId !== account) return { blocked: 'The AWS administrator signed in to a different account.' };
       const { accessKeyId, secretAccessKey, sessionToken } = login.session;
       return { env: { AWS_ACCESS_KEY_ID: accessKeyId, AWS_SECRET_ACCESS_KEY: secretAccessKey, AWS_SESSION_TOKEN: sessionToken, AWS_REGION: region },

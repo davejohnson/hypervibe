@@ -137,7 +137,7 @@ export function registerHvSecretsTools(commands: CommandRegistrar, ctx: CommandC
           }),
           hint: revealed.status === 'viewed'
             ? `The user copied ${revealed.key} on the local page. The value was not returned to you; do not ask for it.`
-            : 'Tell the user the page is open in their browser and give them the link. The value is shown only there; never ask them to paste it into chat.',
+            : 'Share the private link in chat so the user can copy the secret in their browser. The value is shown only there; never ask them to paste it into chat.',
         });
       }
       if (action === 'collect') {

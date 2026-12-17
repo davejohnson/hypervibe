@@ -1,19 +1,35 @@
 import { z } from 'zod';
 import type { CommandContext } from './context.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { operatorScope, type LoginProvider, type OperatorLogin } from '../lib/operator-login.js';
 import { awsSignIns, signInToAws } from './aws-sign-in.js';
 import { azureSignIns, signInToAzure } from './azure-sign-in.js';
 import { awsName, keepOnlySignIns, removeSignIn, savedSignInName } from './saved-sign-ins.js';
-import { chooseGoogleLogin, currentGoogleLogin, forgetGoogleLogin, renewGoogleUser, selectedGoogleToken } from '../adapters/providers/gcp/google-operator-login.js';
+import { chooseGoogleLogin, currentGoogleLogin, forgetGoogleLogin, renewGoogleUser, selectedGoogleToken, signInGoogleForCommand } from '../adapters/providers/gcp/google-operator-login.js';
 import { commandError, commandSuccess } from './results.js';
 
-const preference = z.object({ projectId: z.string(), provider: z.string(), identity: z.string().min(1) });
+const preference = z.object({
+  projectId: z.string(),
+  provider: z.string(),
+  identity: z.string().min(1),
+  account: z.string().min(1).optional(),
+});
+
+/** Remembers a login that finished in the browser after a link-in-chat call already returned waiting, until the next login call reports it. */
+const completedLogins = new Map<string, { policy: string; account: string; expiresAt: number }>();
+const COMPLETED_LOGIN_TTL_MS = 5 * 60_000;
+const completedKey = (projectId: string, provider: LoginProvider) => `${projectId}:${provider}`;
+
+export function resetCompletedProjectLogins(): void {
+  completedLogins.clear();
+}
 
 function choice(ctx: CommandContext, project: Project, provider: LoginProvider): OperatorLogin {
   const saved = project.policies['localLogin.' + provider];
   const key = JSON.stringify([project.id, provider, saved]);
-  if (saved === undefined) return { project: project.name, key };
+  const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl) ?? undefined;
+  if (saved === undefined) return { project: project.name, ...(repository ? { repository } : {}), key };
   const store = ctx.secretStore;
   const recovery = new Error(`Choose your account for this project again with hv_connections action="login" provider="${provider}" project=${JSON.stringify(project.name)}.`);
   if (typeof saved !== 'string') throw recovery;
@@ -21,7 +37,14 @@ function choice(ctx: CommandContext, project: Project, provider: LoginProvider):
   try { account = preference.parse(store.decryptObject(saved)); }
   catch { throw recovery; }
   if (account.projectId !== project.id || account.provider !== provider) throw recovery;
-  return { project: project.name, key, identity: account.identity };
+  const label = account.account ?? (provider === 'aws' ? awsName(account.identity) : undefined);
+  return {
+    project: project.name,
+    ...(repository ? { repository } : {}),
+    key,
+    identity: account.identity,
+    ...(label ? { account: label } : {}),
+  };
 }
 
 /** A remembered Google ID does not establish a current session or email. */
@@ -60,9 +83,10 @@ export function withProjectLogin<T>(ctx: CommandContext, input: Record<string, u
           // Keyless operations can need several tokens during one command.
           const renewed = new Map<string | undefined, Promise<string>>();
           login.renewGoogleUser = email => {
-            if (!renewed.has(email)) renewed.set(email, renewGoogleUser(email));
+            if (!renewed.has(email)) renewed.set(email, renewGoogleUser(email, login));
             return renewed.get(email)!;
           };
+          login.signInGoogle = () => signInGoogleForCommand(login);
         }
       }
       choices.set(provider, login);
@@ -85,14 +109,14 @@ export function projectSignIns(ctx: CommandContext, project: Project): Record<'g
     if (!login.identity) return { status: 'no_account' };
     const account = savedSignInName(provider, login.identity);
     if (account) return { status: 'signed_in', account };
-    // Only AWS's account ID is itself a name a person recognises.
-    return { status: 'sign_in_needed', ...(provider === 'aws' && { account: awsName(login.identity) }) };
+    return { status: 'sign_in_needed', ...(login.account ? { account: login.account } : {}) };
   };
   return { gcp: read('cloudrun'), aws: read('aws'), azure: read('azure') };
 }
 
 /** Deletes the saved sign-in for the project's account on this computer. The account choice stays, so signing in again offers the same account. */
 export function signOutProjectLogin(ctx: CommandContext, project: Project, provider: LoginProvider) {
+  completedLogins.delete(completedKey(project.id, provider));
   const login = choice(ctx, project, provider);
   if (!login.identity) return commandError('VALIDATION', `No ${provider} account is chosen for ${project.name}, so nothing is saved to sign out of.`);
   if (provider === 'azure') azureSignIns.forget(login);
@@ -108,8 +132,18 @@ export function signOutProjectLogin(ctx: CommandContext, project: Project, provi
 /** Sign-in cannot bootstrap, grant access, change a target or replay an approval. */
 export async function chooseProjectLogin(ctx: CommandContext, project: Project, provider: LoginProvider) {
   const field = 'localLogin.' + provider;
-  const save = (identity: string) => {
-    const saved = ctx.secretStore.encryptObject({ projectId: project.id, provider, identity });
+  const doneKey = completedKey(project.id, provider);
+  const done = (account: string) => commandSuccess({ project: project.name, provider, account, status: 'signed_in' });
+  const recent = completedLogins.get(doneKey);
+  if (recent && recent.expiresAt > Date.now() && project.policies[field] === recent.policy) {
+    completedLogins.delete(doneKey);
+    return done(recent.account);
+  }
+  completedLogins.delete(doneKey);
+  const repository = parseGitHubRepoFromRemote(project.gitRemoteUrl) ?? undefined;
+  const save = (identity: string, account?: string) => {
+    const label = account ?? (provider === 'aws' ? awsName(identity) : undefined);
+    const saved = ctx.secretStore.encryptObject({ projectId: project.id, provider, identity, ...(label ? { account: label } : {}) });
     ctx.repos.projects.updatePolicies(project.id, current => {
       if (current.policies[field] !== project.policies[field]) throw new Error('Another sign-in finished first. Choose your account again.');
       return { ...current.policies, [field]: saved };
@@ -118,16 +152,29 @@ export async function chooseProjectLogin(ctx: CommandContext, project: Project, 
     keepOnlySignIns(provider, [identity, ...ctx.repos.projects.findAll().flatMap(other => {
       try { return other.id === project.id ? [] : [choice(ctx, other, provider).identity ?? []].flat(); } catch { return []; }
     })]);
-    return { key: JSON.stringify([project.id, provider, saved]), project: project.name, identity };
+    completedLogins.set(doneKey, { policy: saved, account: provider === 'aws' ? identity : (label ?? identity), expiresAt: Date.now() + COMPLETED_LOGIN_TTL_MS });
+    return {
+      key: JSON.stringify([project.id, provider, saved]),
+      project: project.name,
+      ...(repository ? { repository } : {}),
+      identity,
+      ...(label ? { account: label } : {}),
+    };
   };
-  const context = { project: project.name };
-  const done = (account: string) => commandSuccess({ project: project.name, provider, account, status: 'signed_in' });
-  if (provider === 'cloudrun') return done(await chooseGoogleLogin(project.name, save));
+  const context = { project: project.name, ...(repository ? { repository } : {}) };
   const remember = { key: JSON.stringify([project.id, provider, project.policies[field]]), save };
+  if (provider === 'cloudrun') {
+    const result = await chooseGoogleLogin(context, remember);
+    if (result.status === 'failed') return commandError('VALIDATION', result.message);
+    if (result.status === 'waiting') return commandSuccess({ ...result, project: project.name, provider });
+    completedLogins.delete(doneKey);
+    return done(result.account);
+  }
   const result = provider === 'aws'
     ? await signInToAws({ region: 'us-east-1', context, remember })
     : await signInToAzure({ context, remember });
   if (result.status === 'failed') return commandError('VALIDATION', result.message);
-  if (result.status === 'waiting') return commandSuccess(result);
+  if (result.status === 'waiting') return commandSuccess({ ...result, project: project.name, provider });
+  completedLogins.delete(doneKey);
   return done('identityArn' in result.session ? result.session.identityArn : result.session.username);
 }

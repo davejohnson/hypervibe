@@ -8,6 +8,7 @@ import type { EngineAuthentication, EngineStateIdentity } from '../domain/ports/
 import type { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { isSignInWaitingError } from '../lib/operator-login.js';
 import { gcpEngineAuthentication, gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { gcpSetupBackend } from '../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { backupAddresses, gcpBucketBackupProgram } from '../adapters/providers/gcp/tofu/gcp-bucket-backups.js';
@@ -159,7 +160,10 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
       }
       const accounts = connectionAccounts(connected.engineConnection(), env);
       // The deployment account cannot create identities. Use the same short-lived user sign-in as Google project setup.
-      ownerToken ??= getDefaultAdminAccessToken().catch(() => { throw new GoogleBucketBackupError('Sign in to Google with an account that can set up the backup worker and scheduler in ' + selected.projectId + '.'); });
+      ownerToken ??= getDefaultAdminAccessToken().catch((error) => {
+        if (isSignInWaitingError(error)) throw error;
+        throw new GoogleBucketBackupError('Sign in to Google with an account that can set up the backup worker and scheduler in ' + selected.projectId + '.');
+      });
       const token = await ownerToken, engine = await openTofuEngine();
       if ('blocked' in engine) return engine;
       const read = () => readProgram(project, env, declared, storageName, engine, token, accounts, connected.engineConnection());
@@ -217,6 +221,7 @@ function prepareWithGoogleAccount(needAccess?: (stage: AccessStage) => void, mis
         },
       };
     } catch (error) {
+      if (isSignInWaitingError(error)) throw error;
       return { blocked: error instanceof GoogleBucketBackupError ? error.message : 'Google Cloud returned incomplete bucket backup identity or permission evidence.' };
     }
   };

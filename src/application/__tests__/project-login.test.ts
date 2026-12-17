@@ -13,11 +13,13 @@ import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
-import { projectGoogleLogin, withProjectLogin } from '../project-login.js';
+import { projectGoogleLogin, resetCompletedProjectLogins, withProjectLogin } from '../project-login.js';
 import { readLocalCloudLogin } from '../cloud-login.js';
 import { awsSignIns, signInToAws } from '../aws-sign-in.js';
 import { azureSignIns, signInToAzure } from '../azure-sign-in.js';
-import { commandSuccess } from '../results.js';
+import { commandSuccess, wrapCommandHandler } from '../results.js';
+import { recordMcpClient, resetMcpClient } from '../requesting-agent.js';
+import { connectGitHub, resetGitHubSignIn } from '../github-sign-in.js';
 import { saveSignIn } from '../saved-sign-ins.js';
 
 let directory: string;
@@ -30,6 +32,11 @@ beforeEach(() => {
 });
 afterEach(() => {
   resetGoogleLogins();
+  resetCompletedProjectLogins();
+  resetMcpClient();
+  resetGitHubSignIn();
+  awsSignIns.clear();
+  azureSignIns.clear();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.unstubAllEnvs();
@@ -84,7 +91,7 @@ it('keeps two personal Google logins across commands, renews only the expired on
   answer('alice', 'renewed');
   expect(await Promise.all([token(shop.name), token(blog.id), token(shop.id)])).toEqual(['token-alice-renewed', 'token-bob-first', 'token-alice-renewed']);
   expect(browser).toHaveBeenCalledTimes(4);
-  expect(browser.mock.calls[3]![0].loginHint).toBe('alice');
+  expect(browser.mock.calls[3]![0].loginHint).toBe('alice@example.org');
   expect(ambient).not.toHaveBeenCalled();
 });
 
@@ -346,4 +353,231 @@ it.skipIf(process.platform === 'win32')('distinguishes missing gcloud from a sig
   expect(failed.ok).toBe(false);
   expect(JSON.stringify(failed)).toContain('sign-in did not finish');
   expect(JSON.stringify(failed)).not.toContain('install the Google Cloud CLI');
+});
+
+it('returns a project-context link in chat without opening a browser for MCP coding agents, then reports completion', async () => {
+  const { ctx, shop, login, token } = fixture();
+  ctx.repos.projects.update(shop.id, { gitRemoteUrl: 'https://github.com/acme/shop.git' });
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.spyOn(google, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test-client' });
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const target = String(url);
+    if (target === 'https://oauth2.googleapis.com/token') {
+      return Response.json({ access_token: 'token-alice-chat', refresh_token: 'refresh-alice-chat', expires_in: 3600 });
+    }
+    if (target.endsWith('/userinfo')) {
+      return Response.json({ id: 'google-42', email: 'alice@acme.org', verified_email: true });
+    }
+    return realFetch(url, init);
+  }));
+  recordMcpClient({ name: 'claude-code' });
+  vi.stubEnv('SSH_CONNECTION', '10.0.0.1 51000 10.0.0.2 22');
+
+  const first = await login(shop.name);
+  expect(first).toMatchObject({
+    ok: true,
+    data: { status: 'waiting', project: 'shop', provider: 'cloudrun', url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/connect\//) },
+    agentInstruction: { action: 'ask_user' },
+  });
+  const url = (first.data as { url: string; message: string }).url;
+  const port = new URL(url).port;
+  expect((first.data as { message: string }).message).toContain(`ssh -L ${port}:127.0.0.1:${port}`);
+
+  // The link opens Hypervibe's project context page before redirecting to Google.
+  const pageHtml = await (await realFetch(url)).text();
+  expect(pageHtml).toContain('Sign in to Google Cloud · shop');
+  expect(pageHtml).toContain('Claude Code');
+  expect(pageHtml).toContain('shop (acme/shop)');
+  const redirect = await realFetch(url.replace('/connect/', '/start/'), { redirect: 'manual' });
+  expect(redirect.status).toBe(302);
+  const auth = new URL(redirect.headers.get('location')!);
+  const callback = new URL(auth.searchParams.get('redirect_uri')!);
+  callback.searchParams.set('state', auth.searchParams.get('state')!);
+  callback.searchParams.set('code', 'ok');
+  expect((await realFetch(callback.toString())).status).toBe(200);
+
+  // Follow-up login call reports completion once instead of starting a second sign-in.
+  expect(await login(shop.name)).toMatchObject({ ok: true, data: { status: 'signed_in', account: 'alice@acme.org' } });
+  expect(await token(shop.name)).toBe('token-alice-chat');
+
+  // After completion was reported, a fresh login call starts a new switch link.
+  const switchCall = await login(shop.name);
+  expect(switchCall).toMatchObject({ ok: true, data: { status: 'waiting', project: 'shop' } });
+  expect((switchCall.data as { url: string }).url).not.toBe(url);
+});
+
+it('surfaces a waiting sign-in link with expected account when a mid-command Google token needs re-auth under MCP', async () => {
+  const { ctx, shop, login } = fixture();
+  ctx.repos.projects.update(shop.id, { gitRemoteUrl: 'https://github.com/acme/shop.git' });
+  // Seed a chosen Google account whose saved sign-in is gone (signed out or expired).
+  ctx.repos.projects.updatePolicies(shop.id, () => ({
+    'localLogin.cloudrun': ctx.secretStore.encryptObject({ projectId: shop.id, provider: 'cloudrun', identity: 'google-42', account: 'alice@acme.org' }),
+  }));
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.spyOn(google, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test-client' });
+  const realFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const target = String(url);
+    if (target === 'https://oauth2.googleapis.com/token') {
+      return Response.json({ access_token: 'token-alice-reauth', refresh_token: 'refresh-alice-2', expires_in: 3600 });
+    }
+    if (target.endsWith('/userinfo')) {
+      return Response.json({ id: 'google-42', email: 'alice@acme.org', verified_email: true });
+    }
+    return realFetch(url, init);
+  }));
+  recordMcpClient({ name: 'codex-mcp-client' });
+
+  const command = wrapCommandHandler(async () => withProjectLogin(createCommandContext(), { project: shop.name }, async () => {
+    const accessToken = await getDefaultAdminAccessToken();
+    return commandSuccess({ got: accessToken.length });
+  }));
+  const waiting = await command({});
+  expect(waiting).toMatchObject({
+    ok: true,
+    data: { status: 'waiting', provider: 'cloudrun', project: 'shop', account: 'alice@acme.org', url: expect.stringMatching(/^http:\/\/127\.0\.0\.1:\d+\/connect\//) },
+    agentInstruction: { action: 'ask_user' },
+  });
+  const url = (waiting.data as { url: string }).url;
+  const pageHtml = await (await realFetch(url)).text();
+  expect(pageHtml).toContain('Codex');
+  expect(pageHtml).toContain('shop (acme/shop)');
+  expect(pageHtml).toContain('alice@acme.org');
+  const redirect = await realFetch(url.replace('/connect/', '/start/'), { redirect: 'manual' });
+  const auth = new URL(redirect.headers.get('location')!);
+  expect(auth.searchParams.get('login_hint')).toBe('alice@acme.org');
+  const callback = new URL(auth.searchParams.get('redirect_uri')!);
+  callback.searchParams.set('state', auth.searchParams.get('state')!);
+  callback.searchParams.set('code', 'ok');
+  expect((await realFetch(callback.toString())).status).toBe(200);
+
+  // Retrying the same command now succeeds immediately using the completed sign-in.
+  expect(await command({})).toMatchObject({ ok: true, data: { got: 'token-alice-reauth'.length } });
+  void login;
+});
+
+it('does not auto-open a browser for MCP coding agents on AWS, Azure or GitHub, while keeping auto-open for the desktop companion', async () => {
+  const { ctx, shop } = fixture();
+  vi.unstubAllGlobals();
+  ctx.repos.projects.updatePolicies(shop.id, () => ({
+    'localLogin.aws': ctx.secretStore.encryptObject({
+      projectId: shop.id, provider: 'aws', identity: 'arn:aws:iam::123456789012:user/alice', account: 'user/alice · 123456789012',
+    }),
+  }));
+
+  // Coding agent over MCP: no browser opened, immediate waiting link with expected account.
+  recordMcpClient({ name: 'antigravity-client' });
+  const openedAgent = vi.fn();
+  const awsWaiting = await withProjectLogin(createCommandContext(), { project: shop.name }, () =>
+    signInToAws({ region: 'us-east-1', context: { project: shop.name }, openBrowser: openedAgent }));
+  expect(awsWaiting).toMatchObject({ status: 'waiting', project: 'shop', account: 'user/alice · 123456789012' });
+  expect(openedAgent).not.toHaveBeenCalled();
+  if (awsWaiting.status === 'waiting') {
+    const html = await (await fetch(awsWaiting.url)).text();
+    expect(html).toContain('Sign in to AWS · shop');
+    expect(html).toContain('Antigravity');
+    expect(html).toContain('user/alice · 123456789012');
+  }
+
+  const githubOpened = vi.fn();
+  const gh = await connectGitHub({ deps: {
+    openBrowser: githubOpened,
+    requestCode: async () => ({ deviceCode: 'd1', userCode: 'ABCD-1234', verificationUrl: 'https://github.com/login/device', expiresAt: new Date(Date.now() + 600_000).toISOString(), intervalSeconds: 5 }),
+  } });
+  expect(gh).toMatchObject({ status: 'waiting', userCode: 'ABCD-1234' });
+  expect(githubOpened).not.toHaveBeenCalled();
+
+  // Desktop companion app still auto-opens on click.
+  awsSignIns.clear();
+  recordMcpClient({ name: 'hypervibe-companion' });
+  const openedCompanion = vi.fn();
+  const companionWaiting = await withProjectLogin(createCommandContext(), { project: shop.name }, () =>
+    signInToAws({ region: 'us-east-1', context: { project: shop.name }, openBrowser: openedCompanion, waitMs: 1 }));
+  expect(companionWaiting.status).toBe('waiting');
+  expect(openedCompanion).toHaveBeenCalledOnce();
+});
+
+it('caches completed expired-ADC Google renewal under MCP so the retried command succeeds', async () => {
+  const { shop } = fixture();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  const realFetch = globalThis.fetch;
+  const source = join(directory, 'adc-user.json');
+  writeFileSync(source, JSON.stringify({
+    type: 'authorized_user', client_id: 'test', client_secret: 'secret', refresh_token: 'expired', account: 'alice@acme.org',
+  }));
+  vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', source);
+  vi.stubEnv('GOOGLE_CLOUD_PROJECT', 'shop');
+  vi.spyOn(UserRefreshClient.prototype, 'getAccessToken').mockRejectedValue(new Error('invalid_grant'));
+  vi.spyOn(google, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test-client' });
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const target = String(url);
+    if (target === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'token-adc-renewed', expires_in: 3600 });
+    if (target.endsWith('/userinfo')) return Response.json({ id: 'google-42', email: 'alice@acme.org', verified_email: true });
+    return realFetch(url, init);
+  }));
+  recordMcpClient({ name: 'claude-code' });
+
+  const command = wrapCommandHandler(async () => withProjectLogin(createCommandContext(), { project: shop.name }, async () => {
+    const accessToken = await getDefaultAdminAccessToken();
+    return commandSuccess({ okLen: accessToken.length });
+  }));
+  const first = await command({});
+  expect(first).toMatchObject({ ok: true, data: { status: 'waiting', provider: 'cloudrun', project: 'shop', account: 'alice@acme.org' } });
+  const url = (first.data as { url: string }).url;
+  const redirect = await realFetch(url.replace('/connect/', '/start/'), { redirect: 'manual' });
+  const auth = new URL(redirect.headers.get('location')!);
+  const callback = new URL(auth.searchParams.get('redirect_uri')!);
+  callback.searchParams.set('state', auth.searchParams.get('state')!);
+  callback.searchParams.set('code', 'ok');
+  expect((await realFetch(callback.toString())).status).toBe(200);
+
+  // Retrying succeeds immediately from the in-memory renewed session instead of issuing another link.
+  expect(await command({})).toMatchObject({ ok: true, data: { okLen: 'token-adc-renewed'.length } });
+});
+
+it('keeps completed login state across intervening read-only commands and invalidates pending tabs on logout', async () => {
+  const { ctx, shop, login } = fixture();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  const realFetch = globalThis.fetch;
+  vi.spyOn(google, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test-client' });
+  vi.stubGlobal('fetch', vi.fn(async (url: string | URL, init?: RequestInit) => {
+    const target = String(url);
+    if (target === 'https://oauth2.googleapis.com/token') return Response.json({ access_token: 'token-alice-1', refresh_token: 'r1', expires_in: 3600 });
+    if (target.endsWith('/userinfo')) return Response.json({ id: 'google-42', email: 'alice@acme.org', verified_email: true });
+    return realFetch(url, init);
+  }));
+  recordMcpClient({ name: 'claude-code' });
+
+  const started = await login(shop.name);
+  const url = (started.data as { url: string }).url;
+  const redirect = await realFetch(url.replace('/connect/', '/start/'), { redirect: 'manual' });
+  const auth = new URL(redirect.headers.get('location')!);
+  const callback = new URL(auth.searchParams.get('redirect_uri')!);
+  callback.searchParams.set('state', auth.searchParams.get('state')!);
+  callback.searchParams.set('code', 'ok');
+  expect((await realFetch(callback.toString())).status).toBe(200);
+
+  // An intervening command resolving withProjectLogin does not erase the unreported completion.
+  withProjectLogin(createCommandContext(), { project: shop.name }, () => {
+    expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'signed_in', account: 'alice@acme.org' });
+  });
+  expect(await login(shop.name)).toMatchObject({ ok: true, data: { status: 'signed_in', account: 'alice@acme.org' } });
+
+  // Logout while a mid-command re-auth page is pending invalidates that page so it cannot re-sign in.
+  const commands = createCommandRegistry(createCommandContext());
+  expect((await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'cloudrun' })).ok).toBe(true);
+  const reauth = await wrapCommandHandler(async () => withProjectLogin(createCommandContext(), { project: shop.name }, async () => {
+    await getDefaultAdminAccessToken();
+    return commandSuccess({});
+  }))({});
+  expect(reauth).toMatchObject({ ok: true, data: { status: 'waiting', provider: 'cloudrun' } });
+  const staleUrl = (reauth.data as { url: string }).url;
+  expect((await commands.execute('hv_connections', { action: 'logout', project: shop.name, provider: 'cloudrun' })).ok).toBe(true);
+  await expect(realFetch(staleUrl)).rejects.toThrow();
+  expect(getDb().prepare('SELECT * FROM cloud_sign_ins').all()).toHaveLength(0);
 });

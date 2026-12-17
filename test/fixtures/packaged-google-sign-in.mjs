@@ -10,17 +10,32 @@ import { GoogleAuth } from 'google-auth-library';
 const [clientId, clientSecret] = process.argv.slice(2);
 delete process.env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_ID;
 delete process.env.HYPERVIBE_GOOGLE_OAUTH_CLIENT_SECRET;
+for (const key of ['HYPERVIBE_NO_BROWSER', 'SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY', 'ANTIGRAVITY_AGENT', 'CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'OPENCODE', 'OPENCODE_SESSION']) {
+  delete process.env[key];
+}
+if (process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) process.env.DISPLAY = ':0';
 const loopbackFetch = globalThis.fetch;
 childProcess.execFile = (opener, [url]) => {
   assert.ok(['open', 'xdg-open', 'explorer'].includes(opener));
-  const consent = new URL(url);
-  assert.equal(consent.origin, 'https://accounts.google.com');
-  assert.equal(consent.searchParams.get('client_id'), clientId);
-  const callback = new URL(consent.searchParams.get('redirect_uri'));
-  assert.equal(callback.hostname, '127.0.0.1');
-  callback.searchParams.set('state', consent.searchParams.get('state'));
-  callback.searchParams.set('code', 'test-code');
-  void loopbackFetch(callback);
+  const localPage = new URL(url);
+  assert.equal(localPage.hostname, '127.0.0.1');
+  assert.match(localPage.pathname, /^\/connect\/[A-Za-z0-9_-]+$/);
+  void (async () => {
+    const contextResponse = await loopbackFetch(url);
+    assert.equal(contextResponse.status, 200);
+    const contextHtml = await contextResponse.text();
+    assert.match(contextHtml, /Sign in with Google/);
+    const redirect = await loopbackFetch(url.replace('/connect/', '/start/'), { redirect: 'manual' });
+    assert.equal(redirect.status, 302);
+    const consent = new URL(redirect.headers.get('location'));
+    assert.equal(consent.origin, 'https://accounts.google.com');
+    assert.equal(consent.searchParams.get('client_id'), clientId);
+    const callback = new URL(consent.searchParams.get('redirect_uri'));
+    assert.equal(callback.hostname, '127.0.0.1');
+    callback.searchParams.set('state', consent.searchParams.get('state'));
+    callback.searchParams.set('code', 'test-code');
+    await loopbackFetch(callback);
+  })();
 };
 syncBuiltinESMExports();
 globalThis.fetch = async (url, { body }) => {

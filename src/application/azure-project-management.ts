@@ -1,5 +1,6 @@
 import { cloudBucketBackupNames } from './aws-azure-bucket-backups.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
+import { SignInWaitingError } from '../lib/operator-login.js';
 import { AzureTokens } from '../adapters/providers/azure/azure-ops.client.js';
 import { azureProjectStateNames } from '../adapters/providers/azure/tofu/azure-state-names.js';
 import { azureEngineBackend, azureStateAccess } from '../adapters/providers/azure/tofu/azure-engine.backend.js';
@@ -34,7 +35,16 @@ export const prepareAzureProjectState: PrepareProjectState = async (ctx, params,
       // deployment identity is limited to its resource group.
       const login = await signInToAzure({ context: { project: params.project.name, repository,
         purpose: 'check the two proposed storage and key vault names in your Azure subscription' } });
-      if (login.status !== 'signed_in') throw new Error(login.status === 'waiting' ? 'Finish Azure administrator sign-in at ' + login.url : login.message);
+      if (login.status === 'waiting') {
+        const message = login.message.includes(login.url)
+          ? `Finish Azure administrator sign-in: ${login.message}`
+          : `Finish Azure administrator sign-in at ${login.url}`;
+        throw new SignInWaitingError(
+          { provider: 'azure', url: login.url, project: params.project.name, ...(login.account ? { account: login.account } : {}) },
+          message,
+        );
+      }
+      if (login.status !== 'signed_in') throw new Error(login.message);
       return inspectAzureStateNames(store, tokens, creates, { get: () => login.session.tenantId === tenant ? Promise.resolve(login.session.accessToken) : azureTokenFor(login.session, { tenantId: tenant, scope: ARM_SCOPE }), fetchImpl: fetch });
     }, administrator: async () => ({ env: { ...auth.env, ARM_CLIENT_ID: access.clientId, ARM_CLIENT_SECRET: access.clientSecret }, redact: auth.redact }),
     storeFromState: raw => azureProjectStoreFromState(store, raw, access.principalId), accepts: s => canonicalJsonSha256(s) === canonicalJsonSha256(store) };

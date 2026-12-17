@@ -113,17 +113,17 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
           });
           return commandSuccess(result, {
             warnings,
-            hint: 'A connect page is open in the user\'s browser. Share the link in case it did not open, then call hv_launch again once they finish.',
+            hint: 'Share the private connect link in chat so the user can finish in their browser, then call hv_launch again.',
             ...((result.provider === 'aws' || result.provider === 'azure') && { agentInstruction: { action: 'ask_user', message: result.provider === 'azure'
-              ? 'Ask the user to sign in to Microsoft on the page that opened and approve the setup there.'
-              : 'Ask the user to sign in to AWS on the page that opened and approve the setup there.' } }),
+              ? 'Share the clickable Azure sign-in link in chat so the user can sign in to Microsoft and approve the setup there.'
+              : 'Share the clickable AWS sign-in link in chat so the user can sign in to AWS and approve the setup there.' } }),
             next: ['hv_launch'],
           });
         case 'needs_secrets':
           return commandSuccess(result, {
             warnings,
             hint: !result.url ? result.message
-              : 'A local page is open in the user\'s browser to add the keys the app needs from outside services. Share the link in case it did not open, then call hv_launch again once they have saved every key.',
+              : 'Share the private link in chat so the user can enter the keys the app needs from outside services, then call hv_launch again once they have saved every key.',
             next: ['hv_launch'],
           });
         case 'needs_access': {

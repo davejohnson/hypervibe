@@ -102,8 +102,10 @@ Unknown credential-chain errors do not establish missing authentication.
 
 When the person wants to use a different account for an app, run
 `hv_connections action="login" project="shop" provider="cloudrun"` for that
-app. The browser opens on the computer running Hypervibe. Let them choose
-their Google account. The other app can keep using its usual account.
+app. Share the returned sign-in link in chat—it opens Hypervibe's project
+context page first so the person can confirm the project and choose their
+Google account, then call the command again once they finish. The other app
+can keep using its usual account.
 For AWS use `provider="aws"`. For Microsoft use `provider="azure"`.
 
 Each teammate makes their own choice on their computer. Sign-in grants
@@ -111,10 +113,11 @@ no access to infrastructure. Check the target and deployment identity in
 the preview. The machine account list shows system defaults. A plan shows
 the project's personal login when available.
 
-Hypervibe remembers the choice locally. It opens the browser again when
-work needs the person and the session has expired or the process restarted.
-A different login is refused. To switch, repeat the login action and get a
-new preview. Never retry an earlier confirmation after switching accounts.
+Hypervibe remembers the choice locally. When work needs the person and the
+session has expired or renewal was refused, it returns a sign-in link naming
+the project and expected account in chat (never stealing focus from another
+chat). A different login is refused. To switch, repeat the login action and
+get a new preview. Never retry an earlier confirmation after switching accounts.
 Do not run login as a routine preflight.
 
 If an older client lacks this action, leave the existing account alone.
@@ -151,10 +154,10 @@ browser tools, even if you intend to stop before a key appears. A private
 Hypervibe page may give the user a place to paste the key. Share that link
 separately from the provider's creation link.
 
-When the returned `credentialExample` uses `action="connect"`, run it: a local
-page opens where the person signs in or pastes the key, and Hypervibe stores it
+When the returned `credentialExample` uses `action="connect"`, run it: Hypervibe
+starts a local page where the person signs in or pastes the key and stores it
 encrypted. Nothing is saved in the app's `.env` and nothing goes through chat.
-Share the returned link and call again when they finish. This covers GitHub,
+Share the returned link in chat and call again when they finish. This covers GitHub,
 AWS, Azure, Cloudflare, SendGrid, Railway and the GitHub package key.
 
 Otherwise explain where the user should save the credential privately and use the returned

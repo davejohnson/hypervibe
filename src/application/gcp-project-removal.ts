@@ -19,6 +19,7 @@ import { readGcpBootstrappedProject } from '../domain/services/gcp-project-setup
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { isSignInWaitingError } from '../lib/operator-login.js';
 
 export interface GcpProjectRemovalDependencies {
   getDefaultAdminAccessToken: () => Promise<string>;
@@ -163,7 +164,10 @@ export async function runGcpProjectRemoval(
   const paths = engineStatePaths({ provider: 'gcp', projectId: params.project.id, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
   const previewFile = path.join(paths.plans, 'project-removal-preview.json');
   let token: string;
-  try { token = await deps.getDefaultAdminAccessToken(); } catch { return blocked('Hypervibe could not sign in to Google with your administrator account.'); }
+  try { token = await deps.getDefaultAdminAccessToken(); } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
+    return blocked('Hypervibe could not sign in to Google with your administrator account.');
+  }
 
   let created: Awaited<ReturnType<typeof readGcpBootstrappedProject>>;
   try {

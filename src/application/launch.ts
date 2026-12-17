@@ -47,6 +47,7 @@ import { applyDnsPlan } from './dns-hosting.js';
 import { gcpCiReleaseScopes, gcpReleaseTrust } from './gcp-ci-release-scope.js';
 import { matchesAppliedCiReleaseAccess, grantCiReleaseAccess, previewCiReleaseAccess, renderReleaseWorkflow, savedSecretScopeIdentities, writeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
+import { isSignInWaitingError } from '../lib/operator-login.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { gcpRuntimeSecretScopeBlocker, needsGcpRuntime, prepareGcpEnvironmentRuntime } from './gcp-environment-runtime.js';
 import { GCP_ARTIFACT_REPOSITORY } from '../adapters/providers/gcp/tofu/gcp-project.backend.js';
@@ -842,6 +843,7 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...(binding.engine ?? {}), kind: 'opentofu', ci } });
     }
   } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
     return { status: 'blocked', message: error instanceof Error ? error.message : String(error) };
   }
   const release = gcpBoundRelease(params.spec, params.environmentName, binding, { region: context.region, gcpProjectId: context.gcpProjectId }, ci);

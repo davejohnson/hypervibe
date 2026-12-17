@@ -2,7 +2,7 @@ import { execFile } from 'child_process';
 import crypto from 'crypto';
 import { PASTE_FORM_SCRIPT } from './local-paste-form-script.js';
 import { mountLocalTaskRoute } from './local-web-server.js';
-import { servingMcpClient } from './requesting-agent.js';
+import { canAutoOpenBrowser, isNonInteractiveAgentCli, NON_INTERACTIVE_AGENT_CLI_MESSAGE, preferLinkInChat, servingMcpClient, sshForwardHint } from './requesting-agent.js';
 import {
   escapeHtml,
   renderContextList,
@@ -202,8 +202,32 @@ interface ActivePage {
 const active = new Map<string, ActivePage>();
 
 export function openInBrowser(url: string): void {
+  if (!servingMcpClient()) {
+    const ssh = sshForwardHint(url);
+    process.stderr.write(`Open this link in your browser: ${url}${ssh ? `\n${ssh}` : ''}\n`);
+  }
+  if (!canAutoOpenBrowser()) return;
   const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'explorer' : 'xdg-open';
   execFile(command, [url], () => {});
+}
+
+/** Opens a local or provider page in the browser unless the caller is a coding agent that receives links in chat. */
+export function launchBrowserPage(url: string, override?: (url: string) => void): void {
+  if (preferLinkInChat()) return;
+  (override ?? openInBrowser)(url);
+}
+
+/** How long to wait before returning a waiting link. Coding agents over MCP get newly opened links straight away. */
+export function localPageWaitMs(options: { created: boolean; explicitWaitMs?: number; companionMs?: number; cliMs?: number; followUpMs?: number }): number {
+  if (options.explicitWaitMs !== undefined) return options.explicitWaitMs;
+  if (preferLinkInChat()) return options.created ? 0 : (options.followUpMs ?? 30_000);
+  return servingMcpClient() ? (options.companionMs ?? 4 * 60 * 1000) : (options.cliMs ?? 30 * 60 * 1000);
+}
+
+/** Appends a one-line port-forwarding hint when running over SSH. */
+export function withSshHint(message: string, url: string): string {
+  const ssh = sshForwardHint(url);
+  return ssh ? `${message} ${ssh}` : message;
 }
 
 /**
@@ -223,8 +247,12 @@ export async function servePastePage(params: {
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<LocalPasteResult> {
+  if (!params.openBrowser && params.waitMs === undefined && isNonInteractiveAgentCli()) {
+    return { status: 'failed', provider: params.provider, scope: params.scope, message: NON_INTERACTIVE_AGENT_CLI_MESSAGE };
+  }
   let entry = active.get(params.key);
   if (entry?.settled?.status === 'connected') return entry.settled;
+  const created = !entry;
   if (!entry) {
     const nonce = crypto.randomBytes(24).toString('base64url');
     let resolve!: (result: LocalPasteResult) => void;
@@ -268,16 +296,21 @@ export async function servePastePage(params: {
     setTimeout(() => { if (!entry?.settled) { mounted.dispose(); active.delete(params.key); } }, 30 * 60 * 1000).unref();
     entry = { url, result };
     active.set(params.key, entry);
-    (params.openBrowser ?? openInBrowser)(url);
+    launchBrowserPage(url, params.openBrowser);
   }
-  const waited = await Promise.race([
+  const waitMs = localPageWaitMs({ created, ...(params.waitMs !== undefined ? { explicitWaitMs: params.waitMs } : {}) });
+  const waited = waitMs === 0 ? entry.settled : await Promise.race([
     entry.result,
-    new Promise<undefined>((done) => setTimeout(() => done(undefined), params.waitMs ?? (servingMcpClient() ? 4 * 60 * 1000 : 30 * 60 * 1000)).unref()),
+    new Promise<undefined>((done) => setTimeout(() => done(undefined), waitMs).unref()),
   ]);
+  const pageName = params.spec.tabTitle.replace(/^Connect /, '');
+  const open = !canAutoOpenBrowser() || preferLinkInChat()
+    ? `Open this link in your browser for ${pageName}: ${entry.url} — finish there, then ${params.spec.agent} continues.`
+    : `A ${pageName} page is open in your browser (${entry.url}). Finish there, then ${params.spec.agent} continues.`;
   return waited ?? {
     status: 'waiting', provider: params.provider, scope: params.scope,
     ...unfinishedPage({ url: entry.url, staysOpen: servingMcpClient() || params.waitMs !== undefined,
-      open: `A ${params.spec.tabTitle.replace(/^Connect /, '')} page is open in your browser (${entry.url}). Finish there, then ${params.spec.agent} continues.` }),
+      open: withSshHint(open, entry.url) }),
   };
 }
 
@@ -400,8 +433,12 @@ export async function serveMultiPastePage(params: {
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<LocalPasteResult & { saved?: string[]; skipped?: string[] }> {
+  if (!params.openBrowser && params.waitMs === undefined && isNonInteractiveAgentCli()) {
+    return { status: 'failed', provider: params.provider, scope: params.scope, message: NON_INTERACTIVE_AGENT_CLI_MESSAGE };
+  }
   let entry = active.get(params.key);
   if (entry?.settled?.status === 'connected') return entry.settled;
+  const created = !entry;
   if (!entry) {
     const nonce = crypto.randomBytes(24).toString('base64url');
     const saved: Record<string, string> = {};
@@ -486,15 +523,19 @@ export async function serveMultiPastePage(params: {
     setTimeout(() => { if (!entry?.settled) { mounted.dispose(); active.delete(params.key); } }, 60 * 60 * 1000).unref();
     entry = { url, result };
     active.set(params.key, entry);
-    (params.openBrowser ?? openInBrowser)(url);
+    launchBrowserPage(url, params.openBrowser);
   }
-  const waited = await Promise.race([
+  const waitMs = localPageWaitMs({ created, ...(params.waitMs !== undefined ? { explicitWaitMs: params.waitMs } : {}), cliMs: 60 * 60 * 1000 });
+  const waited = waitMs === 0 ? entry.settled : await Promise.race([
     entry.result,
-    new Promise<undefined>((done) => setTimeout(() => done(undefined), params.waitMs ?? (servingMcpClient() ? 4 * 60 * 1000 : 60 * 60 * 1000)).unref()),
+    new Promise<undefined>((done) => setTimeout(() => done(undefined), waitMs).unref()),
   ]);
+  const open = !canAutoOpenBrowser() || preferLinkInChat()
+    ? `Open this link in your browser to enter the new values: ${entry.url} — finish there, then ${params.spec.agent} continues.`
+    : `A page for the new values is open in your browser (${entry.url}). Finish there, then ${params.spec.agent} continues.`;
   return waited ?? {
     status: 'waiting', provider: params.provider, scope: params.scope,
     ...unfinishedPage({ url: entry.url, staysOpen: servingMcpClient() || params.waitMs !== undefined,
-      open: `A page for the new values is open in your browser (${entry.url}). Finish there, then ${params.spec.agent} continues.` }),
+      open: withSshHint(open, entry.url) }),
   };
 }

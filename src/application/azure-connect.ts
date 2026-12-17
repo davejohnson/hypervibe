@@ -205,8 +205,8 @@ export async function connectAzureStep(params: { project: Project; spec?: Projec
       ask: `Ask the user to approve setting up Hypervibe in Azure subscription ${result.subscriptionName}.` };
   }
   if (result.status === 'waiting') {
-    return { status: 'waiting', result, hint: 'Tell the user an Azure sign-in page is open in their browser (give the link). Call action="connect" again after they sign in.',
-      ask: 'Ask the user to sign in to Azure in the browser tab that opened, then continue.' };
+    return { status: 'waiting', result, hint: 'Share the Azure sign-in link in chat so the user can sign in and review the setup. Call action="connect" again after they finish.',
+      ask: `Share the Azure sign-in link for ${params.project.name} so the user can sign in and approve the setup, then continue.` };
   }
   return result.status === 'connected' ? { status: 'connected', result, next: ['hv_spec'] } : { status: 'failed', result, message: result.message };
 }

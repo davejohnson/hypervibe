@@ -1,17 +1,40 @@
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { UserRefreshClient } from 'google-auth-library';
 import { z } from 'zod';
-import { requireSameOperator, signInNeeded, type OperatorLogin } from '../../../lib/operator-login.js';
+import { requireSameOperator, signInNeeded, SignInWaitingError, type OperatorLogin } from '../../../lib/operator-login.js';
+import type { ConnectContext } from '../../../presentation/local-page-shell.js';
+import { localPageWaitMs, withSshHint } from '../../../application/local-paste-page.js';
+import { isSshSession, preferLinkInChat } from '../../../application/requesting-agent.js';
 import { saveSignIn, savedSession, signInIsSaved } from '../../../application/saved-sign-ins.js';
 import { configuredGoogleOAuthClient, signInWithGoogle, type GoogleRenewal } from './google-browser-signin.js';
 
 type Session = { token: string; email: string; expiresAt: number; saved?: boolean };
+type PendingGoogleLogin = {
+  url?: string;
+  handedOff: boolean;
+  cancel: () => void;
+  urlReady: Promise<string | undefined>;
+  promise: Promise<Session>;
+  settled?: { ok: true; session: Session } | { ok: false; error: unknown };
+};
 const sessions = new Map<string, Session>();
-const pending = new Map<string, Promise<Session>>();
+/** In-memory sessions not tied to a remembered project choice (expired ADC renewal or ad-hoc setup). */
+const ephemeralSessions = new Map<string, Session>();
+const pending = new Map<string, PendingGoogleLogin>();
+
+export type GoogleLoginResult =
+  | { status: 'signed_in'; account: string }
+  | { status: 'waiting'; url: string; message: string }
+  | { status: 'failed'; message: string };
+
+export type RememberGoogleLogin = {
+  key: string;
+  save: (identity: string, account: string) => OperatorLogin;
+};
 
 /** A project's Google sign-in as kept on this computer. The renewal fields are what the sign-in's own client issued. */
 const savedGoogleSession = z.object({
@@ -47,21 +70,31 @@ export function currentGoogleLogin(login: OperatorLogin) {
   return session && session.expiresAt > Date.now() + 60_000 ? session : undefined;
 }
 
-/** Forgets this process's copy of a project's sign-in. */
+/** Forgets this process's copy of a project's sign-in and invalidates any open sign-in page for it. */
 export function forgetGoogleLogin(login: OperatorLogin): void {
   sessions.delete(login.key);
+  const open = pending.get(login.key);
+  if (open) {
+    pending.delete(login.key);
+    open.cancel();
+  }
 }
 
 /** Forgets every in-memory sign-in, as a new process starts (tests). */
 export function resetGoogleLogins(): void {
+  for (const open of pending.values()) open.cancel();
   sessions.clear();
+  ephemeralSessions.clear();
   pending.clear();
 }
 
 /** Local builds without the desktop registration can use an installed gcloud solely for browser login.
  * Never overwrite the user's ADC, inherit a selected credential file or expose CLI output to the agent. */
 async function googleCliLogin(accept: (token: string, expiresIn?: number, active?: () => boolean, renewal?: GoogleRenewal) => Promise<string>) {
-  const dir = await mkdtemp(join(tmpdir(), 'hv-google-'));
+  if (preferLinkInChat() || isSshSession()) {
+    throw new Error('This Hypervibe build has no Google browser sign-in client configured. Run `gcloud auth application-default login` in your terminal, or use a packaged Hypervibe build.');
+  }
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'hv-google-')));
   try {
     const env: NodeJS.ProcessEnv = { CLOUDSDK_CONFIG: dir };
     for (const [name, value] of Object.entries(process.env)) {
@@ -94,49 +127,220 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
   }
 }
 
-async function browserLogin(options: { previous?: OperatorLogin; project?: string; remember?: (identity: string) => OperatorLogin; email?: string }): Promise<Session> {
-  const { previous, remember, email } = options;
-  const blocked = signInNeeded('cloudrun');
-  if (blocked) throw new Error(blocked);
-  let accepted: Session | undefined;
-  const accept = async (token: string, expiresIn?: number, active?: () => boolean, renewal?: GoogleRenewal) => {
-    const response = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
-      headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(15_000),
-    });
-    const user = z.object({ id: z.string().min(1), email: z.string().email(), verified_email: z.literal(true) })
-      .safeParse(response.ok ? await response.json() : null);
-    if (!user.success) throw new Error('Google did not confirm the account. Please sign in again.');
-    requireSameOperator(previous?.identity, user.data.id, 'cloudrun');
-    if (email) requireSameOperator(email.toLowerCase(), user.data.email.toLowerCase(), 'cloudrun');
-    if ((active && !active()) || (previous?.isCurrent && !previous.isCurrent())) {
-      throw new Error('This sign-in expired or the account changed. Ask to sign in again.');
+function startPendingGoogleLogin(key: string, options: {
+  previous?: OperatorLogin;
+  context?: Partial<ConnectContext>;
+  remember?: (identity: string, account: string) => OperatorLogin;
+  email?: string;
+  anonymous?: boolean;
+  ephemeralCacheKey?: string;
+}): { entry: PendingGoogleLogin; created: boolean } {
+  const existing = pending.get(key);
+  if (existing && (!options.remember || existing.handedOff)) return { entry: existing, created: false };
+
+  let resolveUrl!: (url: string | undefined) => void;
+  const urlReady = new Promise<string | undefined>(done => { resolveUrl = done; });
+
+  let url: string | undefined;
+  let settled: PendingGoogleLogin['settled'];
+  let cancelled = false;
+  let abortServer: (() => void) | undefined;
+  const run = async (): Promise<Session> => {
+    const { previous, remember, email } = options;
+    const blocked = signInNeeded('cloudrun');
+    if (blocked) throw new Error(blocked);
+    let accepted: Session | undefined;
+    const project = previous?.project ?? options.context?.project;
+    const repository = previous?.repository ?? options.context?.repository;
+    const expectedAccount = previous?.account ?? email;
+    const context: Partial<ConnectContext> = {
+      ...options.context,
+      ...(project ? { project } : {}),
+      ...(repository ? { repository } : {}),
+      ...(!remember && expectedAccount ? { account: expectedAccount } : {}),
+    };
+
+    const accept = options.anonymous
+      ? async (token: string, expiresIn?: number, active?: () => boolean) => {
+        if (cancelled || (active && !active()) || (previous?.isCurrent && !previous.isCurrent())) {
+          throw new Error('This sign-in expired or the account changed. Ask to sign in again.');
+        }
+        accepted = { token, email: '', expiresAt: Date.now() + (expiresIn ?? 3600) * 1000 };
+        if (options.ephemeralCacheKey) ephemeralSessions.set(options.ephemeralCacheKey, accepted);
+        return project ? `Signed in to Google Cloud for ${project}. You can close this tab.` : 'Signed in to Google Cloud. You can close this tab.';
+      }
+      : async (token: string, expiresIn?: number, active?: () => boolean, renewal?: GoogleRenewal) => {
+        const response = await fetch('https://www.googleapis.com/oauth2/v2/userinfo', {
+          headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(15_000),
+        });
+        const user = z.object({ id: z.string().min(1), email: z.string().email(), verified_email: z.literal(true) })
+          .safeParse(response.ok ? await response.json() : null);
+        if (!user.success) throw new Error('Google did not confirm the account. Please sign in again.');
+        requireSameOperator(previous?.identity, user.data.id, 'cloudrun');
+        if (email) requireSameOperator(email.toLowerCase(), user.data.email.toLowerCase(), 'cloudrun');
+        if (cancelled || (active && !active()) || (previous?.isCurrent && !previous.isCurrent())) {
+          throw new Error('This sign-in expired or the account changed. Ask to sign in again.');
+        }
+        const login = remember ? remember(user.data.id, user.data.email) : previous;
+        accepted = { token, email: user.data.email, expiresAt: Date.now() + (expiresIn ?? 0) * 1000 };
+        // Only a project's chosen account is kept, and only when the sign-in can be renewed.
+        if (login?.identity && renewal) {
+          const kept: SavedGoogleSession = { id: user.data.id, email: user.data.email, token, expiresAt: new Date(accepted.expiresAt).toISOString(), ...renewal };
+          saveSignIn('cloudrun', login.identity, kept);
+          accepted.saved = true;
+        }
+        if (login) sessions.set(login.key, accepted);
+        else if (options.ephemeralCacheKey) ephemeralSessions.set(options.ephemeralCacheKey, accepted);
+        return project ? `Signed in as ${accepted.email} for ${project} on this computer. Ask to sign in again to switch accounts.`
+          : `Signed in as ${accepted.email}. You can close this tab.`;
+      };
+
+    const client = configuredGoogleOAuthClient();
+    if (client) {
+      const token = await signInWithGoogle({
+        client,
+        loginHint: expectedAccount,
+        context,
+        remember: Boolean(remember),
+        accept,
+        offline: Boolean(remember || previous?.identity),
+        onUrl: value => { url = value; resolveUrl(value); },
+        onCancel: cancel => { abortServer = cancel; if (cancelled) cancel(); },
+      });
+      if (!accepted && options.anonymous && !cancelled) {
+        accepted = { token, email: '', expiresAt: Date.now() + 3600 * 1000 };
+        if (options.ephemeralCacheKey) ephemeralSessions.set(options.ephemeralCacheKey, accepted);
+      }
+    } else {
+      await googleCliLogin(accept);
     }
-    const login = remember ? remember(user.data.id) : previous;
-    accepted = { token, email: user.data.email, expiresAt: Date.now() + (expiresIn ?? 0) * 1000 };
-    // Only a project's chosen account is kept, and only when the sign-in can be renewed.
-    if (login?.identity && renewal) {
-      const kept: SavedGoogleSession = { id: user.data.id, email: user.data.email, token, expiresAt: new Date(accepted.expiresAt).toISOString(), ...renewal };
-      saveSignIn('cloudrun', login.identity, kept);
-      accepted.saved = true;
-    }
-    if (login) sessions.set(login.key, accepted);
-    const project = previous?.project ?? options.project;
-    return project ? `Signed in as ${accepted.email} for ${project} on this computer. Ask to sign in again to switch accounts.`
-      : `Signed in as ${accepted.email}. You can close this tab.`;
+    if (!accepted) throw new Error('Google sign-in did not finish. Please sign in again.');
+    return accepted;
   };
-  const client = configuredGoogleOAuthClient();
-  if (client) await signInWithGoogle({ client, loginHint: previous?.identity ?? email, accept, offline: Boolean(remember || previous?.identity) });
-  else await googleCliLogin(accept);
-  if (!accepted) throw new Error('Google sign-in did not finish. Please sign in again.');
-  return accepted;
+
+  const promise = run().then(
+    session => { settled = { ok: true, session }; return session; },
+    error => { settled = { ok: false, error }; throw error; },
+  );
+  // Keep background link-in-chat attempts from surfacing unhandled rejections if they time out or are cancelled.
+  promise.catch(() => {});
+  const entry: PendingGoogleLogin = {
+    urlReady,
+    promise,
+    // Under MCP link-in-chat, publish deduplication immediately so overlapping calls share one page.
+    handedOff: preferLinkInChat(),
+    cancel: () => {
+      cancelled = true;
+      abortServer?.();
+    },
+    get url() { return url; },
+    get settled() { return settled; },
+  };
+  promise.finally(() => {
+    resolveUrl(undefined);
+    if (pending.get(key) === entry) pending.delete(key);
+  }).catch(() => {});
+  pending.set(key, entry);
+  return { entry, created: true };
 }
 
-export async function chooseGoogleLogin(project: string, remember: (identity: string) => OperatorLogin) {
-  return (await browserLogin({ project, remember })).email;
+async function waitForTokenOrLink(entry: PendingGoogleLogin, details: { project?: string; account?: string }): Promise<string> {
+  if (!preferLinkInChat()) return (await entry.promise).token;
+  await Promise.race([entry.promise.then(() => undefined, () => undefined), entry.urlReady]);
+  if (entry.settled) {
+    if (entry.settled.ok) return entry.settled.session.token;
+    throw entry.settled.error;
+  }
+  const url = entry.url;
+  if (!url) return (await entry.promise).token;
+  entry.handedOff = true;
+  const where = details.project ? ` for ${details.project}` : '';
+  const who = details.account ? ` as ${details.account}` : '';
+  throw new SignInWaitingError(
+    { provider: 'cloudrun', url, ...(details.project ? { project: details.project } : {}), ...(details.account ? { account: details.account } : {}) },
+    withSshHint(`Open this link to sign in to Google Cloud${where}${who}: ${url}`, url),
+  );
 }
 
-export async function renewGoogleUser(email?: string) {
-  return (await browserLogin({ email })).token;
+export async function chooseGoogleLogin(
+  context: Partial<ConnectContext> & { project: string },
+  remember: RememberGoogleLogin,
+  waitMs?: number,
+): Promise<GoogleLoginResult> {
+  const { entry, created } = startPendingGoogleLogin('choose:' + remember.key, {
+    context,
+    remember: remember.save,
+  });
+  if (!preferLinkInChat() && waitMs === undefined) {
+    try {
+      const session = await entry.promise;
+      return { status: 'signed_in', account: session.email };
+    } catch (error) {
+      return { status: 'failed', message: error instanceof Error ? error.message : 'Google sign-in failed.' };
+    }
+  }
+  await Promise.race([entry.promise.then(() => undefined, () => undefined), entry.urlReady]);
+  if (entry.settled) {
+    return entry.settled.ok
+      ? { status: 'signed_in', account: entry.settled.session.email }
+      : { status: 'failed', message: entry.settled.error instanceof Error ? entry.settled.error.message : 'Google sign-in failed.' };
+  }
+  const ms = localPageWaitMs({ created, ...(waitMs !== undefined ? { explicitWaitMs: waitMs } : {}) });
+  if (ms > 0) {
+    const raced = await Promise.race([
+      entry.promise.then(
+        session => ({ status: 'signed_in' as const, account: session.email }),
+        error => ({ status: 'failed' as const, message: error instanceof Error ? error.message : 'Google sign-in failed.' }),
+      ),
+      new Promise<undefined>(done => setTimeout(() => done(undefined), ms).unref()),
+    ]);
+    if (raced) return raced;
+  }
+  const url = entry.url;
+  if (!url) {
+    try {
+      const session = await entry.promise;
+      return { status: 'signed_in', account: session.email };
+    } catch (error) {
+      return { status: 'failed', message: error instanceof Error ? error.message : 'Google sign-in failed.' };
+    }
+  }
+  entry.handedOff = true;
+  return {
+    status: 'waiting',
+    url,
+    message: withSshHint(`Open this link to choose the Google account for ${context.project}: ${url}`, url),
+  };
+}
+
+function currentEphemeral(key: string): Session | undefined {
+  const session = ephemeralSessions.get(key);
+  return session && session.expiresAt > Date.now() + 60_000 ? session : undefined;
+}
+
+export async function renewGoogleUser(email?: string, login?: OperatorLogin) {
+  const key = 'renew:' + (login?.key ?? '') + ':' + (email?.toLowerCase() ?? '');
+  const cached = currentEphemeral(key);
+  if (cached) return cached.token;
+  const { entry } = startPendingGoogleLogin(key, {
+    email,
+    ephemeralCacheKey: key,
+    context: login ? { project: login.project, ...(login.repository ? { repository: login.repository } : {}), ...(email ? { account: email } : {}) } : undefined,
+  });
+  return waitForTokenOrLink(entry, { ...(login?.project ? { project: login.project } : {}), ...(email ? { account: email } : {}) });
+}
+
+export async function signInGoogleForCommand(login: OperatorLogin): Promise<string> {
+  const key = 'adhoc:' + login.key;
+  const cached = currentEphemeral(key);
+  if (cached) return cached.token;
+  const { entry } = startPendingGoogleLogin(key, {
+    previous: login,
+    anonymous: true,
+    ephemeralCacheKey: key,
+    context: { project: login.project, ...(login.repository ? { repository: login.repository } : {}) },
+  });
+  return waitForTokenOrLink(entry, { project: login.project });
 }
 
 export async function selectedGoogleToken(login: OperatorLogin, interactive: boolean): Promise<string> {
@@ -149,8 +353,6 @@ export async function selectedGoogleToken(login: OperatorLogin, interactive: boo
     return saved.token;
   }
   if (!interactive) throw new Error('Sign in to Google for this project with hv_connections action="login" provider="cloudrun" first.');
-  if (!pending.has(login.key)) {
-    pending.set(login.key, browserLogin({ previous: login }).finally(() => pending.delete(login.key)));
-  }
-  return pending.get(login.key)!.then(result => result.token);
+  const { entry } = startPendingGoogleLogin(login.key, { previous: login });
+  return waitForTokenOrLink(entry, { project: login.project, ...(login.account ? { account: login.account } : {}) });
 }

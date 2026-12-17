@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { openTofuEngine } from './engine-shared.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
+import { isSignInWaitingError } from '../lib/operator-login.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { observeDatabaseHostAccess, type DatabaseHostTokens } from '../adapters/providers/gcp/gcp-database-host-access.js';
@@ -26,7 +27,8 @@ async function inspect(target: DatabaseHostAccessTarget, tokens: DatabaseHostTok
   const engine = await dependencies.engine();
   if ('blocked' in engine) throw new Error(engine.blocked);
   let adminSession: Promise<string> | undefined;
-  const admin = () => adminSession ??= dependencies.adminToken().catch(() => {
+  const admin = () => adminSession ??= dependencies.adminToken().catch((error) => {
+    if (isSignInWaitingError(error)) throw error;
     throw new Error('Sign in with your Google administrator account to review the connection grants on the database host project.');
   });
   const readAuth = authFor(tokens.hostToken, target.hostEnvironment.gcpProjectId);
@@ -68,7 +70,10 @@ export async function planDatabaseHostAccess(target: DatabaseHostAccessTarget, t
       reason: 'Change Google IAM access only to Cloud SQL instance ' + target.hostEnvironment.gcpProjectId + ':' + target.region + ':' + target.hostEnvironment.instanceName + '. ' + rows.join(' '),
       requiresConfirm: true, verified: true, metadata: { operation, gcpProjectId: target.consumerProjectId, hostEnvironmentId: target.hostEnvironment.id,
         planId, fingerprint, segment: { ...planned.segment, addresses } } } satisfies PlanAction;
-  } catch (error) { return { blocked: safeMessage(error) }; }
+  } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
+    return { blocked: safeMessage(error) };
+  }
 }
 
 export async function verifyDatabaseHostAccess(target: DatabaseHostAccessTarget, tokens: DatabaseHostTokens, dependencies = deps) {
@@ -102,5 +107,8 @@ export async function applyDatabaseHostAccess(target: DatabaseHostAccessTarget, 
     if (!isDeepStrictEqual(settled, desired)) throw new Error('OpenTofu could not confirm the reviewed database connection grants after apply. Run hv_plan again.');
     await dependencies.observe(target, tokens, admin, settled, desired, remove);
     return { success: true, message: 'Verified the reviewed database host connection grants.' };
-  } catch (error) { return { success: false, status: 'blocked', message: safeMessage(error) }; }
+  } catch (error) {
+    if (isSignInWaitingError(error)) throw error;
+    return { success: false, status: 'blocked', message: safeMessage(error) };
+  }
 }

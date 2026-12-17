@@ -3,6 +3,7 @@ import { browserSignIn, type BrowserSignInResult, type BrowserSignInReview, Proj
 import { AWS_SIGN_OUT_URL, awsAuthorizeUrl, awsSignInSession, exchangeAwsCode, renewAwsSession, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 export { dpopProof, type AwsSignInSession } from '../adapters/providers/aws/aws-signin.client.js';
 import type { ConnectContext } from './local-connect-page.js';
+import { awsName } from './saved-sign-ins.js';
 
 /**
  * Hypervibe's own AWS browser sign-in (no AWS CLI): the documented AWS
@@ -17,7 +18,7 @@ export type AwsSignInResult = BrowserSignInResult<AwsSignInSession>;
 export type AwsSignInReview = BrowserSignInReview;
 
 const awsIdentity = (session: AwsSignInSession) => /^arn:aws[^:]*:(iam|sts)::\d{12}:.+/.test(session.identityArn) ? session.identityArn : '';
-export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', awsIdentity);
+export const awsSignIns = new ProjectSignIns<AwsSignInSession>('aws', awsIdentity, session => awsName(session.identityArn));
 
 /** Permit a fresh browser choice when the previous sign-in is for the wrong account or no longer authorized. */
 export function discardAwsSignInSession(session: AwsSignInSession) {
@@ -33,7 +34,12 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
   remember?: RememberLogin;
   review?: (session: AwsSignInSession) => Promise<AwsSignInReview | undefined> }): Promise<AwsSignInResult> {
   const { privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' });
-  const { held, accept, isCurrent, identity } = awsSignIns.forProject(params.context?.project, params.remember);
+  const { held, accept, isCurrent, identity, expectedAccount, repository } = awsSignIns.forProject(params.context?.project, params.remember);
+  const context: Partial<ConnectContext> = {
+    ...(repository ? { repository } : {}),
+    ...(expectedAccount ? { account: expectedAccount } : {}),
+    ...params.context,
+  };
   return browserSignIn<AwsSignInSession>({
     cloud: 'AWS', identityProvider: 'AWS', logName: 'aws', reuseMarginMs: 60_000,
     // A UUID, as the AWS CLI sends.
@@ -54,5 +60,5 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
     sessionLabel: (session) => `account ${session.accountId}`,
     sessionSummary: (session) => `Account ${session.accountId}`,
     saved: { schema: awsSignInSession, identity: awsIdentity, renew: renewAwsSession },
-  }, held, { ...params, accept, isCurrent, identity });
+  }, held, { ...params, context, accept, isCurrent, identity });
 }
