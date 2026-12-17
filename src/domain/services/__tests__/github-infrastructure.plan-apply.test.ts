@@ -243,6 +243,34 @@ describe('GitHub infrastructure plan/apply', () => {
     expect((await plan()).actions.every(action => action.type === 'noop')).toBe(true);
   });
 
+  it('upgrades an owned v4 cache workflow once for an unchanged app', async () => {
+    const declared = projectSpecSchema.parse({
+      version: 1, project: 'example',
+      runtime: { kind: 'node', version: '24', installCommand: 'npm ci' },
+      github: { actions: { build: {
+        kind: 'check', category: 'test', changeScope: 'all', runtime: { kind: 'node' }, commands: ['npm test'],
+        caches: [{ name: 'Build', path: '.build', hashFiles: ['package-lock.json'] }],
+      } } },
+      environments: { production: { hosting: { provider: 'railway' }, services: {} } },
+    });
+    const workflow = '.github/workflows/hypervibe-build.yml';
+    const prior = fs.readFileSync('test/fixtures/legacy-check-cache.yml', 'utf8');
+    if (!declared.github) throw new Error('Missing GitHub check fixture');
+    const files = compileManagedGitHubFiles(declared.github, declared.runtime);
+    const live = new Map(files.map(file => [file.path, file.content]));
+    live.set(workflow, prior);
+    vi.spyOn(GitHubAdapter.prototype, 'getFileContent').mockImplementation(async (_owner, _repo, file) => live.get(file) ?? null);
+    const preview = async () => (await planGitHubInfrastructure({ project, spec: declared, environmentName: 'production' }))
+      .actions.find(action => action.id === GITHUB_INFRASTRUCTURE_ACTION_ID);
+    const update = await preview();
+    expect(update).toMatchObject({ type: 'update', verified: true, diff: [{ field: 'file:' + workflow }] });
+    expect(update?.metadata?.blockedReason).toBeUndefined();
+    const upgraded = prior.replace('cache@v4', 'cache@v6');
+    expect(update?.metadata?.desiredFiles).toContainEqual(expect.objectContaining({ path: workflow, content: upgraded }));
+    live.set(workflow, upgraded);
+    expect(await preview()).toMatchObject({ type: 'noop', verified: true });
+  });
+
   it('binds repository publication to the observed managed bytes and refuses a later change', async () => {
     const declared = spec();
     const files = compileManagedGitHubFiles(declared.github!, declared.runtime);

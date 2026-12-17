@@ -49,7 +49,7 @@ jobs:
           cache: npm
       - name: Restore OpenTofu test cache
         id: tofu-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ".build/test-tofu-cache"
           key: ${{ runner.os }}-hv-opentofu-test-cache-${{ hashFiles('src/adapters/engine/opentofu/versions.ts', 'src/adapters/providers/gcp/tofu/gcp-engine.backend.ts', 'src/adapters/providers/gcp/tofu/gcp-setup.backend.ts', 'src/adapters/providers/aws/tofu/aws-engine.backend.ts', 'src/adapters/providers/azure/tofu/azure-engine.backend.ts', 'src/adapters/dns/tofu/provider-pins.ts', 'src/adapters/providers/backup-enrollment-witness.ts', 'src/adapters/providers/azure/tofu/azure-domain.config.ts') }}
@@ -83,7 +83,7 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Restore SwiftPM build cache
         id: swiftpm-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: "apps/macos/.build"
           key: ${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
 import {
   compileManagedGitHubFiles,
@@ -222,7 +223,7 @@ describe('GitHub infrastructure compiler', () => {
     expect(workflow).not.toContain('Classify pull request changes');
     expect(workflow).not.toContain('hypervibe_changes.outputs.run_expensive');
     expect(workflow).not.toContain('pull-requests: read');
-    expect(workflow).not.toContain('actions/cache@v4');
+    expect(workflow).not.toContain('actions/cache@');
   });
 
   it('emits actions/cache steps for declared check caches and rejects unsafe paths', () => {
@@ -253,9 +254,15 @@ describe('GitHub infrastructure compiler', () => {
     const workflow = compileManagedGitHubFiles(spec.github!, spec.runtime)
       .find((file) => file.path.endsWith('hypervibe-macos.yml'))!.content;
 
-    expect(workflow).toContain('uses: actions/cache@v4');
-    expect(workflow).toContain('path: "apps/macos/.build"');
-    expect(workflow).toContain("key: ${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}");
+    // Preserve the inputs emitted by the v4 workflow so existing SwiftPM caches remain addressable.
+    const previousInputs = {
+      path: 'apps/macos/.build',
+      key: "${{ runner.os }}-hv-swiftpm-build-${{ hashFiles('apps/macos/Package.resolved', 'apps/macos/Package.swift') }}",
+      'restore-keys': '${{ runner.os }}-hv-swiftpm-build-\n',
+    };
+    expect(parse(workflow).jobs.check.steps).toContainEqual({
+      name: 'Cache SwiftPM build', uses: 'actions/cache@v6', with: previousInputs,
+    });
     expect(workflow).not.toContain('  push:');
 
     expect(() => projectSpecSchema.parse({

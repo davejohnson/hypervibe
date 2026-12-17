@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 const deprecatedNode20Actions = [
+  /actions\/cache(?:\/(?:restore|save))?@v[1-4]\b/,
   /actions\/checkout@v[1-5]\b/,
   /actions\/setup-go@v[1-5]\b/,
   /actions\/setup-node@v[1-5]\b/,

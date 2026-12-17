@@ -373,7 +373,7 @@ function cacheSteps(
     lines.push(
       `      - name: ${yamlString(`Cache ${cache.name}`)}`,
       ...conditionLine,
-      '        uses: actions/cache@v4',
+      '        uses: actions/cache@v6',
       '        with:',
       `          path: ${yamlString(cache.path)}`,
       `          key: \${{ runner.os }}-hv-${slug}-\${{ hashFiles(${hashArgs}) }}`,
