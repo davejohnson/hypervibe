@@ -10,9 +10,11 @@ import * as gcp from '../infrastructure-engine.js';
 import * as tofu from '../engine-shared.js';
 import * as secrets from '../engine-secrets.js';
 import { hashEnvValue } from '../../domain/ports/observe.port.js';
+import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { GoogleRecaptcha } from '../../adapters/providers/gcp/recaptcha.client.js';
 import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import { projectStateBindingSchema, storeIdentity } from '../../domain/spec/project-engine-state.js';
 
 const project = 'website', googleProject = 'fixture-project', number = '123456789';
 const siteKey = 'example_public_site_key', legacySecret = 'example_private_legacy_secret';
@@ -26,7 +28,7 @@ afterEach(() => {
   for (const dir of dirs.splice(0)) rmSync(dir,{recursive:true,force:true});
 });
 
-async function website(legacy: boolean) {
+async function website(legacy: boolean, hosting = environment.hosting) {
   const dir = mkdtempSync(path.join(tmpdir(),'hv-key-workflow-')); dirs.push(dir);
   vi.stubEnv('HYPERVIBE_DATA_DIR',dir);
   SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(dir,'state.db')).migrate();
@@ -42,7 +44,7 @@ async function website(legacy: boolean) {
   };
   const { legacySecretSlot, ...siteOnly } = selected;
   await call('hv_spec',{spec:{gitRemoteUrl:'https://github.com/example/website.git',
-    environments:{staging:legacy ? environment : {...environment,recaptcha:siteOnly}},
+    environments:{staging:{...environment,hosting,recaptcha:legacy ? selected : siteOnly}},
     secrets:legacy ? fields : { WEBSITE_ID:fields.WEBSITE_ID }}});
   const owner = canonicalJsonSha256(['example/website','staging']).slice(0,48);
   const native = { name:`projects/${number}/keys/${siteKey}`,displayName:'Existing website',createTime:'2025-11-04T16:30:00Z',
@@ -54,6 +56,7 @@ async function website(legacy: boolean) {
       return Response.json({name:'projects/' + number,projectId:googleProject,state:'ACTIVE'});
     }
     const keyUrl = `https://recaptchaenterprise.googleapis.com/v1/projects/${googleProject}/keys/${siteKey}`;
+    if (url === `https://recaptchaenterprise.googleapis.com/v1/projects/${googleProject}/keys?pageSize=1000`) return Response.json({keys:[native]});
     if (url === keyUrl) return apiEnabled ? Response.json(native) : Response.json({ error: { details: [{
       '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'SERVICE_DISABLED',
       metadata: { service: 'recaptchaenterprise.googleapis.com', consumer: 'projects/' + number },
@@ -63,7 +66,9 @@ async function website(legacy: boolean) {
   }));
   vi.spyOn(gcp,'engineGcpAdapter').mockResolvedValue({engineConnection:()=>({projectId:googleProject}),
     engineAccessToken:async ()=>'synthetic'} as never);
-  vi.spyOn(tofu,'openTofuEngine').mockResolvedValue({ inspectState:async ()=>({ok:true,present:true,value:siteKey}) } as never);
+  const inspectState = vi.fn(async (): Promise<{ok:true;present:boolean;value?:string}> => ({ok:true,present:true,value:siteKey}));
+  const plan = vi.fn(async (_input: { configuration: EngineConfiguration }) => ({ok:true,actions:[{type:'noop'}],blockers:[],unmanagedDeletes:[]}));
+  vi.spyOn(tofu,'openTofuEngine').mockResolvedValue({ inspectState, plan } as never);
   const values = new Map<string,string>();
   vi.spyOn(secrets,'engineSecretStore').mockResolvedValue({name:'AWS Parameter Store',observe:async()=>'absent',
     nativeSecretId:key=>'arn:aws:ssm:us-west-2:123456789012:parameter/web/staging/'+key,
@@ -72,8 +77,87 @@ async function website(legacy: boolean) {
   const blocked = await commands.execute('hv_plan', { project, env: 'staging', scope: 'recaptcha-install' });
   expect(blocked.error?.message).toContain('hv_connections action="prepare" provider="google-recaptcha" project="website" environment="staging"');
   apiEnabled = true;
-  return { ctx, commands, call, values, native, reads: () => privateReads };
+  return { ctx, commands, call, values, native, reads: () => privateReads, inspectState, plan };
 }
+
+async function transferredWebsite(hostProject = googleProject) {
+  const region = 'us-central1', repository = 'builder/website';
+  const hosting = {provider:'cloudrun',managementState:'project',region,gcpProjectId:hostProject};
+  const fixture = await website(true, hosting);
+  const { projects, environments } = fixture.ctx.repos;
+  const app = projects.findByName(project)!;
+  const env = environments.findByProjectAndName(app.id, 'staging')!;
+  const bucket = 'hv-state-' + canonicalJsonSha256([repository, project, hostProject, region]).slice(0,24);
+  const state = projectStateBindingSchema.parse({version:1, repository, project:app.id, environment:env.id, stage:'active',
+    store:{provider:'gcp',project:hostProject,region,bucket}, partitions:[{environmentId:env.id,partition:'environment'}]});
+  const receipt = {repository:'example/website',repositoryId:725,store:storeIdentity(state)};
+  const bind = (githubTransfer: unknown, projectState = state) => environments.updatePlatformBindings(env.id, {projectState,githubTransfer});
+  bind(receipt);
+  // Existing Google label from before the repository moved.
+  const owner = 'ab3dc071ab0247c86a5b2ec661d0f97ddffbef5c662197a9';
+  fixture.native.labels['hypervibe-recaptcha-owner'] = owner;
+  return {...fixture, owner, receipt, bind, state};
+}
+
+it('keeps a managed key unchanged across a verified transfer and rechecks the receipt before reading secrets', async () => {
+  const { call, plan, owner, bind, receipt, reads, values } = await transferredWebsite();
+  const verified = await call('hv_plan', {env:'staging',scope:'recaptcha'});
+  expect(verified.confirmActions).toEqual([]);
+  expect(plan.mock.calls[0]?.[0].configuration.files['key.tf.json']).toMatchObject({
+    resource:{google_recaptcha_enterprise_key:{website:{labels:{'hypervibe-recaptcha-owner':owner}}}},
+  });
+  const prepare = await call('hv_plan', {env:'staging',scope:'recaptcha-install'});
+  expect(prepare.confirmActions).toHaveLength(1);
+  bind({...receipt, store:'different-store'});
+  const result = await call('hv_apply', {planId:prepare.planId,confirmActions:prepare.confirmActions});
+  expect(result.applied).toBe(false);
+  expect(reads()).toBe(0);
+  expect(values.size).toBe(0);
+});
+
+it('rejects an unverified move, a different target, an inactive store and another environment’s label', async () => {
+  const { commands, native, plan, bind, receipt, state } = await transferredWebsite();
+  const refused = async () => {
+    const result = await commands.execute('hv_plan', {project, env:'staging',scope:'recaptcha'});
+    expect(result).toMatchObject({ok:false,error:{code:'VALIDATION'}});
+    expect(plan).not.toHaveBeenCalled();
+  };
+  bind(undefined);
+  await refused();
+  bind({...receipt,repository:'elsewhere/website'});
+  await refused();
+  bind(receipt,{...state,stage:'transfer'});
+  await refused();
+  bind(receipt);
+  native.labels['hypervibe-recaptcha-owner'] = canonicalJsonSha256([state.repository,'production']).slice(0,48);
+  await refused();
+  native.labels['hypervibe-recaptcha-owner'] = canonicalJsonSha256(['example/website','staging']).slice(0,48);
+  expect(await commands.execute('hv_plan', {project,env:'staging',scope:'recaptcha'})).toMatchObject({ok:true});
+});
+
+it('does not extend a transfer to a key in a separate Google project', async () => {
+  const { commands, plan } = await transferredWebsite('hosting-only');
+  const result = await commands.execute('hv_plan', {project,env:'staging',scope:'recaptcha'});
+  expect(result).toMatchObject({ok:false,error:{message:expect.stringContaining('cannot be adopted')}});
+  expect(plan).not.toHaveBeenCalled();
+});
+
+it('does not create a duplicate or adopt a former owner’s key by name when private state is missing', async () => {
+  const { commands, call, native, inspectState, plan, reads, bind, receipt, state } = await transferredWebsite();
+  inspectState.mockResolvedValue({ok:true,present:false});
+  const preview = () => commands.execute('hv_plan', {project,env:'staging',scope:'recaptcha'});
+  bind(receipt,{...state,stage:'transfer'});
+  expect(await preview()).toMatchObject({ok:false,error:{message:expect.stringContaining('Restore its private Google key state')}});
+  expect(plan).not.toHaveBeenCalled();
+  bind(undefined);
+  expect(await preview()).toMatchObject({ok:false,error:{message:expect.stringContaining('Restore its private Google key state')}});
+  bind(receipt);
+  expect(await preview()).toMatchObject({ok:false,error:{message:expect.stringContaining('Restore its private Google key state')}});
+  await call('hv_spec', {spec:{environments:{staging:{recaptcha:{existingKey:native.name}}}}});
+  expect(await preview()).toMatchObject({ok:false,error:{message:expect.stringContaining('cannot be adopted')}});
+  expect(plan).not.toHaveBeenCalled();
+  expect(reads()).toBe(0);
+});
 
 it('upgrades an existing declaration without reusing its private read approval or changing either stored value', async () => {
   const { commands, call, values, reads } = await website(true);
