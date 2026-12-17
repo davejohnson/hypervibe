@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { canonicalJsonSha256 } from './canonical-json.js';
 
 export type LoginProvider = 'cloudrun' | 'aws' | 'azure';
 export interface OperatorLogin {
@@ -54,6 +55,13 @@ export function operatorLogin(provider: LoginProvider, project?: string): Operat
   const login = operatorScope.getStore()?.(provider);
   if (login && project && login.project !== project) throw new Error('Open the project you want to sign in to and try again.');
   return login;
+}
+
+/** A removal preview survives automatic token renewal, but never an explicit account switch. */
+export function removalOperator(project: { id: string; name: string }, provider: LoginProvider) {
+  const login = operatorLogin(provider, project.name);
+  if (login?.isCurrent && !login.isCurrent()) throw new Error('The project sign-in changed. Preview the removal again.');
+  return canonicalJsonSha256([project.id, provider, login?.key]);
 }
 
 export function requireSameOperator(expected: string | undefined, actual: string, provider: LoginProvider) {

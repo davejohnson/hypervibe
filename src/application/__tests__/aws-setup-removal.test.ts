@@ -1,3 +1,4 @@
+import { operatorScope } from '../../lib/operator-login.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -164,6 +165,31 @@ async function confirmed(aws: Account) {
 }
 
 describe('removing Hypervibe\'s setup from an AWS account', () => {
+  it('refuses a removal preview after changing the project login', async () => {
+    const cloud = account();
+    const preview = await operatorScope.run(() => ({ project: 'demo', key: 'alice' }), () => run(cloud));
+    expect(preview.success).toBe(true);
+    const confirm = await operatorScope.run(() => ({ project: 'demo', key: 'bob' }), () =>
+      run(cloud, { previewId: preview.previewId, confirm: true }));
+    expect(confirm.status).toBe('blocked');
+    untouched(cloud);
+  });
+
+  it('refuses an older preview saved without operator identity and recovers after a fresh preview', async () => {
+    const cloud = account();
+    const preview = await run(cloud);
+    expect(preview.success).toBe(true);
+    const file = path.join(dataDir, 'aws-setup-removal', `${ACCOUNT}.json`);
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    delete saved.operator;
+    fs.writeFileSync(file, JSON.stringify(saved), { mode: 0o600 });
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({
+      status: 'blocked', error: expect.stringContaining('Preview the removal again'),
+    });
+    untouched(cloud);
+    expect((await confirmed(cloud)).success).toBe(true);
+  });
+
   it('previews exactly what it will delete and changes nothing', async () => {
     const aws = account();
     const preview = await run(aws);
