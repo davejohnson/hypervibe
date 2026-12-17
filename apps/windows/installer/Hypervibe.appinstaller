@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AppInstaller xmlns="http://schemas.microsoft.com/appx/appinstaller/2018"
+              Uri="https://github.com/davejohnson/hypervibe/releases/latest/download/Hypervibe.appinstaller" Version="">
+  <MainPackage Name="" Publisher="" ProcessorArchitecture="" Version="" Uri=""/>
+  <UpdateSettings>
+    <OnLaunch HoursBetweenUpdateChecks="0"/>
+    <AutomaticBackgroundTask/>
+  </UpdateSettings>
+</AppInstaller>

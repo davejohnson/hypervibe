@@ -49,16 +49,21 @@ func main() {
 			return
 		}
 	}
-	engine.folder, err = startup(config, func() { connectClaude(root) })
+	installed, err := packaged()
+	if err != nil {
+		showError("Windows could not identify this installation. Open Hypervibe from Start or reopen your portable copy.")
+		return
+	}
+	engine.folder, err = startup(config, func() { connectClaude(root, installed) })
 	if err != nil {
 		showError("Could not load or save your Hypervibe settings. You can still choose a project or connect Claude Desktop from the rocket near the clock.")
 	}
 
 	var checks refresh
-	systray.Run(func() { tray(context.Background(), &checks, engine, config) }, checks.stop)
+	systray.Run(func() { tray(context.Background(), &checks, engine, config, installed) }, checks.stop)
 }
 
-func tray(ctx context.Context, checks *refresh, engine client, config string) {
+func tray(ctx context.Context, checks *refresh, engine client, config string, installed bool) {
 	systray.SetIcon(rocket)
 	systray.SetTooltip("Hypervibe")
 	systray.SetOnClick(func(menu systray.IMenu) {
@@ -68,7 +73,10 @@ func tray(ctx context.Context, checks *refresh, engine client, config string) {
 	})
 	project := systray.AddMenuItem("Choose project…", "")
 	environments := systray.AddMenuItem("Environment", "")
-	claudeSettings(filepath.Dir(engine.node))
+	claudeSettings(filepath.Dir(engine.node), installed)
+	if installed {
+		installationSettings()
+	}
 	systray.AddSeparator()
 	health := systray.AddMenuItem("Choose a project to see its status", "")
 	hosting := systray.AddMenuItem("", "")

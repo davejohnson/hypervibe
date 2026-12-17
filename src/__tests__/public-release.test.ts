@@ -167,14 +167,56 @@ describe('public release configuration', () => {
       'release-mode': { result: 'success', outputs: { npm_only: String(npmOnly) } },
       'validate-package': { result: 'success' },
       'build-macos': { result: npmOnly ? 'skipped' : 'success' },
-      'build-windows': { result: npmOnly ? 'skipped' : 'success' },
+      'build-windows': { result: npmOnly ? 'skipped' : 'success', outputs: { installer: 'false' } },
+      'sign-windows': { result: 'skipped' },
     };
     expect(admission(needs, () => true)).toBe(true);
+    if (!npmOnly) {
+      const signed = { ...needs, 'build-windows': { result: 'success', outputs: { installer: 'true' } } };
+      expect(admission({ ...signed, 'sign-windows': { result: 'success' } }, () => true)).toBe(true);
+      for (const result of ['failure', 'skipped', 'cancelled']) {
+        expect(admission({ ...signed, 'sign-windows': { result } }, () => true)).toBe(false);
+      }
+      expect(admission({ ...needs, 'build-windows': { result: 'success', outputs: {} } }, () => true)).toBe(false);
+    }
     expect(admission({ ...needs, 'validate-package': { result: 'failure' } }, () => true)).toBe(false);
     if (!npmOnly) expect(admission({ ...needs, 'build-macos': { result: 'skipped' } }, () => true)).toBe(false);
     // Nothing is published when the Windows preview did not build.
     if (!npmOnly) expect(admission({ ...needs, 'build-windows': { result: 'failure' } }, () => true)).toBe(false);
     expect(admission({ ...needs, 'build-windows': { result: npmOnly ? 'success' : 'skipped' } }, () => true)).toBe(false);
+  });
+
+  it('queues release tags together so two runs cannot replace the same Windows update feed out of order', () => {
+    const workflow = parse(readFileSync(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8'));
+    expect(workflow.concurrency).toEqual({ group: 'hypervibe-release', 'cancel-in-progress': false, queue: 'max' });
+  });
+
+  it('preserves existing Windows update subscriptions and rejects incomplete or misdirected signing', () => {
+    const directory = mkdtempSync(join(tmpdir(), 'windows-release-'));
+    const release = join(directory, 'previous.json');
+    const script = fileURLToPath(new URL('../../apps/windows/installer/distribution.mjs', import.meta.url));
+    const id = '52787a54-ed91-4fcb-ae34-fb06ef8b0e42';
+    const config = {
+      endpoint: 'https://eus.codesigning.azure.net/', account: 'example', profile: 'test',
+      publisher: 'CN=Example & Co', clientId: id, tenantId: id, subscriptionId: id,
+    };
+    const run = (settings: string, tag = 'v0.10.0') => spawnSync(process.execPath, [script, release], {
+      encoding: 'utf8', env: { ...process.env, WINDOWS_SIGNING: settings, GITHUB_REF_NAME: tag },
+    });
+    try {
+      writeFileSync(release, JSON.stringify({ tagName: 'v0.9.0', assets: [{ name: 'windows.zip' }] }));
+      expect(run('').stdout.trim()).toBe('installer=false');
+      expect(run(JSON.stringify(config)).stdout.trim()).toBe('installer=true');
+      expect(run(JSON.stringify({ ...config, profile: '' })).status).not.toBe(0);
+      expect(run(JSON.stringify({ ...config, endpoint: 'https://eus.codesigning.azure.net.example.com/' })).status).not.toBe(0);
+      writeFileSync(release, JSON.stringify({ tagName: 'v0.9.0', assets: [{ name: 'Hypervibe.appinstaller' }] }));
+      expect(run('').status).not.toBe(0);
+      expect(run(JSON.stringify(config), 'v0.9.0').status).not.toBe(0);
+      expect(run(JSON.stringify(config), 'v0.8.10').status).not.toBe(0);
+      expect(run(JSON.stringify(config)).stdout.trim()).toBe('updating=true\ninstaller=true');
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
   });
 
   it('does not declare or bind a long-lived npm publishing token', () => {

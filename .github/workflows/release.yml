@@ -8,7 +8,10 @@ on:
 permissions: {}
 
 concurrency:
-  group: hypervibe-release-${{ github.ref }}
+  # All tags replace the same App Installer feed. Keep the version check
+  # and publishing in one serialized run, even for closely spaced releases.
+  group: hypervibe-release
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -169,10 +172,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      installer: ${{ steps.distribution.outputs.installer }}
+      updating: ${{ steps.distribution.outputs.updating }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -189,6 +197,16 @@ jobs:
 
       - name: Install dependencies
         run: npm ci --ignore-scripts
+
+      - name: Select Windows distribution
+        id: distribution
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_SIGNING: ${{ vars.WINDOWS_SIGNING }}
+        run: |
+          gh release view --repo "$GITHUB_REPOSITORY" --json assets,tagName > "$RUNNER_TEMP/previous.json"
+          node apps/windows/installer/distribution.mjs "$RUNNER_TEMP/previous.json" >> "$GITHUB_OUTPUT"
 
       - name: Configure Google browser sign-in for this build
         env:
@@ -216,9 +234,92 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  sign-windows:
+    name: Sign and verify Windows installer
+    needs: build-windows
+    if: needs.build-windows.outputs.installer == 'true'
+    runs-on: windows-2025
+    environment: windows-signing
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      PUBLISHER: ${{ fromJSON(vars.WINDOWS_SIGNING).publisher }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: Hypervibe-windows-x64
+          path: build/windows
+      - name: Check and extract the tested Windows payload
+        shell: pwsh
+        run: |
+          . ./apps/windows/installer/package.ps1
+          if ($env:GITHUB_REF_NAME -cne "v$version") { throw 'Release tag mismatch.' }
+          $zip = "$outputDir\Hypervibe-$version-windows-x64-preview.zip"
+          if ((Get-FileHash $zip).Hash -ne (Get-Content "$zip.sha256").Split(' ')[0]) { throw 'Preview checksum mismatch.' }
+          Expand-HypervibePreview $zip
+      - name: Check compatibility with the published update file
+        if: needs.build-windows.outputs.updating == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./apps/windows/installer/package.ps1
+          gh release download --repo "$env:GITHUB_REPOSITORY" --pattern Hypervibe.appinstaller --dir "$outputDir"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read the current Windows update file.' }
+          $previous = [xml](Get-Content -Raw "$outputDir\Hypervibe.appinstaller")
+          Assert-HypervibeUpdate $previous.AppInstaller.MainPackage $env:PUBLISHER
+      - name: Authenticate the signing job through GitHub OIDC
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ fromJSON(vars.WINDOWS_SIGNING).clientId }}
+          tenant-id: ${{ fromJSON(vars.WINDOWS_SIGNING).tenantId }}
+          subscription-id: ${{ fromJSON(vars.WINDOWS_SIGNING).subscriptionId }}
+      - name: Sign Hypervibe.exe
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ fromJSON(vars.WINDOWS_SIGNING).endpoint }}
+          signing-account-name: ${{ fromJSON(vars.WINDOWS_SIGNING).account }}
+          certificate-profile-name: ${{ fromJSON(vars.WINDOWS_SIGNING).profile }}
+          files: ${{ github.workspace }}\build\windows\stage\Hypervibe\Hypervibe.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Create MSIX and its update file
+        shell: pwsh
+        run: |
+          . ./apps/windows/installer/package.ps1
+          New-HypervibeInstaller $env:PUBLISHER
+      - name: Sign the MSIX
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ fromJSON(vars.WINDOWS_SIGNING).endpoint }}
+          signing-account-name: ${{ fromJSON(vars.WINDOWS_SIGNING).account }}
+          certificate-profile-name: ${{ fromJSON(vars.WINDOWS_SIGNING).profile }}
+          files-folder: ${{ github.workspace }}\build\windows\signed
+          files-folder-filter: msix
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Verify Windows signatures and write checksums
+        shell: pwsh
+        run: |
+          . ./apps/windows/installer/package.ps1
+          Test-HypervibeSignatures $env:PUBLISHER
+          Write-HypervibeChecksums
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Hypervibe-windows-installer
+          path: build/windows/signed/*
+          if-no-files-found: error
+          retention-days: 14
+
   publish-package:
     name: Publish public npm package
-    needs: [release-mode, validate-package, build-macos, build-windows]
+    needs: [release-mode, validate-package, build-macos, build-windows, sign-windows]
     # Every installer is built before anything is published, so a release is never half there.
     if: >-
       ${{
@@ -226,7 +327,9 @@ jobs:
         needs['release-mode'].result == 'success' &&
         needs['validate-package'].result == 'success' &&
         (
-          (needs['build-macos'].result == 'success' && needs['build-windows'].result == 'success') ||
+          (needs['build-macos'].result == 'success' && needs['build-windows'].result == 'success' &&
+            ((needs['build-windows'].outputs.installer == 'true' && needs['sign-windows'].result == 'success') ||
+             (needs['build-windows'].outputs.installer == 'false' && needs['sign-windows'].result == 'skipped'))) ||
           (needs['build-macos'].result == 'skipped' && needs['build-windows'].result == 'skipped' &&
             needs['release-mode'].outputs.npm_only == 'true')
         )
@@ -264,7 +367,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [release-mode, publish-package, build-macos, build-windows]
+    needs: [release-mode, publish-package, build-macos, build-windows, sign-windows]
     if: >-
       ${{
         always() &&
@@ -287,6 +390,8 @@ jobs:
 
       - name: Verify release assets
         shell: bash
+        env:
+          WINDOWS_INSTALLER: ${{ needs.build-windows.outputs.installer }}
         run: |
           expected=(
             "release-assets/Hypervibe-${GITHUB_REF_NAME#v}-arm64.dmg"
@@ -296,6 +401,14 @@ jobs:
             "release-assets/Hypervibe-${GITHUB_REF_NAME#v}-windows-x64-preview.zip"
             "release-assets/Hypervibe-${GITHUB_REF_NAME#v}-windows-x64-preview.zip.sha256"
           )
+          if [[ "$WINDOWS_INSTALLER" == true ]]; then
+            expected+=(
+              "release-assets/Hypervibe-${GITHUB_REF_NAME#v}-windows-x64.msix"
+              "release-assets/Hypervibe-${GITHUB_REF_NAME#v}-windows-x64.msix.sha256"
+              "release-assets/Hypervibe.appinstaller"
+              "release-assets/Hypervibe.appinstaller.sha256"
+            )
+          fi
           for artifact in "${expected[@]}"; do
             if [[ ! -f "$artifact" ]]; then
               echo "Missing release asset: $artifact" >&2
@@ -310,9 +423,40 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          WINDOWS_INSTALLER: ${{ needs.build-windows.outputs.installer }}
+          PUBLISHER: ${{ vars.WINDOWS_SIGNING && fromJSON(vars.WINDOWS_SIGNING).publisher || '' }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --generate-notes \
-            --title "Hypervibe ${GITHUB_REF_NAME#v}"
+          options=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Hypervibe ${GITHUB_REF_NAME#v}")
+          if [[ "$WINDOWS_INSTALLER" != true ]]; then
+            gh release create "$GITHUB_REF_NAME" release-assets/* "${options[@]}"
+            exit
+          fi
+          # App Installer needs the correct media types. Use explicit asset
+          # uploads instead of the host's default MIME database for these two.
+          gh release create "$GITHUB_REF_NAME" release-assets/*.dmg release-assets/*.zip release-assets/*.sha256 \
+            "${options[@]}" --draft --notes "Windows: open Hypervibe.appinstaller. Verify the publisher matches $PUBLISHER."
+          id="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+          for path in release-assets/*.msix release-assets/*.appinstaller; do
+            type="application/${path##*.}"
+            actual="$(gh api --method POST -H "Content-Type: $type" --input "$path" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=${path##*/}" --jq .content_type)"
+            [[ "$actual" == "$type" ]] || exit 1
+          done
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: Check public Windows download headers after redirects
+        if: needs.build-windows.outputs.installer == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/$GITHUB_REPOSITORY/releases"
+          for path in release-assets/*.msix release-assets/*.appinstaller; do
+            url="$base/download/$GITHUB_REF_NAME/${path##*/}"
+            if [[ "$path" == *.appinstaller ]]; then url="$base/latest/download/Hypervibe.appinstaller"; fi
+            headers="$(curl --fail --silent --show-error --location --head --retry 3 --max-time 30 \
+              --output /dev/null --write-out '%{content_type} %header{content-length}' "$url")"
+            [[ "$headers" == "application/${path##*.} $(stat -c %s "$path")" ]] || {
+              echo "Published Windows file has an unexpected content type or length: $path" >&2
+              exit 1
+            }
+          done

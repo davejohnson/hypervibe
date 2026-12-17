@@ -48,7 +48,7 @@ func installFromFile(root string) {
 	}
 }
 
-func connectClaude(root string) {
+func connectClaude(root string, installed bool) {
 	err := zenity.Question("Connect Hypervibe to Claude Desktop?\n\nChoose Install in Claude, then look for Hypervibe under + → Connectors in a new chat. You can choose your app folder later.\n\nSetup won’t deploy your app or add hosting charges. You can return anytime from the rocket near the clock → Claude Desktop settings.",
 		zenity.Title("Hypervibe"), zenity.OKLabel("Connect"), zenity.ExtraButton("Get Claude"), zenity.CancelLabel("Later"))
 	switch {
@@ -61,17 +61,28 @@ func connectClaude(root string) {
 		showError("Could not open Claude Desktop setup. Try again from the rocket near the clock.")
 		return
 	}
-	bundle := filepath.Join(root, "Hypervibe.mcpb")
+	openExtension(root, installed, false)
+}
+
+func openExtension(root string, installed, manual bool) {
+	folder, err := extensionFolder(root, installed)
+	if err != nil {
+		showError("Could not prepare the Claude extension. Check free space and access to your Windows profile, then try again from Claude Desktop settings.")
+		return
+	}
+	bundle := filepath.Join(folder, extensionName)
 	if info, err := os.Lstat(bundle); err != nil || !info.Mode().IsRegular() {
 		showError("The Hypervibe extension is missing. Extract the entire Windows ZIP and open Hypervibe.exe from the extracted folder.")
 		return
 	}
-	if err := openItem(bundle); err != nil {
-		installFromFile(root)
+	if manual {
+		installFromFile(folder)
+	} else if err := openItem(bundle); err != nil {
+		installFromFile(folder)
 	}
 }
 
-func claudeSettings(root string) {
+func claudeSettings(root string, installed bool) {
 	settings := systray.AddMenuItem("Claude Desktop settings", "")
 	var busy bool
 	add := func(title string, action func()) {
@@ -85,11 +96,11 @@ func claudeSettings(root string) {
 			action()
 		})
 	}
-	add("Connect or update…", func() { connectClaude(root) })
+	add("Connect or update…", func() { connectClaude(root, installed) })
 	add("How to check the connection…", func() { claudeInfo("Check the connection", checkClaude) })
 	add("Change app or disconnect…", func() {
 		claudeInfo("Manage Hypervibe in Claude", extensions+"\n\nSelect Hypervibe to change the app folder, disable the tools or remove the extension. Changing the rocket’s project won’t switch Claude. Check the app and environment in Claude before approving changes.")
 	})
-	add("Install from file…", func() { installFromFile(root) })
+	add("Install from file…", func() { openExtension(root, installed, true) })
 	add("Get Claude Desktop…", getClaude)
 }

@@ -17,7 +17,8 @@ function usage() {
 
 Build, validate, commit, tag, and publish a Hypervibe release from main.
 Every mode publishes the npm package and verified backup helper image.
-The default mode also publishes Apple Silicon and Intel DMGs and the unsigned Windows preview ZIP.
+The default mode also publishes Apple Silicon and Intel DMGs, the Windows preview ZIP
+and the signed Windows installer when Microsoft Artifact Signing is configured.
 
 Options:
   --dry-run   Validate git state and print the release plan without changing files

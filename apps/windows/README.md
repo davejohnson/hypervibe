@@ -1,21 +1,32 @@
 # Hypervibe for Windows
 
-This unsigned x64 preview connects Hypervibe to Claude Desktop and can show project status from the rocket near the Windows clock. It includes its own runtime. You don't need npm, Node.js, Claude Code, a terminal or any configuration edits.
+Hypervibe connects Claude Desktop and shows project status from the rocket near the Windows clock. You don't need npm, Node.js, Claude Code, a terminal or any configuration edits.
+
+## Install on Windows x64
+
+Install [Claude Desktop for Windows](https://claude.com/download) and sign in first. Look for the files below in the [latest release](https://github.com/davejohnson/hypervibe/releases/latest) or use the preview ZIP your teammate sent you. If neither Windows download is listed, wait for a Windows release. Never install a test certificate to run a preview.
+
+- **Signed installer, when available.** Requires Windows 10 build 19041 or later and [Windows App Installer](https://learn.microsoft.com/en-us/windows/msix/app-installer/install-update-app-installer). Download **Hypervibe.appinstaller**. Quit any portable copy first. Open the downloaded file and confirm the publisher matches the release notes. If it differs or is missing, stop. Choose **Install**, then open **Hypervibe** from Start. Your saved tray project carries over. Opening the MSIX directly skips the update subscription.
+- **Portable preview.** Extract the entire ZIP ending in **windows-x64-preview.zip** (or the ZIP you received) to a folder you trust. Open **Hypervibe.exe** inside the Hypervibe folder. The preview is unsigned. If Windows blocks it, check with the sender. To update, quit the rocket, extract the new ZIP to a fresh folder and open the new copy.
+
+With the signed installer, Windows checks at launch and periodically in the background. Quit and reopen Hypervibe to let a pending update finish. Check its version in Windows Settings under Apps. **Both editions need a separate Claude update** from **Claude Desktop settings → Connect or update…** in the rocket menu.
+
+**Start at sign-in is off by default.** Each launch checks the saved project's default environment, which can be production, and can wake a sleeping service. To change this setting for the installed app, click the rocket → **Start with Windows…** and turn **Hypervibe** on or off in Windows Settings. If the rocket is hidden, check the up arrow next to the clock.
 
 ## Connect Claude Desktop
 
-1. Install [Claude Desktop for Windows](https://claude.com/download) and sign in. Extract the entire Hypervibe Windows preview ZIP to a folder you trust. Windows may warn that the preview is unsigned.
-2. Open **Hypervibe.exe** and choose **Connect**. If you chose **Later** or already use the tray app, click the rocket near the clock (check hidden icons), then **Claude Desktop settings → Connect or update…**.
+1. Open Claude Desktop. If you chose **Get Claude** in Hypervibe, finish installing Claude and return to the rocket menu.
+2. Choose **Connect** when Hypervibe opens. If you chose **Later** or already use the tray app, click the rocket near the clock, then **Claude Desktop settings → Connect or update…**.
 3. In Claude, review the Hypervibe extension and choose **Install**. Leave **App folder** blank to connect now. Project work requires [Git for Windows](https://git-scm.com/install/windows) and the top folder of a Git project you trust. A new project doesn't need Hypervibe settings yet. Installing the extension does not sign you in to a cloud account or deploy anything.
 4. In a new Claude chat, click **+ → Connectors** and look for **Hypervibe**. Try asking “Use Hypervibe to list the hosting providers it supports. Don’t change anything.” You can find these steps again under **Claude Desktop settings → How to check the connection…**.
 
-If Windows doesn't open Claude, choose **Claude Desktop settings → Install from file…**. In Claude, open **Settings → Desktop app → Manage** next to **Extensions** (older versions use **Settings → Extensions**). Under **Advanced settings → Extension Developer**, choose **Install Extension…** and open **Hypervibe.mcpb** in the extracted folder. Finish steps 3 and 4. If your organization blocks custom extensions, ask its administrator. See [Claude's guide to desktop extensions](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop).
+If Windows doesn't open Claude, choose **Claude Desktop settings → Install from file…** and **Show folder**. In Claude, open **Settings → Desktop app → Manage** next to **Extensions** (older versions use **Settings → Extensions**). Under **Advanced settings → Extension Developer**, choose **Install Extension…** and open **Hypervibe.mcpb** in the folder Hypervibe showed you. Finish steps 3 and 4. If your organization blocks custom extensions, ask its administrator. See [Claude's guide to desktop extensions](https://support.claude.com/en/articles/10949351-getting-started-with-local-mcp-servers-on-claude-desktop).
 
-If the extension is missing from **Connectors**, enable Hypervibe in Claude's extension settings, clear an invalid app folder and restart Claude. You can change the folder, disable the extension or uninstall it there too. Check for an existing Hypervibe connection before adding another. Claude installs its own copy. Use **Connect or update…** from the new preview to offer Claude an update.
+If the extension is missing from **Connectors**, enable Hypervibe in Claude's extension settings, clear an invalid app folder and restart Claude. You can change the folder, disable the extension or uninstall it there too. Check for an existing Hypervibe connection before adding another. **Claude keeps its own copy.** After a tray update, use **Connect or update…** to offer Claude the new extension.
 
 ## Check a project from the rocket menu
 
-With Git available, click **Choose project…** and select a trusted checkout containing `.hypervibe/spec.json`. This starts a status check. Claude keeps its own folder choice. Check the app and environment in Claude before approving changes. **Environment** temporarily changes the tray environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment. **Refresh** runs a new check. **Quit Hypervibe** stops the check and exits.
+With Git available, click **Choose project…** (or **Project** with the current name) and select a trusted checkout containing `.hypervibe/spec.json`. This starts a status check. Claude keeps its own folder choice. Check the app and environment in Claude before approving changes. **Environment** temporarily changes the tray environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment. **Refresh** runs a new check. **Quit Hypervibe** stops the check and exits.
 
 The tray follows the Mac companion's [environment rules](../../docs/macos-companion-design.md#refresh-and-action-boundaries). With no primary it opens on production, then the first environment by name. A check can wake a sleeping public service. It runs at startup, on selection and on manual refresh. There is no background polling.
 
@@ -24,7 +35,9 @@ The tray follows the Mac companion's [environment rules](../../docs/macos-compan
 - **Signed in as …** names the account this project chose on this computer, with **Sign out of <cloud>** under it. When that account is signed out the menu offers **Sign in to <cloud>…** instead, which opens the cloud's sign-in page in the browser. Being signed out is not a warning: checks keep running with the deployment's own access. A project with no chosen account shows neither row.
 - The deploy line uses recent runs for the selected environment. Recent GitHub activity can add a newer deployment and the latest repository merge. Partial history means a source could not be read.
 
-This preview has no installer or automatic updater. To remove it, uninstall the extension in Claude, quit the tray app and delete the extracted folder and saved project path. Leave your project and Hypervibe data in place.
+To remove Hypervibe, quit the tray and use **Windows Settings → Apps → Installed apps → Hypervibe → Uninstall** or delete the portable folder. Remove the extension separately in Claude. Your projects and local Hypervibe settings remain. You can delete the exported installer copy in `%LOCALAPPDATA%\Hypervibe\Claude`.
+
+Maintainers can follow the [Windows signing and release guide](installer/README.md).
 
 ## Build from source
 
