@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { configurationDigest } from '../../engine/opentofu/workspace.js';
+import { changedPaths } from '../../engine/opentofu/plan-mapping.js';
 import type { EngineConfiguration } from '../../../domain/ports/infrastructure-engine.port.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 import { GcpBootstrapClient, type GcpIamBinding } from './gcp-bootstrap.client.js';
@@ -12,6 +13,38 @@ const poolAddress = 'google_iam_workload_identity_pool.ci_github';
 const providerAddress = 'google_iam_workload_identity_pool_provider.ci_github';
 const accountAddress = 'google_service_account.ci_release';
 const roleAddress = 'google_project_iam_custom_role.ci_schedule_start';
+
+export interface CiReleaseTransfer { before: string; after: string; provider: string }
+
+/** Imports establish existing resource identities. The only permitted cloud
+ * change is the exact provider condition verified against the GitHub transfer. */
+export function verifyCiTransferPlan(raw: unknown, move: CiReleaseTransfer, imports: EngineConfiguration['imports']) {
+  const row = z.object({ address: z.string(), type: z.string(), name: z.string(), index: z.unknown().optional(), module_address: z.unknown().optional(),
+    mode: z.literal('managed'), previous_address: z.never().optional(),
+    deposed: z.never().optional(), deposed_key: z.never().optional(), provider_name: z.string(),
+    change: z.object({ actions: z.tuple([z.enum(['update', 'no-op'])]), importing: z.object({ id: z.string() }).optional(),
+      before: z.record(z.string(), z.unknown()), after: z.record(z.string(), z.unknown()), after_unknown: z.unknown() }) });
+  const parsed = z.object({ resource_changes: z.array(row) }).safeParse(raw);
+  if (!parsed.success) return false;
+  let found = false;
+  for (const resource of parsed.data.resource_changes) {
+    const { address, provider_name, change } = resource;
+    if (change.importing && change.importing.id !== imports?.[address]) return false;
+    if (address !== providerAddress) {
+      if (change.actions[0] !== 'no-op') return false;
+      continue;
+    }
+    const updating = move.before !== move.after;
+    if (found || resource.type !== 'google_iam_workload_identity_pool_provider' || resource.name !== 'ci_github' ||
+      'index' in resource || 'module_address' in resource || provider_name !== 'registry.opentofu.org/hashicorp/google' ||
+      change.before.id !== move.provider || change.before.attribute_condition !== move.before ||
+      !isDeepStrictEqual(change.after, { ...change.before, attribute_condition: move.after }) ||
+      change.actions[0] !== (updating ? 'update' : 'no-op') ||
+      !isDeepStrictEqual(changedPaths(change.before, change.after, change.after_unknown), updating ? [['attribute_condition']] : [])) return false;
+    found = true;
+  }
+  return found;
+}
 
 const legacyMapping = { 'google.subject': 'assertion.sub', 'attribute.repository': 'assertion.repository', 'attribute.ref': 'assertion.ref' };
 const numericMapping = { 'google.subject': 'assertion.sub', 'attribute.repository_id': 'assertion.repository_id' };
@@ -69,10 +102,11 @@ export async function verifyScopedReleaseBoundary(input: {
 export async function reviewCiIdentityAdoption(input: {
   project: string; number: string; repository: string; repositoryId: string; releases: GcpCiReleaseScope[];
   runtimeServiceAccountEmail: string; token: string; configuration: EngineConfiguration;
-  recordedIdentities: RecordedCiIdentity[]; previouslySubmitted: boolean;
+  recordedIdentities: RecordedCiIdentity[]; previouslySubmitted: boolean; transferredFrom?: string;
 }): Promise<{ existingResourceAddresses: string[]; allowImportAddresses?: string[]; allowReplaceAddresses?: string[];
-  ciReleaseAdoptionDigest?: string; legacy?: true }> {
-  const { project, number, recordedIdentities, configuration } = input;
+  ciReleaseAdoptionDigest?: string; legacy?: true; ciReleaseTransfer?: CiReleaseTransfer }> {
+  const { project, number, recordedIdentities, configuration, transferredFrom } = input;
+  if (transferredFrom && (!recordedIdentities.length || recordedIdentities.length !== input.releases.length)) throw new Error(nativeUnknown);
   const headers = { Authorization: 'Bearer ' + input.token };
   async function read(url: string): Promise<unknown> {
     const response = await fetchWithRetry(url, { headers });
@@ -96,7 +130,8 @@ export async function reviewCiIdentityAdoption(input: {
     return { existingResourceAddresses: present };
   }
   const email = ciReleaseIdentity(project);
-  if (!recordedIdentities.every(record => record.repository === input.repository && record.provider === providerName && record.releaseIdentity === email)
+  if (!recordedIdentities.every(record => (record.repository === input.repository || (transferredFrom && record.repository === transferredFrom))
+      && record.provider === providerName && record.releaseIdentity === email)
     || !account || account.disabled || account.displayName !== 'Hypervibe CI releases (image updates only)') throw new Error(nativeUnknown);
   const active = { state: z.literal('ACTIVE'), disabled: z.literal(false).optional() };
   checked(z.object({ name: z.literal(poolName), displayName: z.literal('Hypervibe GitHub Actions'),
@@ -106,10 +141,16 @@ export async function reviewCiIdentityAdoption(input: {
     attributeCondition: z.string(), attributeMapping: z.record(z.string(), z.string()) }), provider);
   const legacy = isDeepStrictEqual(trust.attributeMapping, legacyMapping) && trust.attributeCondition === "assertion.repository == '" + input.repository + "'";
   const numericPrefix = "assertion.repository_id == '" + input.repositoryId + "' && assertion.repository == '" + input.repository + "' && (";
-  if (!legacy && !(isDeepStrictEqual(trust.attributeMapping, numericMapping) && trust.attributeCondition.startsWith(numericPrefix))) throw new Error(nativeUnknown);
+  // After an interrupted apply Google may already have the new name. Neither
+  // endpoint of the move admits a change to the workflow set or the principal.
+  if (transferredFrom) {
+    const before = ciTrustCondition({ ...input, repository: transferredFrom });
+    if (!isDeepStrictEqual(trust.attributeMapping, numericMapping)
+      || (trust.attributeCondition !== before && trust.attributeCondition !== ciTrustCondition(input))) throw new Error(nativeUnknown);
+  } else if (!legacy && !(isDeepStrictEqual(trust.attributeMapping, numericMapping) && trust.attributeCondition.startsWith(numericPrefix))) throw new Error(nativeUnknown);
   // Native state can already own an older scope during a failed narrowing. Only
   // its normal in-place update is eligible; an unrecognized scope cannot be imported.
-  const managedUpdateOnly = !legacy && !matchesCurrentScopes(input, trust.attributeCondition);
+  const managedUpdateOnly = !transferredFrom && !legacy && !matchesCurrentScopes(input, trust.attributeCondition);
   if (managedUpdateOnly) {
     const priorScopes = workflowScopes(trust.attributeCondition);
     if (!input.previouslySubmitted || !matchesCurrentScopes({ ...input, releases: priorScopes }, trust.attributeCondition)) throw new Error(nativeUnknown);
@@ -138,8 +179,9 @@ export async function reviewCiIdentityAdoption(input: {
 
   // The pinned Google provider uses the project slug in OpenTofu identity fields even
   // when Google's IAM REST resource names use the permanent project number.
+  const providerId = providerName.replace('projects/' + number + '/', 'projects/' + project + '/');
   const imports: Record<string, string> = { [accountAddress]: account.name, [poolAddress]: poolName.replace('projects/' + number + '/', 'projects/' + project + '/'),
-    [providerAddress]: providerName.replace('projects/' + number + '/', 'projects/' + project + '/') };
+    [providerAddress]: providerId };
   if (role !== undefined) imports[roleAddress] = roleName;
   const member = 'serviceAccount:' + email;
   const reviewedRoles = new Set<string>([...CI_RELEASE_PROJECT_ROLES, roleName]);
@@ -172,12 +214,15 @@ export async function reviewCiIdentityAdoption(input: {
   }
   const legacyGrant = hasGrant(releasePolicy.bindings, 'roles/iam.workloadIdentityUser', oldMember);
   const numericGrant = hasGrant(releasePolicy.bindings, 'roles/iam.workloadIdentityUser', numericMember);
+  if (transferredFrom && (legacyGrant || !numericGrant || Object.keys(configuration.resources).some(address => !imports[address])))
+    throw new Error('The existing Google release resources or grants differ from the recorded setup. Review those changes separately before moving the repository.');
   const grantAddress = 'google_service_account_iam_member.ci_github';
   if (legacyGrant && !numericGrant) imports[grantAddress] = [account.name, 'roles/iam.workloadIdentityUser', oldMember].join(' ');
   const existingResourceAddresses = Object.keys(imports);
   if (managedUpdateOnly) delete imports[providerAddress];
   configuration.imports = imports;
   return { existingResourceAddresses, allowImportAddresses: Object.keys(imports),
+    ...(transferredFrom && { ciReleaseTransfer: { before: trust.attributeCondition, after: ciTrustCondition(input), provider: providerId } }),
     ...(legacyGrant && !numericGrant && { allowReplaceAddresses: [grantAddress] }),
     ...(legacy && { legacy: true as const }),
     ciReleaseAdoptionDigest: configurationDigest({ resources: {}, files: { identity: { account: account.uniqueId, runtime: runtime.uniqueId,

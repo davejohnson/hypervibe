@@ -48,11 +48,15 @@ export function storeIdentity(binding: ProjectStateBinding) {
 }
 
 const transferSchema = z.object({ repositoryId: z.number().int().positive(), repository: z.string().min(1), store: z.string() }).strict();
-export function stateRepository(binding: ProjectStateBinding, local?: Record<string, unknown>) {
-  if (local?.githubTransfer === undefined) return binding.repository;
+export function verifiedStateTransfer(binding: ProjectStateBinding, local?: Record<string, unknown>) {
+  if (local?.githubTransfer === undefined) return;
   const receipt = transferSchema.parse(local.githubTransfer);
   if (receipt.store !== storeIdentity(binding)) throw new Error('The transferred repository belongs to a different state store.');
-  return receipt.repository.toLowerCase();
+  return receipt;
+}
+
+export function stateRepository(binding: ProjectStateBinding, local?: Record<string, unknown>) {
+  return verifiedStateTransfer(binding, local)?.repository.toLowerCase() ?? binding.repository;
 }
 
 export const projectStateReviewSchema = z.object({ step: z.enum(['setup', 'transfer', 'reuse']), existingStore: z.string().regex(/^[a-f0-9]{64}$/).optional(), configuration: z.string(), setupPlanId: z.uuid().optional(),

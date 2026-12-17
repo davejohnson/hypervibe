@@ -168,6 +168,79 @@ describe('launch exact saved-plan approval', () => {
     const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValue({ success: true, actions: [] } as never);
     return { ...f, spec, grant, launch: () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging' }) };
   }
+  it.each(['verified', 'missing', 'different ID', 'different release'])('checks local transfer proof before planning for a new GitHub owner (%s)', async proof => {
+    const f = ciFixture({ staging: currentProject });
+    const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging');
+    if (!env) throw new Error('Expected a staging environment');
+    const repository = 'start/shop';
+    const region = 'us-central1';
+    const store = { provider: 'gcp', project: currentProject, region,
+      bucket: 'hv-state-' + canonicalJsonSha256([repository, f.project.name, currentProject, region]).slice(0, 24) };
+    const identity = { project: f.project.id, environment: env.id, repository, store };
+    const ci = { repository, trust: proof === 'different release' ? 'x'.repeat(64) : 'fb4909f44b5f44f4775d61448ddd8307d692b8129f526ef60566192a15a5fa46',
+      provider: 'projects/123456789/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+      releaseIdentity: 'hypervibe-release@' + currentProject + '.iam.gserviceaccount.com' };
+    f.ctx.repos.environments.updatePlatformBindings(env.id, {
+      projectState: { ...identity, version: 1, stage: 'active', partitions: [{ environmentId: env.id, partition: 'environment' }] },
+      ...(proof !== 'missing' && { githubTransfer: { repository: repo, repositoryId: proof === 'different ID' ? 999 : 123, store: canonicalJsonSha256(identity) } }),
+      engine: { kind: 'opentofu', ci }, services: { web: { serviceId: 'running-web' } },
+    });
+    const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', stopAfter: 'ci-workflow' });
+    if (proof === 'verified') {
+      expect(result.data).toMatchObject({ status: 'needs_access' });
+      expect(f.grant).toHaveBeenCalledWith(expect.objectContaining({ transferredFrom: repository, repository: repo, repositoryId: '123', confirm: false }));
+    } else {
+      expect(f.grant).not.toHaveBeenCalled();
+      expect(preparation.getDefaultAdminAccessToken).not.toHaveBeenCalled();
+    }
+    expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
+  });
+  it.each([false, true])('records all shared release receipts together and reuses them on the next launch (concurrent change %s)', async conflict => {
+    const f = ciFixture({ staging: currentProject, second: currentProject });
+    const repository = 'start/shop';
+    const region = 'us-central1';
+    const provider = 'projects/123456789/locations/global/workloadIdentityPools/hypervibe-github/providers/github';
+    const releaseIdentity = 'hypervibe-release@' + currentProject + '.iam.gserviceaccount.com';
+    const store = { provider: 'gcp', project: currentProject, region,
+      bucket: 'hv-state-' + canonicalJsonSha256([repository, f.project.name, currentProject, region]).slice(0, 24) };
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'second' });
+    for (const env of f.ctx.repos.environments.findByProjectId(f.project.id)) {
+      const identity = { project: f.project.id, environment: env.id, repository, store };
+      const ci = { repository, provider, releaseIdentity, trust: 'a5fa8ff7724554f35a7ab2515a5a959887996e1241b7cc8d2d5cc501d58a5e7c' };
+      f.ctx.repos.environments.updatePlatformBindings(env.id, {
+        provider: 'cloudrun', projectId: currentProject, environmentId: region,
+        projectState: { ...identity, version: 1, stage: 'active', partitions: [{ environmentId: env.id, partition: 'environment' }] },
+        githubTransfer: { repository: repo, repositoryId: 123, store: canonicalJsonSha256(identity) },
+        engine: { kind: 'opentofu', ci }, services: { web: { serviceId: 'running-web' } },
+      });
+    }
+    const launch = () => f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', stopAfter: 'ci-workflow' });
+    f.grant.mockImplementationOnce(async () => {
+      if (conflict) {
+        const other = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;
+        f.ctx.repos.environments.updatePlatformBindings(other.id, { services: { web: { serviceId: 'new-web' } } });
+      }
+      return { success: true, mode: 'preview', ciReleaseAlreadyCurrent: true, actions: [], projectNumber: '123456789', provider, releaseIdentity };
+    });
+    const result = await launch();
+    if (conflict) {
+      expect(JSON.stringify(result)).toContain('binding changed during the transfer');
+      for (const env of f.ctx.repos.environments.findByProjectId(f.project.id))
+        expect(env.platformBindings.engine).toMatchObject({ ci: { repository } });
+      expect(f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')?.platformBindings.services)
+        .toEqual({ web: { serviceId: 'new-web' } });
+      return;
+    }
+    expect(result, JSON.stringify(result)).toMatchObject({ data: { status: 'ready' } });
+    for (const env of f.ctx.repos.environments.findByProjectId(f.project.id)) {
+      expect(env.platformBindings.engine).toMatchObject({ ci: { repository: repo, provider, releaseIdentity,
+        trust: '08e7a2fcf81988d068164d8b678dc7ab5b9410bc1e06635f7327344dc0e12300' } });
+    }
+    vi.spyOn(ciAccess, 'matchesAppliedCiReleaseAccess').mockReturnValue(true);
+    expect(await launch()).toMatchObject({ data: { status: 'ready' } });
+    expect(f.grant).toHaveBeenCalledOnce();
+    expect(preparation.getDefaultAdminAccessToken).toHaveBeenCalledOnce();
+  });
   it('previews and applies only the reviewed Google release workflow access for an existing app', async () => {
     const f = ciFixture({ staging: currentProject });
     const env = f.ctx.repos.environments.findByProjectAndName(f.project.id, 'staging')!;

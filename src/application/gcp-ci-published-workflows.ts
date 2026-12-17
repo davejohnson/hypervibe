@@ -7,8 +7,8 @@ import type { RecordedCiIdentity } from '../adapters/providers/gcp/gcp-ci-identi
 
 type RetainedRelease = GcpCiReleaseScope & RecordedCiIdentity;
 
-/** A repository-wide legacy provider also admits older published jobs without a GitHub environment.
- * Narrowing that trust must not quietly disable a working release from another branch. */
+/** Both a legacy upgrade and a repository transfer must preserve every published
+ * release branch, trigger, GitHub environment and Google identity. */
 export async function verifyPublishedGcpWorkflows(github: Pick<GitHubAdapter, 'getRef' | 'getFileContent'>,
   repository: string, defaultBranch: string | undefined, releases: RetainedRelease[]) {
   if (!defaultBranch || !releases.length) throw new Error('GitHub could not verify the published release workflows for this Google project.');
