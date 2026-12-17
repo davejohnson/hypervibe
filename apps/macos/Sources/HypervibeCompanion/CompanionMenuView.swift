@@ -148,7 +148,8 @@ struct CompanionMenuView: View {
             let chosen = model.signIns[project.id]?.state(forCloud: cloud)
             let account: String? = switch chosen?.state {
             case .signedIn(let name): name
-            case .signInNeeded(let name): name ?? "not signed in"
+            // Being signed out is not a problem with the app: the line just offers the way in.
+            case .signInNeeded(let name): name
             case .noAccount, nil:
                 // Named as this Mac's login, because the project chose none of its own.
                 model.cloudAccounts?.account(for: cloud).map { account in
@@ -156,8 +157,37 @@ struct CompanionMenuView: View {
                 }
             }
             let signedIn = if case .signedIn = chosen?.state { true } else { false }
+            let signedOut = if case .signInNeeded = chosen?.state { true } else { false }
+            let working = model.signInWork[project.id] != nil
             // Only a known problem is worth words here.
             let status = ConnectionNeed.combinedStatus(hosting.needs)
+            if signedOut, let login = chosen?.login {
+                // The way in sits where the name would be.
+                HStack(spacing: 6) {
+                    if namesCloud {
+                        ProviderLogo(provider: hosting.provider, size: 16)
+                    } else {
+                        Image(systemName: "person.fill").font(.system(size: 10)).foregroundStyle(CompanionColor.muted)
+                    }
+                    if let account {
+                        Text(verbatim: account).font(.terminal(11)).foregroundStyle(CompanionColor.text)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    Button {
+                        Task { await model.signIn(projectID: project.id, provider: login) }
+                    } label: {
+                        Text(working ? "finish in browser…" : "sign in ↗").font(.terminal(11))
+                            .foregroundStyle(working ? CompanionColor.muted : CompanionColor.signal)
+                            .frame(height: 16).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .clickTargetCursor()
+                    .disabled(working)
+                    .help(model.signInErrors[project.id] ?? "Sign in to \(cloud). Hypervibe keeps you signed in on this Mac.")
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 16)
+            } else {
             HStack(spacing: 4) {
             Button {
                 showConnections(project, provider: hosting.needs.first?.provider ?? hosting.provider)
@@ -192,20 +222,13 @@ struct CompanionMenuView: View {
                 }
                 .buttonStyle(.plain)
                 .clickTargetCursor()
-                .disabled(model.signInWork[project.id] != nil)
+                .disabled(working)
                 .accessibilityLabel("Sign out of \(cloud)")
                 .help("Sign out of \(cloud) on this Mac")
             }
             }
+            }
         }
-    }
-
-    /// The cloud this environment needs a person to sign in to, if any.
-    private func signInNeeded(_ project: CompanionProject) -> (cloud: String, login: String)? {
-        guard let hosting = hosting(project) else { return nil }
-        let cloud = ProviderLogo.displayName(for: hosting.provider)
-        guard let chosen = model.signIns[project.id]?.state(forCloud: cloud), case .signInNeeded = chosen.state else { return nil }
-        return (cloud, chosen.login)
     }
 
     @ViewBuilder
@@ -273,21 +296,7 @@ struct CompanionMenuView: View {
             (environment.observation == nil && environment.publicEndpointHealth == nil))
         let failedDeploy = model.activity[project.id]?.events.first { $0.status != nil }
             .flatMap { $0.status == .failed ? $0 : nil }
-        let siteDown = environment.publicEndpointHealth?.contains { !$0.ok } == true
-        // Without the sign-in Hypervibe cannot look, so it outranks everything but a site visitors cannot reach.
-        if !siteDown, let needed = signInNeeded(project) {
-            let working = model.signInWork[project.id] != nil
-            attention(working ? "Finish in your browser" : "Sign in to \(needed.cloud)",
-                tone: CompanionColor.warning, more: 0) {
-                Button(working ? "Waiting…" : "Sign in ↗") {
-                    Task { await model.signIn(projectID: project.id, provider: needed.login) }
-                }
-                .buttonStyle(CompanionActionButtonStyle(tone: CompanionColor.warning))
-                .clickTargetCursor()
-                .disabled(working)
-            }
-            .help(model.signInErrors[project.id] ?? "Opens \(needed.cloud)'s own sign-in page. Hypervibe keeps you signed in on this Mac.")
-        } else if !waiting, let issue = state.issues.first {
+        if !waiting, let issue = state.issues.first {
             attention(
                 // The tab or the bar already names the environment.
                 issue.id.hasSuffix("|check-failed") ? "Hypervibe couldn't check this environment"
@@ -342,7 +351,7 @@ struct CompanionMenuView: View {
             if waiting {
                 Text("checking…")
             } else if let check = environment.appCheck {
-                Text("\(check.latencyMs) ms")
+                Text("\(check.latencyMs) ms").lineLimit(1).fixedSize()
             } else if environment.appURL != nil, state.issues.isEmpty {
                 Text(state.label.lowercased())
             }
@@ -738,12 +747,7 @@ struct EnvironmentTabs: View {
                                 ProviderLogo(provider: provider, size: 13)
                             }
                             Text(environment.name).font(.terminal(11, weight: .medium))
-                            let checked = EnvironmentStatus.evaluate(environment, projectName: snapshot.projectName).level
-                            let provider = environment.resources.first(where: { $0.kind == .service })?.desiredProvider
-                            let needsSignIn = if case .signInNeeded = provider.flatMap({
-                                model.signIns[snapshot.projectID]?.state(forCloud: ProviderLogo.displayName(for: $0))
-                            })?.state { true } else { false }
-                            let level = needsSignIn ? max(checked, .attention) : checked
+                            let level = EnvironmentStatus.evaluate(environment, projectName: snapshot.projectName).level
                             if level > .unknown {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.system(size: 9)).foregroundStyle(level.color)

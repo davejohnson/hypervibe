@@ -316,11 +316,11 @@ the saved record only and never contacts a cloud or opens a browser.
 
 - The account line shows the project's chosen account. With none chosen it
   shows this Mac's default identity, labelled "(this Mac)".
-- A cloud that needs a sign-in marks its environment tabs amber and takes the
-  top slot with "Sign in to <cloud>" and one button, ahead of everything
-  except a site visitors cannot reach: without the sign-in Hypervibe cannot
-  look. The button calls `action="login"` and keeps the session open until
-  the browser sign-in ends, because that session serves the page.
+- Being signed out is not an alert: the app keeps running and its checks use
+  the deployment's own access. The account line shows a small "sign in"
+  link where the name would be, and nothing turns amber. The link calls
+  `action="login"` and keeps the session open until the browser sign-in
+  ends, because that session serves the page.
 - A signed-in account has a sign-out icon beside it (`action="logout"`). It
   deletes the saved sign-in on this Mac and keeps the account choice.
 
