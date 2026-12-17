@@ -6,7 +6,8 @@ import type {
   CommandRegistrar,
 } from '../../application/commands.js';
 import { CommandRegistry } from '../../application/commands.js';
-import type { CommandEnvelope } from '../../application/results.js';
+import { commandError, type CommandEnvelope } from '../../application/results.js';
+import { findRepoRoot } from '../../domain/spec/repo-spec-file.js';
 import { formatCommandResult } from '../../application/presentation.js';
 import { fileURLToPath } from 'node:url';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
@@ -32,7 +33,8 @@ export function toMcpToolResponse(
 function registerDefinition(
   server: McpServer,
   registry: CommandRegistry,
-  definition: CommandDefinition
+  definition: CommandDefinition,
+  extensionFolder?: string | null
 ): void {
   server.registerTool(
     definition.id,
@@ -50,7 +52,16 @@ function registerDefinition(
     async (args) => {
       const capabilities = server.server.getClientCapabilities();
       let workspaceDirectories: string[] | undefined;
-      if (capabilities?.roots) {
+      if (extensionFolder !== undefined) {
+        // Recheck the pick on every call. If a checkout disappears, Git
+        // discovery could otherwise walk up to an unrelated parent project.
+        if (findRepoRoot(extensionFolder ?? process.cwd()) !== extensionFolder) {
+          return toMcpToolResponse(commandError('VALIDATION',
+            'In Claude’s Hypervibe extension, choose the top folder of a Git project or clear the folder to connect without a project.'), definition.id);
+        }
+        // An empty selection excludes the legacy single-project fallback.
+        workspaceDirectories = extensionFolder ? [extensionFolder] : [];
+      } else if (capabilities?.roots) {
         try {
           const { roots } = await server.server.listRoots();
           workspaceDirectories = roots.flatMap((root) => {
@@ -76,10 +87,11 @@ function registerDefinition(
 
 export function registerCommandRegistry(
   server: McpServer,
-  registry: CommandRegistry
+  registry: CommandRegistry,
+  extensionFolder?: string | null
 ): void {
   for (const definition of registry.list()) {
-    registerDefinition(server, registry, definition);
+    registerDefinition(server, registry, definition, extensionFolder);
   }
 }
 

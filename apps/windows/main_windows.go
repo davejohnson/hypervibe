@@ -49,15 +49,9 @@ func main() {
 			return
 		}
 	}
-	// Complete onboarding before the tray can accept another selection.
-	saved, err := os.ReadFile(config)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-		engine.folder = chooseProject(config)
-	case err != nil:
-		showError("Cannot read your last project. Choose a folder again.")
-	default:
-		engine.folder = string(saved)
+	engine.folder, err = startup(config, func() { connectClaude(root) })
+	if err != nil {
+		showError("Could not load or save your Hypervibe settings. You can still choose a project or connect Claude Desktop from the rocket near the clock.")
 	}
 
 	var checks refresh
@@ -74,8 +68,9 @@ func tray(ctx context.Context, checks *refresh, engine client, config string) {
 	})
 	project := systray.AddMenuItem("Choose project…", "")
 	environments := systray.AddMenuItem("Environment", "")
+	claudeSettings(filepath.Dir(engine.node))
 	systray.AddSeparator()
-	health := systray.AddMenuItem("Choose a project folder to begin", "")
+	health := systray.AddMenuItem("Choose a project to see its status", "")
 	hosting := systray.AddMenuItem("", "")
 	account := systray.AddMenuItem("", "")
 	signIn := systray.AddMenuItem("", "")

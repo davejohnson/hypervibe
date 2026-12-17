@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { expectActionableConnectionSetup, parseToolEnvelope } from './tool-result.js';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import path from 'path';
 import { pathToFileURL } from 'url';
@@ -52,9 +52,9 @@ const EXPECTED_TOOLS = [
   'hv_cloud_pair', 'hv_cloud_requests', 'hv_cloud_secrets', 'hv_cloud_connections',
 ].sort();
 
-async function makeClient(workspaceRoot?: string, identity = { name: 'server-contract-client', version: '1.0.0' }) {
+async function makeClient(workspaceRoot?: string, identity = { name: 'server-contract-client', version: '1.0.0' }, extensionFolder?: string | null) {
   const { createServer } = await import('../../server.js');
-  const server = createServer();
+  const server = createServer(undefined, extensionFolder);
   const client = new Client(
     identity,
     workspaceRoot ? { capabilities: { roots: {} } } : undefined
@@ -283,6 +283,56 @@ describe('server tool surface', () => {
     expect(overMcp).toEqual(direct);
     await client.close();
     await server.close();
+  });
+
+  it('keeps the desktop extension on the chosen app when the client advertises another folder', async () => {
+    vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+    const other = path.join(tempDir, 'Other app');
+    const chosen = path.join(other, 'Chosen app');
+    for (const root of [chosen, other]) {
+      mkdirSync(path.join(root, '.git'), { recursive: true });
+      mkdirSync(path.join(root, '.hypervibe'));
+      writeFileSync(path.join(root, '.hypervibe', 'spec.json'), JSON.stringify({
+        version: 1, project: root === chosen ? 'chosen' : 'other',
+        runtime: { kind: 'node', version: '24' },
+        environments: { staging: { hosting: { provider: 'railway' }, services: {
+          worker: { workloadKind: 'worker', startCommand: 'npm run worker' },
+        } } },
+      }));
+    }
+    const { client, server } = await makeClient(other, undefined, chosen);
+    try {
+      expect(parseToolEnvelope(await client.callTool({ name: 'hv_spec', arguments: {} })))
+        .toMatchObject({ ok: true, data: { project: { name: 'chosen' } } });
+      const marker = path.join(chosen, '.git');
+      renameSync(marker, marker + '.old');
+      expect(parseToolEnvelope(await client.callTool({ name: 'hv_spec', arguments: {} })))
+        .toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+      renameSync(marker + '.old', marker);
+      expect(parseToolEnvelope(await client.callTool({ name: 'hv_spec', arguments: {} })))
+        .toMatchObject({ ok: true, data: { project: { name: 'chosen' } } });
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
+
+  it('does not select a saved app when the extension has no folder yet', async () => {
+    new ProjectRepository().create({ name: 'some-other-client' });
+    const { client, server } = await makeClient(undefined, undefined, null);
+    const cwd = process.cwd();
+    try {
+      process.chdir(tempDir);
+      for (const name of ['hv_spec', 'hv_status']) {
+        const result = parseToolEnvelope(await client.callTool({ name, arguments: {} }));
+        expect(result.ok).toBe(false);
+        expect(result.error?.code).toBe('AMBIGUOUS_PROJECT');
+      }
+    } finally {
+      process.chdir(cwd);
+      await client.close();
+      await server.close();
+    }
   });
 
   it('resolves omitted projects from the MCP client workspace root, not the server launch directory', async () => {
