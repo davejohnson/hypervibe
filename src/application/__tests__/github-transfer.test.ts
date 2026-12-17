@@ -1,3 +1,9 @@
+import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
+import * as publishedGit from '../production-git.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import * as install from '../../adapters/engine/opentofu/install.js';
+import * as preparation from '../../domain/services/cloud-prepare.execute.js';
+import * as ciAccess from '../infrastructure-engine-ci.js';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -14,6 +20,7 @@ import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
 import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandRegistry } from '../commands.js';
 import { createCommandContext } from '../context.js';
+import { recordTransferredRelease, reviewedReleaseOwners } from '../gcp-ci-release-scope.js';
 
 const from = 'builder/shop';
 const to = 'customer/shop';
@@ -92,9 +99,9 @@ beforeEach(() => {
     if (options.method !== 'GET') throw new Error('Unexpected write');
     const resource = new URL(url).pathname;
     if (resource === '/repos/' + from) return Response.json({ ...github, id: oldId });
-    if (resource === '/repos/' + to) return Response.json(github);
-    if (resource === '/repos/' + to + '/git/ref/heads%2Fmain') return Response.json({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'a'.repeat(40) } });
-    if (resource.startsWith('/repos/' + to + '/contents/.hypervibe/')) {
+    if (resource === '/repos/' + github.full_name) return Response.json(github);
+    if (resource === '/repos/' + github.full_name + '/git/ref/heads%2Fmain') return Response.json({ ref: 'refs/heads/main', object: { type: 'commit', sha: 'a'.repeat(40) } });
+    if (resource.startsWith('/repos/' + github.full_name + '/contents/.hypervibe/')) {
       const content = resource.endsWith('/spec.json') ? publishedSpec : publishedBindings;
       return Response.json({ content: Buffer.from(content).toString('base64') });
     }
@@ -102,7 +109,7 @@ beforeEach(() => {
   }));
 });
 afterEach(() => {
-  vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance();
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -137,6 +144,189 @@ it('keeps the old checkout guard until the reviewed move and opens the same two 
   }
   git('remote', 'set-url', 'origin', oldRemote);
   expect(await run()).toMatchObject({ ok: false });
+});
+
+const renamed = 'builder/new-shop';
+const localRelease = { repository: from, provider: 'projects/123456789/locations/global/workloadIdentityPools/hypervibe-github/providers/github',
+  releaseIdentity: 'hypervibe-release@shop-staging.iam.gserviceaccount.com',
+  trust: 'a1bbfae48d4f62c1b0b8520a767cfefb9d3a14e643e4d61ba7d6f8b0465e60b0' };
+
+const privateWeb = (uid: string) => ({ address: 'google_cloud_run_v2_service.web', type: 'google_cloud_run_v2_service',
+  mode: 'managed', values: { id: 'projects/shop-staging/locations/us-central1/services/running-web', uid } });
+
+function privateInstallation(explicit = false) {
+  // Older projects recorded only github.repository. The state on this computer
+  // and earlier release predate the rename and cannot come from the new checkout.
+  const region = 'us-central1';
+  const platformBindings = { provider: 'cloudrun', projectId: 'shop-staging', environmentId: region, region,
+    engine: { kind: 'opentofu', ci: localRelease }, services: { web: { serviceId: 'running-web', resourceUid: 'original-uid' } } };
+  const project = ctx.repos.environments;
+  for (const env of project.findByProjectId(projectId)) project.delete(env.id);
+  const env = project.importRecorded({ projectId, name: 'staging', platformBindings });
+  const state = join(root, 'engine', 'gcp', projectId, env.id, 'environment');
+  mkdirSync(state, { recursive: true });
+  const file = join(state, 'terraform.tfstate');
+  const key = join(state, 'passphrase.enc');
+  writeFileSync(file, 'retained private state');
+  writeFileSync(key, ctx.secretStore.encrypt('a'.repeat(43)));
+  vi.spyOn(install, 'ensureEngineBinary').mockResolvedValue({ ok: true, binary: 'fixture-tofu' });
+  const inspect = vi.spyOn(OpenTofuEngine.prototype, 'inspectState').mockImplementation(async request => ({
+    ok: true, present: true, value: request.project({ values: { root_module: { resources: [privateWeb('original-uid')] } } }),
+  }));
+  publishedSpec = JSON.stringify({ version: 1, project: name, ...(explicit && { gitRemoteUrl: oldRemote }), github: { repository: from }, environments: {
+    staging: { ...previous.environments.staging, hosting: { provider: 'cloudrun', region, ...(explicit && { managementState: 'local' }) } },
+  } });
+  publishedBindings = JSON.stringify({ version: 1, project: name, environments: { staging: { platformBindings } } });
+  writeFileSync(path('spec'), publishedSpec);
+  writeFileSync(path('bindings'), publishedBindings);
+  git('remote', 'set-url', 'origin', remote(renamed));
+  github.full_name = renamed;
+  ctx.repos.connections.upsertVerifiedBatch([{ provider: 'cloudrun', scope: from, credentialsEncrypted: ctx.secretStore.encryptObject({
+    projectId: 'shop-staging', runtimeServiceAccountEmail: 'runtime@shop-staging.iam.gserviceaccount.com',
+    credentials: JSON.stringify({ type: 'service_account', project_id: 'shop-staging', private_key: 'synthetic-test-key', client_email: 'synthetic@shop-staging.iam.gserviceaccount.com' }),
+  }) }]);
+  return { env, file, key, inspect, platformBindings };
+}
+
+it.each([false, true])('keeps a private Google installation through a verified rename (explicit origin %s)', async explicit => {
+  const { env, file, platformBindings } = privateInstallation(explicit);
+  const before = ctx.repos.connections.findByProviderAndScope('cloudrun', from);
+  const plan = await transfer();
+  expect(plan, JSON.stringify(plan)).toMatchObject({ ok: true, agentInstruction: { action: 'ask_user' },
+    data: { from, to: renamed, repositoryId: 725, changed: false, googleProjects: ['shop-staging'], updateSettings: true } });
+  expect(spec()).toEqual(publishedSpec);
+  expect(ctx.repos.connections.findByProviderAndScope('cloudrun', renamed)).toBeNull();
+  const result = await transfer(z.object({ confirmation: z.string().length(64) }).parse(plan.data).confirmation);
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, data: { changed: true } });
+  expect(JSON.parse(spec())).toMatchObject({ project: name, gitRemoteUrl: remote(renamed), github: { repository: renamed } });
+  expect(ctx.repos.connections.findByProviderAndScope('cloudrun', renamed)).toMatchObject({
+    id: before?.id, credentialsEncrypted: before?.credentialsEncrypted });
+  expect(ctx.repos.connections.findByProviderAndScope('cloudrun', from)).toBeNull();
+  expect(ctx.repos.connections.findByProviderAndScope('cloudrun', scoped(from))).toBeTruthy();
+  expect(readFileSync(file, 'utf8')).toBe('retained private state');
+  expect(readFileSync(path('bindings'), 'utf8')).toBe(publishedBindings);
+  const moved = ctx.repos.environments.findById(env.id);
+  if (!moved) throw new Error('Lost the local staging environment');
+  expect(publicPlatformBindings(moved)).toEqual(platformBindings);
+  const access = { projectId, repository: renamed, repositoryId: '725', gcpProjectId: 'shop-staging',
+    releases: [{ environmentName: 'staging', branch: 'main', autoDeploy: true }] };
+  const review = reviewedReleaseOwners(ctx, access);
+  expect(review.transferredFrom).toBe(from);
+  expect(() => reviewedReleaseOwners(ctx, { ...access, repositoryId: '726' })).toThrow();
+  expect(() => reviewedReleaseOwners(ctx, { ...access, gcpProjectId: 'other-project' })).toThrow();
+  expect(() => reviewedReleaseOwners(ctx, { ...access, releases: [{ environmentName: 'staging', branch: 'other', autoDeploy: true }] })).toThrow();
+  expect(await run()).toMatchObject({ ok: true });
+  expect(await transfer()).toMatchObject({ ok: false });
+  const updated = { ...localRelease, repository: renamed, trust: '03c77018b981ec61f59f49e28c0e1a3f323da7e6ea98a02efa479d5036602b12' };
+  recordTransferredRelease(ctx, review.transferredEnvironments, updated);
+  const after = ctx.repos.environments.findById(env.id);
+  expect(after?.platformBindings).toEqual({ ...platformBindings, engine: { kind: 'opentofu', ci: updated } });
+  expect(reviewedReleaseOwners(ctx, access).transferredFrom).toBeUndefined();
+  expect(() => recordTransferredRelease(ctx, review.transferredEnvironments, updated)).toThrow(/binding changed/);
+});
+
+it('rejects an approval if the local installation disappears during the review', async () => {
+  const { file } = privateInstallation();
+  const result = await transfer();
+  const { confirmation } = z.object({ confirmation: z.string() }).parse(result.data);
+  rmSync(file);
+  expect(await transfer(confirmation)).toMatchObject({ ok: false });
+  expect(ctx.repos.connections.findByProviderAndScope('cloudrun', from)).toBeTruthy();
+  expect(spec()).toEqual(publishedSpec);
+});
+
+it.each(['missing state', 'different local project', 'recycled name', 'different connection', 'unpublished binding', 'absent environment'])(
+  'stops a private Google rename before moving any connection for %s', async change => {
+    const { env, file } = privateInstallation();
+    switch (change) {
+      case 'missing state': rmSync(file); break;
+      case 'different local project': ctx.repos.environments.updatePlatformBindings(env.id, { projectId: 'shop-other' }); break;
+      case 'recycled name': github.id = oldId = 726; break;
+      case 'different connection': save('cloudrun', from, 'shop-other'); break;
+      case 'unpublished binding': publishedBindings += '\n'; break;
+      case 'absent environment': ctx.repos.environments.delete(env.id); break;
+    }
+    expect(await transfer()).toMatchObject({ ok: false });
+    expect(ctx.repos.projects.findById(projectId)?.gitRemoteUrl).toBe(oldRemote);
+    expect(ctx.repos.connections.findByProviderAndScope('github', renamed)).toBeNull();
+    expect(spec()).toBe(publishedSpec);
+  });
+
+it.each(['missing key', 'state replaced', 'key replaced', 'unreadable state', 'foreign workload'])(
+  'refuses a private move after %s', async change => {
+    const { key, file, inspect } = privateInstallation();
+    const { confirmation } = z.object({ confirmation: z.string() }).parse((await transfer()).data);
+    switch (change) {
+      case 'missing key': rmSync(key); break;
+      case 'state replaced': writeFileSync(file, 'different state'); break;
+      case 'key replaced': writeFileSync(key, 'different encrypted key'); break;
+      case 'unreadable state': inspect.mockResolvedValue({ ok: true, present: false }); break;
+      case 'foreign workload': inspect.mockImplementation(async request => ({ ok: true, present: true, value: request.project(
+        { values: { root_module: { resources: [privateWeb('different-uid')] } } }) })); break;
+    }
+    expect(await transfer(confirmation)).toMatchObject({ ok: false });
+    expect(ctx.repos.connections.findByProviderAndScope('cloudrun', from)).toBeTruthy();
+    expect(ctx.repos.connections.findByProviderAndScope('github', renamed)).toBeNull();
+    expect(spec()).toBe(publishedSpec);
+  });
+
+it('does not move a private deployment connection on the strength of an unrelated shared store', async () => {
+  const local = ctx.repos.environments.findByProjectAndName(projectId, 'staging');
+  if (!local) throw new Error('Missing local installation');
+  const platformBindings = { provider: 'cloudrun', region: 'us-central1', projectId: 'shop-staging', engine: { kind: 'opentofu', ci: localRelease } };
+  ctx.repos.environments.replacePlatformBindingsIfUnchanged(local, platformBindings);
+  save('cloudrun', from, 'shop-staging');
+  publishedBindings = JSON.stringify({ ...bindings, environments: { ...environments, staging: { platformBindings } } });
+  publishedSpec = JSON.stringify({ ...previous, environments: { ...previous.environments,
+    staging: { ...previous.environments.staging, hosting: { provider: 'cloudrun', region: 'us-central1' } } } });
+  writeFileSync(path('bindings'), publishedBindings);
+  writeFileSync(path('spec'), publishedSpec);
+  expect(await transfer()).toMatchObject({ ok: false });
+  expect(ctx.repos.connections.findByProviderAndScope('cloudrun', from)).toBeTruthy();
+});
+
+it('previews the existing branch workflow and consumes private proof only on a verified Google result', async () => {
+  const { env } = privateInstallation();
+  const { confirmation } = z.object({ confirmation: z.string() }).parse((await transfer()).data);
+  const moved = await transfer(confirmation);
+  expect(moved).toMatchObject({ ok: true });
+  vi.spyOn(publishedGit, 'readPublishedSetup').mockResolvedValue({ defaultBranch: 'main', defaultCommit: 'a'.repeat(40),
+    spec: projectSpecSchema.parse(JSON.parse(publishedSpec)) });
+  const launch = () => runWithWorkspaceDirectories([root], () =>
+    commands.execute('hv_launch', { project: name, env: 'staging', stopAfter: 'ci-workflow' }));
+  vi.spyOn(preparation, 'getDefaultAdminAccessToken').mockResolvedValue('synthetic-token');
+  const preview = { success: true, mode: 'preview', actions: [], projectNumber: '123456789',
+    provider: localRelease.provider, releaseIdentity: localRelease.releaseIdentity } as const;
+  const grant = vi.spyOn(ciAccess, 'grantCiReleaseAccess').mockResolvedValueOnce({ ...preview, actions: [] })
+    .mockResolvedValueOnce({ ...preview, actions: [], ciReleaseAlreadyCurrent: true });
+  const plan = await launch();
+  expect(plan, JSON.stringify(plan)).toMatchObject({ data: { status: 'needs_access', accessId: 'ci-release' } });
+  expect(grant).toHaveBeenCalledWith(expect.objectContaining({ transferredFrom: from, repository: renamed, repositoryId: '725', confirm: false }));
+  expect(ctx.repos.environments.findById(env.id)?.platformBindings.githubTransfer).toBeDefined();
+  const done = await launch();
+  expect(done, JSON.stringify(done)).toMatchObject({ data: { status: 'ready', phase: 'ci-workflow' } });
+  expect(ctx.repos.environments.findById(env.id)?.platformBindings.githubTransfer).toBeUndefined();
+  expect(ctx.repos.environments.findById(env.id)?.platformBindings.engine).toMatchObject({ ci: { repository: renamed } });
+  expect(readFileSync(path('bindings'), 'utf8')).not.toContain('githubTransfer');
+  expect(moved.hint).toContain('stopAfter="ci-workflow"');
+});
+
+it.each(['matching', 'other environment', 'wrong release job', 'two foreign labels', 'two matching labels'])('compares immutable IDs and verifies each available billing label (%s)', async example => {
+  const { env, platformBindings, inspect } = privateInstallation();
+  const environmentLabel = ['other environment', 'two foreign labels'].includes(example) ? 'other-owner' : env.id;
+  const labels = example.startsWith('two ') ? { 'hv-environment': environmentLabel } : {};
+  const web = privateWeb('original-uid');
+  const records = { ...platformBindings, services: { web: { ...platformBindings.services.web, environmentLabel } },
+    engine: { ...platformBindings.engine, releaseJob: 'run-release', releaseJobIdentity: {
+      environmentLabel, resourceUid: example === 'wrong release job' ? 'replaced' : 'release-uid' } } };
+  ctx.repos.environments.replacePlatformBindingsIfUnchanged(env, records);
+  publishedBindings = JSON.stringify({ version: 1, project: name, environments: { staging: { platformBindings: records } } });
+  writeFileSync(path('bindings'), publishedBindings);
+  inspect.mockImplementation(async request => ({ ok: true, present: true, value: request.project({ values: { root_module: {
+    resources: [{ ...web, values: { ...web.values, labels } }, { address: 'google_cloud_run_v2_job.release_command', type: 'google_cloud_run_v2_job', mode: 'managed',
+      values: { id: 'projects/shop-staging/locations/us-central1/jobs/run-release', uid: 'release-uid', labels } }],
+  } } }) }));
+  expect(await transfer()).toMatchObject({ ok: example === 'matching' || example === 'two matching labels' });
 });
 
 function unchanged() {

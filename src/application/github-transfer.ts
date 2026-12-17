@@ -4,11 +4,11 @@ import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
-import { privateEngineProjectPath } from '../adapters/engine/opentofu/workspace.js';
+import { engineStatePaths, fileDigest, privateEngineProjectPath } from '../adapters/engine/opentofu/workspace.js';
 import { GitHubAdapter } from '../adapters/providers/github/github.adapter.js';
 import { CloudRunCredentialsSchema } from '../adapters/providers/gcp/cloudrun.adapter.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
-import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject, gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
+import { findPinnedGcpConnection, gcpConnectionScope, gcpCredentialsMatchProject, gcpEnvironmentBindingConflict, recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
 import { googleHostingRegion } from '../domain/services/scaling-availability.service.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { projectStateBindingSchema, storeIdentity } from '../domain/spec/project-engine-state.js';
@@ -20,8 +20,11 @@ import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { detectGitRemoteUrl, repositoryIdentity } from '../lib/git-remote.js';
 import type { CommandContext } from './context.js';
 import { projectGoogleLogin } from './project-login.js';
-import { gcpCiReleaseScopes, gcpReleaseTrust } from './gcp-ci-release-scope.js';
+import { gcpCiReleaseScopes, gcpReleaseTrust, localReleaseTransfer } from './gcp-ci-release-scope.js';
 import { gcpRuntimeBinding } from './gcp-environment-runtime.js';
+import { boundWorkloads, gcpEnvironmentState } from './infrastructure-engine.js';
+import { openTofuEngine } from './engine-shared.js';
+import { releaseAddress, retainedReleaseIdentities } from './gcp-release-identities.js';
 import { commandSuccess, HvError } from './results.js';
 import { requireVerifiedConnection } from './spec-connections.js';
 
@@ -45,8 +48,8 @@ function localTransfer(ctx: CommandContext, name: string, from: string) {
     refuse('Give the previous GitHub owner/name and open the checkout with its new GitHub origin.');
   const saved = ctx.repos.projects.findByName(name);
   const previous = from.toLowerCase();
-  const declared = githubSlug(file.spec.gitRemoteUrl).toLowerCase();
-  if (![previous, to.toLowerCase()].includes(declared) || file.spec.github?.repository && file.spec.github.repository.toLowerCase() !== declared
+  const declared = file.spec.gitRemoteUrl ? githubSlug(file.spec.gitRemoteUrl).toLowerCase() : saved && file.spec.github?.repository?.toLowerCase();
+  if (!declared || ![previous, to.toLowerCase()].includes(declared) || file.spec.github?.repository && file.spec.github.repository.toLowerCase() !== declared
     || saved && githubSlug(saved.gitRemoteUrl) !== from || !saved && declared !== to.toLowerCase())
     refuse('The previous repository does not match this computer’s project and the published settings.');
   if (ctx.repos.projects.findAll().some(p => p.id !== saved?.id && [repositoryIdentity(origin), 'github.com/' + previous].includes(repositoryIdentity(p.gitRemoteUrl))))
@@ -55,38 +58,68 @@ function localTransfer(ctx: CommandContext, name: string, from: string) {
   if (!exported || !lstatSync(dirname(file.path)).isDirectory() || ![file.path, exported.path].every(path => lstatSync(path).isFile()))
     refuse('The checkout needs regular project settings and bindings files.');
   const locals = saved ? ctx.repos.environments.findByProjectId(saved.id) : [];
-  const stores = Object.entries(exported.document.environments).flatMap(([environment, { platformBindings }]) => {
-    if (platformBindings.projectState === undefined) return [];
-    const state = projectStateBindingSchema.parse(platformBindings.projectState);
+  const entries = Object.entries(exported.document.environments);
+  const privateState = entries.every(([, entry]) => entry.platformBindings.projectState === undefined);
+  if (!privateState && [...locals, ...Object.values(exported.document.environments)]
+    .some(({ platformBindings }) => platformBindings.provider === 'cloudrun' && platformBindings.projectState === undefined))
+    refuse('This project has both private and shared Google records. Moving only some environments would interrupt releases.');
+  const privateFiles: string[] = [];
+  const stores = entries.flatMap(([environment, { platformBindings }]) => {
+    if (!privateState && platformBindings.projectState === undefined) return [];
+    const state = privateState ? undefined : projectStateBindingSchema.parse(platformBindings.projectState);
     const local = locals.find(e => e.name === environment);
     const desired = file.spec.environments[environment];
     const declaredProject = gcpEnvironmentProject(file.spec, environment, key => exported.document.environments[key]?.platformBindings);
-    if (state.repository !== previous || state.stage !== 'active' || state.store.provider !== 'gcp' ||
-      desired?.hosting.provider !== 'cloudrun' || desired.hosting.managementState !== 'project' ||
-      declaredProject && declaredProject !== state.store.project || googleHostingRegion(desired) !== state.store.region ||
-      gcpEnvironmentBindingConflict(platformBindings, state.store.project, state.store.region) ||
-      saved && (state.project !== saved.id || !local || state.environment !== local.id ||
-        !isDeepStrictEqual(publicPlatformBindings(local), platformBindings)))
-      refuse('Each shared Google Cloud store must match the previous repository, the published settings and the recorded environment.');
-    if (!saved && ctx.repos.environments.findById(state.environment)) refuse('A shared environment already belongs to another project.');
+    const bucket = state?.store;
+    if (bucket && bucket.provider !== 'gcp') refuse('The deployment record is for a different cloud.');
+    if (state && (state.repository !== previous || state.stage !== 'active' ||
+      saved && (state.project !== saved.id || state.environment !== local?.id)))
+      refuse('Each shared Google Cloud store must match the previous repository and the recorded environment.');
+    const googleProject = bucket?.project ?? recordedGcpProjectId(platformBindings);
+    if (!googleProject || desired?.hosting.provider !== 'cloudrun' ||
+      (desired.hosting.managementState === 'project') !== Boolean(state) ||
+      declaredProject && declaredProject !== googleProject ||
+      saved && (!local || !isDeepStrictEqual(publicPlatformBindings(local), platformBindings)))
+      refuse('The Google project must match the published settings and the recorded environment on this computer.');
+    const region = googleHostingRegion(desired);
+    if (bucket && bucket.region !== region || gcpEnvironmentBindingConflict(platformBindings, googleProject, region))
+      refuse('The Google project or region differs from the recorded deployment.');
+    if (state && !saved && ctx.repos.environments.findById(state.environment)) refuse('A shared environment already belongs to another project.');
+    if (!state) {
+      if (!local || local.platformBindings.projectState !== undefined || platformBindings.region !== region ||
+        desired.deploy?.strategy !== 'branch' || local.platformBindings.gcpRuntime !== undefined ||
+        !z.object({ kind: z.literal('opentofu'), ci: z.object({ repository: z.literal(from) }) }).safeParse(platformBindings.engine).success)
+        refuse('This move requires the original local Google deployment and its GitHub release record on this computer.');
+      const paths = engineStatePaths(gcpEnvironmentState(local));
+      for (const path of [paths.statePath, paths.passphraseFile]) {
+        const record = lstatSync(path, { throwIfNoEntry: false });
+        if (!record?.isFile() || !record.size) refuse('The private Google deployment record or its key is missing from this computer.');
+        privateFiles.push(fileDigest(path));
+      }
+    }
     const connection = declaredProject
       ? findPinnedGcpConnection(ctx.repos.connections, ctx.secretStore, ['cloudrun'], saved?.gitRemoteUrl ?? origin, declaredProject)
       : ctx.repos.connections.findByProviderAndScope('cloudrun', saved ? from : to);
+    if (!state && !connection) refuse('The local deployment needs a verified Cloud Run connection for its Google project.');
     if (connection) {
       const key = CloudRunCredentialsSchema.safeParse(ctx.secretStore.decryptObject(connection.credentialsEncrypted));
-      if (connection.status !== 'verified' || !key.success || !gcpCredentialsMatchProject(key.data, state.store.project, { allowLegacyKey: !declaredProject }))
+      if (connection.status !== 'verified' || !key.success || !gcpCredentialsMatchProject(key.data, googleProject, { allowLegacyKey: !declaredProject }))
         refuse('The saved Cloud Run account does not match the recorded Google project.');
     }
-    try {
-      withProjectState({ env: {}, redact: [] }, local ?? { id: state.environment, projectId: state.project, platformBindings },
-        from, { provider: 'gcp', project: state.store.project, region: state.store.region }, name);
-    } catch { refuse('The recorded state bucket does not belong to this repository and Google project.'); }
-    return [{ environment, local, state, platformBindings, googleProject: state.store.project, region: state.store.region, desired }];
+    if (state) {
+      try {
+        withProjectState({ env: {}, redact: [] }, local ?? { id: state.environment, projectId: state.project, platformBindings },
+          from, { provider: 'gcp', project: googleProject, region }, name);
+      } catch { refuse('The recorded state bucket does not belong to this repository and Google project.'); }
+    }
+    return [{ environment, local, state, platformBindings, googleProject, region, desired }];
   });
-  const id = stores[0]?.state.project;
-  if (!id || stores.some(item => item.state.project !== id) || new Set(stores.map(item => item.state.environment)).size !== stores.length
+  const id = privateState ? saved?.id : stores[0]?.state?.project;
+  if (!id || !stores.length || privateState && stores.length !== locals.length ||
+    stores.some(item => item.state && item.state.project !== id) ||
+    new Set(stores.map(item => item.state?.environment ?? item.local?.id)).size !== stores.length
     || locals.some(e => e.platformBindings.projectState !== undefined && !stores.some(item => item.local === e)))
-    refuse('This move needs every active Google Cloud state store for the same project.');
+    refuse('This move needs matching Google deployment records for every environment in the project.');
   if (!saved && (ctx.repos.projects.findById(id) || privateEngineProjectPath('gcp', id)))
     refuse('Recover the existing local project before connecting these stores.');
   if (getDb().prepare("SELECT 1 FROM runs WHERE project_id = ? AND status = 'running' LIMIT 1").get(id))
@@ -113,7 +146,7 @@ function localTransfer(ctx: CommandContext, name: string, from: string) {
   const latest = new ProjectSpecRepository().findLatest(id);
   const files = { spec: readFileSync(file.path, 'utf8'), bindings: readFileSync(exported.path, 'utf8') };
   const googleLogin = projectGoogleLogin(ctx, saved);
-  const fingerprint = canonicalJsonSha256({ from, file, origin, files, exported, saved, locals, latest, moves, destination, github, googleLogin });
+  const fingerprint = canonicalJsonSha256({ from, file, origin, files, exported, saved, locals, latest, moves, destination, github, googleLogin, privateFiles });
   return { file, files, from, to, id, origin, saved, github, googleLogin, stores, googleProjects, moves, latest, fingerprint, edit: declared === previous };
 }
 
@@ -140,6 +173,38 @@ function verifyReleaseHistory(ctx: CommandContext, local: Local, repositoryId: n
     verified = true;
   }
   if (!verified) refuse('A recorded Google release is required to verify the previous GitHub repository ID.');
+}
+
+const workloadIdentity = z.object({ resourceUid: z.string().min(1), environmentLabel: z.string().optional(),
+  releaseIdentityUnknown: z.never().optional() });
+
+async function verifyPrivateDeployments(local: Local) {
+  if (!local.stores.some(item => !item.state)) return;
+  const engine = await openTofuEngine();
+  if ('blocked' in engine) refuse(engine.blocked);
+  for (const { local: env, googleProject, region, desired, state } of local.stores) {
+    if (state || !env) continue;
+    const retained = await retainedReleaseIdentities(engine, { state: gcpEnvironmentState(env),
+      gcpProjectId: googleProject, auth: { env: {}, redact: [] } });
+    const bindings = z.object({ services: z.record(z.string(), workloadIdentity),
+      engine: z.object({ releaseJob: z.string().optional(), releaseJobIdentity: workloadIdentity.optional() }),
+    }).parse(env.platformBindings);
+    const environmentLabel = env.id.toLowerCase();
+    function matches(address: string, path: string, binding?: z.infer<typeof workloadIdentity>) {
+      const owned = retained?.get(address);
+      if (!binding || owned?.id !== `projects/${googleProject}/locations/${region}/${path}`
+        || owned.identity.resourceUid !== binding.resourceUid) return false;
+      // Older state predates billing labels. The original UID still has to match.
+      return [owned.identity.environmentLabel, binding.environmentLabel].every(label => label === undefined || label === environmentLabel);
+    }
+    const workloads = boundWorkloads(env);
+    const { releaseJob, releaseJobIdentity } = bindings.engine;
+    if (!workloads.length || workloads.length !== Object.keys(desired.services).length ||
+      workloads.some(({ name, kind, resource }) => !desired.services[name] ||
+        !matches(releaseAddress(kind, name), kind + '/' + resource, bindings.services[name])) ||
+      releaseJob && !matches(releaseAddress('jobs', 'release-command', true), 'jobs/' + releaseJob, releaseJobIdentity))
+      refuse('The private deployment record could not verify the Google workloads for ' + env.name + '.');
+  }
 }
 
 async function verify(ctx: CommandContext, local: Local) {
@@ -171,6 +236,7 @@ async function verify(ctx: CommandContext, local: Local) {
 
 export async function transferGitHubRepository(ctx: CommandContext, name: string, input: { from: string; confirm?: string }) {
   const local = localTransfer(ctx, name, input.from);
+  await verifyPrivateDeployments(local);
   const proof = await verify(ctx, local);
   verifyReleaseHistory(ctx, local, proof.repositoryId);
   const { from, to, id, fingerprint, moves, googleProjects, edit, saved, origin, file, stores } = local;
@@ -187,6 +253,12 @@ export async function transferGitHubRepository(ctx: CommandContext, name: string
     if (saved) ctx.repos.projects.update(id, { gitRemoteUrl: origin });
     else ctx.repos.projects.create({ name, gitRemoteUrl: origin, defaultPlatform: 'cloudrun' }, id);
     for (const { state, local: env, environment, platformBindings, googleProject, region } of stores) {
+      if (!state) {
+        if (!env || !ctx.repos.environments.replacePlatformBindingsIfUnchanged(env, {
+          ...env.platformBindings, githubTransfer: localReleaseTransfer(env, from, to, proof.repositoryId),
+        })) refuse('The environment changed during transfer.');
+        continue;
+      }
       const receipt = { repository: to, repositoryId: proof.repositoryId, store: storeIdentity(state) };
       const updated = { ...(env?.platformBindings ?? platformBindings), githubTransfer: receipt };
       if (env && !ctx.repos.environments.replacePlatformBindingsIfUnchanged(env, updated)) refuse('The environment changed during transfer.');
@@ -203,7 +275,7 @@ export async function transferGitHubRepository(ctx: CommandContext, name: string
     journal.insert(id, (local.latest?.revision ?? 0) + 1, spec);
     if (edit) writeSpecDocument(file.path, document);
     return commandSuccess({ ...summary, changed: true }, {
-      hint: 'Review the project settings change before publishing. Preview cloud release access for each environment separately. Previous releases still record their original repository.',
+      hint: 'Review the project settings change before publishing. For each Google project, run hv_launch with stopAfter="ci-workflow" for one branch environment. Approve the Google release rule separately. Previous releases keep their original repository.',
     });
   });
 }

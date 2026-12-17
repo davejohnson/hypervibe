@@ -464,10 +464,11 @@ the run instead. Explain that the separate server contains every database on
 the source and incurs charges until removed. Keep app traffic on its existing
 database unless the user separately asks to switch it.
 
-## After a GitHub repository transfer
+## After a GitHub rename or transfer
 
-For active Google Cloud project stores, open the new origin with the published
-settings and bindings. Preview with `hv_spec`, the project name and
+Open the new origin with the published settings and bindings. A Google Cloud
+project with private records needs its original computer, local infrastructure
+state and verified release history. Preview with `hv_spec`, the project name and
 `githubTransfer: { from: "previous-owner/repo" }`. GitHub must still resolve both
 names to the same repository and confirm administrator access. Moving a recorded
 project requires matching Google release history. Show the repository ID, old
@@ -476,14 +477,15 @@ local connection whose scope will move. A saved preference does not verify an
 active sign-in. Get approval for that exact list before
 repeating with the returned `confirmation` in `githubTransfer.confirm`.
 
-Publish the settings change for teammates. Each computer verifies the transfer
-independently. Keep the original state bucket names and release evidence.
+Publish the settings change for teammates. With shared state, each computer
+verifies the transfer independently. Keep the original state bucket names and
+release evidence.
 This does not change Google sign-in, cloud resources or deployment permissions.
 For a shared Google release identity, use `hv_launch` with
 `stopAfter: "ci-workflow"` for one existing branch environment per Google
 project. Review the old and new repository names, unchanged numeric ID and
 published workflows in each access plan. Obtain separate approval for each
-Google rule change before relying on releases from the new owner. This step
+Google rule change before relying on releases from the new repository name. This step
 stops before app deployment.
 
 ## Moving to another computer
