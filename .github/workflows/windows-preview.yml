@@ -59,3 +59,7 @@ jobs:
         run: go vet ./...
       - name: Build unsigned Windows ZIP
         run: node apps/windows/build.mjs
+      - name: Package and verify the installer with a disposable test identity
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./apps/windows/installer/test.ps1

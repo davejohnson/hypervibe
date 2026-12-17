@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+         xmlns:desktop6="http://schemas.microsoft.com/appx/manifest/desktop/windows10/6"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap uap5 desktop6 rescap">
+  <Identity Name="Hypervibe.Desktop" ProcessorArchitecture="x64" Publisher="" Version=""/>
+  <Properties>
+    <DisplayName>Hypervibe</DisplayName>
+    <PublisherDisplayName>Hypervibe</PublisherDisplayName>
+    <Logo>Assets\Store.png</Logo>
+    <!-- The portable tray and Claude use the same user-owned project and account state. -->
+    <desktop6:FileSystemWriteVirtualization>disabled</desktop6:FileSystemWriteVirtualization>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0"/>
+  </Dependencies>
+  <Resources>
+    <Resource Language="en-us"/>
+  </Resources>
+  <Applications>
+    <Application Id="Hypervibe" Executable="Hypervibe.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="Hypervibe" Description="Connect Claude Desktop and check your app from the taskbar."
+                          Square150x150Logo="Assets\Tile.png" Square44x44Logo="Assets\Start.png" BackgroundColor="transparent"/>
+      <Extensions>
+        <uap5:Extension Category="windows.startupTask" Executable="Hypervibe.exe" EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask TaskId="HypervibeTray" Enabled="false" DisplayName="Hypervibe"/>
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust"/>
+    <rescap:Capability Name="unvirtualizedResources"/>
+  </Capabilities>
+</Package>
