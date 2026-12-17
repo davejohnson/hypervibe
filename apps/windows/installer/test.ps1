@@ -64,6 +64,17 @@ try {
     }
     & "$unpacked\node.exe" "$unpacked\server\dist\index.js" --help
     if ($LASTEXITCODE -ne 0) { throw 'Packaged runtime failed.' }
+
+    # Simulate a previously shipped version with the same package family.
+    $old = [xml](Get-Content -Raw "$app\AppxManifest.xml")
+    $old.Package.Identity.Version = '1.0.0.0'
+    $old.Save("$app\AppxManifest.xml")
+    & "$($sdk.FullName)\x64\makeappx.exe" pack /d $app /p "$outputDir\previous.msix" /h SHA256 /o
+    if ($LASTEXITCODE -ne 0) { throw 'Could not create the previous-version fixture.' }
+    Invoke-TestSigning "$outputDir\previous.msix"
+    # Use the inbox Appx module on Windows PowerShell.
+    powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\deployment-test.ps1" -Directory $outputDir -Version $manifest.Identity.Version
+    if ($LASTEXITCODE -ne 0) { throw 'Windows installation test failed.' }
 } finally {
     Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($ca.Thumbprint)" -ErrorAction Continue
     Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($ca.Thumbprint)" -DeleteKey
