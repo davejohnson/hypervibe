@@ -12,7 +12,7 @@ This unsigned x64 preview checks one project from the Windows notification area.
 The tray follows the Mac companion's [environment rules](../../docs/macos-companion-design.md#refresh-and-action-boundaries). With no primary it opens on production, then the first environment by name. A check can wake a sleeping public service. It runs at startup, on selection and on manual refresh. There is no background polling.
 
 - **Web responding** reports the public HTTP check at the displayed local time. A missing check is unavailable. A worker-only project has no public web check.
-- **Verified** describes the selected environment's saved hosting connection. It does not verify the current Windows cloud login. The tray uses the CLI's existing local state and makes no sign-in or deployment requests.
+- **Verified** describes the selected environment's saved hosting connection. It does not verify the current Windows cloud login. The tray uses the CLI's existing local state and makes no deployment requests. It signs in or out only when you choose that row.
 - **Signed in as …** names the account this project chose on this computer, with **Sign out of <cloud>** under it. When that account is signed out the menu offers **Sign in to <cloud>…** instead, which opens the cloud's sign-in page in the browser. Being signed out is not a warning: checks keep running with the deployment's own access. A project with no chosen account shows neither row.
 - The deploy line uses recent runs for the selected environment. Recent GitHub activity can add a newer deployment and the latest repository merge. Partial history means a source could not be read.
 
