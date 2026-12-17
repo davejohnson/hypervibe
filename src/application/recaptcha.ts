@@ -53,7 +53,7 @@ async function access(ctx: CommandContext, target: Target) {
   if (connection && 'blocked' in connection) return stop(connection.blocked);
   const adapter = connection ? undefined : await engineGcpAdapter(remoteProject, selected.googleProjectId);
   const token = connection?.token ?? (adapter?.engineConnection().projectId === selected.googleProjectId ? await adapter.engineAccessToken() : undefined);
-  if (!token) return stop(`Connect Google key access with hv_connections provider="google-recaptcha" action="add" scope="${repository}#gcp:${selected.googleProjectId}", then review again.`);
+  if (!token) return stop(`Connect Google key access with hv_connections provider="google-recaptcha" action="add" project=${JSON.stringify(project.name)} environment=${JSON.stringify(environmentName)}, then review again.`);
   const quota = connection?.quotaProject;
   if (quota && quota !== selected.googleProjectId) return stop('The Google quota project differs from the selected reCAPTCHA project.');
   const googleFetch: typeof fetch = (url, init) => {

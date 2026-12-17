@@ -11,7 +11,6 @@ import { cloudEngineForConnection, cloudEngineForProjectRemoval } from '../appli
 import { readLocalCloudAccounts } from '../application/cloud-login.js';
 import { parseCredentialRef, resolveLocalSecretRef, type ResolvedCredentialSource } from '../application/credential-reference.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
-import { operatorLogin } from '../lib/operator-login.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import {
@@ -788,10 +787,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         ? ctx.resolveProjectOrThrow({ project: projectRef })
         : null;
       if (provider === recaptchaProvider && ['add', 'verify', 'remove'].includes(requestedAction)) {
-        // A scope-only request can inherit the checkout's Google sign-in.
-        const login = !project && requestedAction !== 'remove' ? operatorLogin('cloudrun') : undefined;
-        const owner = login?.identity ? ctx.resolveProjectOrThrow({ project: login.project, readOnly: 'identity' }) : project;
-        const selected = recaptchaConnectionScope(owner, environment, scope);
+        const selected = recaptchaConnectionScope(project, environment, scope, requestedAction === 'remove' ? undefined : ctx);
         if ('error' in selected) return commandError('VALIDATION', selected.error);
         scope = selected.scope;
       }

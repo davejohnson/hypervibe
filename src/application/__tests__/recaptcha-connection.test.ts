@@ -105,6 +105,17 @@ describe('first-time Google key access on an app hosted by another provider', ()
     expect(f.api).not.toHaveBeenCalled();
     expect(f.GoogleToken).not.toHaveBeenCalled();
   });
+  it('asks for the app outside a checkout before using machine credentials for a repository with a chosen login', async () => {
+    const f = fixture();
+    await f.selectGoogleLogin();
+    f.api.mockClear();
+    const result = await runWithWorkspaceDirectories([], () => createCommandRegistry(f.ctx).execute('hv_connections', {
+      action: 'add', provider: 'google-recaptcha', scope: exact,
+    }));
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/project/i) } });
+    expect(f.GoogleToken).not.toHaveBeenCalled();
+    expect(f.api).not.toHaveBeenCalled();
+  });
   it('keeps an explicitly supplied service account when the app also has a Google login', async () => {
     const f = fixture();
     await f.selectGoogleLogin();
