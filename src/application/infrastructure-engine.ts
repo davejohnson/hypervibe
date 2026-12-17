@@ -55,7 +55,7 @@ import { cloudEngineFor, cloudEngineForPlan, type EngineApplyOutcome, type Engin
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
-  allTrafficOnReadyRevision, commandMatches,
+  allTrafficOnReadyRevision, commandMatches, matchesJobExecution,
   cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
@@ -3091,8 +3091,11 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
           const startedAt = pending && source.summary.commitSha
             && interruptedReleaseStart(runRepo, resume, context.environment, pending, document, source.summary.commitSha);
           if (!pending?.accepted || !pending.execution || !releaseCommand || !source.archive || !source.summary.commitSha
-            || !current || !startedAt || current.latestCreatedExecution?.name !== pending.execution) {
+            || !current || !startedAt) {
             return { success: false, status: 'blocked', message: 'The interrupted release no longer matches the selected code, service and pending job. No new build or job was started.' };
+          }
+          if (!matchesJobExecution(current.name, current.latestCreatedExecution?.name, pending.execution)) {
+            return { success: false, status: 'blocked', message: 'The latest execution on the bound job does not match the original release command. No service was switched.' };
           }
           const webService = reviewed.get('services/' + workloads.get(name)?.resource);
           const updated = Date.parse(webService?.updateTime);

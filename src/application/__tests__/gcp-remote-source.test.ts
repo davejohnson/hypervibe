@@ -835,6 +835,11 @@ describe('Google release command results and logs', () => {
     const buildStart = () => new Date(built).toISOString();
     const buildTag = () => repository + ':aaaaaaaaaaaa-' + buildStart().replace(/\D/g, '').slice(0, 14);
     const execution = executionPrefix + job + '-prior';
+    // Live v2 GetJob returned the short ID. GetExecution returned the full resource name.
+    const reference = fault === 'short ID' ? job + '-prior'
+      : fault === 'foreign project' ? execution.replace('/demo-project/', '/other-project/')
+      : fault === 'foreign region' ? execution.replace('/europe-west1/', '/us-west1/')
+      : fault === 'foreign job' ? execution.replace('/jobs/' + job + '/', '/jobs/other/') : execution;
     const scriptFor = (tag: string) => [
       'set -euo pipefail', 'export DOCKER_BUILDKIT=1', 'if [ -f "Dockerfile" ]; then',
       '  docker build --pull -t "' + tag + '" -f "Dockerfile" .', 'elif false; then',
@@ -899,7 +904,7 @@ describe('Google release command results and logs', () => {
       const response = await normal(url, init);
       if (target.endsWith('/jobs/' + job) && !init?.method) return Response.json({ ...jobIdentity, etag: 'job-etag',
         generation: '1', observedGeneration: '1', terminalCondition: { state: 'CONDITION_SUCCEEDED' },
-        latestCreatedExecution: { name: (recovering && fault === 'replaced job') || (downloaded && fault === 'late execution') ? execution + '-other' : execution,
+        latestCreatedExecution: { name: (recovering && fault === 'replaced job') || (downloaded && fault === 'late execution') ? execution + '-other' : reference,
           completionStatus: fault === 'job status' ? 'EXECUTION_FAILED' : 'EXECUTION_SUCCEEDED' },
         template: { template: { containers: [container] } } });
       if (target.includes('/services/web-staging')) {
@@ -941,8 +946,8 @@ describe('Google release command results and logs', () => {
     return { resume, writes, f, pinned, attempt, switched: () => switched };
   }
 
-  it('resumes a confirmed interrupted release without a second upload, build or migration', async () => {
-    const { resume, writes, f, switched, pinned } = await interruptedRelease();
+  it.each(['short ID', 'full name'])('resumes without a second upload, build or migration (%s)', async form => {
+    const { resume, writes, f, switched, pinned } = await interruptedRelease(form);
     const result = await resume();
     expect(f.fetch.mock.calls.some(([url]) => String(url).includes('artifactregistry.googleapis.com'))).toBe(false);
     expect(result).toMatchObject({ ok: true, data: { results: [
@@ -1015,7 +1020,7 @@ describe('Google release command results and logs', () => {
   it.each(['source', 'other project', 'changed commit', 'execution image', 'build command', 'replaced job',
     'no generation', 'unreadable build', 'unknown task', 'failed task', 'prior build', 'prior execution',
     'job status', 'failed condition', 'partial completion', 'invalid history', 'late execution', 'newer release',
-    'newer command', 'missing update time'])(
+    'newer command', 'missing update time', 'foreign project', 'foreign region', 'foreign job'])(
     'never rebuilds or switches on an unverified interrupted release (%s)', async fault => {
       const { resume, writes } = await interruptedRelease(fault);
       const result = await resume();

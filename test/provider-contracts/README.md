@@ -207,7 +207,10 @@ and [filtered build history](https://docs.cloud.google.com/build/docs/view-build
 responses, a [generation-specific object read](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get),
 and the [Job](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs)
 and [Execution](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs.executions)
-responses. The tests use an older pending release record with no build ID.
+responses. A live staging read returned a short ID in the Job's execution
+reference and a full name on the Execution. Coverage includes both forms
+and rejects matching suffixes under other projects, regions or jobs.
+The tests use an older pending release record with no build ID.
 They check that a missing source version, an unrelated build or an ambiguous
 task result cannot switch the service. A lost reply exercises a second resume
 against the same digest. These synthetic cases establish the request and

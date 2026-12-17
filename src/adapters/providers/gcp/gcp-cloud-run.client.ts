@@ -230,6 +230,13 @@ function executionStatus(execution: JobExecution): JobRunResult['status'] {
 /** A start is not always listed at once; within this window "not listed" does not mean "never started". */
 const START_VISIBILITY_MS = 2 * 60_000;
 
+// GetJob can refer to its latest execution by short ID. Only the saved full
+// execution name is a valid read target, and it must belong to this job.
+export function matchesJobExecution(resource: string, reference: unknown, execution: string): boolean {
+  const id = cloudRunExecutionId(resource, execution);
+  return id !== undefined && (reference === id || reference === execution);
+}
+
 const completedRelease = z.object({
   name: z.string(), createTime: z.string(), completionTime: z.string(),
   taskCount: z.literal(1), succeededCount: z.literal(1), failedCount: z.literal(0).optional(),
@@ -265,7 +272,8 @@ export async function verifiedReleaseExecution(token: string, target: CloudRunTa
   const current = latest.value;
   const containers = workloadContainers('jobs', current);
   return current.name === resource && current.uid === reviewed.uid && current.etag === reviewed.etag
-    && current.latestCreatedExecution?.name === name && current.latestCreatedExecution?.completionStatus === 'EXECUTION_SUCCEEDED'
+    && matchesJobExecution(resource, current.latestCreatedExecution?.name, name)
+    && current.latestCreatedExecution?.completionStatus === 'EXECUTION_SUCCEEDED'
     && containers.length === 1 && containers[0]?.image === pending.image && commandMatches(containers[0], command);
 }
 
