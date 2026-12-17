@@ -24,6 +24,15 @@ function Expand-HypervibePreview([string]$Archive) {
     }
 }
 
+function Assert-HypervibeUpdate([System.Xml.XmlElement]$Previous, [string]$Publisher) {
+    $identity = ([xml](Get-Content -Raw "$PSScriptRoot\AppxManifest.xml")).Package.Identity
+    if ($Previous.Publisher -cne $Publisher -or $Previous.Name -cne $identity.Name -or
+        $Previous.ProcessorArchitecture -cne $identity.ProcessorArchitecture -or
+        [version]$Previous.Version -ge [version]"1.$version") {
+        throw 'The new package must update the existing Windows publisher, package and architecture with a higher version.'
+    }
+}
+
 function New-HypervibeInstaller([string]$Publisher) {
     if ($Publisher -notmatch '^CN=.' -or $Publisher -match '[\r\n]') { throw 'Expected the full certificate subject.' }
     $manifest = [xml](Get-Content -Raw "$PSScriptRoot\AppxManifest.xml")
@@ -57,9 +66,13 @@ function New-HypervibeInstaller([string]$Publisher) {
     $feed.Save($installer)
 }
 
-function Test-HypervibeSignatures([string]$Publisher) {
+function Test-HypervibeSignatures([string]$Publisher, [switch]$TestCertificate) {
+    # Artifact Signing certificates are short-lived. SignTool returns 2 for
+    # a missing timestamp with /tw, which must also stop a public release.
+    $options = @('/pa', '/all')
+    if (!$TestCertificate) { $options += '/tw' }
     foreach ($file in "$app\Hypervibe.exe", $package) {
-        & "$($sdk.FullName)\x64\signtool.exe" verify /pa /all $file
+        & "$($sdk.FullName)\x64\signtool.exe" verify @options $file
         if ($LASTEXITCODE -ne 0) { throw "Windows does not trust $file" }
     }
     $signature = Get-AuthenticodeSignature -LiteralPath "$app\Hypervibe.exe"

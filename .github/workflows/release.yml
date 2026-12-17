@@ -171,6 +171,7 @@ jobs:
       contents: read
     outputs:
       installer: ${{ steps.distribution.outputs.installer }}
+      updating: ${{ steps.distribution.outputs.updating }}
 
     steps:
       - name: Checkout repository
@@ -257,6 +258,17 @@ jobs:
           $zip = "$outputDir\Hypervibe-$version-windows-x64-preview.zip"
           if ((Get-FileHash $zip).Hash -ne (Get-Content "$zip.sha256").Split(' ')[0]) { throw 'Preview checksum mismatch.' }
           Expand-HypervibePreview $zip
+      - name: Check compatibility with the published update file
+        if: needs.build-windows.outputs.updating == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          . ./apps/windows/installer/package.ps1
+          gh release download --repo "$env:GITHUB_REPOSITORY" --pattern Hypervibe.appinstaller --dir "$outputDir"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read the current Windows update file.' }
+          $previous = [xml](Get-Content -Raw "$outputDir\Hypervibe.appinstaller")
+          Assert-HypervibeUpdate $previous.AppInstaller.MainPackage $env:PUBLISHER
       - name: Authenticate the signing job through GitHub OIDC
         uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
         with:
@@ -408,9 +420,40 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          WINDOWS_INSTALLER: ${{ needs.build-windows.outputs.installer }}
+          PUBLISHER: ${{ vars.WINDOWS_SIGNING && fromJSON(vars.WINDOWS_SIGNING).publisher || '' }}
         run: |
-          gh release create "$GITHUB_REF_NAME" release-assets/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --verify-tag \
-            --generate-notes \
-            --title "Hypervibe ${GITHUB_REF_NAME#v}"
+          options=(--repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "Hypervibe ${GITHUB_REF_NAME#v}")
+          if [[ "$WINDOWS_INSTALLER" != true ]]; then
+            gh release create "$GITHUB_REF_NAME" release-assets/* "${options[@]}"
+            exit
+          fi
+          # App Installer needs the correct media types. Use explicit asset
+          # uploads instead of the host's default MIME database for these two.
+          gh release create "$GITHUB_REF_NAME" release-assets/*.dmg release-assets/*.zip release-assets/*.sha256 \
+            "${options[@]}" --draft --notes "Windows: open Hypervibe.appinstaller. Verify the publisher matches $PUBLISHER."
+          id="$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)"
+          for path in release-assets/*.msix release-assets/*.appinstaller; do
+            type="application/${path##*.}"
+            actual="$(gh api --method POST -H "Content-Type: $type" --input "$path" \
+              "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$id/assets?name=${path##*/}" --jq .content_type)"
+            [[ "$actual" == "$type" ]] || exit 1
+          done
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest
+
+      - name: Check public Windows download headers after redirects
+        if: needs.build-windows.outputs.installer == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/$GITHUB_REPOSITORY/releases"
+          for path in release-assets/*.msix release-assets/*.appinstaller; do
+            url="$base/download/$GITHUB_REF_NAME/${path##*/}"
+            if [[ "$path" == *.appinstaller ]]; then url="$base/latest/download/Hypervibe.appinstaller"; fi
+            headers="$(curl --fail --silent --show-error --location --head --retry 3 --max-time 30 \
+              --output /dev/null --write-out '%{content_type} %header{content-length}' "$url")"
+            [[ "$headers" == "application/${path##*.} $(stat -c %s "$path")" ]] || {
+              echo "Published Windows file has an unexpected content type or length: $path" >&2
+              exit 1
+            }
+          done

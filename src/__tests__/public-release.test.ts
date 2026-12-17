@@ -208,7 +208,7 @@ describe('public release configuration', () => {
       expect(run('').status).not.toBe(0);
       expect(run(JSON.stringify(config), 'v0.9.0').status).not.toBe(0);
       expect(run(JSON.stringify(config), 'v0.8.10').status).not.toBe(0);
-      expect(run(JSON.stringify(config)).stdout.trim()).toBe('installer=true');
+      expect(run(JSON.stringify(config)).stdout.trim()).toBe('updating=true\ninstaller=true');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

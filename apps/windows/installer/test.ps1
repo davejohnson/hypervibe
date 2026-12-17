@@ -5,10 +5,17 @@ if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:RUNNER_OS -ne 'Windows'
 Expand-HypervibePreview "$outputDir\Hypervibe-windows-x64.zip"
 
 # A test identity exists only for this run. No installer or private key is uploaded.
-$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=Hypervibe packaging test' -KeyAlgorithm RSA -KeyLength 2048 -KeyExportPolicy NonExportable -CertStoreLocation Cert:\CurrentUser\My -NotAfter (Get-Date).AddHours(2)
+$options = @{
+    KeyAlgorithm = 'RSA'; KeyLength = 2048; KeyExportPolicy = 'NonExportable'
+    CertStoreLocation = 'Cert:\CurrentUser\My'; HashAlgorithm = 'SHA256'
+}
+# Only the ephemeral CA is a trust anchor. Restrict it to code signing.
+$ca = New-SelfSignedCertificate @options -Type Custom -Subject 'CN=Hypervibe CI test CA' -KeyUsage CertSign,CRLSign -TextExtension @('2.5.29.19={critical}{text}CA=1&pathlength=0','2.5.29.37={text}1.3.6.1.5.5.7.3.3') -NotAfter (Get-Date).AddHours(2)
+$cert = $null
 try {
-    $public = Export-Certificate -Cert $cert -FilePath "$outputDir\test.cer"
-    Import-Certificate -FilePath $public.FullName -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+    $cert = New-SelfSignedCertificate @options -Type CodeSigningCert -Subject 'CN=Hypervibe packaging test' -Signer $ca -NotAfter (Get-Date).AddHours(1)
+    $public = Export-Certificate -Cert $ca -FilePath "$outputDir\test.cer"
+    Import-Certificate -FilePath $public.FullName -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
     function Invoke-TestSigning([string]$Path) {
         & "$($sdk.FullName)\x64\signtool.exe" sign /sha1 $cert.Thumbprint /fd SHA256 $Path
         if ($LASTEXITCODE -ne 0) { throw "Test signing failed for $Path" }
@@ -16,7 +23,10 @@ try {
     Invoke-TestSigning "$app\Hypervibe.exe"
     New-HypervibeInstaller $cert.Subject
     Invoke-TestSigning $package
-    Test-HypervibeSignatures $cert.Subject
+    Test-HypervibeSignatures $cert.Subject -TestCertificate
+    $rejected = $false
+    try { Test-HypervibeSignatures $cert.Subject } catch { $rejected = $LASTEXITCODE -eq 2 }
+    if (!$rejected) { throw 'An untimestamped test signature passed the public release check.' }
     Write-HypervibeChecksums
 
     $unpacked = Join-Path $outputDir 'unpacked'
@@ -24,6 +34,16 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Could not read signed MSIX.' }
     $manifest = ([xml](Get-Content -Raw "$unpacked\AppxManifest.xml")).Package
     $feed = ([xml](Get-Content -Raw $installer)).AppInstaller
+    $previous = $feed.MainPackage.CloneNode($true)
+    $previous.Version = '1.0.0.0'
+    Assert-HypervibeUpdate $previous $cert.Subject
+    foreach ($field in 'Publisher', 'Name', 'ProcessorArchitecture', 'Version') {
+        $wrong = $previous.CloneNode($true)
+        $wrong.SetAttribute($field, $(if ($field -eq 'Version') { $feed.Version } else { 'different' }))
+        $refused = $false
+        try { Assert-HypervibeUpdate $wrong $cert.Subject } catch { $refused = $true }
+        if (!$refused) { throw "Accepted an incompatible $field." }
+    }
     foreach ($field in 'Name', 'Version', 'Publisher', 'ProcessorArchitecture') {
         if ($manifest.Identity.GetAttribute($field) -cne $feed.MainPackage.GetAttribute($field)) {
             throw "Feed does not match signed MSIX $field"
@@ -45,6 +65,7 @@ try {
     & "$unpacked\node.exe" "$unpacked\server\dist\index.js" --help
     if ($LASTEXITCODE -ne 0) { throw 'Packaged runtime failed.' }
 } finally {
-    Remove-Item -LiteralPath "Cert:\CurrentUser\Root\$($cert.Thumbprint)" -ErrorAction Continue
-    Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey
+    Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($ca.Thumbprint)" -ErrorAction Continue
+    Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($ca.Thumbprint)" -DeleteKey
+    if ($cert) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($cert.Thumbprint)" -DeleteKey }
 }
