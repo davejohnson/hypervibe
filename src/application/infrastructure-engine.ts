@@ -2012,7 +2012,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     resource: { kind: 'domain', provider: 'gcp', name: engineBinding.httpsFrontend.hostname },
     dependsOn: serviceActions.filter(action => ['google-https:', 'google-http-redirect:'].some(prefix => action.id === prefix + engineBinding.httpsFrontend!.hostname)).map(action => action.id),
     reason: 'Confirm Google has removed the complete HTTPS frontend and release its local ownership receipt.',
-    metadata: { operation: 'gcpHttpsForget' },
+    metadata: { operation: 'gcpHttpsForget', gcpProjectId: context.gcpProjectId },
   }] : [];
   const ordinary = [...forgetFrontend, ...retireImports, ...imageRepositoryActions, ...domainBefore, ...serviceActions, ...secretActions, ...credentialActions, ...placedActions, ...wakeGrantActions, ...cacheCredentialActions, ...s3CredentialActions, ...domainAfter, ...forgottenDomains];
   // A database placed elsewhere is not an instance of this environment's to find gone: its own removal step, which the
@@ -2262,6 +2262,10 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const reviewedDatabase = gcpDatabaseLocation(reviewed.gcpProjectId, reviewed);
   if (reviewed.state.environmentId !== context.environment.id || reviewed.gcpProjectId !== context.gcpProjectId || reviewed.region !== context.region) {
     return { kind: 'blocked', reason: 'The reviewed plan targets a different environment, GCP project or region. Re-run hv_plan.' };
+  }
+  // Older previews omitted the project on the last step, after the forwarding rules would already be gone.
+  if (document.actions.some(action => action.metadata?.operation === 'gcpHttpsForget' && action.metadata.gcpProjectId !== context.gcpProjectId)) {
+    return { kind: 'blocked', reason: 'Run hv_plan again to verify the Google project before removing the HTTPS frontend.' };
   }
   if (!reviewed.teardown && reviewed.runtimeAccount !== (context.schedulerServiceAccountEmail ? context.runtimeServiceAccountEmail : undefined)) {
     return { kind: 'blocked', reason: 'The environment’s runtime account changed after review. Re-run hv_plan.' };
