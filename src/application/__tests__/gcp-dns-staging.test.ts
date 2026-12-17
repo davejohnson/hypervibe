@@ -158,6 +158,75 @@ it.each(['authorize', 'certificate', 'serve'] as const)('renders only the Google
   }
 });
 
+function retiredHttpsFixture() {
+  const f = fixture();
+  const env = f.spec.environments.staging;
+  if (!env) throw Error('Missing staging fixture');
+  delete env.domain;
+  delete env.dns;
+  const prior = { hostname: 'app.example.com', service: 'web', redirectHttpAttempted: true,
+    dnsPublication: 'attempted', proofName: '_acme-challenge_xyz.app.example.com' };
+  f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { engine: { kind: 'opentofu', httpsFrontend: prior } });
+  vi.spyOn(preparation, 'isCloudPreparedForHttps').mockReturnValue(true);
+  vi.spyOn(frontend, 'planGoogleHttpsRoute').mockResolvedValue({});
+  const verifyDns = vi.spyOn(frontend, 'verifyFrontendRelease').mockResolvedValue(undefined);
+  f.engine.mockResolvedValue({ ok: true, segment: { id: 'empty', engine: 'opentofu', planDigest: 'empty', configurationDigest: 'empty', engineVersion: '1.13.9', providerVersions: {} },
+    segmentId: 'empty', planFile: '/unused', actions: [], blockers: [], unmanagedDeletes: [] });
+  const mutate = vi.spyOn(OpenTofuEngine.prototype, 'apply');
+  const bindings = () => f.ctx.repos.environments.findById(f.environment.id)?.platformBindings.engine;
+  const preview = async () => {
+    const planned = await planInfrastructureEngine(f.ctx, { ...f, environmentName: 'staging', specRevision: 1 });
+    if ('blocked' in planned) throw Error(planned.blocked.join('; '));
+    expect(planned.confirmActions).toEqual(['google-https-forget:app.example.com']);
+    return { ...f, specRevision: 1, planId: planned.planRunId, confirmActions: planned.confirmActions };
+  };
+  return { prior, verifyDns, mutate, bindings, preview };
+}
+
+it.each([404, 200, 403])('verifies a retained HTTPS receipt after deletion with HTTP redirect lookup returning %i', async status => {
+  const f = retiredHttpsFixture();
+  const plan = await f.preview();
+  const provider = globalThis.fetch;
+  const redirect = vi.fn(() => Response.json({}, { status }));
+  vi.stubGlobal('fetch', async (url: URL, init?: RequestInit) =>
+    /\/projects\/demo-project\/global\/forwardingRules\/[^/]+-http$/.test(String(url)) ? redirect() : provider(url, init));
+  const applied = await applyInfrastructureEngine(plan.ctx, plan);
+  expect(applied).toMatchObject({ kind: 'executed', result: { success: status === 404 } });
+  expect(redirect).toHaveBeenCalledOnce();
+  expect(f.verifyDns).toHaveBeenCalledTimes(status === 404 ? 1 : 0);
+  expect(f.bindings()).toEqual(status === 404 ? { kind: 'opentofu' } : { kind: 'opentofu', httpsFrontend: f.prior });
+  expect(f.mutate).not.toHaveBeenCalled();
+});
+
+it('blocks a saved HTTPS plan missing the cleanup project before deleting either forwarding rule', async () => {
+  const { preview, prior, bindings, mutate } = retiredHttpsFixture();
+  const plan = await preview();
+  const { ctx, project, environment } = plan;
+  const current = new ConvergeExecutor().loadPlan(plan.planId);
+  if ('error' in current) throw Error(current.error);
+  const cleanup = current.document.actions.find(action => action.id === 'google-https-forget:app.example.com');
+  if (!cleanup) throw Error('Missing frontend cleanup');
+  // The old planner saved both deletion groups and a final check with no target project.
+  const removals = [['google-https', 'https'], ['google-http-redirect', 'http_redirect']].map(([key, suffix]) => ({
+    id: key + ':' + prior.hostname, type: 'destroy', resource: cleanup.resource, requiresConfirm: true, verified: true,
+    reason: 'Delete the forwarding rule.', metadata: { engineSegment: { id: 'saved', engine: 'opentofu',
+      planDigest: 'a'.repeat(64), configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { google: '8.9.0' },
+      addresses: ['google_compute_global_forwarding_rule.' + suffix] } },
+  }));
+  const dependsOn = removals.map(action => action.id);
+  const confirmActions = [cleanup.id, ...dependsOn];
+  const old = ctx.repos.runs.create({ projectId: project.id, environmentId: environment.id, type: 'plan', plan: {
+    ...current.document, reviewConfirmActions: confirmActions,
+    actions: [{ ...cleanup, dependsOn, metadata: { operation: 'gcpHttpsForget' } }, ...removals],
+  } });
+  ctx.repos.runs.updateStatus(old.id, 'succeeded');
+  expect(await applyInfrastructureEngine(ctx, { ...plan, planId: old.id, confirmActions }))
+    .toMatchObject({ kind: 'blocked', reason: expect.stringMatching(/hv_plan.*verify the Google project/) });
+  expect(bindings()).toMatchObject({ httpsFrontend: prior });
+  expect(await applyInfrastructureEngine(ctx, await preview())).toMatchObject({ kind: 'executed', result: { success: true } });
+  expect(mutate).not.toHaveBeenCalled();
+});
+
 it('verifies the original DNS zone before releasing an address from a fresh checkout', async () => {
   const f = fixture();
   const hostname = 'app.example.com', proof = '_acme-challenge_xyz.' + hostname;
