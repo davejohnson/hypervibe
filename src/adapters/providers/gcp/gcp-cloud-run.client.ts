@@ -1,6 +1,7 @@
 import type { EngineReleaseResult } from '../../../domain/ports/infrastructure-engine.port.js';
 import { cloudRunExecutionId } from './cloudrun-release-command.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
+import { z } from 'zod';
 
 /**
  * Cloud Run calls the engine makes beside OpenTofu: reading a workload,
@@ -54,10 +55,21 @@ export function startCommandFields(startCommand: string | undefined): { command?
   return startCommand?.trim() ? { command: ['/bin/sh'], args: ['-lc', startCommand.trim()] } : {};
 }
 
-function commandMatches(container: Record<string, unknown>, startCommand: string | undefined): boolean {
+export function commandMatches(container: Record<string, unknown>, startCommand: string | undefined): boolean {
   const desired = startCommandFields(startCommand);
   return JSON.stringify(container.command ?? []) === JSON.stringify(desired.command ?? [])
     && JSON.stringify(container.args ?? []) === JSON.stringify(desired.args ?? []);
+}
+
+const traffic = z.array(z.object({
+  revision: z.string().optional(), percent: z.number().int().min(0).max(100).default(0),
+}));
+
+export function allTrafficOnReadyRevision(service: Record<string, unknown>): boolean {
+  const ready = typeof service.latestReadyRevision === 'string' && service.latestReadyRevision.split('/').at(-1);
+  const routes = traffic.safeParse(service.trafficStatuses);
+  return !!ready && routes.success && routes.data.reduce((total, r) => total + r.percent, 0) === 100
+    && routes.data.every(r => r.percent === 0 || r.revision?.split('/').at(-1) === ready);
 }
 
 type ImageRelease = Pick<EngineReleaseResult, 'status' | 'message' | 'url' | 'resourceUid'> & { etag?: string };
@@ -184,7 +196,7 @@ async function updateWorkloadImage(
       : undefined;
   return {
     status: 'released',
-    message: (reuse ? `Cloud Run verified the cutover image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`)
+    message: (reuse ? `Cloud Run verified the running image for ${resource}.` : `Released ${imageUri.split('@')[0]} to ${destination}.`)
       + (schedule === 'started' ? (options?.resumeFallbackSchedule ? ' Its 5-minute fallback schedule is now switched on.' : ' Its schedule is now switched on.') : schedule && typeof schedule === 'object' ? ` ${schedule.paused}` : ''),
     ...(job && (reviewed || expectedJobCommand) && { etag: observed.value.etag }),
     ...(typeof current.uid === 'string' && { resourceUid: current.uid }),
@@ -217,6 +229,53 @@ function executionStatus(execution: JobExecution): JobRunResult['status'] {
 
 /** A start is not always listed at once; within this window "not listed" does not mean "never started". */
 const START_VISIBILITY_MS = 2 * 60_000;
+
+// GetJob can refer to its latest execution by short ID. Only the saved full
+// execution name is a valid read target, and it must belong to this job.
+export function matchesJobExecution(resource: string, reference: unknown, execution: string): boolean {
+  const id = cloudRunExecutionId(resource, execution);
+  return id !== undefined && (reference === id || reference === execution);
+}
+
+const completedRelease = z.object({
+  name: z.string(), createTime: z.string(), completionTime: z.string(),
+  taskCount: z.literal(1), succeededCount: z.literal(1), failedCount: z.literal(0).optional(),
+  cancelledCount: z.literal(0).optional(), runningCount: z.literal(0).optional(), reconciling: z.literal(false).optional(),
+  conditions: z.array(z.object({ type: z.string(), state: z.string() })),
+  template: z.object({ containers: z.tuple([z.object({
+    image: z.string(), command: z.array(z.string()), args: z.array(z.string()),
+  })]) }),
+});
+
+// A resume is observation only. It may neither submit a job nor consume the
+// pending run until the service is verified on the selected digest.
+export async function verifiedReleaseExecution(token: string, target: CloudRunTarget, job: string, command: string,
+  pending: PendingJobRun, reviewed: Record<string, unknown>): Promise<boolean> {
+  const resource = 'projects/' + target.gcpProjectId + '/locations/' + target.region + '/jobs/' + job;
+  const name = pending.execution;
+  if (!name || !cloudRunExecutionId(resource, name)) return false;
+  const response = await fetchWithRetry(API + '/' + name, {
+    headers: { Authorization: 'Bearer ' + token }, redirect: 'error', signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) return false;
+  const parsed = completedRelease.safeParse(await response.json().catch(() => null));
+  if (!parsed.success) return false;
+  const execution = parsed.data;
+  const created = Date.parse(execution.createTime);
+  const container = execution.template.containers[0];
+  if (execution.name !== name || !(Math.abs(created - Date.parse(pending.startedAt)) <= START_VISIBILITY_MS)
+    || !(Date.parse(execution.completionTime) >= created) || container.image !== pending.image || !commandMatches(container, command)
+    || !execution.conditions.some(c => c.type === 'Completed' && c.state === 'CONDITION_SUCCEEDED')
+    || execution.conditions.some(c => c.state === 'CONDITION_FAILED' || (c.type === 'Completed' && c.state !== 'CONDITION_SUCCEEDED'))) return false;
+  const latest = await cloudRunGet(token, target.gcpProjectId, target.region, job, 'jobs');
+  if (latest.state !== 'present') return false;
+  const current = latest.value;
+  const containers = workloadContainers('jobs', current);
+  return current.name === resource && current.uid === reviewed.uid && current.etag === reviewed.etag
+    && matchesJobExecution(resource, current.latestCreatedExecution?.name, name)
+    && current.latestCreatedExecution?.completionStatus === 'EXECUTION_SUCCEEDED'
+    && containers.length === 1 && containers[0]?.image === pending.image && commandMatches(containers[0], command);
+}
 
 /**
  * Runs a one-off job (the release command) at most once per start Hypervibe makes.

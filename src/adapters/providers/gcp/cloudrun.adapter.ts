@@ -39,6 +39,7 @@ import type {
 import { resourceName } from '../../../domain/services/resource-names.js';
 import { redactExactValues } from '../../../utils/redact-exact-values.js';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
+import { verifyCloudBuildSource } from './cloud-build-source.js';
 import {
   CLOUD_RUN_RELEASE_COMMAND_HASH_ANNOTATION,
   cloudRunMigrationJobName,
@@ -544,6 +545,20 @@ export class CloudRunAdapter implements
     } catch (error) {
       return { success: false, error: this.formatError(error) };
     }
+  }
+
+  async verifyReleaseImage(service: Service, environment: Environment, image: string,
+    source: { archive: Buffer; commitSha: string; bucket: string; sourceDirectory?: string; startedAt: number; beforeCommand: number }): Promise<void> {
+    if (!this.credentials) throw new Error('The Cloud Run connection is unavailable.');
+    const { projectId, region } = this.credentials;
+    const name = this.sanitizeName(`${environment.name}-${service.name}`);
+    await verifyCloudBuildSource(await this.engineAccessToken(), {
+      projectId, image, repository: `${region}-docker.pkg.dev/${projectId}/hypervibe/${name}`,
+      objectPrefix: `source/${environment.name}/${service.name}/${source.commitSha}-`,
+      archive: source.archive, commitSha: source.commitSha, bucket: source.bucket,
+      directory: source.sourceDirectory, startedAt: source.startedAt, beforeCommand: source.beforeCommand,
+      script: tag => this.cloudBuildScript(service, tag),
+    });
   }
 
   async resolveRuntimeIdentity(environment: Environment, service: Pick<Service, 'name' | 'buildConfig'>): Promise<ProviderRuntimeIdentity> {
