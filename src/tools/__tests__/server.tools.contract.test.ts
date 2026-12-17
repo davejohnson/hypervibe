@@ -328,6 +328,11 @@ describe('server tool surface', () => {
         expect(result.ok).toBe(false);
         expect(result.error?.code).toBe('AMBIGUOUS_PROJECT');
       }
+      // A user may keep their Windows profile under version control.
+      mkdirSync(path.join(tempDir, '.git'));
+      expect(parseToolEnvelope(await client.callTool({ name: 'hv_inspect', arguments: {} }))).toMatchObject({ ok: true });
+      expect(parseToolEnvelope(await client.callTool({ name: 'hv_spec', arguments: {} })))
+        .toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
     } finally {
       process.chdir(cwd);
       await client.close();

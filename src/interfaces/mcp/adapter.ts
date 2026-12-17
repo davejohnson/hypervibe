@@ -55,9 +55,12 @@ function registerDefinition(
       if (extensionFolder !== undefined) {
         // Recheck the pick on every call. If a checkout disappears, Git
         // discovery could otherwise walk up to an unrelated parent project.
-        if (findRepoRoot(extensionFolder ?? process.cwd()) !== extensionFolder) {
-          return toMcpToolResponse(commandError('VALIDATION',
-            'In Claude’s Hypervibe extension, choose the top folder of a Git project or clear the folder to connect without a project.'), definition.id);
+        const discovery = definition.id === 'hv_inspect' && Object.keys(args).length === 0;
+        if (!discovery && findRepoRoot(extensionFolder ?? process.cwd()) !== extensionFolder) {
+          const message = extensionFolder
+            ? 'In Claude’s Hypervibe extension, choose the top folder of a Git project or clear the folder to connect without a project.'
+            : 'Choose an app folder in Claude’s Hypervibe extension. The folder containing Claude is not your selected project.';
+          return toMcpToolResponse(commandError('VALIDATION', message), definition.id);
         }
         // An empty selection excludes the legacy single-project fallback.
         workspaceDirectories = extensionFolder ? [extensionFolder] : [];
