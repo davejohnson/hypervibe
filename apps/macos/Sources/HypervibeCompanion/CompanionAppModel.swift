@@ -49,6 +49,10 @@ final class CompanionAppModel: ObservableObject {
     @Published private(set) var loadError: String?
     /// The Mac's own cloud sign-ins, independent of any project's credentials.
     @Published private(set) var cloudAccounts: CloudAccounts?
+    @Published private(set) var signIns: [UUID: ProjectSignIns] = [:]
+    /// The cloud a project is signing in to or out of right now, so its button cannot be pressed twice.
+    @Published private(set) var signInWork: [UUID: String] = [:]
+    @Published private(set) var signInErrors: [UUID: String] = [:]
     private var cloudAccountsCheckedAt: Date?
     @Published private(set) var mcpHostStatuses: [MCPHost: MCPHostConnectionStatus] = [:]
     @Published private(set) var mcpHostErrors: [MCPHost: String] = [:]
@@ -282,6 +286,7 @@ final class CompanionAppModel: ObservableObject {
             )
             snapshots[projectID] = refresh.snapshot
             connections[projectID] = refresh.connectionsChecked ? refresh.connections : nil
+            signIns[projectID] = refresh.signIns
             activity[projectID] = refresh.activity
             try await cache.replace(refresh.snapshot)
             try Task.checkCancellation()
@@ -295,6 +300,35 @@ final class CompanionAppModel: ObservableObject {
             connections.removeValue(forKey: projectID)
             refreshErrors[projectID] = userFacingMessage(for: error)
         }
+    }
+
+    /// Opens the cloud's sign-in page for the project's account, then reads the project again.
+    func signIn(projectID: UUID, provider: String) async {
+        await changeSignIn(projectID: projectID, provider: provider) { client, project, name in
+            try await client.signIn(project: project, projectName: name, provider: provider)
+        }
+    }
+
+    func signOut(projectID: UUID, provider: String) async {
+        await changeSignIn(projectID: projectID, provider: provider) { client, project, name in
+            try await client.signOut(project: project, projectName: name, provider: provider)
+        }
+    }
+
+    private func changeSignIn(
+        projectID: UUID, provider: String,
+        _ change: (HypervibeMCPClient, CompanionProject, String) async throws -> Void
+    ) async {
+        guard signInWork[projectID] == nil, let name = snapshots[projectID]?.projectName else { return }
+        signInWork[projectID] = provider
+        signInErrors[projectID] = nil
+        do {
+            try await change(mcpClient, try connectionProject(id: projectID), name)
+        } catch {
+            signInErrors[projectID] = userFacingMessage(for: error)
+        }
+        signInWork[projectID] = nil
+        await refresh(projectID: projectID)
     }
 
     func refreshCloudAccounts(force: Bool = false) async {

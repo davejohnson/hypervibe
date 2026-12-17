@@ -307,6 +307,23 @@ and a failed lookup have different labels. The identity says nothing about
 access to a specific deployment target: the row's light reports the
 project's own connection. Without a project cloud, list the signed-in clouds.
 
+### The project's own cloud sign-in
+
+Each refresh also reads `hv_connections view="sign-ins"` for the project: for
+each cloud, the account the project chose on this Mac and whether its saved
+sign-in is signed in, needs a sign-in or has no account chosen. The read uses
+the saved record only and never contacts a cloud or opens a browser.
+
+- The account line shows the project's chosen account. With none chosen it
+  shows this Mac's default identity, labelled "(this Mac)".
+- Being signed out is not an alert: the app keeps running and its checks use
+  the deployment's own access. The account line shows a small "sign in"
+  link where the name would be, and nothing turns amber. The link calls
+  `action="login"` and keeps the session open until the browser sign-in
+  ends, because that session serves the page.
+- A signed-in account has a sign-out icon beside it (`action="logout"`). It
+  deletes the saved sign-in on this Mac and keeps the account choice.
+
 ### Provider connection management
 
 **Add or manage connections** opens the list first. Keep load failures and

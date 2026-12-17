@@ -144,9 +144,51 @@ struct CompanionMenuView: View {
         if let hosting = hosting(project) {
             let cloud = ProviderLogo.displayName(for: hosting.provider)
             let state = accessState(hosting.needs)
-            let account: String? = model.cloudAccounts?.account(for: cloud).map(Self.identity)
+            // The account this project chose comes first. Without one, this Mac's own login is what gets used.
+            let chosen = model.signIns[project.id]?.state(forCloud: cloud)
+            let account: String? = switch chosen?.state {
+            case .signedIn(let name): name
+            // Being signed out is not a problem with the app: the line just offers the way in.
+            case .signInNeeded(let name): name
+            case .noAccount, nil:
+                // Named as this Mac's login, because the project chose none of its own.
+                model.cloudAccounts?.account(for: cloud).map { account in
+                    if case .signedIn = account { Self.identity(account) + " (this Mac)" } else { Self.identity(account) }
+                }
+            }
+            let signedIn = if case .signedIn = chosen?.state { true } else { false }
+            let signedOut = if case .signInNeeded = chosen?.state { true } else { false }
+            let working = model.signInWork[project.id] != nil
             // Only a known problem is worth words here.
             let status = ConnectionNeed.combinedStatus(hosting.needs)
+            if signedOut, let login = chosen?.login {
+                // The way in sits where the name would be.
+                HStack(spacing: 6) {
+                    if namesCloud {
+                        ProviderLogo(provider: hosting.provider, size: 16)
+                    } else {
+                        Image(systemName: "person.fill").font(.system(size: 10)).foregroundStyle(CompanionColor.muted)
+                    }
+                    if let account {
+                        Text(verbatim: account).font(.terminal(11)).foregroundStyle(CompanionColor.text)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    Button {
+                        Task { await model.signIn(projectID: project.id, provider: login) }
+                    } label: {
+                        Text(working ? "finish in browser…" : "sign in ↗").font(.terminal(11))
+                            .foregroundStyle(working ? CompanionColor.muted : CompanionColor.signal)
+                            .frame(height: 16).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .clickTargetCursor()
+                    .disabled(working)
+                    .help(model.signInErrors[project.id] ?? "Sign in to \(cloud). Hypervibe keeps you signed in on this Mac.")
+                    Spacer(minLength: 0)
+                }
+                .frame(height: 16)
+            } else {
+            HStack(spacing: 4) {
             Button {
                 showConnections(project, provider: hosting.needs.first?.provider ?? hosting.provider)
             } label: {
@@ -171,6 +213,21 @@ struct CompanionMenuView: View {
             .buttonStyle(.plain)
             .clickTargetCursor()
             .help("Runs on \(cloud). Click to manage access.")
+            if signedIn, let login = chosen?.login {
+                Button {
+                    Task { await model.signOut(projectID: project.id, provider: login) }
+                } label: {
+                    Image(systemName: "rectangle.portrait.and.arrow.right").font(.system(size: 10))
+                        .foregroundStyle(CompanionColor.muted).frame(width: 18, height: 16).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .clickTargetCursor()
+                .disabled(working)
+                .accessibilityLabel("Sign out of \(cloud)")
+                .help("Sign out of \(cloud) on this Mac")
+            }
+            }
+            }
         }
     }
 
@@ -294,7 +351,7 @@ struct CompanionMenuView: View {
             if waiting {
                 Text("checking…")
             } else if let check = environment.appCheck {
-                Text("\(check.latencyMs) ms")
+                Text("\(check.latencyMs) ms").lineLimit(1).fixedSize()
             } else if environment.appURL != nil, state.issues.isEmpty {
                 Text(state.label.lowercased())
             }

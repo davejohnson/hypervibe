@@ -302,3 +302,25 @@ it('deletes the saved sign-in of an account no project uses any more', async () 
   keepOnlySignIns('azure', [JSON.stringify(['t1', 'bob'])]);
   expect(stored()).toEqual([]);
 });
+
+it('lists a project\'s sign-ins from the saved record, without contacting a cloud or opening a browser', async () => {
+  const { ctx, shop, finishInBrowser, opened, grants, refuse, signIn } = fixture();
+  const list = async () => (await createCommandRegistry(ctx).execute('hv_connections', { view: 'sign-ins', project: shop.name })).data;
+  ctx.repos.projects.updatePolicies(shop.id, current => ({ ...current.policies,
+    'localLogin.aws': ctx.secretStore.encryptObject({ projectId: shop.id, provider: 'aws', identity: 'arn:aws:iam::123456789012:user/alice' }) }));
+  // Chosen but never signed in on AWS; nothing chosen on Google.
+  expect(await list()).toEqual({ gcp: { status: 'no_account' }, aws: { status: 'sign_in_needed', account: 'user/alice · 123456789012' }, azure: { status: 'sign_in_needed' } });
+  await finishInBrowser();
+  const calls = grants.length;
+  // After a restart, and past expiry: still signed in, because the next command renews it.
+  resetAzureSignIn();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.advanceTimersByTime(2 * 3_600_000);
+  expect(await list()).toMatchObject({ azure: { status: 'signed_in', account: 'alice@example.org' } });
+  expect(grants).toHaveLength(calls);
+  refuse();
+  await readOnlyScope.run(true, signIn);
+  expect(await list()).toMatchObject({ azure: { status: 'sign_in_needed' } });
+  expect(opened).toHaveBeenCalledTimes(1);
+  expect(JSON.stringify(await list())).not.toMatch(/arm-|rt-/);
+});

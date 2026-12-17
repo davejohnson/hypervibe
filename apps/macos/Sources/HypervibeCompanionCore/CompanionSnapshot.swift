@@ -505,6 +505,8 @@ public struct CompanionRefresh: Equatable, Sendable {
     public let connections: [ConnectionNeed]
     public let connectionsChecked: Bool
     public let activity: ProjectActivity
+    /// Nil when the sign-ins could not be read; the panel then shows this Mac's own logins.
+    public var signIns: ProjectSignIns? = nil
 }
 
 public struct RecentRunSummary: Codable, Equatable, Identifiable, Sendable {
