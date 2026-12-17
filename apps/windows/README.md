@@ -13,6 +13,7 @@ The tray follows the Mac companion's [environment rules](../../docs/macos-compan
 
 - **Web responding** reports the public HTTP check at the displayed local time. A missing check is unavailable. A worker-only project has no public web check.
 - **Verified** describes the selected environment's saved hosting connection. It does not verify the current Windows cloud login. The tray uses the CLI's existing local state and makes no sign-in or deployment requests.
+- **Signed in as …** names the account this project chose on this computer, with **Sign out of <cloud>** under it. When that account is signed out the menu offers **Sign in to <cloud>…** instead, which opens the cloud's sign-in page in the browser. Being signed out is not a warning: checks keep running with the deployment's own access. A project with no chosen account shows neither row.
 - The deploy line uses recent runs for the selected environment. Recent GitHub activity can add a newer deployment and the latest repository merge. Partial history means a source could not be read.
 
 This preview has no installer or automatic updater. Windows launch, folder picking, menu behavior and an actual cloud-connected project need native validation before release. To remove the preview, quit and delete the extracted folder and the saved project path. Leave your Hypervibe project and CLI data in place.

@@ -23,7 +23,12 @@ func (c client) call(ctx context.Context, name string, input map[string]any, dat
 	if err != nil {
 		return fmt.Errorf("encode %s input: %w", name, err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	limit := 15 * time.Second
+	// A sign-in lasts as long as the person takes in the browser; the engine gives up after five minutes.
+	if input["action"] == "login" {
+		limit = 6 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	args := append([]string{c.entrypoint}, strings.Fields(name)...)
 	cmd := exec.CommandContext(ctx, c.node, append(args, "--input", "-", "--json", "--non-interactive")...)

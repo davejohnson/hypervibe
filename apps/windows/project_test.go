@@ -22,7 +22,7 @@ func captures(t *testing.T) map[string]json.RawMessage {
 	if err = json.Unmarshal(raw, &fixtures); err != nil {
 		t.Fatal(err)
 	}
-	return map[string]json.RawMessage{"spec": fixtures["spec"].Data, "runs": fixtures["runs"].Data, "health": fixtures["publicHealth"].Data, "ci status": fixtures["activity"].Data}
+	return map[string]json.RawMessage{"spec": fixtures["spec"].Data, "runs": fixtures["runs"].Data, "health": fixtures["publicHealth"].Data, "ci status": fixtures["activity"].Data, "connections": fixtures["signIns"].Data}
 }
 
 func TestRefreshContract(t *testing.T) {
@@ -38,6 +38,9 @@ func TestRefreshContract(t *testing.T) {
 		if name == "runs" && (input["action"] != "list" || input["env"] != "production") {
 			t.Fatal(input)
 		}
+		if name == "connections" && input["view"] != "sign-ins" {
+			t.Fatal(input)
+		}
 		if err := json.Unmarshal(fixtures[name], out); err != nil {
 			t.Fatal(err)
 		}
@@ -51,8 +54,26 @@ func TestRefreshContract(t *testing.T) {
 	if s.Checking || s.Target != "production" || s.Hosting != "Google Cloud · Needs access" || s.Health != "Web responding · 0 ms" || !strings.HasPrefix(s.Deploy, "Deploy succeeded") || !strings.HasPrefix(s.Merge, "PR #12 merged") {
 		t.Fatal(s)
 	}
+	if s.Account != "Signed in as pat@example.org" || s.SignIn != "Sign out of Google Cloud" || s.SignInTo != "cloudrun" {
+		t.Fatal(s)
+	}
 	if !slices.ContainsFunc(events, func(p menuState) bool { return p.Checking && p.Health == s.Health && p.Deploy == "" }) {
 		t.Fatal("deployment history delayed the first health result")
+	}
+}
+
+func TestSignInRow(t *testing.T) {
+	all := map[string]signIn{"aws": {Status: "sign_in_needed", Account: "user/pat · 123456789012"}, "azure": {Status: "no_account"}}
+	for provider, want := range map[string][3]string{
+		"aws":     {"", "Sign in to AWS…", "aws"},
+		"azure":   {"", "", ""},
+		"gcp":     {"", "", ""},
+		"railway": {"", "", ""},
+	} {
+		account, action, login := signInRow(provider, all)
+		if got := [3]string{account, action, login}; got != want {
+			t.Fatalf("%s: %v", provider, got)
+		}
 	}
 }
 
@@ -95,7 +116,8 @@ func TestEnvironmentBoundary(t *testing.T) {
 		if name == "spec" {
 			return json.Unmarshal([]byte(spec), out)
 		}
-		if in["env"] != "a" || name == "health" && in["service"] != "web" {
+		// The sign-in list belongs to the project, not to one environment.
+		if name != "connections" && (in["env"] != "a" || name == "health" && in["service"] != "web") {
 			t.Fatal(in)
 		}
 		return errors.New("unavailable")
@@ -107,7 +129,7 @@ func TestEnvironmentBoundary(t *testing.T) {
 		t.Fatal(commands, state)
 	}
 	checkProject(t.Context(), call, "", capture)
-	if !slices.Equal(commands, []string{"spec", "spec", "health", "runs"}) || state.Health != "web · Check unavailable" || state.Deploy != "Deploy history unavailable" || strings.Contains(state.Hosting, "Verified") {
+	if !slices.Equal(commands, []string{"spec", "spec", "connections", "health", "runs"}) || state.Health != "web · Check unavailable" || state.Deploy != "Deploy history unavailable" || strings.Contains(state.Hosting, "Verified") {
 		t.Fatal(commands, state)
 	}
 }
@@ -174,6 +196,11 @@ func TestRepoWithRealCLI(t *testing.T) {
 	checkProject(t.Context(), c.call, "", func(s menuState) { result = s })
 	if !hasProject(folder) || result.Project != "companion-refresh" || result.Target != "production" || result.Health != "web · Check unavailable" || result.Checking {
 		t.Fatal(result)
+	}
+	// The real engine answers the sign-in list; nothing is chosen in a fresh project, so no row is offered.
+	var signIns map[string]signIn
+	if err := c.call(t.Context(), "connections", map[string]any{"view": "sign-ins", "project": "companion-refresh"}, &signIns); err != nil || signIns["gcp"].Status != "no_account" || result.SignIn != "" {
+		t.Fatal(err, signIns, result)
 	}
 	child := filepath.Join(folder, "nested")
 	if err := os.MkdirAll(filepath.Join(child, ".hypervibe"), 0700); err != nil {
