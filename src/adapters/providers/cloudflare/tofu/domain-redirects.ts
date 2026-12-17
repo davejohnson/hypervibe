@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { domainRedirectsProvider } from '../../../../domain/plan/domain-redirects.contract.js';
+import { canonicalJsonSha256 } from '../../../../lib/canonical-json.js';
 import type { EngineConfiguration, EngineResourceMapping, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { DNS_PROVIDER_REQUIREMENTS } from '../../../dns/tofu/provider-pins.js';
 
@@ -52,6 +53,11 @@ export interface DomainRedirectsIntent {
   zoneName: string;
   environmentId: string;
   redirects: DesiredDomainRedirect[];
+  /** Before-values covered by the encrypted review, never sent as configuration. */
+  observed?: {
+    dnsRecords: Array<{ id: string; name: string; type: string; content: string; proxied: boolean }>;
+    ruleset?: { id: string; rules: string[] };
+  };
   /** Existing DNS record IDs to adopt if already owned by this environment. */
   adoptDnsIds?: Record<string, string>;
   /** Previously Hypervibe-managed redirect DNS records being retired from this environment. */
@@ -70,7 +76,7 @@ export interface DomainRedirectsIntent {
 
 export interface DomainRedirectsManagedState {
   dnsRecords: Array<{ address: string; id: string; name: string; type: string; content: string }>;
-  ruleset?: { id: string; zoneId: string };
+  ruleset?: { id: string; zoneId: string; rules?: Record<string, unknown>[] };
 }
 
 /** Reuses the reviewed Cloudflare 5.19.1 provider pin in its own encrypted environment state partition. */
@@ -263,6 +269,7 @@ export function domainRedirectsState(state: unknown, zoneId: string): DomainRedi
       result.ruleset = {
         id: z.string().min(1).parse(entry.values.id),
         zoneId,
+        rules: z.array(z.record(z.string(), z.unknown())).optional().parse(entry.values.rules),
       };
     } else {
       throw new Error(`Unexpected resource type ${entry.type} in domain redirect state.`);
@@ -305,6 +312,30 @@ function stripNullEntries(value: unknown): unknown {
   return value;
 }
 
+/** Compare the same routing fields in Cloudflare, stored state and the refreshed plan.
+ * OpenTofu reports unset optional parameters as null. Rule versions and timestamps are incidental. */
+export function redirectRuleDigest(rule: {
+  id?: unknown; ref?: unknown; enabled?: unknown; expression?: unknown; action?: unknown; action_parameters?: unknown;
+}): string {
+  const { id, ref, enabled, expression, action, action_parameters } = rule;
+  return canonicalJsonSha256(stripNullEntries({ id, ref, enabled: enabled ?? true, expression, action, action_parameters }));
+}
+
+function matchesObservedRuleset(before: Record<string, unknown> | null, intent: DomainRedirectsIntent): boolean {
+  const observed = intent.observed?.ruleset;
+  const rules = z.array(z.record(z.string(), z.unknown())).safeParse(before?.rules);
+  return !!observed && before?.id === observed.id && before.zone_id === intent.zoneId
+    && before.kind === 'zone' && before.phase === 'http_request_dynamic_redirect'
+    && rules.success && isDeepStrictEqual(rules.data.map(redirectRuleDigest), observed.rules);
+}
+
+function matchesObservedDns(before: Record<string, unknown> | null, intent: DomainRedirectsIntent, name: string): boolean {
+  return !!before && before.zone_id === intent.zoneId && before.name === name
+    && before.type === 'AAAA' && before.content === REDIRECT_ORIGIN_AAAA && before.proxied === true
+    && !!intent.observed?.dnsRecords.some(record => record.id === before.id && record.name === name
+      && record.type === before.type && record.content === before.content && record.proxied === before.proxied);
+}
+
 export function reviewDomainRedirectsPlan(shown: unknown, intent: DomainRedirectsIntent): DomainRedirectsPlanReview {
   const parsed = z.object({
     errored: z.literal(false).optional(),
@@ -341,27 +372,33 @@ export function reviewDomainRedirectsPlan(shown: unknown, intent: DomainRedirect
           || after.type !== 'AAAA' || after.content !== REDIRECT_ORIGIN_AAAA || after.proxied !== true) {
           return { ok: false, hasChanges: false, addresses: [], summary: [], reason: `Planned DNS record for ${desired.from} did not match the reviewed redirect target.` };
         }
-        if (ops.includes('delete') && !ops.includes('create')) {
-          return { ok: false, hasChanges: false, addresses: [], summary: [], reason: `Unexpected deletion of desired redirect DNS record ${desired.from}.` };
+        if (ops.includes('delete') || (ops.includes('update') && !matchesObservedDns(change.change.before, intent, desired.from))) {
+          return { ok: false, hasChanges: false, addresses: [], summary: [], reason: `The DNS record for ${desired.from} cannot be safely updated. Check the record before running hv_plan scope="domain-redirects" again.` };
         }
         if (!isNoop) summary.push(`${ops.includes('create') ? 'Create' : 'Update'} proxied Cloudflare DNS record for ${desired.from}`);
       } else {
         // Removing a previously Hypervibe-managed redirect DNS record.
-        if (ops.length !== 1 || ops[0] !== 'delete' || change.change.before?.zone_id !== intent.zoneId) {
-          return { ok: false, hasChanges: false, addresses: [], summary: [], reason: `Unexpected change to DNS record ${change.address}.` };
+        const retired = intent.retiredDns?.find(record => record.address === change.address);
+        const before = change.change.before;
+        if (!retired || ops.length !== 1 || ops[0] !== 'delete' || before?.id !== retired.id
+          || !matchesObservedDns(before, intent, retired.name)) {
+          return { ok: false, hasChanges: false, addresses: [], summary: [], reason: 'The DNS record no longer matches the redirect being removed. Check the record before running hv_plan scope="domain-redirects" again.' };
         }
-        const removedHost = typeof change.change.before?.name === 'string' ? change.change.before.name : change.address;
-        summary.push(`Remove retired redirect DNS record for ${removedHost}`);
+        summary.push(`Remove retired redirect DNS record for ${retired.name}`);
       }
       continue;
     }
 
     if (change.type === rulesetResourceType && change.address === rulesetAddress) {
+      if ((ops.includes('delete') || (intent.ruleset.stage === 'manage' && ops.includes('update')))
+        && !matchesObservedRuleset(change.change.before, intent)) {
+        return { ok: false, hasChanges: false, addresses: [], summary: [], reason: 'The Cloudflare redirect rules changed during planning. Run hv_plan scope="domain-redirects" again.' };
+      }
       if (!hasRuleset) {
         if (intent.preservedRules.length > 0) {
           return { ok: false, hasChanges: false, addresses: [], summary: [], reason: 'Refusing to delete a Cloudflare redirect ruleset that contains non-Hypervibe rules.' };
         }
-        if (ops.length !== 1 || ops[0] !== 'delete' || change.change.before?.zone_id !== intent.zoneId) {
+        if (!intent.retireRuleset || ops.length !== 1 || ops[0] !== 'delete') {
           return { ok: false, hasChanges: false, addresses: [], summary: [], reason: 'Unexpected ruleset change when removing redirects.' };
         }
         summary.push(`Remove empty Hypervibe redirect ruleset on ${intent.zoneName}`);
@@ -386,6 +423,7 @@ export function reviewDomainRedirectsPlan(shown: unknown, intent: DomainRedirect
         const expected = intent.preservedRules[i]!;
         const actual = plannedRules[i];
         if (!actual || actual.expression !== expected.expression || actual.action !== expected.action
+          || (actual.enabled ?? true) !== (expected.enabled ?? true)
           || (expected.ref && actual.ref !== expected.ref)
           || (expected.action_parameters !== undefined
             && !isDeepStrictEqual(stripNullEntries(actual.action_parameters), stripNullEntries(expected.action_parameters)))) {

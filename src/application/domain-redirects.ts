@@ -12,7 +12,10 @@ import {
   domainRedirectsConfiguration,
   domainRedirectsEngineBackend,
   domainRedirectsState,
+  REDIRECT_ORIGIN_AAAA,
   redirectDnsAddress,
+  redirectRuleDigest,
+  redirectRuleRef,
   redirectRuleRefPrefix,
   reviewDomainRedirectsPlan,
   type DesiredDomainRedirect,
@@ -249,6 +252,22 @@ function computeIntent(
   live: LiveObservation
 ): DomainRedirectsIntent {
   const managedDnsIds = new Set(managed.dnsRecords.map(record => record.id));
+  // A removal has no desired hostname to check. Keep the live identity and routing
+  // fields of the records already in state, independent of enumeration order.
+  const dnsRecords = live.dnsRecords.filter(record => managedDnsIds.has(record.id))
+    .map(({ id, name, type, content, proxied }) => ({ id, name: name.toLowerCase(), type, content, proxied }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const desiredDnsAddresses = new Set(source.redirects.map(entry => redirectDnsAddress(entry.from)));
+  const retiredDns = managed.dnsRecords
+    .filter(record => !desiredDnsAddresses.has(record.address))
+    .map(record => ({ address: record.address, name: record.name, id: record.id }));
+  for (const saved of managed.dnsRecords) {
+    const record = dnsRecords.find(entry => entry.id === saved.id);
+    if (saved.address !== redirectDnsAddress(saved.name) || (record && (record.name !== saved.name
+      || record.type !== 'AAAA' || record.content !== REDIRECT_ORIGIN_AAAA || record.proxied !== true))) {
+      return stop(`The DNS record for ${saved.name} no longer matches the saved redirect. Check the record in Cloudflare before running hv_plan scope="domain-redirects" again.`);
+    }
+  }
   for (const entry of source.redirects) {
     if (!source.envSpec.domainRedirects && !live.dnsRecords.some(record => record.name.toLowerCase() === entry.from)) {
       const wildcard = `*.${entry.to}`;
@@ -271,10 +290,23 @@ function computeIntent(
   }
 
   const ownPrefix = redirectRuleRefPrefix(source.environment.id);
+  const desiredRefs = new Set(source.redirects.map(entry => redirectRuleRef(source.environment.id, entry.from)));
+  const savedRules = new Set(managed.ruleset?.rules?.map(redirectRuleDigest));
   const preservedRules: PreservedRedirectRule[] = [];
   if (live.ruleset) {
+    if (live.ruleset.kind !== 'zone' || live.ruleset.phase !== 'http_request_dynamic_redirect'
+      || (managed.ruleset && live.ruleset.id !== managed.ruleset.id)) {
+      return stop('The Cloudflare redirect ruleset no longer matches the saved zone ruleset. Check the zone before running hv_plan scope="domain-redirects" again.');
+    }
     for (const rule of live.ruleset.rules) {
-      if (rule.ref && rule.ref.startsWith(ownPrefix)) continue;
+      if (rule.ref?.startsWith(ownPrefix)) {
+        // A reference can survive a dashboard edit. A new review must not silently
+        // authorize retiring a rule that was repurposed before planning.
+        if (!desiredRefs.has(rule.ref) && (!rule.id?.trim() || !savedRules.has(redirectRuleDigest(rule)))) {
+          return stop('A Cloudflare redirect no longer matches the saved rule. Check the rule before running hv_plan scope="domain-redirects" again.');
+        }
+        continue;
+      }
       for (const entry of source.redirects) {
         if (expressionTargetsHost(rule.expression, entry.from)) {
           return stop(
@@ -312,17 +344,16 @@ function computeIntent(
     };
   }
 
-  const desiredDnsAddresses = new Set(source.redirects.map(entry => redirectDnsAddress(entry.from)));
-  const retiredDns = managed.dnsRecords
-    .filter(record => !desiredDnsAddresses.has(record.address))
-    .map(record => ({ address: record.address, name: record.name, id: record.id }));
-
   return {
     accountId: source.accountId,
     zoneId: source.zoneId,
     zoneName: source.zoneName,
     environmentId: source.environment.id,
     redirects: source.redirects,
+    observed: {
+      dnsRecords,
+      ...(live.ruleset && { ruleset: { id: live.ruleset.id, rules: live.ruleset.rules.map(redirectRuleDigest) } }),
+    },
     ...(retiredDns.length > 0 ? { retiredDns } : {}),
     preservedRules,
     ...(ruleset.stage === 'absent' && managed.ruleset ? { retireRuleset: true } : {}),
