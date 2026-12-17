@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { getDb } from '../adapters/db/sqlite.adapter.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { CloudRunCredentialsSchema } from '../adapters/providers/gcp/cloudrun.adapter.js';
@@ -18,6 +19,12 @@ export function gcpReleaseTrust(repositoryId: string, repository: string, releas
   return createHash('sha256').update(JSON.stringify([repositoryId, repository, releases, ...(scoped ? [scoped] : [])])).digest('hex');
 }
 
+/** This proof exists only until Google confirms the release rule for the new name. */
+export function localReleaseTransfer(env: Environment, previous: string, repository: string, repositoryId: number) {
+  return { previous, repository, repositoryId, project: env.projectId, environment: env.id,
+    googleProject: env.platformBindings.projectId, region: env.platformBindings.region };
+}
+
 /** A shared Google provider can cover several environments. Each prior release
  * must belong to the verified transfer and retain its original workflow rules. */
 export function reviewedReleaseOwners(ctx: CommandContext, access: {
@@ -30,6 +37,12 @@ export function reviewedReleaseOwners(ctx: CommandContext, access: {
     const env = ctx.repos.environments.findByProjectAndName(projectId, scope.environmentName);
     const ci = (env?.platformBindings.engine as EngineBinding | undefined)?.ci;
     if (env?.platformBindings.githubTransfer === undefined) return { scope, ci, env };
+    if (env.platformBindings.projectState === undefined) {
+      if (!ci || env.platformBindings.provider !== 'cloudrun' || env.platformBindings.projectId !== gcpProjectId ||
+        !isDeepStrictEqual(env.platformBindings.githubTransfer, localReleaseTransfer(env, ci.repository, repository, Number(repositoryId))))
+        throw new Error(invalid);
+      return { scope, ci, env, original: ci.repository.toLowerCase() };
+    }
     const state = projectStateBindingSchema.parse(env.platformBindings.projectState);
     const receipt = verifiedStateTransfer(state, env.platformBindings);
     if (!receipt || String(receipt.repositoryId) !== repositoryId || receipt.repository !== repository ||
@@ -52,7 +65,9 @@ export function recordTransferredRelease(ctx: CommandContext, members: Environme
     for (const member of members) {
       const bindings = member.platformBindings;
       const engine = { ...bindings.engine as EngineBinding, ci };
-      if (!environments.replacePlatformBindingsIfUnchanged(member, { ...bindings, engine }))
+      const updated: Record<string, unknown> = { ...bindings, engine };
+      if (bindings.projectState === undefined) delete updated.githubTransfer;
+      if (!environments.replacePlatformBindingsIfUnchanged(member, updated))
         throw new Error('A release binding changed during the transfer. Review the current Google access before retrying.');
     }
   }).immediate();

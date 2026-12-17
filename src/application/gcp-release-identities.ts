@@ -35,7 +35,7 @@ const rowSchema = z.object({
   values: z.object({ id: z.string(), uid: z.string().min(1), labels: z.record(z.string(), z.string()).optional() }),
 });
 /** Only project the provider's native identities from the local environment's private state. */
-export async function retainedReleaseIdentities(engine: Pick<OpenTofuEngine, 'inspectState'>, context: EngineContext) {
+export async function retainedReleaseIdentities(engine: Pick<OpenTofuEngine, 'inspectState'>, context: Pick<EngineContext, 'state' | 'auth' | 'gcpProjectId'>) {
   const result = await engine.inspectState({ backend: gcpEngineBackend, state: context.state, auth: context.auth,
     configuration: gcpEngineBackend.buildAuthenticationProbe({ projectId: context.gcpProjectId }), project: state => {
       const rows = z.object({ values: z.object({ root_module: z.object({ resources: z.array(z.unknown()) }) }) }).parse(state);

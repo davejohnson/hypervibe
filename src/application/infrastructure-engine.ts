@@ -335,7 +335,7 @@ export async function engineGcpAdapter(project: Pick<Project, 'gitRemoteUrl'> & 
   return adapter;
 }
 
-function gcpEnvironmentState(environment: Environment): EngineStateIdentity {
+export function gcpEnvironmentState(environment: Environment): EngineStateIdentity {
   return { provider: 'gcp', projectId: environment.projectId, environmentId: environment.id, partition: 'environment' };
 }
 
@@ -2167,7 +2167,7 @@ export async function verifyGcpDnsSource(ctx: CommandContext, project: Project, 
 
 
 /** Bound Cloud Run workloads: services record serviceId, scheduled jobs jobName, workers workerPoolName. */
-function boundWorkloads(environment: Environment): Array<{ name: string; kind: WorkloadKind; resource: string }> {
+export function boundWorkloads(environment: Environment): Array<{ name: string; kind: WorkloadKind; resource: string }> {
   const bound = (environment.platformBindings as { services?: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> }).services ?? {};
   const workloads: Array<{ name: string; kind: WorkloadKind; resource: string }> = [];
   for (const [name, binding] of Object.entries(bound)) {
