@@ -36,9 +36,12 @@ export const prepareAzureProjectState: PrepareProjectState = async (ctx, params,
       const login = await signInToAzure({ context: { project: params.project.name, repository,
         purpose: 'check the two proposed storage and key vault names in your Azure subscription' } });
       if (login.status === 'waiting') {
+        const message = login.message.includes(login.url)
+          ? `Finish Azure administrator sign-in: ${login.message}`
+          : `Finish Azure administrator sign-in at ${login.url}`;
         throw new SignInWaitingError(
           { provider: 'azure', url: login.url, project: params.project.name, ...(login.account ? { account: login.account } : {}) },
-          login.message,
+          message,
         );
       }
       if (login.status !== 'signed_in') throw new Error(login.message);
