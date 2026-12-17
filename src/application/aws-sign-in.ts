@@ -47,6 +47,10 @@ export async function signInToAws(params: { region: string; context?: Partial<Co
     signInLink: 'authorize', retryLink: 'connect',
     connectNotesHtml: `<p class="muted small">Opens AWS's own sign-in page. Use the account you want your app to run in.</p>
 <p class="muted small">AWS shows <em>400 Bad Request</em>? That is an AWS bug with an expired AWS session in this browser. <a href="${AWS_SIGN_OUT_URL}" target="_blank" rel="noopener noreferrer">Sign out of AWS ↗</a>, then click Sign in with AWS again.</p>`,
+    returnedHtml: (signInHref) => `<h1>Did AWS show 400 Bad Request?</h1>
+<p class="lead">AWS does that when this browser still holds an expired AWS session. Sign out of AWS, then sign in again.</p>
+<p><a class="button" href="${AWS_SIGN_OUT_URL}" target="_blank" rel="noopener noreferrer">Sign out of AWS ↗</a></p>
+<p>Then <a href="${signInHref}">Sign in with AWS ↗</a></p>`,
     sessionLabel: (session) => `account ${session.accountId}`,
     sessionSummary: (session) => `Account ${session.accountId}`,
     saved: { schema: awsSignInSession, identity: awsIdentity, renew: renewAwsSession },

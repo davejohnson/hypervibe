@@ -104,6 +104,11 @@ export interface BrowserSignInCloud<TSession extends { expiresAt: string }> {
   retryLink: 'connect' | 'start';
   /** Extra paragraphs under the sign-in button (trusted HTML). */
   connectNotesHtml: string;
+  /**
+   * Shown in place of the first sign-in step when the person opens the page again without having
+   * signed in: the cloud's own page stranded them. Receives the link that starts the sign-in.
+   */
+  returnedHtml?: (signInHref: string) => string;
   /** Trims the provider's error description for display. */
   errorDescription?: (description: string) => string;
   /** Identifies the signed-in session on the review page, for example "account 123456789012". */
@@ -166,6 +171,7 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
     let finished: Result | undefined;
     let review: BrowserSignInReview | undefined;
     let applying = false;
+    let views = 0;
     let exchanging = false;
     let server: LocalWebServer | undefined;
     const close = (outcome: Result) => {
@@ -210,13 +216,15 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
           const closeTab = `You can close this tab; ${escapeHtml(context.agent)} continues from here.`;
           if (ctx.url.pathname === `/start/${nonce}`) { ctx.sendRedirect(authorize); return; }
           if (ctx.url.pathname === `/connect/${nonce}`) {
+            const signInHref = cloud.signInLink === 'authorize' ? escapeHtml(authorize) : `/start/${nonce}`;
             sendPage(200, finished?.status === 'signed_in'
               ? renderDoneCard({ title: `Signed in to ${cloud.cloud}`, noteHtml: closeTab })
+              : views++ > 0 && cloud.returnedHtml ? `<p class="eyebrow">Connect ${cloud.cloud}</p>${cloud.returnedHtml(signInHref)}`
               : `<p class="eyebrow">Connect ${cloud.cloud}</p><h1>Sign in to your ${cloud.cloud} account</h1>
 <p class="lead">${params.remember ? `Choose the account you use for ${escapeHtml(context.project ?? 'this project')} on this computer. This won’t change infrastructure or anyone else’s access.`
   : `${escapeHtml(context.agent)} needs one sign-in to ${escapeHtml(context.purpose ?? cloud.defaultPurpose)}.`}</p>
 ${renderContextList(contextRows(context))}
-<p><a class="button" href="${cloud.signInLink === 'authorize' ? escapeHtml(authorize) : `/start/${nonce}`}">Sign in with ${cloud.identityProvider} ↗</a></p>
+<p><a class="button" href="${signInHref}">Sign in with ${cloud.identityProvider} ↗</a></p>
 ${cloud.connectNotesHtml}
 ${params.remember ? '<p class="muted small">Close this tab to keep your current choice. To switch later, ask to sign in again.</p>' : ''}`);
             return;
