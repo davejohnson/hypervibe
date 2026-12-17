@@ -304,8 +304,12 @@ Unmanaged matches are explicit adoption candidates; ambiguous matches block.
 
 Google reCAPTCHA website SCORE keys use a separate encrypted local OpenTofu
 partition per app environment. The exact Google project, immutable key ID and
-ownership label bind changes independently of hosting. A name match blocks
-creation and never authorizes adoption. Import an explicitly selected key in
+ownership label bind changes independently of hosting. After a verified GitHub
+transfer, keep the original label for the key already in private state when
+the local transfer receipt matches the current repository and the active
+Google project store for that environment. If private state is missing,
+restore it before managing that key. A name match blocks creation and never
+authorizes adoption. Import an explicitly selected key in
 place before reviewing ownership and allowed-domain changes. Disallow destroy
 and replacement. Native assessments use only the website key. Review the
 destination change directly and leave existing server secrets untouched.

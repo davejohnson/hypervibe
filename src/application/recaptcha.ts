@@ -5,12 +5,17 @@ import { hasCreateAttempt } from '../adapters/engine/opentofu/create-attempt.js'
 import { GoogleRecaptcha, RecaptchaServiceDisabled } from '../adapters/providers/gcp/recaptcha.client.js';
 import { readGcpProjectLifecycle } from '../adapters/providers/gcp/gcp-project-removal.client.js';
 import { gcpEngineBackend } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import {
   keyAddress, keyConverged, recaptchaConfiguration, recaptchaState, reviewRecaptchaPlan, type GoogleKeyIntent,
 } from '../adapters/providers/gcp/tofu/recaptcha-key.js';
 import { ConvergeExecutor, type ActionResult } from '../domain/plan/converge.executor.js';
 import { recaptchaAction, recaptchaActionType, type RecaptchaDecision } from '../domain/plan/recaptcha.contract.js';
 import type { EngineActionSegment, EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
+import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
+import { googleHostingRegion } from '../domain/services/scaling-availability.service.js';
+import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
+import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
 import { recaptchaApiSetupGuidance, type RecaptchaSpec, type RecaptchaValues } from '../domain/spec/recaptcha.js';
 import { canonicalJsonSha256 } from '../lib/canonical-json.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -71,7 +76,24 @@ async function access(ctx: CommandContext, target: Target) {
   const auth = { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: selected.googleProjectId,
     ...(quota && { GOOGLE_BILLING_PROJECT: quota, GOOGLE_USER_PROJECT_OVERRIDE: 'true' }) }, redact: [token] };
   const common = { state, auth, backend: gcpEngineBackend };
-  const owner = canonicalJsonSha256([repository.toLowerCase(), environmentName]).slice(0, 48);
+  const ownerFor = (slug: string) => canonicalJsonSha256([slug.toLowerCase(), environmentName]).slice(0, 48);
+  const bindings = environment.platformBindings;
+  const binding = projectStateBindingSchema.safeParse(bindings?.projectState);
+  // The original repository can identify a duplicate even while a transfer is incomplete.
+  const previousOwner = binding.success && binding.data.repository !== repository.toLowerCase()
+    && binding.data.store.provider === 'gcp' && binding.data.store.project === selected.googleProjectId
+    ? ownerFor(binding.data.repository) : undefined;
+  const verifiedTransfer = () => {
+    const desired = spec.environments[environmentName];
+    if (!recorded || bindings?.githubTransfer === undefined || !binding.success || binding.data.stage !== 'active'
+      || desired?.hosting.provider !== 'cloudrun' || desired.hosting.managementState !== 'project') return false;
+    const region = googleHostingRegion(desired);
+    const declared = gcpEnvironmentProject(spec, environmentName,
+      name => ctx.repos.environments.findByProjectAndName(project.id, name)?.platformBindings);
+    if ((declared && declared !== selected.googleProjectId) || gcpEnvironmentBindingConflict(bindings, selected.googleProjectId, region)) return false;
+    withProjectState({ env: {}, redact: [] }, environment, recorded, { provider: 'gcp', project: selected.googleProjectId, region }, project.name);
+    return true;
+  };
   const projectNumber = lifecycle.projectNumber;
   const google = new GoogleRecaptcha(selected.googleProjectId, projectNumber, token, googleFetch);
   const inspect = async () => {
@@ -80,12 +102,12 @@ async function access(ctx: CommandContext, target: Target) {
     if (!observed.ok) return stop('The private Google key state is unreadable or belongs to another project. Restore it before continuing.');
     return observed.present ? observed.value : undefined;
   };
-  return { common, engine, inspect, google, projectNumber, selected, owner, environment };
+  return { common, engine, inspect, google, projectNumber, selected, owner: ownerFor(repository), previousOwner, verifiedTransfer, environment };
 }
 
 type Source = Awaited<ReturnType<typeof access>>;
 async function keyIntent(source: Source, target: Target): Promise<GoogleKeyIntent> {
-  const { selected, owner, google } = source;
+  const { selected, google } = source;
   const managed = await source.inspect();
   const parent = selected.existingKey?.split('/')[1];
   if (parent && parent !== selected.googleProjectId && parent !== source.projectNumber) {
@@ -93,14 +115,17 @@ async function keyIntent(source: Source, target: Target): Promise<GoogleKeyInten
   }
   const explicit = selected.existingKey?.split('/').at(-1);
   if (managed && explicit && explicit !== managed) return stop('This environment already manages a different key. Changing the declared ID cannot rotate or replace it.');
-  // Build names locally so cloud-returned display names can never enter a review as free text.
-  const display = `Hypervibe ${target.environmentName.slice(0, 28)} ${owner.slice(0, 12)}`.replace(/[^a-zA-Z0-9 -]/g, '-');
-  const intent = { project: selected.googleProjectId, owner, display, domains: [...selected.allowedDomains].sort() };
   const interrupted = !managed && hasCreateAttempt(engineStatePaths(source.common.state).root, keyAddress);
   if (interrupted && !explicit) return stop('An earlier create may have allocated a Google key. Verify the key with this environment’s ownership label in the selected Google project, then set existingKey to its full native resource name for recovery.');
   const id = managed ?? explicit;
-  if (id) {
-    const before = await google.read(id);
+  const before = id ? await google.read(id) : undefined;
+  // A transfer preserves the label only for the exact key already held in private state.
+  const owner = managed && before?.owner && before.owner === source.previousOwner && source.verifiedTransfer()
+    ? before.owner : source.owner;
+  // Build names locally so cloud-returned display names can never enter a review as free text.
+  const display = `Hypervibe ${target.environmentName.slice(0, 28)} ${owner.slice(0, 12)}`.replace(/[^a-zA-Z0-9 -]/g, '-');
+  const intent = { project: selected.googleProjectId, owner, display, domains: [...selected.allowedDomains].sort() };
+  if (before) {
     if (interrupted && before.owner !== owner) return stop('The selected key does not carry the ownership label of the interrupted create.');
     if (!before.websiteScore || before.owner && before.owner !== owner) {
       return stop('Select a website SCORE key for this app environment. Test keys, WAF keys, and keys owned by another environment cannot be adopted.');
@@ -108,6 +133,9 @@ async function keyIntent(source: Source, target: Target): Promise<GoogleKeyInten
     return { ...intent, stage: managed ? 'manage' : 'adopt', before };
   }
   const existing = await google.list();
+  if (source.previousOwner && existing.some(key => key.owner === source.previousOwner)) {
+    return stop('A key still has this environment’s previous repository label. Restore its private Google key state before continuing.');
+  }
   if (existing.some(key => key.owner === owner || key.displayName === display || !key.owner && key.domains.some(domain => intent.domains.includes(domain)))) {
     return stop('An existing key has this owner, name or allowed hostname. Select the intended key by its full Google resource name before continuing.');
   }
@@ -157,7 +185,7 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
     const base = { projectId: target.project.id, environmentId: source.environment.id, specRevision: target.specRevision,
       projectNumber: source.projectNumber, intent };
     if (scope === 'recaptcha-install') {
-      if (intent.stage !== 'manage' || !intent.before || !keyConverged(intent.before, source.selected, source.owner)) {
+      if (intent.stage !== 'manage' || !intent.before || !keyConverged(intent.before, source.selected, intent.owner)) {
         return { blocked: 'First review and apply scope="recaptcha" until Google verifies the selected key, its owner and its allowed domains.' };
       }
       if (source.selected.legacySecretSlot) return save(ctx, target, { ...base, decision: 'prepare' });
@@ -179,7 +207,7 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
       return { blocked: 'The pinned Google provider could not prepare the exact website key change. Check access and recover any conflicting state before retrying.' };
     }
     const decision = native.actions[0]!.type === 'noop' ? 'verified' : intent.stage;
-    if (decision === 'verified' && (!intent.before || intent.stage !== 'manage' || !keyConverged(intent.before, source.selected, source.owner))) {
+    if (decision === 'verified' && (!intent.before || intent.stage !== 'manage' || !keyConverged(intent.before, source.selected, intent.owner))) {
       return { blocked: 'Google does not yet confirm the expected key, owner and allowed domains. Review again after convergence.' };
     }
     return save(ctx, target, { ...base, decision, artifact: { planId, segment: native.segment } });
@@ -187,7 +215,7 @@ export async function planRecaptcha(ctx: CommandContext, target: Target, scope: 
 }
 
 async function verifiedValues(source: Source, intent: GoogleKeyIntent): Promise<RecaptchaValues> {
-  if (intent.stage !== 'manage' || !intent.before || !keyConverged(intent.before, source.selected, source.owner)) {
+  if (intent.stage !== 'manage' || !intent.before || !keyConverged(intent.before, source.selected, intent.owner)) {
     return stop('The source key or its allowed domains changed. Review the Google key again.');
   }
   if (!source.selected.legacySecretSlot) return { siteKey: intent.before.siteKey };
@@ -242,7 +270,7 @@ async function execute(ctx: CommandContext, target: Target, review: PrivateRevie
     if (!id || fresh.before && id !== fresh.before.siteKey) return stop('The applied key identity could not be verified from private state.');
     const current = await source.google.read(id);
     if (fresh.stage === 'adopt' ? canonicalJsonSha256(current) !== canonicalJsonSha256(fresh.before) :
-      !keyConverged(current, source.selected, source.owner) || fresh.before && fresh.before.preservedFingerprint !== current.preservedFingerprint) {
+      !keyConverged(current, source.selected, fresh.owner) || fresh.before && fresh.before.preservedFingerprint !== current.preservedFingerprint) {
       return stop('Google has not confirmed the exact reviewed key and settings. Review the environment again.');
     }
     return { success: true, message: fresh.stage === 'adopt' ? 'The selected key was imported in place. Run scope="recaptcha" again to review its settings.'
