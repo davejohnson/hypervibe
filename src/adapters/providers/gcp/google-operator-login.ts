@@ -95,6 +95,17 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
     throw new Error('This Hypervibe build has no Google browser sign-in client configured. Run `gcloud auth application-default login` in your terminal, or use a packaged Hypervibe build.');
   }
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'hv-google-')));
+  const client = new UserRefreshClient();
+  let renewal: GoogleRenewal | undefined;
+  let cancelled = false;
+  let child: ReturnType<typeof execFile> | undefined;
+  // A host cancels a sign-in runtime with SIGTERM. Keep it alive until gcloud
+  // has stopped writing and the temporary refresh token is gone.
+  const cancel = () => {
+    cancelled = true;
+    child?.kill('SIGKILL');
+  };
+  process.on('SIGTERM', cancel);
   try {
     const env: NodeJS.ProcessEnv = { CLOUDSDK_CONFIG: dir };
     for (const [name, value] of Object.entries(process.env)) {
@@ -102,16 +113,16 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
     }
     const incomplete = new Error('Google sign-in did not finish. Ask to sign in again on the computer running Hypervibe.');
     try {
-      await promisify(execFile)('gcloud', ['auth', 'application-default', 'login', '--launch-browser', '--disable-quota-project', '--quiet'],
-        { env, cwd: dir, timeout: 300_000 });
+      const running = promisify(execFile)('gcloud', ['auth', 'application-default', 'login', '--launch-browser', '--disable-quota-project', '--quiet'],
+        { env, cwd: dir, timeout: 300_000, killSignal: 'SIGKILL' });
+      child = running.child;
+      await running;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
         throw new Error('Use a Hypervibe build with Google browser sign-in configured or install the Google Cloud CLI, then ask to sign in again.');
       }
       throw incomplete;
     }
-    const client = new UserRefreshClient();
-    let renewal: GoogleRenewal | undefined;
     try {
       const text = await readFile(join(dir, 'application_default_credentials.json'), 'utf8');
       client.fromJSON(JSON.parse(text));
@@ -119,12 +130,17 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
       const parsed = z.object({ client_id: z.string().min(1), client_secret: z.string().optional(), refresh_token: z.string().min(1) }).safeParse(credentials);
       if (parsed.success) renewal = { clientId: parsed.data.client_id, clientSecret: parsed.data.client_secret, refreshToken: parsed.data.refresh_token };
     } catch { throw incomplete; }
-    const { token } = await client.getAccessToken().catch(() => { throw new Error('Google could not complete sign-in. Please try again.'); });
-    if (!token) throw new Error('Google did not supply an access token. Please sign in again.');
-    await accept(token, ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000, undefined, renewal);
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    try { await rm(dir, { recursive: true, force: true }); }
+    finally {
+      process.off('SIGTERM', cancel);
+      if (cancelled && !process.listenerCount('SIGTERM')) process.kill(process.pid, 'SIGTERM');
+    }
   }
+  if (cancelled) throw new Error('Google sign-in was cancelled.');
+  const { token } = await client.getAccessToken().catch(() => { throw new Error('Google could not complete sign-in. Please try again.'); });
+  if (!token) throw new Error('Google did not supply an access token. Please sign in again.');
+  await accept(token, ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000, undefined, renewal);
 }
 
 function startPendingGoogleLogin(key: string, options: {

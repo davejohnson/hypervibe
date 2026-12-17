@@ -1,3 +1,4 @@
+import { removalOperator } from '../lib/operator-login.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -133,6 +134,7 @@ export async function runAwsSetupRemoval(
     return blocked(`AWS account ${accountId} still holds things that need Hypervibe's setup, so nothing was deleted. Tear down the environments they belong to first.`, { found: setup.blockers });
   }
   const forget = setup.localUserGoes ? records.connections : [];
+  const operator = removalOperator(params.project, 'aws');
   const fingerprint = createHash('sha256').update(JSON.stringify([setup.items.map((item) => [item.label, item.steps.map((step) => step.what)]), forget.map((entry) => entry.id)])).digest('hex');
   const details = {
     awsAccountId: accountId, regionsChecked: records.regions,
@@ -148,7 +150,7 @@ export async function runAwsSetupRemoval(
   if (mode === 'preview') {
     const previewId = randomUUID();
     fs.mkdirSync(path.dirname(previewFile), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(previewFile, JSON.stringify({ previewId, accountId, fingerprint, expiresAt: deps.now() + PREVIEW_MINUTES * 60_000 }), { mode: 0o600 });
+    fs.writeFileSync(previewFile, JSON.stringify({ previewId, accountId, operator, fingerprint, expiresAt: deps.now() + PREVIEW_MINUTES * 60_000 }), { mode: 0o600 });
     return { success: true, mode, ...details, previewId, willDelete: setup.items.map((item) => item.label),
       message: setup.items.length ? `Nothing is deleted yet. Confirming deletes ${setup.items.length} thing${setup.items.length === 1 ? '' : 's'} Hypervibe set up in AWS account ${accountId}.`
         : `Nothing of Hypervibe's is left to delete in AWS account ${accountId}.${forget.length ? ' Confirming removes the access saved on this computer.' : ''}`,
@@ -159,11 +161,12 @@ export async function runAwsSetupRemoval(
       ] };
   }
 
-  let saved: { previewId?: unknown; accountId?: unknown; fingerprint?: unknown; expiresAt?: unknown } | undefined;
+  let saved: { previewId?: unknown; accountId?: unknown; operator?: unknown; fingerprint?: unknown; expiresAt?: unknown } | undefined;
   try { saved = JSON.parse(fs.readFileSync(previewFile, 'utf8')) as typeof saved; } catch { saved = undefined; }
   // A preview is used once, whatever happens next.
   fs.rmSync(previewFile, { force: true });
-  if (!saved || saved.previewId !== params.previewId || saved.accountId !== accountId || typeof saved.expiresAt !== 'number' || saved.expiresAt < deps.now()) {
+  if (!saved || saved.previewId !== params.previewId || saved.accountId !== accountId || saved.operator !== operator
+      || typeof saved.expiresAt !== 'number' || saved.expiresAt < deps.now()) {
     return blocked('That preview is missing, expired or for a different account. Preview the removal again.', details);
   }
   if (saved.fingerprint !== fingerprint) return blocked('What would be removed has changed since the preview, so nothing was deleted. Preview the removal again.', details);

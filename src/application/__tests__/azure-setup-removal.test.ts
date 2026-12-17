@@ -1,3 +1,4 @@
+import { operatorScope } from '../../lib/operator-login.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -196,6 +197,33 @@ const ALL_CHANGES = [
 ];
 
 describe('removing Hypervibe\'s Azure setup for a project', () => {
+  it('refuses a removal preview after changing the project login', async () => {
+    const cloud = azure();
+    const preview = await operatorScope.run(() => ({ project: 'demo', key: 'alice' }), () => run(cloud));
+    expect(preview.success).toBe(true);
+    const confirm = await operatorScope.run(() => ({ project: 'demo', key: 'bob' }), () =>
+      run(cloud, { previewId: preview.previewId, confirm: true }));
+    expect(confirm.status).toBe('blocked');
+    untouched(cloud);
+  });
+
+  it('refuses an older preview saved without operator identity and recovers after a fresh preview', async () => {
+    const cloud = azure();
+    const preview = await run(cloud);
+    expect(preview.success).toBe(true);
+    const file = path.join(dataDir, 'azure-setup-removal', 'p1.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8')) as { plan: string };
+    const plan = JSON.parse(saved.plan) as unknown[];
+    saved.plan = JSON.stringify(plan.slice(1));
+    fs.writeFileSync(file, JSON.stringify(saved), { mode: 0o600 });
+    expect(await run(cloud, { previewId: preview.previewId, confirm: true })).toMatchObject({
+      status: 'blocked', error: expect.stringContaining('Preview the removal again'),
+    });
+    untouched(cloud);
+    const fresh = await run(cloud);
+    expect((await run(cloud, { previewId: fresh.previewId, confirm: true })).success).toBe(true);
+  });
+
   it('previews exactly what it will delete without changing anything, then removes it in dependency order on confirm', async () => {
     const cloud = azure();
     const preview = await run(cloud);

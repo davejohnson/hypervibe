@@ -21,6 +21,7 @@ import { commandSuccess, wrapCommandHandler } from '../results.js';
 import { recordMcpClient, resetMcpClient } from '../requesting-agent.js';
 import { connectGitHub, resetGitHubSignIn } from '../github-sign-in.js';
 import { saveSignIn } from '../saved-sign-ins.js';
+import { removalOperator } from '../../lib/operator-login.js';
 
 let directory: string;
 beforeEach(() => {
@@ -75,6 +76,8 @@ it('keeps two personal Google logins across commands, renews only the expired on
   answer('alice');
   const first = await login(shop.name);
   expect(first).toMatchObject({ ok: true, data: { account: 'alice@example.org' } });
+  const reviewKey = () => withProjectLogin(ctx, { project: shop.id }, () => removalOperator(shop, 'cloudrun'));
+  const beforeRenewal = reviewKey();
   expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'signed_in', account: 'alice@example.org' });
   vi.advanceTimersByTime(30 * 60_000);
   answer('bob');
@@ -92,7 +95,24 @@ it('keeps two personal Google logins across commands, renews only the expired on
   expect(await Promise.all([token(shop.name), token(blog.id), token(shop.id)])).toEqual(['token-alice-renewed', 'token-bob-first', 'token-alice-renewed']);
   expect(browser).toHaveBeenCalledTimes(4);
   expect(browser.mock.calls[3]![0].loginHint).toBe('alice@example.org');
+  expect(reviewKey()).toBe(beforeRenewal);
   expect(ambient).not.toHaveBeenCalled();
+});
+
+it('changes removalOperator after an account switch and rejects a mid-command switch', async () => {
+  const { ctx, shop, login, answer } = fixture();
+  answer('alice');
+  expect((await login(shop.name)).ok).toBe(true);
+  const first = withProjectLogin(ctx, { project: shop.id }, () => removalOperator(shop, 'cloudrun'));
+  const switchedMidCommand = withProjectLogin(ctx, { project: shop.id }, async () => {
+    expect(removalOperator(shop, 'cloudrun')).toBe(first);
+    answer('bob');
+    expect((await login(shop.name)).ok).toBe(true);
+    expect(() => removalOperator(shop, 'cloudrun')).toThrow(/sign-in changed/i);
+  });
+  await switchedMidCommand;
+  const second = withProjectLogin(ctx, { project: shop.id }, () => removalOperator(shop, 'cloudrun'));
+  expect(second).not.toBe(first);
 });
 
 // A status check runs unattended, from the companion apps and from agents.
@@ -298,6 +318,36 @@ printf '%s' '{"type":"authorized_user","client_id":"fake","client_secret":"fake"
   // The temporary file is gone; what renews the sign-in is kept only encrypted.
   expect(getDb().prepare('SELECT status, session_encrypted FROM cloud_sign_ins').all())
     .toMatchObject([{ status: 'active', session_encrypted: expect.not.stringMatching(/temporary|token-alice/) }]);
+});
+
+it.skipIf(process.platform === 'win32')('cleans up an interrupted gcloud sign-in without changing the project account', async () => {
+  const { ctx, shop, login } = fixture();
+  vi.mocked(google.configuredGoogleOAuthClient).mockReturnValue(undefined);
+  vi.stubEnv('PATH', directory);
+  writeFileSync(join(directory, 'gcloud'), `#!/bin/sh
+echo temporary > application_default_credentials.json
+printf '%s' "$PWD" > "${directory}/observed"
+exec /bin/sleep 10
+`, { mode: 0o700 });
+  // Deliver termination only to the login we started, never to the test runner.
+  const keepAlive = () => {};
+  process.on('SIGTERM', keepAlive);
+  const existing = process.listeners('SIGTERM');
+  try {
+    const pending = login(shop.id);
+    await vi.waitFor(() => expect(existsSync(join(directory, 'observed'))).toBe(true));
+    const dir = readFileSync(join(directory, 'observed'), 'utf8');
+    const handlers = process.listeners('SIGTERM').filter(fn => !existing.includes(fn));
+    expect(handlers).toHaveLength(1);
+    handlers[0]!('SIGTERM');
+    handlers[0]!('SIGTERM');
+    expect((await pending).ok).toBe(false);
+    expect(existsSync(dir)).toBe(false);
+    expect(process.listeners('SIGTERM')).toEqual(existing);
+    expect(ctx.repos.projects.findById(shop.id)?.policies['localLogin.cloudrun']).toBeUndefined();
+  } finally {
+    process.off('SIGTERM', keepAlive);
+  }
 });
 
 it('keeps the first completed choice if an older browser tab finishes later', async () => {
