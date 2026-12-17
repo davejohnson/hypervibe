@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { GoogleAuth } from 'google-auth-library';
+import { operatorLogin } from '../../../lib/operator-login.js';
 import { providerRegistry } from '../../../domain/registry/provider.registry.js';
 import { GCP_PROJECT_ID_PATTERN, gcpCredentialsMatchProject } from '../../../domain/services/gcp-environment-target.js';
 import { readGcpProjectLifecycle } from './gcp-project-removal.client.js';
@@ -12,17 +13,19 @@ const credentialTypes = z.union([z.object({ authMode: z.literal('default') }).st
 const authentication = z.unknown().transform((input, ctx) => {
   const parsed = credentialTypes.safeParse(input);
   if (parsed.success) return parsed.data;
-  ctx.addIssue({ code: 'custom', message: 'Use Google Application Default Credentials or a private reference to a Google service-account JSON file.' });
+  ctx.addIssue({ code: 'custom', message: 'Use the app’s Google sign-in, Google Application Default Credentials or a private reference to a Google service-account JSON file.' });
   return z.NEVER;
 });
 export type RecaptchaToken = { token: string; quotaProject?: string };
 
-/** Select only a local ADC chain or the explicitly referenced native key. Provider errors may include private material. */
+/** A saved service account is explicit. Personal access follows the app's Google sign-in. */
 export async function recaptchaAccessToken(saved: unknown, projectId: string): Promise<RecaptchaToken> {
   const parsed = authentication.safeParse(saved);
   if (!parsed.success || !GCP_PROJECT_ID_PATTERN.test(projectId)) throw new Error('Select a valid Google reCAPTCHA project connection.');
   const native = 'type' in parsed.data ? parsed.data : undefined;
   if (native && !gcpCredentialsMatchProject({ projectId, credentials: JSON.stringify(native) }, projectId)) throw new Error('The Google service account does not belong to the selected project.');
+  const selected = native ? undefined : operatorLogin('cloudrun')?.googleToken;
+  if (selected) return { token: await selected(false), quotaProject: projectId };
   const auth = new GoogleAuth({ projectId, scopes: ['https://www.googleapis.com/auth/cloud-platform'], ...(native && { credentials: native }) });
   const token = await auth.getAccessToken();
   if (!token) throw new Error('Google did not return an access token.');
@@ -50,7 +53,7 @@ providerRegistry.register({
         return { success: true };
       } catch (error) {
         return { success: false, error: error instanceof RecaptchaServiceDisabled ? error.message + ' ' + recaptchaApiSetupGuidance('<app>', { scope }) :
-          'Google could not verify reCAPTCHA access. Check the selected project, Google authentication and permission to list keys.' };
+          'Google could not verify reCAPTCHA access. Check the app’s Google sign-in, selected project and permission to list keys.' };
       }
     },
   }),
