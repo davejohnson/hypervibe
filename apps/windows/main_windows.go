@@ -77,12 +77,14 @@ func tray(ctx context.Context, checks *refresh, engine client, config string) {
 	systray.AddSeparator()
 	health := systray.AddMenuItem("Choose a project folder to begin", "")
 	hosting := systray.AddMenuItem("", "")
+	account := systray.AddMenuItem("", "")
+	signIn := systray.AddMenuItem("", "")
 	deploy := systray.AddMenuItem("", "")
 	merge := systray.AddMenuItem("", "")
-	for _, row := range []*systray.MenuItem{health, hosting, deploy, merge} {
+	for _, row := range []*systray.MenuItem{health, hosting, account, deploy, merge} {
 		row.Disable()
 	}
-	for _, row := range []*systray.MenuItem{environments, hosting, deploy, merge} {
+	for _, row := range []*systray.MenuItem{environments, hosting, account, signIn, deploy, merge} {
 		row.Hide()
 	}
 	systray.AddSeparator()
@@ -100,7 +102,7 @@ func tray(ctx context.Context, checks *refresh, engine client, config string) {
 			last.Store(nil)
 			project.SetTitle("Choose project…")
 			health.SetTitle("Choose a folder with a Hypervibe project")
-			for _, row := range []*systray.MenuItem{environments, hosting, deploy, merge} {
+			for _, row := range []*systray.MenuItem{environments, hosting, account, signIn, deploy, merge} {
 				row.Hide()
 			}
 			systray.SetTooltip("Hypervibe · Project unavailable")
@@ -114,7 +116,7 @@ func tray(ctx context.Context, checks *refresh, engine client, config string) {
 				summary += " · " + s.Checked.Format("Jan 2, 15:04")
 			}
 			health.SetTitle(menuText(summary))
-			for row, text := range map[*systray.MenuItem]string{hosting: s.Hosting, deploy: s.Deploy, merge: s.Merge} {
+			for row, text := range map[*systray.MenuItem]string{hosting: s.Hosting, account: s.Account, signIn: s.SignIn, deploy: s.Deploy, merge: s.Merge} {
 				if text == "" {
 					row.Hide()
 				} else {
@@ -166,6 +168,30 @@ func tray(ctx context.Context, checks *refresh, engine client, config string) {
 		load()
 	}
 	reload.Click(load)
+	var signingIn atomic.Bool
+	signIn.Click(func() {
+		current := last.Load()
+		if current == nil || current.SignInTo == "" || !signingIn.CompareAndSwap(false, true) {
+			return
+		}
+		action := "login"
+		if current.Account != "" {
+			action = "logout"
+		} else {
+			signIn.SetTitle("Finish in your browser…")
+		}
+		signIn.Disable()
+		// The engine serves the sign-in page until the person finishes, so this must not hold the menu.
+		go func() {
+			defer signingIn.Store(false)
+			var done struct{ Status string }
+			if err := engine.call(ctx, "connections", map[string]any{"action": action, "project": current.Project, "provider": current.SignInTo}, &done); err != nil {
+				showError("Hypervibe could not finish that. Choose Refresh and try again.")
+			}
+			signIn.Enable()
+			load()
+		}()
+	})
 	var choosing bool
 	project.Click(func() {
 		// Windows pumps menu events even while a modal picker is open.

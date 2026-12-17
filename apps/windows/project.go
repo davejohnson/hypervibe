@@ -100,12 +100,36 @@ func (p projectSpec) hosting(name string) string {
 	return cmp.Or(brand[provider], provider, "Hosting") + " · " + state
 }
 
+// How the project's chosen cloud account stands on this computer, as hv_connections view="sign-ins" reports it.
+type signIn struct{ Status, Account string }
+
+// The sign-in row for an environment's cloud: who is signed in, and the one action on offer.
+// Being signed out is not a problem with the app, so it reads as an offer, not a warning.
+func signInRow(provider string, all map[string]signIn) (account, action, login string) {
+	cloud, ok := map[string]struct{ key, login, name string }{
+		"cloudrun": {"gcp", "cloudrun", "Google Cloud"}, "gcp": {"gcp", "cloudrun", "Google Cloud"},
+		"aws": {"aws", "aws", "AWS"}, "azure": {"azure", "azure", "Azure"},
+	}[provider]
+	if !ok {
+		return "", "", ""
+	}
+	switch state := all[cloud.key]; state.Status {
+	case "signed_in":
+		return "Signed in as " + state.Account, "Sign out of " + cloud.name, cloud.login
+	case "sign_in_needed":
+		return "", "Sign in to " + cloud.name + "…", cloud.login
+	}
+	return "", "", ""
+}
+
 type menuState struct {
 	Project, Target, Health, Hosting, Deploy, Merge string
-	Choices                                         []string
-	Keys                                            map[string]string
-	Checking                                        bool
-	Checked                                         time.Time
+	// Account names who is signed in. SignIn is the action offered for the cloud SignInTo; SignedIn says which way it goes.
+	Account, SignIn, SignInTo string
+	Choices                   []string
+	Keys                      map[string]string
+	Checking                  bool
+	Checked                   time.Time
 }
 
 type command func(context.Context, string, map[string]any, any) error
@@ -126,6 +150,11 @@ func checkProject(ctx context.Context, call command, selected string, publish fu
 		return
 	}
 	s.Hosting = p.hosting(s.Target)
+	var signIns map[string]signIn
+	// The rows are hidden when the list cannot be read: an older engine has no such view.
+	if call(ctx, "connections", map[string]any{"view": "sign-ins", "project": s.Project}, &signIns) == nil {
+		s.Account, s.SignIn, s.SignInTo = signInRow(p.Spec.Environments[s.Target].Hosting.Provider, signIns)
+	}
 	s.Checking = true
 	s.Health = "Checking public services…"
 	publish(s)
