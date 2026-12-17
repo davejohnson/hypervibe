@@ -787,7 +787,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         ? ctx.resolveProjectOrThrow({ project: projectRef })
         : null;
       if (provider === recaptchaProvider && ['add', 'verify', 'remove'].includes(requestedAction)) {
-        const selected = recaptchaConnectionScope(project, environment, scope);
+        const selected = recaptchaConnectionScope(project, environment, scope, requestedAction === 'remove' ? undefined : ctx);
         if ('error' in selected) return commandError('VALIDATION', selected.error);
         scope = selected.scope;
       }

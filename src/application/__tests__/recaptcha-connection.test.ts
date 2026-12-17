@@ -1,12 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { GoogleAuth } from 'google-auth-library';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import * as google from '../../adapters/providers/gcp/google-browser-signin.js';
+import { resetGoogleLogins } from '../../adapters/providers/gcp/google-operator-login.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
+import { withProjectLogin } from '../project-login.js';
 import { resolveRecaptchaConnection } from '../recaptcha-connection.js';
 import '../providers.js';
 
@@ -17,10 +22,12 @@ const privateKey = 'synthetic-google-service-account-private-key';
 let directory: string;
 beforeEach(() => {
   directory = mkdtempSync(path.join(tmpdir(), 'hv-recaptcha-connect-'));
+  vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
   SqliteAdapter.resetInstance();
   SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate();
 });
 afterEach(() => {
+  resetGoogleLogins();
   vi.restoreAllMocks(); vi.unstubAllEnvs(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance();
   rmSync(directory, { recursive: true, force: true });
 });
@@ -49,9 +56,74 @@ function fixture() {
   const input = { project: project.name, environment: 'staging', provider: 'google-recaptcha', action: 'add' };
   const add = (overrides = {}) => command.execute('hv_connections', { ...input, ...overrides });
   const account = { type: 'service_account', project_id: projectId, client_email: 'key-reader@captcha-source.iam.gserviceaccount.com', private_key: privateKey };
-  return { ctx, project, add, api, GoogleToken, account };
+  async function selectGoogleLogin() {
+    vi.spyOn(google, 'configuredGoogleOAuthClient').mockReturnValue({ clientId: 'test' });
+    vi.spyOn(google, 'signInWithGoogle').mockImplementationOnce(async options => {
+      if (!options.accept) throw new Error('Missing account verification');
+      await options.accept(token, 3600);
+      return token;
+    }).mockRejectedValue(new Error('Sign-in cancelled'));
+    api.mockResolvedValueOnce(Response.json({ id: 'company', email: 'company@example.org', verified_email: true }));
+    expect(await command.execute('hv_connections', { project: project.name, action: 'login', provider: 'cloudrun' }))
+      .toMatchObject({ ok: true, data: { account: 'company@example.org' } });
+  }
+  const verify = () => command.execute('hv_connections', { ...input, action: 'verify' });
+  const resolve = () => withProjectLogin(ctx, { project: project.name }, () => resolveRecaptchaConnection(ctx, project, projectId));
+  return { ctx, project, add, api, GoogleToken, account, selectGoogleLogin, verify, resolve };
 }
 describe('first-time Google key access on an app hosted by another provider', () => {
+  it('uses the app login to recheck a saved default connection and manage keys after the machine account changes', async () => {
+    const f = fixture();
+    expect((await f.add()).ok).toBe(true);
+    await f.selectGoogleLogin();
+    f.GoogleToken.mockClear().mockResolvedValue('personal-token');
+    const checked = await f.verify();
+    expect(checked).toMatchObject({ ok: true, data: { scope: exact, status: 'verified' } });
+    expect(await f.resolve()).toEqual({ token, quotaProject: projectId });
+    expect(f.GoogleToken).not.toHaveBeenCalled();
+    expect(JSON.stringify(checked)).not.toContain(token);
+  });
+  it('does not try the machine account when the chosen account cannot renew', async () => {
+    const f = fixture();
+    await f.selectGoogleLogin();
+    resetGoogleLogins();
+    f.api.mockClear();
+    expect((await f.add()).ok).toBe(false);
+    expect(f.GoogleToken).not.toHaveBeenCalled();
+    expect(f.api).not.toHaveBeenCalled();
+  });
+  it('refuses to use the current checkout’s chosen login for another repository’s exact scope', async () => {
+    const f = fixture();
+    await f.selectGoogleLogin();
+    f.api.mockClear();
+    execFileSync('git', ['init', '-q'], { cwd: directory });
+    execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/Sample/App'], { cwd: directory });
+    const result = await runWithWorkspaceDirectories([directory], () => createCommandRegistry(f.ctx).execute('hv_connections', {
+      action: 'add', provider: 'google-recaptcha', scope: 'other/app#gcp:captcha-source',
+    }));
+    expect(result.ok).toBe(false);
+    expect(f.api).not.toHaveBeenCalled();
+    expect(f.GoogleToken).not.toHaveBeenCalled();
+  });
+  it('asks for the app outside a checkout before using machine credentials for a repository with a chosen login', async () => {
+    const f = fixture();
+    await f.selectGoogleLogin();
+    f.api.mockClear();
+    const result = await runWithWorkspaceDirectories([], () => createCommandRegistry(f.ctx).execute('hv_connections', {
+      action: 'add', provider: 'google-recaptcha', scope: exact,
+    }));
+    expect(result).toMatchObject({ ok: false, error: { message: expect.stringMatching(/project/i) } });
+    expect(f.GoogleToken).not.toHaveBeenCalled();
+    expect(f.api).not.toHaveBeenCalled();
+  });
+  it('keeps an explicitly supplied service account when the app also has a Google login', async () => {
+    const f = fixture();
+    await f.selectGoogleLogin();
+    vi.stubEnv('HV_TEST_GOOGLE_OPERATOR', JSON.stringify(f.account));
+    expect((await f.add({ credentialsRef: 'env:HV_TEST_GOOGLE_OPERATOR' })).ok).toBe(true);
+    expect(await f.resolve()).toEqual({ token });
+    expect(f.GoogleToken).toHaveBeenCalledTimes(2);
+  });
   it.each(['adc', 'service account'])('connects using %s through the public command and resolves only the verified repository and Google project', async method => {
     const f = fixture();
     vi.stubEnv('HV_TEST_GOOGLE_OPERATOR', JSON.stringify(f.account));

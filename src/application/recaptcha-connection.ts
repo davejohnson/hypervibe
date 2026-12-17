@@ -1,5 +1,7 @@
 import type { Project } from '../domain/entities/project.entity.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
+import { operatorLogin } from '../lib/operator-login.js';
+import { projectGoogleLogin } from './project-login.js';
 import { gcpConnectionScope, gcpCredentialsMatchProject } from '../domain/services/gcp-environment-target.js';
 import { recaptchaAccessToken, type RecaptchaToken } from '../adapters/providers/gcp/recaptcha-connection.js';
 import type { CommandContext } from './context.js';
@@ -7,10 +9,22 @@ import { SpecStore } from '../domain/spec/spec.store.js';
 import { recaptchaProvider, scopedRecaptchaProject } from '../domain/spec/recaptcha.js';
 
 /** A named environment supplies the scope directly. An explicit exact scope also works before local project setup. */
-export function recaptchaConnectionScope(project: Project | null, environment?: string, scope?: string): { scope: string } | { error: string } {
+export function recaptchaConnectionScope(project: Project | null, environment?: string, scope?: string, ctx?: CommandContext): { scope: string } | { error: string } {
   const explicitProject = scopedRecaptchaProject(scope);
   const requested = explicitProject && scope?.toLowerCase();
-  if (!project && !environment && requested) return { scope: requested };
+  if (!project && !environment && requested) {
+    if (!ctx) return { scope: requested };
+    // The command may inherit a checkout's login or run without a checkout at all.
+    const login = operatorLogin('cloudrun');
+    const matches = ctx.repos.projects.findAllByGitRemoteUrl('https://github.com/' + requested.split('#')[0]);
+    const owner = matches[0];
+    const chosen = owner && projectGoogleLogin(ctx, owner);
+    if (matches.length > 1 || (login?.identity ? owner?.name !== login.project : chosen?.accountSelected || chosen?.status === 'signed_in')) {
+      return { error: 'Select the Hypervibe project for this repository to verify its Google sign-in.' };
+    }
+    if (!owner) return { scope: requested };
+    project = owner;
+  }
   const spec = project && new SpecStore().preview(project);
   const recorded = parseGitHubRepoFromRemote(project?.gitRemoteUrl)?.toLowerCase();
   const declared = parseGitHubRepoFromRemote(spec?.gitRemoteUrl)?.toLowerCase();

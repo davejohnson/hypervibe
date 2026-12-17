@@ -195,7 +195,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
   [recaptchaProvider]: {
     setupMethod: 'native',
     provider: recaptchaProvider, displayName: 'Google reCAPTCHA',
-    tokenType: 'Google Application Default Credentials or a private reference to a service account in the selected Google project',
+    tokenType: 'The app’s Google sign-in, Google Application Default Credentials when no account is selected, or a private reference to a service account in the selected Google project',
     setupUrl: 'https://docs.cloud.google.com/recaptcha/docs/access-control',
     permissions: [
       'Connection verification reads the Google project (resourcemanager.projects.get) and lists its keys (recaptchaenterprise.keys.list).',

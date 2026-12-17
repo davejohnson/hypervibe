@@ -284,14 +284,16 @@ same Google project can also supply access.
    hostname. A hostname change replaces the complete allowlist.
 2. To connect Google for key management, run
    `hv_connections action="add" provider="google-recaptcha" project="<app>" environment="<environment>"`.
-   It uses the Google Application Default Credentials already available on this
-   computer. To select an existing service account from the declared Google
+   It uses the Google account chosen for this app. If that sign-in has expired,
+   sign in again for the app. When no account is selected, Hypervibe uses
+   Google Application Default Credentials (ADC) on this computer.
+   To select an existing service account from the declared Google
    project, include `credentialsRef="file:/absolute/private/service-account.json"`.
    Hypervibe binds this connection to the repository and declared Google
    project. Verification reads the active project and lists its keys. Give the
    operator `resourcemanager.projects.get` and `recaptchaenterprise.keys.list`
    for verification, then the key permissions for the requested operations
-   (get, create, update, or retrieve the legacy secret). Using local ADC also
+   (get, create, update, or retrieve the legacy secret). Personal access also
    requires `serviceusage.services.use` on the selected quota project. The app
    can run on any supported host. [Google key permissions](https://docs.cloud.google.com/recaptcha/docs/access-control)
 3. Run `hv_plan scope="recaptcha"` for the selected environment. Review the
