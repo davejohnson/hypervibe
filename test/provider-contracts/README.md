@@ -199,6 +199,20 @@ does not select the historical CLI schema revision.
 
 ## Evidence boundary
 
+### Interrupted Google Cloud web releases
+
+The ordinary GCP source tests exercise the public deploy command and reconstruct
+the [Build](https://docs.cloud.google.com/build/docs/api/reference/rest/v1/projects.builds)
+and [filtered build history](https://docs.cloud.google.com/build/docs/view-build-results)
+responses, a [generation-specific object read](https://docs.cloud.google.com/storage/docs/json_api/v1/objects/get),
+and the [Job](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs)
+and [Execution](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.jobs.executions)
+responses. The tests use an older pending release record with no build ID.
+They check that a missing source version, an unrelated build or an ambiguous
+task result cannot switch the service. A lost reply exercises a second resume
+against the same digest. These synthetic cases establish the request and
+verification behavior. They cannot establish live access or source retention.
+
 ### iOS build credential environments
 
 The shared desired-state field `ios.release.build.credentialsEnvironment`

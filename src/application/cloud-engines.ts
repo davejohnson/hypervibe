@@ -26,6 +26,7 @@ export interface ReviewedEngineApply extends EngineApplyParams { document: PlanR
 export interface EngineReleaseParams {
   project: Project; spec: ProjectSpec; environmentName: string; specRevision: number;
   services?: string[]; revision?: string; sourceDirectory?: string;
+  resumeRunId?: string;
   cutoverReleaseId?: string;
   /** Immutable application commit verified at the production command boundary. */
   reviewedCommit?: string;

@@ -139,10 +139,11 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
       envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Selection follows spec envFile policy; values are encrypted in the stored plan and never returned.'),
       includeEnvFile: z.boolean().optional().describe('Set false to skip the default repo .env deploy input.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Never pass raw secret values.'),
+      resumeRunId: z.string().uuid().optional().describe('Resume a single-web-service Google Cloud release from its interrupted apply ID. Requires the original code and a confirmed release command. Never starts a build or migration.'),
       redeployCurrent: z.boolean().optional().describe('Managed-CI environments only. Redeploy the exact verified image already running, with no new commits, so saved settings take effect. Uses the same verified restore as hv_rollback; returns pending until hv_ci_status confirms.'),
       confirm: confirmField,
     },
-    wrapCommandHandler(async ({ project: projectRef, env, services, envVars, envFile, includeEnvFile, secretRefs, redeployCurrent, confirm }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, services, envVars, envFile, includeEnvFile, secretRefs, redeployCurrent, resumeRunId, confirm }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
 
       // Deploys are plan-gated: the spec is the source of truth for what runs.
@@ -181,6 +182,9 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
 
       assertConfirmed(project, environment, confirm, 'hv_deploy');
 
+      if (resumeRunId && (redeployCurrent || !isEngineManaged(envSpec) || envSpec.hosting.provider !== 'cloudrun')) {
+        return commandError('VALIDATION', 'Resuming an interrupted release requires a Google Cloud deployment with the original source.');
+      }
       if (redeployCurrent) {
         if ([services, envVars, envFile, includeEnvFile, secretRefs].some((value) => value !== undefined)) {
           return commandError('VALIDATION', 'redeployCurrent redeploys the whole running release unchanged; it takes no services or deploy inputs.', { hint: 'Save settings first through hv_spec or hv_plan secretRefs and hv_apply, then call hv_deploy with only redeployCurrent=true.' });
@@ -198,17 +202,21 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
           return commandError('VALIDATION', 'OpenTofu-managed environments take runtime configuration from the spec and Hypervibe-owned secrets, not deploy inputs.', { next: ['hv_spec'] });
         }
         const sourceDirectory = localRepositoryFor(project, specResult.source);
-        const released = await releaseEngineServices(ctx, { project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName, ...(services?.length ? { services } : {}), ...(sourceDirectory ? { sourceDirectory } : {}) });
+        const released = await releaseEngineServices(ctx, {
+          project, spec: specResult.spec, specRevision: specResult.revision, environmentName: envName,
+          ...(resumeRunId && { resumeRunId }), ...(services?.length ? { services } : {}), ...(sourceDirectory ? { sourceDirectory } : {}),
+        });
         if ('blocked' in released) {
-          return commandError('VALIDATION', released.blocked, { next: ['hv_plan'] });
+          return commandError('VALIDATION', released.blocked, { next: resumeRunId ? ['hv_runs', 'hv_logs'] : ['hv_plan'] });
         }
         const jobLogs = released.results.find((result) => result.kind === 'release-command')?.logs;
         const logHint = jobLogs && `Read the release command output with hv_logs source="release-command" project=${JSON.stringify(jobLogs.arguments.project)} env=${JSON.stringify(jobLogs.arguments.env)} execution=${JSON.stringify(jobLogs.arguments.execution)}.`;
         const failed = released.results.filter((result) => result.status !== 'released');
         if (failed.length) {
           return commandError('PROVIDER_ERROR', 'The release did not complete.', {
-            details: { environment: envName, results: released.results },
-            hint: [logHint, failed.some((result) => result.status === 'unknown')
+            details: { environment: envName, applyRunId: released.applyRunId, ...(resumeRunId && { resumeRunId }), results: released.results },
+            hint: [logHint, resumeRunId ? 'Check the original job and service. Keep the same resumeRunId to avoid a new build.'
+              : failed.some((result) => result.status === 'unknown')
               ? 'Check hv_status before retrying; the outcome is not yet known.'
               : 'Fix the reported problem, then re-run hv_deploy.'].filter(Boolean).join(' '),
             next: ['hv_status', 'hv_logs'],

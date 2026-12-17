@@ -55,7 +55,8 @@ import { cloudEngineFor, cloudEngineForPlan, type EngineApplyOutcome, type Engin
 import { runtimeSecretGrantReviewer, runtimeSecretGrantChanges, type RuntimeSecretGrant, type ReviewedRuntimeSecretGrant } from '../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { accessLatestSecretVersion, addSecretVersion, listSecretIds, readSecretContainer, readSecretVersionValue } from '../adapters/providers/gcp/gcp-secret-manager.client.js';
 import {
-  cloudRunGet, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
+  allTrafficOnReadyRevision, commandMatches,
+  cloudRunGet, verifiedReleaseExecution, latestWakerExecution, readFallbackScheduleState, releaseImage, releaseJobImage, runCloudRunJobOnce, workloadContainers, type JobRunResult, type PendingJobRun, type WorkloadKind,
 } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket, readPubsubTopic, readRedisAuthString, readRedisInstance, sqlAdmin, readTeardownResource, teardownResourceIds } from '../adapters/providers/gcp/gcp-data.client.js';
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
@@ -95,7 +96,7 @@ export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore, type SecretStoreBlocked } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
-import { ConvergeExecutor, type ActionResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
+import { ConvergeExecutor, planRunDocumentSchema, type ActionResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { CloudRunAdapter } from '../adapters/providers/gcp/cloudrun.adapter.js';
@@ -2941,6 +2942,12 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
   const releaseCommand = releaseCommandFor(environmentSpec!);
   const releaseJob = (context.environment.platformBindings as { engine?: EngineBinding }).engine?.releaseJob;
   if (releaseCommand && !releaseJob) return { blocked: 'The release-command job does not exist yet. Run hv_plan scope="infrastructure" and hv_apply first.' };
+  const resume = params.resumeRunId;
+  const web = selected.find(name => (environmentSpec?.services[name]?.workloadKind ?? 'web') === 'web');
+  if (resume && (params.cutoverReleaseId || !releaseCommand || selected.length !== 1 || !web
+    || workloads.get(web)?.kind !== 'services' || buildTokenKey(spec, environmentName))) {
+    return { blocked: 'Resume requires one Google Cloud web service with its original release command and no private build token.' };
+  }
   // Verify every destination before a paid build or a migration changes another workload.
   // Keep the observed etag through the image update so a concurrent replacement cannot receive it.
   const token = await context.adapter.engineAccessToken();
@@ -2996,7 +3003,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
     }
     reviewed.set(`${kind}/${resource}`, value);
   }
-  const primaryService = selected.find((name) => environmentSpec!.services[name]?.workloadKind === 'web' || environmentSpec!.services[name]?.workloadKind === undefined) ?? selected[0]!;
+  const primaryService = web ?? selected[0]!;
   const fingerprint = canonicalJsonSha256({ project: context.gcpProjectId, region: context.region, commit: source.summary.commitSha,
     releaseCommand, releaseJob: releaseCommand ? releaseJob : undefined, runtime: spec.runtime, services: selected.map(name => {
       const service = environmentSpec!.services[name]!;
@@ -3018,7 +3025,8 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
     ...(releaseCommand ? [{
       id: 'release-command:migrations', type: 'update' as const, verified: true,
       resource: { kind: 'service' as const, name: primaryService, provider: 'gcp' },
-      reason: `Run the release command (${releaseCommand}) with the new code before any service switches.`,
+      reason: resume ? `Verify the existing release command for apply ${resume}. No job will be started.`
+        : `Run the release command (${releaseCommand}) with the new code before any service switches.`,
       metadata: { operation: ENGINE_RELEASE_OPERATION, gcpProjectId: context.gcpProjectId, resource: releaseJob, workloadKind: 'release-command' },
     }] : []),
     ...selected.map((name): PlanAction => ({
@@ -3026,7 +3034,8 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
     type: 'update',
     resource: { kind: 'service', name, provider: 'gcp' },
     verified: true,
-    reason: `Build ${source.summary.revision} (${source.summary.commitSha}) and release it to ${name}; only the running image changes.`,
+    reason: resume ? `Verify and release the existing image for ${source.summary.commitSha} to ${name} without rebuilding.`
+      : `Build ${source.summary.revision} (${source.summary.commitSha}) and release it to ${name}; only the running image changes.`,
     metadata: { operation: ENGINE_RELEASE_OPERATION, gcpProjectId: context.gcpProjectId, resource: workloads.get(name)!.resource, workloadKind: workloads.get(name)!.kind,
       rollbackResource: `projects/${context.gcpProjectId}/locations/${context.region}/${workloads.get(name)!.kind}/${workloads.get(name)!.resource}` },
     ...(releaseCommand ? { dependsOn: ['release-command:migrations'] } : {}),
@@ -3043,6 +3052,7 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
   const results: EngineReleaseResult[] = [];
   const builtImages = new Map<string, { imageUri: string; logsUrl?: string }>();
   let repairNeeded = Object.keys(repaired).length > 0 || !!recoveredJob;
+  let verifiedRun: PendingJobRun | undefined;
   const buildImage = (name: string) => buildServiceImage(context, params.project, spec, environmentName, name, source, builtImages, recordImage);
   const execution = await new ConvergeExecutor().execute({
     planRunId: planRun.id,
@@ -3074,8 +3084,36 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
           || (cutover && pending.image !== checkpoint?.images[name]))) return {
           success: false, status: 'blocked', message: 'The target has a pending release command for another release. Resume that release before starting this one.',
         };
-        const outcome = checkpoint?.command ?? await runReleaseCommand(context, String(action.metadata.resource),
-          await buildImage(name), reviewed.get(`jobs/${action.metadata.resource}`)!, pending, cutover?.id, cutover ? releaseCommand : undefined);
+        let outcome: JobRunResult;
+        if (resume) {
+          const jobName = String(action.metadata.resource);
+          const current = reviewed.get('jobs/' + jobName);
+          const startedAt = pending && source.summary.commitSha
+            && interruptedReleaseStart(runRepo, resume, context.environment, pending, document, source.summary.commitSha);
+          if (!pending?.accepted || !pending.execution || !releaseCommand || !source.archive || !source.summary.commitSha
+            || !current || !startedAt || current.latestCreatedExecution?.name !== pending.execution) {
+            return { success: false, status: 'blocked', message: 'The interrupted release no longer matches the selected code, service and pending job. No new build or job was started.' };
+          }
+          const webService = reviewed.get('services/' + workloads.get(name)?.resource);
+          const updated = Date.parse(webService?.updateTime);
+          const container = webService && workloadContainers('services', webService)[0];
+          if (!container || (!(updated <= startedAt) && (container.image !== pending.image
+            || !commandMatches(container, environmentSpec?.services[name]?.startCommand)))) {
+            return { success: false, status: 'blocked', message: 'The web service may have changed since the original release. Its running version was preserved.' };
+          }
+          await context.adapter.verifyReleaseImage(releaseService(params.project, spec, environmentName, name),
+            context.environment, pending.image, { archive: source.archive, commitSha: source.summary.commitSha,
+              bucket: buildSourceBucketName(context.gcpProjectId), sourceDirectory: source.sourceDirectory,
+              startedAt, beforeCommand: Date.parse(pending.startedAt) });
+          if (!await verifiedReleaseExecution(await context.adapter.engineAccessToken(), context, jobName, releaseCommand, pending, current)) {
+            return { success: false, status: 'blocked', message: 'Google did not confirm the original job, execution and successful task for this image. No service was switched.' };
+          }
+          verifiedRun = pending;
+          outcome = { status: 'released', execution: pending.execution, message: 'The original release command already succeeded for this image.' };
+        } else {
+          outcome = checkpoint?.command ?? await runReleaseCommand(context, String(action.metadata.resource),
+            await buildImage(name), reviewed.get(`jobs/${action.metadata.resource}`)!, pending, cutover?.id, cutover ? releaseCommand : undefined);
+        }
         return {
           success: outcome.status === 'released',
           message: outcome.message,
@@ -3085,8 +3123,25 @@ export async function releaseGcpEngineServices(ctx: CommandContext, params: Engi
         };
       }
       const workload = workloads.get(name)!;
-      const result = await releaseOne(context, workload, environmentSpec!.services[name]!, await buildImage(name), !!cutover,
+      if (resume && (!verifiedRun || !isDeepStrictEqual(binding.releaseRun, verifiedRun))) {
+        return { success: false, status: 'blocked', message: 'The release command changed. No service was switched.' };
+      }
+      const result = await releaseOne(context, workload, environmentSpec!.services[name]!,
+        verifiedRun ? { success: true, imageUri: verifiedRun.image } : await buildImage(name), !!cutover || !!verifiedRun,
         reviewed.get(`${workload.kind}/${workload.resource}`)!);
+      if (verifiedRun && result.status === 'released') {
+        const active = await cloudRunGet(token, context.gcpProjectId, context.region, workload.resource, 'services');
+        const container = active.state === 'present' && workloadContainers('services', active.value)[0];
+        if (!result.health || active.state !== 'present' || active.value.uid !== result.resourceUid || active.value.uri !== result.url
+          || active.value.name !== reviewed.get('services/' + workload.resource)?.name || !container || container.image !== verifiedRun.image
+          || !commandMatches(container, environmentSpec?.services[name]?.startCommand)
+          || active.value.latestCreatedRevision !== active.value.latestReadyRevision || !allTrafficOnReadyRevision(active.value)) {
+          result.status = 'unknown';
+          result.message = 'The web service has not been verified healthy with all traffic on the selected revision.';
+        } else {
+          saveReleaseJob(context.environment.id, verifiedRun, undefined);
+        }
+      }
       results.push(result);
       const data = { ...(result.resourceUid ? { resourceUid: result.resourceUid } : {}), ...(result.imageUri ? { imageUri: result.imageUri } : {}), ...(result.url ? { url: result.url } : {}), ...(result.health ? { health: result.health } : {}) };
       if (result.status === 'released') return { success: true, message: result.message, data };
@@ -3176,6 +3231,47 @@ async function resolveReleaseSource(params: Pick<EngineReleaseParams, 'project' 
     summary: { kind: 'git-remote', revision, commitSha: remote.commitSha } };
 }
 
+// Check the interrupted apply under the environment lock. A binding alone is portable
+// and cannot authorize a different project, commit or set of release targets.
+function interruptedReleaseStart(runs: RunRepository, id: string, environment: Environment, pending: PendingJobRun,
+  current: PlanRunDocument, commit: string): number | undefined {
+  const prior = runs.findById(id);
+  const started = Date.parse(pending.startedAt);
+  if (!prior || prior.environmentId !== environment.id || prior.projectId !== environment.projectId || prior.type !== 'apply'
+    || !['pending', 'failed'].includes(prior.status) || !prior.startedAt || !prior.completedAt
+    || !Number.isFinite(started) || started < prior.startedAt.getTime() || started > prior.completedAt.getTime()
+    || prior.receipts.some(r => r.step.startsWith('release:') && r.status === 'success')
+    || prior.receipts.some(r => r.step === 'release-command:migrations' && r.result?.execution !== undefined
+      && r.result.execution !== pending.execution)) return;
+  const planId = 'planRunId' in prior.plan && prior.plan.planRunId;
+  const plan = typeof planId === 'string' && runs.findById(planId);
+  if (!plan || plan.type !== 'plan' || plan.environmentId !== environment.id || plan.projectId !== environment.projectId) return;
+  const saved = planRunDocumentSchema.safeParse(plan.plan);
+  if (!saved.success) return;
+  const original = saved.data;
+  const engine = original.engine;
+  const matches = original.scope === ENGINE_PLAN_SCOPE && original.environmentName === environment.name
+    && original.specRevision === current.specRevision && !!engine && typeof engine === 'object'
+    && 'release' in engine && engine.release === true && 'sourceCommit' in engine && engine.sourceCommit === commit
+    && original.actions.length === current.actions.length && original.actions.every((action, i) =>
+      action.id === current.actions[i]?.id && isDeepStrictEqual(action.resource, current.actions[i]?.resource)
+      && isDeepStrictEqual(action.metadata, current.actions[i]?.metadata));
+  return matches ? prior.startedAt.getTime() : undefined;
+}
+
+function releaseService(project: Project, spec: ProjectSpec, environmentName: string, name: string): Service {
+  const serviceSpec = spec.environments[environmentName]!.services[name]!;
+  const now = new Date();
+  return {
+    id: `engine-release:${name}`, projectId: project.id, name, envVarSpec: {}, createdAt: now, updatedAt: now,
+    buildConfig: {
+      workloadKind: serviceSpec.workloadKind,
+      ...(serviceSpec.startCommand ? { startCommand: serviceSpec.startCommand } : {}),
+      ...(spec.runtime ? { runtime: spec.runtime as ProjectRuntime } : {}),
+    },
+  };
+}
+
 /** Builds (or reuses) the digest-pinned image for one service from the release source. */
 async function buildServiceImage(
   context: EngineContext, project: Project, spec: ProjectSpec, environmentName: string, name: string,
@@ -3184,16 +3280,7 @@ async function buildServiceImage(
   const cached = builtImages.get(name);
   if (cached) return { success: true, ...cached };
   if (!source.archive) return { success: false, error: 'The saved cutover image changed. Resume the cutover to check the current build.' };
-  const serviceSpec = spec.environments[environmentName]!.services[name]!;
-  const now = new Date();
-  const service: Service = {
-    id: `engine-release:${name}`, projectId: project.id, name, envVarSpec: {}, createdAt: now, updatedAt: now,
-    buildConfig: {
-      workloadKind: serviceSpec.workloadKind,
-      ...(serviceSpec.startCommand ? { startCommand: serviceSpec.startCommand } : {}),
-      ...(spec.runtime ? { runtime: spec.runtime as ProjectRuntime } : {}),
-    },
-  };
+  const service = releaseService(project, spec, environmentName, name);
   let packageTokenVersion: string | undefined;
   const tokenKey = buildTokenKey(spec, environmentName);
   if (tokenKey) {
@@ -3242,20 +3329,25 @@ function trackReleaseJob(
   pending: PendingJobRun | undefined, cutoverReleaseId: string | undefined,
   options: { verifiedJobEtag?: string | null; observeOnly?: boolean; deadlineMs?: number },
 ): Promise<JobRunResult> {
-  const environments = new EnvironmentRepository();
   let expected = pending;
   return runCloudRunJobOnce(() => context.adapter.engineAccessToken(), job, job.name, image, pending, (next, command) => {
-    const current = environments.findById(context.environment.id);
-    const binding = current?.platformBindings.engine as EngineBinding | undefined;
-    if (!current || !isDeepStrictEqual(binding?.releaseRun, expected)
-      || (cutoverReleaseId && binding?.cutoverRelease?.id !== cutoverReleaseId)) throw new Error('The release command changed.');
-    const releaseRun = next && { ...next, ...(cutoverReleaseId && { cutoverReleaseId, cutoverJob: job }) };
-    const engine = { ...binding, releaseRun };
-    if (command && cutoverReleaseId && binding?.cutoverRelease) engine.cutoverRelease = { ...binding.cutoverRelease, command };
-    if (!environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine })) throw new Error('The release command changed.');
-    environments.syncRepoBindingsForId(current.id);
-    expected = releaseRun;
+    expected = saveReleaseJob(context.environment.id, expected, next, cutoverReleaseId, job, command);
   }, options);
+}
+
+function saveReleaseJob(environmentId: string, expected: PendingJobRun | undefined, next: PendingJobRun | undefined,
+  cutoverReleaseId?: string, job?: PendingJobRun['cutoverJob'], command?: JobRunResult) {
+  const environments = new EnvironmentRepository();
+  const current = environments.findById(environmentId);
+  const binding = current?.platformBindings.engine as EngineBinding | undefined;
+  if (!current || !isDeepStrictEqual(binding?.releaseRun, expected)
+    || (cutoverReleaseId && binding?.cutoverRelease?.id !== cutoverReleaseId)) throw new Error('The release command changed.');
+  const releaseRun = next && { ...next, ...(cutoverReleaseId && { cutoverReleaseId, cutoverJob: job }) };
+  const engine = { ...binding, releaseRun };
+  if (command && cutoverReleaseId && binding?.cutoverRelease) engine.cutoverRelease = { ...binding.cutoverRelease, command };
+  if (!environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine })) throw new Error('The release command changed.');
+  environments.syncRepoBindingsForId(current.id);
+  return releaseRun;
 }
 
 /** An interrupted migration job may still write the database. A new copy or
@@ -3342,11 +3434,8 @@ export async function prepareGcpRollback(ctx: CommandContext, params: EngineRoll
     const result = await releaseGcpImage(context, w.name, spec.environments[environmentName]!.services[w.name]!, resource, kind, w.image, { reviewed: reviewed.get(w.name)! });
     if (result.status !== 'released' || kind !== 'services') return result;
     const active = await cloudRunGet(token, context.gcpProjectId, context.region, resource, kind);
-    const routes = active.state === 'present' ? active.value.trafficStatuses as Array<{ percent?: number; revision?: string }> | undefined : undefined;
-    const ready = active.state === 'present' && active.value.latestReadyRevision?.split('/').at(-1);
-    if (active.state !== 'present' || active.value.name !== w.resource || active.value.uid !== reviewed.get(w.name)!.uid || !ready || active.value.template?.containers?.[0]?.image !== w.image
-      || !Array.isArray(routes) || routes.reduce((sum, r) => sum + (r.percent ?? 0), 0) !== 100
-      || routes.some(r => (r.percent ?? 0) > 0 && r.revision?.split('/').at(-1) !== ready)) {
+    if (active.state !== 'present' || active.value.name !== w.resource || active.value.uid !== reviewed.get(w.name)!.uid
+      || active.value.template?.containers?.[0]?.image !== w.image || !allTrafficOnReadyRevision(active.value)) {
       return { ...result, status: 'unknown', message: 'Cloud Run could not confirm the restored revision receives all application traffic.' };
     }
     return result;

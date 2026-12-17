@@ -293,6 +293,26 @@ Direct-provider receipts and an old spec revision cannot authorize rollback
 without an immutable release capability. [Read-only recovery preparation](../rollback-recovery-preparation.md)
 does not create that authority or certify historical artifacts as executable.
 
+### Resuming an interrupted Google Cloud web release
+
+If a local release stopped after submitting the release command, check the
+original apply in `hv_runs` and its execution in `hv_logs`. Use the same checkout,
+project, environment and single web service with `hv_deploy resumeRunId=<apply ID>`.
+Check that the installed tool advertises this option. Omitting it requests a
+fresh release, which may start a build and another release command.
+
+The original local plan must match the current commit, configuration and
+workloads. Hypervibe reads the original version of the build archive from
+Cloud Storage, compares the bytes and build steps, and verifies the successful
+execution on the bound Cloud Run job. This can incur normal storage read
+charges. The only permitted Google write is switching the selected web service
+to that verified image. An uncertain switch keeps the original recovery record
+until verification succeeds. Reuse the same apply ID to check again.
+
+Workflow run IDs, multi-service releases, migrations between environments,
+private build tokens, worker pools and scheduled jobs are outside this path.
+A branch workflow keeps its own trigger, review and release rules.
+
 ## Mobile release isolation
 
 Keep project build code and signing inputs separate from App Store submission

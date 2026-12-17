@@ -823,6 +823,208 @@ describe('Google release command results and logs', () => {
     expect(f.fetch.mock.calls.filter(([url]) => String(url).endsWith(':run'))).toHaveLength(1);
   });
 
+  // Reconstructed from Cloud Build's Build/StorageSource and Cloud Run's Execution.
+  // The interrupted client saved only the digest, start time and execution name.
+  async function interruptedRelease(fault = '') {
+    const f = setup();
+    const digest = 'sha256:' + 'c'.repeat(64);
+    const repository = 'europe-west1-docker.pkg.dev/demo-project/hypervibe/staging-web';
+    const pinned = repository + '@' + digest;
+    let built = 0;
+    let attempted = 0;
+    const buildStart = () => new Date(built).toISOString();
+    const buildTag = () => repository + ':aaaaaaaaaaaa-' + buildStart().replace(/\D/g, '').slice(0, 14);
+    const execution = executionPrefix + job + '-prior';
+    const scriptFor = (tag: string) => [
+      'set -euo pipefail', 'export DOCKER_BUILDKIT=1', 'if [ -f "Dockerfile" ]; then',
+      '  docker build --pull -t "' + tag + '" -f "Dockerfile" .', 'elif false; then',
+      '  echo "No explicit project runtime was found. Run hv_spec to review repository evidence." >&2',
+      '  exit 1', '  docker build --pull -t "' + tag + '" -f Dockerfile.infraprint .', 'else',
+      '  echo "No repository Dockerfile or manifest for an explicit project runtime was found. Run hv_spec to review runtime evidence; custom languages require a Dockerfile." >&2',
+      '  exit 1', 'fi',
+    ].join('\n');
+    const container = { image: pinned, command: ['/bin/sh'], args: ['-lc', 'npm run migrate'] };
+    const normal = f.fetch.getMockImplementation();
+    if (!normal) throw new Error('Missing Cloud Run transport');
+    let recovering = false;
+    let switched = false;
+    let lostReply = false;
+    let downloaded = false;
+    const otherCommit = 'd'.repeat(40);
+    f.uploadBuild.mockImplementation(async () => {
+      built = Date.now() - (fault === 'prior build' ? 3_600_000 : 0);
+      return { success: true, imageUri: pinned };
+    });
+    f.fetch.mockImplementation(async (url, init) => {
+      const target = String(url);
+      if (recovering && fault === 'changed commit' && target.includes('/commits/')) {
+        return Response.json({ sha: otherCommit, url: 'https://api.github.com/repos/owner/app/commits/' + otherCommit });
+      }
+      if (recovering && target.endsWith('/tarball/' + otherCommit)) return normal('https://api.github.com/repos/owner/app/tarball/' + sha);
+      if (target.endsWith(':run')) {
+        attempted = Date.now() - (fault === 'prior execution' ? 3_600_000 : 0);
+        return Response.json({ done: true, response: { name: execution } });
+      }
+      if (target.endsWith(execution)) return Response.json({
+        name: execution, job: jobIdentity.name, createTime: new Date(attempted).toISOString(),
+        taskCount: fault === 'partial completion' ? 2 : 1, completionTime: new Date(attempted + 5000).toISOString(),
+        conditions: [{ type: 'Completed', state: fault === 'failed condition' ? 'CONDITION_FAILED' : 'CONDITION_SUCCEEDED' }],
+        template: { containers: [{ ...container, ...(fault === 'execution image' && { image }) }] },
+        ...(recovering && fault !== 'unknown task' && { succeededCount: 1 }),
+        ...(fault === 'failed task' && { failedCount: 1 }),
+      });
+      if (target.startsWith('https://cloudbuild.googleapis.com/v1/projects/demo-project/builds?')) {
+        if (fault === 'unreadable build') return new Response('private error detail', { status: 403 });
+        if (fault === 'invalid history') return new Response('private error detail');
+        const query = new URL(target).searchParams;
+        if (!query.get('filter')?.includes(digest)) throw new Error('Unscoped build request');
+        if (!query.has('pageToken')) return Response.json({ nextPageToken: 'next' });
+        const tag = buildTag();
+        const source = { bucket: 'demo-project-hv-build-source', object: 'source/staging/web/' + sha + '-' + built + '.tar.gz', generation: '251' };
+        return Response.json({ builds: [{
+          createTime: buildStart(), finishTime: buildStart(),
+          id: 'build', projectId: fault === 'other project' ? 'other' : projectId, status: 'SUCCESS', images: [tag],
+          results: { images: [{ name: tag, digest }] },
+          steps: [{ name: 'gcr.io/cloud-builders/docker', entrypoint: 'bash', dir: root, args: ['-lc', fault === 'build command' ? 'other' : scriptFor(tag)] }],
+          sourceProvenance: { resolvedStorageSource: { ...source, ...(fault === 'no generation' && { generation: undefined }) } },
+        }] });
+      }
+      if (target.startsWith('https://storage.googleapis.com/storage/v1/')) {
+        const uri = new URL(target);
+        if (uri.pathname !== '/storage/v1/b/demo-project-hv-build-source/o/' + encodeURIComponent('source/staging/web/' + sha + '-' + built + '.tar.gz')
+          || uri.searchParams.get('generation') !== '251' || uri.searchParams.get('alt') !== 'media') throw new Error('Wrong object');
+        downloaded = true;
+        return new Response(new Uint8Array(fault === 'source' ? Buffer.from('other archive') : archive));
+      }
+      const response = await normal(url, init);
+      if (target.endsWith('/jobs/' + job) && !init?.method) return Response.json({ ...jobIdentity, etag: 'job-etag',
+        generation: '1', observedGeneration: '1', terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+        latestCreatedExecution: { name: (recovering && fault === 'replaced job') || (downloaded && fault === 'late execution') ? execution + '-other' : execution,
+          completionStatus: fault === 'job status' ? 'EXECUTION_FAILED' : 'EXECUTION_SUCCEEDED' },
+        template: { template: { containers: [container] } } });
+      if (target.includes('/services/web-staging')) {
+        if (init?.method === 'PATCH') {
+          if (fault === 'changed etag' && !lostReply) {
+            lostReply = true;
+            return new Response(null, { status: 412 });
+          }
+          switched = JSON.parse(String(init.body)).template.containers[0].image === pinned;
+          if (fault === 'lost response' && !lostReply) {
+            lostReply = true;
+            throw new Error('Connection dropped after the switch');
+          }
+        } else {
+          const service = await response.json();
+          if (!service || typeof service !== 'object') throw new Error('Missing Cloud Run service');
+          const changed = fault === 'newer command';
+          const updateTime = fault === 'newer release' || changed || switched ? new Date(attempted + 300_000) : new Date(built - 1000);
+          return Response.json({ ...service, updateTime: updateTime.toISOString(),
+            ...(fault === 'missing update time' && { generation: '3', updateTime: undefined, createTime: buildStart() }),
+            ...(switched && fault === 'old traffic' && { trafficStatuses: [{ percent: 100, revision: 'old' }] }),
+            ...(switched && fault === 'no URI' && { uri: undefined }),
+            template: { containers: [{ image: switched || changed ? pinned : image, ...(changed && { args: ['other'] }) }] } });
+        }
+      }
+      return response;
+    });
+    const input = { project: f.project.name, env: 'staging', services: ['web'] };
+    const prior = await f.commands.execute('hv_deploy', input);
+    expect(prior).toMatchObject({ ok: false, error: { details: { results: [{ status: 'unknown' }, { status: 'failed' }] } } });
+    const attempt = f.ctx.repos.runs.findByEnvironmentId(f.environment.id).find(r => r.type === 'apply');
+    if (!attempt) throw new Error('No interrupted apply');
+    f.uploadBuild.mockRestore();
+    f.fetch.mockClear();
+    recovering = true;
+    const resume = (resumeRunId = attempt.id) => f.commands.execute('hv_deploy', { ...input, resumeRunId });
+    const writes = () => f.fetch.mock.calls.filter(([, init]) => init?.method && init.method !== 'GET'
+      && init.method !== 'HEAD').map(([url]) => String(url).split('?')[0]);
+    return { resume, writes, f, pinned, attempt, switched: () => switched };
+  }
+
+  it('resumes a confirmed interrupted release without a second upload, build or migration', async () => {
+    const { resume, writes, f, switched, pinned } = await interruptedRelease();
+    const result = await resume();
+    expect(f.fetch.mock.calls.some(([url]) => String(url).includes('artifactregistry.googleapis.com'))).toBe(false);
+    expect(result).toMatchObject({ ok: true, data: { results: [
+      { status: 'released', message: expect.stringMatching(/already/) }, { status: 'released', imageUri: pinned },
+    ] } });
+    expect(switched()).toBe(true);
+    expect(writes()).toEqual([f.prefix + '/services/web-staging']);
+    expect(f.ctx.repos.environments.findById(f.environment.id)?.platformBindings).not.toHaveProperty('engine.releaseRun');
+    expect((await resume()).ok).toBe(false);
+    expect(writes()).toHaveLength(1);
+  });
+
+  it.each(['lost response', 'changed etag'])('retains the original job across a service switch error (%s)', async fault => {
+    const { resume, f, writes } = await interruptedRelease(fault);
+    expect((await resume()).ok).toBe(false);
+    expect(f.ctx.repos.environments.findById(f.environment.id)?.platformBindings).toHaveProperty('engine.releaseRun.execution');
+    expect((await resume()).ok).toBe(true);
+    const patch = f.prefix + '/services/web-staging';
+    expect(writes()).toEqual(fault === 'lost response' ? [patch] : [patch, patch]);
+    expect(f.ctx.repos.environments.findById(f.environment.id)?.platformBindings).not.toHaveProperty('engine.releaseRun');
+  });
+
+  it.each(['old traffic', 'no URI'])('keeps an unverified web switch pending (%s)', async fault => {
+    const { resume, f, writes } = await interruptedRelease(fault);
+    expect((await resume()).ok).toBe(false);
+    expect(writes()).toEqual([f.prefix + '/services/web-staging']);
+    expect(f.ctx.repos.environments.findById(f.environment.id)?.platformBindings).toHaveProperty('engine.releaseRun.execution');
+  });
+
+  it('allows only one concurrent attempt to switch the service', async () => {
+    const { resume, writes, f } = await interruptedRelease();
+    const attempts = await Promise.all([resume(), resume()]);
+    expect(attempts.filter(r => r.ok)).toHaveLength(1);
+    expect(writes()).toEqual([f.prefix + '/services/web-staging']);
+  });
+
+  it('requires a local apply in place of a branch workflow run or plan ID', async () => {
+    const { resume, writes, attempt } = await interruptedRelease();
+    expect((await resume('345627874')).ok).toBe(false);
+    if (!('planRunId' in attempt.plan) || typeof attempt.plan.planRunId !== 'string') throw new Error('Missing plan');
+    expect((await resume(attempt.plan.planRunId)).ok).toBe(false);
+    expect(writes()).toEqual([]);
+  });
+
+  it.each(['worker', 'cron'] as const)('will not resume a web release into a %s', async kind => {
+    const { attempt, f, writes } = await interruptedRelease();
+    const service = f.spec.environments.staging?.services.web;
+    if (!service) throw new Error('Missing web service');
+    service.workloadKind = kind;
+    const result = await releaseGcpEngineServices(f.ctx, {
+      project: f.project, spec: f.spec, environmentName: 'staging', specRevision: 1, services: ['web'], resumeRunId: attempt.id,
+    });
+    expect(result).toMatchObject({ blocked: expect.stringContaining('web service') });
+    expect(writes()).toEqual([]);
+  });
+
+  it('rejects an unrelated apply before contacting Cloud Build', async () => {
+    const { resume, writes, f } = await interruptedRelease();
+    const other = f.ctx.repos.environments.create({ projectId: f.project.id, name: 'other' });
+    const scope = { projectId: f.project.id, environmentId: other.id };
+    const plan = f.ctx.repos.runs.create({ ...scope, type: 'plan', plan: {} });
+    const attempt = f.ctx.repos.runs.reserveApply({ ...scope, planRunId: plan.id, environmentName: other.name, specRevision: 1 });
+    if (!attempt.reserved) throw new Error('Missing second environment');
+    f.ctx.repos.runs.updateStatus(attempt.run.id, 'failed');
+    expect((await resume(attempt.run.id)).ok).toBe(false);
+    expect(f.fetch.mock.calls.some(([url]) => String(url).includes('cloudbuild.googleapis.com'))).toBe(false);
+    expect(writes()).toEqual([]);
+  });
+
+  it.each(['source', 'other project', 'changed commit', 'execution image', 'build command', 'replaced job',
+    'no generation', 'unreadable build', 'unknown task', 'failed task', 'prior build', 'prior execution',
+    'job status', 'failed condition', 'partial completion', 'invalid history', 'late execution', 'newer release',
+    'newer command', 'missing update time'])(
+    'never rebuilds or switches on an unverified interrupted release (%s)', async fault => {
+      const { resume, writes } = await interruptedRelease(fault);
+      const result = await resume();
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('private error detail');
+      expect(writes()).toEqual([]);
+    },
+  );
+
   it('keeps an execution with no terminal task evidence pending across deploy retries', async () => {
     const f = setup();
     const name = executionPrefix + job + '-unknown';
