@@ -112,40 +112,46 @@ export async function observeCloudflareWebDomainDrift(params: {
   const checks: CloudflareDomainDriftCheck[] = [];
   const warnedSslZones = new Set<string>();
 
-  for (const target of targets) {
+  const observations = await Promise.all(targets.map(async (target) => {
     try {
       const cloudflare = getCloudflareAdapter(target.connectionScope ?? target.hostname);
       if ('error' in cloudflare || typeof cloudflare.adapter.inspectWebDomainProxyAndSsl !== 'function') {
-        continue;
+        return undefined;
       }
-      const observed = await cloudflare.adapter.inspectWebDomainProxyAndSsl(target.hostname, target.zoneScope);
-      checks.push({
-        hostname: observed.hostname,
-        zoneName: observed.zoneName,
-        proxied: observed.proxied,
-        sslMode: observed.sslMode,
-        dnsUrl: observed.dnsUrl,
-        sslUrl: observed.sslUrl,
-      });
-
-      if (observed.proxied === false) {
-        const recordedProxied = recordedProxiedForDomain(params.environment, target.hostname);
-        const mismatchNote = recordedProxied === true
-          ? ' (even though local bindings record proxied: true)'
-          : '';
-        warnings.push(
-          `Cloudflare DNS drift for ${observed.hostname}: live web record is DNS only (proxied: false / gray cloud)${mismatchNote} instead of Proxied (orange cloud), so traffic bypasses Cloudflare's edge and breaks maintenance pages and cutovers. Enable Proxied at ${observed.dnsUrl} or set dns.policy.proxy="on" and apply a fresh plan (or set dns.policy.proxy="off" to opt out).`
-        );
-      }
-
-      if ((observed.sslMode === 'flexible' || observed.sslMode === 'off') && !warnedSslZones.has(observed.zoneId)) {
-        warnedSslZones.add(observed.zoneId);
-        warnings.push(
-          `Cloudflare SSL/TLS drift for ${observed.zoneName}: zone encryption mode is "${observed.sslMode}" instead of "Full" or "Full (strict)", which causes redirect loops or broken HTTPS when proxied. Change SSL/TLS encryption mode at ${observed.sslUrl}.`
-        );
-      }
+      return { target, observed: await cloudflare.adapter.inspectWebDomainProxyAndSsl(target.hostname, target.zoneScope) };
     } catch {
       // Read-only drift check must not crash hv_status or hv_plan when Cloudflare credentials are unreadable or API is unreachable.
+      return undefined;
+    }
+  }));
+
+  for (const item of observations) {
+    if (!item) continue;
+    const { target, observed } = item;
+    checks.push({
+      hostname: observed.hostname,
+      zoneName: observed.zoneName,
+      proxied: observed.proxied,
+      sslMode: observed.sslMode,
+      dnsUrl: observed.dnsUrl,
+      sslUrl: observed.sslUrl,
+    });
+
+    if (observed.proxied === false) {
+      const recordedProxied = recordedProxiedForDomain(params.environment, target.hostname);
+      const mismatchNote = recordedProxied === true
+        ? ' (even though local bindings record proxied: true)'
+        : '';
+      warnings.push(
+        `Cloudflare DNS drift for ${observed.hostname}: live web record is DNS only (proxied: false / gray cloud)${mismatchNote} instead of Proxied (orange cloud), so traffic bypasses Cloudflare's edge and breaks maintenance pages and cutovers. Enable Proxied at ${observed.dnsUrl} or set dns.policy.proxy="on" and apply a fresh plan (or set dns.policy.proxy="off" to opt out).`
+      );
+    }
+
+    if ((observed.sslMode === 'flexible' || observed.sslMode === 'off') && !warnedSslZones.has(observed.zoneId)) {
+      warnedSslZones.add(observed.zoneId);
+      warnings.push(
+        `Cloudflare SSL/TLS drift for ${observed.zoneName}: zone encryption mode is "${observed.sslMode}" instead of "Full" or "Full (strict)", which causes redirect loops or broken HTTPS when proxied. Change SSL/TLS encryption mode at ${observed.sslUrl}.`
+      );
     }
   }
 

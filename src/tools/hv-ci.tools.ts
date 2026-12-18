@@ -26,7 +26,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { devOpsProviderRegistry } from '../domain/registry/devops.registry.js';
 import { normalizeGitRemoteIdentity } from '../lib/git-remote.js';
-import type { CiDefinitionDiagnostics, CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
+import type { CiOperationsPort, CodeRepositoryIdentity } from '../domain/ports/devops.port.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 
 type ConnectedGitHubAdapter = Extract<
@@ -258,11 +258,6 @@ function diagnoseWorkflowLog(text: string, project: string, spec: ProjectSpec | 
   ];
 }
 
-function ciStatusResult(data: Record<string, unknown>, { warnings, workflowAccess }: CiDefinitionDiagnostics) {
-  if (workflowAccess.length) data.workflowAccess = workflowAccess;
-  return commandSuccess(data, { warnings });
-}
-
 function ciStatusOptionWarnings(
   sections: string[],
   options: {
@@ -317,7 +312,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
     {
       project: projectField,
       repo: repoField,
-      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'progress', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage', 'activity'])).optional().describe('activity lists GitHub merges, releases and default-branch tests from recent pushes and schedules. Only current runs cover the branch tip. previousFailure identifies the preceding failure for that workflow and trigger. usage reports this month\'s GitHub Actions usage for the account that owns the repository (minutes, the value of what was used, what is billable, this repository\'s share and a whole-month estimate), or why it is unknown; GitHub exposes no budget or included allowance to read. Sections to include (default: ["definitions"] for canonical devops specs and ["workflows"] for legacy GitHub). progress/jobs/logs require runId. artifacts exposes names/provenance but never artifact contents.'),
+      include: z.array(z.enum(['definitions', 'workflows', 'runs', 'progress', 'jobs', 'logs', 'artifacts', 'branch-protection', 'usage', 'activity'])).optional().describe('Sections to include (default: ["definitions"] or legacy ["workflows"]). progress/jobs/logs require runId. artifacts lists provenance only. activity lists recent merges/releases/tests. usage reports this month\'s GitHub Actions usage for the repo owner.'),
       definition: z.string().optional().describe('Provider-native definition id or path (required when include contains "runs"). Prefer this portable field; do not pass a different workflow alias.'),
       workflow: z.string().optional().describe('Deprecated alias for definition; retained for GitHub compatibility. Omit when definition is supplied.'),
       runId: opaqueIdField.optional().describe('Opaque provider-native run id, required for progress/jobs/logs and optional as an artifacts filter.'),
@@ -344,7 +339,6 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
       const spec = new SpecStore().inspect(project);
       const canonical = await canonicalCiContextOrNull(ctx, project, spec, repoOverride);
-      const workflowAccess: CiDefinitionDiagnostics['workflowAccess'] = [];
       if (include?.includes('activity') && repoOverride && !canonical && repoOverride !== parseGitHubRepoFromRemote(project.gitRemoteUrl)) {
         throw new HvError('VALIDATION', 'Activity is only available for the project repository.');
       }
@@ -377,7 +371,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
                 data[section] = listed;
                 continue;
               }
-              data[section] = await canonical.ci.listDefinitions(canonical.repository, { warnings, workflowAccess });
+              data[section] = await canonical.ci.listDefinitions(canonical.repository);
             } else if (section === 'runs') {
               const selected = definition ?? workflow;
               if (!selected) throw new HvError('VALIDATION', 'definition is required when include contains "runs".');
@@ -438,7 +432,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
             catch { warnings.push('Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.'); }
           }
         }
-        return ciStatusResult(data, { warnings, workflowAccess });
+        return commandSuccess(data, { warnings });
       }
       const repoRef = resolveRepoOrThrow(project, repoOverride);
       const { owner, repo } = repoRef;
@@ -469,7 +463,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
                 data[section] = listed;
                 break;
               }
-              data[section] = await adapter.listWorkflowSummaries(owner, repo, { warnings, workflowAccess });
+              data[section] = await adapter.listWorkflowSummaries(owner, repo);
               break;
             }
             case 'runs': {
@@ -612,7 +606,7 @@ export function registerHvCiTools(commands: CommandRegistrar, ctx: CommandContex
         catch { data.credentialActivation = { state: 'unknown', nextAction: 'Credential activation evidence could not be verified for this run. Existing rollout requirements remain pending.' }; }
       }
 
-      return ciStatusResult(data, { warnings, workflowAccess });
+      return commandSuccess(data, { warnings });
     })
   );
 

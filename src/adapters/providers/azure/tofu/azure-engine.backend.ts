@@ -96,10 +96,7 @@ export function azureEngineAuthentication(connection: AzureEngineCredentials): E
   };
 }
 
-/** The probe's projectId is the resource group's id: /subscriptions/<id>/resourceGroups/<name>. */
-export function azureResourceGroupId(subscriptionId: string, resourceGroup: string): string {
-  return `/subscriptions/${subscriptionId}/resourceGroups/${resourceGroup}`;
-}
+export { azureResourceGroupId } from '../azure-environment-scope.js';
 
 export const azureEngineBackend: InfrastructureEngineBackend<AzureEngineInput | AzureSharedInput> = {
   provider: 'azure',

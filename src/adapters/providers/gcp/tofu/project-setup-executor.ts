@@ -21,13 +21,6 @@ import {
   type GcpProjectRecovery, type ObservedLinkedProject, type ObservedUnlinkedProject, type RecoveryBinding,
 } from './project-state-recovery.js';
 
-import { assertIsolationReview, assertOriginalIsolationOwners, hasDeposedIsolationGrant, isolationGrants, isolationRecoveryRequired, isIsolationContribution, matchesIsolationState, retainedIsolations,
-  verifyIsolationPlan, type TransferIsolationEvidence } from './transfer-isolation.js';
-import { bucketJobRecovery } from './bucket-copy-recovery.js';
-import { matchesBucketCopyActions, reviewedBucketJob, type TransferBucketJobReview } from './bucket-copy-review.js';
-import { matchesTransferBucketJobState, verifyTransferBucketJobPlan, type TransferBucketJobEvidence } from './transfer-bucket-job.js';
-import type { TransferSlotEvidence } from '../gcp-transfer-slot-evidence.js';
-import { transferSlot, verifyTransferSlotPlan, matchesTransferState, type TransferSlotReview } from './transfer-slot.js';
 import { backupAccessAddress, backupAccessContribution, backupAccessScopes, composeBackupArchiveAccess, isBackupAccessContribution,
   googleBackupPlanMismatch, matchesBackupAccessState, preservesBackupAccess, projectStorageDefinition, storageDefinitionCondition, verifyBackupAccessPlan, type BackupAccessReview } from './backup-archive-access.js';
 
@@ -53,14 +46,6 @@ export interface GcpProjectSetupParams {
   /** Additional named add-on contributions bundled alongside initial bootstrap, each saved under its own ID. */
   extraContributions?: GcpProjectSetupContribution[];
   confirm?: boolean;
-  /** Current Google metadata and the exact transfer pair selected for empty-slot setup. */
-  transferSlotReview?: TransferSlotReview;
-  /** Re-read the empty secret, its policy and the enabled account after native apply. */
-  observeTransferAfterApply?: () => Promise<TransferSlotEvidence>;
-  transferBucketJobReview?: TransferBucketJobReview;
-  observeBucketJobAfterApply?: () => Promise<TransferBucketJobEvidence>;
-  transferIsolationReview?: TransferIsolationEvidence;
-  observeIsolationAfterApply?: () => Promise<TransferIsolationEvidence>;
   backupAccessReview?: BackupAccessReview;
   observeBackupAccessAfterApply?: () => Promise<boolean>;
   dataDir?: string;
@@ -113,7 +98,6 @@ export interface SetupPreview {
   planId: string; baseline: string; intent: string; planned: EnginePlanResult;
   reviewContributionId?: string;
   setupPurpose?: PlanReport['setupPurpose'];
-  bucketCopy?: PlanReport['bucketCopy'];
   manifest: SetupManifest; configuration: EngineConfiguration;
   createdAt?: string; projectName?: string;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
@@ -155,10 +139,6 @@ export function getGcpProjectSetupContribution(projectId: string, gcpProjectId: 
 export function getGcpProjectSetupContributions(projectId: string, gcpProjectId: string, dataDir?: string): Record<string, EngineConfiguration> {
   const paths = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
   return readJson<SetupManifest>(path.join(paths.root, 'setup-manifest.json'), { contributions: {} }).contributions;
-}
-export function getGcpRuntimeIsolation(projectId: string, gcpProjectId: string, runtimeEmail: string, dataDir?: string) {
-  return retainedIsolations(getGcpProjectSetupContributions(projectId, gcpProjectId, dataDir), gcpProjectId)
-    .find(scope => scope.runtimeEmail === runtimeEmail);
 }
 function readJson<T>(file: string, fallback: T): T {
   if (!hardenPrivateFile(file)) return fallback;
@@ -422,58 +402,26 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const manifestFile = path.join(paths.root, 'setup-manifest.json');
     const existing = readJson<SetupManifest>(manifestFile, { contributions: {} });
     const originalAddresses = new Set(Object.values(existing.contributions).flatMap(configuration => Object.keys(configuration.resources)));
-    const bucketReview = params.transferBucketJobReview;
-    const bucketJob = reviewedBucketJob(params, existing.contributions);
-    const isolation = params.transferIsolationReview;
     const backupAccess = params.backupAccessReview;
     if (!!backupAccess !== isBackupAccessContribution(params.contribution.id)) return fail('Use the daily file backup plan to review this application storage restriction.');
-    if (backupAccess && (isolation || bucketReview || params.transferSlotReview || params.allowDestroyAddresses?.length || params.allowReplaceAddresses?.length ||
+    if (backupAccess && (params.allowDestroyAddresses?.length || params.allowReplaceAddresses?.length ||
         params.allowImportAddresses?.length || params.existingResourceAddresses?.length || recoveryRequested || params.observedUnlinkedProject || params.observedLinkedProject ||
         params.gcpProjectId !== backupAccess.scope.projectId || digest(params.contribution) !== digest(backupAccessContribution(backupAccess.scope)) ||
         params.confirm && (!params.gcpSetupPlanId || !params.observeBackupAccessAfterApply))) return fail('Review only the exact original application storage grant for this backup.');
-    if (!!isolation !== isIsolationContribution(params.contribution.id)) return fail('Use a dedicated transfer isolation review for these runtime grants.');
-    if (isolation) {
-      if (params.transferSlotReview || params.allowDestroyAddresses?.length || params.allowReplaceAddresses?.length || params.allowImportAddresses?.length ||
-          params.existingResourceAddresses?.length || recoveryRequested || params.observedUnlinkedProject || params.observedLinkedProject) {
-        return fail('Review the two application permission changes separately from other project setup.');
-      }
-      if (params.confirm && (!params.gcpSetupPlanId || !params.observeIsolationAfterApply)) {
-        return fail('Confirm the application permission changes using the exact saved isolation plan ID and current Google metadata.');
-      }
-      assertIsolationReview(existing.contributions, params.contribution, params.gcpProjectId, isolation);
-    }
-    const review = params.transferSlotReview;
-    const slot = review && transferSlot(review.target);
-    const previousSlot = slot && existing.contributions[slot.id];
-    if (review && slot) {
-      if (params.gcpProjectId !== review.target.projectId || params.contribution.id !== slot.id ||
-        digest(params.contribution.configuration) !== digest(slot.configuration) ||
-        previousSlot && digest(previousSlot) !== digest(slot.configuration) ||
-        Object.entries(existing.contributions).some(([owner, config]) => owner !== slot.id && Object.values(slot.addresses).some(address => config.resources[address]))) {
-        return fail('The transfer setup belongs to a different project or owner.');
-      }
-      if (!previousSlot && (review.evidence.account || review.evidence.secret || review.evidence.directAccessor)) {
-        return fail('A transfer resource already exists without a matching approved setup. Hypervibe cannot adopt it.');
-      }
-      if (params.confirm && !params.gcpSetupPlanId) return fail('Supply the exact saved plan ID for this empty migration slot.');
-    }
     const rename = params.projectRename;
     const transfer = params.ciReleaseTransfer;
     const transferMismatch = 'The Google plan must change only the GitHub deployment rule. Review other setup changes separately.';
     if (transfer && (params.contribution.id !== 'ci-release' || !params.ciReleaseAdoptionDigest || !params.ciReleaseAccess?.length ||
       params.extraContributions?.length || params.allowReplaceAddresses?.length || params.allowDestroyAddresses?.length ||
-      rename || review || bucketReview || isolation || backupAccess || recoveryRequested || params.observedLinkedProject || params.observedUnlinkedProject))
+      rename || backupAccess || recoveryRequested || params.observedLinkedProject || params.observedUnlinkedProject))
       return fail(transferMismatch);
     const verifyTransfer = (raw: unknown) => !transfer || verifyCiTransferPlan(raw, transfer, params.contribution.configuration.imports);
-    const intentFor = (jobReview?: TransferBucketJobReview, configuration = params.contribution.configuration) => digest({
+    const intentFor = (configuration = params.contribution.configuration) => digest({
       gcpProjectId: params.gcpProjectId, contribution: { ...params.contribution, configuration },
       ...(params.extraContributions?.length ? { extraContributions: params.extraContributions } : {}),
       ...(params.ciReleaseAdoptionDigest && { ciReleaseAdoptionDigest: params.ciReleaseAdoptionDigest }),
       ...(transfer && { ciReleaseTransfer: transfer }),
       ...(rename && { projectRename: rename }),
-      ...(review ? { transferSlotReview: review } : {}),
-      ...(jobReview ? { transferBucketJobReview: jobReview } : {}),
-      ...(isolation ? { transferIsolationReview: isolation } : {}),
       ...(backupAccess ? { backupAccess } : {}),
       authenticationScope: params.authenticationScope ?? 'google-project-admin',
       destroy: params.allowDestroyAddresses ?? [], imports: params.allowImportAddresses ?? [], existing: params.existingResourceAddresses ?? [],
@@ -485,7 +433,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const recorded = existing.contributions.bootstrap;
     // Keep a previously published plan confirmable under its original template.
     // A new billing recovery can retain the old create exactly, including its labels.
-    if (recorded && (binding ? binding.intent !== intentFor(bucketReview) : observed && !params.confirm)) {
+    if (recorded && (binding ? binding.intent !== intentFor() : observed && !params.confirm)) {
       const configuration = billingRetryConfiguration(params.contribution.configuration, recorded, params.gcpProjectId);
       params = { ...params, contribution: { ...params.contribution, configuration } };
     }
@@ -498,9 +446,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration, ...extraContributionMap },
       ...(!legacyCi && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }),
       ...(Object.keys(verifiedScopedCiReleases).length && { verifiedScopedCiReleases }) };
-    const scopes = retainedIsolations(manifest.contributions, params.gcpProjectId);
-    for (const scope of scopes) assertOriginalIsolationOwners(manifest.contributions, scope);
-    const protectedAddresses = new Set(scopes.flatMap(scope => isolationGrants(scope).map(grant => grant.address)));
+    const protectedAddresses = new Set<string>();
     const archiveGuards = backupAccessScopes(manifest.contributions);
     for (const guard of archiveGuards) protectedAddresses.add(backupAccessAddress(guard.runtimeEmail));
     const configuration = composeGcpProjectConfiguration(manifest.contributions, params.contribution.id);
@@ -523,11 +469,6 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     for (const extra of params.extraContributions ?? []) {
       Object.assign(configuration.resources, existing.contributions[extra.id]?.resources, extra.configuration.resources);
     }
-    if (isolation) {
-      for (const grant of isolationGrants(isolation.scope)) {
-        configuration.resources[grant.address] = { ...configuration.resources[grant.address]!, name: grant.name, requiresConfirm: true };
-      }
-    }
     if (rename) {
       const retained = existing.contributions.bootstrap;
       if (params.contribution.id !== 'bootstrap' || !retained || rename.projectId !== params.gcpProjectId || (params.confirm && !params.gcpSetupPlanId)) {
@@ -536,16 +477,14 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const expected = withGcpProjectDisplayName(retained, rename.projectId, rename.billingAccountName, rename.after);
       if (!expected || digest(expected) !== digest(params.contribution.configuration)) return fail('The saved project setup changed. Preview the Google project name again.');
     }
-    const intent = intentFor(bucketReview);
-    const verification = params.confirm && bucketReview && bucketJob
-      ? bucketJobRecovery(params, dataDir, paths, existing, configuration, bucketJob, bucketReview, intentFor) : undefined;
+    const intent = intentFor();
     const previewFile = path.join(paths.plans, `setup-${intent}.json`);
     const selectedAccount = bootstrap ? selectedProjectBilling(configuration, params.gcpProjectId) : undefined;
     const linked = binding ? params.observedLinkedProject : undefined;
     const changingPayer = binding && binding.selectedAccount !== selectedAccount;
     if (binding) {
       const expectedIntent = changingPayer
-        ? intentFor(bucketReview, withBootstrapPayer(params.contribution.configuration, binding.selectedAccount)) : intent;
+        ? intentFor(withBootstrapPayer(params.contribution.configuration, binding.selectedAccount)) : intent;
       if (binding.intent !== expectedIntent || !matchesRecoveryObservation(binding, observed ?? linked)
         || (linked && (observed || linked.billingAccountName !== 'billingAccounts/' + selectedAccount))
         || (changingPayer && (!selectedAccount || !observed || params.confirm))) {
@@ -554,8 +493,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     }
     let saved: SetupPreview;
     let originalReviewDigest: string | undefined;
-    if (verification) saved = verification.saved;
-    else if (params.confirm) {
+    if (params.confirm) {
       const preview = readJson<SetupPreview | undefined>(previewFile, undefined);
       if (!preview) return fail('Preview this exact Google Cloud setup before confirming it. No infrastructure was changed.');
       originalReviewDigest = reviewDigest('setup', params.projectId, params.gcpProjectId, preview.planId, preview);
@@ -563,7 +501,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         || !preview.runtimeObservationAccess?.length || digest(params.runtimeObservationAccess) !== digest(preview.runtimeObservationAccess))) {
         return fail('Review this exact runtime observer identity, grants and monitoring resources before applying them.');
       }
-      if (params.requireBrowserApproval || bucketReview) {
+      if (params.requireBrowserApproval) {
         if (ciRelease && (!params.ciReleaseAccess?.length || !preview.ciReleaseAccess?.length
           || digest(params.ciReleaseAccess) !== digest(preview.ciReleaseAccess))) {
           return fail('Preview GitHub release access again to review the workflows, branches, environments and triggers before approving.');
@@ -588,8 +526,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         }
       }
       if ((preview.requiresPlanId || params.gcpSetupPlanId !== undefined) && params.gcpSetupPlanId !== preview.planId) {
-        if (isolation) return fail('Confirm with the exact saved application permission plan ID.');
-        return fail(slot ? 'Confirm with the exact saved plan ID for this empty migration slot.' : 'Preview the current Google Cloud setup, review its billing change, and confirm with the gcpSetupPlanId from that preview.');
+        return fail('Preview the current Google Cloud setup, review its billing change, and confirm with the gcpSetupPlanId from that preview.');
       }
       if (preview.requiresPlanId && (!binding || !(preview.observedUnlinkedProject && observed && digest(preview.observedUnlinkedProject) === digest(observed))
         && !(preview.observedLinkedProject && linked && digest(preview.observedLinkedProject) === digest(linked)))) {
@@ -598,8 +535,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       // Accept first-generation bound previews with their exact ID. New envelopes
       // deliberately fail the manifest-only baseline check in older clients.
       const baseline = preview.requiresPlanId && preview.baseline.startsWith('project-recovery-v1:') ? boundBaseline(existing) : digest(existing);
-      if (preview.intent !== intent || digest(preview.configuration) !== digest(configuration)
-        || scopes.length && digest(preview.manifest) !== digest(manifest)) {
+      if (preview.intent !== intent || digest(preview.configuration) !== digest(configuration)) {
         return fail('Google Cloud setup changed since preview. Preview the current setup again before confirming.');
       }
       if (observeRecaptcha) {
@@ -621,13 +557,6 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         ...(ciRelease && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
         intent, baseline: digest(existing), manifest, configuration, planned: undefined as unknown as EnginePlanResult };
     }
-    if (isolation) saved.setupPurpose = 'railway-transfer-isolation';
-    if (slot) saved.setupPurpose = 'railway-transfer';
-    if (bucketJob && bucketReview) {
-      saved.setupPurpose = 'railway-bucket-copy';
-      const { storageName, sourceBucketName, targetBucket } = bucketReview.scope;
-      saved.bucketCopy = { storageName, sourceBucket: sourceBucketName, targetBucket, copyAccount: bucketJob.accountEmail };
-    }
     let engine = overrides?.engine;
     if (!engine) {
       const binary = await ensureEngineBinary();
@@ -635,68 +564,21 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       engine = new OpenTofuEngine({ binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), dataDir: params.dataDir });
     }
     if (rename) saved.setupPurpose = 'google-project-rename';
-    const interruptedGrant = 'OpenTofu still tracks the previous version of a reviewed app grant. ' + isolationRecoveryRequired;
-    const inspectIsolation = async (evidence: TransferIsolationEvidence) => {
-      const observed = await engine.inspectState?.({ backend, configuration, auth: params.auth, state,
-        project: raw => hasDeposedIsolationGrant(raw, evidence.scope) ? 'deposed' : matchesIsolationState(raw, evidence) });
-      if (observed?.ok && observed.present && observed.value === 'deposed') throw new Error(interruptedGrant);
-      return observed?.ok && observed.present && observed.value === true;
-    };
-    const inspectBucketJob = async (evidence: TransferBucketJobEvidence) => {
-      if (!bucketJob) return false;
-      const observed = await engine.inspectState?.({ backend, configuration, auth: params.auth, state,
-        project: raw => matchesTransferBucketJobState(raw, bucketJob, evidence) });
-      return observed?.ok === true && observed.present && observed.value === true;
-    };
-    if (verification) return await verification.verify(inspectBucketJob);
     const inspectBackupAccess = async (when: 'before' | 'after') => {
       const checked = await engine.inspectState?.({ backend, configuration, state, auth: params.auth,
         project: raw => matchesBackupAccessState(raw, backupAccess!, when) });
       return checked?.ok && checked.present && checked.value === true;
     };
     if (backupAccess && !await inspectBackupAccess('before')) return fail('The original application storage grant differs from its private Google Cloud project state.');
-    if (bucketReview && !await inspectBucketJob(bucketReview.evidence)) {
-      return fail('The observed copy job and bucket permissions do not match the original private project state.');
-    }
-    if (isolation && !await inspectIsolation(isolation)) {
-      return fail('The existing transfer slot, build bucket, runtime account or app grants could not be matched to their original private engine state.');
-    }
-    if (slot && params.confirm && (!params.observeTransferAfterApply || !engine.inspectState)) {
-      return fail('Confirming the migration slot requires fresh Google metadata and access to its private engine state.');
-    }
-    if (slot && review && previousSlot) {
-      const current = await engine.inspectState?.({ backend, configuration, auth: params.auth, state,
-        project: raw => matchesTransferState(raw, slot, review.evidence) });
-      if (!current?.ok || !current.present || !current.value) return fail('The original transfer resources could not be matched to private engine state. No changes are authorized.');
-    }
     if (!params.confirm) {
-      let verifiedTransfer = false;
-      let verifiedBucketJob = false;
-      let verifiedIsolation = false;
       let verifiedBackupAccess = false;
       let backupMismatch: string | undefined;
-      let interruptedIsolation = false;
       let verifiedBilling = false;
       let verifiedRename = false;
       let verifiedCiTransfer = false;
       const planInput = { backend, configuration, auth: params.auth, state, planId: saved.planId,
         ...(transfer && { verifyPlannedChanges: (raw: unknown) => verifiedCiTransfer = verifyTransfer(raw) }),
         ...(backupAccess ? { verifyPlannedChanges: (raw: unknown) => verifiedBackupAccess = verifyBackupAccessPlan(raw, backupAccess, originalAddresses) } : {}),
-        ...(isolation ? { verifyPlannedChanges: (document: unknown) => {
-          interruptedIsolation = hasDeposedIsolationGrant(document, isolation.scope);
-          if (interruptedIsolation) return false;
-          verifiedIsolation = verifyIsolationPlan(document, isolation);
-          return verifiedIsolation;
-        } } : {}),
-        ...(bucketJob && bucketReview ? { verifyPlannedChanges: (document: unknown) => {
-          const owned = new Set(Object.values(existing.contributions).flatMap(contribution => Object.keys(contribution.resources)));
-          verifiedBucketJob = verifyTransferBucketJobPlan(document, bucketJob, bucketReview.evidence, owned);
-          return verifiedBucketJob;
-        } } : {}),
-        ...(slot && review ? { verifyPlannedChanges: (document: unknown) => {
-          verifiedTransfer = verifyTransferSlotPlan(document, slot, review.evidence);
-          return verifiedTransfer;
-        } } : {}),
         ...(bootstrap ? { verifyPlannedChanges: (document: unknown) => {
           if (rename) {
             verifiedRename = verifyProjectRenamePlan(document, rename);
@@ -715,13 +597,12 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         };
       }
       let planned = await engine.plan(planInput);
-      if (interruptedIsolation) return fail(interruptedGrant);
       if (!planned.ok) {
         if (transfer && planned.stage === 'plan review') return fail(transferMismatch);
         if (rename && planned.stage === 'plan review') return fail('The Google plan differs from the reviewed project name change. Check the existing project, payer and other setup changes before retrying.');
         if (backupMismatch && planned.stage === 'plan review') return fail(backupMismatch);
         const review = await reviewFailedProjectPreview(planned, engine, params, planInput, paths, intent, existing,
-          config => intentFor(bucketReview, config));
+          config => intentFor(config));
         if (!review) return fail(recoveryRequested ? staleRecovery : planned.error);
         if (!recoveryRequested) return { ...fail('The existing Google project can be retained. Review the local state recovery before previewing billing setup.'),
           projectRecovery: review.offer };
@@ -746,18 +627,12 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         if (observed) saved.observedUnlinkedProject = observed;
         if (linked) saved.observedLinkedProject = linked;
       }
-      if (slot && (!verifiedTransfer || planned.unmanagedDeletes.length)) return fail('The native plan did not match the empty transfer resources reviewed.');
-      if (isolation && (!verifiedIsolation || planned.unmanagedDeletes.length)) return fail('The native plan must contain only the two reviewed application grant conditions or their verified no-ops.');
       if (backupAccess) {
         const changing = planned.actions.filter(action => action.type !== 'noop');
         if (!verifiedBackupAccess || planned.unmanagedDeletes.length || changing.length !== 1 || changing[0]!.type !== 'replace' ||
             digest(engineSegmentOf(changing[0]!)?.addresses) !== digest([backupAccessAddress(backupAccess.scope.runtimeEmail)])) {
           return fail('The Google project plan must change only the reviewed condition on the original application storage grant.');
         }
-      }
-      if (bucketJob && bucketReview && (!verifiedBucketJob || planned.unmanagedDeletes.length ||
-          !matchesBucketCopyActions(planned.actions, bucketJob, bucketReview.evidence))) {
-        return fail('The plan must contain only the reviewed copy job and its two bucket permissions, or their verified no-ops.');
       }
       // Add-ons bundled into this setup are reviewed and approved with it, so their resources are expected too.
       const allowed = new Set([params.contribution, ...(params.extraContributions ?? [])].flatMap(item =>
@@ -766,11 +641,6 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const replace = new Set(params.allowReplaceAddresses ?? []);
       const imports = new Set(params.allowImportAddresses ?? []);
       const observedPresent = new Set(params.existingResourceAddresses ?? []);
-      if (isolation) {
-        const expected = isolationGrants(isolation.scope).filter(grant => isolation.grants[grant.role] === 'broad').map(grant => grant.address).sort();
-        const actual = planned.actions.filter(action => action.type !== 'noop').flatMap(action => engineSegmentOf(action)?.addresses ?? []).sort();
-        if (digest(actual) !== digest(expected)) return fail('The displayed actions do not exactly cover the reviewed application permission changes.');
-      }
       if (planned.blockers.length) return fail(planned.blockers.join(' '));
       for (const action of planned.actions) {
         if (action.type === 'noop') continue;
@@ -781,12 +651,11 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         };
         const protectedGrant = addresses.find(address => protectedAddresses.has(address));
         if (protectedGrant !== undefined) {
-          const reviewed = backupAccess ? protectedGrant === backupAccessAddress(backupAccess.scope.runtimeEmail)
-            : isolation && isolationGrants(isolation.scope).some(grant => grant.address === protectedGrant && isolation.grants[grant.role] === 'broad');
+          const reviewed = backupAccess && protectedGrant === backupAccessAddress(backupAccess.scope.runtimeEmail);
           if (!reviewed || action.type !== 'replace' || addresses.length !== 1) return outside(protectedGrant, 'this protected grant needs its own access review');
           continue;
         }
-        if (isolation || backupAccess) return outside(addresses[0], 'this review covers only the selected access grants');
+        if (backupAccess) return outside(addresses[0], 'this review covers only the selected access grants');
         const unrelated = addresses.find(address => !allowed.has(address));
         if (unrelated !== undefined) return outside(unrelated, 'the resource belongs to a different setup');
         for (const address of addresses) {
@@ -852,7 +721,6 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       // Keep approved intent after a partial apply so retry cannot orphan completed resources.
       writeJson(manifestFile, saved.manifest);
       const applied = await engine.apply({ backend, auth: params.auth, state, planId: saved.planId,
-        ...(bucketJob && { recordPriorStateDigest: true }),
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
         ...((archiveGuards.length || transfer) && { verifySavedPlan: (raw: unknown) => verifyTransfer(raw)
           && (!backupAccess || verifyBackupAccessPlan(raw, backupAccess, originalAddresses))
@@ -866,44 +734,6 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (backupAccess && (!await params.observeBackupAccessAfterApply!() || !await inspectBackupAccess('after'))) {
       return fail('The Google project did not confirm the original app account is excluded from the archive. Run the daily backup plan again.');
     }
-    if (isolation) {
-      const unverified = 'The two narrowed application grants and original transfer resources could not be verified after apply. Keep the transfer secret empty and preview again.';
-      try {
-        const after = await params.observeIsolationAfterApply!();
-        assertIsolationReview(saved.manifest.contributions, params.contribution, params.gcpProjectId, after);
-        if (digest(after.scope) !== digest(isolation.scope) || after.evidenceDigest !== isolation.evidenceDigest ||
-            !isolationGrants(isolation.scope).every(grant => after.grants[grant.role] === 'restricted') ||
-            !await inspectIsolation(after)) return fail(unverified);
-      } catch { return fail(unverified); }
-    }
-    if (slot && review) {
-      // A new provider object can reuse exactly the name and labels just created.
-      // Read back the live identity and compare it to the stored result of this apply.
-      const unverified = 'The empty migration slot could not be matched to its private engine state after apply. Preview its current setup again.';
-      try {
-        const after = await params.observeTransferAfterApply!();
-        const { account, secret } = after;
-        if (after.projectNumber !== review.evidence.projectNumber || after.directAccessor !== true
-          || !account || !/^[1-9][0-9]*$/.test(account.uniqueId) || account.description !== slot.description
-          || account.email !== slot.accountEmail || account.name !== 'projects/' + params.gcpProjectId + '/serviceAccounts/' + slot.accountEmail
-          || !secret?.createTime || secret.name !== 'projects/' + after.projectNumber + '/secrets/' + slot.secretId
-          || !Object.entries(slot.labels).every(([key, value]) => secret.labels[key] === value)
-          || review.evidence.account && review.evidence.account.uniqueId !== account.uniqueId
-          || review.evidence.secret && review.evidence.secret.createTime !== secret.createTime) return fail(unverified);
-        const observed = await engine.inspectState!({ backend, configuration, auth: params.auth, state,
-          project: raw => matchesTransferState(raw, slot, after) });
-        if (!observed.ok || !observed.present || observed.value !== true) return fail(unverified);
-      } catch { return fail(unverified); }
-    }
-    if (bucketJob && bucketReview) {
-      const before = bucketReview.evidence;
-      const after = await params.observeBucketJobAfterApply!();
-      if (!after.jobUid || !after.creator || !after.viewer || (before.jobUid && before.jobUid !== after.jobUid) ||
-          before.projectNumber !== after.projectNumber || before.copyUniqueId !== after.copyUniqueId ||
-          before.bucketTimeCreated !== after.bucketTimeCreated || !await inspectBucketJob(after)) {
-        return fail('Google could not verify the reviewed job, its bucket permissions and their original identities. Preview the setup again.');
-      }
-    }
     if (observeRecaptcha && !await observeRecaptcha()) {
       return fail('Google has not confirmed the reCAPTCHA API is enabled. Check this same review again.');
     }
@@ -912,14 +742,13 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       catch { return false; }
     };
     // Keep approved plans that can verify a retry from live state.
-    if (!bucketJob && !observeRecaptcha) fs.unlinkSync(previewFile);
+    if (!observeRecaptcha) fs.unlinkSync(previewFile);
     if (saved.requiresPlanId && hardenPrivateFile(marker)) fs.unlinkSync(marker);
     if (!params.reviewAfterVerification) recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'applied');
     if (ciRelease && reviewedAllCiResources([params.contribution.configuration, ...(params.extraContributions ?? []).map(item => item.configuration)], saved.planned.actions)) {
       writeJson(manifestFile, verifiedCiManifest(saved.manifest, params.contribution));
     }
     executing = undefined;
-    if (bucketJob) fs.unlinkSync(previewFile);
     return { success: true, mode, planId: saved.planId, actions: saved.planned.actions, ...report,
       ...(params.reviewAfterVerification && { finishReview }) };
   } catch (error) {

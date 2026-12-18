@@ -147,96 +147,13 @@ recoverable for that period.
 While a job runs, the app in that Google Cloud project could read the temporary
 secret, because the app's identity can read every secret of its project. This
 was accepted on 2026-11-26: one owner holds both sides of a migration. The
-approval for the copy says so. The separate copy account and restricted
-container described below are not used by this copy.
+approval for the copy says so.
 
 Still missing: a fresh comparison (`verifyOnly`) of a private Railway database
 is refused, so the proof of a Railway database copy is the check made by the
 copy itself. A historical receipt only describes the
 earlier copy. The application pause and forwarding flow below is a separate
 capability. See [the GCP rehearsal](https://github.com/davejohnson/hypervibe/issues/254).
-
-To prepare a job for one file bucket, use `hv_connections` with action
-`prepare`, provider `cloudrun`, `migrationAccess="prepare-bucket-copy"`,
-`migrationStorage` set to the declared storage name, the Railway
-`migrationSourceEnvironment` and the destination `environment`. The saved review
-shows the unscheduled job and the grants allowing its dedicated account to
-read and add objects in that Google Cloud bucket. Approve the review in the
-browser and resume the same request with its `gcpSetupPlanId`. Setup leaves
-the job idle. If setup stops during its final check, resume the same approved
-plan ID. Hypervibe can verify the existing job and both permissions against
-the saved plan without repeating the cloud changes. The review keeps the
-original attempt and shows when verification succeeded. `hv_migrate` does not use
-this prepared job: it copies files with a temporary job of its own, as described
-above. Whether to finish or remove this separate route is undecided
-([#747](https://github.com/davejohnson/hypervibe/issues/747)).
-
-For a prepared Railway source and Cloud Run destination, preview the copy
-account and its empty global Secret Manager container with
-`hv_connections` action `prepare`, provider `cloudrun`,
-`migrationAccess="empty-transfer-slot"`, the project, the Railway
-`migrationSourceEnvironment` and the destination `environment`. Review the
-saved HTML plan. To create the listed resources, repeat that request with
-`confirm=true` and the exact `gcpSetupPlanId`. The third action gives the
-copy account Secret Accessor on that container. Hypervibe retains these
-resources in the target's managed project setup.
-
-Once the empty secret and copy account exist, preview the next change with the
-same project, source and target and `migrationAccess="restrict-app-access"`.
-Review its saved HTML and supply its own `gcpSetupPlanId` to approve it.
-The plan narrows two project-level grants held by the app's runtime account.
-It excludes the transfer secret and its versions from the secret reader grant.
-It excludes objects under `migrations/<destination>/` in the build-source
-bucket from the storage grant. Object names can still appear in bucket lists.
-
-Hypervibe creates each conditional grant before removing its broad predecessor.
-If one grant was fully replaced and the other is still broad, preview the
-restrictions again and review the remaining change. An interruption within
-one replacement needs separate recovery. If Google still lists both grants
-for the same role, or OpenTofu still tracks the previous grant, the app may
-retain broad access. Keep the transfer secret empty and pause the copy.
-Request recovery of that grant through Hypervibe’s managed Google Cloud setup,
-then preview the restrictions again.
-
-Hypervibe checks the direct bindings and the identities of the
-account, secret and bucket. A successful change to these two grants is only
-one part of verifying access. Other grants, inherited permissions and anyone
-holding a signed download URL can affect who can read an export. [Google IAM resource attributes](https://docs.cloud.google.com/iam/docs/conditions-resource-attributes) · [Cloud Storage signed URLs](https://docs.cloud.google.com/storage/docs/access-control/signed-urls)
-
-To test those permissions, preview `migrationAccess="verify-copy-access"` with
-the same project, Railway source and Cloud Run destination. Review its saved
-HTML, then approve a single check with its exact `gcpSetupPlanId`. To reopen
-the report later, use `hv_runs` action `report` with the saved `runId`, the
-Hypervibe project and the Google Cloud `gcpProjectId`.
-
-The check places random test data in one new version of the transfer secret
-and one file under the destination's export prefix. One temporary Cloud Run
-job reads that version as the copy account and downloads the exact file
-generation through the short-lived link stored there. A second job uses the
-app account to read the same version and file directly. Both app reads must
-return permission denied. Google may charge for compute, requests and storage.
-
-Hypervibe checks cleanup of the jobs, the test version and the exact file
-generation. Google keeps metadata for the destroyed secret version. The
-preview shows any bucket soft-delete period, during which the deleted test
-file is recoverable. A failed or unfinished check leaves access unverified.
-A passing check records the two accounts' access at that time. `hv_migrate`'s
-copy does not use this restricted route.
-
-To retest only the app account's direct access to an export file, preview
-`migrationAccess="verify-export-file-access"` for the same project, source
-and destination. Review the new HTML and confirm its exact `gcpSetupPlanId`.
-Hypervibe writes disposable test data under the destination's export prefix
-and reads it back to verify the contents. One temporary Cloud Run job then
-tries to download that exact file generation as the app account. A successful
-download shows the file is readable. If Google returns a non-JSON 403 for
-the download, the job requests metadata for the same generation to check
-why Google refused it. The check returns the HTTP statuses it observed.
-Only a confirmed permission denial and verified cleanup establish
-that the file check passed. Other errors leave the result unverified.
-Hypervibe removes the job and test file.
-Google may charge for the job, requests and storage, including any soft-delete
-period shown in the preview. This result covers only the direct file read.
 
 For a production rehearsal, include files with known contents and eligible
 queued work. Check every referenced object, run one worker against the target,

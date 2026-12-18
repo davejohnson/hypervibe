@@ -18,8 +18,6 @@ import * as signIn from '../../../../domain/services/cloud-prepare.execute.js';
 import { createCommandContext } from '../../../../application/context.js';
 import { buildGcpPreparationConfiguration, defaultGcpPreparationInput, executeGcpProjectSetup, gcpSetupBackend, type GcpProjectSetupDependencies } from '../tofu/gcp-setup.backend.js';
 import { CLOUD_RUN_RUNTIME_STORAGE_ROLES, GCS_PREPARE_ADDONS } from '../../../../domain/services/cloud-prepare.js';
-import { isolationGrants, transferIsolationContribution } from '../tofu/transfer-isolation.js';
-import { transferSlot } from '../tofu/transfer-slot.js';
 import { backupAccessAddress, backupAccessContribution, restrictedBackupCondition, type BackupGrantCondition, unpackBackupCondition, verifyBackupAccessPlan } from '../tofu/backup-archive-access.js';
 import * as projectSetup from '../../../../domain/services/gcp-project-setup.service.js';
 import { createCommandRegistry } from '../../../../application/commands.js';
@@ -227,7 +225,7 @@ describe('Google Cloud daily bucket backups', () => {
     expect(verify([drift(repo,oldRepo,{ ...oldRepo, create_time:newTime })])).toBe(false);
     expect(verify([drift('google_artifact_registry_repository.other',oldRepo,{ ...oldRepo, update_time:newTime })])).toBe(false);
   });
-  it('preserves the original migration and app bucket access through an approved project-shared prerequisite and then offers the daily job in the public workflow', async () => {
+  it('preserves the original app bucket access through an approved project-shared prerequisite and then offers the daily job in the public workflow', async () => {
     const dir = mkdtempSync(path.join(tmpdir(), 'hv-backup-access-review-'));
     vi.stubEnv('HYPERVIBE_DATA_DIR', dir); vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '1'); SqliteAdapter.resetInstance();
     try {
@@ -239,33 +237,29 @@ describe('Google Cloud daily bucket backups', () => {
       const store = new SpecStore();
       store.replace(project, { version: 1, project: project.name, environments: { staging: { hosting: { provider: 'cloudrun' }, storage: {
         files: { provider: 'gcs', type: 'bucket', region: source.region, injectInto: [], automatedBackups: true } } } } });
-      const target = { projectId: source.projectId, targetRegion: source.region, sourceEnvironmentId: 'railway', sourceRailwayProjectId: 'railway-project', sourceRailwayEnvironmentId: 'railway-env', targetEnvironmentId: source.environmentId };
-      const slot = transferSlot(target);
-      const migration = { target, targetEnvironmentName: 'production', projectNumber: source.projectNumber, runtimeEmail: source.runtimeEmail,
-        runtimeUniqueId: '12399', bucket: source.projectId + '-hv-build-source', bucketTimeCreated: source.timeCreated, copyUniqueId: '37872', secretCreateTime: source.timeCreated };
-      const marker = transferIsolationContribution(migration);
+      const runtimeUniqueId = '12399';
       const defaults = defaultGcpPreparationInput(source.projectId, source.deployEmail, source.runtimeEmail);
       const original = buildGcpPreparationConfiguration({ ...defaults, runtimeGrantRoles: [...defaults.runtimeGrantRoles, ...CLOUD_RUN_RUNTIME_STORAGE_ROLES] });
       const paths = engineStatePaths({ provider: 'gcp', projectId: project.id, environmentId: source.projectId, partition: 'project-shared' }, dir);
       ensureEngineStateDirectories(paths);
-      writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { 'prepare-gcs-lifecycle': original,
-        [slot.id]: slot.configuration, [marker.id]: marker.configuration } }), { mode: 0o600 });
-      const migrationGrant = isolationGrants(migration).find(g => g.role === 'roles/storage.objectUser')!;
-      let current: BackupGrantCondition = migrationGrant.condition;
-      const promised = restrictedBackupCondition(current, [p.archiveName]);
+      writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: { 'prepare-gcs-lifecycle': original } }), { mode: 0o600 });
+      let current: BackupGrantCondition | undefined = undefined;
+      const promised = restrictedBackupCondition(undefined, [p.archiveName]);
       const f = fixture(false);
       const policy = () => f.replies.set(projectPolicyUrl, { etag: 'project-policy', version: 3,
-        bindings: [{ role: 'roles/storage.objectUser', members: ['serviceAccount:' + source.runtimeEmail], condition: current }] });
+        bindings: [{ role: 'roles/storage.objectUser', members: ['serviceAccount:' + source.runtimeEmail], ...(current ? { condition: current } : {}) }] });
       policy();
-      f.replies.set(iamUrl(source.runtimeEmail), { name: iamPath(source.runtimeEmail), projectId: source.projectId, email: source.runtimeEmail, uniqueId: migration.runtimeUniqueId });
+      f.replies.set(iamUrl(source.runtimeEmail), { name: iamPath(source.runtimeEmail), projectId: source.projectId, email: source.runtimeEmail, uniqueId: runtimeUniqueId });
       vi.stubGlobal('fetch', f.request);
       vi.spyOn(signIn, 'getDefaultAdminAccessToken').mockResolvedValue('manager');
       vi.spyOn(engineAccess, 'engineGcpAdapter').mockResolvedValue({ engineConnection, engineAccessToken: async () => 'manager' } as never);
-      const grantValues = (c: BackupGrantCondition) => ({ project: source.projectId, member: 'serviceAccount:' + source.runtimeEmail, role: 'roles/storage.objectUser', condition: [c] });
+      const grantValues = (c?: BackupGrantCondition) => ({ project: source.projectId, member: 'serviceAccount:' + source.runtimeEmail, role: 'roles/storage.objectUser', condition: c ? [c] : [] });
       const addr = backupAccessAddress(source.runtimeEmail);
-      const providerFixture = JSON.parse(readFileSync(new URL('../../../../../test/provider-contracts/gcp/project-setup/transfer-isolation.plan.json', import.meta.url), 'utf8'));
-      const sample = providerFixture.resource_changes.find((r: any) => r.change?.before?.role === 'roles/storage.objectUser');
-      const changing = { ...sample, address: addr, change: { ...sample.change, before: grantValues(migrationGrant.condition), after: grantValues(promised), replace_paths: [['condition',0,'expression']] } };
+      const changing = {
+        address: addr, type: 'google_project_iam_member', mode: 'managed', provider_name: 'registry.opentofu.org/hashicorp/google',
+        action_reason: 'replace_because_cannot_update',
+        change: { actions: ['create', 'delete'], before: grantValues(undefined), after: grantValues(promised), replace_paths: [['condition']] },
+      };
       const native = { resource_changes: [changing] };
       const translate = (input: Parameters<OpenTofuEngine['plan']>[0], raw: unknown) => {
         const segment = { id: 'opentofu:' + input.planId, engine: 'opentofu' as const, planDigest: 'a'.repeat(64), configurationDigest: configurationDigest(input.configuration), engineVersion: '1.13.9', providerVersions: {} };
@@ -275,7 +269,7 @@ describe('Google Cloud daily bucket backups', () => {
       const nativeApply = vi.fn(async (input: Parameters<OpenTofuEngine['apply']>[0]) => {
         expect(input.state.partition).toBe('project-shared'); expect(input.approvedAddresses).toEqual([addr]);
         expect(input.verifySavedPlan?.(native)).toBe(true);
-        expect(input.verifySavedPlan?.({ resource_changes: [{ ...changing, change: { ...changing.change, after: grantValues(migrationGrant.condition) } }] })).toBe(false);
+        expect(input.verifySavedPlan?.({ resource_changes: [{ ...changing, change: { ...changing.change, after: grantValues(undefined) } }] })).toBe(false);
         current = promised; policy();
         return { outcomes: { [addr]: 'succeeded' as const }, diagnostics: [] };
       });
@@ -308,8 +302,8 @@ describe('Google Cloud daily bucket backups', () => {
       const loaded = new ConvergeExecutor().loadPlan(id);
       if ('error' in loaded) throw new Error(loaded.error);
       const action = loaded.document.actions[0]!;
-      expect(action.diff).toEqual([{ field: 'storage access condition', from: migrationGrant.condition.expression, to: promised.expression }]);
-      expect(unpackBackupCondition(promised)).toEqual({ base: migrationGrant.condition, archives: [p.archiveName] });
+      expect(action.diff).toEqual([{ field: 'storage access condition', from: 'Unconditional project storage access', to: promised.expression }]);
+      expect(unpackBackupCondition(promised)).toEqual({ archives: [p.archiveName] });
       for (const patch of [{ id: 'bucket-backup:files' }, { requiresConfirm: false }, { type: 'destroy' }, { resource: { ...action.resource, name: source.deployEmail } }, { metadata: { operation: 'other' } }]) {
         expect(planRunDocumentSchema.safeParse({ ...loaded.document, actions: [{ ...action,...patch }] }).success).toBe(false);
       }

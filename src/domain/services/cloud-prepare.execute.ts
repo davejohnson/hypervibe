@@ -7,10 +7,9 @@ import { AuditRepository } from '../../adapters/db/repositories/audit.repository
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
 import { GcpBootstrapClient } from '../../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { configuredGoogleOAuthClient, signInWithGoogle } from '../../adapters/providers/gcp/google-browser-signin.js';
-import { isMigrationAccessCheck, migrationAccessModes, providerRegistry, type MigrationAccess } from '../registry/provider.registry.js';
 import { GoogleAuth } from 'google-auth-library';
 import { defaultGcpPreparationInput, buildGcpPreparationConfiguration, projectIamAddress, verifiedGcpRuntimeStorageRoles, readSecretScopeInput, secretScopePolicyProblems, SECRET_ACCESSOR_ROLE } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
-import { getGcpProjectSetupContribution, getGcpRuntimeIsolation, runGcpProjectSetup } from './gcp-project-setup.service.js';
+import { getGcpProjectSetupContribution, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION } from './gcp-secret-scope.js';
 import type { Project } from '../entities/project.entity.js';
 import { GCP_PROJECT_ID_PATTERN, findPinnedGcpConnection } from './gcp-environment-target.js';
@@ -158,9 +157,6 @@ export async function runCloudPrepare(params: {
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
-  migrationAccess?: MigrationAccess;
-  migrationSourceEnvironment?: string;
-  migrationStorage?: string;
   gcpSetupPlanId?: string;
   requireBrowserApproval?: boolean;
   workerOperator?: GoogleProjectOperator;
@@ -194,7 +190,7 @@ export async function runCloudPrepare(params: {
   if (recaptchaAccess) {
     if (provider !== 'cloudrun' || !params.environmentName || !params.environmentProjectId ||
         deployServiceAccountEmail || runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess ||
-        vertexAiAccess || workerAccess || budgetAccess || frontendAccess || params.migrationAccess) {
+        vertexAiAccess || workerAccess || budgetAccess || frontendAccess) {
       return { success: false, error: 'Review reCAPTCHA access separately for the saved Cloud Run runtime identity.' };
     }
     if (confirm && (!params.requireBrowserApproval || !params.gcpSetupPlanId)) {
@@ -234,49 +230,17 @@ export async function runCloudPrepare(params: {
   }
 
   if (workerAccess === 'check' && (confirm || params.gcpSetupPlanId || params.requireBrowserApproval ||
-      gcsAccess || queueAccess || vertexAiAccess || memorystoreAccess || budgetAccess || params.migrationAccess)) {
+      gcsAccess || queueAccess || vertexAiAccess || memorystoreAccess || budgetAccess)) {
     return { success: false, error: 'Check worker access separately. Omit confirmation, saved plans and other preparation options.' };
   }
 
-  if ((params.migrationAccess === 'prepare-bucket-copy') !== (params.migrationStorage !== undefined) ||
-      (params.migrationStorage !== undefined && !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/.test(params.migrationStorage))) {
-    return { success: false, error: 'Select one declared storage name when preparing a bucket copy job.' };
-  }
-  if (params.migrationAccess) {
-    if (!migrationAccessModes.includes(params.migrationAccess)) {
-      return { success: false, error: 'Select a supported migration access operation.' };
-    }
-    if (!params.environmentName || !params.migrationSourceEnvironment || params.environmentName === params.migrationSourceEnvironment ||
-      ((isMigrationAccessCheck(params.migrationAccess) || params.migrationAccess === 'prepare-bucket-copy') && (runtimeServiceAccountEmail || adminCredentialSource)) ||
-      !resolved.runtimeServiceAccountEmail || gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || budgetAccess || frontendAccess || deployServiceAccountEmail ||
-      adminCredentialsJson || adminAccessToken || adminAuth || (confirm !== !!params.gcpSetupPlanId)) {
-      return { success: false, error: 'Select distinct source and target environments for the transfer slot. Confirm only with the saved migration setup plan ID.' };
-    }
-    const capability = providerRegistry.get(provider)?.migrationAccess;
-    if (!capability) return { success: false, error: 'This provider cannot prepare migration access.' };
-    return capability.prepare({
-      mode: params.migrationAccess,
-      project,
-      sourceEnvironment: params.migrationSourceEnvironment,
-      ...(params.migrationStorage && { storageName: params.migrationStorage }),
-      targetEnvironment: params.environmentName,
-      targetProjectId: resolved.gcpProjectId,
-      region: params.region ?? 'us-central1',
-      runtimeEmail: resolved.runtimeServiceAccountEmail,
-      deployEmail: resolved.deployServiceAccountEmail,
-      token: params.defaultAdminAccessTokenProvider ?? (() => operatorLogin('cloudrun')?.googleToken?.(false) ?? getExistingAdminAccessToken()),
-      planId: params.gcpSetupPlanId,
-      ...(params.requireBrowserApproval && { requireBrowserApproval: true }),
-    });
-  }
-
-  if (frontendAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || budgetAccess || params.migrationAccess)) {
+  if (frontendAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || budgetAccess)) {
     return { success: false, error: 'Review the optional Google HTTPS frontend access separately.' };
   }
-  if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess || params.migrationAccess)) {
+  if (budgetAccess && (gcsAccess || memorystoreAccess || queueAccess || vertexAiAccess || workerAccess)) {
     return { success: false, error: 'Review project billing warning access as a separate setup operation.' };
   }
-  if (vertexAiAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess || params.migrationAccess)) {
+  if (vertexAiAccess && (gcsAccess || memorystoreAccess || queueAccess || workerAccess || budgetAccess || frontendAccess)) {
     return { success: false, error: 'Review Vertex AI access as a separate setup operation.' };
   }
   if (recaptchaAccess && !resolved.runtimeServiceAccountEmail) {
@@ -427,18 +391,14 @@ export async function runCloudPrepare(params: {
   let workerAccessObservation: Awaited<ReturnType<GcpBootstrapClient['getWorkerAccess']>> | undefined;
   let savedReview: Awaited<ReturnType<typeof runGcpProjectSetup>> | undefined;
   try {
-    if (getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.deployServiceAccountEmail)) {
-      return { success: false, error: 'The restricted app runtime cannot receive deployment permissions. Select the deployment service account for this project.' };
-    }
     const token = adminAccessToken
       ?? (adminAuth === 'default' || (!confirm && !adminCredentialsJson)
         ? await (params.defaultAdminAccessTokenProvider ?? getDefaultAdminAccessToken)()
         : await getAccessTokenFromServiceAccount(parseAdminCredentials(adminCredentialsJson)));
     if (recaptchaAccess && resolved.runtimeServiceAccountEmail) {
       const email = resolved.runtimeServiceAccountEmail;
-      const isolation = getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, email);
       const previous = getCloudPreparation(project, profile.provider, params.environmentProjectId);
-      const ids = [expectedOperator?.runtime.id, isolation?.runtimeUniqueId,
+      const ids = [expectedOperator?.runtime.id,
         previous?.runtimeServiceAccountEmail === email ? previous.runtimeServiceAccountUniqueId : undefined];
       if (ids.some(Boolean)) {
         const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
@@ -450,16 +410,13 @@ export async function runCloudPrepare(params: {
     }
     if (!confirm && workerAccess && workerAccess !== 'queue') {
       const client = new GcpBootstrapClient({ accessToken: token, fetch, sleep: ms => new Promise(resolve => setTimeout(resolve, ms)) });
-      const isolation = resolved.runtimeServiceAccountEmail
-        ? getGcpRuntimeIsolation(project.id, resolved.gcpProjectId, resolved.runtimeServiceAccountEmail) : undefined;
       const recorded = getCloudPreparation(project, profile.provider, params.environmentProjectId);
       const previousRuntimeId = recorded?.gcpProjectId === resolved.gcpProjectId &&
         recorded.runtimeServiceAccountEmail === resolved.runtimeServiceAccountEmail ? recorded.runtimeServiceAccountUniqueId : undefined;
       workerAccessObservation = await client.getWorkerAccess(resolved, {
-        projectNumber: isolation?.projectNumber,
         deploymentId: operator?.deployment.id,
         deploymentClientId: resolved.deploymentClientId,
-        runtimeIds: [isolation?.runtimeUniqueId, previousRuntimeId, operator?.runtime.id].filter((id): id is string => !!id),
+        runtimeIds: [previousRuntimeId, operator?.runtime.id].filter((id): id is string => !!id),
       });
       if (workerAccess === 'check') return { success: true, mode: 'inspection', workerAccessObservation };
     }
@@ -1067,8 +1024,6 @@ export async function verifyAndRecordBootstrapPreparation(
 
 /** Read-only confirmation of the exact policy and identities after engine apply. */
 async function verifyPreparedInfrastructure(token: string, plan: CloudPreparePlan, localProjectId: string) {
-  const isolation = plan.runtimeServiceAccountEmail
-    ? getGcpRuntimeIsolation(localProjectId, plan.gcpProjectId, plan.runtimeServiceAccountEmail) : undefined;
   const client = new GcpBootstrapClient({ accessToken: token, fetch,
     sleep: (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)) });
   const enabledApis = [];
@@ -1077,18 +1032,10 @@ async function verifyPreparedInfrastructure(token: string, plan: CloudPreparePla
     enabledApis.push({ service, status: 'enabled' });
   }
   const policy = await getProjectIamPolicy(token, plan.gcpProjectId);
-  const restricted = verifiedGcpRuntimeStorageRoles(policy, localProjectId, plan.gcpProjectId, plan.runtimeServiceAccountEmail, isolation);
+  const restricted = verifiedGcpRuntimeStorageRoles(policy, localProjectId, plan.gcpProjectId, plan.runtimeServiceAccountEmail);
   // Secrets limited to named services narrow the same grant with their own reviewed condition.
   if (verifySecretScopeRestriction(policy, getGcpProjectSetupContribution(localProjectId, plan.gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION), plan.runtimeMember)) {
     restricted.add(SECRET_ACCESSOR_ROLE);
-  }
-  if (isolation) {
-    const account = await client.getServiceAccount(plan.gcpProjectId, isolation.runtimeEmail.split('@')[0]!);
-    const project = await client.getProject(plan.gcpProjectId);
-    if (project?.name !== 'projects/' + isolation.projectNumber || account?.email !== isolation.runtimeEmail
-      || account.uniqueId !== isolation.runtimeUniqueId || account.disabled) {
-      throw new Error('The project or app identity no longer matches the saved migration access restriction.');
-    }
   }
   const verifyRoles = (member: string, roles: string[]) => {
     for (const role of roles) if (!(member === plan.runtimeMember && restricted.has(role))
@@ -1127,7 +1074,6 @@ async function verifyPreparedInfrastructure(token: string, plan: CloudPreparePla
     if (!bucketResponse.ok) throw new Error(`Build source bucket verification failed (HTTP ${bucketResponse.status}).`);
     const bucket = await bucketResponse.json() as { name?: string; projectNumber?: string; timeCreated?: string; iamConfiguration?: { uniformBucketLevelAccess?: { enabled?: boolean }; publicAccessPrevention?: string } };
     if (bucket.name !== bucketName || String(bucket.projectNumber) !== project.name.replace('projects/', '')
-      || (isolation && (bucket.name !== isolation.bucket || bucket.timeCreated !== isolation.bucketTimeCreated))
       || bucket.iamConfiguration?.uniformBucketLevelAccess?.enabled !== true || bucket.iamConfiguration.publicAccessPrevention !== 'enforced') {
       throw new Error('The build source bucket identity or private access configuration did not converge.');
     }

@@ -285,14 +285,11 @@ function credentialRequest(data: Record<string, unknown>): string | undefined {
     }
     return FORM_LINK_INSTRUCTION;
   }
-  const review = isNonEmptyArrayField(data, 'workflowAccess')
-    ? 'Check for existing organization or environment access first. If both repositories are private, share the exact clickable workflowAccess[].recommendedSetupUrl for owner review when present. If the target is private and review is unavailable, ask how the job gets access. Never infer a personal token requirement from a missing secret.'
-    : '';
   if (Array.isArray(data.diagnostics) && data.diagnostics.some(entry =>
     isRecord(entry) && isRecord(entry.connectionSetup) && isCredentialForm(entry.connectionSetup.setupMethod))) {
-    return `${review} Use diagnostics[].connectionSetup for the separate provider credential. ${FORM_LINK_INSTRUCTION}`.trim();
+    return `Use diagnostics[].connectionSetup for the separate provider credential. ${FORM_LINK_INSTRUCTION}`;
   }
-  return review ? `${review} ${CREDENTIAL_HANDOFF}` : undefined;
+  return undefined;
 }
 
 function successAgentInstruction(data: unknown): CommandEnvelope['agentInstruction'] | undefined {
@@ -753,11 +750,10 @@ function formatArray(key: string, values: unknown[]): string[] {
   if (key === 'logs') return formatLogs(values);
   const lines = [`${titleForKey(key)}: ${values.length}`];
   // Text-only clients need the same usable links as structuredContent. Table cells clip URLs.
-  if (key === 'keySetup' || key === 'workflowAccess') {
+  if (key === 'keySetup') {
     for (const entry of values.filter(isRecord)) {
-      const label = key === 'keySetup' ? entry.key : `${entry.workflow} → ${entry.target} (${entry.secretName})`;
-      lines.push(`  - ${label}${entry.recommendedSetupUrl ? `: ${entry.recommendedSetupUrl}` : ''}`);
-      if (key === 'keySetup' && entry.setupDocsUrl) lines.push(`    Provider guide (setupDocsUrl): ${entry.setupDocsUrl}`);
+      lines.push(`  - ${entry.key}${entry.recommendedSetupUrl ? `: ${entry.recommendedSetupUrl}` : ''}`);
+      if (entry.setupDocsUrl) lines.push(`    Provider guide (setupDocsUrl): ${entry.setupDocsUrl}`);
     }
     return lines;
   }

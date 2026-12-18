@@ -53,7 +53,6 @@ its own sign-in and private entry pages. A missing link for a `manual` or
 | --- | --- |
 | Connect a provider | Follow `connectionSetup.setupMethod`. When a key is required, share `recommendedSetupUrl` for the provider form. A separate `url` is where the person enters the key privately. |
 | Add app keys | Each known `keySetup` entry carries both URLs. The private page can also offer existing file values. Unknown issuers get no invented link. |
-| Let a workflow read a second repository | Check for existing access. Share the [owner review](github-infrastructure.md#let-a-workflow-read-a-second-private-repository) from `workflowAccess` when eligible. A missing secret alone never calls for creating a personal token. |
 | Replace the GitHub key for Railway image pulls | A matching log diagnostic includes `connectionSetup` only when the project uses that key. Use its project-labelled form and private connection command. |
 
 ## Agent handoff contract

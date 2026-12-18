@@ -153,7 +153,5 @@
     "src/domain/services/connection-guidance.ts -> signin.aws.amazon.com",
     "src/domain/services/gcp-preparation-adoption.ts -> googleapis.com"
   ],
-  "duplicated-exported-function": [
-    "azureResourceGroupId: src/adapters/providers/azure/azure-environment-scope.ts, src/adapters/providers/azure/tofu/azure-engine.backend.ts"
-  ]
+  "duplicated-exported-function": []
 }

@@ -1,7 +1,6 @@
 import type { ReviewArtifact } from '../adapters/storage/local-review-catalog.js';
 import { lightToneFor, onlyPullRequestFiles, proposedActions, renderPlanActions, renderPlanFacts, renderPlanNotices, renderPlanOverview, renderPlanTarget, repositoryPullRequestReview } from './plan-report-html.js';
 import { describePlanAction } from './plan-action-copy.js';
-import { transferAccessCheckScope, transferFileAccessCheckScope } from '../domain/plan/plan-report.js';
 import { planReportBrowser } from './plan-report-browser.js';
 import { wordmark } from './local-page-theme.js';
 import { escapeHtml, renderLocalPage, type RenderedLocalPage } from './local-page-shell.js';
@@ -206,8 +205,7 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
   const report = item.report;
   const pending = report ? proposedActions(report) : [];
   const sole = pending.length === 1 ? pending[0] : undefined;
-  const accessCheck = report?.scope === transferFileAccessCheckScope || report?.scope === transferAccessCheckScope;
-  const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length && !accessCheck
+  const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length
     ? describePlanAction(sole, lightToneFor(report), report) : undefined;
   const rename = report?.setupPurpose === 'google-project-rename' && single && sole?.type === 'update';
   const repositoryOnly = item.kind === 'plan' && sole?.kind === 'repo' && sole.provider === 'github' && sole.repositoryFiles?.length;
@@ -233,7 +231,7 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
   const notices = report && renderPlanNotices(report);
   // Exact provider identifiers and the saved record stay available beneath the decision.
   const record = report && item.kind === 'plan';
-  const hasMap = accessCheck ? Boolean(report?.actions.length) : pending.length > 0;
+  const hasMap = pending.length > 0;
   const disclosure = report ? `<details class="plan-details"><summary>${hasMap ? 'Resource map and plan details' : 'Plan details'}</summary>${renderPlanActions(report)}${saved}${facts}${record ? details : ''}</details>` : '';
   const eyebrow = canApprove ? 'Plan approval' : kind(item);
   const body = report

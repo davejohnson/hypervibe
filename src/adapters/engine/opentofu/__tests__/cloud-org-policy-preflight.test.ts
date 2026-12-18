@@ -408,4 +408,19 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
     expect(azureRes.findings).toEqual([]);
     expect(azureRes.unchecked).toEqual(['azure-entra-authorization-policy', 'azure-policy-assignments']);
   });
+
+  it('returns clear with zero network calls for a brand-new personal GCP project without an organization', async () => {
+    const fetchMock = vi.fn();
+    const res = await probeGcpOrgPolicies({
+      accessToken: 'tok',
+      projectId: 'brand-new-personal-proj',
+      projectExists: false,
+      region: 'us-central1',
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(res.status).toBe('clear');
+    expect(res.findings).toEqual([]);
+    expect(res.unchecked).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
 });

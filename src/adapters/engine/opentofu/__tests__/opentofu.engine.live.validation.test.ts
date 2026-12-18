@@ -13,8 +13,6 @@ import type { EngineConfiguration } from '../../../../domain/ports/infrastructur
 import { buildCloudRunConfiguration, gcpEngineBackend, secretEngineKey } from '../../../providers/gcp/tofu/gcp-engine.backend.js';
 import { buildArtifactRegistryConfiguration } from '../../../providers/gcp/tofu/gcp-project.backend.js';
 import { gcpBucketBackupProgram } from '../../../providers/gcp/tofu/gcp-bucket-backups.js';
-import { backupAccessAddress, backupAccessContribution, projectStorageDefinition, storageDefinitionCondition, verifyBackupAccessPlan } from '../../../providers/gcp/tofu/backup-archive-access.js';
-import { transferIsolationContribution } from '../../../providers/gcp/tofu/transfer-isolation.js';
 import { reviewGoogleBucketBackupPlan } from '../../../../application/gcp-bucket-backups.js';
 import { OpenTofuEngine } from '../engine.js';
 import { buildAwsBucketBackup } from '../../../providers/aws/tofu/aws-bucket-backup.config.js';
@@ -98,37 +96,6 @@ describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated c
     expect(shown.exitCode, shown.stderr).toBe(0);
     expect(reviewGoogleBucketBackupPlan(JSON.parse(shown.stdout), Object.keys(configuration.resources), {})).toBe(true);
   }, 300_000);
-
-  it('plans the exact daily archive exclusion against synthetic state for a pre-existing migration-isolated Google role', async () => {
-    const projectId = 'demo-project', runtimeEmail = 'runtime@demo-project.iam.gserviceaccount.com';
-    const target = { projectId, targetRegion: 'us-central1', sourceEnvironmentId: 'rail', sourceRailwayProjectId: 'source', sourceRailwayEnvironmentId: 'prod', targetEnvironmentId: 'gcp' };
-    const scope = { projectId, projectNumber: '123456789', runtimeEmail, runtimeUid: '12345', source: 'demo-source', sourceCreated: '2026-01-01T00:00:00Z', archive: 'hv-backup-1234567890abcdef1234-files' };
-    const migration = transferIsolationContribution({ target, targetEnvironmentName: 'production', projectNumber: scope.projectNumber, runtimeEmail,
-      runtimeUniqueId: scope.runtimeUid, bucket: projectId + '-hv-build-source', bucketTimeCreated: scope.sourceCreated, copyUniqueId: '883', secretCreateTime: scope.sourceCreated });
-    const base = { original: buildGcpPreparationConfiguration({ gcpProjectId: projectId, deployServiceAccountEmail: 'deploy@demo-project.iam.gserviceaccount.com',
-      runtimeServiceAccountEmail: runtimeEmail, grantRoles: [], enableApis: [], runtimeGrantRoles: ['roles/storage.objectUser'], runtimeServiceAccountGrantRoles: [] }), [migration.id]: migration.configuration };
-    const guard = backupAccessContribution(scope);
-    const before = storageDefinitionCondition(projectStorageDefinition(composeGcpProjectConfiguration(base), runtimeEmail))!;
-    const contributed = composeGcpProjectConfiguration({ ...base, [guard.id]: guard.configuration });
-    const grant = projectStorageDefinition(contributed, runtimeEmail), after = storageDefinitionCondition(grant)!;
-    const address = backupAccessAddress(runtimeEmail), name = address.split('.')[1]!;
-    const configuration = { files: { 'project-setup.tf.json': { provider: { google: [{ project: projectId }] }, resource: { google_project_iam_member: { [name]: grant } } } }, resources: { [address]: contributed.resources[address]! } };
-    const work = materializeWorkingDirectory({ parent: dataDir, configuration, requirements: gcpEngineBackend.providerRequirements });
-    const env: Record<string,string> = {};
-    for (const key of ['TF_CLI_CONFIG_FILE', 'TF_PLUGIN_CACHE_DIR']) if (process.env[key]) env[key] = process.env[key];
-    const init = await runTofu({ kind: 'init' }, { binary, workingDirectory: work, env, redact: [], timeoutMs: 300000 });
-    expect(init.exitCode, init.stderr).toBe(0);
-    const state = path.join(work, 'prior.tfstate'), plan = path.join(work, 'role.tfplan');
-    fs.writeFileSync(state, JSON.stringify({ version: 4, serial: 1, resources: [{ mode: 'managed', type: 'google_project_iam_member', name,
-      provider: 'provider["registry.opentofu.org/hashicorp/google"]', instances: [{ schema_version: 0, attributes: { project: projectId,
-        member: 'serviceAccount:' + runtimeEmail, role: 'roles/storage.objectUser', condition: [before], etag: 'Bw==',
-        id: projectId + '/roles/storage.objectUser/serviceAccount:' + runtimeEmail + '/' + before.title } }] }] }));
-    const offline = engineProcessEnv({ ...env, GOOGLE_OAUTH_ACCESS_TOKEN: 'synthetic', GCE_METADATA_HOST: '127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1' });
-    await promisify(execFile)(binary, ['plan', '-no-color', '-refresh=false', '-state=' + state, '-out=' + plan], { cwd: work, env: offline, timeout: 300000 });
-    const result = await runTofu({ kind: 'show-plan', planFile: plan }, { binary, workingDirectory: work, env, redact: [], timeoutMs: 300000 });
-    expect(result.exitCode).toBe(0);
-    expect(verifyBackupAccessPlan(JSON.parse(result.stdout), { scope, before, after })).toBe(true);
-  }, 300000);
 
   async function planExistingProject(bootstrap: EngineConfiguration, projectId: string, billing: string) {
     const { google_project } = (bootstrap.files['bootstrap.tf.json'] as { resource: { google_project: unknown } }).resource;

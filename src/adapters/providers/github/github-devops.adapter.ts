@@ -2,7 +2,6 @@ import { GitHubAdapter, GitHubApiError } from './github.adapter.js';
 import { phase } from './github-actions-progress.js';
 import type {
   CiArtifactSummary,
-  CiDefinitionDiagnostics,
   CiDispatchRequest,
   CiJobSummary,
   CiOperationsPort,
@@ -62,9 +61,9 @@ export class GitHubActionsOperationsAdapter implements CiOperationsPort {
     return this.adapter.workflowProgress(owner, repo, runId, attempt);
   }
 
-  async listDefinitions(repository: CodeRepositoryIdentity, diagnostics?: CiDefinitionDiagnostics) {
+  async listDefinitions(repository: CodeRepositoryIdentity) {
     const [owner, repo] = repositoryParts(repository);
-    const workflows = await this.adapter.listWorkflowSummaries(owner, repo, diagnostics);
+    const workflows = await this.adapter.listWorkflowSummaries(owner, repo);
     return workflows.map(workflow => ({ ...workflow, id: String(workflow.id) }));
   }
 

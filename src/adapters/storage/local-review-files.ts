@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { planIdInSavedReport, type PlanReport } from '../../domain/plan/plan-report.js';
-import { parseAccessProbeFileEvidence } from '../providers/gcp/gcp-transfer-probe-workload.js';
 
 export interface ReviewArtifact {
   id: string;
@@ -70,14 +69,6 @@ export function reviewJson(file: string) {
 export function evidenceDetails(data: Record<string, unknown>): string[] {
   const details: string[] = [];
   if (data.operatorReadVerified === true) details.push('Hypervibe read the uploaded file and verified its contents.');
-  const evidence = parseAccessProbeFileEvidence(data.fileEvidence);
-  if (evidence) {
-    const outcomes = { denied:'Google denied the app access to the file.', readable:'The app could read the file.', inconclusive:'The test could not establish whether the app could read the file.' };
-    details.push(outcomes[evidence.outcome]);
-    for (const [label, check] of [['File download', evidence.media], ['File metadata', evidence.metadata]] as const) {
-      if (check) details.push(label+' returned '+(check.status === null ? 'no HTTP status' : 'HTTP '+check.status)+' ('+check.classification+').');
-    }
-  }
   if (typeof data.softDeleteSeconds === 'number' && Number.isSafeInteger(data.softDeleteSeconds) && data.softDeleteSeconds > 0)
     details.push('Google keeps the deleted file recoverable for '+data.softDeleteSeconds / 86400+' days.');
   return details;

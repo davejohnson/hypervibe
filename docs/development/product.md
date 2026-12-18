@@ -144,9 +144,10 @@ these gates before designing or writing code:
    **Client handoff boundary**—and work cleanly across lifecycle stages without
    forcing enterprise ceremony on prototypes or trapping growing apps. Common
    app building blocks that help real apps ship safely (such as managed bot
-   protection like reCAPTCHA or Turnstile) belong when they stay simple and
-   reusable; bespoke single-app workflows (such as disposable staging
-   signup-test mail receivers) do not.
+   protection like reCAPTCHA or Turnstile, or reusable staging email-testing
+   inboxes) belong when they stay simple and reusable; bespoke single-app
+   snowflakes (such as one-off business workflows or custom app-specific tools)
+   do not.
 2. **Boringness and complexity budget:** Every new `hv_plan` scope, user-facing
    flag or paragraph added to [the operating skill](../../skills/hypervibe/SKILL.md)
    or [the architecture skill](../../skills/hypervibe-architecture/SKILL.md)

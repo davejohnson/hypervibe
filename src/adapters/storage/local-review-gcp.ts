@@ -1,17 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import Database from 'better-sqlite3';
-import { makePlanReport, transferAccessCheckScope, transferFileAccessCheckScope, type PlanReport } from '../../domain/plan/plan-report.js';
+import { makePlanReport, type PlanReport } from '../../domain/plan/plan-report.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { matchingReviewEngineFiles } from './local-review-engine.js';
 import { configurationDigest } from '../engine/opentofu/workspace.js';
-import { transferSlot } from '../providers/gcp/tofu/transfer-slot.js';
-import { probeWorkloadDigest } from '../providers/gcp/gcp-transfer-probe-workload.js';
 import { setupReport, setupReportChecksum } from './gcp-setup-report.js';
-import { decodeProbe, probeActions } from './transfer-access-probe.js';
-import { evidenceDetails, files, nativeId, unreadableReview, reviewRecord, reviewJson, subdirectories, type NativeReviewArtifact } from './local-review-files.js';
-import { regularReviewDatabase, reviewDigest, setupDataDigest, type readReviewHistory } from './review-authorization.js';
+import { files, nativeId, unreadableReview, reviewRecord, reviewJson, subdirectories, type NativeReviewArtifact } from './local-review-files.js';
+import { reviewDigest, setupDataDigest, type readReviewHistory } from './review-authorization.js';
 
 type ReviewHistory = ReturnType<typeof readReviewHistory>;
 type Scope = {projectId:string; gcpProjectId:string};
@@ -24,75 +20,6 @@ type SavedSetup = Parameters<typeof setupReport>[1] & {
 function reportArtifact(report: PlanReport, status: string): NativeReviewArtifact {
   return {id:report.planId,planId:report.planId,kind:'plan',title:report.scope,project:report.project,
     createdAt:report.createdAt,status,details:[],aliases:[],report};
-}
-
-function probeReviews(directory: string, {projectId,gcpProjectId}: Scope, wanted?: string): NativeReviewArtifact[] {
-  const file = path.join(directory,'access-probes.sqlite');
-  if (!regularReviewDatabase(file)) return [];
-  const db = new Database(file,{readonly:true,fileMustExist:true});
-  try {
-    let damaged = false;
-    const unavailable: NativeReviewArtifact[] = [];
-    const records = db.prepare('SELECT * FROM probes').all().flatMap(row => {
-      try {
-        const saved = decodeProbe(row,projectId,gcpProjectId);
-        if (!saved || !['ready','running','passed','failed'].includes(saved.run.status)
-          || !Array.isArray(saved.plan.actions) || typeof saved.plan.projectName !== 'string'
-          || typeof saved.plan.createdAt !== 'string' || (saved.run.finishedAt !== undefined && typeof saved.run.finishedAt !== 'string')) throw new Error();
-        return [saved];
-      } catch {
-        // A damaged receipt may hide an active run. Keep this partition read-only.
-        damaged = true;
-        const id = reviewRecord(row).id;
-        if (typeof id === 'string' && nativeId.test(id) && (!wanted || id === wanted)) unavailable.push(unreadableReview(id));
-        return [];
-      }
-    });
-    const activeSlots = new Set(records.filter(({run}) => run.status === 'running').map(({plan}) => transferSlot(plan.scope.target).id));
-    const items: NativeReviewArtifact[] = [];
-    for (const {plan,run} of records.filter(({plan}) => !wanted || plan.planId===wanted)) {
-      try {
-        const report = makePlanReport({planId:plan.planId,scope:plan.fileOnly ? transferFileAccessCheckScope : transferAccessCheckScope,
-          project:plan.projectName,environment:plan.scope.targetEnvironmentName,target:gcpProjectId,cloudTarget:{provider:'gcp',projectId:gcpProjectId},
-          createdAt:plan.createdAt,approval:'whole-plan',actions:plan.actions});
-        const status = {ready:'Review only',running:'Running',passed:'Passed',failed:'Failed'}[run.status];
-        const item = reportArtifact(report,status);
-        item.ownerId = projectId;
-        item.originalDigest = reviewDigest('probe',projectId,gcpProjectId,plan.planId,plan);
-        if (run.status === 'ready') {
-          const verified = plan.workloadDigest === probeWorkloadDigest && isDeepStrictEqual(plan.actions,probeActions(plan));
-          if (!damaged && verified && !activeSlots.has(transferSlot(plan.scope.target).id)) {
-            item.status = 'Awaiting approval';
-            item.approval = {digest:item.originalDigest};
-          }
-        } else if (['running','passed','failed'].includes(run.status)) {
-          item.previouslyApproved = true;
-          item.details.push('Approved for this access check.');
-          if (run.finishedAt) item.details.push('Finished '+run.finishedAt+'.');
-          item.details.push(...evidenceDetails({...run,softDeleteSeconds:plan.softDeleteSeconds}));
-          if (!plan.fileOnly && run.copyPassed) item.details.push('The copy account read the test secret and downloaded the file.');
-          if (!plan.fileOnly && run.status === 'failed' && !run.appPassed) item.details.push('The test did not verify the app’s access restrictions.');
-          if (run.status === 'passed' || run.status === 'failed') item.details.push('The recorded temporary resources were cleaned up.');
-        }
-        items.push(item);
-      } catch {
-        damaged = true;
-        unavailable.push(unreadableReview(plan.planId));
-      }
-    }
-    if (damaged) for (const item of items) {
-      if (item.approval || item.status === 'Review only') {
-        delete item.approval;
-        item.status = 'Review only';
-        item.details.push('An access-check receipt for this project could not be verified.');
-      }
-    }
-    const related: NativeReviewArtifact[] = items.flatMap(item => item.status === 'Passed' || item.status === 'Failed'
-      ? [item, {id:item.id+'-result',kind:'result',title:item.title+' result',planId:item.id,project:item.project,
-        createdAt:records.find(row => row.plan.planId === item.id)?.run.finishedAt,
-        status:item.status,previouslyApproved:true,aliases:[],details:[...item.details]}] : [item]);
-    return [...unavailable,...related];
-  } finally { db.close(); }
 }
 
 function originalPreview(raw: Record<string,unknown> | undefined, intent: string): SavedSetup | undefined {
@@ -145,7 +72,7 @@ function historicalSetupReport(scope: Scope, value: PlanReport): PlanReport {
     planId:value.planId, project:value.project, scope:'Google Cloud project setup', target:scope.gcpProjectId,
     cloudTarget:{provider:'gcp',projectId:scope.gcpProjectId}, approval:'whole-plan',
     createdAt:typeof value.createdAt === 'string' ? value.createdAt : undefined,
-    setupPurpose:value.setupPurpose, bucketCopy:value.bucketCopy, warnings:value.warnings, blocked:value.blocked, bootstrapCapabilityAccess:value.bootstrapCapabilityAccess, ciReleaseAccess:value.ciReleaseAccess, runtimeObservationAccess:value.runtimeObservationAccess,
+    setupPurpose:value.setupPurpose, warnings:value.warnings, blocked:value.blocked, bootstrapCapabilityAccess:value.bootstrapCapabilityAccess, ciReleaseAccess:value.ciReleaseAccess, runtimeObservationAccess:value.runtimeObservationAccess,
     billingAccount:typeof value.billingAccount === 'string' && /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/.test(value.billingAccount) ? value.billingAccount : undefined,
     bootstrapConnection:typeof connection.scope === 'string' && typeof connection.deploymentAccount === 'string'
       ? {scope:connection.scope,deploymentAccount:connection.deploymentAccount} : undefined,
@@ -212,23 +139,10 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
       item.ownerId = scope.projectId;
       item.originalDigest = nativeDigest ?? record?.digest ?? approvedArchiveDigest;
       item.archivedSetup = !saved && !record;
-      if (record?.verification) {
-        const approved = history.approvals.find(row => row.planId === id && row.digest === record.digest);
-        if (report.setupPurpose !== 'railway-bucket-copy' || approved?.displayDigest !== setupDataDigest(report)) {
-          result.push(unreadableReview(id));
-          continue;
-        }
-      }
       if (record) {
         item.previouslyApproved = true;
-        if (record.verification) {
-          item.status = 'Applied';
-          item.details.push('The original setup attempt was recorded as '+record.status+' at '+record.updatedAt+'.',
-            'At '+record.verification.verifiedAt+', Hypervibe verified the idle copy job and both bucket permissions.');
-        } else {
-          item.status = {running:'Running',applied:'Applied',failed:'Failed'}[record.status];
-          item.details.push('Approved for this project setup. Last recorded update '+record.updatedAt+'.');
-        }
+        item.status = {running:'Running',applied:'Applied',failed:'Failed'}[record.status];
+        item.details.push('Approved for this project setup. Last recorded update '+record.updatedAt+'.');
       } else if (saved && original && currentSetup(directory,saved) &&
           !report.blocked.length && (report.bootstrapConnection || report.setupPurpose === 'google-project-rename' || report.actions.some(a => a.type !== 'noop')) && report.actions.every(a => a.verified || a.type === 'noop')) {
         item.status = 'Awaiting approval';
@@ -259,7 +173,7 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
 }
 
 export function gcpReviewPlans(root: string, history: ReviewHistory, wanted?: string): NativeReviewArtifact[] {
-  if (wanted && !/^(probe|setup)-/.test(wanted)) return [];
+  if (wanted && !wanted.startsWith('setup-')) return [];
   const result: NativeReviewArtifact[] = [];
   const engine = path.join(root,'engine');
   for (const gcp of subdirectories(engine,/^(gcp|google-recaptcha)$/)) {
@@ -269,11 +183,7 @@ export function gcpReviewPlans(root: string, history: ReviewHistory, wanted?: st
         const directory = path.join(shared,'plans');
         if (!fs.lstatSync(shared,{throwIfNoEntry:false})?.isDirectory() || !fs.lstatSync(directory,{throwIfNoEntry:false})?.isDirectory()) continue;
         const scope = {projectId:path.basename(project),gcpProjectId:path.basename(target)};
-        if (path.basename(gcp) === 'gcp' && (!wanted || wanted.startsWith('probe-'))) {
-          // A broken journal cannot authorize a check. Other projects and setup reports remain readable.
-          try { result.push(...probeReviews(directory,scope,wanted)); } catch { /* No verifiable probe rows. */ }
-        }
-        if (!wanted || wanted.startsWith('setup-')) result.push(...setupReviews(directory,scope,history,wanted));
+        result.push(...setupReviews(directory,scope,history,wanted));
       }
     }
   }

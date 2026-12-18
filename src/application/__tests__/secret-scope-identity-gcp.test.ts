@@ -24,8 +24,6 @@ import { engineStatePaths, ensureEngineStateDirectories } from '../../adapters/e
 import { engineWorkerStatus, planInfrastructureEngine, buildEngineInput, plannedScopeWorkloads, scopeRecordsAfterApply, scopeRecordsAtPlan } from '../infrastructure-engine.js';
 import * as googleAccess from '../../domain/services/cloud-prepare.execute.js';
 import { verifySecretScopeRestriction } from '../../domain/services/cloud-prepare.execute.js';
-import { transferIsolationContribution } from '../../adapters/providers/gcp/tofu/transfer-isolation.js';
-import { transferSlot } from '../../adapters/providers/gcp/tofu/transfer-slot.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { expectedSecretScopeInput, gcpSecretScopeGate, gcpSecretScopeNotes, prepareGcpSecretScope, RELEASE_WORKLOAD } from '../gcp-secret-scope.js';
 import { delegated, generated, projectId, runtime, scopeConfiguration, scopeSpec } from './secret-scope-gcp.helpers.js';
@@ -627,20 +625,6 @@ describe('planning an environment with a limited secret', async () => {
   it('stops while a per-secret grant to the shared identity is still recorded', async () => {
     verify(setupInput(limited()));
     expect((await gate(limited(), { [SOURCE]: { name: 'projects/1/secrets/x', createTime: 'now' } })).blocked).toContain('per-secret grants for the shared runtime identity');
-  });
-
-  it('stops in a project that carries the migration copy restriction on the same grant', async () => {
-    const scope = { target: { projectId, targetRegion: 'us-west1', sourceEnvironmentId: 'source-env', sourceRailwayProjectId: 'rp', sourceRailwayEnvironmentId: 're', targetEnvironmentId: 'env-123' },
-      targetEnvironmentName: 'staging', projectNumber: '123456789', runtimeEmail: runtime, runtimeUniqueId: '111', bucket: `${projectId}-hv-build-source`,
-      bucketTimeCreated: '2026-01-01T00:00:00.000Z', copyUniqueId: '222', secretCreateTime: '2026-01-01T00:00:00.000Z' };
-    const isolation = transferIsolationContribution(scope);
-    const input = setupInput(limited());
-    recordVerifiedSecretScope(project.id, input);
-    vi.stubGlobal('fetch', google(input).fetchImpl);
-    saveContribution(buildSecretScopeConfiguration(input));
-    expect((await gate(limited())).blocked).toBeUndefined();
-    saveContribution(buildSecretScopeConfiguration(input), { [isolation.id]: isolation.configuration, [transferSlot(scope.target).id]: transferSlot(scope.target).configuration });
-    expect((await gate(limited())).blocked).toContain('migration copy restriction');
   });
 
   it('says in status and in the apply result when a limited secret is still readable by other services', async () => {

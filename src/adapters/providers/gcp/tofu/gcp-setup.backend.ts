@@ -7,14 +7,13 @@ import { BUDGET_PERMISSIONS, CLOUD_RUN_BUILD_IDENTITY_PROJECT_ROLES, CLOUD_RUN_B
   CLOUD_RUN_RUNTIME_SERVICE_ACCOUNT_ACCESS_ROLES, GOOGLE_BUILD_SOURCE_LOCATION, environmentBudgetRole, getCloudPrepareProfile, type GcpBootstrapAddon } from '../../../../domain/services/cloud-prepare.js';
 
 export {
-  composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease, getGcpRuntimeIsolation,
+  composeGcpProjectConfiguration, executeGcpProjectSetup, getGcpProjectSetupContribution, getGcpProjectSetupContributions, getVerifiedGcpCiRelease,
   hasGcpProjectSetup, readBootstrappedProject, type GcpProjectSetupContribution, type GcpProjectSetupDependencies,
   type GcpProjectSetupParams, type GcpProjectSetupResult,
 } from './project-setup-executor.js';
 
 export { withGcpProjectDisplayName } from './project-display-name.js';
 export { verifiedGcpRuntimeStorageRoles } from './verified-runtime-storage-roles.js';
-export { isolationGrants, type TransferIsolationScope } from './transfer-isolation.js';
 export { readSecretScopeInput, secretScopePolicyProblems, SECRET_ACCESSOR_ROLE } from './secret-scope-setup.js';
 
 /** Pinned archive and extracted-package hashes from the signed OpenTofu registry release.

@@ -130,17 +130,17 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
 export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_deploy',
-    'Deploy services to an environment (staging, production, etc.). With push deployments disabled on a supported native GitHub connection, hv_deploy releases the configured branch’s current full commit SHA to the existing services using their saved settings. It verifies the resulting deployment IDs. Change runtime settings separately with hv_plan and hv_apply. Plan-gated direct/manual deploys build and immediately apply a plan; managed-CI environments must dispatch only through hv_ci_trigger after selecting the reviewed definition with hv_ci_status, never through gh or a direct CI/provider API. To apply saved settings on a managed-CI environment without releasing new commits, pass redeployCurrent=true: it redeploys the exact verified image already running. The planId and applyRunId are returned for the audit trail. Hypervibe-owned application secrets are generated and installed automatically. Externally owned secret slots accept values only through secretRefs={KEY:"env:NAME"|"dotenv:/absolute/path/.env#KEY"|"file:/absolute/path"|"<manager>://..."}; values are resolved locally and encrypted into the plan. Ordinary envVars and env files cannot override managed keys. By default, .env.<env> then repo .env are considered as deploy input in envFile.mode="runtime". Requires a spec (hv_spec). Protected environments require confirm=true.',
+    'Deploy services to an environment (requires a spec; protected environments require confirm=true). Direct/manual deploys build and apply a plan; native branch deploys with push-deploy paused release the branch tip SHA with saved settings; managed-CI environments must dispatch through hv_ci_trigger (or pass redeployCurrent=true here to redeploy the running image with updated settings). Hypervibe-owned secrets are generated automatically; external secrets accept chat-safe secretRefs only.',
     {
       project: projectField,
       env: envField,
-      services: z.array(z.string()).optional().describe('Specific services to deploy (default: all)'),
-      envVars: z.record(z.string(), z.string()).optional().describe('Additional one-off environment variables; values are encrypted in the stored plan and win over .env and spec envVars.'),
-      envFile: z.string().optional().describe('Local .env file to consider as deploy input. Reads .env.<env> with eligible missing keys from the repository .env. Selection follows spec envFile policy; values are encrypted in the stored plan and never returned.'),
-      includeEnvFile: z.boolean().optional().describe('Set false to skip the default repo .env deploy input.'),
-      secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe local/secret-manager references for delegated secret slots, keyed by declared env var name. Never pass raw secret values.'),
-      resumeRunId: z.string().uuid().optional().describe('Resume a single-web-service Google Cloud release from its interrupted apply ID. Requires the original code and a confirmed release command. Never starts a build or migration.'),
-      redeployCurrent: z.boolean().optional().describe('Managed-CI environments only. Redeploy the exact verified image already running, with no new commits, so saved settings take effect. Uses the same verified restore as hv_rollback; returns pending until hv_ci_status confirms.'),
+      services: z.array(z.string()).optional().describe('Specific services to deploy (default: all).'),
+      envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides encrypted in the stored plan (win over .env and spec).'),
+      envFile: z.string().optional().describe('Local .env file to load as encrypted deploy input (follows spec envFile policy).'),
+      includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input.'),
+      secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe references for delegated secret slots (never raw secret values).'),
+      resumeRunId: z.string().uuid().optional().describe('Resume an interrupted single-web-service Google Cloud release from its apply ID (skips build and migration).'),
+      redeployCurrent: z.boolean().optional().describe('Managed CI only: redeploy the running image unchanged so saved settings take effect.'),
       confirm: confirmField,
     },
     wrapCommandHandler(async ({ project: projectRef, env, services, envVars, envFile, includeEnvFile, secretRefs, redeployCurrent, resumeRunId, confirm }) => {
@@ -383,7 +383,7 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
 
   commands.register(
     'hv_rollback',
-    'Restore the complete application release by full Git SHA with toSha on Google Cloud, AWS or Azure. Includes data-backed apps and skips release commands. Use action="preview" to inspect its images and source run. Enrolled manual stateless AWS web services also accept toRunId and check the original workload configuration and readiness. Legacy managed CI dispatches its rollback workflow and returns pending; its preview requires exact sourceWorkflowRunId and sourceArtifactId. Protected environments require confirm=true.',
+    'Restore a previous release by full Git SHA (toSha) on Google Cloud, AWS, Azure, or managed CI (skips release commands; protected environments require confirm=true). Use action="preview" to inspect images and source evidence first. Enrolled manual stateless AWS web services also accept toRunId.',
     {
       project: projectField,
       env: envField,
