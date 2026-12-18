@@ -213,7 +213,8 @@ async function main() {
 
   try {
     run('npm', ['version', nextVersion, '--no-git-tag-version']);
-    run('npm', ['run', 'release:check']);
+    // The release workflow runs the full test suite before it publishes anything.
+    run('npm', ['run', 'release:precheck']);
 
     const changedFiles = workingTreeStatus()
       .split('\n')

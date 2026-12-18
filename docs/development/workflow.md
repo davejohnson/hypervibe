@@ -33,7 +33,7 @@ Do not run Hypervibe's full release gate, bump a version, or publish a release f
 
 ## DG-117
 
-A successful dependency install does not establish a clean security audit. Keep `npm audit --audit-level=high` in the shared release gate, verify compatible lockfile repairs through a fresh `npm ci`, and never bypass findings with `--force` or unreviewed major upgrades. Advisory data changes independently of source; earlier passing checks are not current release evidence.
+A successful dependency install does not establish a clean security audit. Keep `npm audit --audit-level=high` in the shared release gate, verify compatible lockfile repairs through a fresh `npm ci`, and never bypass findings with `--force` or unreviewed major upgrades. Advisory data changes independently of source; earlier passing checks are not current release evidence. `npm run release` runs the audit, typecheck, build and package check on the releasing machine. The release workflow then runs the whole gate, including the full test suite, and publishes nothing unless it passes.
 
 ## DG-118
 
