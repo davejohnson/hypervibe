@@ -51,6 +51,19 @@ describe('public release configuration', () => {
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 
+  it('leaves the full test suite to the release workflow, which must pass before anything is published', () => {
+    const metadata = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
+    const script = readFileSync(new URL('../../scripts/release.mjs', import.meta.url), 'utf8');
+    expect(metadata.scripts['release:precheck']).toBe('npm audit --audit-level=high && npm run typecheck && npm run build && npm run prepublish-check');
+    expect(script).toContain("run('npm', ['run', 'release:precheck']);");
+    expect(script).not.toContain("'release:check'");
+    const jobs = releaseJobs();
+    expect(jobs['validate-package'].steps).toContainEqual(expect.objectContaining({ run: 'npm run release:check' }));
+    expect(metadata.scripts['release:check']).toContain('npm test');
+    expect(jobs['publish-package'].needs).toContain('validate-package');
+    expect(jobs['publish-package'].if).toContain("needs['validate-package'].result == 'success'");
+  });
+
   it.each([0, 29])('requires the high-severity dependency audit before release checks; audit exit=%s', (auditExit) => {
     const directory = mkdtempSync(join(tmpdir(), 'hypervibe-release-audit-'));
     try {
