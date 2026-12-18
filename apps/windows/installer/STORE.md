@@ -5,7 +5,7 @@ Use a **free, direct-link-only** listing for a pilot. Anyone with the link can i
 ## One-time setup for the publisher
 
 1. The owner registers at [Microsoft Store Developer](https://storedeveloper.microsoft.com/) with the correct individual or company identity. Complete verification and review the agreements. Stop if a fee appears.
-2. In [Partner Center](https://partner.microsoft.com/dashboard), reserve **Hypervibe** as an **MSIX** app. Use the exact reserved name. Open **Product management → Product identity**. Save these public values as one [repository Actions variable](https://github.com/davejohnson/hypervibe/settings/variables/actions) called `WINDOWS_STORE_IDENTITY`. Replace every label inside angle brackets.
+2. In [Partner Center](https://partner.microsoft.com/dashboard), reserve **Hypervibe** as an **MSIX** app. Use the exact reserved name. Open [Product management → Product identity](https://learn.microsoft.com/en-us/windows/apps/publish/view-app-identity-details). Save these public values as one [repository Actions variable](https://github.com/davejohnson/hypervibe/settings/variables/actions) called `WINDOWS_STORE_IDENTITY`. Replace every label inside angle brackets.
 
 ```json
 {
@@ -23,7 +23,7 @@ Keep the identity stable across updates. No credentials belong in this variable.
 1. Use a full release tag containing this workflow and the Windows ZIP. In [Prepare Microsoft Store package](https://github.com/davejohnson/hypervibe/actions/workflows/windows-store.yml), choose **Run workflow** and select that **tag**. The workflow verifies the ZIP checksum and version, then builds the x64 package. It never submits an app or attaches the upload to a release.
 2. Download and extract the **Partner-Center-upload-only** artifact within seven days. Upload only its **.msix** to Partner Center after approval. This unsigned file is for Store ingestion. Never send it to customers. Microsoft signs accepted packages and delivers updates. Each update requires a new submission with a higher [package version](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/app-package-requirements?pivots=store-installer-msix). For example, 0.1.53 maps to 1.1.53.0 and 1.0.0 to 2.0.0.0. The Store owns the last number.
 3. Check the [Store readiness checklist](https://learn.microsoft.com/en-us/windows/apps/publish/store-readiness-checklist) on a clean Windows x64 test machine. Test a development-signed copy of the exact upload with the Windows App Certification Kit. Exercise [the Windows setup and recovery checks](../README.md#build-from-source). Capture a real [desktop screenshot](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/screenshots-and-images) of setup and one of the rocket menu with a sample project. Use PNG at 1366 × 768 or larger. Keep names, accounts, notifications and private projects out of the images.
-4. Have the publisher review and publish the [draft privacy notice](PRIVACY-DRAFT.md) at a stable public URL, confirm a support contact and complete the age rating and data declarations. Choose **Developer tools**, **Free**, Windows desktop x64 and [Make this product available but not discoverable → Direct link only](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/visibility-options). Choose manual publication. Get approval before submission and before making the listing live.
+4. Have the publisher review and publish the [draft privacy notice](PRIVACY-DRAFT.md) at a stable public URL, confirm a support contact and complete the age rating and data declarations. Choose **Developer tools**, **Free**, Windows desktop x64 and [Make this product available but not discoverable → Direct link only](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/visibility-options). Under [submission options](https://learn.microsoft.com/en-us/windows/apps/publish/publish-your-app/msix/manage-submission-options), choose **Don't publish this submission until I select Publish now**. Get approval before submission and before making the listing live.
 
 ## Draft Store listing
 
@@ -33,7 +33,9 @@ Claude Desktop with a signed-in account and permission to install local extensio
 
 Open Hypervibe and choose Connect. Review the extension in Claude and choose Install. You can try the connection before choosing an app. No terminal, npm, Claude Code or configuration edits are needed.
 
-Choose an existing Hypervibe project from the rocket near the clock to check whether your website responds, see recent deployments and switch environments. Checking a sleeping service can wake it. Ask Claude to plan hosting changes and review the target and cost before approving a deployment.
+Choose an existing Hypervibe project from the rocket near the clock to check whether your website responds, see recent deployments and switch environments. Checking a sleeping service can wake it.
+
+Choose the app folder separately in Claude's extension settings. Changing projects in the rocket menu leaves Claude on its own project. Before approving a deployment, check the app, environment and cost in Claude.
 
 The Store updates the Windows app. To refresh the extension in Claude, open the rocket menu and choose Claude Desktop settings → Connect or update.
 

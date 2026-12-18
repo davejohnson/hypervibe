@@ -72,6 +72,9 @@ try {
     & "$($sdk.FullName)\x64\makeappx.exe" pack /d $app /p "$outputDir\previous.msix" /h SHA256 /o
     if ($LASTEXITCODE -ne 0) { throw 'Could not create the previous-version fixture.' }
     Invoke-TestSigning "$outputDir\previous.msix"
+    # Build outside the packages so the test probe never ships.
+    go -C "$PSScriptRoot\.." test -c -tags storetest -o "$unpacked\probe.exe" .
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot compile the package test probe.' }
     # Use the inbox Appx module on Windows PowerShell.
     powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\deployment-test.ps1" -Directory $outputDir -Version $manifest.Identity.Version
     if ($LASTEXITCODE -ne 0) { throw 'Windows installation test failed.' }
@@ -111,8 +114,7 @@ try {
     $copy = "$outputDir\store-test.msix"
     Copy-Item $store $copy
     Invoke-TestSigning $copy
-    go -C "$PSScriptRoot\.." test -c -tags storetest -o "$contents\probe.exe" .
-    if ($LASTEXITCODE -ne 0) { throw 'Cannot compile the Store test probe.' }
+    Copy-Item "$unpacked\probe.exe" "$contents\probe.exe"
     powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\deployment-test.ps1" -Directory $outputDir -Version $msix.Identity.Version -Store
     if ($LASTEXITCODE -ne 0) { throw 'Store package installation test failed.' }
 } finally {
