@@ -1,4 +1,4 @@
-# Windows SDK packaging shared by the release and the isolated signing test.
+# Windows SDK packaging shared by App Installer, the Store and the signing test.
 $ErrorActionPreference = 'Stop'
 $outputDir = Join-Path $PSScriptRoot '../../../build/windows' -Resolve
 $version = (Get-Content -Raw "$PSScriptRoot/../../../package.json" | ConvertFrom-Json).version
@@ -15,11 +15,11 @@ $artifacts = Join-Path $outputDir 'signed'
 $installer = Join-Path $artifacts 'Hypervibe.appinstaller'
 $package = Join-Path $artifacts "Hypervibe-$version-windows-x64.msix"
 
-function Expand-HypervibePreview([string]$Archive) {
-    New-Item -ItemType Directory -Path "$outputDir\stage", $artifacts | Out-Null
-    tar.exe -xf $Archive -C "$outputDir\stage"
+function Expand-HypervibePreview([string]$Archive, [string]$Stage = "$outputDir\stage") {
+    New-Item -ItemType Directory -Path $Stage | Out-Null
+    tar.exe -xf $Archive -C $Stage
     if ($LASTEXITCODE -ne 0) { throw 'Windows preview extraction failed.' }
-    if ((Get-Content -Raw "$app\server\package.json" | ConvertFrom-Json).version -cne $version) {
+    if ((Get-Content -Raw "$Stage\Hypervibe\server\package.json" | ConvertFrom-Json).version -cne $version) {
         throw 'Preview and installer versions differ.'
     }
 }
@@ -33,6 +33,25 @@ function Assert-HypervibeUpdate([System.Xml.XmlElement]$Previous, [string]$Publi
     }
 }
 
+function New-HypervibePackage([xml]$Manifest, [string]$Root, [string]$Destination) {
+    $Manifest.Save("$Root\AppxManifest.xml")
+
+    Add-Type -AssemblyName System.Drawing
+    New-Item -ItemType Directory -Path "$Root\Assets", (Split-Path $Destination) | Out-Null
+    $icon = [Drawing.Icon]::new("$PSScriptRoot\..\rocket.ico", 64, 64)
+    $image = $icon.ToBitmap()
+    foreach ($size in @{ Store = 50; Tile = 150; Start = 44 }.GetEnumerator()) {
+        $bitmap = [Drawing.Bitmap]::new($image, $size.Value, $size.Value)
+        $bitmap.Save("$Root\Assets\$($size.Key).png", [Drawing.Imaging.ImageFormat]::Png)
+        $bitmap.Dispose()
+    }
+    $image.Dispose()
+    $icon.Dispose()
+
+    & "$($sdk.FullName)\x64\makeappx.exe" pack /d $Root /p $Destination /h SHA256 /o
+    if ($LASTEXITCODE -ne 0) { throw 'MakeAppx failed.' }
+}
+
 function New-HypervibeInstaller([string]$Publisher) {
     if ($Publisher -notmatch '^CN=.' -or $Publisher -match '[\r\n]') { throw 'Expected the full certificate subject.' }
     $manifest = [xml](Get-Content -Raw "$PSScriptRoot\AppxManifest.xml")
@@ -40,22 +59,8 @@ function New-HypervibeInstaller([string]$Publisher) {
     $identity.Publisher = $Publisher
     # Windows requires a non-zero major, including for our 0.x releases.
     $identity.Version = "1.$version"
-    $manifest.Save("$app\AppxManifest.xml")
+    New-HypervibePackage $manifest $app $package
 
-    Add-Type -AssemblyName System.Drawing
-    New-Item -ItemType Directory -Path "$app\Assets" | Out-Null
-    $icon = [Drawing.Icon]::new("$PSScriptRoot\..\rocket.ico", 64, 64)
-    $image = $icon.ToBitmap()
-    foreach ($size in @{ Store = 50; Tile = 150; Start = 44 }.GetEnumerator()) {
-        $bitmap = [Drawing.Bitmap]::new($image, $size.Value, $size.Value)
-        $bitmap.Save("$app\Assets\$($size.Key).png", [Drawing.Imaging.ImageFormat]::Png)
-        $bitmap.Dispose()
-    }
-    $image.Dispose()
-    $icon.Dispose()
-
-    & "$($sdk.FullName)\x64\makeappx.exe" pack /d $app /p $package /h SHA256 /o
-    if ($LASTEXITCODE -ne 0) { throw 'MakeAppx failed.' }
     $feed = [xml](Get-Content -Raw "$PSScriptRoot\Hypervibe.appinstaller")
     $feed.AppInstaller.Version = $identity.Version
     $target = $feed.AppInstaller.MainPackage

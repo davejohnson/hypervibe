@@ -75,6 +75,46 @@ try {
     # Use the inbox Appx module on Windows PowerShell.
     powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\deployment-test.ps1" -Directory $outputDir -Version $manifest.Identity.Version
     if ($LASTEXITCODE -ne 0) { throw 'Windows installation test failed.' }
+
+    $product = @{
+        name = 'Test.HypervibeStore'; publisher = $cert.Subject
+        publisherDisplayName = 'Test & Co'; displayName = 'Hypervibe Store Test'
+    }
+    $archive = "$outputDir\Hypervibe-windows-x64.zip"
+    foreach ($field in $product.Keys) {
+        $bad = $product.Clone()
+        $bad[$field] = ' '
+        $refused = $false
+        try { & "$PSScriptRoot\store.ps1" $archive ($bad | ConvertTo-Json) }
+        catch { $refused = $_.Exception.Message -eq "Check Store identity field $field." }
+        if (!$refused) { throw "Accepted a blank Store $field." }
+    }
+    & "$PSScriptRoot\store.ps1" $archive ($product | ConvertTo-Json)
+    $store = "$outputDir\store\Hypervibe-$version-store-x64.msix"
+    if (@(Get-ChildItem "$outputDir\store").Count -ne 1) { throw 'Unexpected Store artifacts.' }
+    $contents = "$outputDir\store-unpacked"
+    & "$($sdk.FullName)\x64\makeappx.exe" unpack /p $store /d $contents
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot unpack Store upload.' }
+    $msix = ([xml](Get-Content -Raw "$contents\AppxManifest.xml")).Package
+    $expected = [version]$version
+    if ($msix.Identity.Name -cne $product.name -or $msix.Identity.Publisher -cne $product.publisher -or
+        $msix.Identity.Version -cne "$($expected.Major + 1).$($expected.Minor).$($expected.Build).0" -or
+        $msix.Properties.PublisherDisplayName -cne $product.publisherDisplayName -or
+        $msix.Properties.DisplayName -cne $product.displayName -or
+        $msix.Applications.Application.VisualElements.DisplayName -cne $product.displayName -or
+        $msix.Applications.Application.Extensions.Extension.StartupTask.Enabled -cne 'false' -or
+        ($msix.Capabilities.Capability.Name -join ',') -cne 'runFullTrust' -or
+        $null -ne $msix.Properties.FileSystemWriteVirtualization -or (Test-Path "$contents\AppxSignature.p7x")) {
+        throw 'Unexpected Store identity, version, capability, startup or signature.'
+    }
+    # Only the disposable copy is signed. The test probe must never ship.
+    $copy = "$outputDir\store-test.msix"
+    Copy-Item $store $copy
+    Invoke-TestSigning $copy
+    go -C "$PSScriptRoot\.." test -c -tags storetest -o "$contents\probe.exe" .
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot compile the Store test probe.' }
+    powershell.exe -NoProfile -NonInteractive -File "$PSScriptRoot\deployment-test.ps1" -Directory $outputDir -Version $msix.Identity.Version -Store
+    if ($LASTEXITCODE -ne 0) { throw 'Store package installation test failed.' }
 } finally {
     Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$($ca.Thumbprint)" -ErrorAction Continue
     Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($ca.Thumbprint)" -DeleteKey

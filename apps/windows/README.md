@@ -4,12 +4,13 @@ Hypervibe connects Claude Desktop and shows project status from the rocket near 
 
 ## Install on Windows x64
 
-Install [Claude Desktop for Windows](https://claude.com/download) and sign in first. Look for the files below in the [latest release](https://github.com/davejohnson/hypervibe/releases/latest) or use the preview ZIP your teammate sent you. If neither Windows download is listed, wait for a Windows release. Never install a test certificate to run a preview.
+Install [Claude Desktop for Windows](https://claude.com/download) and sign in first. Use the Store link if your teammate sent one, or look for the files below in the [latest release](https://github.com/davejohnson/hypervibe/releases/latest). Choose one installation. Never install a test certificate to run a preview.
 
+- **Microsoft Store, when available.** Quit any running copy. Open the link, check the publisher against the name your teammate sent and choose **Get** or **Install**. Open **Hypervibe** from Start and [connect Claude Desktop](#connect-claude-desktop). The Store handles app updates according to your Store settings.
 - **Signed installer, when available.** Requires Windows 10 build 19041 or later and [Windows App Installer](https://learn.microsoft.com/en-us/windows/msix/app-installer/install-update-app-installer). Download **Hypervibe.appinstaller**. Quit any portable copy first. Open the downloaded file and confirm the publisher matches the release notes. If it differs or is missing, stop. Choose **Install**, then open **Hypervibe** from Start. Your saved tray project carries over. Opening the MSIX directly skips the update subscription.
 - **Portable preview.** Extract the entire ZIP ending in **windows-x64-preview.zip** (or the ZIP you received) to a folder you trust. Open **Hypervibe.exe** inside the Hypervibe folder. The preview is unsigned. If Windows blocks it, check with the sender. To update, quit the rocket, extract the new ZIP to a fresh folder and open the new copy.
 
-With the signed installer, Windows checks at launch and periodically in the background. Quit and reopen Hypervibe to let a pending update finish. Check its version in Windows Settings under Apps. **Both editions need a separate Claude update** from **Claude Desktop settings → Connect or update…** in the rocket menu.
+With the direct App Installer download, Windows checks at launch and periodically in the background. Quit and reopen Hypervibe to let a pending update finish. Check its version in Windows Settings under Apps. **Claude needs a separate update** from **Claude Desktop settings → Connect or update…** in the rocket menu for every edition.
 
 **Start at sign-in is off by default.** Each launch checks the saved project's default environment, which can be production, and can wake a sleeping service. To change this setting for the installed app, click the rocket → **Start with Windows…** and turn **Hypervibe** on or off in Windows Settings. If the rocket is hidden, check the up arrow next to the clock.
 
@@ -26,7 +27,7 @@ If the extension is missing from **Connectors**, enable Hypervibe in Claude's ex
 
 ## Check a project from the rocket menu
 
-With Git available, click **Choose project…** (or **Project** with the current name) and select a trusted checkout containing `.hypervibe/spec.json`. This starts a status check. Claude keeps its own folder choice. Check the app and environment in Claude before approving changes. **Environment** temporarily changes the tray environment. The folder is remembered in `%APPDATA%\Hypervibe\project.txt`. Reopening the app restores the default environment. **Refresh** runs a new check. **Quit Hypervibe** stops the check and exits.
+With Git available, click **Choose project…** (or **Project** with the current name) and select a trusted checkout containing `.hypervibe/spec.json`. This starts a status check. Claude keeps its own folder choice. Check the app and environment in Claude before approving changes. **Environment** temporarily changes the tray environment. Windows remembers the folder in your profile. Reopening the app restores the default environment. **Refresh** runs a new check. **Quit Hypervibe** stops the check and exits.
 
 The tray follows the Mac companion's [environment rules](../../docs/macos-companion-design.md#refresh-and-action-boundaries). With no primary it opens on production, then the first environment by name. A check can wake a sleeping public service. It runs at startup, on selection and on manual refresh. There is no background polling.
 
@@ -35,9 +36,9 @@ The tray follows the Mac companion's [environment rules](../../docs/macos-compan
 - **Signed in as …** names the account this project chose on this computer, with **Sign out of <cloud>** under it. When that account is signed out the menu offers **Sign in to <cloud>…** instead, which opens the cloud's sign-in page in the browser. Being signed out is not a warning: checks keep running with the deployment's own access. A project with no chosen account shows neither row.
 - The deploy line uses recent runs for the selected environment. Recent GitHub activity can add a newer deployment and the latest repository merge. Partial history means a source could not be read.
 
-To remove Hypervibe, quit the tray and use **Windows Settings → Apps → Installed apps → Hypervibe → Uninstall** or delete the portable folder. Remove the extension separately in Claude. Your projects and local Hypervibe settings remain. You can delete the exported installer copy in `%LOCALAPPDATA%\Hypervibe\Claude`.
+To remove Hypervibe, quit the tray and use **Windows Settings → Apps → Installed apps → Hypervibe → Uninstall** or delete the portable folder. Remove the extension separately in Claude. Uninstalling the app leaves your projects, shared Hypervibe account data and cloud resources in place.
 
-Maintainers can follow the [Windows signing and release guide](installer/README.md).
+Maintainers can prepare a [Microsoft Store submission](installer/STORE.md) or a [signed direct download](installer/README.md).
 
 ## Build from source
 

@@ -11,6 +11,7 @@ on:
       - "package-lock.json"
       - ".node-version"
       - ".github/workflows/windows-preview.yml"
+      - ".github/workflows/windows-store.yml"
       - ".github/workflows/release.yml"
   workflow_dispatch:
 
@@ -59,7 +60,7 @@ jobs:
         run: go vet ./...
       - name: Build unsigned Windows ZIP
         run: node apps/windows/build.mjs
-      - name: Package and verify the installer with a disposable test identity
+      - name: Test App Installer and Store packages with disposable identities
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./apps/windows/installer/test.ps1

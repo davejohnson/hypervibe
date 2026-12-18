@@ -1,0 +1,24 @@
+//go:build storetest
+
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+// The outer Windows test reads the exported file without the package identity.
+func TestStoreHandoff(t *testing.T) {
+	installed, err := packaged()
+	if err != nil || !installed {
+		t.Fatalf("missing package identity: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := extensionFolder(filepath.Dir(exe), installed); err != nil {
+		t.Fatal(err)
+	}
+}
