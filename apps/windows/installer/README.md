@@ -1,6 +1,8 @@
 # Windows signing and updates
 
-**No signing subscription is required to build the ZIP or run the Windows preview checks.** Signing a public release requires a verified Microsoft Artifact Signing Public Trust profile. Setting one up can cost money and requires the owner's approval. The test workflow never publishes its temporary identity or test packages.
+**Microsoft Store** handles signing and updates for approved packages. Follow the [Store submission guide](STORE.md) to prepare an upload without a signing subscription. The preview checks use disposable identities and never publish test packages.
+
+**Direct downloads** of the ZIP remain unsigned. The optional GitHub App Installer route below uses a verified Microsoft Artifact Signing Public Trust profile. Setting one up can cost money and requires the owner's approval.
 
 ## Enable public signing
 

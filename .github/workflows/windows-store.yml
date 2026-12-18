@@ -1,0 +1,39 @@
+name: Prepare Microsoft Store package
+
+# Run against a full release tag. Partner Center submission is manual.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Package the released Windows build for Partner Center
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_STORE_IDENTITY: ${{ vars.WINDOWS_STORE_IDENTITY }}
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Select the full release tag under Run workflow.' }
+          $zip = "Hypervibe-$version-windows-x64-preview.zip"
+          gh release download "v$version" --pattern $zip --pattern "$zip.sha256" --dir build/windows
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot download the Windows release and its checksum.' }
+          $archive = "build/windows/$zip"
+          if ((Get-FileHash $archive).Hash -ne (Get-Content -Raw "$archive.sha256").Split(' ')[0]) {
+            throw 'Windows release checksum mismatch.'
+          }
+          ./apps/windows/installer/store.ps1 -Archive $archive -IdentityJson $env:WINDOWS_STORE_IDENTITY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Partner-Center-upload-only-${{ github.ref_name }}
+          path: build/windows/store/*.msix
+          if-no-files-found: error
+          retention-days: 7

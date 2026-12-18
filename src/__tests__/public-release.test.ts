@@ -191,6 +191,18 @@ describe('public release configuration', () => {
     expect(workflow.concurrency).toEqual({ group: 'hypervibe-release', 'cancel-in-progress': false, queue: 'max' });
   });
 
+  it('keeps Store packaging manual, read-only and separate from public release downloads', () => {
+    const workflow = parse(readFileSync(new URL('../../.github/workflows/windows-store.yml', import.meta.url), 'utf8'));
+    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch']);
+    expect(workflow.permissions).toEqual({ contents: 'read' });
+    const job = workflow.jobs.package;
+    expect(job.permissions).toBeUndefined();
+    const uploads = job.steps.filter((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
+    expect(uploads).toHaveLength(1);
+    expect(uploads[0].with.path).toBe('build/windows/store/*.msix');
+    expect(uploads[0].with.name).not.toMatch(/^Hypervibe-/);
+  });
+
   it('preserves existing Windows update subscriptions and rejects incomplete or misdirected signing', () => {
     const directory = mkdtempSync(join(tmpdir(), 'windows-release-'));
     const release = join(directory, 'previous.json');

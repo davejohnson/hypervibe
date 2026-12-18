@@ -2,7 +2,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"unsafe"
 
@@ -36,7 +35,7 @@ func installationSettings() {
 		}
 	})
 	systray.AddMenuItem("About updates…", "").Click(func() {
-		claudeInfo("Hypervibe updates", "Windows checks for new versions automatically when you install using Hypervibe.appinstaller. Quit and reopen Hypervibe to finish a pending update.\n\nClaude keeps its own copy. To update it, choose Claude Desktop settings → Connect or update… from the rocket menu.")
+		claudeInfo("Hypervibe updates", "Installed from Microsoft Store? Check for updates in the Store. Automatic updates follow your Store settings.\n\nInstalled with Hypervibe.appinstaller? Windows checks automatically. Quit and reopen Hypervibe to finish a pending update.\n\nClaude keeps its own copy. To update it, choose Claude Desktop settings → Connect or update… from the rocket menu.")
 	})
 }
 
@@ -46,11 +45,13 @@ func extensionFolder(root string, installed bool) (string, error) {
 	if !installed {
 		return root, nil
 	}
-	base, err := os.UserCacheDir()
+	// Give Claude the physical path. A virtualized AppData path can name a
+	// different file when opened by a process outside the package.
+	base, err := windows.KnownFolderPath(windows.FOLDERID_LocalAppData, windows.KF_FLAG_FORCE_APP_DATA_REDIRECTION|windows.KF_FLAG_CREATE)
 	if err != nil {
 		return "", fmt.Errorf("find Windows app data: %w", err)
 	}
-	dest := filepath.Join(base, "Hypervibe", "Claude")
+	dest := filepath.Join(base, "Claude")
 	if err := exportExtension(root, dest); err != nil {
 		return "", err
 	}
