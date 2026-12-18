@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { ensureEngineBinary, enginePluginCacheDir } from '../../../engine/opentofu/install.js';
+import { redactEngineOutput } from '../../../engine/opentofu/runner.js';
 import { OpenTofuEngine, type EnginePlanResult, type EngineStepFailure } from '../../../engine/opentofu/engine.js';
 import { configurationDigest, engineStatePaths, ensureEngineStateDirectories, fileDigest, type EngineStatePaths } from '../../../engine/opentofu/workspace.js';
 import { getSecretStore } from '../../../secrets/secret-store.js';
@@ -345,6 +346,28 @@ export function composeGcpProjectConfiguration(contributions: Record<string, Eng
   }
   composeBackupArchiveAccess(merged, backupAccessScopes(contributions));
   return merged;
+}
+
+function describeSetupChange(action: PlanAction, address: string | undefined, configuration: EngineConfiguration): string {
+  const segment = engineSegmentOf(action);
+  // A grouped action has one dominant operation, even when its members change in different ways.
+  const operation = (address && segment?.operations?.[address])
+    || (segment && segment.addresses.length > 1 ? 'change' : action.metadata?.engineAdopt === true ? 'import' : action.type);
+  if (!address || !/^[a-z][a-z0-9_]*\.[a-zA-Z0-9_-]+$/.test(address)) return operation + ' a project resource';
+
+  // Grant labels can contain user emails. Only the generated address and predefined role are safe to display.
+  const role = address.includes('_iam_member.') && configuration.resources[address]?.name.match(/\broles\/[a-zA-Z0-9_.]+\b/)?.[0];
+  const resource = address + (role ? ' (' + role + ')' : '');
+  // Diffs identify the resource type, not the address. Avoid attributing fields to the wrong member of a group.
+  const prefix = address.split('.')[0] + '.';
+  if (segment?.addresses.some(other => other !== address && other.startsWith(prefix))) return operation + ' ' + resource;
+  const fields = new Set<string>();
+  for (const { field } of action.diff ?? []) {
+    const key = field.split('.')[1];
+    if (field.startsWith(prefix) && !field.startsWith(address + '.') && key && /^[a-z][a-z0-9_]*$/.test(key)) fields.add(key);
+  }
+  const changes = fields.size ? ' (changed fields include ' + [...fields].slice(0, 5).join(', ') + ')' : '';
+  return operation + ' ' + resource + changes;
 }
 
 /**
@@ -743,26 +766,36 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       const replace = new Set(params.allowReplaceAddresses ?? []);
       const imports = new Set(params.allowImportAddresses ?? []);
       const observedPresent = new Set(params.existingResourceAddresses ?? []);
-      const unexpected = planned.actions.filter((action) => action.type !== 'noop').find((action) => {
-        const addresses = engineSegmentOf(action)?.addresses ?? [];
-        if (addresses.some(address => protectedAddresses.has(address))) {
-          if (backupAccess) return action.type !== 'replace' || addresses.length !== 1 || addresses[0] !== backupAccessAddress(backupAccess.scope.runtimeEmail);
-          if (!isolation || action.type !== 'replace' || addresses.length !== 1 ||
-              !isolationGrants(isolation.scope).some(grant => grant.address === addresses[0] && isolation.grants[grant.role] === 'broad')) return true;
-          return false;
-        }
-        return !!isolation || !!backupAccess || addresses.some((address) => !allowed.has(address))
-          || (action.type === 'replace' && addresses.some((address) => !replace.has(address)))
-          || (action.type === 'create' && addresses.some((address) => observedPresent.has(address)))
-          || (action.type === 'destroy' && addresses.some((address) => !destroy.has(address)))
-          || (action.metadata?.engineAdopt === true && addresses.some((address) => !imports.has(address)));
-      });
       if (isolation) {
         const expected = isolationGrants(isolation.scope).filter(grant => isolation.grants[grant.role] === 'broad').map(grant => grant.address).sort();
         const actual = planned.actions.filter(action => action.type !== 'noop').flatMap(action => engineSegmentOf(action)?.addresses ?? []).sort();
         if (digest(actual) !== digest(expected)) return fail('The displayed actions do not exactly cover the reviewed application permission changes.');
       }
-      if (planned.blockers.length || unexpected) return fail(planned.blockers.join(' ') || 'The setup plan changes resources outside this approval. Review the affected project setup separately.');
+      if (planned.blockers.length) return fail(planned.blockers.join(' '));
+      for (const action of planned.actions) {
+        if (action.type === 'noop') continue;
+        const addresses = engineSegmentOf(action)?.addresses ?? [];
+        const outside = (address: string | undefined, reason: string) => {
+          const change = describeSetupChange(action, address, configuration);
+          return fail(redactEngineOutput(`The plan would ${change}. This falls outside this approval because ${reason}. Review the affected project setup separately.`, params.auth.redact));
+        };
+        const protectedGrant = addresses.find(address => protectedAddresses.has(address));
+        if (protectedGrant !== undefined) {
+          const reviewed = backupAccess ? protectedGrant === backupAccessAddress(backupAccess.scope.runtimeEmail)
+            : isolation && isolationGrants(isolation.scope).some(grant => grant.address === protectedGrant && isolation.grants[grant.role] === 'broad');
+          if (!reviewed || action.type !== 'replace' || addresses.length !== 1) return outside(protectedGrant, 'this protected grant needs its own access review');
+          continue;
+        }
+        if (isolation || backupAccess) return outside(addresses[0], 'this review covers only the selected access grants');
+        const unrelated = addresses.find(address => !allowed.has(address));
+        if (unrelated !== undefined) return outside(unrelated, 'the resource belongs to a different setup');
+        for (const address of addresses) {
+          if (action.type === 'replace' && !replace.has(address)) return outside(address, 'replacement was not approved');
+          if (action.type === 'create' && observedPresent.has(address)) return outside(address, 'the resource already exists');
+          if (action.type === 'destroy' && !destroy.has(address)) return outside(address, 'removal was not approved');
+          if (action.metadata?.engineAdopt === true && !imports.has(address)) return outside(address, 'adoption was not approved');
+        }
+      }
       if (provider === 'google-recaptcha') {
         for (const action of planned.actions.filter(action => action.type !== 'noop')) {
           action.reason = 'Allows this Google project to create and manage reCAPTCHA keys for its websites. Assessments may incur usage charges.';
