@@ -14,6 +14,7 @@ import { transferSlot } from '../../../adapters/providers/gcp/tofu/transfer-slot
 import { buildCiReleaseConfiguration } from '../../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { EngineConfiguration } from '../../ports/infrastructure-engine.port.js';
 import type { EnginePlanResult } from '../../../adapters/engine/opentofu/engine.js';
+import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
 import { configurationDigest, engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
 import { recordStateWrite, stateWriteReceiptPath } from '../../../adapters/engine/opentofu/state-write.js';
 import { findSavedSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
@@ -645,13 +646,70 @@ describe('one saved project setup plan', () => {
   });
   it('preserves previous add-ons and blocks unrelated drift in their resources', async () => {
     const managed = engine();
-    await runGcpProjectSetup(parameters('storage'), { engine: managed });
-    await runGcpProjectSetup({ ...parameters('storage'), confirm: true }, { engine: managed });
+    const storage = parameters('storage');
+    const grant = storage.contribution.configuration.resources['google_project_iam_member.storage'];
+    if (!grant) throw new Error('Missing grant');
+    grant.name = 'user:private@example.org roles/storage.admin';
+    await runGcpProjectSetup(storage, { engine: managed });
+    await runGcpProjectSetup({ ...storage, confirm: true }, { engine: managed });
     const result = await runGcpProjectSetup(parameters('queue'), { engine: managed });
     expect(result.success).toBe(false);
+    expect(result.error).toContain('create google_project_iam_member.storage');
+    expect(result.error).toContain('roles/storage.admin');
+    expect(result.error).not.toContain('private@example.org');
+    expect(result.error).toContain('belongs to a different setup');
+    expect(result.planId).toBeUndefined();
     expect(managed.plan.mock.lastCall?.[0].configuration.resources).toHaveProperty('google_project_iam_member.storage');
     expect(managed.plan.mock.lastCall?.[0].configuration.resources).toHaveProperty('google_project_iam_member.queue');
     expect(managed.apply).toHaveBeenCalledTimes(1);
+  });
+  it.each(['delete', 'create'])('identifies the blocked project update grouped with a grant %s', async grantAction => {
+    const managed = engine();
+    const plan = managed.plan.getMockImplementation();
+    if (!plan) throw new Error('Missing plan fixture');
+    managed.plan.mockImplementation(async input => {
+      const result = await plan(input);
+      const parsed = parseEnginePlan(JSON.stringify({ resource_changes: [
+        { address: 'google_project_iam_member.monitoring', type: 'google_project_iam_member', change: { actions: [grantAction] } },
+        { address: 'google_project.hypervibe', type: 'google_project', change: { actions: ['update'],
+          before: { billing_account: 'previous payer', labels: { private: 'old' } },
+          after: { billing_account: 'new payer', labels: { private: 'new' } } } },
+      ] }));
+      const configuration: EngineConfiguration = { files: {}, resources: {
+        ...input.configuration.resources,
+        'google_project.hypervibe': { actionId: 'access:monitoring', kind: 'project', name: 'private' },
+      } };
+      return { ...result, ...translateEnginePlan({ provider: 'gcp', configuration, parsed, segment: result.segment }) };
+    });
+    const result = await runGcpProjectSetup(parameters('monitoring'), { engine: managed });
+    expect(result.success).toBe(false);
+    expect(result.error).toContain(grantAction === 'delete' ? 'update google_project.hypervibe' : 'change google_project.hypervibe');
+    expect(result.error).toContain('billing_account');
+    expect(result.error).not.toMatch(/private|payer|iam_member/);
+    expect(managed.apply).not.toHaveBeenCalled();
+  });
+  it.each([
+    ['replace', 'replacement'],
+    ['destroy', 'removal'],
+    ['import', 'adoption'],
+    ['create', 'already exists'],
+  ] as const)('explains why an in-scope %s is blocked', async (operation, why) => {
+    const managed = engine();
+    const plan = managed.plan.getMockImplementation();
+    if (!plan) throw new Error('Missing plan fixture');
+    managed.plan.mockImplementation(async input => {
+      const result = await plan(input);
+      return { ...result, actions: result.actions.map(action => ({ ...action,
+        type: operation === 'import' ? 'update' as const : operation,
+        metadata: { ...action.metadata, engineAdopt: operation === 'import' } })) };
+    });
+    const params = parameters('monitoring');
+    if (operation === 'create') params.existingResourceAddresses = ['google_project_iam_member.monitoring'];
+    const preview = await runGcpProjectSetup(params, { engine: managed });
+    expect(preview.success).toBe(false);
+    expect(preview.error).toContain(operation + ' google_project_iam_member.monitoring');
+    expect(preview.error).toContain(why);
+    expect(managed.apply).not.toHaveBeenCalled();
   });
   it('blocks a confirmation after another contribution changes shared state', async () => {
     const managed = engine();
