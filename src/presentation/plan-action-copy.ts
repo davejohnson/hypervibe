@@ -97,8 +97,61 @@ function googleSetupGrant(action: PlanReportAction, target?: PlanReport['cloudTa
   if (Object.hasOwn(googleSetupGrants, key)) return googleSetupGrants[key as keyof typeof googleSetupGrants];
 }
 
+export function isMonitoringSetup(action: PlanReportAction): boolean {
+  return action.provider === 'gcp' && action.kind === 'environment' && action.type === 'update' && action.id.startsWith('gcp-monitoring:');
+}
+
+export function describesMonitoringCost(action: PlanReportAction): boolean {
+  return isMonitoringSetup(action) && Boolean(action.reason?.endsWith('Operating native alert policies may incur charges.'));
+}
+
+// Saved plans flatten permissions, notifications and native operations into one reason.
+// Keep unfamiliar text visible alongside the overview.
+export function monitoringFacts(lines: string[], detailed: boolean) {
+  // Native operations start with lower-case verbs, so they aren't sentence
+  // boundaries. Keep their original order, including removals and replacements.
+  const facts: Record<string, string[]> = {
+    Monitoring: [], Cost: [], Setup: [], Access: [], 'Incident emails': [], 'HTTP errors': [], 'Worker memory': [], Resources: [],
+  };
+  const operations: { verb: string; name: string }[] = [];
+  for (const line of lines.flatMap(text => text.split(/(?<=\.)\s+(?=(?:create|update|destroy|replace) )/))) {
+    const operation = /^(create|update|destroy|replace) (.+)\.$/.exec(line);
+    if (operation) {
+      const [, verb, name] = operation;
+      if (!detailed && verb === 'create' && name === 'Enable monitoring.googleapis.com') {
+        operations.push({ verb: 'enable', name: 'monitoring.googleapis.com' });
+      } else {
+        operations.push({ verb, name });
+      }
+      continue;
+    }
+    if (!detailed && line === 'Apply the saved Google project setup with administrator access.') {
+      facts.Setup.push('Hypervibe uses the configured Google account’s existing administrator access to apply these changes.');
+      continue;
+    }
+    const label = /^(Operating native alert policies |This can incur charges)/.test(line) ? 'Cost'
+      : line.startsWith('Apply the saved ') ? 'Setup'
+      : /^(Grant |Revoke |Remove the read-only |Disable the dedicated )/.test(line) ? 'Access'
+      : /^(Google Cloud will email |No incident emails )/.test(line) ? 'Incident emails'
+      : line.startsWith('HTTP alerts ') ? 'HTTP errors'
+      : /^(Monitor out-of-memory |Repeat events |No closing email )/.test(line) ? 'Worker memory'
+      : /^(Monitor |Its server CPU )/.test(line) ? 'Resources' : 'Monitoring';
+    facts[label].push(line);
+  }
+  if (!detailed) {
+    facts.Access = facts.Access.map(line => {
+      const grant = /^Grant (\S+) roles\/monitoring\.viewer, read-only, so hv_status can read the state of these alert policies\.$/.exec(line);
+      if (!grant) return line;
+      const repeated = operations.some(op => op.verb === 'create' && op.name === 'serviceAccount:' + grant[1] + ' roles/monitoring.viewer');
+      return 'Give ' + (repeated ? 'the deployment account' : grant[1]) + ' read-only access to Cloud Monitoring so Hypervibe can check alert status.';
+    });
+  }
+  return { facts, operations };
+}
+
 function actionLabel(action: PlanReportAction): string {
   const { id, kind, name, type } = action;
+  if (isMonitoringSetup(action)) return 'Update Google Cloud monitoring';
   if (type === 'update' && kind === 'database' && action.verified) {
     if (id.startsWith('database-credential-aliases:')) return 'Database connection settings';
     if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
@@ -232,7 +285,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
       facts.push(isCloudGroup(action) ? 'The detailed action lists the individual cloud resources.' : 'The plan gives no further detail about this update.');
     }
   }
-  if (action.billable) facts.push('This can incur charges.');
+  if (action.billable && !describesMonitoringCost(action)) facts.push('This can incur charges.');
   if (!action.verified) facts.push('Hypervibe has not confirmed the current state with ' + providerName(action.provider) + '.');
   return { title, ...(facts.length > 0 && { effect: facts.join(' ') }), ...(more.length > 0 && { more }) };
 }

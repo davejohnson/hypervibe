@@ -307,6 +307,81 @@ describe('the review page states each fact once', () => {
     status: 'Awaiting approval', approval: { digest: 'a'.repeat(64) } }, '/v/token/', '/v/token/r/saved-id', [], 'csrf-token');
   const count = (html: string, text: string) => html.split(text).length - 1;
 
+  // Earlier plans saved the access review and native operations as a single string.
+  const monitoring = report([action('gcp-monitoring:setup-123', 'production', {
+    kind: 'environment', type: 'update', billable: true, requiresConfirm: true,
+    reason: 'Set up the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. No GitHub repository is used. '
+      + 'Google Cloud will email alerts@example.org when metric incidents open and close in production. HTTP alerts require at least three server errors in five minutes per service. '
+      + 'Monitor out-of-memory events with a separate log alert for each worker pool (worker). Repeat events can send another email every five minutes, up to 20 notifications per day per pool. No closing email is sent for log alerts. '
+      + 'Grant hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com roles/monitoring.viewer, read-only, so hv_status can read the state of these alert policies. '
+      + 'Monitor database postgres (db-123) in Google project hv-example-prod. Monitor storage documents (docs-123) in Google project hv-example-prod. '
+      + 'create worker — worker ran out of memory alert. create web — HTTP 5xx response alert. create storage documents — server errors alert. create database postgres — high CPU utilization alert. create worker — failed health probe alert. '
+      + 'create example / production Cloud Monitoring dashboard. create example / production incident email. create serviceAccount:hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com roles/monitoring.viewer. create Enable monitoring.googleapis.com. '
+      + 'Apply the saved Google project setup with administrator access. Operating native alert policies may incur charges.',
+  })], { scope: 'infrastructure', environment: 'production', cloudTarget: { provider: 'gcp', projectId: 'hv-example-prod' } });
+
+  it('separates the saved monitoring changes from costs, permissions and email limits before consent', () => {
+    for (const html of [local(monitoring), renderPlanReportHtml(monitoring)]) {
+      const preview = html.split('<div class="task-panel">').pop()?.split(/<form |<section |<details class="plan-details"/)[0] ?? '';
+      expect(preview).toContain('Update Google Cloud monitoring');
+      expect(preview).toContain('existing administrator access');
+      expect(preview).toContain('read-only');
+      expect(preview).toContain('alerts@example.org');
+      expect(preview).toContain('three server errors in five minutes');
+      expect(preview).toContain('20 notifications per day per pool');
+      expect(preview).toContain('No closing email');
+      expect(count(preview, 'hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com')).toBe(1);
+      expect(preview).not.toContain('hv_status');
+      expect(preview).not.toContain('Enable monitoring.googleapis.com');
+      expect(preview).toContain('monitoring.googleapis.com');
+      expect(count(preview, 'incur charges')).toBe(1);
+      expect(preview).toMatch(/>web — HTTP 5xx response alert<\//);
+      expect(count(preview, 'class="plan-operation"')).toBe(9);
+      expect(html).toContain('hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com');
+      expect(html).toContain('roles/monitoring.viewer');
+      expect(html).toContain('db-123');
+      expect(html).not.toContain('alert. create web');
+    }
+    expect(local(monitoring)).toContain('Your agent then has permission to carry out this plan immediately.');
+  });
+
+  it('names the monitoring reader even if the native grant already exists', () => {
+    const input = report([action('gcp-monitoring:setup-789', 'production', {
+      type: 'update', kind: 'environment', requiresConfirm: true,
+      reason: 'Dashboard only. No incident emails will be sent. Grant deploy@example.org roles/monitoring.viewer, read-only, so hv_status can read the state of these alert policies.',
+    })]);
+    const preview = local(input).split('<form ')[0];
+    expect(preview).toContain('deploy@example.org');
+    expect(preview).toContain('No incident emails will be sent.');
+    expect(preview).not.toContain('incur charges');
+  });
+
+  it('keeps destructive changes, unknown warnings and the original authorization on a saved mixed plan', () => {
+    const input = report([action('gcp-monitoring:setup-456', 'production', {
+      type: 'update', kind: 'environment', requiresConfirm: true, billable: true,
+      reason: 'Disable the dedicated identity, pool and provider. Review <unknown> before proceeding. destroy old alert. replace v2.3 policy. update support@example.org.',
+    }), action('bucket', 'receipts')]);
+    const html = local(input);
+    const preview = html.split('<form ')[0];
+    expect(preview).toMatch(/Destroy<\/b><span>old alert[\s\S]*Replace<\/b><span>v2.3 policy[\s\S]*Update<\/b><span>support@example.org/);
+    expect(preview).toContain('Review &lt;unknown&gt; before proceeding.');
+    expect(preview).toContain('may incur charges');
+    expect(html).toContain('name="digest" value="' + 'a'.repeat(64) + '"');
+    expect(html).toContain('Approve all 2 actions');
+  });
+
+  it.each(['aws', 'azure'])('breaks up long %s effects without splitting addresses, prices or markup', provider => {
+    const reason = 'Send notices to team@example.org for v1.2.3 on api.example.org. The current estimate is $12.50 per month. '
+      + 'Check the existing deployment before switching traffic to the new service. Retain the old server until the change is verified. Keep <script> as text.';
+    const input = report([action('service:web', 'web', { provider, kind: 'service', reason })]);
+    for (const html of [local(input), renderPlanReportHtml(input)]) {
+      expect(html).not.toContain(reason.slice(0, 170));
+      expect(html).toContain('team@example.org for v1.2.3 on api.example.org.');
+      expect(html).toContain('$12.50 per month.');
+      expect(html).toContain('Keep &lt;script&gt; as text.');
+    }
+  });
+
   it('uses the secret collection wordmark and primary action palette on the approval and exported report', () => {
     const secret = pageShell({ tabTitle: 'Supply an email key', body: '', agent: 'your agent', storedWhere: 'Saved in staging' });
     const mark = secret.match(/<\w+ class="wordmark"[^>]*>hyper<span>vibe<\/span><\/\w+>/)![0];
@@ -393,6 +468,8 @@ describe('the review page states each fact once', () => {
     mkdirSync(directory, { recursive: true });
     writeFileSync(path.join(directory, 'review-google-cloud-infrastructure-plan.html'), local(engine));
     writeFileSync(path.join(directory, 'review-google-cloud-setup-plan.html'), local(setup));
+    writeFileSync(path.join(directory, 'review-monitoring.html'), local(monitoring));
+    writeFileSync(path.join(directory, 'report-monitoring.html'), renderPlanReportHtml(monitoring));
     writeFileSync(path.join(directory, 'report-file-google-cloud-infrastructure-plan.html'), renderPlanReportHtml(engine));
   });
 });
