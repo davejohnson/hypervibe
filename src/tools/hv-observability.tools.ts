@@ -33,6 +33,7 @@ import { projectConnectionContext } from '../domain/services/project-scope.js';
 import { PlanService } from '../domain/plan/plan.service.js';
 import { parseEnvironmentMaintenanceBinding } from '../domain/services/environment-maintenance.service.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
+import type { ProviderRuntimeLogsRequest } from '../domain/ports/provider-logs.port.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { readEnvironmentBuildLogs } from '../application/environment-build-logs.js';
@@ -105,8 +106,8 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       verifyReceipt: z.boolean().optional().describe('source=request: verify one linked SendGrid receipt using its exact message ID.'),
       messageId: z.string().max(512).optional().describe('source=sendgrid only: exact SendGrid sg_message_id from a prior log search, with event details. Cannot combine with search filters.'),
       recipient: z.string().max(254).optional().describe('source=sendgrid search only: exact recipient email; never returned or persisted. Quotes, backslashes and whitespace are unsupported.'),
-      since: z.string().max(40).optional().describe('source=sendgrid search only: ISO timestamp within the last 30 days; default 24 hours before until. Filters message creation time.'),
-      until: z.string().max(40).optional().describe('source=sendgrid search only: ISO timestamp, no later than now; defaults to now'),
+      since: z.string().max(40).optional().describe('Cloud Run service logs: inclusive ISO start with time zone, paired with until. SendGrid search: message creation within 30 days, default 24 hours before until.'),
+      until: z.string().max(40).optional().describe('Cloud Run service logs: exclusive ISO end with time zone, paired with since. SendGrid search: ISO timestamp no later than now, defaults to now.'),
     },
     wrapCommandHandler(async (input) => {
       if (input.source === 'request') {
@@ -178,13 +179,22 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         );
       }
 
+      const { project, environment, bindings, provider } = resolveEnvOrThrow(ctx, projectRef, env);
+      let interval: ProviderRuntimeLogsRequest['window'];
+      if (source === 'service' && provider === 'cloudrun' && (since !== undefined || until !== undefined)) {
+        const instant = z.iso.datetime({ offset: true }).refine(text => !/\.\d{4}/.test(text)).transform(Date.parse);
+        const parsed = z.object({ since: instant, until: instant }).safeParse({ since, until });
+        if (!parsed.success || !(parsed.data.since < parsed.data.until)) {
+          throw new HvError('VALIDATION', 'For Cloud Run service logs, supply both since and until as ISO timestamps with time zones and at most millisecond precision. The start must be before the end.');
+        }
+        interval = { since: new Date(parsed.data.since).toISOString(), until: new Date(parsed.data.until).toISOString() };
+      }
       const warnings = ignoredOptionWarnings('hv_logs', `source="${source}"`, source === 'service' || source === 'release-command'
-        ? { ...(source === 'release-command' ? { service } : {}), deploymentId, mode, messageId, recipient, since, until }
+        ? { ...(source === 'release-command' ? { service } : {}), deploymentId, mode, messageId, recipient, ...(!interval && { since, until }) }
         : source === 'build'
           ? { errorsOnly, mode, messageId, recipient, since, until }
           : { errorsOnly, deploymentId, mode, messageId, recipient, since, until });
 
-      const { project, environment, bindings, provider } = resolveEnvOrThrow(ctx, projectRef, env);
       if (source === 'build') {
         const result = await readEnvironmentBuildLogs(ctx, project, environment, bindings.provider, provider, deploymentId, limit);
         if (result) {
@@ -255,7 +265,7 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
           environment,
           serviceName ?? { source: 'release-command', execution },
           limit ?? 100,
-          { errorsOnly }
+          { errorsOnly, window: interval }
         )
       );
       return commandSuccess(

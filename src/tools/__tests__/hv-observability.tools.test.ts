@@ -25,6 +25,7 @@ import { adapterFactory } from '../../domain/services/adapter.factory.js';
 import * as awsEngine from '../../application/infrastructure-engine-aws.js';
 import { BatchGetBuildsCommand, BatchGetProjectsCommand, CodeBuildClient } from '@aws-sdk/client-codebuild';
 import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
+import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import '../../adapters/providers/railway/railway.adapter.js';
 
 let tempDir: string;
@@ -66,6 +67,125 @@ async function makeClient() {
 }
 
 describe('hv_logs', () => {
+  async function incidentClient() {
+    const project = new ProjectRepository().create({ name: 'example-logs', defaultPlatform: 'cloudrun' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'production',
+      platformBindings: { provider: 'cloudrun', projectId: 'example-cloud', environmentId: 'us-west1',
+        services: { web: { serviceId: 'web-prod', workloadKind: 'web' } } } });
+    const adapter = new CloudRunAdapter();
+    await adapter.connectProjectOperator('example-cloud', 'us-west1', 'deploy@example-cloud.iam.gserviceaccount.com',
+      'runtime@example-cloud.iam.gserviceaccount.com', async () => ({ token: 'test', expiresAt: Date.now() + 300_000 }));
+    vi.spyOn(adapterFactory, 'getProviderAdapter').mockResolvedValue({ success: true, adapter });
+    return makeClient();
+  }
+  const service = { project: 'example-logs', env: 'production', service: 'web', source: 'service' };
+  const interval = { since: '2026-11-01T01:00:00-07:00', until: '2026-11-01T01:05:00-07:00' };
+
+  it('reads the requested Cloud Run interval even through an empty page, without exposing request URLs or client data', async () => {
+    const t = await incidentClient();
+    const pages: { filter: string; pageToken?: string }[] = [];
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      if (String(input).startsWith('https://run.googleapis.com/')) return Response.json({}, { status: 404 });
+      expect(String(input)).toBe('https://logging.googleapis.com/v2/entries:list');
+      pages.push(JSON.parse(String(init?.body)));
+      if (pages.length === 1) return Response.json({ nextPageToken: 'second' });
+      return Response.json({ entries: [{ timestamp: '2026-11-01T08:03:30Z', severity: 'ERROR',
+        resource: { type: 'cloud_run_revision', labels: { project_id: 'example-cloud', location: 'us-west1', service_name: 'web-prod' } },
+        httpRequest: { requestMethod: 'POST', status: 503, requestSize: '1024', responseSize: '23', latency: '1.25s',
+          requestUrl: 'https://example.org/reset/private-value?email=private-value', remoteIp: '192.0.2.50', userAgent: 'private-agent' } }] });
+    });
+    try {
+      const result = await t.call('hv_logs', { ...service, ...interval, errorsOnly: true, limit: 3 });
+      expect(result.data).toMatchObject({ count: 1, window: { since: '2026-11-01T08:00:00.000Z', until: '2026-11-01T08:05:00.000Z' } });
+      expect(result.data.logs[0].message).toBe('HTTP POST 503 · 1024 B in · 23 B out · 1.25s');
+      expect(JSON.stringify(result)).not.toMatch(/private-value|192\.0\.2\.50|private-agent/);
+      expect(pages).toHaveLength(2);
+      expect(pages[1]).toMatchObject({ pageToken: 'second', filter: pages[0].filter });
+      for (const clause of ['resource.labels.service_name="web-prod"', 'resource.labels.location="us-west1"', 'severity>=WARNING',
+        'timestamp >= "2026-11-01T08:00:00.000Z"', 'timestamp < "2026-11-01T08:05:00.000Z"']) expect(pages[0].filter).toContain(clause);
+    } finally { await t.close(); }
+  });
+
+  it.each([
+    ['a different service', 'web-staging', '2026-11-01T08:01:00Z'],
+    ['the exclusive end', 'web-prod', '2026-11-01T08:05:00Z'],
+    ['a missing timestamp', 'web-prod', undefined],
+  ])('rejects historical entries with %s', async (_reason, serviceName, timestamp) => {
+    const t = await incidentClient();
+    vi.stubGlobal('fetch', async () => Response.json({ entries: [{ timestamp, textPayload: 'outside-scope',
+      resource: { type: 'cloud_run_revision', labels: { project_id: 'example-cloud', location: 'us-west1', service_name: serviceName } } }] }));
+    try {
+      const result = await t.call('hv_logs', { ...service, ...interval });
+      expect(result.error.message).toContain('outside the requested workload or time window');
+      expect(JSON.stringify(result)).not.toContain('outside-scope');
+    } finally { await t.close(); }
+  });
+
+  it('reports a repeated Cloud Logging continuation as incomplete instead of an empty incident', async () => {
+    const t = await incidentClient();
+    const read = vi.fn(async () => Response.json({ nextPageToken: 'repeated' }));
+    vi.stubGlobal('fetch', read);
+    try {
+      const result = await t.call('hv_logs', { ...service, ...interval });
+      expect(result.error.message).toContain('Results are incomplete');
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally { await t.close(); }
+  });
+
+  it('rejects a malformed response instead of reporting an empty incident', async () => {
+    const t = await incidentClient();
+    vi.stubGlobal('fetch', async () => Response.json(false));
+    try {
+      const result = await t.call('hv_logs', { ...service, ...interval });
+      expect(result.error?.message).toContain('unreadable entry list');
+    } finally { await t.close(); }
+  });
+
+  it('stops after the requested warning and preserves HTTP context for a platform error', async () => {
+    const t = await incidentClient();
+    let pages = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url !== 'https://logging.googleapis.com/v2/entries:list') return Response.json({}, { status: 404 });
+      pages++;
+      return Response.json({ entries: [{ severity: 'WARNING', timestamp: '2026-11-01T08:00:00.000Z',
+        resource: { type: 'cloud_run_revision', labels: { project_id: 'example-cloud', location: 'us-west1', service_name: 'web-prod' } },
+        textPayload: 'Instance unavailable.', httpRequest: { requestMethod: 'GET', status: 503, requestUrl: 'https://example.org/private-data' } }],
+        nextPageToken: 'more' });
+    });
+    try {
+      const result = await t.call('hv_logs', { ...service, ...interval, limit: 1, errorsOnly: true });
+      expect(pages).toBe(1);
+      expect(result.data.logs[0].message).toBe('HTTP GET 503 · Instance unavailable.');
+      expect(JSON.stringify(result)).not.toContain('private-data');
+    } finally { await t.close(); }
+  });
+
+  it('shows safe HTTP facts for an existing unfiltered call and omits malformed metadata', async () => {
+    const t = await incidentClient();
+    vi.stubGlobal('fetch', async (url: string) => url.startsWith('https://run.googleapis.com/') ? Response.json({}, { status: 404 })
+      : Response.json({ entries: [{ timestamp: '2026-11-01T08:01:00Z', severity: 'WARNING',
+        httpRequest: { requestMethod: 'private-data', status: 404, requestSize: 'private-data', latency: 'private-data' } }] }));
+    try {
+      const result = await t.call('hv_logs', service);
+      expect(result.data.logs[0].message).toBe('HTTP 404');
+      expect(result.data.window).toBeUndefined();
+      expect(JSON.stringify(result)).not.toContain('private-data');
+    } finally { await t.close(); }
+  });
+
+  it('prevents a bad Cloud Run window from silently reading current logs', async () => {
+    const t = await incidentClient();
+    const read = vi.fn();
+    vi.stubGlobal('fetch', read);
+    try {
+      for (const range of [{ since: interval.since }, { ...interval, until: interval.since },
+        { ...interval, since: '2026-11-01T08:00:01.123456Z' }, { ...interval, since: 'not a date' }]) {
+        expect((await t.call('hv_logs', { ...service, ...range })).error?.code).toBe('VALIDATION');
+      }
+      expect(read).not.toHaveBeenCalled();
+    } finally { await t.close(); }
+  });
+
   it('reads the exact AWS image build before its first workload is created', async () => {
     const project = new ProjectRepository().create({ name: 'build-test', defaultPlatform: 'railway', gitRemoteUrl: 'https://github.com/example/build-test' });
     const region = 'us-west-2';
