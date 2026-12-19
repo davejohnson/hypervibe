@@ -9,6 +9,7 @@ import {
   isProviderRuntimeLogsAdapter,
   type ProviderDeployment,
   type ProviderLogEntry,
+  type ProviderRuntimeLogsRequest,
   type ProviderRuntimeLogsResult,
 } from '../ports/provider-logs.port.js';
 
@@ -147,7 +148,7 @@ export async function fetchProviderLogs(
   environment: Environment,
   target: string | { source: 'release-command'; execution?: string },
   lines: number,
-  options: { errorsOnly?: boolean } = {}
+  options: Pick<ProviderRuntimeLogsRequest, 'errorsOnly' | 'window'> = {}
 ): Promise<ProviderRuntimeLogsResult> {
   const runtimeLogsAdapter = await providerForLogs(provider, project, environment);
   if (!isProviderRuntimeLogsAdapter(runtimeLogsAdapter)) {
@@ -157,11 +158,15 @@ export async function fetchProviderLogs(
   // Some provider APIs do not support server-side severity filters. Preserve
   // the upstream bounded scan in that case, then enforce the caller's limit
   // locally so an over-returning provider cannot widen the public result.
-  const scanLimit = options.errorsOnly ? 500 : lines;
+  // Historical Cloud Run queries already select WARNING and above. Asking
+  // for more would keep paging after we have the entire requested result.
+  const scanLimit = options.errorsOnly && !(provider === 'cloudrun' && options.window) ? 500 : lines;
   const request = { environment, limit: scanLimit, errorsOnly: options.errorsOnly };
   let providerResult: ProviderRuntimeLogsResult;
   if (typeof target === 'string') {
-    providerResult = await readProviderOperation(provider, 'service log read', () => runtimeLogsAdapter.readProviderLogs({ ...request, serviceName: target }));
+    providerResult = await readProviderOperation(provider, 'service log read', () => runtimeLogsAdapter.readProviderLogs({
+      ...request, serviceName: target, ...(options.window && { window: options.window }),
+    }));
   } else {
     const read = runtimeLogsAdapter.readReleaseCommandLogs?.bind(runtimeLogsAdapter);
     if (!read) throw new NotSupportedError(provider, 'release command log reads');
