@@ -448,4 +448,30 @@ describe('GitHub repository infrastructure', () => {
       })
     );
   });
+
+  it('paginates workflow summaries when total_count exceeds the default page', async () => {
+    const wf = (id: number) => ({
+      id,
+      name: `Workflow ${id}`,
+      path: `.github/workflows/wf-${id}.yml`,
+      state: 'active',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(response({ total_count: 3, workflows: [wf(1)] }))
+      .mockResolvedValueOnce(response({ total_count: 3, workflows: [wf(1), wf(2)] }))
+      .mockResolvedValueOnce(response({ total_count: 3, workflows: [wf(3)] }));
+
+    await expect(connectedAdapter().listWorkflowSummaries('dave', 'app')).resolves.toEqual([
+      { id: 1, name: 'Workflow 1', path: '.github/workflows/wf-1.yml', state: 'active' },
+      { id: 2, name: 'Workflow 2', path: '.github/workflows/wf-2.yml', state: 'active' },
+      { id: 3, name: 'Workflow 3', path: '.github/workflows/wf-3.yml', state: 'active' },
+    ]);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      'https://api.github.com/repos/dave/app/actions/workflows',
+      'https://api.github.com/repos/dave/app/actions/workflows?per_page=100&page=1',
+      'https://api.github.com/repos/dave/app/actions/workflows?per_page=100&page=2',
+    ]);
+  });
 });

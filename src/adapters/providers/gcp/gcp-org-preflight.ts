@@ -25,6 +25,7 @@ interface EffectiveOrgPolicy {
 
 export interface GcpOrgPreflightParams {
   accessToken: string;
+  hypervibeProjectName?: string;
   orgId?: string;
   projectId?: string;
   /** True when the GCP project already exists so effective policies are read at project scope (merging org + folder + project overrides). */
@@ -285,8 +286,8 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
           policy: 'constraints/iam.disableServiceAccountKeyCreation',
           severity: 'warning',
           summary: 'Google Cloud organization policy blocks creating static service-account JSON keys.',
-          remediation: 'Sign in with a Google account through Hypervibe so it uses keyless service-account impersonation automatically.',
-          command: 'hv_connections provider="cloudrun" action="login"',
+          remediation: 'Sign in with a personal Google account for this project through Hypervibe so it uses keyless service-account impersonation automatically.',
+          command: `hypervibe connections --project ${params.hypervibeProjectName ?? '<PROJECT>'} --provider cloudrun --action login`,
           consoleUrl: 'https://console.cloud.google.com/iam-admin/orgpolicies/iam-disableServiceAccountKeyCreation',
         });
       }

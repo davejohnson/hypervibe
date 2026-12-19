@@ -423,4 +423,24 @@ describe('cross-cloud org-policy pre-flight state machine and scanners', () => {
     expect(res.unchecked).toEqual([]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it('emits a runnable project-scoped CLI sign-in command when static keys are blocked without keyless impersonation', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.includes('iam.disableServiceAccountKeyCreation:getEffectivePolicy')) {
+        return new Response(JSON.stringify({ spec: { rules: [{ enforce: true }] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 404 });
+    });
+    const res = await probeGcpOrgPolicies({
+      accessToken: 'tok',
+      hypervibeProjectName: 'my-app',
+      orgId: '123456',
+      useKeylessImpersonation: false,
+      fetchImpl: fetchMock as unknown as typeof fetch,
+    });
+    expect(res.findings).toContainEqual(expect.objectContaining({
+      code: 'gcp_disable_sa_key_creation',
+      command: 'hypervibe connections --project my-app --provider cloudrun --action login',
+    }));
+  });
 });

@@ -806,7 +806,7 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
       envFile: z.string().optional().describe('Local .env file to load as encrypted deploy input (reads .env.<env> plus missing keys from .env; read-only).'),
       includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env input. Ignored for scope="repository".'),
       deleteFinalSnapshot: z.boolean().optional().describe('scope="teardown" only: also delete the database final snapshot (default keeps it).'),
-      secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe references for delegated secret slots (env:NAME, dotenv:..., file:..., manager://...); never raw secrets.'),
+      secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe references for delegated secret slots (env:NAME, dotenv:/abs/.env#KEY, file:/abs/path, aws-secrets://name#key, stripe-projects://...); never raw secrets.'),
       retireForwarder: z.boolean().optional().describe('scope="domain-handoff" only: delete the unused forwarding Worker after direct HTTPS cutover.'),
       allowPendingCertificate: z.boolean().optional().describe('scope="domain-handoff" only: for non-production hostnames, switch DNS before certificate issuance.'),
       sharedRecord: z.enum(['use-shared', 'keep-local']).optional().describe('scope="domain-handoff" only: resolve a local vs shared moved-domain record conflict after asking the user.'),

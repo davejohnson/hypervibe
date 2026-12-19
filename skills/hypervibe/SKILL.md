@@ -68,9 +68,11 @@ or dashboard steps.
    succeeds and the request covers the next stage, prepare its preview yourself
    without applying it.
 4. **Verify honestly.** Use `hv_status`, `hv_health`, `hv_logs`, and
-   `hv_ci_status` (`include=["runs"]` then `include=["progress"]` on the exact
-   `runId`; never assume the latest run is this release). Report what evidence
-   establishes vs what remains pending, skipped, blocked, or unverified.
+   `hv_ci_status` (pass `definition` with `include=["runs"]` to find the run for
+   the workflow, branch, and commit; follow that `runId` with
+   `include=["progress"]` using the returned `suggestedCall` and stop if the
+   attempt changes—never assume the latest run is this release). Report what
+   evidence establishes vs what remains pending, skipped, blocked, or unverified.
 
 ## Launching on Google Cloud, AWS, and Azure
 

@@ -121,7 +121,7 @@ Unknown credential-chain errors do not establish missing authentication.
   sign-in (labeled "Microsoft Azure CLI"; nothing to install). Ask which
   subscription pays only when multiple exist (`needs_subscription` ->
   `azureSubscriptionId`). When setup asks for approval in chat, pass the
-  returned `setupPreviewId` and `azureSubscriptionId`.
+  returned `setupPreviewId`, `azureSubscriptionId`, and `azureApproved=true`.
 - **AWS/Azure launch qualification:** `hv_launch` runs end to end on AWS and
   Azure (including CI workflows via `hv_ci_status`), but new AWS/Azure paths
   still need live qualification; do not claim a live deployment succeeded until

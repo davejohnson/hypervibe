@@ -1015,8 +1015,23 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
   }
 
   async listWorkflowSummaries(owner: string, repo: string) {
-    const response = await this.listWorkflows(owner, repo);
-    return response.workflows.map(({ id, name, path, state }) => ({ id, name, path, state }));
+    const first = await this.listWorkflows(owner, repo);
+    let workflows = first.workflows;
+    if (first.total_count > first.workflows.length) {
+      const seen = new Set<number>();
+      workflows = [];
+      for (let page = 1; workflows.length < first.total_count && page <= 10; page += 1) {
+        const next = await this.listWorkflows(owner, repo, page);
+        if (next.workflows.length === 0) break;
+        for (const workflow of next.workflows) {
+          if (!seen.has(workflow.id)) {
+            seen.add(workflow.id);
+            workflows.push(workflow);
+          }
+        }
+      }
+    }
+    return workflows.map(({ id, name, path, state }) => ({ id, name, path, state }));
   }
 
   /**
