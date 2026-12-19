@@ -41,6 +41,8 @@ export interface PastePageSpec {
   link?: { url: string; label: string; hintHtml: string; copy?: { label: string; value: string } };
   /** Shown in step 1 when there is no link. */
   sourceHintHtml?: string;
+  /** Optional non-secret companion field shown above the secret input (for example a Testmail namespace). */
+  extraInput?: { name: string; label: string; placeholder: string; missing: string; value?: string };
   input: { label: string; placeholder: string; button: string; missing: string };
   details?: { summary: string; items: Array<{ name: string; why: string }>; note: string };
   done: { title: string; note: string };
@@ -167,8 +169,10 @@ ${rows}
   <li><span class="num">2</span><div><p>Paste it here:</p>
 <form method="post" action="/connect/${state.nonce}" autocomplete="off">
   <input type="hidden" name="nonce" value="${state.nonce}">
+  ${spec.extraInput ? `<label class="sr" for="extra">${escapeHtml(spec.extraInput.label)}</label>
+  <input id="extra" type="text" name="${escapeHtml(spec.extraInput.name)}" placeholder="${escapeHtml(spec.extraInput.placeholder)}"${spec.extraInput.value ? ` value="${escapeHtml(spec.extraInput.value)}"` : ''} required spellcheck="false" autocapitalize="off" style="margin-bottom:.6rem">` : ''}
   <label class="sr" for="token">${escapeHtml(spec.input.label)}</label>
-  <input id="token" type="password" name="token" placeholder="${escapeHtml(spec.input.placeholder)}" required spellcheck="false" autocapitalize="off" autofocus>
+  <input id="token" type="password" name="token" placeholder="${escapeHtml(spec.input.placeholder)}" required spellcheck="false" autocapitalize="off"${spec.extraInput && !spec.extraInput.value ? '' : ' autofocus'}>
   <button type="submit">${escapeHtml(spec.input.button)}</button>
 </form>
 ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ''}</div></li>
@@ -188,7 +192,7 @@ export function renderPastePage(spec: PastePageSpec, state: { nonce: string; scr
 }
 
 const SAVE_IN_PROGRESS = 'Another save is in progress. Check the tab where you started it or ask your agent for the result.';
-async function acceptValue(accept: () => Promise<{ ok: true; message: string } | { ok: false; error: string }>) {
+async function acceptValue(accept: () => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>) {
   try { return await accept(); }
   catch { return { ok: false as const, error: 'Hypervibe could not confirm this save. Check whether the value was saved before trying again.' }; }
 }
@@ -242,8 +246,8 @@ export async function servePastePage(params: {
   provider: string;
   scope: string;
   spec: PastePageSpec;
-  /** Checks and saves the pasted value. Its message is shown on success. */
-  accept: (value: string) => Promise<{ ok: true; message: string } | { ok: false; error: string }>;
+  /** Checks and saves the pasted value (plus optional extraInput value). Its message is shown on success. */
+  accept: (value: string, extraValue?: string) => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>;
   waitMs?: number;
   openBrowser?: (url: string) => void;
 }): Promise<LocalPasteResult> {
@@ -276,14 +280,16 @@ export async function servePastePage(params: {
         if (ctx.method !== 'POST' || !ctx.isSameOriginPost()) { ctx.sendStatus(403); return; }
         const form = await ctx.readForm(8192);
         const value = form?.get('token')?.trim() ?? '';
+        const extraValue = params.spec.extraInput ? (form?.get(params.spec.extraInput.name)?.trim() ?? '') : undefined;
         if (form?.get('nonce') !== nonce || !value) { send({ error: params.spec.input.missing }, 400); return; }
+        if (params.spec.extraInput && !extraValue) { send({ error: params.spec.extraInput.missing }, 400); return; }
         if (entry?.settled) { send({ connected: entry.settled.message }); return; }
         if (saving) { send({ error: SAVE_IN_PROGRESS }, 409); return; }
         saving = true;
-        const outcome = await acceptValue(() => params.accept(value));
+        const outcome = await acceptValue(() => params.accept(value, extraValue));
         saving = false;
         if (!outcome.ok) { send({ error: outcome.error }, 400); return; }
-        const settled: LocalPasteResult = { status: 'connected', provider: params.provider, scope: params.scope, message: outcome.message };
+        const settled: LocalPasteResult = { status: 'connected', provider: params.provider, scope: outcome.scope ?? params.scope, message: outcome.message };
         entry!.settled = settled;
         send({ connected: outcome.message });
         resolve(settled);

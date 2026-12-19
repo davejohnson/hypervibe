@@ -1,4 +1,9 @@
 import { CloudflareAdapter } from '../adapters/providers/cloudflare/cloudflare.adapter.js';
+import {
+  normalizeTestmailNamespace,
+  TestmailAdapter,
+  testmailAddressPattern,
+} from '../adapters/providers/testmail/testmail.adapter.js';
 import { findCloudflareZone } from '../domain/services/cloudflare-ops.service.js';
 import { connectionSetupDetails, type ConnectionSetupDetails } from '../domain/services/connection-guidance.js';
 import { saveConnection, verifyConnection } from '../domain/services/connection-ops.service.js';
@@ -98,6 +103,93 @@ export async function connectCloudflareInBrowser(params: {
       details: { summary: 'What this token can do', items: CLOUDFLARE_PERMISSIONS, note: 'Revoke it any time under My Profile → API Tokens.' },
       done: { title: 'Cloudflare is connected', note: 'The token is stored encrypted on this computer.' },
       agent: context.agent, checkedAgainst: scope, storedWhere: 'Saved encrypted on this computer',
+    },
+  });
+  return result.status === 'waiting' ? { ...result, connectionSetup } : result;
+}
+
+/**
+ * Opens (or reuses) the local Testmail.app connect page collecting namespace + API key,
+ * verifies them live against Testmail's JSON API, and stores the connection encrypted.
+ */
+export async function connectTestmailInBrowser(params: {
+  namespace?: string;
+  context?: Partial<ConnectContext>;
+  waitMs?: number;
+  openBrowser?: (url: string) => void;
+  complete?: (apiKey: string, namespace: string) => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>;
+}): Promise<LocalConnectResult> {
+  const initialNamespace = normalizeTestmailNamespace(params.namespace);
+  const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
+  const connectionSetup = keyPageSetup('testmail', 'apiKey', context, initialNamespace);
+  const accept = params.complete
+    ? (apiKey: string, namespace?: string) => params.complete!(apiKey, namespace ?? initialNamespace ?? '')
+    : async (apiKey: string, rawNamespace?: string) => {
+      const namespace = normalizeTestmailNamespace(rawNamespace ?? initialNamespace);
+      if (!namespace) {
+        return { ok: false as const, error: 'Enter your Testmail.app namespace (lowercase letters, digits, or dashes, for example "abc12").' };
+      }
+      const adapter = new TestmailAdapter();
+      try {
+        adapter.connect({ apiKey, namespace });
+        const checked = await adapter.verify(namespace);
+        if (!checked.success) {
+          return { ok: false as const, error: checked.error ?? 'Testmail.app did not accept that API key and namespace.' };
+        }
+      } catch {
+        return { ok: false as const, error: 'Testmail.app did not accept that API key and namespace. Check both values in the Testmail console.' };
+      }
+      const saved = await saveConnection('testmail', { apiKey, namespace }, namespace, { credentialsSource: 'local-connect-page' });
+      if (!saved.success) return { ok: false as const, error: 'Hypervibe could not save the Testmail connection. Try again.' };
+      const verified = await verifyConnection('testmail', namespace);
+      if (verified.kind !== 'verified') {
+        return { ok: false as const, error: 'Testmail accepted the key, but Hypervibe could not verify it. Try again.' };
+      }
+      return {
+        ok: true as const,
+        scope: namespace,
+        message: `Testmail.app is connected. Send test emails to ${testmailAddressPattern(namespace)}.`,
+      };
+    };
+  const scopeKey = initialNamespace ?? 'default';
+  const result = await servePastePage({
+    key: `testmail:${scopeKey}`,
+    provider: 'testmail',
+    scope: initialNamespace ?? '',
+    accept,
+    ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
+    ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
+    spec: {
+      tabTitle: 'Connect Testmail.app',
+      eyebrow: 'Connect Testmail.app',
+      titleHtml: 'Connect a temporary test inbox on Testmail.app',
+      leadHtml: `${escapeHtml(context.agent)} needs your Testmail.app namespace and API key to ${escapeHtml(context.purpose ?? 'check signup, password-reset, and notification emails in non-production tests')}.`,
+      rows: [...contextRows(context), ...(initialNamespace ? [['Namespace', initialNamespace] as [string, string]] : [])],
+      link: {
+        url: connectionSetup.recommendedSetupUrl,
+        label: 'Open Testmail.app console',
+        hintHtml: 'Sign in (Free Forever includes 100 emails/month, 1-day retention, and unlimited addresses with zero DNS changes), then copy your <strong>Namespace</strong> and <strong>API Key</strong> below.',
+      },
+      extraInput: {
+        name: 'namespace',
+        label: 'Testmail namespace',
+        placeholder: 'Testmail namespace (for example abc12)',
+        missing: 'Enter the Namespace shown in your Testmail.app console.',
+        ...(initialNamespace ? { value: initialNamespace } : {}),
+      },
+      input: {
+        label: 'Testmail API key',
+        placeholder: 'Paste your Testmail.app API key',
+        button: 'Connect',
+        missing: 'Paste the API key shown in your Testmail.app console.',
+      },
+      done: {
+        title: 'Testmail.app is connected',
+        note: 'Your API key is stored encrypted on this computer, not in your app\'s files.',
+      },
+      agent: context.agent,
+      checkedAgainst: 'api.testmail.app',
+      storedWhere: 'Saved encrypted on this computer',
     },
   });
   return result.status === 'waiting' ? { ...result, connectionSetup } : result;

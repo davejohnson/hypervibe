@@ -1,4 +1,5 @@
 import { traceRequest } from '../application/request-trace.js';
+import { readTestInboxEmails } from '../application/test-inbox.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { detectProviderName } from '../domain/services/provider-logs.service.js';
@@ -91,13 +92,13 @@ async function readProviderLogs<T>(
 export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_logs',
-    'Fetch runtime service logs, Google Cloud release-command output, build logs, recent deployments, request traces, Stripe webhook status, or sanitized SendGrid delivery logs (requires explicit project and env). Unapplicable selectors are ignored with a warning.',
+    'Fetch runtime service logs, Google Cloud release-command output, build logs, recent deployments, request traces, Stripe webhook status, sanitized SendGrid delivery logs (requires explicit project and env), or non-production test-inbox emails (source="test-inbox", with extracted verification links). Unapplicable selectors are ignored with a warning.',
     {
       project: projectField,
       env: envField,
       service: z.string().optional().describe('Service name. Defaults to the first bound service for source=service/build.'),
-      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request']).describe('What to fetch'),
-      limit: z.number().int().min(1).max(500).optional().describe('Max entries or tail lines (default 100 service logs, 10 deployments, 50 SendGrid messages/events, 120 environment build events). Service build logs are unbounded when omitted.'),
+      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request', 'test-inbox']).describe('What to fetch'),
+      limit: z.number().int().min(1).max(500).optional().describe('Max entries or tail lines (default 100 service logs, 10 deployments, 50 SendGrid messages/events, 120 environment build events, 10 test-inbox messages). Service build logs are unbounded when omitted.'),
       errorsOnly: z.boolean().optional().describe('source=service or release-command: error-like lines; source=sendgrid search: deferred, dropped, bounced or blocked messages'),
       execution: z.string().min(1).max(512).optional().describe('source=release-command only: full Cloud Run execution name from hv_deploy. Omit to view the bound job across executions.'),
       deploymentId: z.string().optional().describe('source=build only: exact build or deployment ID. Required for environment builds. Defaults to latest for service builds.'),
@@ -106,8 +107,11 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       verifyReceipt: z.boolean().optional().describe('source=request: verify one linked SendGrid receipt using its exact message ID.'),
       messageId: z.string().max(512).optional().describe('source=sendgrid only: exact SendGrid sg_message_id from a prior log search, with event details. Cannot combine with search filters.'),
       recipient: z.string().max(254).optional().describe('source=sendgrid search only: exact recipient email; never returned or persisted. Quotes, backslashes and whitespace are unsupported.'),
-      since: z.string().max(40).optional().describe('Cloud Run service logs: inclusive ISO start with time zone, paired with until. SendGrid search: message creation within 30 days, default 24 hours before until.'),
+      since: z.string().max(40).optional().describe('Cloud Run service logs: inclusive ISO start with time zone, paired with until. SendGrid/test-inbox: ISO timestamp filtering received/created time (SendGrid: within 30 days, default 24 hours before until).'),
       until: z.string().max(40).optional().describe('Cloud Run service logs: exclusive ISO end with time zone, paired with since. SendGrid search: ISO timestamp no later than now, defaults to now.'),
+      tag: z.string().max(64).optional().describe('source=test-inbox only: inbox tag matching {namespace}.{tag}@inbox.testmail.app.'),
+      namespace: z.string().max(32).optional().describe('source=test-inbox only: Testmail.app namespace (auto-selected when one connection exists).'),
+      waitSeconds: z.number().int().min(0).max(45).optional().describe('source=test-inbox only: wait up to 45s for a matching test email via Testmail livequery (default 0).'),
     },
     wrapCommandHandler(async (input) => {
       if (input.source === 'request') {
@@ -119,7 +123,30 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference, verifyReceipt));
       }
       if (input.reference !== undefined || input.verifyReceipt !== undefined) throw new HvError('VALIDATION', 'A support reference or receipt check requires source="request".');
-      const { project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until } = input;
+      const { project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until, tag, namespace, waitSeconds } = input;
+      if (source !== 'test-inbox' && (tag !== undefined || namespace !== undefined || waitSeconds !== undefined)) {
+        throw new HvError('VALIDATION', 'tag, namespace, and waitSeconds require source="test-inbox".');
+      }
+      if (source === 'test-inbox') {
+        const result = await readTestInboxEmails(ctx, {
+          project: projectRef,
+          env,
+          namespace,
+          tag,
+          since,
+          limit,
+          waitSeconds,
+        });
+        if (!result.success) {
+          throw new HvError(result.code, result.error, result.options);
+        }
+        return commandSuccess({ source, ...result.data }, {
+          warnings: ignoredOptionWarnings('hv_logs', `source="${source}"`, {
+            service, errorsOnly, deploymentId, execution, mode, messageId, recipient, until,
+          }),
+          ...(result.hint ? { hint: result.hint } : {}),
+        });
+      }
       if (execution !== undefined && source !== 'release-command') {
         throw new HvError('VALIDATION', 'An execution selector requires source="release-command".');
       }
