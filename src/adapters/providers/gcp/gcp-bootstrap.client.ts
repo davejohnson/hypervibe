@@ -130,7 +130,7 @@ export function explainGcpBootstrapError(operation: string, body: unknown): stri
     /iam\.disableServiceAccountKeyCreation|Key creation is not allowed/i.test(error?.message ?? '')
     || details.some((detail) => /iam\.disableServiceAccountKeyCreation|Key creation is not allowed/i.test(JSON.stringify(detail)))
   )) {
-    return 'Your Google Cloud organization policy (iam.disableServiceAccountKeyCreation) blocks static service-account keys. Sign in with a personal Google account via "gcloud auth application-default login" so Hypervibe can use keyless service-account impersonation instead.';
+    return 'Your Google Cloud organization policy (iam.disableServiceAccountKeyCreation) blocks static service-account keys. Sign in with a personal Google account via "hypervibe connections --project <project> --provider cloudrun --action login" (or hv_connections action="login") so Hypervibe can use keyless service-account impersonation instead.';
   }
   return undefined;
 }

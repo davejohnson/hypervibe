@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import { recoverySourceIdentitySchema, recoverySourceIdentityMatches } from '../recovery-source.js';
-import { recoveryPointSchema } from '../recovery-point.js';
 import type { RecoverySourceIdentity } from '../../ports/recovery-source.port.js';
 import '../../../application/providers.js';
 import { providerRegistry } from '../../registry/provider.registry.js';
@@ -14,7 +13,7 @@ const sources: RecoverySourceIdentity[] = [
   { provider: 'azure-postgres', primaryExternalId: '/subscriptions/sub/resourceGroups/group/providers/Microsoft.DBforPostgreSQL/flexibleServers/primary', providerScope: { subscriptionId: 'sub', resourceGroup: 'group' }, resourceIdentity: {} },
 ];
 
-describe('shared recovery identity and point contract', () => {
+describe('shared recovery identity contract', () => {
   it('covers the native identity of every named database provider', () => {
     const operationalDatabases = providerRegistry.all()
       .filter(provider => provider.metadata.maturity?.lifecycle?.database)
@@ -34,21 +33,8 @@ describe('shared recovery identity and point contract', () => {
     }
   });
 
-  it('does not equate Cloud SQL backup IDs from different source instances', () => {
-    // BackupRun IDs are instance-scoped, independently documented at:
-    // https://docs.cloud.google.com/sql/docs/postgres/admin-api/rest/v1beta4/backupRuns
-    const first = recoveryPointSchema.parse({ kind: 'snapshot', source: sources[1], id: '42',
-      createdAt: '2026-09-30T00:00:00Z', expiresAt: null });
-    const second = { ...first, source: { ...first.source, primaryExternalId: 'another-instance' } };
-    expect(recoverySourceIdentityMatches(first.source, second.source)).toBe(false);
-    expect(first).not.toHaveProperty('dataTime');
-  });
-
-  it('rejects secret-bearing coordinates and ambiguous point selectors', () => {
+  it('rejects secret-bearing coordinates', () => {
     expect(() => recoverySourceIdentitySchema.parse({ ...sources[1], providerScope: { projectId: 'project', password: 'private' } })).toThrow();
     expect(() => recoverySourceIdentitySchema.parse({ ...sources[1], resourceIdentity: { connectionString: 'private' } })).toThrow();
-    expect(() => recoveryPointSchema.parse({ kind: 'point-in-time', source: sources[1],
-      selector: { kind: 'timestamp', value: '2026-09-30T00:00:00Z', lsn: '0/16B6C50' } })).toThrow();
-    expect(() => recoveryPointSchema.parse({ kind: 'point-in-time', source: sources[1], selector: { kind: 'lsn', value: 'not-an-lsn' } })).toThrow();
   });
 });

@@ -4,14 +4,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { gcpReviewPlans } from '../local-review-gcp.js';
 import { saveSetupReport, setupPlansDirectory, setupReportChecksum } from '../gcp-setup-report.js';
 import { setupDataDigest, recordSetupReviewExecution, reviewDigest } from '../review-authorization.js';
 import { OPENTOFU_VERSION } from '../../engine/opentofu/versions.js';
 import { configurationDigest } from '../../engine/opentofu/workspace.js';
-import { transferSlot } from '../../providers/gcp/tofu/transfer-slot.js';
-import { probeActions, probeDigest } from '../transfer-access-probe.js';
-import { probeWorkloadDigest } from '../../providers/gcp/gcp-transfer-probe-workload.js';
 import { runCli } from '../../../interfaces/cli/run.js';
 import { LocalReviewCatalog } from '../local-review-catalog.js';
 
@@ -275,33 +271,6 @@ describe('local review catalog', () => {
     expect(catalog.get(planId)?.approval).toBeUndefined();
   });
 
-  it.each(['failed', 'running'] as const)('keeps the %s setup attempt visible when a later check verifies it was applied', status => {
-    const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir};
-    const planId = 'setup-'+randomUUID();
-    saveSetupReport(scope, {planId, projectName:'Example', setupPurpose:'railway-bucket-copy', configuration:{}, planned:{actions:document.actions}});
-    const attempt = {projectId:scope.projectId,targetId:scope.gcpProjectId,planId,digest:'1'.repeat(64),status,
-      updatedAt:'2026-11-01T02:00:00Z',verification:{verifiedAt:'2026-11-01T03:00:00Z',jobUid:randomUUID()}};
-    const reportFile = path.join(setupPlansDirectory(scope),planId+'.report.json');
-    const snapshot = JSON.parse(fs.readFileSync(reportFile,'utf8'));
-    const approvals = [{planId,digest:attempt.digest,displayDigest:setupDataDigest(snapshot.report),approvedAt:'2026-11-01T01:00:00Z'}];
-    const history = {setups:[attempt],approvals};
-    const [item] = gcpReviewPlans(dir, history, planId);
-    expect(item).toMatchObject({ status:'Applied',previouslyApproved:true });
-    expect(item?.approval).toBeUndefined();
-    const details = item!.details.join(' ');
-    expect(details).toContain(status);
-    expect(details).toContain(attempt.updatedAt);
-    expect(details).toContain(attempt.verification.verifiedAt);
-    expect(details).toContain('idle');
-    snapshot.report.actions[0].name = 'different destination';
-    snapshot.checksum = setupReportChecksum(scope.projectId,snapshot.report);
-    fs.writeFileSync(reportFile,JSON.stringify(snapshot));
-    const [changed] = gcpReviewPlans(dir, history, planId);
-    expect(changed?.status).toBe('Review unavailable');
-    expect(changed?.previouslyApproved).toBeUndefined();
-    expect(changed?.report).toBeUndefined();
-  });
-
   it('uses the saved confirmation receipt only for the matching historical setup and never to authorize execution', () => {
     const scope = {projectId:'p',gcpProjectId:'review-project',dataDir:dir}, planId='setup-'+randomUUID();
     const folder = setupPlansDirectory(scope);
@@ -319,48 +288,12 @@ describe('local review catalog', () => {
     expect(fs.existsSync(path.join(dir,'local-reviews.sqlite'))).toBe(false);
   });
 
-  it('links verified probe journal outcomes, preserves approval through failure, and keeps private probe material out of both views', () => {
-    const target = {projectId:'review-project',targetRegion:'us-central1',sourceEnvironmentId:'s',sourceRailwayProjectId:'source',
-      sourceRailwayEnvironmentId:'e',targetEnvironmentId:'t'};
-    const scope = {target,targetEnvironmentName:'prod',projectNumber:'1234',runtimeEmail:'app@example.com',
-      runtimeUniqueId:'123',bucket:'test-files',bucketTimeCreated:'2026-01-01T00:00:00Z',copyUniqueId:'456',secretCreateTime:'2026-01-01T00:00:00Z'};
-    const folder = setupPlansDirectory({projectId:'p',gcpProjectId:target.projectId,dataDir:dir});
-    fs.mkdirSync(folder,{recursive:true});
-    const planId = 'probe-'+randomUUID(), probe = {planId,fileOnly:true,createdAt:new Date().toISOString(),projectId:'p',
-      projectName:'Example',sourceName:'source',deployEmail:'deploy@example.com',scope,evidenceDigest:'metadata',
-      inventoryDigest:'inventory',softDeleteSeconds:604800,workloadDigest:probeWorkloadDigest,objectName:'test.txt'};
-    const plan = JSON.stringify({...probe,actions:probeActions(probe)});
-    const probes = new Database(path.join(folder,'access-probes.sqlite'));
-    try {
-      probes.exec('CREATE TABLE probes (id TEXT PRIMARY KEY,slot TEXT,plan TEXT,run TEXT,digest TEXT)');
-      const ready = JSON.stringify({status:'ready'});
-      probes.prepare('INSERT INTO probes VALUES (?,?,?,?,?)').run(planId,transferSlot(target).secretId,plan,ready,probeDigest([plan,ready]));
-      const catalog = new LocalReviewCatalog(dir);
-      const digest = catalog.get(planId)!.approval!.digest;
-      const approvedAt = catalog.approve(planId,digest).approval!.approvedAt!;
-      const corruptedId = 'probe-'+randomUUID();
-      probes.prepare('INSERT INTO probes VALUES (?,?,?,?,?)').run(corruptedId,transferSlot(target).secretId,plan,'{}','bad-checksum');
-      expect(catalog.list().find(item => item.id === id)?.status).toBe('Awaiting approval');
-      expect(catalog.get(planId)?.approval).toBeUndefined();
-      probes.prepare('DELETE FROM probes WHERE id=?').run(corruptedId);
-      const failed = JSON.stringify({status:'failed',finishedAt:new Date().toISOString(),marker:'hidden-private-material',operatorReadVerified:true});
-      probes.prepare('UPDATE probes SET run=?,digest=?').run(failed,probeDigest([plan,failed]));
-      const reviewed = catalog.get(planId)!;
-      expect(reviewed.details.join(' ')).toContain(approvedAt);
-      expect(reviewed.details).toContain('Approved for this access check.');
-      expect(reviewed.status).toBe('Failed');
-      expect(reviewed.approval).toBeUndefined();
-      expect(catalog.get(planId+'-result')).toMatchObject({kind:'result',status:'Failed',planId});
-      expect(JSON.stringify(catalog.list())).not.toContain('hidden-private-material');
-    } finally { probes.close(); }
-  });
-
   it('projects failed command envelopes and migration results without treating either as consent', () => {
     const reports = path.join(dir,'reports'), migration = randomUUID(), catalog = new LocalReviewCatalog(dir);
     fs.writeFileSync(path.join(reports,'failed-result.json'),JSON.stringify({ok:false,error:{message:'hidden-private-material',
-      details:{planId:id,operatorReadVerified:true,fileEvidence:{outcome:'readable',media:{status:200,classification:'readable'}}}}}));
+      details:{planId:id,operatorReadVerified:true}}}));
     expect(catalog.get('failed-result')).toMatchObject({status:'Reported failure',planId:id});
-    expect(catalog.get('failed-result')?.details.join(' ')).toContain('HTTP 200');
+    expect(catalog.get('failed-result')?.details.join(' ')).toContain('verified its contents');
     expect(catalog.get(id)?.status).toBe('Awaiting approval');
     const comparison = {kind:'migration-verification',sourceEnvironment:'production',targetEnvironment:'target',
       outcome:'verified',tables:5,rows:'761',checkedBuckets:2,matchedBuckets:2,token:'hidden-private-material'};
@@ -374,7 +307,7 @@ describe('local review catalog', () => {
     const reports = path.join(dir,'reports');
     fs.writeFileSync(path.join(reports,'web-deploy.html'), '<div><dt>Plan ID</dt><dd>'+id+'</dd></div><script>hidden-private-material</script>');
     fs.writeFileSync(path.join(reports,'web-result.json'), JSON.stringify({ok:true,data:{success:true,mode:'confirm',planId:id,
-      operatorReadVerified:true, fileEvidence:{outcome:'denied',media:{status:403,classification:'permission-denied'}},
+      operatorReadVerified:true,
       message:'hidden-private-material',token:'hidden-private-material'}}));
     fs.symlinkSync(path.join(reports,'web-result.json'),path.join(reports,'outsider-result.json'));
     fs.writeFileSync(path.join(reports,'settings.json'), '{"token":"hidden-private-material"}');
@@ -382,7 +315,7 @@ describe('local review catalog', () => {
     expect(catalog.get('web-deploy.html')?.id).toBe(id);
     const result = catalog.get('web-result.json');
     expect(result).toMatchObject({kind:'result',planId:id});
-    expect(result?.details.join(' ')).toMatch(/403/);
+    expect(result?.details.join(' ')).toContain('verified its contents');
     expect(result?.approval).toBeUndefined();
     expect(JSON.stringify(catalog.list())).not.toContain('hidden-private-material');
     expect(catalog.get('outsider-result.json')).toBeUndefined();

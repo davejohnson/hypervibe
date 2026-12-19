@@ -1,5 +1,4 @@
 import { traceRequest } from '../application/request-trace.js';
-import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { detectProviderName } from '../domain/services/provider-logs.service.js';
@@ -89,14 +88,9 @@ async function readProviderLogs<T>(
 }
 
 export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: CommandContext): void {
-  const emailLogEvidence = providerRegistry.getMetadata('sendgrid')?.maturity?.integration?.emailLogs?.summary;
   commands.register(
     'hv_logs',
-    [
-      'Fetch runtime service logs, Google Cloud release command output, build logs, recent deployments, Stripe webhook status, or sanitized SendGrid delivery logs. SendGrid requires explicit project and env.',
-      emailLogEvidence,
-      'Recognized selectors that do not apply to the source are ignored with a warning.',
-    ].filter(Boolean).join(' '),
+    'Fetch runtime service logs, Google Cloud release-command output, build logs, recent deployments, request traces, Stripe webhook status, or sanitized SendGrid delivery logs (requires explicit project and env). Unapplicable selectors are ignored with a warning.',
     {
       project: projectField,
       env: envField,

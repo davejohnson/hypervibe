@@ -1,7 +1,7 @@
 import { CI_ROLLBACK_NOTE } from '../domain/plan/plan-notes.js';
 import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
-import { planIdMeta, transferAccessCheckScope, transferFileAccessCheckScope, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { planIdMeta, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
 import { actionTitle, buildReportMap, humanize, isNamedResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
 import { planReportBrowser } from './plan-report-browser.js';
@@ -62,11 +62,11 @@ function notice(label: string, messages: string[], className: string, detail?: {
 function folded(label: string, messages: string[]) {
   return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul></details>` : '';
 }
-function node(group: MapGroup, accessCheck: boolean) {
+function node(group: MapGroup) {
   const provider = providerName(group.provider);
   const first = group.actions[0];
   const named = isNamedResource(first);
-  const title = named || (accessCheck && group.actions.length === 1) ? first.name : group.title;
+  const title = named ? first.name : group.title;
   const subtitle = [provider, named ? humanize(first.kind) : '', quantity(group.actions.length, 'action')].filter(Boolean).join(' · ');
   const changes = Object.keys(types).flatMap((type) => {
     const count = group.actions.filter(action => reviewType(action) === type).length;
@@ -81,11 +81,11 @@ function node(group: MapGroup, accessCheck: boolean) {
     <span class="map-arrow" aria-hidden="true">›</span></a>`;
 }
 
-function mapSection(map: ReturnType<typeof buildReportMap>, accessCheck: boolean) {
+function mapSection(map: ReturnType<typeof buildReportMap>) {
   if (!map.groups.length) return '';
   const zones = lanes.map(lane => {
     const groups = map.groups.filter(group => group.lane === lane);
-    return groups.length ? `<div class="map-zone"><h3>${lane}</h3>${groups.map(group => node(group, accessCheck)).join('')}</div>` : '';
+    return groups.length ? `<div class="map-zone"><h3>${lane}</h3>${groups.map(group => node(group)).join('')}</div>` : '';
   }).join('');
   return `<section id="resource-map" aria-labelledby="map-title"><div class="section-head"><h2 id="map-title">Resource map</h2>
     <a href="#review">View all actions ↓</a></div>
@@ -166,14 +166,10 @@ export const inBrief = (effect: string | undefined, cost = false) => (effect ?? 
 
 /** The decision and the export share the same preview. The complete list stays in plan order. */
 export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeof describePlanAction>): string {
-  const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
   const pending = proposedActions(report);
-  const oneListedAction = !accessCheck && pending.length === 1 && !pending[0]!.repositoryFiles?.length;
-  const badges = attentionBadges(accessCheck ? report.actions : pending, oneListedAction);
+  const oneListedAction = pending.length === 1 && !pending[0]!.repositoryFiles?.length;
+  const badges = attentionBadges(pending, oneListedAction);
   const flags = badges ? `<span class="badges">${badges}</span>` : '';
-  if (accessCheck) {
-    return flags ? `<p class="headline">${flags}</p>` : '';
-  }
   if (single) {
     const effect = inBrief(single.effect, true);
     return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planEffect(report, pending[0], effect)}</p>` : '') + flags;
@@ -335,9 +331,9 @@ ${keys.size ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the p
   }).join('');
 }
 
-function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], accessCheck: boolean, lightTone: boolean, report: PlanReport) {
+function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], lightTone: boolean, report: PlanReport) {
   const type = reviewType(action);
-  const copy = accessCheck ? { title: actionTitle(action), effect: action.reason } : describePlanAction(action, lightTone, report);
+  const copy = describePlanAction(action, lightTone, report);
   const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
   const flags = [
     action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
@@ -355,26 +351,25 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${planText(report, action.reason)}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
     ${name}
-    ${accessCheck ? '' : fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
+    ${fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
     ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}</dl></div></details></li>`;
 }
 
 export function renderPlanActions(report: PlanReport): string {
-  const accessCheck = report.scope === transferFileAccessCheckScope || report.scope === transferAccessCheckScope;
   // The action list omits resources that already match.
-  // One that still needs the reader's OK stays. An access check is a list of checks, not changes, so it shows every one.
-  const actions = accessCheck ? report.actions : report.actions.filter(action => !leftAlone(action));
+  // One that still needs the reader's OK stays.
+  const actions = report.actions.filter(action => !leftAlone(action));
   const map = buildReportMap(actions);
   const indexes = new Map<string, number | null>();
   actions.forEach((action, i) => indexes.set(action.id, indexes.has(action.id) ? null : i));
   const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
   const titles = actions.map(actionTitle);
-  const lightTone = !accessCheck && lightToneFor(report);
+  const lightTone = lightToneFor(report);
   // Short plans can be scanned without search controls.
-  const brief = !accessCheck && actions.length <= 3;
+  const brief = actions.length <= 3;
   const rows = actions.map((action, index) =>
-    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, accessCheck, lightTone, report)).join('');
-  return `${mapSection(map, accessCheck)}
+    actionRow(action, index, map.groupByAction.get(action)!, indexes, titles, lightTone, report)).join('');
+  return `${mapSection(map)}
 <section aria-labelledby="review"><div class="section-head"><h2 tabindex="-1" id="review">Plan actions</h2>${brief ? '' : `<span class="muted">${quantity(actions.length, 'action')}</span>`}</div>
 ${rows ? `<div class="review-scope" id="selected-group" hidden><a id="back-map" class="button" href="#resource-map">← Back to map</a><strong id="group-name"></strong></div>
 ${brief ? '' : `<div class="tools" data-interactive hidden><label>Search actions<input type="search" id="search" placeholder="Search by name"></label>
@@ -482,21 +477,14 @@ export function renderPlanFacts(report: PlanReport, localReview = false): string
       : escape(value)}` : ''),
     localReview ? '' : `Created ${timeTag(report.createdAt)}`,
   ].filter(Boolean).map(item => `<span>${item}</span>`).join('');
-  // What a file copy moves between, and how a whole plan is approved, are part of what is being agreed to and stay as they were.
   const metadata = [
-    ...(report.bucketCopy ? [
-      fact('Railway source bucket', escape(report.bucketCopy.sourceBucket)),
-      fact('Google Cloud destination bucket', `<a href="https://console.cloud.google.com/storage/browser/${encodeURIComponent(report.bucketCopy.targetBucket)}" target="_blank" rel="noopener noreferrer">${escape(report.bucketCopy.targetBucket)}</a>`),
-      fact('Copy job account', escape(report.bucketCopy.copyAccount)),
-    ] : []),
     fact('Approval', !localReview && report.approval === 'whole-plan' ? 'Approve the whole plan in the chat or terminal where you requested it.' : undefined),
   ].join('');
   return `${where ? `<p class="where">${where}</p>` : ''}${metadata ? `<dl class="meta">${metadata}</dl>` : ''}`;
 }
 
 export function renderPlanReportHtml(report: PlanReport, options: { localReview?: boolean } = {}): string {
-  const title = report.scope === transferFileAccessCheckScope ? 'Export file access check'
-    : report.scope === transferAccessCheckScope ? 'Transfer access check' : 'Infrastructure plan';
+  const title = 'Infrastructure plan';
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${planReportPolicy}">
 <meta name="viewport" content="width=device-width,initial-scale=1">${planIdMeta(report.planId)}<title>${escape(report.project)} · ${title} · Hypervibe</title>

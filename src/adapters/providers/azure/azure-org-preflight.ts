@@ -55,6 +55,7 @@ export async function probeAzureOrgPolicies(params: AzureOrgPreflightParams): Pr
         const response = await fetchImpl(nextUrl, {
           method: 'GET',
           headers: { Authorization: `Bearer ${params.armToken}` },
+          signal: AbortSignal.timeout(5_000),
         });
         if (!response.ok) {
           unchecked.push('azure-policy-assignments');
@@ -121,6 +122,7 @@ export async function probeAzureOrgPolicies(params: AzureOrgPreflightParams): Pr
       const response = await fetchImpl('https://graph.microsoft.com/v1.0/policies/authorizationPolicy', {
         method: 'GET',
         headers: { Authorization: `Bearer ${params.graphToken}` },
+        signal: AbortSignal.timeout(5_000),
       });
       if (!response.ok) {
         unchecked.push('azure-entra-authorization-policy');

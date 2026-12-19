@@ -23,10 +23,7 @@ export interface SecretScopeSetupInput extends GcpSecretScopeDescriptor {
   runtimeProjectRoles: string[];
 }
 
-/**
- * Secret Accessor on everything except the named secrets and their versions.
- * Same expression shape as the migration copy-secret restriction (transfer-isolation.ts).
- */
+/** Secret Accessor on everything except the named secrets and their versions. */
 export function secretExclusionCondition(projectNumber: string, secretIds: string[]) {
   const names = [...secretIds].sort().map((id) => `projects/${projectNumber}/secrets/${id}`);
   const clauses = names.map((name) => `resource.name != ${JSON.stringify(name)} && !resource.name.startsWith(${JSON.stringify(`${name}/versions/`)})`);

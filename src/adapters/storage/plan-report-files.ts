@@ -10,7 +10,6 @@ import { ProjectRepository } from '../db/repositories/project.repository.js';
 import { savedWorkflowReviewActions } from './saved-workflow-review.js';
 import { planReportPath, writePlanReport } from './write-plan-report.js';
 
-export { findTransferAccessProbeReport } from './transfer-access-probe.js';
 export { findSavedSetupReport } from './gcp-setup-report.js';
 
 let memoryReports: string | undefined;

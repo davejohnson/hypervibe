@@ -216,6 +216,4 @@ export interface TransferResources {
   jobUid?: string;
   /** When this record was last written (ms since 1970): at the start of a copy job, and again just before its run is requested. */
   recordedAt?: number;
-  /** Written before jobs.create and advanced durably before the first :run request. */
-  probe?: { stage: 'before-run' | 'run-may-be-submitted'; serviceAccount: string; etag?: string };
 }

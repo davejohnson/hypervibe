@@ -7,7 +7,7 @@ import type { CommandContext } from '../application/context.js';
 import { projectField, envField } from './schemas.js';
 import { commandSuccess, commandError, wrapCommandHandler, HvError, CORRECT_CALL } from '../application/results.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
-import { findSavedSetupReport, findTransferAccessProbeReport } from '../adapters/storage/plan-report-files.js';
+import { findSavedSetupReport } from '../adapters/storage/plan-report-files.js';
 
 /**
  * Redact secret-bearing fields when returning stored run plans to chat.
@@ -64,9 +64,9 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       planId: z.string().min(1).optional().describe('Progress only. Follow the latest apply of this saved plan until you have its runId.'),
       waitSeconds: z.number().int().min(0).max(45).optional().describe('Progress only. Wait up to this many seconds for a change (default 0).'),
       afterReceipt: z.number().int().nonnegative().optional().describe('Progress only. Return immediately if the receipt count has changed for this runId.'),
-      project: projectField.describe('Filter or constrain runs by project. Required with gcpProjectId for a Google Cloud setup or transfer access report.'),
-      env: envField.describe('Filter or constrain ordinary runs by environment name.'),
-      gcpProjectId: z.string().min(1).optional().describe('Google Cloud project ID for a saved setup or transfer access plan. Only used with action="report" and project.'),
+      project: projectField.describe('Filter runs by project. Required with gcpProjectId for a Google Cloud setup report.'),
+      env: envField.describe('Filter ordinary runs by environment name.'),
+      gcpProjectId: z.string().min(1).optional().describe('Google Cloud project ID for a saved setup plan (action="report" with project only).'),
       limit: z.number().int().min(1).max(100).optional().describe('action=list/audit: max items to return (default: 20 runs, 50 audit events; maximum 100). action=get returns one run and ignores limit with a warning.'),
       resourceType: z.string().optional().describe('Audit filter: resource type (project, environment, run, ...)'),
       resourceId: z.string().optional().describe('Audit filter: resource id (used with resourceType)'),
@@ -78,7 +78,7 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
       }
       if (action !== 'mark-interrupted' && confirmStopped !== undefined) return commandError('VALIDATION', 'confirmStopped applies only to mark-interrupted.');
       if (gcpProjectId !== undefined && action !== 'report') {
-        throw new HvError('VALIDATION', 'gcpProjectId is only used for a Google Cloud setup or transfer access report.');
+        throw new HvError('VALIDATION', 'gcpProjectId is only used for a Google Cloud setup report.');
       }
       if (action === 'progress') {
         if ([limit, resourceType, resourceId, auditAction].some(value => value !== undefined)) {
@@ -155,20 +155,17 @@ export function registerHvDevxTools(commands: CommandRegistrar, ctx: CommandCont
           throw new HvError('VALIDATION', `runId is required for action="${action}".`);
         }
         const warnings = ignoredOptionWarnings('hv_runs', `action="${action}"`, { limit });
-        const transferAccessReport = runId.startsWith('probe-');
-        if (action === 'report' && (transferAccessReport || runId.startsWith('setup-'))) {
+        if (action === 'report' && runId.startsWith('setup-')) {
           if (!projectRef || !gcpProjectId || env !== undefined) {
             return commandError('VALIDATION', 'To reopen this Google Cloud report, supply project and gcpProjectId and omit env.');
           }
           const project = ctx.resolveProjectOrThrow({ project: projectRef });
-          const report = transferAccessReport
-            ? await findTransferAccessProbeReport(project.id, gcpProjectId, runId)
-            : findSavedSetupReport(project.id, gcpProjectId, runId, project.name);
+          const report = findSavedSetupReport(project.id, gcpProjectId, runId, project.name);
           if (!report) return commandError('NOT_FOUND', `Plan ${runId} was not found in this project.`);
           return commandSuccess({ planId: runId, ...report }, { warnings });
         }
         if (gcpProjectId !== undefined) {
-          return commandError('VALIDATION', 'Use gcpProjectId with a Google Cloud setup or transfer access plan ID.');
+          return commandError('VALIDATION', 'Use gcpProjectId with a Google Cloud setup plan ID.');
         }
         const run = ctx.repos.runs.findById(runId);
         if (!run) {

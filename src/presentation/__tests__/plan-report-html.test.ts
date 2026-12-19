@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { makePlanReport, planIdInSavedReport, type PlanReport, type PlanReportAction } from '../../domain/plan/plan-report.js';
+import { planIdInSavedReport, type PlanReport, type PlanReportAction } from '../../domain/plan/plan-report.js';
 import { reviewDetail } from '../local-review.js';
 import { pageShell } from '../../application/local-paste-page.js';
 import { renderPlanReportHtml } from '../plan-report-html.js';
@@ -25,17 +25,6 @@ const filler = ['one', 'two', 'three'].map(name => action('filler:' + name, 'fil
 const rowsOf = (html: string, type: string) => (html.match(new RegExp(`class="action-row" data-action="[^"]*" data-type="${type}"`, 'g')) ?? []).length;
 
 describe('standalone infrastructure plan report', () => {
-  it('shows exactly which buckets and account the user is approving and when the files move', () => {
-    const scope = { storageName: 'documents', sourceBucket: 'documents-railway-abc', targetBucket: 'gcp-documents-example',
-      copyAccount: 'copy@example.iam.gserviceaccount.com' };
-    const input = { ...report([]), scope: 'Google Cloud project setup', setupPurpose: 'railway-bucket-copy' as const };
-    const html = renderPlanReportHtml(makePlanReport({ ...input, bucketCopy: scope }), { localReview: true });
-    expect(html).toContain(scope.sourceBucket);
-    expect(html).toContain('href="https://console.cloud.google.com/storage/browser/' + scope.targetBucket + '"');
-    expect(html).toContain(scope.copyAccount);
-    expect(html).toContain('separate approval');
-    expect(makePlanReport({ ...input, bucketCopy: { ...scope, targetBucket: '../secret' } }).bucketCopy).toBeUndefined();
-  });
   it('distinguishes the stored secret and its read permission, including previously saved plans', () => {
     const key = 'hv-example-api-key';
     const stored = action('secret-container:' + key, key, { kind: 'secret', type: 'noop' });
@@ -229,54 +218,10 @@ describe('standalone infrastructure plan report', () => {
     expect(html).not.toContain('class="map-canvas"');
   });
 
-  it('presents the reviewed access check without attributing future results to an infrastructure plan', () => {
-    const html = renderPlanReportHtml(report([action('app-read', 'App read check')], {
-      scope: 'Google Cloud transfer access check', approval: 'whole-plan',
-    }));
-    expect(html).toContain('<span class="brand-topic">Transfer access check</span>');
-    expect(html).toContain('Google Cloud transfer access check');
-    expect(html).toContain('<span class="node-title">App read check</span>');
-    expect(html).not.toMatch(/infrastructure plan|verified at planning time/i);
-  });
-
   it('explains how approval works when reviewing a saved project setup', () => {
     const setup = report([action('create-project', 'Google Cloud project')], { approval: 'whole-plan' });
     expect(renderPlanReportHtml(setup)).toContain('Approve the whole plan in the chat or terminal where you requested it.');
     expect(renderPlanReportHtml(report([]))).not.toContain('Approve the whole plan');
-  });
-
-  it('describes only the file and the app job in an export file access check', () => {
-    const html = renderPlanReportHtml(report([action('app', 'Check direct file access'),
-      action('cleanup', 'Remove test resources', { reason: 'The deleted file is recoverable for 7 days.' })], {
-      scope: 'Google Cloud export file access check', approval: 'whole-plan',
-    }));
-    expect(html).toContain('<span class="brand-topic">Export file access check</span>');
-    expect(html).toMatch(/one temporary Cloud Run job/i);
-    expect(html).toMatch(/app account/i);
-    expect(html).toContain('7 days');
-    expect(html).not.toMatch(/infrastructure plan|verified at planning time|two temporary Cloud Run jobs|test secret|copy account/i);
-  });
-
-  it('explains replacing app access grants without reporting a data replacement or suppressing a real warning', () => {
-    const actions = [action('runtime-access', 'App access to secrets', { type: 'replace' }),
-      action('transfer-slot:secret:fixture', 'The copy job’s secret', { kind: 'secret', type: 'noop' })];
-    const html = renderPlanReportHtml(report(actions, { scope: 'Google Cloud project setup',
-      setupPurpose: 'railway-transfer-isolation', warnings: ['A separate permission requires review.'] }));
-    expect(html).toContain('The two permissions reviewed here belong to the app');
-    expect(html).toContain('the contents of temporary database exports');
-    expect(html).toContain('A separate permission requires review.');
-    expect(html).not.toContain('This plan reserves an empty Google Cloud secret');
-  });
-
-  it('takes the reader from the copy explanation to the reserved secret when its row is unambiguous', () => {
-    const scope = { scope: 'Google Cloud project setup', setupPurpose: 'railway-transfer' as const };
-    const unrelated = action('secret:app', 'App API key', { kind: 'secret', type: 'noop' });
-    const slot = action('transfer-slot:secret:one', 'Empty migration secret', { kind: 'secret' });
-    const render = (actions: PlanReportAction[]) => renderPlanReportHtml(report(actions, scope));
-    const link = '<a href="#action-1">View the secret in this plan</a>';
-    expect(render([unrelated, slot])).toContain(link);
-    expect(render([unrelated, { ...slot, type: 'noop' }])).toContain(link);
-    expect(render([slot, { ...slot, id: 'transfer-slot:secret:two' }])).not.toContain('View the secret in this plan');
   });
 
   it('escapes every untrusted text boundary and embeds only its hashed script and stylesheet', () => {

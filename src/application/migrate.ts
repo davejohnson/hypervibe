@@ -627,15 +627,13 @@ async function runMigration(ctx: CommandContext, params: MigrationRunParams, lea
   // 3. Review runtime-secret names. Containers are prepared through the engine before values move.
   let pendingSecretValues: Record<string, string> | undefined;
   if (pendingTransfer && params.copyOnly !== 'preview') {
-    const retry = params.copyData && params.refreshData && !params.verifyOnly && !params.cutover;
-    const copyJob = !pendingTransfer.probe;
-    const wait = copyJob ? transferSettleMinutes(pendingTransfer) : 0;
+    const wait = transferSettleMinutes(pendingTransfer);
     // A copy job that is not there yet may still appear while its creation is in flight: its record is kept until that time has passed.
-    const inFlight = copyJob && !pendingTransfer.jobUid && wait > 0;
+    const inFlight = !pendingTransfer.jobUid && wait > 0;
     // Finishing a copy job's cleanup removes only what carries that transfer's own mark and has ended or never ran, so any run may do it.
     const cleared = (!inFlight && await verifyTransferResourcesAbsent(scope, pendingTransfer))
-      || ((retry || copyJob) && await recoverTerminalTransferResources(scope, pendingTransfer));
-    if (!cleared && copyJob && wait > 0) {
+      || await recoverTerminalTransferResources(scope, pendingTransfer);
+    if (!cleared && wait > 0) {
       return { status: 'blocked', message: `The previous transfer into ${params.to} (job ${pendingTransfer.jobId}) was interrupted and may still be settling. Try again in ${wait} minute${wait === 1 ? '' : 's'}; what it left is then removed first. Nothing new was started.` };
     }
     if (!cleared) {

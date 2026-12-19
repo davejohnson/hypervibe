@@ -25,6 +25,7 @@ interface EffectiveOrgPolicy {
 
 export interface GcpOrgPreflightParams {
   accessToken: string;
+  hypervibeProjectName?: string;
   orgId?: string;
   projectId?: string;
   /** True when the GCP project already exists so effective policies are read at project scope (merging org + folder + project overrides). */
@@ -141,19 +142,19 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
   const unchecked: string[] = [];
 
   // For an existing project, query effective org policies at project scope so project-level
-  // overrides (and stricter project policies) are accurately observed; for brand-new projects,
-  // query the target organization.
+  // overrides (and stricter project policies) are accurately observed; for brand-new projects
+  // (projectExists === false), query the target organization (or skip when no org exists).
   const policyParent = params.projectExists && params.projectId
     ? `projects/${params.projectId}`
     : params.orgId
       ? `organizations/${params.orgId}`
-      : params.projectId
+      : params.projectExists !== false && params.projectId
         ? `projects/${params.projectId}`
         : undefined;
-  // Deny Admin is evaluated at organization scope when orgId is known, with project fallback for folder-owned projects.
+  // Deny Admin is evaluated at organization scope when orgId is known, or on an existing project.
   const denyAdminParent = params.orgId
     ? `organizations/${params.orgId}`
-    : params.projectId
+    : params.projectExists !== false && params.projectId
       ? `projects/${params.projectId}`
       : undefined;
 
@@ -169,7 +170,7 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
   const readEffectivePolicy = async (constraint: string): Promise<EffectiveOrgPolicy | 'unchecked'> => {
     try {
       const url = `https://orgpolicy.googleapis.com/v2/${policyParent}/policies/${constraint}:getEffectivePolicy`;
-      const response = await fetchImpl(url, { method: 'GET', headers });
+      const response = await fetchImpl(url, { method: 'GET', headers, signal: AbortSignal.timeout(5_000) });
       if (response.status === 404) return {};
       if (!response.ok) return 'unchecked';
       return (await response.json()) as EffectiveOrgPolicy;
@@ -185,6 +186,7 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
         method: 'POST',
         headers,
         body: JSON.stringify({ permissions }),
+        signal: AbortSignal.timeout(5_000),
       });
       if (!response.ok) return 'unchecked';
       const body = (await response.json()) as { permissions?: string[] };
@@ -284,8 +286,8 @@ export async function probeGcpOrgPolicies(params: GcpOrgPreflightParams): Promis
           policy: 'constraints/iam.disableServiceAccountKeyCreation',
           severity: 'warning',
           summary: 'Google Cloud organization policy blocks creating static service-account JSON keys.',
-          remediation: 'Sign in with a personal Google account via Application Default Credentials so Hypervibe uses keyless service-account impersonation automatically.',
-          command: 'gcloud auth application-default login',
+          remediation: 'Sign in with a personal Google account for this project through Hypervibe so it uses keyless service-account impersonation automatically.',
+          command: `hypervibe connections --project ${params.hypervibeProjectName ?? '<PROJECT>'} --provider cloudrun --action login`,
           consoleUrl: 'https://console.cloud.google.com/iam-admin/orgpolicies/iam-disableServiceAccountKeyCreation',
         });
       }

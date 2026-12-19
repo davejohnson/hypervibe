@@ -157,8 +157,6 @@ function actionLabel(action: PlanReportAction): string {
     if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
   }
   if (changesSendGridSendingKey(action)) return 'Update the key the app uses to send email through SendGrid';
-  // Transfer setup records the exact account, empty container or read grant as its label.
-  if (type === 'create' && action.provider === 'gcp' && /^transfer-slot:(?:account|secret|read):/.test(id)) return name;
   if (isSecretReadPermission(action)) {
     if (type === 'create') return 'Allow the app to read ' + name;
     if (type === 'destroy') return 'Remove the app’s read permission for ' + name;

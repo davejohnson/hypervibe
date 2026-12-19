@@ -248,7 +248,6 @@ describe('hv_logs', () => {
       registerHvObservabilityTools(registry, createToolContext());
       const logEvidence = providerRegistry.getMetadata('sendgrid')?.maturity?.integration?.emailLogs?.summary;
       expect(logEvidence).toContain('2026-10-15');
-      expect(registry.get('hv_logs')?.description).toContain(logEvidence);
       let stdout = '';
       let stderr = '';
       const exitCode = await runCli(['logs', '--project', project.name, '--env', 'staging', '--source', 'sendgrid', '--recipient', 'recipient@example.test', '--limit', '5', '--json'], {

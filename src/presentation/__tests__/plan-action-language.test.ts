@@ -268,19 +268,6 @@ describe('explaining plan actions to an app builder', () => {
     expect(html).toContain('ABCDEF-123456-ABCDEF');
   });
 
-  it('names the empty migration secret beside approval and in the exported setup plan', () => {
-    const suffix = '0123456789abcdef0123';
-    const name = 'Empty migration secret container · hv-transfer-' + suffix;
-    const address = 'google_secret_manager_secret.transfer_' + suffix;
-    const input = makePlanReport({ planId: 'setup-example', project: 'example', scope: 'Google Cloud project setup',
-      setupPurpose: 'railway-transfer', approval: 'whole-plan',
-      actions: [step('create', 'secret', name, { id: 'transfer-slot:secret:' + suffix,
-        resource: { kind: 'secret', name, provider: 'gcp' }, metadata: { engineSegment: { addresses: [address] } } })] });
-    const local = decision(input);
-    expect(beforeApproval(local)).toContain(name);
-    expect(renderPlanReportHtml(input)).toContain('<span class="action-name">' + name + '</span>');
-  });
-
   it('names the resource, setting and data at risk before approval and in the closed action rows', () => {
     const input = report([
       step('create', 'queue', 'receipts'),

@@ -11,13 +11,10 @@ describe('command presentation', () => {
     expect.soft(waiting).toContain(key.recommendedSetupUrl);
     expect.soft(waiting).toContain(key.setupDocsUrl);
     expect.soft(formatCommandResult('hv_cloud_connections', commandSuccess({ status: 'partial' }))).toContain('CONNECTIONS PARTIAL');
-    const review = 'https://hypervibe.dev/app/workflow-access?source=a%2Fb&target=a%2Fc&workflow=test.yml';
     const setup = connectionSetupDetails('github', { project: 'demo', requiredCredentialKeys: ['packageReadToken'] });
     const ci = formatCommandResult('hv_ci_status', commandSuccess({
-      workflowAccess: [{ workflow: 'test.yml', target: 'a/c', secretName: 'READ', recommendedSetupUrl: review }],
       diagnostics: [{ code: 'GHCR_IMAGE_PULL_FORBIDDEN', connectionSetup: setup }],
     }));
-    expect.soft(ci).toContain(review);
     expect.soft(ci).toContain(setup.recommendedSetupUrl);
     expect.soft(ci).toContain(setup.setupDocsUrl);
   });

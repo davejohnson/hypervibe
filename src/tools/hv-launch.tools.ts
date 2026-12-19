@@ -15,7 +15,7 @@ import { projectField, envField } from './schemas.js';
 export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_launch',
-    'Launch the selected site on Google Cloud, AWS or Azure. Connect the cloud, review infrastructure changes, release the code and return its public address. For a custom hostname, report HTTPS readiness separately. It stops only for decisions a person must make: choosing a billing account (status=needs_billing_choice → ask, then call again with billingAccountName), choosing an Azure subscription (status=needs_subscription → ask, then call again with azureSubscriptionId) and approving actions that cost money or delete data (status=needs_confirmation → show the changes and estimated monthly cost, then call again with the returned planId and exactly confirmActions). Call it again after pending results. Never substitute provider CLIs for a stop point.',
+    'Launch an environment on Google Cloud, AWS, or Azure: connect the cloud, plan/apply infrastructure, release code, and return the public URL (reporting custom-domain HTTPS readiness separately). Stops only for human decisions (needs_billing_choice, needs_subscription, needs_access, needs_confirmation). Call again after pending results; never substitute provider CLIs.',
     {
       project: projectField,
       env: envField,

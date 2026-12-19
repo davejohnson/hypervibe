@@ -5,9 +5,6 @@ import { reportField } from './plan-report-fields.js';
 import { parse as parseDomain } from 'tldts';
 import { dnsHostnameSchema } from '../spec/dns.schema.js';
 
-export const transferAccessCheckScope = 'Google Cloud transfer access check';
-export const transferFileAccessCheckScope = 'Google Cloud export file access check';
-
 export interface PlanReportAction {
   id: string;
   type: PlanActionType;
@@ -48,8 +45,7 @@ export interface PlanReport {
   hostingProvider?: 'cloudrun' | 'aws' | 'azure' | 'railway';
   siteHostname?: string;
   scope: string;
-  setupPurpose?: 'google-project-rename' | 'railway-transfer' | 'railway-transfer-isolation' | 'railway-bucket-copy';
-  bucketCopy?: { storageName: string; sourceBucket: string; targetBucket: string; copyAccount: string };
+  setupPurpose?: 'google-project-rename';
   bootstrapConnection?: { scope: string; deploymentAccount: string };
   bootstrapCapabilityAccess?: string[];
   ciReleaseAccess?: string[];
@@ -209,18 +205,10 @@ export function actionForReport(value: unknown, confirmIds?: ReadonlySet<string>
   };
 }
 
-export function reportBucketCopy(value: unknown): PlanReport['bucketCopy'] {
-  const item = record(value);
-  const safeName = (field: unknown): field is string => typeof field === 'string' && /^[A-Za-z0-9][A-Za-z0-9._@-]{0,253}$/.test(field);
-  if (!item || !safeName(item.storageName) || !safeName(item.sourceBucket) || !safeName(item.targetBucket) || !safeName(item.copyAccount)) return;
-  return { storageName: item.storageName, sourceBucket: item.sourceBucket, targetBucket: item.targetBucket, copyAccount: item.copyAccount };
-}
-
 export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | 'warnings'> & {
   actions: unknown; blocked?: unknown; warnings?: unknown;
   confirmActions?: readonly string[] | 'all';
 }): PlanReport {
-  const bucketCopy = input.setupPurpose === 'railway-bucket-copy' ? reportBucketCopy(input.bucketCopy) : undefined;
   const siteHostname = reportSiteHostname(input.siteHostname);
   const warnings = strings(input.warnings, reviewMessage);
   const blocked = new Set(strings(input.blocked, reviewMessage));
@@ -249,9 +237,7 @@ export function makePlanReport(input: Omit<PlanReport, 'actions' | 'blocked' | '
     ...(input.billingAccount ? { billingAccount: display(input.billingAccount) } : {}),
     ...(input.createdAt ? { createdAt: input.createdAt } : {}),
     ...(input.approval ? { approval: input.approval } : {}),
-    ...((input.setupPurpose === 'google-project-rename' || input.setupPurpose === 'railway-transfer' || input.setupPurpose === 'railway-transfer-isolation' || input.setupPurpose === 'railway-bucket-copy')
-      ? { setupPurpose: input.setupPurpose } : {}),
-    ...(bucketCopy && { bucketCopy }),
+    ...(input.setupPurpose === 'google-project-rename' ? { setupPurpose: input.setupPurpose } : {}),
     ...(input.bootstrapConnection && { bootstrapConnection: { scope: display(input.bootstrapConnection.scope), deploymentAccount: display(input.bootstrapConnection.deploymentAccount) } }),
     ...(Array.isArray(input.bootstrapCapabilityAccess) && { bootstrapCapabilityAccess: strings(input.bootstrapCapabilityAccess) }),
     ...(Array.isArray(input.runtimeObservationAccess) && { runtimeObservationAccess: strings(input.runtimeObservationAccess) }),

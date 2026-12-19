@@ -578,3 +578,145 @@ proof that data is gone.
 End with the practical outcome, exact public links where available, and any
 failed, skipped, pending, blocked, unsupported, or untested part. A command never
 attempted because a prerequisite failed is skipped, not failed.
+
+## Migrating between environments
+
+Use `hv_migrate` to move an app's data and settings between environments; it
+needs no separate transfer-access preparation.
+
+- **Inspecting a private Railway PostgreSQL source:** Call `hv_migrate` with
+  `inspectSource=true` (requires pre-registered SSH identity and trusted host
+  keys) to review one query returning PostgreSQL version, user-table count, and
+  estimated live rows. Works with any destination name, even undeclared. If the
+  source spec already records `database.version`, `hv_migrate` uses it directly
+  without SSH inspection.
+- **Target support:** New destinations default to OpenTofu-managed Google Cloud.
+  At `needs_setup_approval`, show the target/version changes and confirm with
+  `confirmSetup`. Empty first releases ask for `confirmRelease`. Existing AWS
+  destinations support importing runtime settings only (`settings_ready` ->
+  prepare infrastructure plan separately; data and traffic stay put). Guided
+  migration to Azure is unavailable.
+- **Data copy & limits:** Final cutover and large-data copies are not yet
+  live-verified; say so before relying on them. Before asking approval to copy,
+  disclose in plain words that while the copy job runs, source access is held in
+  a temporary secret in the target GCP project (which the app there could read)
+  and deleted when the job ends. Fresh post-copy comparison (`verifyOnly`) of a
+  private Railway database is refused; the copy's own check is its proof. Copy
+  and verification read objects across providers and can incur transfer charges.
+  A prior file receipt without byte verification needs a reviewed refresh before
+  release or cutover.
+- **Data-only rehearsal / refresh:** Use `hv_migrate` with `from`, `to`, and
+  `copyOnly="preview"` on an existing Google Cloud destination. Review database,
+  buckets, replacement, temporary access, and costs, then pass `confirmCopyOnly`.
+  Stop at `copied` and report verification. Keep `copyOnly` separate from full
+  migration flags.
+- **Full migration & cutover:** Full migration also stops at
+  `needs_secret_import` and `needs_copy_approval` while the source keeps serving.
+  Pass `refreshData=true` only after approval to replace a verified copy, and
+  `verifyOnly=true` where supported to compare rows/checksums/files. For
+  SendGrid Inbound Parse, check whether the callback targets Railway directly
+  (keeping the source needed) or moves with the public hostname (include its
+  downtime in the maintenance window and re-verify delivery after cutover). At
+  `needs_cutover_approval`, show the steps and maintenance window, then continue
+  with `cutover=true` and `confirmCutover=true`.
+
+## Managed databases, upgrades, and recovery
+
+- **Shared vs dedicated servers:** New AWS and Azure production/staging
+  databases share one app-owned server (configured once in `databaseServers.aws`
+  or `databaseServers.azure`). Set `database.placement: "dedicated"` for an
+  isolated server; if production already owns a dedicated server, staging cannot
+  join it—ask the owner before adding a separate billable server. On Google
+  Cloud, `database.placement: "app"` shares one Cloud SQL server; tearing down
+  an environment removes only its database and leaves the server billed until
+  removed via `hv_plan scope="shared-database" intent="remove"`. Placement cannot
+  be changed in place on an already-provisioned Cloud SQL database.
+- **Google Cloud shared server upgrades & connections:** All environments on a
+  shared Cloud SQL server share one PostgreSQL major version. Raising
+  `database.version` upgrades the whole server in place: warn the user which
+  environments are affected, that they will be unavailable for up to an hour
+  (~45 minutes on the smallest server), and that it is irreversible; never split
+  an environment onto its own server just to change versions. Each database on
+  that server defaults to 5 connections (max 20 total across the app's
+  environments); raise `database.connections` via `hv_spec` + `hv_plan` +
+  `hv_apply` (no app restart) if logs show "too many connections". AWS and Azure
+  do not impose a per-environment connection cap.
+- **Database-only app access (GCP):** New dedicated Cloud SQL databases record
+  `database.appAccess: "database-only"` (can migrate schema, no server admin
+  rights). Existing dedicated instances can opt in via `hv_spec` and confirming
+  `database-access:postgres` in `hv_plan` (preserves password, removes public
+  DB access, keeps on-demand worker read access).
+- **Point-in-time / backup restore copy:** Set `database.restoreCopy.at` (or
+  `database.restoreCopy.backupRunId` for a standard GCP backup) and review the
+  normal plan. Explain that the separate server contains every database on the
+  source and incurs charges until removed; keep app traffic on the existing
+  database unless asked to switch.
+
+## Domains, DNS, and redirects
+
+- **DNS selection:** Configure `environment.dns` independently of hosting
+  (Cloudflare, Google Cloud DNS, Route 53, or Azure DNS) using an existing
+  verified zone ID and scope (never infer ownership from a name match). Plan
+  DNS via `hv_plan`, apply its saved stage, and re-plan dependent work. All four
+  DNS backends have pinned-provider local coverage, while live apply,
+  propagation, and teardown remain live-unverified—state that gap honestly.
+- **Multiple hostnames:** Use `environment.domain` (plus optional
+  `domainService`) for the canonical hostname and `environment.domains` for
+  additional hostnames (inheriting the primary service unless specified). On
+  `needs_dns`, save the connected zone selection for every returned hostname in
+  one `hv_spec` update and continue; pending DNS changes batch into one plan
+  while verifying each hostname separately.
+- **Cloudflare `www` redirects:** For a public apex on Cloudflare DNS, leave
+  `www` out of serving hostnames unless the owner wants it served directly.
+  Hypervibe defaults to a permanent `www` -> apex redirect at Cloudflare once
+  the apex serves HTTPS (`hv_plan scope="domain-redirects"`). Verify the live
+  redirect before declaring both names working; resolve conflicts if `www`
+  already carries traffic. Set `domainRedirects: []` to opt out.
+- **Cloudflare Email Routing:** For declared `email.forwarding`, use
+  `hv_plan scope="email-routing"` via OpenTofu (destination addresses must accept
+  Cloudflare's verification email before planning rules; live-unverified).
+- **Cloud-specific HTTPS notes:** AWS uses CloudFront (apex requires Route 53 or
+  Cloudflare DNS; estimates include requests/transfer). Azure publishes the
+  route before issuing its managed certificate—warn of brief HTTPS interruption
+  if moving a live hostname. Re-run `hv_plan` to track pending certificates; a
+  pending certificate is not a completed deployment.
+- **DNS defaults & limits:** Public DNS, required HTTPS, no wildcards; preserve
+  existing DNSSEC and CAA policy. Managed Cloudflare web domains default to
+  proxied where supported (check `hv_status` / `hv_plan` for proxy drift). Zone
+  creation, DNSSEC/registrar edits, automatic CAA edits, private DNS, and
+  wildcards are unavailable. SendGrid records wait for observed domain
+  authorization; SendGrid email provisioning on GCP/AWS/Azure remains blocked
+  (see `hv_inspect({})` for current capability evidence).
+- **Moved-domain handoff & cleanup:** DNS ownership state currently requires the
+  originating installation ([issue #953](https://github.com/davejohnson/hypervibe/issues/953)),
+  except a moved address on GCP with `hosting.managementState: "project"` shares
+  its record via project cloud storage (live-unverified). If local and shared
+  records diverge, ask the user which to keep and pass `sharedRecord` on
+  `hv_plan scope="domain-handoff"` (never choose for them). After direct GCP
+  HTTPS is serving, `hv_plan scope="domain-handoff" retireForwarder=true`
+  reviews deleting the unused Cloudflare forwarding Worker.
+
+## Renaming environments, GitHub transfers, and teammates
+
+- **Rename an environment:** Call `hv_spec` with
+  `renameEnvironment: { from: "<old>", to: "<new>" }` and commit the updated
+  spec. Internal keys for cloud resources, workflows, env files, and secrets
+  stay intact; a name that still owns resources must be torn down before reuse.
+- **After a GitHub rename or transfer:** Open the new origin with published spec
+  and bindings (GCP projects with local state need the original computer).
+  Preview with `hv_spec` + `project` + `githubTransfer: { from: "<old-owner/repo>" }`.
+  Show the verified repository ID, old/new names, settings edit, Google
+  projects, sign-in status, and local connections whose scope will move; obtain
+  approval before repeating with `githubTransfer.confirm`. Commit and push for
+  teammates (each computer verifies independently with shared state). For a
+  shared Google CI identity, run `hv_launch stopAfter="ci-workflow"` on one
+  branch environment per GCP project and approve each updated OIDC rule.
+- **Moving to another computer / teammates:** Clone the repo and connect GitHub
+  and the cloud with your own credentials; Hypervibe reads `.hypervibe/spec.json`
+  and `.hypervibe/bindings.json`. For new GitHub-linked GCP/AWS/Azure projects,
+  approve the state storage and KMS key in the first `hv_plan`, then commit
+  bindings whenever a new state partition is recorded. To migrate an existing
+  local-state app to shared state, set `hosting.managementState: "project"` via
+  `hv_spec` on the machine holding local state, approve the setup and state
+  transfer plans separately, and commit the updated bindings. Personal logins
+  and the local Hypervibe database remain machine-local.

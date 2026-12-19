@@ -98,6 +98,35 @@ receipt that installation or login happened. Never export temporary sessions
 into CI/runtime or replay an earlier infrastructure confirmation after login.
 Unknown credential-chain errors do not establish missing authentication.
 
+### Provider connection recipes
+
+- **GitHub:** `hv_connections provider="github" action="connect"` signs in through
+  the browser with a short code so the person chooses repositories (no personal
+  token needed); call it again to wait for approval. Only when `connectionSetup`
+  requests a separate `read:packages` key for Railway to pull a private image,
+  share the prefilled link and run
+  `hv_connections provider="github" action="connect" role="packageReadToken"`.
+- **SendGrid, Railway, Cloudflare:** `hv_connections` with `action="connect"`
+  (and `scope="<domain>"` for Cloudflare) opens a local page that links to the
+  provider's key page, validates the pasted key, and stores it encrypted. Share
+  the link and call again once saved; do not ask the user to paste keys into
+  `.env` (existing private files still work via `credentialsRef`).
+- **AWS:** `hv_connections provider="aws" action="connect"` opens an AWS sign-in
+  where the person approves the listed changes (Hypervibe selects account and
+  region; do not ask). If AWS shows `400 Bad Request`, the browser has an expired
+  AWS session—tell the person to click "Sign out of AWS" and sign in again. When
+  setup asks for approval in chat, show the account, proposed access, and cost,
+  then pass the returned `setupPreviewId` and `awsAccountId`.
+- **Azure:** `hv_connections provider="azure" action="connect"` opens a Microsoft
+  sign-in (labeled "Microsoft Azure CLI"; nothing to install). Ask which
+  subscription pays only when multiple exist (`needs_subscription` ->
+  `azureSubscriptionId`). When setup asks for approval in chat, pass the
+  returned `setupPreviewId`, `azureSubscriptionId`, and `azureApproved=true`.
+- **AWS/Azure launch qualification:** `hv_launch` runs end to end on AWS and
+  Azure (including CI workflows via `hv_ci_status`), but new AWS/Azure paths
+  still need live qualification; do not claim a live deployment succeeded until
+  the run and `hv_health` confirm that environment.
+
 ## Two Google accounts on one computer
 
 When the person wants to use a different account for an app, run

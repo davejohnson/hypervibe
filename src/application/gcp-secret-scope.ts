@@ -3,7 +3,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
-import { getGcpProjectSetupContribution, getGcpRuntimeIsolation, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import {
   GCP_SECRET_SCOPE_CONTRIBUTION, gcpScopedSecrets, gcpScopedServices, gcpSecretScopeDescriptor, gcpSecretScopeProblems, gcpUnlockedSecrets,
   type GcpSecretScopeEnvironment,
@@ -116,9 +116,6 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
       .sort();
     return stop(`${environmentName} still has per-secret grants for the shared runtime identity from gcpRuntimeSecretGrants. Apply their removal before limiting a secret to named services: remove "services" from ${allScopedKeys.join(', ')}, run hv_plan and hv_apply, then add it back.`);
   }
-  if (getGcpRuntimeIsolation(project.id, context.gcpProjectId, context.runtimeServiceAccountEmail)) {
-    return stop('This Google Cloud project carries a migration copy restriction on the shared runtime identity. Secrets limited to named services cannot be combined with it yet.');
-  }
   const next = `Run ${secretScopePrepareCall(project, environmentName)} to preview the Google Cloud access change, then confirm it. It needs a Google Cloud administrator sign-in.`;
   const deployServiceAccountEmail = getCloudPreparation(project, 'cloudrun', environmentProjectId)?.deployServiceAccountEmail;
   if (!deployServiceAccountEmail) return stop('Google Cloud setup for this project has no recorded deployment identity. Run hv_connections provider="cloudrun" action="prepare" first.');
@@ -186,9 +183,6 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
     return { success: false, error: `Google Cloud project ${gcpProjectId} has no completed base setup with a separate runtime identity. Run hv_connections provider="cloudrun" action="prepare" first.` };
   }
   const runtimeServiceAccountEmail = preparation.runtimeServiceAccountEmail;
-  if (getGcpRuntimeIsolation(project.id, gcpProjectId, runtimeServiceAccountEmail)) {
-    return { success: false, error: 'This Google Cloud project carries a migration copy restriction on the shared runtime identity. Secrets limited to named services cannot be combined with it yet.' };
-  }
   const environments = gcpSecretScopeEnvironments(ctx, project, spec, gcpProjectId, environmentName);
   const problems = environments.flatMap((entry) => gcpSecretScopeProblems(spec, entry.name));
   if (problems.length) return { success: false, error: problems.join(' ') };

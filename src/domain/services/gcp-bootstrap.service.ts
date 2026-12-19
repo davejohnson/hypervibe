@@ -345,6 +345,7 @@ export async function runGcpBootstrap(
     const capabilityBreakdown = gcpBootstrapCapabilitySummaryLines(projectId.value, resolvedAddons, { useKeylessImpersonation });
     const rawOrgPreflight = mode === 'preview' && typeof client.probeOrgPolicies === 'function'
       ? await client.probeOrgPolicies({
+          hypervibeProjectName: params.project.name,
           ...(parent.orgId ? { orgId: parent.orgId } : {}),
           ...(parent.orgId || observation.project ? { projectId: projectId.value } : {}),
           projectExists: Boolean(observation.project),
