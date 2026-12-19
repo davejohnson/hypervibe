@@ -17,7 +17,7 @@ import type { EnginePlanResult } from '../../../adapters/engine/opentofu/engine.
 import { parseEnginePlan, translateEnginePlan } from '../../../adapters/engine/opentofu/plan-mapping.js';
 import { configurationDigest, engineStatePaths, ensureEngineStateDirectories } from '../../../adapters/engine/opentofu/workspace.js';
 import { recordStateWrite, stateWriteReceiptPath } from '../../../adapters/engine/opentofu/state-write.js';
-import { findSavedSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
+import { findSavedSetupReport, saveSetupReport } from '../../../adapters/storage/gcp-setup-report.js';
 
 let directory: string;
 beforeEach(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-shared-setup-')); });
@@ -163,7 +163,7 @@ describe('one saved project setup plan', () => {
     expect(readReviewHistory(directory).setups).toEqual(history);
     expect(managed.apply).toHaveBeenCalledTimes(1);
   });
-  it.each(['normal', 'failed', 'running', 'interrupted terminal write', 'legacy failed'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
+  it.each(['normal', 'failed', 'running', 'interrupted terminal write', 'legacy failed', 'pre-upgrade'] as const)('requires exact bucket job approval and verifies its %s execution', async status => {
     const coarseClock = status === 'interrupted terminal write' || status === 'legacy failed';
     if (coarseClock) {
       vi.useFakeTimers({ toFake: ['Date'] });
@@ -189,8 +189,15 @@ describe('one saved project setup plan', () => {
     const paths = engineStatePaths({ provider: 'gcp', projectId: params.projectId, environmentId: params.gcpProjectId,
       partition: 'project-shared' }, directory);
     ensureEngineStateDirectories(paths);
+    const bootstrap = buildGcpPreparationConfiguration(input);
+    if (status === 'pre-upgrade' || status === 'running') {
+      const original = buildGcpBootstrapConfiguration({ projectId: target.projectId, displayName: 'Original', billingAccountName: 'billingAccounts/123456-ABCDEF-789012',
+        deployServiceAccountEmail: input.deployServiceAccountEmail, runtimeServiceAccountEmail: runtime });
+      bootstrap.files['bootstrap.tf.json'] = original.files['bootstrap.tf.json'];
+      Object.assign(bootstrap.resources, original.resources);
+    }
     fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify({ contributions: {
-      bootstrap: buildGcpPreparationConfiguration(input), [slot.id]: slot.configuration, [isolation.id]: isolation.configuration,
+      bootstrap, [slot.id]: slot.configuration, [isolation.id]: isolation.configuration,
     } }), { mode: 0o600 });
 
     const jobPath = 'projects/example-project/locations/us-central1/jobs/' + job.jobId;
@@ -215,9 +222,10 @@ describe('one saved project setup plan', () => {
         engineSegment: { ...segment, addresses: (action.metadata!.engineSegment as {addresses:string[]}).addresses },
       } })) };
     });
+    let priorWrite = false;
     const deps = { engine: { ...managed, inspectState: async <T>(input: { project: (raw: unknown) => T }) => ({
       ok: true as const, present: true as const,
-      value: input.project({ values: { root_module: { resources: managed.apply.mock.calls.length ? rows : [] } } }),
+      value: input.project({ values: { root_module: { resources: priorWrite || managed.apply.mock.calls.length ? rows : [] } } }),
     }) } };
 
     const preview = await runGcpProjectSetup(params, deps);
@@ -233,9 +241,35 @@ describe('one saved project setup plan', () => {
 
     const file = fs.readdirSync(paths.plans).find(name => /^setup-[a-f0-9]{64}\.json$/.test(name))!;
     const saved = JSON.parse(fs.readFileSync(path.join(paths.plans, file), 'utf8'));
+    if (status === 'running') expect(fs.readFileSync(preview.htmlPath!, 'utf8')).not.toContain('123456-ABCDEF-789012');
+    if (status === 'pre-upgrade') {
+      // Version 0.1.54 carried the original bootstrap lifecycle into bucket-copy plans.
+      saved.configuration.files['bootstrap.tf.json'] = bootstrap.files['bootstrap.tf.json'];
+      const checksum = configurationDigest(saved.configuration);
+      saved.planned.segment.configurationDigest = checksum;
+      for (const action of saved.planned.actions) action.metadata.engineSegment.configurationDigest = checksum;
+      fs.writeFileSync(path.join(paths.plans, file), JSON.stringify(saved));
+      fs.writeFileSync(path.join(paths.plans, planId + '.config.json'), JSON.stringify(saved.configuration));
+      saveSetupReport(params, saved);
+    }
     const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, planId, saved);
     const display = JSON.parse(fs.readFileSync(path.join(paths.plans, planId + '.report.json'), 'utf8')).report;
     recordReviewApproval(directory, planId, digest, setupDataDigest(display), () => true);
+    if (status === 'pre-upgrade') {
+      expect(await runGcpProjectSetup(confirm, deps)).toMatchObject({ success: false, error: expect.stringContaining('changed since preview') });
+      reviewJournal.recordSetupReviewExecution(directory, params.projectId, params.gcpProjectId, planId, digest, 'running');
+      fs.writeFileSync(path.join(paths.root, 'setup-manifest.json'), JSON.stringify(saved.manifest));
+      fs.writeFileSync(paths.statePath, 'original encrypted state');
+      recordStateWrite(paths, planId);
+      fs.writeFileSync(paths.statePath, 'resulting encrypted state');
+      priorWrite = true;
+      const retry = { ...confirm, transferBucketJobReview: { scope, evidence: after } };
+      const result = await runGcpProjectSetup(retry, deps);
+      expect(result, result.error).toMatchObject({ success: true, planId, actions: [] });
+      expect(managed.apply).not.toHaveBeenCalled();
+      expect(managed.plan).toHaveBeenCalledOnce();
+      return;
+    }
     const changed = await runGcpProjectSetup({ ...confirm, transferBucketJobReview: { scope, evidence: {
       ...before, bucketTimeCreated: '2026-01-03T00:00:00Z',
     } } }, deps);

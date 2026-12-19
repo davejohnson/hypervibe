@@ -153,13 +153,29 @@ describe('recovery after a protected Google project was created before billing w
     expect((await f.preview({ contribution, observedUnlinkedProject: undefined, observedLinkedProject: linked })).success).toBe(true);
   });
 
-  it.each(['prepare-https-frontend', 'prepare-recaptcha-assessments'])('preserves the current payer for %s without changing the saved bootstrap configuration', (purpose) => {
+  it.each([
+    'observer_0123456789abcdef', 'prepare-https-frontend', 'prepare-recaptcha-assessments', 'prepare-base-us-central1',
+    'prepare-workers', 'prepare-secret-scope', 'ci-release', 'runtime-env1', 'bucket-backup-access-0123456789abcdef0123',
+    'transfer-isolation-0123456789abcdef0123',
+  ])('preserves the live payer and name for %s without changing the saved bootstrap configuration', (purpose) => {
     const original = bootstrap('222222-333333-444444');
     const saved = structuredClone(original);
     const setup = composeGcpProjectConfiguration({ bootstrap: original }, purpose);
-    expect(configuredBootstrapProject(setup).lifecycle).toMatchObject({ prevent_destroy: true, ignore_changes: expect.arrayContaining(['billing_account']) });
+    expect(configuredBootstrapProject(setup).lifecycle).toEqual({ prevent_destroy: true, ignore_changes: ['labels', 'billing_account', 'name'] });
     expect(original).toEqual(saved);
     expect(configuredBootstrapProject(composeGcpProjectConfiguration({ bootstrap: original }, 'bootstrap'))).toEqual(configuredBootstrapProject(saved));
+  });
+
+  it('leaves the original November project available for a separate billing review after monitoring', () => {
+    const original = bootstrap('ABC123-456789-DEF012');
+    const project = configuredBootstrapProject(original);
+    delete project.labels;
+    project.lifecycle = { prevent_destroy: true };
+    expect(setupDataDigest(original)).toBe('9aeeb58e10864d2cdf11ee01fd0ca1fc9815690b67862632768df1cba6f600af');
+    const setup = composeGcpProjectConfiguration({ bootstrap: original }, 'observer_0123456789abcdef');
+    expect(configuredBootstrapProject(setup).lifecycle).toEqual({ prevent_destroy: true, ignore_changes: ['billing_account', 'name'] });
+    expect(configuredBootstrapProject(composeGcpProjectConfiguration({ bootstrap: original }, 'bootstrap')).lifecycle).toEqual({ prevent_destroy: true });
+    expect(setupDataDigest(original)).toBe('9aeeb58e10864d2cdf11ee01fd0ca1fc9815690b67862632768df1cba6f600af');
   });
 
   it('offers no payer replacement when a lost first response leaves billing linked or unreadable', async () => {

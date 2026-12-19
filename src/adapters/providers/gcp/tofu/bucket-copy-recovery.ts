@@ -8,6 +8,7 @@ import { matchingReviewEngineFiles } from '../../../storage/local-review-engine.
 import { reviewJson } from '../../../storage/local-review-files.js';
 import { readReviewHistory, recordBucketJobVerification, reviewDigest, setupDataDigest as digest, type SetupExecution } from '../../../storage/review-authorization.js';
 import { matchesBucketCopyActions, type TransferBucketJobReview } from './bucket-copy-review.js';
+import { configuredBootstrapProject } from './project-state-recovery.js';
 import type { GcpProjectSetupParams, SetupManifest, SetupPreview } from './project-setup-executor.js';
 import type { transferBucketJob, TransferBucketJobEvidence } from './transfer-bucket-job.js';
 
@@ -62,8 +63,15 @@ export function bucketJobRecovery(
       reviewDigest('setup', params.projectId, params.gcpProjectId, id, saved) !== attempt.digest ||
       saved.reviewContributionId !== job.id || saved.setupPurpose !== 'railway-bucket-copy' ||
       !saved.planned?.ok || saved.planned.blockers.length || saved.planned.unmanagedDeletes.length ||
-      saved.planned.segmentId !== 'opentofu:' + id || digest(saved.manifest) !== digest(existing) ||
-      digest(saved.configuration) !== digest(configuration)) throw new Error(unverifiable);
+      saved.planned.segmentId !== 'opentofu:' + id || digest(saved.manifest) !== digest(existing)) throw new Error(unverifiable);
+  const approvedConfiguration = digest(saved.configuration);
+  if (approvedConfiguration !== digest(configuration)) {
+    // Earlier jobs used the original bootstrap lifecycle. Only read-only recovery can match that exact template.
+    if (!existing.contributions.bootstrap) throw new Error(unverifiable);
+    const earlier = structuredClone(configuration);
+    configuredBootstrapProject(earlier).lifecycle = configuredBootstrapProject(existing.contributions.bootstrap).lifecycle;
+    if (approvedConfiguration !== digest(earlier)) throw new Error(unverifiable);
+  }
   const creates = saved.planned.actions.filter(action => action.type !== 'noop');
   const addresses = new Set(creates.flatMap(action => engineSegmentOf(action)?.addresses ?? []));
   const before = { ...review.evidence, jobUid: addresses.has(job.addresses.job) ? null : uid,
@@ -80,7 +88,7 @@ export function bucketJobRecovery(
     const snapshot = reviewJson(path.join(paths.plans, id + '.report.json'));
     if (!snapshot || snapshot.projectId !== params.projectId || digest(snapshot.report) !== display ||
         snapshot.checksum !== setupReportChecksum(params.projectId, report) ||
-        digest(reviewJson(path.join(paths.plans, id + '.config.json')) ?? null) !== digest(configuration) ||
+        digest(reviewJson(path.join(paths.plans, id + '.config.json')) ?? null) !== approvedConfiguration ||
         !matchingReviewEngineFiles(paths.plans, id, { ...saved.planned.segment }) ||
         digest(reviewJson(path.join(paths.root, 'setup-manifest.json')) ?? null) !== digest(saved.manifest) ||
         digest(reviewJson(path.join(paths.plans, candidate.name)) ?? null) !== digest(saved)) throw new Error(unverifiable);

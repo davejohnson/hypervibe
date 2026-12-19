@@ -130,12 +130,7 @@ describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated c
     expect(verifyBackupAccessPlan(JSON.parse(result.stdout), { scope, before, after })).toBe(true);
   }, 300000);
 
-  it('plans only an in-place display name update for a legacy project without Hypervibe creation labels', async () => {
-    const projectId = 'fixture-project';
-    const billing = 'ABC123-456789-DEF012';
-    const displayName = 'Field Notes Production';
-    const bootstrap = buildGcpBootstrapConfiguration({ projectId, displayName, billingAccountName: 'billingAccounts/' + billing,
-      deployServiceAccountEmail: 'deploy@fixture-project.iam.gserviceaccount.com', runtimeServiceAccountEmail: 'runtime@fixture-project.iam.gserviceaccount.com' });
+  async function planExistingProject(bootstrap: EngineConfiguration, projectId: string, billing: string) {
     const { google_project } = (bootstrap.files['bootstrap.tf.json'] as { resource: { google_project: unknown } }).resource;
     const configuration = { resources: bootstrap.resources, files: { 'project.tf.json': { provider: { google: [{ project: projectId }] }, resource: { google_project } } } };
     const work = materializeWorkingDirectory({ parent: dataDir, configuration, requirements: gcpEngineBackend.providerRequirements });
@@ -144,7 +139,7 @@ describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated c
     const options = { binary, workingDirectory: work, env, redact: [], timeoutMs: 300000 };
     const init = await runTofu({ kind: 'init' }, options);
     expect(init.exitCode, init.stderr).toBe(0);
-    const state = path.join(work, 'old.tfstate'), plan = path.join(work, 'rename.tfplan');
+    const state = path.join(work, 'old.tfstate'), plan = path.join(work, 'project.tfplan');
     const providerLabels = { 'goog-terraform-provisioned': 'true' };
     fs.writeFileSync(state, JSON.stringify({ version: 4, serial: 1, resources: [{ mode: 'managed', type: 'google_project', name: 'hypervibe',
       provider: 'provider["registry.opentofu.org/hashicorp/google"]', instances: [{ schema_version: 1, attributes: {
@@ -155,7 +150,27 @@ describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated c
     await promisify(execFile)(binary, ['plan', '-no-color', '-refresh=false', '-state=' + state, '-out=' + plan], { cwd: work, env: offline, timeout: 300000 });
     const shown = await runTofu({ kind: 'show-plan', planFile: plan }, options);
     expect(shown.exitCode, shown.stderr).toBe(0);
-    const document = JSON.parse(shown.stdout);
+    return JSON.parse(shown.stdout);
+  }
+
+  it('keeps the current payer and project name when monitoring uses an older project setup', async () => {
+    const projectId = 'fixture-project';
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId, displayName: 'Original Name', billingAccountName: 'billingAccounts/000000-111111-222222',
+      deployServiceAccountEmail: 'deploy@fixture-project.iam.gserviceaccount.com', runtimeServiceAccountEmail: 'runtime@fixture-project.iam.gserviceaccount.com' });
+    const setup = composeGcpProjectConfiguration({ bootstrap }, 'observer_0123456789abcdef');
+    const document = await planExistingProject(setup, projectId, 'ABC123-456789-DEF012');
+    expect(document.resource_changes).toMatchObject([{ address: 'google_project.hypervibe', change: {
+      actions: ['no-op'], after: { name: 'Hypervibe', billing_account: 'ABC123-456789-DEF012' },
+    } }]);
+  }, 300000);
+
+  it('plans only an in-place display name update for a legacy project without Hypervibe creation labels', async () => {
+    const projectId = 'fixture-project';
+    const billing = 'ABC123-456789-DEF012';
+    const displayName = 'Field Notes Production';
+    const bootstrap = buildGcpBootstrapConfiguration({ projectId, displayName, billingAccountName: 'billingAccounts/' + billing,
+      deployServiceAccountEmail: 'deploy@fixture-project.iam.gserviceaccount.com', runtimeServiceAccountEmail: 'runtime@fixture-project.iam.gserviceaccount.com' });
+    const document = await planExistingProject(composeGcpProjectConfiguration({ bootstrap }, 'bootstrap'), projectId, billing);
     const changes = document.resource_changes;
     const review = { projectId, projectNumber: '123456789', billingAccountName: 'billingAccounts/' + billing, scope: 'example/repo', before: 'Hypervibe', after: displayName };
     expect(verifyProjectRenamePlan(document, review)).toBe(true);
