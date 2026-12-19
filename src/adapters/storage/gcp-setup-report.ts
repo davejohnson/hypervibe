@@ -61,7 +61,10 @@ export function setupReport(scope: SetupScope, source: ReportSource): PlanReport
   for (const document of documents) {
     const resources = record(record(document).resource);
     const project = record(record(resources.google_project).hypervibe);
-    if (project.project_id === scope.gcpProjectId && typeof project.billing_account === 'string'
+    const ignored = record(project.lifecycle).ignore_changes;
+    // A retained project can have a different live payer from the one used at creation.
+    if (ignored !== 'all' && !(Array.isArray(ignored) && ignored.includes('billing_account'))
+      && project.project_id === scope.gcpProjectId && typeof project.billing_account === 'string'
       && /^[A-Z0-9]{6}-[A-Z0-9]{6}-[A-Z0-9]{6}$/.test(project.billing_account)) {
       report.billingAccount = project.billing_account;
     }

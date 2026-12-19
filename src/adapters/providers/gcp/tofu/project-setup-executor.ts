@@ -312,14 +312,14 @@ export function composeGcpProjectConfiguration(contributions: Record<string, Eng
   if (Object.keys(merged.imports!).length) merged.files['setup-imports.tf.json'] = {
     import: Object.entries(merged.imports!).map(([to, id]) => ({ to, id })),
   };
-  // These access reviews own only their APIs and IAM members. Preserve the current payer
-  // in the one saved engine plan, without editing the durable bootstrap contribution.
-  if ((purpose === 'prepare-https-frontend' || purpose === 'prepare-recaptcha-assessments') && merged.files['bootstrap.tf.json']) {
+  // Only bootstrap reviews own project billing and naming. Other setups share the state
+  // but must keep the live values without rewriting the saved bootstrap contribution.
+  if (purpose && purpose !== 'bootstrap' && merged.files['bootstrap.tf.json']) {
     merged.files['bootstrap.tf.json'] = structuredClone(merged.files['bootstrap.tf.json']);
     const project = configuredBootstrapProject(merged);
     const lifecycle = project.lifecycle as { prevent_destroy?: boolean; ignore_changes?: string[] | 'all' } | undefined;
     if (lifecycle?.prevent_destroy && lifecycle.ignore_changes !== 'all') {
-      lifecycle.ignore_changes = [...new Set([...(lifecycle.ignore_changes ?? []), 'billing_account'])];
+      lifecycle.ignore_changes = [...new Set([...(lifecycle.ignore_changes ?? []), 'billing_account', 'name'])];
     }
   }
   // When secret-scope and ci-release compose together, grant actAs on per-service identities only after ci_release exists.
