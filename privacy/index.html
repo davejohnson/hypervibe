@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Hypervibe for Windows Privacy Policy</title>
+  <style>
+    :root { color-scheme: light dark; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      line-height: 1.65;
+      max-width: 44rem;
+      margin: 3rem auto;
+      padding: 0 1.25rem;
+      color: #1f2328;
+      background: #ffffff;
+    }
+    .meta { color: #57606a; font-size: 0.95rem; margin-top: 0.25rem; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #e6edf3; background: #0d1117; }
+      .meta { color: #8b949e; }
+      a { color: #58a6ff; }
+      code { background: #161b22; }
+    }
+    h1 { font-size: 1.75rem; margin-bottom: 0.25rem; }
+    h2 { font-size: 1.2rem; margin-top: 2rem; margin-bottom: 0.5rem; }
+    p, li { margin: 0.65rem 0; }
+    ul { padding-left: 1.25rem; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em;
+      padding: 0.1em 0.35em;
+      border-radius: 4px;
+      background: #f6f8fa;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Hypervibe for Windows Privacy Policy</h1>
+    <p class="meta">Publisher: Hypervibe Labs &middot; Effective date: December 18, 2026</p>
+
+    <h2>What Hypervibe uses</h2>
+    <p>
+      Hypervibe remembers the project folder you select in your Windows profile. For a project check it reads local
+      configuration and Git information, including repository names, project and environment names, addresses, and
+      saved connections. It can show your selected cloud account, website status, deployments, and GitHub activity.
+      A check runs when you open a saved project, switch environments, or refresh. It can contact your website and
+      wake a sleeping service.
+    </p>
+    <p>
+      Hypervibe Labs does not collect analytics, telemetry, or advertising data from the Hypervibe Windows app, and
+      does not sell your personal information.
+    </p>
+
+    <h2>Where information goes</h2>
+    <ul>
+      <li>
+        <strong>On your computer:</strong> The desktop app and the local Claude extension use shared Hypervibe data on
+        this computer. This can include connection settings, account identifiers, access tokens, deployment history,
+        and approvals. Hypervibe encrypts stored connection credentials using local key material. Protect your Windows
+        account, project files, backups, and the Hypervibe data folder. Files such as project settings and environment
+        files can contain readable information.
+      </li>
+      <li>
+        <strong>Claude Desktop:</strong> If you connect Claude Desktop, it installs a separate copy of the extension.
+        Claude can request tools and receive their results, including project details, service addresses, account
+        information, and logs. Those results may be processed by Anthropic under your Claude account settings and
+        terms. Check the project before granting access, and keep private keys and passwords out of chat.
+      </li>
+      <li>
+        <strong>Connected cloud providers and GitHub:</strong> When you use a connected service, Hypervibe exchanges
+        requests directly with the relevant cloud provider, GitHub, or other services you select. These can include
+        account and repository identifiers, authentication information, and operational data. Deployments can send
+        source files, builds, settings, and service secrets to the chosen destination. Providers control their own
+        retention and access policies.
+      </li>
+    </ul>
+
+    <h2>Your choices</h2>
+    <p>
+      Review the current project and account in the rocket menu. Quit Hypervibe to stop tray checks and turn off
+      startup in Windows Settings. Manage the extension and its folder separately in Claude Desktop—you can disable
+      or remove it there. Sign out of connected accounts and revoke access at the provider when you no longer want to
+      grant it.
+    </p>
+    <p>
+      Uninstalling the Windows app leaves your own projects and shared Hypervibe data on disk. Shared data normally
+      lives in <code>%USERPROFILE%\.hypervibe</code>. Other Hypervibe clients may rely on it. Back up recovery
+      information and check active deployments before removing local data. Removing local files does not remove
+      deployed resources, stop provider charges, or erase provider records—use each provider's controls for data it
+      holds.
+    </p>
+
+    <h2>Contact</h2>
+    <p>
+      For privacy questions or access, correction, or deletion requests, contact Hypervibe Labs at
+      <a href="mailto:dave@hypervibe.dev">dave@hypervibe.dev</a>. Never include credentials in a request or post
+      private information in a public issue.
+    </p>
+  </main>
+</body>
+</html>
