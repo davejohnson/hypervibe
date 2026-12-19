@@ -362,6 +362,7 @@ interface IamPolicy {
 }
 
 interface CloudLoggingEntry {
+  httpRequest?: { requestMethod?: unknown; status?: unknown; requestSize?: unknown; responseSize?: unknown; latency?: unknown };
   timestamp?: string;
   receiveTimestamp?: string;
   severity?: string;
@@ -893,6 +894,7 @@ export class CloudRunAdapter implements
     const logs = await this.getLogs(request.environment, request.serviceName, {
       limit: request.limit,
       errorsOnly: request.errorsOnly,
+      ...(request.window && { since: new Date(request.window.since), until: new Date(request.window.until) }),
     });
     const workerPool = (serviceBinding as { workerPoolName?: unknown }).workerPoolName;
     const deploymentId = serviceBinding.serviceId ?? (typeof workerPool === 'string' ? workerPool : undefined);
@@ -902,6 +904,7 @@ export class CloudRunAdapter implements
     return {
       deploymentStatus: status?.status ?? 'unknown',
       deploymentId,
+      ...(request.window && { window: request.window }),
       logs: logs.map((log) => ({
         timestamp: log.timestamp.toISOString(),
         severity: log.severity || 'info',
@@ -921,7 +924,7 @@ export class CloudRunAdapter implements
   async getLogs(
     environment: Environment,
     serviceName: string,
-    options?: GetLogsOptions
+    options?: GetLogsOptions & { until?: Date }
   ): Promise<LogEntry[]> {
     if (!this.credentials) {
       throw new Error('Not connected. Call connect() first.');
@@ -935,6 +938,10 @@ export class CloudRunAdapter implements
     const workerPool = (serviceBinding as { workerPoolName?: unknown } | undefined)?.workerPoolName;
     const workerPoolName = typeof workerPool === 'string' ? workerPool : undefined;
     const targetName = workerPoolName ?? serviceBinding?.jobName ?? serviceBinding?.serviceId ?? serviceName;
+    if (options?.until && (bindings.projectId !== this.credentials.projectId || !bindings.environmentId
+      || !(workerPoolName ?? serviceBinding?.jobName ?? serviceBinding?.serviceId))) {
+      throw new Error('Historical logs need the bound Google project, region and workload.');
+    }
     const isJob = serviceBinding?.resourceType === 'scheduledJob' || Boolean(serviceBinding?.jobName);
     const logs = await this.queryCloudLogging({
       token,
@@ -942,6 +949,7 @@ export class CloudRunAdapter implements
       targetKind: workerPoolName ? 'workerPool' : isJob ? 'job' : 'service',
       limit: options?.limit ?? 100,
       since: options?.since,
+      until: options?.until,
       errorsOnly: options?.errorsOnly,
     });
     return logs.map((entry) => this.toLogEntry(entry));
@@ -1885,6 +1893,7 @@ export class CloudRunAdapter implements
     executionId?: string;
     limit: number;
     since?: Date;
+    until?: Date;
     errorsOnly?: boolean;
   }): Promise<CloudLoggingEntry[]> {
     if (!this.credentials) {
@@ -1894,41 +1903,54 @@ export class CloudRunAdapter implements
     const { projectId } = this.credentials;
     const region = params.region ?? this.credentials.region;
     // Resource types and labels: https://docs.cloud.google.com/logging/docs/api/v2/resource-list
-    const resourceFilter = params.targetKind === 'workerPool'
-      ? `resource.type="cloud_run_worker_pool" AND resource.labels.worker_pool_name="${this.escapeLoggingValue(params.targetName)}"`
-      : params.targetKind === 'job'
-      ? `resource.type="cloud_run_job" AND resource.labels.job_name="${this.escapeLoggingValue(params.targetName)}"`
-      : `resource.type="cloud_run_revision" AND resource.labels.service_name="${this.escapeLoggingValue(params.targetName)}"`;
+    const [type, key] = params.targetKind === 'workerPool' ? ['cloud_run_worker_pool', 'worker_pool_name']
+      : params.targetKind === 'job' ? ['cloud_run_job', 'job_name'] : ['cloud_run_revision', 'service_name'];
     const filterParts = [
       `resource.labels.project_id="${this.escapeLoggingValue(projectId)}"`,
       `resource.labels.location="${this.escapeLoggingValue(region)}"`,
-      resourceFilter,
+      `resource.type="${type}" AND resource.labels.${key}="${this.escapeLoggingValue(params.targetName)}"`,
       params.executionId ? `labels."run.googleapis.com/execution_name"="${this.escapeLoggingValue(params.executionId)}"` : undefined,
       params.since ? `timestamp >= "${params.since.toISOString()}"` : undefined,
+      params.until ? `timestamp < "${params.until.toISOString()}"` : undefined,
       params.errorsOnly ? 'severity>=WARNING' : undefined,
     ].filter((entry): entry is string => Boolean(entry));
 
-    const response = await fetch('https://logging.googleapis.com/v2/entries:list', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${params.token}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        resourceNames: [`projects/${projectId}`],
-        filter: filterParts.join(' AND '),
-        orderBy: 'timestamp desc',
-        pageSize: params.limit,
-      }),
-    });
-
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(this.cloudLoggingErrorMessage(response.status, text));
+    const query = { resourceNames: [`projects/${projectId}`], filter: filterParts.join(' AND '),
+      orderBy: 'timestamp desc', pageSize: params.limit };
+    const entries: CloudLoggingEntry[] = [];
+    const seen = new Set<string>();
+    let pageToken: string | undefined;
+    const signal = AbortSignal.timeout(30_000);
+    // An empty entries.list page can still carry a continuation. Keep the same
+    // filter and page size until the requested tail is full or the search ends.
+    for (let page = 0; page < 20; page++) {
+      const response = await fetch('https://logging.googleapis.com/v2/entries:list', {
+        method: 'POST', signal, headers: { Authorization: `Bearer ${params.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...query, pageToken }),
+      });
+      if (!response.ok) throw new Error(this.cloudLoggingErrorMessage(response.status, await response.text()));
+      const body = await response.json() as { entries?: CloudLoggingEntry[]; nextPageToken?: string };
+      if (!body || typeof body !== 'object' || Array.isArray(body) || (body.entries !== undefined && !Array.isArray(body.entries))) {
+        throw new Error('Cloud Logging returned an unreadable entry list.');
+      }
+      for (const entry of body.entries ?? []) {
+        if (params.until && params.since) {
+          const labels = entry.resource?.labels;
+          const time = Date.parse(entry.timestamp ?? '');
+          if (entry.resource?.type !== type || labels?.project_id !== projectId || labels.location !== region
+            || labels[key] !== params.targetName || !(time >= params.since.getTime() && time < params.until.getTime())) {
+            throw new Error('Cloud Logging returned an entry outside the requested workload or time window.');
+          }
+        }
+        entries.push(entry);
+        if (entries.length === params.limit) return entries;
+      }
+      if (!params.until || body.nextPageToken === undefined || body.nextPageToken === '') return entries;
+      pageToken = body.nextPageToken;
+      if (typeof pageToken !== 'string' || seen.has(pageToken)) throw new Error('Cloud Logging returned an invalid or repeated page token. Results are incomplete.');
+      seen.add(pageToken);
     }
-
-    const body = await response.json() as { entries?: CloudLoggingEntry[] };
-    return body.entries ?? [];
+    throw new Error('Cloud Logging exceeded 20 pages. Use a shorter time window.');
   }
 
   private async verifyCloudLoggingAccess(token: string): Promise<{ success: true } | { success: false; error: string }> {
@@ -2183,7 +2205,7 @@ export class CloudRunAdapter implements
   }
 
   private logMessage(entry: CloudLoggingEntry): string {
-    if (entry.textPayload) return entry.textPayload;
+    if (entry.textPayload && !entry.httpRequest) return entry.textPayload;
     if (entry.jsonPayload) {
       if (typeof entry.jsonPayload.message === 'string') return entry.jsonPayload.message;
       if (typeof entry.jsonPayload.msg === 'string') return entry.jsonPayload.msg;
@@ -2192,6 +2214,18 @@ export class CloudRunAdapter implements
     if (entry.protoPayload) {
       if (typeof entry.protoPayload.methodName === 'string') return entry.protoPayload.methodName;
       return JSON.stringify(entry.protoPayload);
+    }
+    if (entry.httpRequest) {
+      // URLs, addresses and arbitrary headers can identify users or carry credentials.
+      const { requestMethod, status, requestSize, responseSize, latency } = entry.httpRequest;
+      const parts = ['HTTP'];
+      if (typeof requestMethod === 'string' && /^(GET|POST|HEAD|PUT|DELETE|PATCH|OPTIONS|CONNECT|TRACE)$/.test(requestMethod)) parts.push(requestMethod);
+      if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599) parts.push(String(status));
+      if (typeof requestSize === 'string' && /^\d{1,19}$/.test(requestSize)) parts.push('·', requestSize, 'B in');
+      if (typeof responseSize === 'string' && /^\d{1,19}$/.test(responseSize)) parts.push('·', responseSize, 'B out');
+      if (typeof latency === 'string' && /^\d{1,12}(?:\.\d{1,9})?s$/.test(latency)) parts.push('·', latency);
+      if (entry.textPayload) parts.push('·', entry.textPayload);
+      return parts.join(' ');
     }
     return '';
   }

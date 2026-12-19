@@ -22,6 +22,8 @@ export interface ProviderDeployment {
 export interface ProviderRuntimeLogsRequest {
   environment: Environment;
   serviceName: string;
+  /** Requested interval for providers with historical service reads, inclusive start and exclusive end. */
+  window?: { since: string; until: string };
   /** Hard public result bound. Providers may also use it as a query optimization. */
   limit: number;
   /** Providers may filter remotely, but callers must still enforce this locally. */
@@ -30,7 +32,7 @@ export interface ProviderRuntimeLogsRequest {
 
 export interface ProviderRuntimeLogsResult {
   /** Bounded provider query interval, when the adapter uses one. */
-  window?: { since: string; until: string };
+  window?: ProviderRuntimeLogsRequest['window'];
   deploymentStatus?: string;
   deploymentId?: string;
   logs: ProviderLogEntry[];

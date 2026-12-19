@@ -1,5 +1,17 @@
 # Engine workload diagnostics
 
+For a Cloud Run incident, use `hv_logs source="service"` with the project,
+environment, service and both `since` and `until`. Supply ISO timestamps with a
+time zone and up to three fractional digits. The start is inclusive and the end is exclusive. Results are a
+bounded tail. Narrow the interval if it fills the requested limit. Without a
+window, the command still returns recent logs. Deployment status is current.
+
+For a [Cloud Logging request entry](https://docs.cloud.google.com/logging/docs/reference/v2/rest/v2/LogEntry#HttpRequest)
+with an empty or plain text payload, Hypervibe shows the available HTTP method, status,
+byte counts and latency. Request size includes headers. The summary omits URLs, addresses,
+referrers and user agents. Timing alone cannot identify which request caused
+a crash.
+
 `hv_logs source=service` and the deployment observations in `hv_health` have
 read-only capabilities on the existing AWS and Azure engine connections. These
 capabilities have ordinary-CI transport and command coverage; they have not been
