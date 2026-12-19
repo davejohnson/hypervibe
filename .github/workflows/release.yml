@@ -109,6 +109,8 @@ jobs:
         run: npm ci
 
       - name: Test macOS companion
+        # These tests take about two minutes with the build. A run that hangs must fail, not hold the release for hours.
+        timeout-minutes: 10
         run: swift test --package-path apps/macos
 
       - name: Configure Developer ID signing and notarization
