@@ -221,7 +221,7 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
   const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision review-approval"><form hidden id="approval" class="primary-actions" method="post" action="${path}/approve">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escapeHtml(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button></form>
-<p id="approval-note">Approval gives your agent permission to carry out this plan.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
+<p id="approval-note">This saves your approval. Your agent then has permission to carry out this plan immediately.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
     : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Your agent can now apply this plan.</p></div>` : '';
   const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
     ? '' : `<div class="current-state">${state(item, true)}</div>`;

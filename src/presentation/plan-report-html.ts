@@ -12,7 +12,7 @@ import { planReportStyle } from './plan-report-style.js';
 import { planCloudMark } from './plan-cloud-marks.js';
 import { needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
-import { describePlanAction, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
+import { describePlanAction, describesMonitoringCost, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
 type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
 /** The verb on each action. */
@@ -176,7 +176,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   }
   if (single) {
     const effect = inBrief(single.effect, true);
-    return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planText(report, effect)}</p>` : '') + flags;
+    return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planEffect(report, pending[0], effect)}</p>` : '') + flags;
   }
   const lightTone = lightToneFor(report);
   const others = pending.filter(action => !action.repositoryFiles?.length);
@@ -195,7 +195,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   const told = new Set<PlanReportAction>();
   for (const action of sorted) {
     if (told.has(action)) continue;
-    const labels = [action.provider !== targetProvider(report) && providerName(action.provider), action.billable && 'may incur charges'].filter(Boolean);
+    const labels = [action.provider !== targetProvider(report) && providerName(action.provider), action.billable && !describesMonitoringCost(action) && 'may incur charges'].filter(Boolean);
     const where = labels.length ? ` <span class="muted">· ${escape(labels.join(' · '))}</span>` : '';
     const group = [...alike.values()].find(members => members.length >= 3 && members.includes(action));
     if (group) {
@@ -208,13 +208,13 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
       const label = /^Bring .* under Hypervibe management(?: and update its settings)?$/.test(title)
         ? `Bring ${many} under Hypervibe management` + (title.endsWith(' and update its settings') ? ' and update their settings' : '')
         : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
-      lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a>${where}<p>${escape(names)}${shared ? '. ' + planText(report, shared) : ''}</p></li>`);
+      lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a>${where}<p>${escape(names)}${shared ? '. ' + planEffect(report, action, shared) : ''}</p></li>`);
       continue;
     }
     told.add(action);
     const { title, effect } = describePlanAction(action, lightTone, report);
     const rest = inBrief(effect);
-    lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a>${where}${rest ? `<p>${planText(report, rest)}</p>` : ''}</li>`);
+    lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a>${where}${rest ? `<p>${planEffect(report, action, rest)}</p>` : ''}</li>`);
   }
   // Keep each removal or replacement visible beside approval even on a long plan.
   const limit = Math.max(3, sorted.filter(action => action.type === 'destroy' || action.type === 'replace').length);
@@ -251,6 +251,31 @@ function planText(report: PlanReport, value: string): string {
   if (!report.actions.some(action => action.repositoryFiles?.length)) return escape(value);
   return value.split(/([\w./-]*[\w/-])/g).map((part, index) => index % 2 && !part.startsWith('/')
     && (/[./]/.test(part) || part === 'Dockerfile' || part === 'Makefile') ? fileMention(report, part) : escape(part)).join('');
+}
+
+const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
+
+// A saved action can be a whole review in one string. Split before escaping so file
+// links, addresses and decimals stay intact. Summaries allow phrasing content only.
+function planEffect(report: PlanReport, action: PlanReportAction | undefined, value: string, detailed = false): string {
+  const monitoring = action && isMonitoringSetup(action);
+  if (!monitoring && value.length < 200) return planText(report, value);
+  const lines = Array.from(sentences.segment(value), part => part.segment.trim()).filter(Boolean);
+  if (!monitoring) {
+    if (lines.length < 2) return planText(report, value);
+    return `<span class="plan-points" role="list">${lines.map(line => `<span role="listitem">${planText(report, line)}</span>`).join('')}</span>`;
+  }
+
+  const { facts, operations } = monitoringFacts(lines, detailed);
+  const row = (label: string, html: string) => `<span class="plan-fact" role="listitem"><strong>${escape(label)}</strong><span>${html}</span></span>`;
+  const rows = Object.entries(facts).filter(([, items]) => items.length).map(([label, items]) =>
+    row(label, items.map(item => `<span>${planText(report, item)}</span>`).join('')));
+  if (operations.length) {
+    const changes = operations.map(({ verb, name }) =>
+      `<span class="plan-operation" role="listitem" data-type="${escape(verb)}"><b>${escape(humanize(verb))}</b><span>${planText(report, name)}</span></span>`).join('');
+    rows.push(row(`Changes (${operations.length})`, `<span role="list">${changes}</span>`));
+  }
+  return `<span class="plan-facts" role="list">${rows.join('')}</span>`;
 }
 
 function repositoryFileLink(action: PlanReportAction, file: RepositoryFile, label = file.path): string {
@@ -325,7 +350,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
     <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
-    ${copy.effect ? `<span class="action-effect">${planText(report, copy.effect)}</span>` : ''}</span></summary>
+    ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
     <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
     ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${planText(report, action.reason)}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}

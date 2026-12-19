@@ -69,6 +69,21 @@ section { margin-top: 30px; }
 .plan-overview ul { margin: 10px 0; padding-left: 1.25rem; }
 .plan-overview li + li { margin-top: .4rem; }
 .plan-overview li p { margin: .15rem 0 0; }
+.plan-points, .plan-facts { display: grid; overflow-wrap: anywhere; margin-top: .4rem; }
+.plan-points { gap: .35rem; padding-left: 1.15rem; }
+.plan-points > span { display: list-item; list-style: disc; }
+.plan-points > span::marker { color: var(--muted); }
+.plan-fact { display: grid; grid-template-columns: 8.5rem minmax(0, 1fr); gap: .2rem 1rem; padding: .65rem 0; border-top: 1px solid var(--frame); }
+.plan-fact > strong { font-weight: 600; color: var(--text); }
+.plan-fact > span > span { display: block; }
+.plan-fact > span > span + span { margin-top: .25rem; }
+.plan-operation { display: grid; grid-template-columns: 4.5rem minmax(0, 1fr); gap: .45rem; align-items: baseline; }
+.plan-operation + .plan-operation { margin-top: .3rem; }
+.plan-operation b { color: var(--status, var(--signal)); font: .78rem/1.45 var(--mono); }
+@media (max-width: 600px) {
+  .plan-fact { grid-template-columns: minmax(0, 1fr); }
+  .plan-fact > strong { color: var(--signal); }
+}
 .notice ul { padding-left: 20px; }
 .resource-map {
   position: relative; padding: clamp(13px, 2vw, 24px); border-radius: 12px; border: 1px solid var(--frame);
@@ -138,7 +153,7 @@ input, select { width: 100%; font-size: .92rem; }
   main { padding: 12px 0; }
   .mast, .tools, .button, .review-scope, .result-count, .empty-filter, .map-arrow, .skip { display: none !important; }
   .resource-map, .map-node, .notice { background: white; }
-  .map-node, .map-node-icon, .stat.has-actions strong, .status, .bits, a { color: black; }
+  .map-node, .map-node-icon, .stat.has-actions strong, .status, .bits, .plan-operation b, .plan-fact > strong, a { color: black; }
   .map-node-icon { background: transparent; }
   .map-grid { display: flex; flex-wrap: wrap; }
   .map-zone { flex: 1 1 120px; }
