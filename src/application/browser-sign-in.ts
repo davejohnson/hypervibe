@@ -32,6 +32,7 @@ export interface BrowserSignInReview {
 /** One cloud's live sign-in, held by that cloud's module for the life of the process. */
 export interface BrowserSignInState<TSession> {
   current?: TSession | undefined;
+  cancel?: () => void;
   pending?: Promise<{ url: string; result: Promise<BrowserSignInResult<TSession>> } | { status: 'failed'; message: string }>;
 }
 
@@ -47,8 +48,7 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
 
   forProject(project?: string, remember?: RememberLogin) {
     const login = remember ? undefined : operatorLogin(this.provider, project);
-    // Choosing a new account must not reuse an existing sign-in or a pending setup review.
-    const key = remember ? 'choose:' + remember.key : login?.key ?? JSON.stringify([project]);
+    const key = remember?.key ?? login?.key ?? JSON.stringify([project]);
     const held: BrowserSignInState<T> = this.sessions.get(key) ?? {};
     this.sessions.set(key, held);
     // Known once an account is chosen for the project: before sign-in, or by this sign-in.
@@ -78,7 +78,7 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
 
   forget(login: OperatorLogin) {
     const held = this.sessions.get(login.key);
-    if (held) held.pending = undefined;
+    held?.cancel?.();
     this.sessions.delete(login.key);
   }
 
@@ -86,7 +86,10 @@ export class ProjectSignIns<T extends { expiresAt: string }> {
     for (const [key, held] of this.sessions) if (held.current === session) this.sessions.delete(key);
   }
 
-  clear() { this.sessions.clear(); }
+  clear() {
+    for (const held of this.sessions.values()) held.cancel?.();
+    this.sessions.clear();
+  }
 }
 
 export interface BrowserSignInCloud<TSession extends { expiresAt: string }> {
@@ -187,11 +190,18 @@ export async function browserSignIn<TSession extends { expiresAt: string }>(clou
     let views = 0;
     let exchanging = false;
     let server: LocalWebServer | undefined;
-    const close = (outcome: Result) => {
-      if (held.pending === attempt) held.pending = undefined;
+    let expiry: ReturnType<typeof setTimeout> | undefined;
+    const close = (outcome: Result, immediate = false) => {
+      if (held.pending !== attempt) return;
+      held.pending = undefined;
+      held.cancel = undefined;
+      clearTimeout(expiry);
       settle(outcome);
-      setTimeout(() => { void server?.close(); }, 2000).unref();
+      if (immediate) void server?.close();
+      else setTimeout(() => { void server?.close(); }, 2000).unref();
     };
+    const cancelled = { status: 'failed', message: `${cloud.cloud} sign-in was cancelled.` } as const;
+    held.cancel = () => close(cancelled, true);
 
     try {
       server = await startLocalWebServer({
@@ -309,11 +319,16 @@ ${params.remember ? '<p class="muted small">Close this tab to keep your current 
         },
       });
     } catch {
+      held.cancel = undefined;
       return { status: 'failed', message: SIGN_IN_CALLBACK_UNAVAILABLE };
+    }
+    if (held.pending !== attempt) {
+      await server.close();
+      return cancelled;
     }
     const url = `${server.origin}/connect/${nonce}`;
     // Unapproved after sign-in: report the session so the agent can ask in chat instead.
-    setTimeout(() => {
+    expiry = setTimeout(() => {
       if (held.pending === attempt && (!finished || (review && !applying))) {
         close(finished ?? { status: 'failed', message: `The ${cloud.cloud} sign-in page expired.` });
       }

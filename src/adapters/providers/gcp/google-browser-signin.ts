@@ -47,6 +47,8 @@ export function buildAuthorizationUrl(params: { client: GoogleOAuthClient; redir
   return url.toString();
 }
 
+const savedSignInNotice = 'Ask your assistant to sign you out. Your sign-in credentials are saved encrypted on this computer';
+
 function renderGoogleCallbackPage(title: string, body: string, agent: string, done = false, saved = false) {
   const panelBody = done
     ? renderDoneCard({ title, messageHtml: escapeHtml(body) })
@@ -56,7 +58,7 @@ function renderGoogleCallbackPage(title: string, body: string, agent: string, do
     mainHtml: `<div class="task-panel">${panelBody}</div>`,
     afterMainHtml: renderTrustPanel({
       storedWhere: saved
-        ? 'Your account choice and sign-in are saved encrypted on this computer, so you stay signed in. Sign out with hv_connections action="logout"'
+        ? savedSignInNotice
         : 'Sign-in tokens stay in memory. If you choose an account for a project, Hypervibe remembers that choice on this computer',
       agent,
       checkedAgainst: 'Google',
@@ -68,8 +70,11 @@ function renderGoogleCallbackPage(title: string, body: string, agent: string, do
 /** What renews a Google sign-in: the client that obtained it and its refresh token. */
 export interface GoogleRenewal { clientId: string; clientSecret?: string; refreshToken: string }
 
-export interface BrowserSignInOptions {
-  client: GoogleOAuthClient;
+type GoogleLoginSource =
+  | { client: GoogleOAuthClient; localLogin?: never }
+  | { client?: never; localLogin: (signal: AbortSignal) => Promise<{ token: string; expiresIn: number; renewal?: GoogleRenewal }> };
+
+export type BrowserSignInOptions = GoogleLoginSource & {
   loginHint?: string;
   /** Who asked, for which project and expected account; shown on Hypervibe's intro page before Google opens. */
   context?: Partial<ConnectContext>;
@@ -85,7 +90,7 @@ export interface BrowserSignInOptions {
   openBrowser?: (url: string) => void;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
-}
+};
 
 /** Runs the sign-in on Hypervibe's local task server behind a project context page and resolves with an access token. */
 export async function signInWithGoogle(options: BrowserSignInOptions): Promise<string> {
@@ -97,6 +102,7 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
   const challenge = crypto.createHash('sha256').update(verifier).digest('base64url');
   const state = crypto.randomBytes(16).toString('base64url');
   const fetchImpl = options.fetchImpl ?? fetch;
+  const controller = new AbortController();
   const context: ConnectContext = {
     agent: requestingAgent(),
     ...options.context,
@@ -115,6 +121,7 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
   const finish = (error: Error | null, token?: string, delayClose = false) => {
     if (settled) return;
     settled = true;
+    controller.abort();
     if (timer) clearTimeout(timer);
     if (delayClose) setTimeout(() => { void server?.close(); }, 500).unref();
     else void server?.close();
@@ -124,16 +131,16 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
   try {
     server = await startLocalWebServer({
       port: 0,
-      referrerPolicy: 'no-referrer',
+      referrerPolicy: options.localLogin ? 'same-origin' : 'no-referrer',
       handle: async (ctx) => {
         const redirectUri = `${ctx.origin}/callback`;
-        const authorize = buildAuthorizationUrl({
-          client: options.client, redirectUri, state, codeChallenge: challenge,
-          loginHint: options.loginHint, offline: options.offline,
-        });
-        if (ctx.url.pathname === `/start/${nonce}`) {
+        const start = `/start/${nonce}`;
+        if (options.client && ctx.url.pathname === start) {
           if (ctx.method !== 'GET') { ctx.sendStatus(405); return; }
-          ctx.sendRedirect(authorize);
+          ctx.sendRedirect(buildAuthorizationUrl({
+            client: options.client, redirectUri, state, codeChallenge: challenge,
+            loginHint: options.loginHint, offline: options.offline,
+          }));
           return;
         }
         if (ctx.url.pathname === `/connect/${nonce}`) {
@@ -151,42 +158,67 @@ export async function signInWithGoogle(options: BrowserSignInOptions): Promise<s
             : `<p class="eyebrow">Connect Google Cloud</p><h1>Sign in to your Google account</h1>
 <p class="lead">${lead}</p>
 ${renderContextList(contextRows(context))}
-<p><a class="button" href="/start/${nonce}">Sign in with Google ↗</a></p>
-<p class="muted small">Opens Google’s own sign-in page (accounts.google.com). Use the Google account that owns or can manage this project.</p>
-${options.remember ? '<p class="muted small">Close this tab to keep your current choice. To switch later, ask to sign in again.</p>' : ''}`;
+${options.localLogin
+  ? `<form method="post" action="${start}"><button type="submit">Sign in with Google ↗</button></form>
+<p class="muted small">Google opens in your default browser. Finish there, then return here to check the account. Your Google defaults stay the same.</p>`
+  : `<p><a class="button" href="${start}">Sign in with Google ↗</a></p>
+<p class="muted small">Opens Google’s own sign-in page (accounts.google.com). Use the Google account that owns or can manage this project.</p>`}
+${options.remember ? '<p class="muted small">Hypervibe saves your choice when Google confirms it. To stop, close this tab before starting or cancel on Google’s page.</p>' : ''}`;
           const rendered = renderTaskPage({
             tabTitle,
             body,
             agent: context.agent,
             storedWhere: options.offline
-              ? 'Your account choice and sign-in are saved encrypted on this computer, so you stay signed in. Sign out with hv_connections action="logout"'
+              ? savedSignInNotice
               : 'Sign-in tokens stay in memory for this project only',
             checkedAgainst: 'Google',
-            referrerMeta: 'no-referrer',
+            extraScripts: options.localLogin && finishedMessage === undefined ? [{ code: `
+document.querySelector('form').addEventListener('submit', function () {
+  const button = this.querySelector('button');
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  button.textContent = 'Waiting for Google…';
+  document.getElementById('form-status').textContent = 'Finish signing in with Google in your default browser.';
+});` }] : [],
+            referrerMeta: options.localLogin ? 'same-origin' : 'no-referrer',
           });
           ctx.sendHtml(rendered.html, rendered.csp, 200);
           return;
         }
-        if (ctx.url.pathname !== '/callback') { ctx.sendStatus(404); return; }
-        if (ctx.method !== 'GET') { ctx.sendStatus(405); return; }
+        if (ctx.url.pathname !== (options.localLogin ? start : '/callback')) { ctx.sendStatus(404); return; }
+        if (ctx.method !== (options.localLogin ? 'POST' : 'GET')) { ctx.sendStatus(405); return; }
+        if (options.localLogin && !ctx.isSameOriginPost()) { ctx.sendStatus(403); return; }
         const send = (status: number, title: string, message: string, done = false, saved = false) => {
           const rendered = renderGoogleCallbackPage(title, message, context.agent, done, saved);
           ctx.sendHtml(rendered.html, rendered.csp, status);
         };
-        if (ctx.url.searchParams.get('state') !== state) {
+        if (options.client && ctx.url.searchParams.get('state') !== state) {
           send(400, 'Sign-in not accepted', 'This response did not come from the sign-in Hypervibe started. You can close this tab.');
           return;
         }
         if (settled) { ctx.sendStatus(409); return; }
-        const code = ctx.url.searchParams.get('code');
-        if (!code) {
+        const code = ctx.url.searchParams.get('code') ?? '';
+        if (options.client && !code) {
           send(200, 'Sign-in cancelled', 'Nothing was changed. You can close this tab and ask your assistant to try again.');
           finish(new Error('Google sign-in was cancelled.'), undefined, true);
           return;
         }
         if (exchanging) { ctx.sendStatus(409); return; }
         exchanging = true;
+        const complete = async (token: string, expiresIn?: number, renewal?: GoogleRenewal) => {
+          if (settled) { ctx.sendStatus(409); return; }
+          const message = await options.accept?.(token, expiresIn, () => !settled, renewal);
+          if (settled) { ctx.sendStatus(409); return; }
+          finishedMessage = message || 'You can close this tab and return to your assistant.';
+          send(200, 'Signed in', finishedMessage, true, Boolean(options.offline && renewal));
+          finish(null, token, true);
+        };
         try {
+          if (options.localLogin) {
+            const result = await options.localLogin(controller.signal);
+            await complete(result.token, result.expiresIn, result.renewal);
+            return;
+          }
           const exchange = await fetchImpl('https://oauth2.googleapis.com/token', {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -198,13 +230,8 @@ ${options.remember ? '<p class="muted small">Close this tab to keep your current
           });
           const body = await exchange.json() as { access_token?: string; refresh_token?: string; expires_in?: number; error?: string };
           if (!exchange.ok || !body.access_token) throw new Error(`Google did not complete sign-in (${body.error ?? exchange.status}).`);
-          if (settled) { ctx.sendStatus(409); return; }
-          const message = await options.accept?.(body.access_token, body.expires_in, () => !settled,
+          await complete(body.access_token, body.expires_in,
             body.refresh_token ? { ...options.client, refreshToken: body.refresh_token } : undefined);
-          if (settled) { ctx.sendStatus(409); return; }
-          finishedMessage = message || 'You can close this tab and return to your assistant.';
-          send(200, 'Signed in', finishedMessage, true, Boolean(options.offline && body.refresh_token));
-          finish(null, body.access_token, true);
         } catch (error) {
           const message = error instanceof Error ? error.message : 'Nothing was changed. You can close this tab and ask your assistant to try again.';
           send(400, 'Sign-in did not finish', message);

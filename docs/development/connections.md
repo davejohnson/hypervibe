@@ -253,6 +253,13 @@ Google browser login uses the desktop registration when available. On a
 build without one, project sign-in can use an already installed Google Cloud
 CLI for [browser authentication](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login)
 in a fresh private [configuration directory](https://docs.cloud.google.com/sdk/docs/configurations).
+In a local coding-agent chat, return the usual project link first. Only a
+same-origin form submission on that page may start the installed CLI's
+browser login. Over SSH this path is unavailable without the desktop registration.
+Non-interactive agent shells must use the chat link. A teammate on another
+computer needs their own link from Hypervibe running there.
+Signing out in the same process cancels both renewal and account selection
+for the project on Google Cloud, AWS and Azure.
 Delete the temporary credentials file on completion or failure. When the
 sign-in is for a project's chosen account, its renewal credential is kept
 only as the encrypted saved sign-in described above. Never change

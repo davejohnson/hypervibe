@@ -20,6 +20,9 @@ const preference = z.object({
 const completedLogins = new Map<string, { policy: string; account: string; expiresAt: number }>();
 const COMPLETED_LOGIN_TTL_MS = 5 * 60_000;
 const completedKey = (projectId: string, provider: LoginProvider) => `${projectId}:${provider}`;
+// Switching accounts and renewing the current one own independent browser attempts.
+const choiceKey = (project: Project, provider: LoginProvider) =>
+  'choose:' + JSON.stringify([project.id, provider, project.policies['localLogin.' + provider]]);
 
 export function resetCompletedProjectLogins(): void {
   completedLogins.clear();
@@ -119,9 +122,11 @@ export function signOutProjectLogin(ctx: CommandContext, project: Project, provi
   completedLogins.delete(completedKey(project.id, provider));
   const login = choice(ctx, project, provider);
   if (!login.identity) return commandError('VALIDATION', `No ${provider} account is chosen for ${project.name}, so nothing is saved to sign out of.`);
-  if (provider === 'azure') azureSignIns.forget(login);
-  else if (provider === 'aws') awsSignIns.forget(login);
-  else forgetGoogleLogin(login);
+  for (const attempt of [login, { ...login, key: choiceKey(project, provider) }]) {
+    if (provider === 'azure') azureSignIns.forget(attempt);
+    else if (provider === 'aws') awsSignIns.forget(attempt);
+    else forgetGoogleLogin(attempt);
+  }
   removeSignIn(provider, login.identity);
   // Deleting the only copy ends the sign-in here. Entra and AWS cannot revoke one sign-in, and revoking
   // at Google could end the same person's sign-in on their other computers.
@@ -162,7 +167,7 @@ export async function chooseProjectLogin(ctx: CommandContext, project: Project, 
     };
   };
   const context = { project: project.name, ...(repository ? { repository } : {}) };
-  const remember = { key: JSON.stringify([project.id, provider, project.policies[field]]), save };
+  const remember = { key: choiceKey(project, provider), save };
   if (provider === 'cloudrun') {
     const result = await chooseGoogleLogin(context, remember);
     if (result.status === 'failed') return commandError('VALIDATION', result.message);

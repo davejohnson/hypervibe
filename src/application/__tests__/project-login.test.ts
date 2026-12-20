@@ -1,5 +1,6 @@
 import * as awsLogin from '../aws-sign-in.js';
 import * as azureLogin from '../azure-sign-in.js';
+import * as requestingAgent from '../requesting-agent.js';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -290,8 +291,13 @@ it('reopens a named expired Google user file in the browser and refuses an unrel
   expect(JSON.parse(readFileSync(source, 'utf8')).refresh_token).toBe('expired');
 });
 
-it.skipIf(process.platform === 'win32')('isolates an installed gcloud browser login from the shell and removes its temporary ADC', async () => {
-  const { shop, login, token, browser } = fixture();
+// A test runner started by a coding agent may inherit its non-interactive shell.
+function simulateTerminal(interactive: boolean) {
+  const detect = requestingAgent.isNonInteractiveAgentCli;
+  vi.spyOn(requestingAgent, 'isNonInteractiveAgentCli').mockImplementation(() => detect({ CODEX_SANDBOX: 'test' }, interactive));
+}
+
+function installGoogleLoginFixture() {
   vi.mocked(google.configuredGoogleOAuthClient).mockReturnValue(undefined);
   const cli = join(directory, 'gcloud');
   writeFileSync(cli, `#!/bin/sh
@@ -309,6 +315,12 @@ printf '%s' '{"type":"authorized_user","client_id":"fake","client_secret":"fake"
     this.credentials.expiry_date = Date.now() + 3_600_000;
     return { token: 'token-alice-cli' };
   });
+}
+
+it.skipIf(process.platform === 'win32')('isolates an installed gcloud browser login from the shell and removes its temporary ADC', async () => {
+  const { shop, login, token, browser } = fixture();
+  simulateTerminal(true);
+  installGoogleLoginFixture();
   expect(await login(shop.id)).toMatchObject({ ok: true, data: { account: 'alice@example.org' } });
   expect(browser).not.toHaveBeenCalled();
   expect(process.env.CLOUDSDK_CONFIG).toBe(directory);
@@ -320,8 +332,158 @@ printf '%s' '{"type":"authorized_user","client_id":"fake","client_secret":"fake"
     .toMatchObject([{ status: 'active', session_encrypted: expect.not.stringMatching(/temporary|token-alice/) }]);
 });
 
+function chatSignInLink(first: { data?: unknown }) {
+  if (!first.data || typeof first.data !== 'object' || !('url' in first.data) || typeof first.data.url !== 'string') {
+    throw new Error('Missing sign-in link');
+  }
+  return new URL(first.data.url);
+}
+
+it.skipIf(process.platform === 'win32')('offers local Google sign-in in chat and launches only after one same-origin confirmation', async () => {
+  const request = globalThis.fetch;
+  const { shop, blog, login, token, ctx } = fixture();
+  installGoogleLoginFixture();
+  recordMcpClient({ name: 'codex' });
+  const first = await login(shop.name);
+  expect(first).toMatchObject({
+    ok: true, data: { status: 'waiting', project: 'shop', provider: 'cloudrun' },
+    agentInstruction: { action: 'ask_user' },
+  });
+  const page = chatSignInLink(first);
+  const html = await (await request(page)).text();
+  expect(html).toContain('Sign in to Google Cloud · shop');
+  expect(html).toContain('Sign in with Google');
+  const action = html.match(/<form[^>]*action="([^"]+)"/)?.[1];
+  if (!action) throw new Error('Missing Google sign-in form');
+  const start = new URL(action, page);
+  expect(start.origin).toBe(page.origin);
+  expect((await request(start)).status).toBe(405);
+  expect((await request(start, { method: 'POST', headers: { origin: 'https://example.org' } })).status).toBe(403);
+  expect((await request(new URL('/callback?code=fake', page))).status).toBe(404);
+  expect(existsSync(join(directory, 'observed'))).toBe(false);
+  const confirm = () => request(start, { method: 'POST', headers: { origin: page.origin } });
+  const responses = await Promise.all([confirm(), confirm()]);
+  expect(responses.map(r => r.status).sort()).toEqual([200, 409]);
+  const done = await Promise.all(responses.map(r => r.text()));
+  expect(done.join('')).toContain('alice@example.org');
+  expect(existsSync(readFileSync(join(directory, 'observed'), 'utf8'))).toBe(false);
+  const result = await login(shop.id);
+  expect(result).toMatchObject({ ok: true, data: { status: 'signed_in', account: 'alice@example.org' } });
+  expect(JSON.stringify([first, html, done, result])).not.toMatch(/token-alice|temporary|fake/);
+  expect(ctx.repos.projects.findById(blog.id)?.policies['localLogin.cloudrun']).toBeUndefined();
+  resetGoogleLogins();
+  expect(await token(shop.name)).toBe('token-alice-cli');
+});
+
+it.skipIf(process.platform === 'win32')('cancels an in-progress local account switch on logout and removes the temporary Google login', async () => {
+  const request = globalThis.fetch;
+  const { shop, login, answer, ctx } = fixture();
+  answer('bob');
+  expect((await login(shop.id)).ok).toBe(true);
+  installGoogleLoginFixture();
+  recordMcpClient({ name: 'codex' });
+  writeFileSync(join(directory, 'gcloud'), `#!/bin/sh
+echo temporary > application_default_credentials.json
+printf '%s' "$PWD" > "${directory}/observed"
+exec /bin/sleep 10
+`, { mode: 0o700 });
+  const page = chatSignInLink(await login(shop.name));
+  const pending = request(page.href.replace('/connect/', '/start/'), {
+    method: 'POST', headers: { origin: page.origin },
+  }).then(response => response.ok, () => false);
+  const observed = join(directory, 'observed');
+  await vi.waitFor(() => expect(existsSync(observed)).toBe(true));
+  const temporary = readFileSync(observed, 'utf8');
+  expect((await login(shop.id, { action: 'logout' })).ok).toBe(true);
+  await vi.waitFor(() => expect(existsSync(temporary)).toBe(false));
+  expect(await pending).toBe(false);
+  expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'not_signed_in', accountSelected: true });
+  expect(getDb().prepare('SELECT * FROM cloud_sign_ins').all()).toHaveLength(0);
+});
+
+it('settles an account switch cancelled while its local listener is binding', async () => {
+  const openBrowser = vi.fn();
+  const remember = { key: 'choose:binding', save: vi.fn() };
+  const attempt = signInToAzure({ context: { project: 'shop' }, remember, openBrowser, waitMs: 0 });
+  azureSignIns.forget({ project: 'shop', key: remember.key });
+  await expect(attempt).resolves.toMatchObject({ status: 'failed', message: expect.stringMatching(/cancelled/) });
+  expect(openBrowser).not.toHaveBeenCalled();
+  expect(remember.save).not.toHaveBeenCalled();
+});
+
+it.each(['aws', 'azure'])('rejects a late %s account switch after signing out of the project', async provider => {
+  const request = globalThis.fetch;
+  const { shop, ctx, login } = fixture();
+  const identity = provider === 'aws' ? 'arn:aws:iam::123456789012:user/alice' : JSON.stringify(['t1', 'alice']);
+  ctx.repos.projects.updatePolicies(shop.id, () => ({
+    ['localLogin.' + provider]: ctx.secretStore.encryptObject({ projectId: shop.id, provider, identity }),
+  }));
+  recordMcpClient({ name: 'codex' });
+  const page = chatSignInLink(await login(shop.id, { provider }));
+  const start = await request(page.href.replace('/connect/', '/start/'), { redirect: 'manual' });
+  const destination = start.headers.get('location');
+  if (!destination) throw new Error('Expected sign-in redirect');
+  const state = new URL(destination).searchParams.get('state');
+  if (!state) throw new Error('Missing sign-in state');
+  expect((await login(shop.id, { provider, action: 'logout' })).ok).toBe(true);
+  const callback = new URL(provider === 'aws' ? '/oauth/callback' : '/', page);
+  callback.searchParams.set('state', state);
+  callback.searchParams.set('code', 'late');
+  await expect(request(callback)).rejects.toThrow();
+  await expect(request(page)).rejects.toThrow();
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+});
+
+it('does not start an installed Google login from a non-interactive agent shell', async () => {
+  const { shop, login } = fixture();
+  installGoogleLoginFixture();
+  simulateTerminal(false);
+  expect(await login(shop.name)).toMatchObject({
+    ok: false, error: { message: requestingAgent.NON_INTERACTIVE_AGENT_CLI_MESSAGE },
+  });
+  expect(existsSync(join(directory, 'observed'))).toBe(false);
+});
+
+it('invalidates overlapping Google account switches on sign-out even when the older reply arrives first', async () => {
+  const { shop, login, answer, browser, ctx } = fixture();
+  answer('alice');
+  expect((await login(shop.id)).ok).toBe(true);
+  const old = Promise.withResolvers<void>();
+  const recent = Promise.withResolvers<void>();
+  for (const attempt of [old, recent]) {
+    browser.mockImplementationOnce(async options => {
+      await attempt.promise;
+      if (!options.accept) throw new Error('Missing account check');
+      await options.accept('token-bob-stale', 3600, undefined, { clientId: 'test', refreshToken: 'test' });
+      return 'token-bob-stale';
+    });
+  }
+  const first = login(shop.id);
+  await vi.waitFor(() => expect(browser).toHaveBeenCalledTimes(2));
+  const second = login(shop.id);
+  await vi.waitFor(() => expect(browser).toHaveBeenCalledTimes(3));
+  expect((await login(shop.id, { action: 'logout' })).ok).toBe(true);
+  old.resolve();
+  const olderResult = await first;
+  recent.resolve();
+  expect((await second).ok).toBe(false);
+  expect(olderResult.ok).toBe(false);
+  expect(projectGoogleLogin(ctx, ctx.repos.projects.findById(shop.id))).toEqual({ status: 'not_signed_in', accountSelected: true });
+  expect(getDb().prepare('SELECT * FROM cloud_sign_ins').all()).toHaveLength(0);
+});
+
+it('does not launch a local Google browser from an SSH session without a registered client', async () => {
+  const { shop, login } = fixture();
+  installGoogleLoginFixture();
+  recordMcpClient({ name: 'codex' });
+  vi.stubEnv('SSH_CONNECTION', '10.0.0.1 51000 10.0.0.2 22');
+  expect(await login(shop.id)).toMatchObject({ ok: false, error: { message: expect.stringContaining('SSH') } });
+  expect(existsSync(join(directory, 'observed'))).toBe(false);
+});
+
 it.skipIf(process.platform === 'win32')('cleans up an interrupted gcloud sign-in without changing the project account', async () => {
   const { ctx, shop, login } = fixture();
+  simulateTerminal(true);
   vi.mocked(google.configuredGoogleOAuthClient).mockReturnValue(undefined);
   vi.stubEnv('PATH', directory);
   writeFileSync(join(directory, 'gcloud'), `#!/bin/sh
@@ -395,6 +557,7 @@ it('recovers an unreadable project choice through a fresh login without using an
 
 it.skipIf(process.platform === 'win32')('distinguishes missing gcloud from a sign-in that did not produce credentials', async () => {
   const { shop, login } = fixture();
+  simulateTerminal(true);
   vi.mocked(google.configuredGoogleOAuthClient).mockReturnValue(undefined);
   vi.stubEnv('PATH', directory);
   expect(JSON.stringify(await login(shop.id))).toContain('install the Google Cloud CLI');
