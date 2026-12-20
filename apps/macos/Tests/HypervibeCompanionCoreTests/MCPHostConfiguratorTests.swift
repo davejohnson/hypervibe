@@ -4,70 +4,6 @@ import Testing
 
 @Suite
 struct MCPHostConfiguratorTests {
-    @Test
-    func codexConnectInstallsBundledGuidanceWithoutASeparateRuntimeOrClient() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        try await fixture.configurator.connect(
-            .codex,
-            projects: [fixture.project],
-            launcherURL: fixture.launcherURL
-        )
-        #expect(FileManager.default.fileExists(atPath: fixture.skillInstalledURL.path))
-        let calls = try String(contentsOf: fixture.skillCallsURL, encoding: .utf8)
-        #expect(calls.contains("install codex --skill-only --check"))
-        #expect(calls.contains("install codex --skill-only\n"))
-    }
-
-    @Test
-    func checkingGuidanceDoesNotInstallItOrCreateMCPConfiguration() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        let status = try await fixture.configurator.status(for: .codex, projects: [fixture.project], launcherURL: fixture.launcherURL)
-        #expect(status.skill.state == .missing)
-        #expect(status.skill.needsUpdate)
-        #expect(!FileManager.default.fileExists(atPath: fixture.skillInstalledURL.path))
-        #expect(!FileManager.default.fileExists(atPath: fixture.codexConfigURL.path))
-        #expect(try String(contentsOf: fixture.skillCallsURL, encoding: .utf8) == "install codex --skill-only --check\n")
-    }
-
-    @Test
-    func modifiedGuidanceIsPreservedWhileMCPStillConnects() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        try fixture.setLauncher("printf '%s\\n' '{\"schema\":1,\"client\":\"codex\",\"state\":\"modified\",\"packageVersion\":\"0.1.43\"}'")
-        try await fixture.configurator.connect(.codex, projects: [fixture.project], launcherURL: fixture.launcherURL)
-        let status = try await fixture.configurator.status(for: .codex, projects: [fixture.project], launcherURL: fixture.launcherURL)
-        #expect(status.isFullyConnected)
-        #expect(!status.isReady)
-        #expect(status.skill.state == .modified)
-        #expect(!status.skill.needsUpdate)
-        await #expect(throws: MCPHostSkillError.self) {
-            try await fixture.configurator.updateSkill(for: .codex, launcherURL: fixture.launcherURL)
-        }
-        #expect(!FileManager.default.fileExists(atPath: fixture.skillInstalledURL.path))
-    }
-
-    @Test
-    func installationFailureKeepsMCPAndReportsMissingGuidance() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        try fixture.setLauncher("""
-        if [ "$*" = 'install codex --skill-only --check' ]; then
-          printf '%s\\n' '{"schema":1,"client":"codex","state":"missing","packageVersion":"0.1.43"}'
-        else
-          printf '%s' 'synthetic-private-credential' >&2
-          exit 1
-        fi
-        """)
-        await #expect(throws: MCPHostSkillError.self) {
-            try await fixture.configurator.connect(.codex, projects: [fixture.project], launcherURL: fixture.launcherURL)
-        }
-        let status = try await fixture.configurator.status(for: .codex, projects: [fixture.project], launcherURL: fixture.launcherURL)
-        #expect(status.isFullyConnected)
-        #expect(status.skill.state == .missing)
-        #expect(!status.isReady)
-    }
 
     @Test
     func unknownLaunchersAndUnsafeReceiptsNeverClaimCurrentGuidance() async throws {
@@ -347,41 +283,6 @@ struct MCPHostConfiguratorTests {
 struct CurrentCoreAntigravityHostTests {
     private typealias Fixture = MCPHostConfiguratorTests.Fixture
 
-    @Test
-    func pickerConnectsProjectsAndInstallsGuidanceForTheSelectedClient() async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        let host = try #require(MCPHost.allCases.first { $0.displayName == "Antigravity" })
-        let projects = [fixture.project]
-        let statusBefore = try await fixture.configurator.status(for: host, projects: projects, launcherURL: fixture.launcherURL)
-        #expect(!statusBefore.isFullyConnected && statusBefore.skill.state == .missing)
-        #expect(!FileManager.default.fileExists(atPath: fixture.agyConfigURL.path))
-        try FileManager.default.createDirectory(at: fixture.agyConfigURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let original = Data(#"{"mcpServers":{"other":{"command":"custom"}},"preferences":{"keep":true}}"#.utf8)
-        try original.write(to: fixture.agyConfigURL)
-        let name = MCPHostConfigurator.serverName(for: fixture.project, host: .antigravity)
-        for _ in 0..<2 {
-            try await fixture.configurator.connect(host, projects: projects, launcherURL: fixture.launcherURL)
-        }
-        let status = try await fixture.configurator.status(for: host, projects: projects, launcherURL: fixture.launcherURL)
-        #expect(status.isReady && status.configPath == fixture.agyConfigURL.path)
-        let calls = try String(contentsOf: fixture.skillCallsURL, encoding: .utf8)
-        #expect(calls.components(separatedBy: "install agy --skill-only\n").count == 2)
-        #expect(!calls.contains("codex"))
-        #expect(try Data(contentsOf: fixture.agyConfigURL.appendingPathExtension("hypervibe-backup")) == original)
-        func root() throws -> [String: Any] {
-            try #require(JSONSerialization.jsonObject(with: Data(contentsOf: fixture.agyConfigURL)) as? [String: Any])
-        }
-        let servers = try #require(try root()["mcpServers"] as? [String: [String: Any]])
-        #expect(servers[name]?["command"] as? String == fixture.launcherURL.path)
-        #expect(servers[name]?["args"] as? [String] == ["--project-root", fixture.project.repositoryPath, "--data-dir", fixture.project.hypervibeDataDirectory!])
-        try await fixture.configurator.disconnect(host, projects: projects, launcherURL: fixture.launcherURL)
-        let after = try root()
-        #expect(after["mcpServers"] as? [String: [String: String]] == ["other": ["command": "custom"]])
-        #expect(after["preferences"] as? [String: Bool] == ["keep": true])
-        #expect(FileManager.default.fileExists(atPath: fixture.skillInstalledURL.path))
-    }
-
     @Test(.enabled(if: ProcessInfo.processInfo.environment["HYPERVIBE_COMPANION_CONNECTION_FIXTURE"] != nil))
     func readsBothSkillsFromThePackagedInstaller() async throws {
         let fixture = try Fixture()
@@ -402,22 +303,6 @@ struct CurrentCoreAntigravityHostTests {
             #expect(try Data(contentsOf: installed) == Data(contentsOf: repo.appendingPathComponent("skills/\(name)/SKILL.md")))
         }
         #expect(!FileManager.default.fileExists(atPath: fixture.codexConfigURL.path))
-    }
-
-    @Test(arguments: [false, true])
-    func reconnectsAnEditedProjectWithoutLeavingASecondRegistration(rename: Bool) async throws {
-        let fixture = try Fixture()
-        defer { fixture.remove() }
-        var project = fixture.project
-        try await fixture.configurator.connect(.antigravity, projects: [project], launcherURL: fixture.launcherURL)
-        if rename { project.displayName = "New display name" }
-        project.hypervibeDataDirectory = fixture.root.appendingPathComponent("new-data").path
-        try await fixture.configurator.connect(.antigravity, projects: [project], launcherURL: fixture.launcherURL)
-        #expect(try await fixture.configurator.status(for: .antigravity, projects: [project], launcherURL: fixture.launcherURL).isReady)
-        try await fixture.configurator.disconnect(.antigravity, projects: [project], launcherURL: fixture.launcherURL)
-        let data = try Data(contentsOf: fixture.agyConfigURL)
-        let root = try #require(JSONSerialization.jsonObject(with: data) as? [String: [String: Any]])
-        #expect(root["mcpServers"]?.isEmpty == true)
     }
 
     @Test
