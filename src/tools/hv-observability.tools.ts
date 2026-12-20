@@ -109,8 +109,8 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       recipient: z.string().max(254).optional().describe('source=sendgrid search only: exact recipient email; never returned or persisted. Quotes, backslashes and whitespace are unsupported.'),
       since: z.string().max(40).optional().describe('Cloud Run service logs: inclusive ISO start with time zone, paired with until. SendGrid/test-inbox: ISO timestamp filtering received/created time (SendGrid: within 30 days, default 24 hours before until).'),
       until: z.string().max(40).optional().describe('Cloud Run service logs: exclusive ISO end with time zone, paired with since. SendGrid search: ISO timestamp no later than now, defaults to now.'),
-      tag: z.string().max(64).optional().describe('source=test-inbox only: inbox tag matching {namespace}.{tag}@inbox.testmail.app.'),
-      namespace: z.string().max(32).optional().describe('source=test-inbox only: Testmail.app namespace (auto-selected when one connection exists).'),
+      tag: z.string().trim().min(1).max(64).optional().describe('source=test-inbox only: inbox tag matching {namespace}.{tag}@inbox.testmail.app.'),
+      namespace: z.string().trim().min(1).max(32).optional().describe('source=test-inbox only: Testmail.app namespace (auto-selected when one connection exists).'),
       waitSeconds: z.number().int().min(0).max(45).optional().describe('source=test-inbox only: wait up to 45s for a matching test email via Testmail livequery (default 0).'),
     },
     wrapCommandHandler(async (input) => {

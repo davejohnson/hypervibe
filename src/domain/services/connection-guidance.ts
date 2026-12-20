@@ -656,7 +656,7 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
     credentialExample: 'hv_connections provider="testmail" action="connect"',
     notes: [
       'action="connect" opens a local page where you paste your Testmail.app namespace and API key directly; Hypervibe verifies them live and stores them encrypted, never in chat or the app\'s .env.',
-      'A key already stored in a private dotenv file also works: credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiKey":"TESTMAIL_API_KEY","namespace":"TESTMAIL_NAMESPACE"}.',
+      'A key already stored in a private dotenv file also works: credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiKey":"HYPERVIBE_TESTMAIL_API_KEY","namespace":"HYPERVIBE_TESTMAIL_NAMESPACE"}. Keep management variables under HYPERVIBE_* so deploy env loading does not inject them into deployed apps.',
       'Testmail.app Free Forever includes 100 emails/month, 1-day retention, and unlimited catch-all addresses ({namespace}.{tag}@inbox.testmail.app) with zero DNS changes.',
       'Once connected, read received test emails (with extracted verification links) using hv_logs source="test-inbox" tag="<tag>" waitSeconds=30. Never use a test inbox for production.',
     ],

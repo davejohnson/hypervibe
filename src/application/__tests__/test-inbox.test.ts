@@ -42,15 +42,19 @@ describe('non-production test inbox (Testmail.app)', () => {
     });
   });
 
-  it('refuses production environments before making any network request', async () => {
+  it('requires an existing explicit production: false environment when env is supplied', async () => {
     const ctx = createCommandContext();
     const project = ctx.repos.projects.create({ name: 'shop', defaultPlatform: 'cloudrun' });
     new SpecStore().replace(project, projectSpecSchema.parse({
       version: 1,
       project: 'shop',
       environments: {
-        production: {
+        live: {
           production: true,
+          hosting: { provider: 'cloudrun' },
+          services: { web: { workloadKind: 'web', public: true } },
+        },
+        legacy: {
           hosting: { provider: 'cloudrun' },
           services: { web: { workloadKind: 'web', public: true } },
         },
@@ -64,17 +68,15 @@ describe('non-production test inbox (Testmail.app)', () => {
     ctx.repos.connections.updateStatus(conn.id, 'verified');
     const fetchMock = vi.fn();
 
-    const outcome = await readTestInboxEmails(ctx, {
-      project: 'shop',
-      env: 'production',
-      tag: 'signup-1',
-      fetchImpl: fetchMock as unknown as typeof fetch,
-    });
-    expect(outcome).toMatchObject({
-      success: false,
-      code: 'VALIDATION',
-      error: expect.stringContaining('non-production testing only'),
-    });
+    for (const env of ['live', 'Live', 'legacy', '   ']) {
+      const outcome = await readTestInboxEmails(ctx, {
+        project: 'shop',
+        env,
+        tag: 'signup-1',
+        fetchImpl: fetchMock as unknown as typeof fetch,
+      });
+      expect(outcome).toMatchObject({ success: false, code: 'VALIDATION' });
+    }
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -108,7 +110,7 @@ describe('non-production test inbox (Testmail.app)', () => {
         from: 'Shop <noreply@staging.shop.test>',
         to: 'abc12.signup-42@inbox.testmail.app',
         text: 'Welcome! Click https://staging.shop.test/confirm?token=xyz123',
-        html: '<a href="https://staging.shop.test/confirm?token=xyz123">Confirm</a>',
+        html: '<a href="https://staging.shop.test/confirm?token&#x3D;xyz123">Confirm</a>',
       }],
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
 
@@ -139,7 +141,62 @@ describe('non-production test inbox (Testmail.app)', () => {
     expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('requires explicit namespace when multiple Testmail connections exist', async () => {
+  it('rejects conflicting stored scope and namespace and reports undecryptable credentials without a new-key form', async () => {
+    const ctx = createCommandContext();
+    const conflicting = ctx.repos.connections.create({
+      provider: 'testmail',
+      scope: 'alpha',
+      credentialsEncrypted: ctx.secretStore.encryptObject({ apiKey: 'tm-key', namespace: 'beta' }),
+    });
+    ctx.repos.connections.updateStatus(conflicting.id, 'verified');
+
+    const conflictOutcome = await readTestInboxEmails(ctx, { tag: 'signup-1' });
+    expect(conflictOutcome).toMatchObject({
+      success: false,
+      code: 'VALIDATION',
+      error: expect.stringContaining('conflicting scope'),
+    });
+
+    ctx.repos.connections.delete(conflicting.id);
+    const corrupt = ctx.repos.connections.create({
+      provider: 'testmail',
+      scope: 'abc12',
+      credentialsEncrypted: 'not-valid-ciphertext',
+    });
+    ctx.repos.connections.updateStatus(corrupt.id, 'verified');
+
+    const corruptOutcome = await readTestInboxEmails(ctx, { tag: 'signup-1' });
+    expect(corruptOutcome).toMatchObject({
+      success: false,
+      code: 'PROVIDER_ERROR',
+      error: expect.stringContaining('could not be decrypted'),
+    });
+    expect(corruptOutcome.success ? undefined : corruptOutcome.options).not.toHaveProperty('details.connectionSetup');
+  });
+
+  it('omits scope in verify hint when a global Testmail connection fails auth', async () => {
+    const ctx = createCommandContext();
+    const globalConn = ctx.repos.connections.create({
+      provider: 'testmail',
+      scope: null,
+      credentialsEncrypted: ctx.secretStore.encryptObject({ apiKey: 'tm-bad-key', namespace: 'abc12' }),
+    });
+    ctx.repos.connections.updateStatus(globalConn.id, 'verified');
+
+    const outcome = await readTestInboxEmails(ctx, {
+      tag: 'signup-1',
+      fetchImpl: vi.fn(async () => new Response(JSON.stringify({ result: 'fail', message: 'Unauthorized' }), { status: 401 })) as unknown as typeof fetch,
+    });
+    expect(outcome).toMatchObject({
+      success: false,
+      code: 'MISSING_CONNECTION',
+      options: {
+        hint: 'Verify the saved Testmail connection with hv_connections provider="testmail" action="verify".',
+      },
+    });
+  });
+
+  it('requires explicit namespace when multiple Testmail connections exist and rejects blank tags', async () => {
     const ctx = createCommandContext();
     const c1 = ctx.repos.connections.create({
       provider: 'testmail',
@@ -160,6 +217,11 @@ describe('non-production test inbox (Testmail.app)', () => {
       code: 'VALIDATION',
       error: expect.stringContaining('Multiple Testmail.app connections exist'),
     });
+
+    const registry = createCommandRegistry(ctx);
+    const blankTag = await registry.execute('hv_logs', { source: 'test-inbox', namespace: 'ns1', tag: '   ' });
+    expect(blankTag.ok).toBe(false);
+    expect(blankTag.error?.code).toBe('VALIDATION');
   });
 
   it('rejects test-inbox selectors on other hv_logs sources', async () => {
@@ -171,7 +233,7 @@ describe('non-production test inbox (Testmail.app)', () => {
     expect(res.error?.message).toContain('source="test-inbox"');
   });
 
-  it('serves a local Testmail connect page with namespace and API key inputs', async () => {
+  it('serves a local Testmail connect page and preserves the completed result for MCP follow-up', async () => {
     const opened: string[] = [];
     const saved: Array<{ apiKey: string; namespace: string }> = [];
     const waiting = await connectTestmailInBrowser({
@@ -204,5 +266,14 @@ describe('non-production test inbox (Testmail.app)', () => {
     });
     expect(postRes.status).toBe(200);
     expect(saved).toEqual([{ apiKey: 'tm-pasted-key', namespace: 'abc12' }]);
+
+    const followUp = await connectTestmailInBrowser({ waitMs: 0, openBrowser: (url) => opened.push(url) });
+    expect(followUp).toEqual({
+      status: 'connected',
+      provider: 'testmail',
+      scope: 'abc12',
+      message: 'Connected abc12',
+    });
+    expect(opened).toHaveLength(1);
   });
 });

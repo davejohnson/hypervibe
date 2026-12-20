@@ -3,12 +3,13 @@ import {
   TestmailAdapter,
   TestmailApiError,
   TestmailCredentialsSchema,
+  TESTMAIL_TAG_PATTERN,
   type TestmailReadResult,
 } from '../adapters/providers/testmail/testmail.adapter.js';
 import type { Connection } from '../domain/entities/connection.entity.js';
+import { connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import type { CommandContext } from './context.js';
-import { connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
 
 export interface ReadTestInboxParams {
   project?: string;
@@ -38,18 +39,42 @@ export type ReadTestInboxOutcome =
     options?: Record<string, unknown>;
   };
 
-function decryptTestmailCredentials(ctx: CommandContext, connection: Connection) {
+type DecryptedCredentials =
+  | { kind: 'ok'; credentials: { apiKey: string; namespace?: string } }
+  | { kind: 'unreadable' }
+  | { kind: 'invalid_shape' };
+
+function decryptTestmailCredentials(ctx: CommandContext, connection: Connection): DecryptedCredentials {
+  let raw: unknown;
   try {
-    const raw = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
-    const parsed = TestmailCredentialsSchema.safeParse(raw);
-    return parsed.success ? parsed.data : null;
+    raw = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
   } catch {
-    return null;
+    return { kind: 'unreadable' };
   }
+  const parsed = TestmailCredentialsSchema.safeParse(raw);
+  return parsed.success ? { kind: 'ok', credentials: parsed.data } : { kind: 'invalid_shape' };
 }
 
-function connectionNamespace(connection: Connection, creds: { namespace?: string } | null): string | undefined {
-  return normalizeTestmailNamespace(creds?.namespace) ?? normalizeTestmailNamespace(connection.scope);
+function resolveStoredNamespace(
+  connection: Connection,
+  creds: { namespace?: string } | null
+): { namespace?: string; conflict?: string } {
+  const rawScope = connection.scope?.trim();
+  const scoped = rawScope ? normalizeTestmailNamespace(rawScope) : undefined;
+  const configured = normalizeTestmailNamespace(creds?.namespace);
+  if (rawScope && !scoped) {
+    return { conflict: `Saved Testmail connection scope "${rawScope}" is not a valid namespace.` };
+  }
+  if (scoped && configured && scoped !== configured) {
+    return {
+      conflict: `Saved Testmail connection has conflicting scope ("${scoped}") and credentials.namespace ("${configured}"). Re-save or verify it with one consistent namespace.`,
+    };
+  }
+  return { namespace: scoped ?? configured };
+}
+
+function verifyScopeHint(connection: Connection): string {
+  return `Verify the saved Testmail connection with hv_connections provider="testmail" action="verify"${connection.scope ? ` scope="${connection.scope}"` : ''}.`;
 }
 
 export async function readTestInboxEmails(
@@ -60,7 +85,15 @@ export async function readTestInboxEmails(
     ? ctx.resolveProjectOrThrow({ project: params.project, readOnly: true })
     : ctx.resolveProject({ readOnly: true });
 
-  const requestedEnv = params.env?.trim() || undefined;
+  const requestedEnv = params.env !== undefined ? params.env.trim() : undefined;
+  if (params.env !== undefined && !requestedEnv) {
+    return {
+      success: false,
+      code: 'VALIDATION',
+      error: 'env cannot be blank. Name a non-production environment from the project spec, or omit env for local testing.',
+    };
+  }
+
   if (requestedEnv) {
     if (!project) {
       return {
@@ -70,14 +103,42 @@ export async function readTestInboxEmails(
       };
     }
     const spec = new SpecStore().inspect(project);
-    const envSpec = spec?.environments[requestedEnv];
-    if (envSpec?.production) {
+    if (!spec) {
       return {
         success: false,
         code: 'VALIDATION',
-        error: `Test inboxes are for non-production testing only; "${requestedEnv}" is marked production: true. Choose a staging/preview environment or omit env for local testing.`,
+        error: `Project "${project.name}" has no spec declaring non-production environment "${requestedEnv}". Omit env for local testing or define the environment first.`,
       };
     }
+    if (!Object.hasOwn(spec.environments, requestedEnv)) {
+      const available = Object.keys(spec.environments);
+      return {
+        success: false,
+        code: 'VALIDATION',
+        error: `Environment "${requestedEnv}" does not exist in project "${project.name}"${available.length ? ` (available: ${available.join(', ')})` : ''}.`,
+      };
+    }
+    const envSpec = spec.environments[requestedEnv]!;
+    if (envSpec.production !== false) {
+      return {
+        success: false,
+        code: 'VALIDATION',
+        error: `Test inboxes require an environment explicitly marked production: false; "${requestedEnv}" is not marked non-production. Choose a staging/preview environment or omit env for local testing.`,
+      };
+    }
+  }
+
+  let validatedTag: string | undefined;
+  if (params.tag !== undefined) {
+    const trimmed = params.tag.trim();
+    if (!trimmed || !TESTMAIL_TAG_PATTERN.test(trimmed)) {
+      return {
+        success: false,
+        code: 'VALIDATION',
+        error: 'tag must be 1-64 characters containing only letters, digits, dots, underscores, pluses, and dashes (omit tag for an unfiltered read).',
+      };
+    }
+    validatedTag = trimmed;
   }
 
   let sinceMs: number | undefined;
@@ -93,15 +154,17 @@ export async function readTestInboxEmails(
     sinceMs = parsed;
   }
 
-  const requestedNamespace = params.namespace?.trim()
-    ? normalizeTestmailNamespace(params.namespace)
-    : undefined;
-  if (params.namespace?.trim() && !requestedNamespace) {
-    return {
-      success: false,
-      code: 'VALIDATION',
-      error: 'namespace must be 1-32 lowercase letters, digits, or dashes (for example "abc12").',
-    };
+  let requestedNamespace: string | undefined;
+  if (params.namespace !== undefined) {
+    const normalized = normalizeTestmailNamespace(params.namespace);
+    if (!normalized) {
+      return {
+        success: false,
+        code: 'VALIDATION',
+        error: 'namespace must be 1-32 lowercase letters, digits, or dashes (for example "abc12").',
+      };
+    }
+    requestedNamespace = normalized;
   }
 
   const allConnections = ctx.repos.connections.findAll().filter((entry) => entry.provider === 'testmail');
@@ -118,13 +181,16 @@ export async function readTestInboxEmails(
   }
 
   const resolved = allConnections.map((connection) => {
-    const creds = decryptTestmailCredentials(ctx, connection);
-    return { connection, creds, namespace: connectionNamespace(connection, creds) };
+    const decrypted = decryptTestmailCredentials(ctx, connection);
+    const creds = decrypted.kind === 'ok' ? decrypted.credentials : null;
+    const ns = resolveStoredNamespace(connection, creds);
+    return { connection, decrypted, creds, namespace: ns.namespace, namespaceConflict: ns.conflict };
   });
 
   let selected: (typeof resolved)[number] | undefined;
   if (requestedNamespace) {
-    selected = resolved.find((entry) => entry.namespace === requestedNamespace);
+    selected = resolved.find((entry) => entry.namespace === requestedNamespace)
+      ?? resolved.find((entry) => normalizeTestmailNamespace(entry.connection.scope) === requestedNamespace);
     if (!selected) {
       return {
         success: false,
@@ -148,15 +214,33 @@ export async function readTestInboxEmails(
     };
   }
 
-  if (!selected || !selected.creds || !selected.namespace) {
+  if (!selected) {
     return {
       success: false,
       code: 'MISSING_CONNECTION',
-      error: 'The saved Testmail.app connection is missing a valid API key or namespace.',
-      options: connectionSetupOptions('testmail', {
-        ...(project?.name ? { project: project.name } : {}),
-        ...(requestedNamespace ? { scope: requestedNamespace } : {}),
-      }),
+      error: 'No matching Testmail.app connection was found.',
+    };
+  }
+
+  if (selected.decrypted.kind === 'unreadable') {
+    return {
+      success: false,
+      code: 'PROVIDER_ERROR',
+      error: 'A saved Testmail.app connection exists, but its encrypted credentials could not be decrypted on this machine. Check your local Hypervibe encryption key or profile before replacing it.',
+      options: { next: ['hv_connections'] },
+    };
+  }
+
+  if (selected.decrypted.kind === 'invalid_shape' || selected.namespaceConflict || !selected.creds || !selected.namespace) {
+    return {
+      success: false,
+      code: 'VALIDATION',
+      error: selected.namespaceConflict
+        ?? 'The saved Testmail.app connection is missing a valid namespace or credential shape.',
+      options: {
+        next: ['hv_connections'],
+        hint: verifyScopeHint(selected.connection),
+      },
     };
   }
 
@@ -167,7 +251,7 @@ export async function readTestInboxEmails(
       error: connectionVerificationMessage(selected.connection),
       options: {
         next: ['hv_connections'],
-        hint: `Verify the existing connection with hv_connections provider="testmail" action="verify"${selected.connection.scope ? ` scope="${selected.connection.scope}"` : ''}.`,
+        hint: verifyScopeHint(selected.connection),
       },
     };
   }
@@ -178,7 +262,7 @@ export async function readTestInboxEmails(
   try {
     const result = await adapter.readEmails({
       namespace: selected.namespace,
-      ...(params.tag ? { tag: params.tag } : {}),
+      ...(validatedTag ? { tag: validatedTag } : {}),
       ...(sinceMs !== undefined ? { sinceMs } : {}),
       ...(params.limit !== undefined ? { limit: params.limit } : {}),
       ...(params.waitSeconds !== undefined ? { waitSeconds: params.waitSeconds } : {}),
@@ -207,7 +291,7 @@ export async function readTestInboxEmails(
           code: 'MISSING_CONNECTION',
           error: error.message,
           options: {
-            hint: `Verify the saved Testmail connection with hv_connections provider="testmail" action="verify" scope="${selected.namespace}".`,
+            hint: verifyScopeHint(selected.connection),
             next: ['hv_connections'],
           },
         };

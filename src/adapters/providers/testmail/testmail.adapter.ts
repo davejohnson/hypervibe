@@ -53,12 +53,22 @@ const testmailEmailSchema = z.object({
   attachments: z.array(testmailAttachmentSchema).optional(),
 }).passthrough();
 
-const testmailResponseSchema = z.object({
-  result: z.enum(['success', 'fail']),
+const testmailSuccessResponseSchema = z.object({
+  result: z.literal('success'),
   message: z.string().nullable().optional(),
-  count: z.number().int().nonnegative().optional(),
-  emails: z.array(testmailEmailSchema).optional(),
+  count: z.number().int().nonnegative(),
+  emails: z.array(testmailEmailSchema),
 }).passthrough();
+
+const testmailFailResponseSchema = z.object({
+  result: z.literal('fail'),
+  message: z.string().nullable().optional(),
+}).passthrough();
+
+const testmailResponseSchema = z.discriminatedUnion('result', [
+  testmailSuccessResponseSchema,
+  testmailFailResponseSchema,
+]);
 
 export interface TestmailReadOptions {
   namespace?: string;
@@ -89,17 +99,37 @@ export interface TestmailReadResult {
   messages: TestmailMessageSummary[];
 }
 
-function decodeBasicHtmlEntities(value: string): string {
-  return value
-    .replace(/&amp;/gi, '&')
-    .replace(/&#38;/gi, '&')
-    .replace(/&#x26;/gi, '&');
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: '\'',
+  equals: '=',
+};
+
+function decodeHtmlEntities(value: string): string {
+  return value.replace(/&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));/gi, (match, hex?: string, dec?: string, named?: string) => {
+    if (hex) {
+      const codePoint = Number.parseInt(hex, 16);
+      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+    }
+    if (dec) {
+      const codePoint = Number.parseInt(dec, 10);
+      return Number.isFinite(codePoint) && codePoint > 0 && codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : match;
+    }
+    if (named) {
+      return NAMED_HTML_ENTITIES[named.toLowerCase()] ?? match;
+    }
+    return match;
+  });
 }
 
-function cleanUrl(raw: string): string | null {
-  const trimmed = decodeBasicHtmlEntities(raw).trim().replace(/[.,;!?)\]>'"]+$/g, '');
+function cleanUrl(raw: string, stripTrailingPunctuation: boolean): string | null {
+  const decoded = decodeHtmlEntities(raw).trim();
+  const candidate = stripTrailingPunctuation ? decoded.replace(/[.,;!?)\]>'"]+$/g, '') : decoded;
   try {
-    const parsed = new URL(trimmed);
+    const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
     return parsed.toString();
   } catch {
@@ -111,9 +141,9 @@ function cleanUrl(raw: string): string | null {
 export function extractEmailLinks(text?: string | null, html?: string | null): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
-  const add = (candidate: string) => {
+  const add = (candidate: string, stripTrailingPunctuation: boolean) => {
     if (found.length >= MAX_LINKS) return;
-    const cleaned = cleanUrl(candidate);
+    const cleaned = cleanUrl(candidate, stripTrailingPunctuation);
     if (!cleaned || seen.has(cleaned)) return;
     seen.add(cleaned);
     found.push(cleaned);
@@ -121,13 +151,14 @@ export function extractEmailLinks(text?: string | null, html?: string | null): s
 
   if (html) {
     for (const match of html.matchAll(/href\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'<>`]+))/gi)) {
-      const candidate = match[1] ?? match[2] ?? match[3];
-      if (candidate) add(candidate);
+      if (match[1] !== undefined) add(match[1], false);
+      else if (match[2] !== undefined) add(match[2], false);
+      else if (match[3] !== undefined) add(match[3], true);
     }
   }
   if (text) {
     for (const match of text.matchAll(/https?:\/\/[^\s<>"']+/gi)) {
-      add(match[0]);
+      add(match[0], true);
     }
   }
   return found;
@@ -163,12 +194,25 @@ export class TestmailAdapter {
     this.credentials = TestmailCredentialsSchema.parse(credentials);
   }
 
-  private resolveNamespace(override?: string): string | undefined {
-    return normalizeTestmailNamespace(override) ?? normalizeTestmailNamespace(this.credentials?.namespace);
+  private resolveNamespace(scope?: string): { namespace?: string; conflictError?: string } {
+    const rawScope = scope?.trim();
+    const scoped = rawScope ? normalizeTestmailNamespace(rawScope) : undefined;
+    if (rawScope && !scoped) {
+      return {
+        conflictError: 'Testmail scope must be a valid namespace (1-32 lowercase letters, digits, or dashes).',
+      };
+    }
+    const configured = normalizeTestmailNamespace(this.credentials?.namespace);
+    if (scoped && configured && scoped !== configured) {
+      return {
+        conflictError: `Testmail credentials.namespace ("${configured}") does not match connection scope ("${scoped}"). Use the same namespace or omit one.`,
+      };
+    }
+    return { namespace: scoped ?? configured };
   }
 
-  private redact(text: string): string {
-    return this.credentials ? redactExactValues(text, [this.credentials.apiKey]) : text;
+  private redact<T>(value: T): T {
+    return this.credentials ? redactExactValues(value, [this.credentials.apiKey]) : value;
   }
 
   private async queryJson(params: {
@@ -177,7 +221,7 @@ export class TestmailAdapter {
     sinceMs?: number;
     limit: number;
     waitSeconds?: number;
-  }): Promise<z.infer<typeof testmailResponseSchema>> {
+  }): Promise<z.infer<typeof testmailSuccessResponseSchema>> {
     if (!this.credentials) throw new TestmailApiError('Testmail adapter is not connected.', 'auth');
     const url = new URL(TESTMAIL_JSON_API_URL);
     url.searchParams.set('apikey', this.credentials.apiKey);
@@ -201,7 +245,7 @@ export class TestmailAdapter {
       if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
         throw new TestmailApiError(
           waitSeconds > 0
-            ? `No matching test email arrived within ${waitSeconds}s.`
+            ? `Testmail livequery timed out after ${waitSeconds}s.`
             : 'Testmail API request timed out.',
           'timeout'
         );
@@ -225,18 +269,28 @@ export class TestmailAdapter {
     }
     const parsed = testmailResponseSchema.safeParse(raw);
     if (!parsed.success) {
-      throw new TestmailApiError('Testmail API returned an unexpected response shape.', 'invalid_response', response.status);
+      throw new TestmailApiError('Testmail API returned an unexpected or incomplete response shape.', 'invalid_response', response.status);
     }
     if (parsed.data.result === 'fail') {
       const detail = this.redact(parsed.data.message?.trim() || 'Testmail rejected the request.');
       const category = /auth|key|namespace|permission|unauthoriz/i.test(detail) ? 'auth' : 'validation';
       throw new TestmailApiError(detail, category, response.status);
     }
+    if (parsed.data.count > 0 && params.limit > 0 && parsed.data.emails.length === 0) {
+      throw new TestmailApiError(
+        `Testmail API reported count=${parsed.data.count} but returned no email entries.`,
+        'invalid_response',
+        response.status
+      );
+    }
     return parsed.data;
   }
 
   async verify(scope?: string): Promise<{ success: boolean; error?: string; details?: Record<string, unknown> }> {
-    const namespace = this.resolveNamespace(scope);
+    const { namespace, conflictError } = this.resolveNamespace(scope);
+    if (conflictError) {
+      return { success: false, error: conflictError };
+    }
     if (!namespace) {
       return {
         success: false,
@@ -245,14 +299,14 @@ export class TestmailAdapter {
     }
     try {
       const payload = await this.queryJson({ namespace, limit: 1 });
-      return {
+      return this.redact({
         success: true,
         details: {
           namespace,
           addressPattern: testmailAddressPattern(namespace),
-          messageCount: payload.count ?? payload.emails?.length ?? 0,
+          messageCount: payload.count,
         },
-      };
+      });
     } catch (error) {
       return {
         success: false,
@@ -262,57 +316,62 @@ export class TestmailAdapter {
   }
 
   async readEmails(options: TestmailReadOptions = {}): Promise<TestmailReadResult> {
-    const namespace = this.resolveNamespace(options.namespace);
+    const { namespace, conflictError } = this.resolveNamespace(options.namespace);
+    if (conflictError) {
+      throw new TestmailApiError(conflictError, 'validation');
+    }
     if (!namespace) {
       throw new TestmailApiError('Testmail namespace is required to read test emails.', 'validation');
     }
-    const tag = options.tag?.trim() || undefined;
-    if (tag && !TESTMAIL_TAG_PATTERN.test(tag)) {
-      throw new TestmailApiError('Testmail tag may contain only letters, digits, dots, underscores, pluses, and dashes (max 64 chars).', 'validation');
+    let tag: string | undefined;
+    if (options.tag !== undefined) {
+      tag = options.tag.trim();
+      if (!tag || !TESTMAIL_TAG_PATTERN.test(tag)) {
+        throw new TestmailApiError('Testmail tag must be 1-64 characters containing only letters, digits, dots, underscores, pluses, and dashes.', 'validation');
+      }
     }
     const limit = Math.min(MAX_LIMIT, Math.max(1, options.limit ?? 10));
-    let payload: z.infer<typeof testmailResponseSchema>;
+    const baseQuery = {
+      namespace,
+      ...(tag ? { tag } : {}),
+      ...(options.sinceMs !== undefined ? { sinceMs: options.sinceMs } : {}),
+      limit,
+    };
+
+    let payload: z.infer<typeof testmailSuccessResponseSchema>;
     try {
       payload = await this.queryJson({
-        namespace,
-        ...(tag ? { tag } : {}),
-        ...(options.sinceMs !== undefined ? { sinceMs: options.sinceMs } : {}),
-        limit,
+        ...baseQuery,
         ...(options.waitSeconds ? { waitSeconds: options.waitSeconds } : {}),
       });
     } catch (error) {
-      // A livequery timeout simply means no matching email arrived during waitSeconds.
+      // If livequery timed out, confirm provider reachability with a bounded non-live read
+      // so transport failures are never misreported as an empty inbox.
       if (error instanceof TestmailApiError && error.category === 'timeout' && options.waitSeconds && options.waitSeconds > 0) {
-        return {
-          namespace,
-          addressPattern: testmailAddressPattern(namespace),
-          ...(tag ? { testAddress: testmailAddress(namespace, tag) } : {}),
-          count: 0,
-          messages: [],
-        };
+        payload = await this.queryJson(baseQuery);
+      } else {
+        throw error;
       }
-      throw error;
     }
 
-    const emails = (payload.emails ?? []).slice(0, limit);
+    const emails = payload.emails.slice(0, limit);
     const messages: TestmailMessageSummary[] = emails.map((email, index) => {
-      const rawText = this.redact((email.text ?? '').trim());
+      const rawText = (email.text ?? '').trim();
       const textTruncated = rawText.length > MAX_TEXT_LENGTH;
       const text = textTruncated ? rawText.slice(0, MAX_TEXT_LENGTH) : rawText;
-      const to = this.redact(email.to ?? '');
-      const links = extractEmailLinks(email.text, email.html).map((link) => this.redact(link));
+      const to = email.to ?? '';
       return {
         id: email.id ?? `msg-${index + 1}`,
         receivedAt: typeof email.timestamp === 'number' && Number.isFinite(email.timestamp)
           ? new Date(email.timestamp).toISOString()
           : null,
-        from: this.redact(email.from ?? ''),
+        from: email.from ?? '',
         to,
         tag: email.tag?.trim() || extractTagFromRecipient(to, namespace),
-        subject: this.redact(email.subject ?? ''),
+        subject: email.subject ?? '',
         text,
         textTruncated,
-        links,
+        links: extractEmailLinks(email.text, email.html),
         attachments: (email.attachments ?? []).map((att) => ({
           filename: att.filename ?? 'attachment',
           ...(att.contentType ? { contentType: att.contentType } : {}),
@@ -321,13 +380,13 @@ export class TestmailAdapter {
       };
     });
 
-    return {
+    return this.redact({
       namespace,
       addressPattern: testmailAddressPattern(namespace),
       ...(tag ? { testAddress: testmailAddress(namespace, tag) } : {}),
-      count: payload.count ?? messages.length,
+      count: payload.count,
       messages,
-    };
+    });
   }
 }
 

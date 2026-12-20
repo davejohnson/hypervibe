@@ -1,4 +1,5 @@
 import { CloudflareAdapter } from '../adapters/providers/cloudflare/cloudflare.adapter.js';
+import { ConnectionRepository } from '../adapters/db/repositories/connection.repository.js';
 import {
   normalizeTestmailNamespace,
   TestmailAdapter,
@@ -108,9 +109,12 @@ export async function connectCloudflareInBrowser(params: {
   return result.status === 'waiting' ? { ...result, connectionSetup } : result;
 }
 
+const COMPLETED_TESTMAIL_TTL_MS = 5 * 60 * 1000;
+const completedTestmailConnects = new Map<string, { result: LocalConnectResult; expiresAt: number }>();
+
 /**
  * Opens (or reuses) the local Testmail.app connect page collecting namespace + API key,
- * verifies them live against Testmail's JSON API, and stores the connection encrypted.
+ * verifies them live against Testmail's JSON API once, and stores the verified connection encrypted.
  */
 export async function connectTestmailInBrowser(params: {
   namespace?: string;
@@ -120,10 +124,28 @@ export async function connectTestmailInBrowser(params: {
   complete?: (apiKey: string, namespace: string) => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>;
 }): Promise<LocalConnectResult> {
   const initialNamespace = normalizeTestmailNamespace(params.namespace);
+  const scopeKey = initialNamespace ?? 'default';
+  const pageKey = `testmail:${scopeKey}`;
+  const recent = completedTestmailConnects.get(pageKey);
+  if (recent && recent.expiresAt > Date.now()) {
+    completedTestmailConnects.delete(pageKey);
+    return recent.result;
+  }
+  completedTestmailConnects.delete(pageKey);
+
   const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
   const connectionSetup = keyPageSetup('testmail', 'apiKey', context, initialNamespace);
   const accept = params.complete
-    ? (apiKey: string, namespace?: string) => params.complete!(apiKey, namespace ?? initialNamespace ?? '')
+    ? async (apiKey: string, namespace?: string) => {
+      const outcome = await params.complete!(apiKey, namespace ?? initialNamespace ?? '');
+      if (outcome.ok) {
+        completedTestmailConnects.set(pageKey, {
+          result: { status: 'connected', provider: 'testmail', scope: outcome.scope ?? initialNamespace ?? '', message: outcome.message },
+          expiresAt: Date.now() + COMPLETED_TESTMAIL_TTL_MS,
+        });
+      }
+      return outcome;
+    }
     : async (apiKey: string, rawNamespace?: string) => {
       const namespace = normalizeTestmailNamespace(rawNamespace ?? initialNamespace);
       if (!namespace) {
@@ -140,20 +162,20 @@ export async function connectTestmailInBrowser(params: {
         return { ok: false as const, error: 'Testmail.app did not accept that API key and namespace. Check both values in the Testmail console.' };
       }
       const saved = await saveConnection('testmail', { apiKey, namespace }, namespace, { credentialsSource: 'local-connect-page' });
-      if (!saved.success) return { ok: false as const, error: 'Hypervibe could not save the Testmail connection. Try again.' };
-      const verified = await verifyConnection('testmail', namespace);
-      if (verified.kind !== 'verified') {
-        return { ok: false as const, error: 'Testmail accepted the key, but Hypervibe could not verify it. Try again.' };
+      if (!saved.success || !saved.connection) {
+        return { ok: false as const, error: 'Hypervibe could not save the Testmail connection. Try again.' };
       }
-      return {
-        ok: true as const,
-        scope: namespace,
-        message: `Testmail.app is connected. Send test emails to ${testmailAddressPattern(namespace)}.`,
-      };
+      // Reuse the live verification evidence gathered right above instead of issuing a second identical API call.
+      new ConnectionRepository().updateStatus(saved.connection.id, 'verified');
+      const message = `Testmail.app is connected. Send test emails to ${testmailAddressPattern(namespace)}.`;
+      completedTestmailConnects.set(pageKey, {
+        result: { status: 'connected', provider: 'testmail', scope: namespace, message },
+        expiresAt: Date.now() + COMPLETED_TESTMAIL_TTL_MS,
+      });
+      return { ok: true as const, scope: namespace, message };
     };
-  const scopeKey = initialNamespace ?? 'default';
   const result = await servePastePage({
-    key: `testmail:${scopeKey}`,
+    key: pageKey,
     provider: 'testmail',
     scope: initialNamespace ?? '',
     accept,

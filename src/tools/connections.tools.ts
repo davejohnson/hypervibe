@@ -495,6 +495,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
             ...(purpose ? { purpose } : {}),
           },
         });
+        if (result.status === 'failed') {
+          return commandError('VALIDATION', result.message, { next: ['hv_connections'] });
+        }
         return result.status === 'connected'
           ? commandSuccess(result, {
             hint: `Use hv_logs source="test-inbox" tag="<tag>" waitSeconds=30 to read emails sent to ${result.scope || '<namespace>'}.<tag>@inbox.testmail.app.`,
