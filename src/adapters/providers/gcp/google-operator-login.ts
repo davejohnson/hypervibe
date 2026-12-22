@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { requireSameOperator, signInNeeded, SignInWaitingError, type OperatorLogin } from '../../../lib/operator-login.js';
 import type { ConnectContext } from '../../../presentation/local-page-shell.js';
 import { localPageWaitMs, withSshHint } from '../../../application/local-paste-page.js';
-import { isSshSession, preferLinkInChat } from '../../../application/requesting-agent.js';
+import { isNonInteractiveAgentCli, isSshSession, NON_INTERACTIVE_AGENT_CLI_MESSAGE, preferLinkInChat } from '../../../application/requesting-agent.js';
 import { saveSignIn, savedSession, signInIsSaved } from '../../../application/saved-sign-ins.js';
 import { configuredGoogleOAuthClient, signInWithGoogle, type GoogleRenewal } from './google-browser-signin.js';
 
@@ -90,10 +90,7 @@ export function resetGoogleLogins(): void {
 
 /** Local builds without the desktop registration can use an installed gcloud solely for browser login.
  * Never overwrite the user's ADC, inherit a selected credential file or expose CLI output to the agent. */
-async function googleCliLogin(accept: (token: string, expiresIn?: number, active?: () => boolean, renewal?: GoogleRenewal) => Promise<string>) {
-  if (preferLinkInChat() || isSshSession()) {
-    throw new Error('This Hypervibe build has no Google browser sign-in client configured. Run `gcloud auth application-default login` in your terminal, or use a packaged Hypervibe build.');
-  }
+async function googleCliLogin(signal: AbortSignal) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), 'hv-google-')));
   const client = new UserRefreshClient();
   let renewal: GoogleRenewal | undefined;
@@ -106,7 +103,10 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
     child?.kill('SIGKILL');
   };
   process.on('SIGTERM', cancel);
+  const stopChild = () => child?.kill('SIGKILL');
+  signal.addEventListener('abort', stopChild, { once: true });
   try {
+    signal.throwIfAborted();
     const env: NodeJS.ProcessEnv = { CLOUDSDK_CONFIG: dir };
     for (const [name, value] of Object.entries(process.env)) {
       if (/^(PATH|HOME|USER|LANG|DISPLAY|WAYLAND_DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS|XDG_RUNTIME_DIR|SYSTEMROOT|APPDATA|LOCALAPPDATA|TEMP|TMP)$/i.test(name)) env[name] = value;
@@ -131,6 +131,7 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
       if (parsed.success) renewal = { clientId: parsed.data.client_id, clientSecret: parsed.data.client_secret, refreshToken: parsed.data.refresh_token };
     } catch { throw incomplete; }
   } finally {
+    signal.removeEventListener('abort', stopChild);
     try { await rm(dir, { recursive: true, force: true }); }
     finally {
       process.off('SIGTERM', cancel);
@@ -138,9 +139,10 @@ async function googleCliLogin(accept: (token: string, expiresIn?: number, active
     }
   }
   if (cancelled) throw new Error('Google sign-in was cancelled.');
+  signal.throwIfAborted();
   const { token } = await client.getAccessToken().catch(() => { throw new Error('Google could not complete sign-in. Please try again.'); });
   if (!token) throw new Error('Google did not supply an access token. Please sign in again.');
-  await accept(token, ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000, undefined, renewal);
+  return { token, expiresIn: ((client.credentials.expiry_date ?? 0) - Date.now()) / 1000, renewal };
 }
 
 function startPendingGoogleLogin(key: string, options: {
@@ -153,6 +155,8 @@ function startPendingGoogleLogin(key: string, options: {
 }): { entry: PendingGoogleLogin; created: boolean } {
   const existing = pending.get(key);
   if (existing && (!options.remember || existing.handedOff)) return { entry: existing, created: false };
+  // A new foreground choice supersedes the previous tab before we lose its cancellation handle.
+  existing?.cancel();
 
   let resolveUrl!: (url: string | undefined) => void;
   const urlReady = new Promise<string | undefined>(done => { resolveUrl = done; });
@@ -212,9 +216,12 @@ function startPendingGoogleLogin(key: string, options: {
       };
 
     const client = configuredGoogleOAuthClient();
-    if (client) {
+    if (!client && isSshSession()) {
+      throw new Error('Google sign-in over SSH requires a Hypervibe build with Google browser sign-in configured. The local browser cannot open on the remote host.');
+    }
+    if (client || preferLinkInChat()) {
       const token = await signInWithGoogle({
-        client,
+        ...(client ? { client } : { localLogin: googleCliLogin }),
         loginHint: expectedAccount,
         context,
         remember: Boolean(remember),
@@ -228,7 +235,11 @@ function startPendingGoogleLogin(key: string, options: {
         if (options.ephemeralCacheKey) ephemeralSessions.set(options.ephemeralCacheKey, accepted);
       }
     } else {
-      await googleCliLogin(accept);
+      if (isNonInteractiveAgentCli()) throw new Error(NON_INTERACTIVE_AGENT_CLI_MESSAGE);
+      const controller = new AbortController();
+      abortServer = () => controller.abort();
+      const { token, expiresIn, renewal } = await googleCliLogin(controller.signal);
+      await accept(token, expiresIn, undefined, renewal);
     }
     if (!accepted) throw new Error('Google sign-in did not finish. Please sign in again.');
     return accepted;
@@ -283,7 +294,7 @@ export async function chooseGoogleLogin(
   remember: RememberGoogleLogin,
   waitMs?: number,
 ): Promise<GoogleLoginResult> {
-  const { entry, created } = startPendingGoogleLogin('choose:' + remember.key, {
+  const { entry, created } = startPendingGoogleLogin(remember.key, {
     context,
     remember: remember.save,
   });
