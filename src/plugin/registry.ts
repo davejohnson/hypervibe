@@ -1,4 +1,6 @@
+import { z } from 'zod';
 import { providerRegistry } from '../domain/registry/provider.registry.js';
+import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import {
   registerPluginConnectionGuidance,
   unregisterPluginConnectionGuidance,
@@ -9,12 +11,21 @@ import {
   registerPluginCredentialRoles,
   unregisterPluginCredentialRoles,
 } from '../domain/services/connection-roles.js';
+import { isProviderOnlyDeployEnvKey } from '../domain/services/deploy-env-file.js';
 import {
   HYPERVIBE_PLUGIN_API_VERSION,
   type HypervibePlugin,
   type HypervibePluginLogSource,
   type HypervibePluginProvider,
 } from './types.js';
+
+/** Built-in hv_connections providers that are not in providerRegistry (connect-only or secret managers). */
+export const BUILTIN_RESERVED_CONNECTION_PROVIDERS = new Set([
+  'openai',
+  'anthropic',
+  'aws-secrets',
+  'stripe-projects',
+]);
 
 export const BUILTIN_LOG_SOURCES = new Set([
   'service',
@@ -60,6 +71,38 @@ const pluginLogSources = new Map<string, { source: HypervibePluginLogSource; plu
 const pluginConnectHandlers = new Map<string, { provider: HypervibePluginProvider; pluginName: string; allowedProviders: ReadonlySet<string> }>();
 const loadFailures: PluginLoadFailure[] = [];
 
+/**
+ * Convert a plugin log-source option schema into an optional, default-free schema
+ * for the shared `hv_logs` input shape so required fields or defaults never affect
+ * other `hv_logs` sources. The source's original schema is validated when selected.
+ */
+export function toSharedOptionalLogOption(schema: z.ZodTypeAny): z.ZodTypeAny {
+  const description = schema.description;
+  let current: z.ZodTypeAny = schema;
+  while (
+    current instanceof z.ZodDefault
+    || current instanceof z.ZodPrefault
+    || current instanceof z.ZodOptional
+  ) {
+    current = current.unwrap() as z.ZodTypeAny;
+  }
+  const optional = current.optional();
+  return description ? optional.describe(description) : optional;
+}
+
+function assertMcpRepresentableSchema(pluginName: string, optName: string, schema: unknown): asserts schema is z.ZodTypeAny {
+  if (!(schema instanceof z.ZodType)) {
+    throw new Error(`Plugin "${pluginName}" log option "${optName}" must be a Zod schema created with the provided SDK.`);
+  }
+  try {
+    z.toJSONSchema(z.object({ [optName]: schema }));
+    z.toJSONSchema(z.object({ [optName]: toSharedOptionalLogOption(schema) }));
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(`Plugin "${pluginName}" log option "${optName}" cannot be represented in MCP JSON Schema: ${detail}`);
+  }
+}
+
 function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin {
   if (!plugin || typeof plugin !== 'object' || Array.isArray(plugin)) {
     throw new Error('Plugin module must export a HypervibePlugin object.');
@@ -93,8 +136,25 @@ export function registerPlugin(plugin: HypervibePlugin): void {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(provider.name)) {
       throw new Error(`Plugin "${name}" declared invalid provider name "${provider.name}".`);
     }
-    if (providerNames.has(provider.name) || providerRegistry.has(provider.name)) {
-      throw new Error(`Plugin "${name}" provider "${provider.name}" conflicts with an existing provider.`);
+    if (
+      providerNames.has(provider.name)
+      || providerRegistry.has(provider.name)
+      || secretManagerRegistry.has(provider.name)
+      || BUILTIN_RESERVED_CONNECTION_PROVIDERS.has(provider.name)
+    ) {
+      throw new Error(`Plugin "${name}" provider "${provider.name}" conflicts with an existing or reserved provider.`);
+    }
+    if (!(provider.credentialsSchema instanceof z.ZodType)) {
+      throw new Error(`Plugin "${name}" provider "${provider.name}" credentialsSchema must be a Zod schema created with the provided SDK.`);
+    }
+    for (const role of provider.roles ?? []) {
+      if (role.credentialKey) {
+        if (!role.sourceVariable.startsWith('HYPERVIBE_') || !isProviderOnlyDeployEnvKey(role.sourceVariable)) {
+          throw new Error(
+            `Plugin "${name}" provider "${provider.name}" management variable "${role.sourceVariable}" must use the reserved HYPERVIBE_ prefix so deploy env loading never injects it into app runtimes.`
+          );
+        }
+      }
     }
     providerNames.add(provider.name);
   }
@@ -112,10 +172,11 @@ export function registerPlugin(plugin: HypervibePlugin): void {
       throw new Error(`Plugin "${name}" log source "${logSource.name}" conflicts with an existing hv_logs source.`);
     }
     logSourceNames.add(logSource.name);
-    for (const optName of Object.keys(logSource.options ?? {})) {
+    for (const [optName, optSchema] of Object.entries(logSource.options ?? {})) {
       if (BUILTIN_LOG_OPTION_NAMES.has(optName) || existingPluginOptions.has(optName)) {
         throw new Error(`Plugin "${name}" log option "${optName}" conflicts with an existing hv_logs option.`);
       }
+      assertMcpRepresentableSchema(name, optName, optSchema);
       existingPluginOptions.add(optName);
     }
   }
@@ -157,7 +218,6 @@ export function registerPlugin(plugin: HypervibePlugin): void {
       unregisterPluginCredentialRoles(providerName);
       pluginConnectHandlers.delete(providerName);
     }
-    // Also clean up guidance/roles for the provider whose register() threw.
     for (const provider of providers) {
       if (!providerRegistry.has(provider.name)) {
         unregisterPluginConnectionGuidance(provider.name);
@@ -204,6 +264,10 @@ export function recordPluginLoadFailure(failure: PluginLoadFailure): void {
 
 export function listPlugins(): HypervibePlugin[] {
   return [...registeredPlugins.values()].map((entry) => entry.plugin);
+}
+
+export function getRegisteredPlugin(name: string): HypervibePlugin | undefined {
+  return registeredPlugins.get(name)?.plugin;
 }
 
 export function listPluginFailures(): PluginLoadFailure[] {

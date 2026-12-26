@@ -110,24 +110,58 @@ type RawTestmailResponse =
   | { result: 'success'; message?: string | null; count: number; emails: RawTestmailEmail[] }
   | { result: 'fail'; message?: string | null };
 
+function isOptionalString(value: unknown): boolean {
+  return value === undefined || typeof value === 'string';
+}
+
+function isNullableOptionalString(value: unknown): boolean {
+  return value === undefined || value === null || typeof value === 'string';
+}
+
+function isValidAttachment(value: unknown): value is RawTestmailAttachment {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const att = value as Record<string, unknown>;
+  if (!isOptionalString(att.filename)) return false;
+  if (!isOptionalString(att.contentType)) return false;
+  if (att.size !== undefined && (typeof att.size !== 'number' || !Number.isFinite(att.size))) return false;
+  return true;
+}
+
+function isValidEmail(value: unknown): value is RawTestmailEmail {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const email = value as Record<string, unknown>;
+  if (!isOptionalString(email.id)) return false;
+  if (email.timestamp !== undefined && (typeof email.timestamp !== 'number' || !Number.isFinite(email.timestamp))) return false;
+  if (!isNullableOptionalString(email.subject)) return false;
+  if (!isNullableOptionalString(email.from)) return false;
+  if (!isNullableOptionalString(email.to)) return false;
+  if (!isNullableOptionalString(email.tag)) return false;
+  if (!isNullableOptionalString(email.text)) return false;
+  if (!isNullableOptionalString(email.html)) return false;
+  if (email.attachments !== undefined) {
+    if (!Array.isArray(email.attachments)) return false;
+    if (!email.attachments.every(isValidAttachment)) return false;
+  }
+  return true;
+}
+
 function parseTestmailResponse(raw: unknown): RawTestmailResponse | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const obj = raw as Record<string, unknown>;
   if (obj.result === 'fail') {
-    if (obj.message !== undefined && obj.message !== null && typeof obj.message !== 'string') return null;
+    if (!isNullableOptionalString(obj.message)) return null;
     return { result: 'fail', message: (obj.message as string | null | undefined) ?? null };
   }
   if (obj.result === 'success') {
+    if (!isNullableOptionalString(obj.message)) return null;
     if (typeof obj.count !== 'number' || !Number.isInteger(obj.count) || obj.count < 0) return null;
     if (!Array.isArray(obj.emails)) return null;
-    for (const entry of obj.emails) {
-      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
-    }
+    if (!obj.emails.every(isValidEmail)) return null;
     return {
       result: 'success',
-      message: typeof obj.message === 'string' ? obj.message : null,
+      message: (obj.message as string | null | undefined) ?? null,
       count: obj.count,
-      emails: obj.emails as RawTestmailEmail[],
+      emails: obj.emails,
     };
   }
   return null;

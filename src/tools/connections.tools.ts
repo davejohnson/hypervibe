@@ -27,7 +27,7 @@ import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
 import { getPluginConnectHandler } from '../plugin/registry.js';
-import { createPluginRuntimeContext } from '../plugin/runtime-context.js';
+import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -490,7 +490,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
         const result = await pluginConnect.provider.connect(
-          createPluginRuntimeContext(ctx, pluginConnect.allowedProviders),
+          createPluginConnectContext(ctx, pluginConnect.pluginName, pluginConnect.allowedProviders),
           {
             ...(scope?.trim() ? { scope: scope.trim() } : {}),
             context: {

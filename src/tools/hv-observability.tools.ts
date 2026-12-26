@@ -1,6 +1,6 @@
 import { traceRequest } from '../application/request-trace.js';
-import { getPluginLogSource, getPluginLogSources } from '../plugin/registry.js';
-import { createPluginRuntimeContext } from '../plugin/runtime-context.js';
+import { getPluginLogSource, getPluginLogSources, toSharedOptionalLogOption } from '../plugin/registry.js';
+import { createPluginReadContext } from '../plugin/runtime-context.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { detectProviderName } from '../domain/services/provider-logs.service.js';
@@ -99,7 +99,9 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
   ] as [string, ...string[]];
   const pluginOptionSchemas: Record<string, z.ZodTypeAny> = {};
   for (const entry of pluginSources) {
-    Object.assign(pluginOptionSchemas, entry.source.options ?? {});
+    for (const [optName, optSchema] of Object.entries(entry.source.options ?? {})) {
+      pluginOptionSchemas[optName] = toSharedOptionalLogOption(optSchema);
+    }
   }
   const baseLogsDescription = 'Fetch runtime service logs, Google Cloud release-command output, build logs, recent deployments, request traces, Stripe webhook status, or sanitized SendGrid delivery logs (requires explicit project and env). Unapplicable selectors are ignored with a warning.';
   const logsDescription = pluginSources.length > 0
@@ -165,13 +167,19 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       }
       const pluginSource = getPluginLogSource(source);
       if (pluginSource) {
-        const options: Record<string, unknown> = {};
+        const rawOptions: Record<string, unknown> = {};
         for (const key of Object.keys(pluginSource.source.options ?? {})) {
-          if (input[key] !== undefined) options[key] = input[key];
+          if (input[key] !== undefined) rawOptions[key] = input[key];
+        }
+        const parsedOptions = pluginSource.source.options
+          ? z.object(pluginSource.source.options).safeParse(rawOptions)
+          : { success: true as const, data: {} as Record<string, unknown> };
+        if (!parsedOptions.success) {
+          throw new HvError('VALIDATION', parsedOptions.error.issues[0]?.message ?? `Invalid options for source="${source}".`);
         }
         const result = await pluginSource.source.read(
-          createPluginRuntimeContext(ctx, pluginSource.allowedProviders),
-          { project: projectRef, env, since, until, limit, options }
+          createPluginReadContext(ctx, pluginSource.allowedProviders),
+          { project: projectRef, env, since, until, limit, options: parsedOptions.data }
         );
         if (!result.success) {
           throw new HvError(result.code, result.error, result.options);

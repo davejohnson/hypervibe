@@ -1,5 +1,4 @@
 import type { z } from 'zod';
-import type { CommandContext } from '../application/context.js';
 import type { LocalConnectResult, ConnectContext } from '../application/local-connect-page.js';
 import type { PastePageSpec } from '../application/local-paste-page.js';
 import type { ProviderCategory, ProviderIntegrationEvidence } from '../domain/registry/provider.registry.js';
@@ -47,33 +46,20 @@ export interface PluginProjectSummary {
   gitRemoteUrl?: string;
 }
 
-export interface PluginRuntimeContext {
+/**
+ * Read-only runtime context exposed to read-only plugin operations (such as `hv_logs`).
+ * Plugins run in-process with the local user's Node privileges; this context enforces
+ * least-privilege API scoping for cooperative plugins, not an adversarial sandbox.
+ */
+export interface PluginReadContext {
   /** List only connections belonging to providers declared by this plugin. */
   listConnections(provider?: string): PluginConnectionSummary[];
   /** Decrypt only a connection belonging to a provider declared by this plugin. */
   decryptConnection<T = Record<string, unknown>>(connection: PluginConnectionSummary): PluginDecryptedCredentials<T>;
-  /** Persist encrypted credentials and mark verified only for a provider declared by this plugin. */
-  saveVerifiedConnection(params: {
-    provider: string;
-    scope?: string;
-    credentials: Record<string, unknown>;
-    credentialsSource?: string;
-  }): Promise<{ ok: true; id: string } | { ok: false; error: string }>;
   /** Read-only project resolution. */
   resolveProject(projectRef?: string): PluginProjectSummary | null;
   /** Read-only environment lookup from the project's spec (for non-production guardrails, etc.). */
   inspectEnvironment(projectIdOrName: string, environmentName: string): PluginEnvironmentInspection;
-  /** Open Hypervibe's local 127.0.0.1 browser paste page for collecting plugin credentials privately. */
-  servePastePage(params: {
-    key: string;
-    provider: string;
-    scope: string;
-    context?: Partial<ConnectContext>;
-    spec: PastePageSpec;
-    accept: (value: string, extraValue?: string) => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>;
-    waitMs?: number;
-    openBrowser?: (url: string) => void;
-  }): Promise<LocalConnectResult>;
   /** Build standard actionable connectionSetup error options for a plugin provider. */
   connectionSetupOptions(provider: string, context?: { project?: string; scope?: string }): Record<string, unknown>;
   /** Standard verification message when an existing plugin connection is not yet verified. */
@@ -83,6 +69,36 @@ export interface PluginRuntimeContext {
   /** Detect requesting coding agent display name for local browser pages. */
   requestingAgent(): string;
 }
+
+/**
+ * Connection-capable runtime context exposed only to `hv_connections action="connect"`.
+ */
+export interface PluginConnectContext extends PluginReadContext {
+  /** Persist encrypted credentials and mark verified only for a provider declared by this plugin. */
+  saveVerifiedConnection(params: {
+    provider: string;
+    scope?: string;
+    credentials: Record<string, unknown>;
+    credentialsSource?: string;
+  }): Promise<{ ok: true; id: string } | { ok: false; error: string }>;
+  /**
+   * Open Hypervibe's local 127.0.0.1 browser paste page for collecting plugin credentials privately.
+   * The host derives an isolated cache key per plugin, provider, and scope.
+   */
+  servePastePage(params: {
+    provider: string;
+    scope: string;
+    context?: Partial<ConnectContext>;
+    requiredCredentialKeys?: string[];
+    spec: PastePageSpec;
+    accept: (value: string, extraValue?: string) => Promise<{ ok: true; message: string; scope?: string } | { ok: false; error: string }>;
+    waitMs?: number;
+    openBrowser?: (url: string) => void;
+  }): Promise<LocalConnectResult>;
+}
+
+/** @deprecated Prefer PluginReadContext or PluginConnectContext. */
+export type PluginRuntimeContext = PluginConnectContext;
 
 export type PluginConnectResult = LocalConnectResult & {
   connectedHint?: string;
@@ -105,7 +121,7 @@ export interface HypervibePluginProvider {
   roles?: CredentialRole[];
   /** Optional local browser connect flow triggered by `hv_connections provider="<name>" action="connect"`. */
   connect?: (
-    ctx: PluginRuntimeContext,
+    ctx: PluginConnectContext,
     params: {
       scope?: string;
       context?: Partial<ConnectContext>;
@@ -137,7 +153,7 @@ export interface HypervibePluginLogSource {
   /** Optional extra Zod input fields accepted by hv_logs only for this source. */
   options?: Record<string, z.ZodTypeAny>;
   read: (
-    ctx: PluginRuntimeContext,
+    ctx: PluginReadContext,
     input: {
       project?: string;
       env?: string;
@@ -164,8 +180,3 @@ export interface HypervibePlugin {
 export function definePlugin(plugin: HypervibePlugin): HypervibePlugin {
   return plugin;
 }
-
-export type CreatePluginRuntimeContextFn = (
-  ctx: CommandContext,
-  allowedProviders: ReadonlySet<string>
-) => PluginRuntimeContext;

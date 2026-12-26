@@ -13,9 +13,13 @@ hypervibe plugin add @hypervibe/plugin-testmail
 Or from a local checkout of this repository:
 
 ```bash
-npm --prefix plugins/testmail run build
+npm run build:plugins
 hypervibe plugin add ./plugins/testmail
 ```
+
+(To generate standalone TypeScript declarations inside `plugins/testmail/dist/`, run `npm run build && npm --prefix plugins/testmail run build`.)
+
+> **Trust note:** Hypervibe plugins run in-process with your local user permissions. Install only plugins you trust.
 
 Verify installation:
 

@@ -50,7 +50,7 @@
     "registry": "https://registry.npmjs.org"
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-bucket-workers.mjs && node scripts/build-agent-packages.mjs && node scripts/build-plugins.mjs",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-bucket-workers.mjs && node scripts/build-agent-packages.mjs",
     "build:agents": "node scripts/build-agent-packages.mjs",
     "build:plugins": "node scripts/build-plugins.mjs",
     "dev": "tsc --watch",

@@ -7,22 +7,24 @@ import { saveConnection } from '../domain/services/connection-ops.service.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { redactExactValues } from '../utils/redact-exact-values.js';
 import type {
+  PluginConnectContext,
   PluginConnectionSummary,
   PluginDecryptedCredentials,
   PluginEnvironmentInspection,
-  PluginRuntimeContext,
+  PluginReadContext,
 } from './types.js';
 
 /**
- * Create a tightly-scoped runtime context for one plugin.
- * Every credential read, decryption, and write is restricted strictly to the
- * provider names declared by that plugin so a plugin cannot access another
- * provider's credentials (such as GCP, AWS, Azure, GitHub, or Stripe).
+ * Create a read-only, provider-scoped context for cooperative plugins (used by `hv_logs`).
+ *
+ * Trust boundary note: in-process plugins run with the local user's Node privileges.
+ * This context enforces least-privilege API scoping for cooperative plugins rather
+ * than acting as an adversarial sandbox against untrusted code.
  */
-export function createPluginRuntimeContext(
+export function createPluginReadContext(
   ctx: CommandContext,
   allowedProviders: ReadonlySet<string>
-): PluginRuntimeContext {
+): PluginReadContext {
   const assertAllowedProvider = (provider: string) => {
     if (!allowedProviders.has(provider)) {
       throw new Error(`Plugin attempted to access undeclared provider "${provider}".`);
@@ -54,21 +56,6 @@ export function createPluginRuntimeContext(
       }
     },
 
-    async saveVerifiedConnection(params) {
-      assertAllowedProvider(params.provider);
-      const saved = await saveConnection(
-        params.provider,
-        params.credentials,
-        params.scope,
-        { credentialsSource: params.credentialsSource ?? 'plugin' }
-      );
-      if (!saved.success || !saved.connection) {
-        return { ok: false, error: saved.error ?? `Hypervibe could not save the ${params.provider} connection.` };
-      }
-      new ConnectionRepository().updateStatus(saved.connection.id, 'verified');
-      return { ok: true, id: saved.connection.id };
-    },
-
     resolveProject(projectRef?: string) {
       const project = projectRef
         ? ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true })
@@ -98,19 +85,6 @@ export function createPluginRuntimeContext(
       };
     },
 
-    async servePastePage(params) {
-      assertAllowedProvider(params.provider);
-      const { context, ...pasteParams } = params;
-      const result = await servePastePage(pasteParams);
-      if (result.status !== 'waiting') return result;
-      const setup = connectionSetupDetails(params.provider, {
-        ...(params.scope ? { scope: params.scope } : {}),
-        ...(context?.project ? { project: context.project } : {}),
-        ...(context?.environment ? { environment: context.environment } : {}),
-      });
-      return { ...result, connectionSetup: setup };
-    },
-
     connectionSetupOptions(provider, context) {
       assertAllowedProvider(provider);
       return connectionSetupOptions(provider, context);
@@ -123,5 +97,59 @@ export function createPluginRuntimeContext(
 
     redactExactValues,
     requestingAgent,
+  };
+}
+
+/**
+ * Create a connection-capable context for `hv_connections action="connect"`.
+ * Derives a host-owned paste-page cache key isolated per plugin, provider, and scope.
+ */
+export function createPluginConnectContext(
+  ctx: CommandContext,
+  pluginName: string,
+  allowedProviders: ReadonlySet<string>
+): PluginConnectContext {
+  const base = createPluginReadContext(ctx, allowedProviders);
+  const assertAllowedProvider = (provider: string) => {
+    if (!allowedProviders.has(provider)) {
+      throw new Error(`Plugin attempted to access undeclared provider "${provider}".`);
+    }
+  };
+
+  return {
+    ...base,
+
+    async saveVerifiedConnection(params) {
+      assertAllowedProvider(params.provider);
+      const saved = await saveConnection(
+        params.provider,
+        params.credentials,
+        params.scope,
+        { credentialsSource: params.credentialsSource ?? 'plugin' }
+      );
+      if (!saved.success || !saved.connection) {
+        return { ok: false, error: saved.error ?? `Hypervibe could not save the ${params.provider} connection.` };
+      }
+      new ConnectionRepository().updateStatus(saved.connection.id, 'verified');
+      return { ok: true, id: saved.connection.id };
+    },
+
+    async servePastePage(params) {
+      assertAllowedProvider(params.provider);
+      const { context, requiredCredentialKeys, ...pasteParams } = params;
+      const hostOwnedKey = `plugin:${pluginName}:${params.provider}:${params.scope || 'default'}`;
+      const result = await servePastePage({
+        ...pasteParams,
+        key: hostOwnedKey,
+      });
+      if (result.status !== 'waiting') return result;
+      const setup = connectionSetupDetails(params.provider, {
+        ...(params.scope ? { scope: params.scope } : {}),
+        ...(context?.project ? { project: context.project } : {}),
+        ...(context?.environment ? { environment: context.environment } : {}),
+        ...(requiredCredentialKeys?.length ? { requiredCredentialKeys } : {}),
+      });
+      return { ...result, connectionSetup: setup };
+    },
   };
 }

@@ -9,7 +9,7 @@ import { recordMcpClient, resetMcpClient } from '../../src/application/requestin
 import { SpecStore } from '../../src/domain/spec/spec.store.js';
 import { projectSpecSchema } from '../../src/domain/spec/spec.schema.js';
 import {
-  createPluginRuntimeContext,
+  createPluginReadContext,
   installPlugin,
   resetPlugins,
 } from '../../src/plugin/index.js';
@@ -106,7 +106,7 @@ describe('TestmailAdapter (@hypervibe/plugin-testmail)', () => {
     expect(readRes.messages[0]!.attachments[0]!.filename).toBe('file-[redacted].txt');
   });
 
-  it('rejects incomplete or inconsistent Testmail success payloads', async () => {
+  it('rejects incomplete, inconsistent, or malformed-field Testmail success payloads in both verify and readEmails', async () => {
     const missingEmails = vi.fn(async () => jsonResponse({ result: 'success', count: 1 }));
     const a1 = new TestmailAdapter(missingEmails as unknown as typeof fetch);
     a1.connect({ apiKey: 'tm-key', namespace: 'abc12' });
@@ -116,6 +116,12 @@ describe('TestmailAdapter (@hypervibe/plugin-testmail)', () => {
     const a2 = new TestmailAdapter(countMismatch as unknown as typeof fetch);
     a2.connect({ apiKey: 'tm-key', namespace: 'abc12' });
     await expect(a2.readEmails()).rejects.toMatchObject({ category: 'invalid_response' });
+
+    const badField = vi.fn(async () => jsonResponse({ result: 'success', count: 1, emails: [{ text: 42 }] }));
+    const a3 = new TestmailAdapter(badField as unknown as typeof fetch);
+    a3.connect({ apiKey: 'tm-key', namespace: 'abc12' });
+    expect(await a3.verify()).toMatchObject({ success: false });
+    await expect(a3.readEmails()).rejects.toMatchObject({ category: 'invalid_response' });
   });
 
   it('queries with tag, sinceMs, and livequery=true and returns bounded messages with extracted links', async () => {
@@ -269,7 +275,7 @@ describe('@hypervibe/plugin-testmail end-to-end', () => {
     });
     ctx.repos.connections.updateStatus(conn.id, 'verified');
     const fetchMock = vi.fn();
-    const pluginCtx = createPluginRuntimeContext(ctx, new Set(['testmail']));
+    const pluginCtx = createPluginReadContext(ctx, new Set(['testmail']));
 
     for (const env of ['live', 'Live', 'legacy', '   ']) {
       const outcome = await readTestInboxEmails(pluginCtx, {
@@ -346,7 +352,7 @@ describe('@hypervibe/plugin-testmail end-to-end', () => {
 
   it('rejects conflicting stored scope and namespace and reports undecryptable credentials without a new-key form', async () => {
     const ctx = createCommandContext();
-    const pluginCtx = createPluginRuntimeContext(ctx, new Set(['testmail']));
+    const pluginCtx = createPluginReadContext(ctx, new Set(['testmail']));
     const conflicting = ctx.repos.connections.create({
       provider: 'testmail',
       scope: 'alpha',
@@ -380,7 +386,7 @@ describe('@hypervibe/plugin-testmail end-to-end', () => {
 
   it('omits scope in verify hint when a global Testmail connection fails auth', async () => {
     const ctx = createCommandContext();
-    const pluginCtx = createPluginRuntimeContext(ctx, new Set(['testmail']));
+    const pluginCtx = createPluginReadContext(ctx, new Set(['testmail']));
     const globalConn = ctx.repos.connections.create({
       provider: 'testmail',
       scope: null,
@@ -403,7 +409,7 @@ describe('@hypervibe/plugin-testmail end-to-end', () => {
 
   it('requires explicit namespace when multiple Testmail connections exist and rejects blank tags', async () => {
     const ctx = createCommandContext();
-    const pluginCtx = createPluginRuntimeContext(ctx, new Set(['testmail']));
+    const pluginCtx = createPluginReadContext(ctx, new Set(['testmail']));
     const c1 = ctx.repos.connections.create({
       provider: 'testmail',
       scope: 'ns1',
@@ -459,9 +465,10 @@ describe('@hypervibe/plugin-testmail end-to-end', () => {
       action: 'connect',
     });
     expect(waiting.ok).toBe(true);
-    const waitingData = waiting.data as { status: string; url?: string };
+    const waitingData = waiting.data as { status: string; url?: string; connectionSetup?: { roles?: Array<{ sourceVariable: string }> } };
     expect(waitingData.status).toBe('waiting');
     expect(waitingData.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/connect\//);
+    expect(waitingData.connectionSetup?.roles?.map((r) => r.sourceVariable)).toEqual(['HYPERVIBE_TESTMAIL_API_KEY']);
 
     const pageUrl = waitingData.url!;
     const nonce = pageUrl.split('/connect/')[1]!;

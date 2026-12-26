@@ -1,14 +1,26 @@
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import crypto from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { ensurePrivateDirectory, getDataDir, hardenPrivateFile } from '../adapters/storage/paths.js';
+import { ensurePrivateDirectory, getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from '../adapters/storage/paths.js';
 import { escapeHtml } from '../application/local-paste-page.js';
 import { contextRows } from '../presentation/local-page-shell.js';
+import { redactSensitiveString } from '../utils/redact-sensitive-string.js';
 import {
+  getRegisteredPlugin,
   listPluginFailures,
   listPlugins,
   recordPluginLoadFailure,
@@ -17,6 +29,8 @@ import {
 } from './registry.js';
 import { definePlugin, type HypervibePlugin, type HypervibePluginSdk } from './types.js';
 
+const execFileAsync = promisify(execFile);
+
 const PLUGIN_SDK: HypervibePluginSdk = {
   z,
   definePlugin,
@@ -24,13 +38,12 @@ const PLUGIN_SDK: HypervibePluginSdk = {
   contextRows,
 };
 
-const execFileAsync = promisify(execFile);
-
 const pluginConfigEntrySchema = z.object({
   name: z.string().min(1),
   source: z.string().min(1),
   entry: z.string().min(1),
   managedNpm: z.boolean().optional(),
+  installDir: z.string().min(1).optional(),
   enabled: z.boolean().default(true),
   installedAt: z.string().min(1),
 });
@@ -51,18 +64,55 @@ export function managedPluginsDir(dataDir = getDataDir()): string {
   return path.join(dataDir, 'plugins');
 }
 
+export function managedPluginInstallsDir(dataDir = getDataDir()): string {
+  return path.join(managedPluginsDir(dataDir), 'installs');
+}
+
+function isInsideDirectory(candidate: string, parentDir: string): boolean {
+  const resolvedParent = path.resolve(parentDir);
+  const resolvedCandidate = path.resolve(candidate);
+  const relative = path.relative(resolvedParent, resolvedCandidate);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/**
+ * Read `<dataDir>/plugins.json` after validating it is a regular private file (never following symlinks).
+ */
 export function readPluginConfig(dataDir = getDataDir()): PluginConfigFile {
   const filePath = pluginsConfigPath(dataDir);
-  if (!existsSync(filePath)) return { schema: 1, plugins: [] };
+  if (!hardenPrivateFile(filePath)) return { schema: 1, plugins: [] };
   const raw = JSON.parse(readFileSync(filePath, 'utf8')) as unknown;
   return pluginConfigFileSchema.parse(raw);
 }
 
+/**
+ * Atomically write `<dataDir>/plugins.json` using an O_EXCL private temp file and rename,
+ * rejecting any existing symlink or non-regular file at the target path.
+ */
 export function writePluginConfig(config: PluginConfigFile, dataDir = getDataDir()): void {
   ensurePrivateDirectory(dataDir);
   const filePath = pluginsConfigPath(dataDir);
-  writeFileSync(filePath, `${JSON.stringify(config, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+  // Reject an existing symlink or special file before replacing it.
   hardenPrivateFile(filePath);
+  const payload = `${JSON.stringify(config, null, 2)}\n`;
+  const tmpPath = path.join(dataDir, `.plugins.${process.pid}.${crypto.randomUUID()}.tmp`);
+  const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
+  let fd: number | undefined;
+  try {
+    fd = openSync(tmpPath, flags, PRIVATE_FILE_MODE);
+    writeFileSync(fd, payload, 'utf8');
+    closeSync(fd);
+    fd = undefined;
+    hardenPrivateFile(tmpPath);
+    renameSync(tmpPath, filePath);
+    hardenPrivateFile(filePath);
+  } catch (error) {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+    try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
 }
 
 function resolvePackageEntry(pkgDir: string): string {
@@ -114,13 +164,24 @@ function expandHome(specifier: string): string {
   return specifier;
 }
 
-function isLocalPathSpecifier(specifier: string): boolean {
-  return specifier.startsWith('.')
+/**
+ * Only explicit local path markers are treated as local filesystem paths so a
+ * bare npm package name can never silently execute repository-controlled code.
+ */
+export function isLocalPathSpecifier(specifier: string): boolean {
+  return specifier === '.'
+    || specifier === '..'
+    || specifier.startsWith('./')
+    || specifier.startsWith('../')
+    || specifier.startsWith('.\\')
+    || specifier.startsWith('..\\')
     || specifier.startsWith('/')
     || specifier === '~'
     || specifier.startsWith('~/')
-    || existsSync(path.resolve(specifier));
+    || /^[a-zA-Z]:[\\/]/.test(specifier);
 }
+
+const VALID_NPM_SPECIFIER = /^(@[a-z0-9._-]+\/)?[a-z0-9._-]+(@[a-zA-Z0-9._^~-]+)?$/;
 
 function npmPackageNameFromSpecifier(specifier: string): string {
   if (specifier.startsWith('@')) {
@@ -134,9 +195,49 @@ function npmPackageNameFromSpecifier(specifier: string): string {
 }
 
 /**
+ * Invoke npm safely across POSIX and Windows without shell-interpolating user input.
+ * The caller must validate `specifier` against VALID_NPM_SPECIFIER before invoking.
+ */
+export function npmInvocationForPlatform(
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+  npmExecPath: string | null = process.env.npm_execpath ?? null,
+  nodeExecPath: string = process.execPath
+): { command: string; args: string[] } {
+  if (npmExecPath && existsSync(npmExecPath)) {
+    return { command: nodeExecPath, args: [npmExecPath, ...args] };
+  }
+  if (platform === 'win32') {
+    return { command: 'cmd.exe', args: ['/d', '/s', '/c', 'npm.cmd', ...args] };
+  }
+  return { command: 'npm', args };
+}
+
+async function installNpmPackageIntoStage(stageDir: string, specifier: string): Promise<string> {
+  ensurePrivateDirectory(stageDir);
+  const pkgJson = path.join(stageDir, 'package.json');
+  writeFileSync(pkgJson, JSON.stringify({ name: 'hypervibe-plugin-stage', private: true }, null, 2) + '\n', {
+    mode: PRIVATE_FILE_MODE,
+  });
+  const invocation = npmInvocationForPlatform(['install', '--no-audit', '--no-fund', '--', specifier]);
+  await execFileAsync(invocation.command, invocation.args, {
+    cwd: stageDir,
+    timeout: 120_000,
+  });
+  const pkgName = npmPackageNameFromSpecifier(specifier);
+  const installedDir = path.join(stageDir, 'node_modules', ...pkgName.split('/'));
+  return resolvePackageEntry(installedDir);
+}
+
+function safeErrorMessage(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  return redactSensitiveString(raw);
+}
+
+/**
  * Load all enabled plugins declared in `<dataDir>/plugins.json`.
- * Fast zero-IO no-op when `plugins.json` does not exist.
- * Broken plugins record a failure and log to stderr without crashing Hypervibe core.
+ * Fast no-op when `plugins.json` does not exist.
+ * Broken plugins record a redacted failure and log to stderr without crashing Hypervibe core.
  */
 export async function loadConfiguredPlugins(options: { dataDir?: string } = {}): Promise<{
   loaded: HypervibePlugin[];
@@ -150,7 +251,7 @@ export async function loadConfiguredPlugins(options: { dataDir?: string } = {}):
   try {
     config = readPluginConfig(dataDir);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = safeErrorMessage(error);
     const failure = { name: 'plugins.json', source: filePath, error: `Invalid plugins.json: ${message}` };
     recordPluginLoadFailure(failure);
     process.stderr.write(`Hypervibe plugin warning: ${failure.error}\n`);
@@ -169,7 +270,7 @@ export async function loadConfiguredPlugins(options: { dataDir?: string } = {}):
       loaded.push(plugin);
       alreadyLoaded.add(plugin.name);
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
+      const message = safeErrorMessage(error);
       const failure = { name: entry.name, source: entry.source, error: message };
       recordPluginLoadFailure(failure);
       failed.push(failure);
@@ -180,23 +281,32 @@ export async function loadConfiguredPlugins(options: { dataDir?: string } = {}):
 }
 
 /**
- * Install a plugin from a local directory (or entry file) or an npm package specifier,
- * validate its HypervibePlugin contract, and record it in `<dataDir>/plugins.json`.
+ * Install a plugin from an explicit local path (`./...`, `/...`, `~/...`) or an npm package
+ * specifier, validate its contract against all currently enabled plugins, and atomically
+ * persist `<dataDir>/plugins.json`.
+ *
+ * Managed npm installations are staged in isolated per-install directories so a failed
+ * upgrade never mutates or breaks a previously working installation.
  */
 export async function installPlugin(
   specifier: string,
   options: { dataDir?: string; cwd?: string } = {}
 ): Promise<PluginConfigEntry & { plugin: HypervibePlugin }> {
   const trimmed = specifier.trim();
-  if (!trimmed) throw new Error('Plugin specifier is required (npm package name or local path).');
+  if (!trimmed) throw new Error('Plugin specifier is required (npm package name or explicit local path).');
   const dataDir = options.dataDir ?? getDataDir();
   const cwd = options.cwd ?? process.cwd();
+
+  // Load any already-configured enabled plugins first so conflicts with existing
+  // installed plugins are rejected immediately during `plugin add`, not on next startup.
+  await loadConfiguredPlugins({ dataDir });
 
   let entryPath: string;
   let source: string;
   let managedNpm = false;
+  let stagedInstallDir: string | undefined;
 
-  if (isLocalPathSpecifier(trimmed) || existsSync(path.resolve(cwd, trimmed))) {
+  if (isLocalPathSpecifier(trimmed)) {
     const absPath = path.resolve(cwd, expandHome(trimmed));
     if (!existsSync(absPath)) {
       throw new Error(`Local plugin path "${absPath}" does not exist.`);
@@ -206,41 +316,79 @@ export async function installPlugin(
       : resolvePackageEntry(absPath);
     source = absPath;
   } else {
-    if (!/^(@[a-z0-9._-]+\/)?[a-z0-9._-]+(@[a-zA-Z0-9._^~-]+)?$/.test(trimmed)) {
-      throw new Error(`Invalid npm plugin specifier "${trimmed}".`);
+    if (!VALID_NPM_SPECIFIER.test(trimmed)) {
+      throw new Error(
+        'Invalid plugin specifier. Use an npm package name (for example "@hypervibe/plugin-testmail") or an explicit local path starting with "./", "../", "~/", or "/".'
+      );
     }
-    const prefixDir = managedPluginsDir(dataDir);
-    ensurePrivateDirectory(prefixDir);
-    const pkgJson = path.join(prefixDir, 'package.json');
-    if (!existsSync(pkgJson)) {
-      writeFileSync(pkgJson, JSON.stringify({ name: 'hypervibe-plugins', private: true }, null, 2) + '\n', { mode: 0o600 });
+    const installsRoot = managedPluginInstallsDir(dataDir);
+    ensurePrivateDirectory(managedPluginsDir(dataDir));
+    ensurePrivateDirectory(installsRoot);
+    const safeName = npmPackageNameFromSpecifier(trimmed).replace(/[^a-zA-Z0-9._-]+/g, '_');
+    stagedInstallDir = path.join(installsRoot, `${safeName}-${crypto.randomUUID()}`);
+    try {
+      entryPath = await installNpmPackageIntoStage(stagedInstallDir, trimmed);
+    } catch (error) {
+      rmSync(stagedInstallDir, { recursive: true, force: true });
+      throw error;
     }
-    await execFileAsync('npm', ['install', '--prefix', prefixDir, '--no-audit', '--no-fund', trimmed], {
-      timeout: 120_000,
-    });
-    const pkgName = npmPackageNameFromSpecifier(trimmed);
-    const installedDir = path.join(prefixDir, 'node_modules', ...pkgName.split('/'));
-    entryPath = resolvePackageEntry(installedDir);
     source = `npm:${trimmed}`;
     managedNpm = true;
   }
 
-  const plugin = await importPluginModule(entryPath);
+  let plugin: HypervibePlugin;
+  try {
+    plugin = await importPluginModule(entryPath);
+  } catch (error) {
+    if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
+    throw error;
+  }
+
   const config = readPluginConfig(dataDir);
-  const alreadyRegistered = listPlugins().some((entry) => entry.name === plugin.name);
-  if (alreadyRegistered) unregisterPlugin(plugin.name);
-  registerPlugin(plugin);
+  const previousEntry = config.plugins.find((entry) => entry.name === plugin.name);
+  const previousPlugin = getRegisteredPlugin(plugin.name);
+
+  if (previousPlugin) unregisterPlugin(plugin.name);
+  try {
+    registerPlugin(plugin);
+  } catch (error) {
+    if (previousPlugin) {
+      try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }
+    }
+    if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
+    throw error;
+  }
 
   const record: PluginConfigEntry = {
     name: plugin.name,
     source,
     entry: entryPath,
     ...(managedNpm ? { managedNpm: true } : {}),
+    ...(stagedInstallDir ? { installDir: stagedInstallDir } : {}),
     enabled: true,
     installedAt: new Date().toISOString(),
   };
   const filtered = config.plugins.filter((entry) => entry.name !== plugin.name);
-  writePluginConfig({ schema: 1, plugins: [...filtered, record] }, dataDir);
+  try {
+    writePluginConfig({ schema: 1, plugins: [...filtered, record] }, dataDir);
+  } catch (error) {
+    unregisterPlugin(plugin.name);
+    if (previousPlugin) {
+      try { registerPlugin(previousPlugin); } catch { /* best-effort restore */ }
+    }
+    if (stagedInstallDir) rmSync(stagedInstallDir, { recursive: true, force: true });
+    throw error;
+  }
+
+  // Clean up superseded managed install directory only after the new config is persisted.
+  if (
+    previousEntry?.installDir
+    && previousEntry.installDir !== stagedInstallDir
+    && isInsideDirectory(previousEntry.installDir, managedPluginInstallsDir(dataDir))
+  ) {
+    try { rmSync(previousEntry.installDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+  }
+
   return { ...record, plugin };
 }
 
@@ -259,16 +407,8 @@ export async function removePlugin(
     plugins: config.plugins.filter((entry) => entry.name !== name),
   }, dataDir);
 
-  if (target.managedNpm) {
-    const prefixDir = managedPluginsDir(dataDir);
-    try {
-      const pkgName = npmPackageNameFromSpecifier(target.source.replace(/^npm:/, ''));
-      await execFileAsync('npm', ['uninstall', '--prefix', prefixDir, '--no-audit', '--no-fund', pkgName], {
-        timeout: 60_000,
-      });
-    } catch {
-      // Removal from plugins.json already stops Hypervibe from loading the plugin.
-    }
+  if (target.installDir && isInsideDirectory(target.installDir, managedPluginInstallsDir(dataDir))) {
+    try { rmSync(target.installDir, { recursive: true, force: true }); } catch { /* best-effort */ }
   }
   return { removed: true, entry: target };
 }

@@ -4,11 +4,13 @@ import {
   loadConfiguredPlugins,
   removePlugin,
 } from '../../plugin/loader.js';
+import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import type { CliIo } from './io.js';
 
 const HELP = `Usage: hypervibe plugin <list|add|remove> [args] [--json]
 
 Manage optional Hypervibe plugins without adding integrations to core.
+Plugins execute in-process with your local user permissions; install only trusted plugins.
 
 Commands:
   hypervibe plugin list
@@ -105,7 +107,7 @@ export async function runPluginCli(
     io.writeErr(`Unknown plugin subcommand "${subcommand}".\n\n${HELP}`);
     return 2;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = redactSensitiveString(error instanceof Error ? error.message : String(error));
     if (json) io.writeOut(`${JSON.stringify({ ok: false, error: message }, null, 2)}\n`);
     else io.writeErr(`Hypervibe plugin error: ${message}\n`);
     return 1;

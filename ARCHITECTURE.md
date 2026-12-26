@@ -514,8 +514,10 @@ Non-core integrations (such as temporary test inboxes like `@hypervibe/plugin-te
 under `plugins/testmail/`) belong in optional plugins rather than core Hypervibe.
 Plugins target the versioned `@hypervibe/hypervibe/plugin` contract (`apiVersion: 1`),
 are installed per-user in `<dataDir>/plugins.json` via `hypervibe plugin add|list|remove`,
-and load fail-soft at CLI/MCP startup. Each plugin receives a scoped `PluginRuntimeContext`
-that restricts credential reads, decryption, paste pages, and writes strictly to that
-plugin's own declared providers, cannot collide with built-in providers or `hv_logs`
-sources/options, and leaves the 27-tool core MCP surface unchanged when no plugins are
-installed.
+and load fail-soft at CLI/MCP startup. Plugins execute in-process with the local user's
+Node privileges—users should install only trusted plugins. The host provides least-privilege
+API contexts (`PluginReadContext` for read-only `hv_logs` readers and `PluginConnectContext`
+with host-owned paste-page keys for `hv_connections action="connect"`) for cooperative
+plugins, reserves all built-in provider and secret-manager names, validates plugin schemas
+against MCP JSON Schema conversion, and leaves the 27-tool core MCP surface unchanged when
+no plugins are installed.

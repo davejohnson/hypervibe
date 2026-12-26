@@ -1,7 +1,7 @@
 import type {
   PluginConnectionSummary,
   PluginLogSourceOutcome,
-  PluginRuntimeContext,
+  PluginReadContext,
 } from '@hypervibe/hypervibe/plugin';
 import {
   normalizeTestmailNamespace,
@@ -28,7 +28,7 @@ type DecryptedCredentials =
   | { kind: 'unreadable' }
   | { kind: 'invalid_shape' };
 
-function decryptTestmailCredentials(ctx: PluginRuntimeContext, connection: PluginConnectionSummary): DecryptedCredentials {
+function decryptTestmailCredentials(ctx: PluginReadContext, connection: PluginConnectionSummary): DecryptedCredentials {
   const decrypted = ctx.decryptConnection(connection);
   if (decrypted.kind === 'unreadable') return { kind: 'unreadable' };
   const parsed = parseTestmailCredentials(decrypted.credentials);
@@ -58,7 +58,7 @@ function verifyScopeHint(connection: PluginConnectionSummary): string {
 }
 
 export async function readTestInboxEmails(
-  ctx: PluginRuntimeContext,
+  ctx: PluginReadContext,
   params: ReadTestInboxParams
 ): Promise<PluginLogSourceOutcome> {
   const project = ctx.resolveProject(params.project);

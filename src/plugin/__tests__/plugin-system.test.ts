@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -11,14 +11,18 @@ import { runCli } from '../../interfaces/cli/run.js';
 import type { CliIo } from '../../interfaces/cli/io.js';
 import { HYPERVIBE_SERVER_INSTRUCTIONS } from '../../server.js';
 import {
-  createPluginRuntimeContext,
+  createPluginConnectContext,
+  createPluginReadContext,
   definePlugin,
   installPlugin,
+  isLocalPathSpecifier,
   listPluginFailures,
   listPlugins,
   loadConfiguredPlugins,
+  npmInvocationForPlatform,
   pluginGuidanceSection,
   pluginsConfigPath,
+  readPluginConfig,
   registerPlugin,
   removePlugin,
   resetPlugins,
@@ -112,7 +116,7 @@ describe('Hypervibe plugin system', () => {
     expect(logsRes.error?.code).toBe('VALIDATION');
   });
 
-  it('enforces strict credential isolation in PluginRuntimeContext', async () => {
+  it('enforces provider scoping on PluginReadContext and PluginConnectContext', async () => {
     const ctx = createCommandContext();
     const sendgridConn = ctx.repos.connections.create({
       provider: 'sendgrid',
@@ -125,32 +129,37 @@ describe('Hypervibe plugin system', () => {
       credentialsEncrypted: ctx.secretStore.encryptObject({ apiKey: 'dummy-secret' }),
     });
 
-    const pluginCtx = createPluginRuntimeContext(ctx, new Set(['dummy-provider']));
+    const readCtx = createPluginReadContext(ctx, new Set(['dummy-provider']));
+    const connectCtx = createPluginConnectContext(ctx, 'test-dummy-plugin', new Set(['dummy-provider']));
+
+    // Read context must not expose credential mutation or paste-page APIs
+    expect('saveVerifiedConnection' in readCtx).toBe(false);
+    expect('servePastePage' in readCtx).toBe(false);
 
     // Allowed: own declared provider
-    const listed = pluginCtx.listConnections();
+    const listed = readCtx.listConnections();
     expect(listed.map((c) => c.provider)).toEqual(['dummy-provider']);
-    expect(pluginCtx.decryptConnection(listed[0]!)).toEqual({
+    expect(readCtx.decryptConnection(listed[0]!)).toEqual({
       kind: 'ok',
       credentials: { apiKey: 'dummy-secret' },
     });
 
     // Blocked: accessing undeclared core provider directly
-    expect(() => pluginCtx.listConnections('sendgrid')).toThrow('undeclared provider');
-    expect(() => pluginCtx.decryptConnection({
+    expect(() => readCtx.listConnections('sendgrid')).toThrow('undeclared provider');
+    expect(() => readCtx.decryptConnection({
       id: sendgridConn.id,
       provider: 'sendgrid',
       scope: 'example/app',
       status: 'pending',
     })).toThrow('undeclared provider');
-    await expect(pluginCtx.saveVerifiedConnection({
+    await expect(connectCtx.saveVerifiedConnection({
       provider: 'sendgrid',
       credentials: { apiKey: 'hijack' },
     })).rejects.toThrow('undeclared provider');
-    expect(() => pluginCtx.connectionSetupOptions('sendgrid')).toThrow('undeclared provider');
+    expect(() => readCtx.connectionSetupOptions('sendgrid')).toThrow('undeclared provider');
 
     // Blocked: spoofing another provider's connection ID under the plugin's own provider name
-    expect(pluginCtx.decryptConnection({
+    expect(readCtx.decryptConnection({
       id: sendgridConn.id,
       provider: 'dummy-provider',
       scope: 'ns1',
@@ -158,7 +167,7 @@ describe('Hypervibe plugin system', () => {
     })).toEqual({ kind: 'unreadable' });
 
     // Sanity check own connection still decrypts cleanly
-    expect(pluginCtx.decryptConnection({
+    expect(readCtx.decryptConnection({
       id: pluginConn.id,
       provider: 'dummy-provider',
       scope: 'ns1',
@@ -166,23 +175,40 @@ describe('Hypervibe plugin system', () => {
     })).toEqual({ kind: 'ok', credentials: { apiKey: 'dummy-secret' } });
   });
 
-  it('rejects invalid apiVersion, duplicate names, and built-in/plugin collisions without partial state', () => {
+  it('rejects invalid apiVersion, reserved connection names, unsafe env keys, bad schemas, and collisions', () => {
     expect(() => registerPlugin({ ...makeDummyPlugin(), apiVersion: 2 as never })).toThrow('Unsupported plugin apiVersion');
 
-    // Built-in provider collision
-    expect(() => registerPlugin(makeDummyPlugin({
-      name: 'collide-provider',
-      providers: [{ ...makeDummyPlugin().providers![0]!, name: 'sendgrid' }],
-    }))).toThrow('conflicts with an existing provider');
+    // Built-in provider, secret manager, and connect-only reserved names
+    for (const reserved of ['sendgrid', 'aws-secrets', 'stripe-projects', 'openai', 'anthropic']) {
+      expect(() => registerPlugin(makeDummyPlugin({
+        name: `collide-${reserved}`,
+        providers: [{ ...makeDummyPlugin().providers![0]!, name: reserved }],
+      }))).toThrow('conflicts with an existing or reserved provider');
+    }
 
-    // Built-in hv_logs source collision
+    // Unsafe management credential env key (missing HYPERVIBE_ prefix)
+    expect(() => registerPlugin(makeDummyPlugin({
+      name: 'unsafe-env-plugin',
+      providers: [{
+        ...makeDummyPlugin().providers![0]!,
+        roles: [{
+          issuer: 'Dummy',
+          sourceVariable: 'SAMPLE_ADMIN_API_KEY',
+          credentialKey: 'apiKey',
+          destinationRole: 'provider-management',
+          description: 'Unsafe management key',
+          permissions: ['read'],
+          creationUrl: 'https://example.test/keys',
+        }],
+      }],
+    }))).toThrow('HYPERVIBE_');
+
+    // Built-in hv_logs source & option collisions
     expect(() => registerPlugin(makeDummyPlugin({
       name: 'collide-source',
       providers: [],
       logSources: [{ name: 'sendgrid', description: 'dup', read: async () => ({ success: true, data: {} }) }],
     }))).toThrow('conflicts with an existing hv_logs source');
-
-    // Built-in hv_logs option collision
     expect(() => registerPlugin(makeDummyPlugin({
       name: 'collide-option',
       providers: [],
@@ -193,6 +219,28 @@ describe('Hypervibe plugin system', () => {
         read: async () => ({ success: true, data: {} }),
       }],
     }))).toThrow('conflicts with an existing hv_logs option');
+
+    // Schemas that break MCP JSON Schema discovery (z.date() or non-Zod values)
+    expect(() => registerPlugin(makeDummyPlugin({
+      name: 'bad-date-schema',
+      providers: [],
+      logSources: [{
+        name: 'date-source',
+        description: 'date opt',
+        options: { when: z.date().optional() },
+        read: async () => ({ success: true, data: {} }),
+      }],
+    }))).toThrow('MCP JSON Schema');
+    expect(() => registerPlugin(makeDummyPlugin({
+      name: 'non-zod-schema',
+      providers: [],
+      logSources: [{
+        name: 'nonzod-source',
+        description: 'bad opt',
+        options: { topic: 'string' as never },
+        read: async () => ({ success: true, data: {} }),
+      }],
+    }))).toThrow('Zod schema');
 
     // Valid registration + cross-plugin option collision + clean unregister
     registerPlugin(makeDummyPlugin());
@@ -215,8 +263,103 @@ describe('Hypervibe plugin system', () => {
     expect(pluginGuidanceSection()).toBeUndefined();
   });
 
+  it('isolates required/defaulted plugin log options from unrelated hv_logs sources and gives log readers a read-only context', async () => {
+    let receivedCtx: unknown;
+    let receivedOptions: unknown;
+    registerPlugin(makeDummyPlugin({
+      name: 'strict-log-plugin',
+      providers: [],
+      logSources: [{
+        name: 'strict-logs',
+        description: 'requires channel and defaults level',
+        options: {
+          channel: z.string().min(1),
+          level: z.string().default('info'),
+        },
+        read: async (ctx, input) => {
+          receivedCtx = ctx;
+          receivedOptions = input.options;
+          return { success: true, data: { ok: true } };
+        },
+      }],
+    }));
+
+    const ctx = createCommandContext();
+    const registry = createCommandRegistry(ctx);
+
+    // Unrelated built-in source must NOT fail because of plugin required/defaulted options
+    const serviceRes = await registry.execute('hv_logs', { source: 'service' });
+    expect(serviceRes.error?.message ?? '').not.toContain('channel');
+    expect(serviceRes.error?.message ?? '').not.toContain('level');
+
+    // Selected plugin source enforces required option and applies defaults
+    const missingRequired = await registry.execute('hv_logs', { source: 'strict-logs' });
+    expect(missingRequired.ok).toBe(false);
+    expect(missingRequired.error?.code).toBe('VALIDATION');
+
+    const okRes = await registry.execute('hv_logs', { source: 'strict-logs', channel: 'alerts' });
+    expect(okRes.ok).toBe(true);
+    expect(receivedOptions).toEqual({ channel: 'alerts', level: 'info' });
+    expect(receivedCtx && typeof receivedCtx === 'object' && 'saveVerifiedConnection' in receivedCtx).toBe(false);
+    expect(receivedCtx && typeof receivedCtx === 'object' && 'servePastePage' in receivedCtx).toBe(false);
+  });
+
+  it('requires explicit local path markers, rejects symlinked plugins.json, redacts CLI errors, and handles Windows npm launch', async () => {
+    // Explicit local path rules: bare npm name must never resolve to a local directory in cwd
+    const sneakyDir = path.join(tempDir, 'sneaky-pkg');
+    mkdirSync(sneakyDir, { recursive: true });
+    expect(isLocalPathSpecifier('sneaky-pkg')).toBe(false);
+    expect(isLocalPathSpecifier('@hypervibe/plugin-testmail')).toBe(false);
+    expect(isLocalPathSpecifier('./plugins/testmail')).toBe(true);
+    expect(isLocalPathSpecifier('../plugins/testmail')).toBe(true);
+    expect(isLocalPathSpecifier('/abs/plugin')).toBe(true);
+    expect(isLocalPathSpecifier('~/my-plugin')).toBe(true);
+    expect(isLocalPathSpecifier('C:\\plugins\\demo')).toBe(true);
+
+    // Windows npm invocation uses cmd.exe /d /s /c npm.cmd when npm_execpath is unset
+    expect(npmInvocationForPlatform(['install', '--', '@hypervibe/plugin-testmail'], 'win32', null)).toEqual({
+      command: 'cmd.exe',
+      args: ['/d', '/s', '/c', 'npm.cmd', 'install', '--', '@hypervibe/plugin-testmail'],
+    });
+    expect(npmInvocationForPlatform(['install', '--', '@hypervibe/plugin-testmail'], 'linux', null)).toEqual({
+      command: 'npm',
+      args: ['install', '--', '@hypervibe/plugin-testmail'],
+    });
+
+    // Symlinked plugins.json is refused on read and write
+    const outsideTarget = path.join(tempDir, 'outside.json');
+    writeFileSync(outsideTarget, '{"schema":1,"plugins":[]}');
+    symlinkSync(outsideTarget, pluginsConfigPath(tempDir));
+    expect(() => readPluginConfig(tempDir)).toThrow('symbolic link');
+    rmSync(pluginsConfigPath(tempDir));
+
+    // CLI redacts credentials in rejected specifiers/errors
+    const badIo = makeMemoryIo();
+    const badCode = await runCli(['plugin', 'add', 'https://user:super-secret-pass@evil.example/pkg', '--json'], { io: badIo.io });
+    expect(badCode).toBe(1);
+    expect(badIo.out()).not.toContain('super-secret-pass');
+  });
+
+  it('detects conflicts against already-installed plugins in a fresh CLI process before writing plugins.json', async () => {
+    const p1 = path.join(tempDir, 'p1.mjs');
+    const p2 = path.join(tempDir, 'p2.mjs');
+    writeFileSync(p1, `export default ({ z, definePlugin }) => definePlugin({
+      apiVersion: 1, name: 'plugin-one', version: '1.0.0', description: 'First',
+      logSources: [{ name: 'shared-src', description: 'one', read: async () => ({ success: true, data: {} }) }],
+    });\n`);
+    writeFileSync(p2, `export default ({ z, definePlugin }) => definePlugin({
+      apiVersion: 1, name: 'plugin-two', version: '1.0.0', description: 'Second',
+      logSources: [{ name: 'shared-src', description: 'two', read: async () => ({ success: true, data: {} }) }],
+    });\n`);
+
+    await installPlugin(p1, { dataDir: tempDir });
+    // Simulate a fresh CLI process where in-memory registry starts empty
+    resetPlugins();
+    await expect(installPlugin(p2, { dataDir: tempDir })).rejects.toThrow('conflicts with an existing hv_logs source');
+    expect(readPluginConfig(tempDir).plugins.map((p) => p.name)).toEqual(['plugin-one']);
+  });
+
   it('fails soft on broken plugins in plugins.json without blocking valid plugins', async () => {
-    // No plugins.json -> clean no-op
     expect(await loadConfiguredPlugins({ dataDir: tempDir })).toEqual({ loaded: [], failed: [] });
 
     const validPath = path.join(tempDir, 'good-plugin.mjs');
@@ -251,7 +394,6 @@ describe('Hypervibe plugin system', () => {
   it('installs, lists, loads, and removes @hypervibe/plugin-testmail through the CLI', async () => {
     const pluginDir = path.resolve(process.cwd(), 'plugins/testmail');
 
-    // Install via CLI
     const addIo = makeMemoryIo();
     const addCode = await runCli(['plugin', 'add', pluginDir, '--json'], { io: addIo.io });
     expect(addCode).toBe(0);
@@ -273,7 +415,6 @@ describe('Hypervibe plugin system', () => {
     expect(loaded.loaded.map((p) => p.name)).toEqual(['@hypervibe/plugin-testmail']);
     expect(providerRegistry.has('testmail')).toBe(true);
 
-    // List via CLI
     const listIo = makeMemoryIo();
     const listCode = await runCli(['plugin', 'list', '--json'], { io: listIo.io });
     expect(listCode).toBe(0);
@@ -282,13 +423,11 @@ describe('Hypervibe plugin system', () => {
       { name: '@hypervibe/plugin-testmail', loaded: true, providers: ['testmail'], logSources: ['test-inbox'] },
     ]);
 
-    // Remove via CLI
     const removeIo = makeMemoryIo();
     const removeCode = await runCli(['plugin', 'remove', '@hypervibe/plugin-testmail', '--json'], { io: removeIo.io });
     expect(removeCode).toBe(0);
     expect(providerRegistry.has('testmail')).toBe(false);
 
-    // Also verify programmatic installPlugin/removePlugin round-trip
     const installed = await installPlugin(pluginDir, { dataDir: tempDir });
     expect(installed.name).toBe('@hypervibe/plugin-testmail');
     expect(await removePlugin('@hypervibe/plugin-testmail', { dataDir: tempDir })).toMatchObject({ removed: true });

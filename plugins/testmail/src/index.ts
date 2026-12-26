@@ -2,8 +2,8 @@ import type {
   ConnectContext,
   HypervibePlugin,
   HypervibePluginSdk,
+  PluginConnectContext,
   PluginConnectResult,
-  PluginRuntimeContext,
 } from '@hypervibe/hypervibe/plugin';
 import {
   createTestmailCredentialsSchema,
@@ -105,7 +105,7 @@ export function createTestmailPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
           },
         ],
         connect: async (
-          ctx: PluginRuntimeContext,
+          ctx: PluginConnectContext,
           params: { scope?: string; context?: Partial<ConnectContext>; waitMs?: number; openBrowser?: (url: string) => void }
         ): Promise<PluginConnectResult> => {
           const initialNamespace = normalizeTestmailNamespace(params.scope);
@@ -120,10 +120,10 @@ export function createTestmailPlugin(sdk: HypervibePluginSdk): HypervibePlugin {
 
           const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? ctx.requestingAgent() };
           const result = await ctx.servePastePage({
-            key: pageKey,
             provider: 'testmail',
             scope: initialNamespace ?? '',
             context,
+            requiredCredentialKeys: ['apiKey'],
             ...(params.waitMs !== undefined ? { waitMs: params.waitMs } : {}),
             ...(params.openBrowser ? { openBrowser: params.openBrowser } : {}),
             accept: async (apiKey: string, rawNamespace?: string) => {
