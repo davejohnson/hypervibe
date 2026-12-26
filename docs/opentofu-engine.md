@@ -567,6 +567,13 @@ retained lifecycle.
 
 ### Prepare the target app's secret access
 
+Before removing individual grants, use `hv_connections provider="cloudrun" action="prepare" environment="<env>" workerAccess="check"`.
+Under `workerAccessObservation.runtimeBaseProjectGrants`, check the runtime account and the
+[Secret Accessor role](https://docs.cloud.google.com/secret-manager/docs/access-control).
+Only direct, unconditional project grants count as present. A failed policy read or
+unverified account gives an unknown result. The separate `allPresent` field covers worker
+wake-up only. Neither result proves that a running service can read a particular secret.
+
 In the target environment's existing Cloud Run hosting settings, set
 `gcpRuntimeSecretGrants` to `"per-secret"` with `hv_spec`. Run `hv_plan` with
 `scope="infrastructure"` and review each `secret-runtime-access:` action. It

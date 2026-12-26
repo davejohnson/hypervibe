@@ -1,5 +1,5 @@
 import { GcpBootstrapApiError, type GcpBootstrapClient, type GcpIamPolicy } from './gcp-bootstrap.client.js';
-import { CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES, CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES, WORKER_WAKE_PREPARE_ADDON } from '../../../domain/services/cloud-prepare.js';
+import { CLOUD_RUN_RUNTIME_BASE_ROLES, CLOUD_RUN_RUNTIME_WORKER_WAKE_ROLES, CLOUD_RUN_RUNTIME_WORKER_WAKE_SELF_ROLES, WORKER_WAKE_PREPARE_ADDON } from '../../../domain/services/cloud-prepare.js';
 
 export interface WorkerAccessTarget {
   gcpProjectId: string;
@@ -86,6 +86,8 @@ export async function observeWorkerAccess(
   ];
   return {
     projectId, observedAt: new Date().toISOString(), checks,
+    // Scoped secret access can intentionally replace a project grant without affecting worker wake-up.
+    runtimeBaseProjectGrants: CLOUD_RUN_RUNTIME_BASE_ROLES.map(role => binding(runtimePolicy, resource, runtime, role)),
     ...(readIssues.length && { readIssues }),
     allPresent: checks.every(check => check.status === 'present'),
     description: 'Current Google API state and direct, unconditional IAM grants. Unknown means Hypervibe could not verify the item. Effective access and worker execution require separate evidence.',

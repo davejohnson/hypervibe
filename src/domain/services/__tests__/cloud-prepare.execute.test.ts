@@ -99,6 +99,9 @@ describe('runCloudPrepare', () => {
           { role: 'roles/workflows.editor', members: [deploy] },
           { role: 'roles/workflows.invoker', members: [runtime], condition: { expression: 'false' } },
           { role: 'roles/cloudsql.instanceUser', members: [deploy] },
+          { role: 'roles/secretmanager.secretAccessor', members: [runtime] },
+          { role: 'roles/cloudsql.client', members: [deploy] },
+          { role: 'roles/cloudsql.client', members: [runtime], condition: { expression: 'false' } },
           { role: 'roles/workflows.serviceAgent', members: [agent] },
         ] });
       }
@@ -120,7 +123,11 @@ describe('runCloudPrepare', () => {
     }));
     const result = await runCloudPrepare({ project, provider: 'cloudrun', workerAccess, adminAccessToken: 'private-token' });
     expect(result).toMatchObject({ success: true, mode: workerAccess === 'check' ? 'inspection' : 'preview',
-      workerAccessObservation: { projectId: project.name, readIssues: [{ read: 'runtime_iam_policy', cause: 'access_denied' }], checks: [
+      workerAccessObservation: { projectId: project.name, readIssues: [{ read: 'runtime_iam_policy', cause: 'access_denied' }],
+        runtimeBaseProjectGrants: [
+          { resource: 'projects/' + project.name, role: 'roles/cloudsql.client', member: runtime, status: 'absent' },
+          { resource: 'projects/' + project.name, role: 'roles/secretmanager.secretAccessor', member: runtime, status: 'present' },
+        ], checks: [
         { service, status: 'present' },
         { role: 'roles/workflows.editor', member: deploy, status: deployStatus },
         { role: 'roles/workflows.invoker', member: runtime, status: 'absent' },
@@ -163,7 +170,7 @@ describe('runCloudPrepare', () => {
     const request = vi.fn(async (url: string) => {
       if (url.endsWith('/projects/' + project.name)) return Response.json({ name: 'projects/12345', projectId: project.name, state: 'ACTIVE' });
       if (url.endsWith(':getIamPolicy')) return Response.json({ etag: 'project', version: 1,
-        bindings: ['roles/workflows.invoker', 'roles/cloudsql.instanceUser'].map(role => ({ role, members: [runtime] })) });
+        bindings: ['roles/workflows.invoker', 'roles/cloudsql.instanceUser', 'roles/secretmanager.secretAccessor'].map(role => ({ role, members: [runtime] })) });
       if (url.includes('/serviceAccounts/')) return Response.json({ projectId: project.name,
         name: 'projects/' + project.name + '/serviceAccounts/' + RUNTIME_SERVICE_ACCOUNT_EMAIL, email: RUNTIME_SERVICE_ACCOUNT_EMAIL, uniqueId: '222222' });
       return new Response(null, { status: 403 });
@@ -172,6 +179,10 @@ describe('runCloudPrepare', () => {
     const result = await runCloudPrepare({ project: refreshed, provider: 'cloudrun', workerAccess: 'check', adminAccessToken: 'token' });
     const observed = result.workerAccessObservation as { checks: { member?: string; status: string }[] };
     expect(observed.checks.filter(item => item.member === runtime).map(item => item.status)).toEqual(['unknown', 'unknown', 'unknown']);
+    expect(observed).toMatchObject({ runtimeBaseProjectGrants: [
+      { role: 'roles/cloudsql.client', status: 'unknown' },
+      { role: 'roles/secretmanager.secretAccessor', status: 'unknown' },
+    ] });
     expect(request.mock.calls.some(([url]) => url.includes('222222:getIamPolicy'))).toBe(false);
   });
 
