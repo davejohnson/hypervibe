@@ -164,12 +164,6 @@ redeploying). Ask the user only at its stop points:
   `scope="turnstile"`/`"turnstile-install"` for bot protection (never claim bot
   protection works until the app renders the widget and verifies tokens on the
   server). See [deployment and recovery](references/deployment-and-recovery.md#domains-dns-and-redirects).
-- **Temporary test email (non-production only):** To verify signup,
-  password-reset, or notification emails end-to-end without touching DNS/MX
-  records, connect Testmail.app via `hv_connections provider="testmail" action="connect"`,
-  send test mail to `<namespace>.<tag>@inbox.testmail.app`, and read received
-  messages and extracted links with `hv_logs source="test-inbox" tag="<tag>" waitSeconds=30`
-  (refused on `production: true`).
 - **Migrations, shared DBs, teardown, renames, teammates:** Use `hv_migrate`
   directly (no separate transfer-access setup). Tear down cloud resources via
   `hv_plan scope="teardown"`, then `scope="shared-database" intent="remove"` if

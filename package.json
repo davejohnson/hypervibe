@@ -31,6 +31,10 @@
       "types": "./dist/hosted.d.ts",
       "import": "./dist/hosted.js"
     },
+    "./plugin": {
+      "types": "./dist/plugin/index.d.ts",
+      "import": "./dist/plugin/index.js"
+    },
     "./*": "./*",
     "./ci/engine-release": {
       "types": "./dist/ci/engine-release.d.ts",
@@ -48,6 +52,7 @@
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.build.json && node scripts/build-bucket-workers.mjs && node scripts/build-agent-packages.mjs",
     "build:agents": "node scripts/build-agent-packages.mjs",
+    "build:plugins": "node scripts/build-plugins.mjs",
     "dev": "tsc --watch",
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",

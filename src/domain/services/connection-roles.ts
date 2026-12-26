@@ -33,10 +33,6 @@ export const CREDENTIAL_PAGES = {
     setupUrl: 'https://app.sendgrid.com/settings/api_keys',
     setupDocsUrl: 'https://www.twilio.com/docs/sendgrid/ui/account-and-settings/api-keys',
   },
-  testmail: {
-    setupUrl: 'https://testmail.app/console',
-    setupDocsUrl: 'https://testmail.app/docs',
-  },
   stripe: {
     setupUrl: 'https://dashboard.stripe.com/apikeys',
     setupDocsUrl: 'https://docs.stripe.com/keys',
@@ -91,26 +87,28 @@ const roles: Record<string, RegisteredRole[]> = {
       description: 'Manage deployments with a Railway account token. Select "No workspace".', permissions: ['your account access across workspaces'],
       creationUrl: CREDENTIAL_PAGES.railway.setupUrl },
   ],
-  testmail: [
-    { issuer: 'Testmail.app', sourceVariable: 'HYPERVIBE_TESTMAIL_API_KEY', credentialKey: 'apiKey', destinationRole: 'provider-management',
-      page: { purpose: 'read temporary test emails for signup, password-reset, and notification checks',
-        hint: 'Copy both your Namespace and API Key from the Testmail.app console. Free Forever includes 100 emails/month and unlimited addresses with zero DNS changes.' },
-      description: 'Read received test emails for non-production signup, password-reset, and notification checks.',
-      permissions: ['read messages in your Testmail namespace'], creationUrl: CREDENTIAL_PAGES.testmail.setupUrl },
-    { issuer: 'Testmail.app', sourceVariable: 'TESTMAIL_API_KEY', destinationRole: 'application-runtime',
-      description: 'Query received test emails from automated CI smoke tests (for example staging GitHub Actions workflows).',
-      permissions: ['read messages in your Testmail namespace'], creationUrl: CREDENTIAL_PAGES.testmail.setupUrl },
-  ],
 };
 
+const pluginRoles = new Map<string, RegisteredRole[]>();
+
+export function registerPluginCredentialRoles(provider: string, providerRoles: CredentialRole[]): void {
+  pluginRoles.set(provider, providerRoles.map((role) => ({ ...role } as RegisteredRole)));
+}
+
+export function unregisterPluginCredentialRoles(provider: string): void {
+  pluginRoles.delete(provider);
+}
+
 export function connectionRoles(provider: string, selected?: readonly string[]): CredentialRole[] {
-  return (roles[provider] ?? []).filter(role => !selected || (role.credentialKey && selected.includes(role.credentialKey)))
+  const registered = roles[provider] ?? pluginRoles.get(provider) ?? [];
+  return registered.filter(role => !selected || (role.credentialKey && selected.includes(role.credentialKey)))
     .map(({ page, ...role }) => role);
 }
 
 /** Only a management key may be implicit. Package access must be requested separately. */
 export function pastedKeyRole(provider: string, key?: string) {
-  return roles[provider]?.find((role): role is PastedKeyRole =>
+  const registered = roles[provider] ?? pluginRoles.get(provider);
+  return registered?.find((role): role is PastedKeyRole =>
     !!role.page && (key ? role.credentialKey === key : role.destinationRole === 'provider-management'));
 }
 

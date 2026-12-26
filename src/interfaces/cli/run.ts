@@ -5,6 +5,7 @@ import { createCommandRegistry, type CommandRegistry } from '../../application/c
 import { commandError, type CommandEnvelope } from '../../application/results.js';
 import { formatCommandResult } from '../../application/presentation.js';
 import { HYPERVIBE_VERSION } from '../../version.js';
+import { loadConfiguredPlugins } from '../../plugin/loader.js';
 import { createProcessCliIo, type CliIo } from './io.js';
 import { commandHelp, parseCliInvocation, rootHelp } from './parser.js';
 
@@ -32,6 +33,13 @@ export async function runCli(
   if (argv[0] === 'reviews') {
     const { runReviews } = await import('./reviews.js');
     return runReviews(argv.slice(1), io);
+  }
+  if (argv[0] === 'plugin') {
+    const { runPluginCli } = await import('./plugin.js');
+    return runPluginCli(argv.slice(1), io);
+  }
+  if (!options.registry) {
+    await loadConfiguredPlugins();
   }
   const registry = options.registry ?? createCommandRegistry(createCommandContext(), readLocalCloudLogin);
 

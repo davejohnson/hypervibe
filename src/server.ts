@@ -8,6 +8,7 @@ import { registerCommandRegistry } from './interfaces/mcp/adapter.js';
 import { readLocalCloudLogin } from './application/cloud-login.js';
 import { HYPERVIBE_VERSION } from './version.js';
 import { CREDENTIAL_HANDOFF, ISSUER_LINK_GUIDANCE } from './application/results.js';
+import { pluginGuidanceSection } from './plugin/registry.js';
 
 export const HYPERVIBE_SERVER_INSTRUCTIONS = [
   'Never require another person to approve merges by default on any repository. Mandatory reviews are opt-in: enable them only when the user explicitly requests them and explain that merging will require another person. Requests for code safeguards or automated checks, and the presence of collaborators, do not authorize this requirement. Preserve existing owner-chosen review policies unless the user asks to change them.',
@@ -58,7 +59,13 @@ export function createServer(buildCheck?: BuildCheckOptions, extensionFolder?: s
     title: 'Complete Hypervibe operating guidance',
     description: 'Full connection, deployment, cloud setup and recovery guidance, including details summarized for client startup limits.',
     mimeType: 'text/plain',
-  }, async uri => ({ contents: [{ uri: uri.href, mimeType: 'text/plain', text: HYPERVIBE_SERVER_INSTRUCTIONS }] }));
+  }, async uri => ({
+    contents: [{
+      uri: uri.href,
+      mimeType: 'text/plain',
+      text: HYPERVIBE_SERVER_INSTRUCTIONS + (pluginGuidanceSection() ?? ''),
+    }],
+  }));
 
   const ctx = createCommandContext();
   registerCommandRegistry(server, createCommandRegistry(ctx, readLocalCloudLogin), extensionFolder);

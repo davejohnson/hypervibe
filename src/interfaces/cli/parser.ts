@@ -276,6 +276,7 @@ export function rootHelp(registry: CommandRegistry): string {
     '  install <client>             Install skills + MCP for agy, claude, codex, or opencode with npx.',
     '  diagram                      Draw an environment, live status, or saved plan in the terminal (--live, --tui).',
     '  reviews                      Open saved plans, approvals and test results in your browser.',
+    '  plugin <list|add|remove>     Manage optional Hypervibe plugins.',
   ];
   for (const command of registry.list().sort((a, b) => a.cliPath.join(' ').localeCompare(b.cliPath.join(' ')))) {
     const summary = command.description.split('\n')[0];

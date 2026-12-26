@@ -47,12 +47,11 @@ describe('connection local env inputs', () => {
     expect(slots('github', ['apiToken', 'packageReadToken'])).toEqual([]);
     expect(slots('railway', ['apiToken'])).toEqual([]);
     expect(slots('sendgrid', ['apiKey'])).toEqual([]);
-    expect(slots('testmail', ['apiKey'])).toEqual([]);
     expect(slots('cloudflare', ['apiToken'])).toEqual([]);
     expect(slots('cloudflare', ['registrarApiToken'])).toEqual(['CLOUDFLARE_REGISTRAR_API_TOKEN']);
     // The page takes only the token: a connection that also needs a file-only value keeps every slot its one file reference reads.
     expect(slots('cloudflare', ['apiToken', 'accountId'])).toEqual(['CLOUDFLARE_ACCOUNT_ID', 'CLOUDFLARE_API_TOKEN']);
-    expect(connectPageEnvKeys()).toEqual(['CLOUDFLARE_API_TOKEN', 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_RAILWAY_TOKEN', 'HYPERVIBE_SENDGRID_API_KEY', 'HYPERVIBE_TESTMAIL_API_KEY']);
+    expect(connectPageEnvKeys()).toEqual(['CLOUDFLARE_API_TOKEN', 'HYPERVIBE_GITHUB_PACKAGES_TOKEN', 'HYPERVIBE_RAILWAY_TOKEN', 'HYPERVIBE_SENDGRID_API_KEY']);
   });
 
   it('exposes safe role-specific slots and connect commands in recovery details', () => {

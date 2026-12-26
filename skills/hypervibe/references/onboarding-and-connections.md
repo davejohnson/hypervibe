@@ -106,28 +106,16 @@ Unknown credential-chain errors do not establish missing authentication.
   requests a separate `read:packages` key for Railway to pull a private image,
   share the prefilled link and run
   `hv_connections provider="github" action="connect" role="packageReadToken"`.
-- **SendGrid, Railway, Cloudflare, Testmail.app:** `hv_connections` with
+- **SendGrid, Railway, Cloudflare:** `hv_connections` with
   `action="connect"` (and `scope="<domain>"` for Cloudflare) opens a local page
   that links to the provider's key page, validates the pasted credentials, and
   stores them encrypted. Share the link and call again once saved; do not ask
   the user to paste keys into `.env` (existing private files still work via
   `credentialsRef`).
-- **Testing signup, password-reset, and notification emails (Testmail.app):**
-  1. Connect once with `hv_connections provider="testmail" action="connect"`
-     (Free Forever tier: 100 emails/month, 1-day retention, unlimited
-     `<namespace>.<tag>@inbox.testmail.app` catch-all addresses, zero DNS or MX
-     changes—safe alongside Google Workspace or Microsoft 365 on your domain).
-  2. Trigger the non-production email flow against `<namespace>.<tag>@inbox.testmail.app`
-     using a unique per-run tag (for example `signup-42` or `reset-42`).
-  3. Read received emails and extracted verification links with
-     `hv_logs source="test-inbox" tag="signup-42" since="<iso-start>" waitSeconds=30`
-     (refused when `env` is marked `production: true`).
-  4. For automated GitHub Actions staging smoke tests, declare
-     `TESTMAIL_API_KEY` as a `delegated` secret targeted at
-     `githubActions: { environments: ["staging"] }` (plus `TESTMAIL_NAMESPACE`
-     in workflow env) so Playwright or CI tests can query
-     `https://api.testmail.app/api/json?apikey=...&namespace=...&tag=...&livequery=true`
-     directly.
+- **Optional plugins:** Extra non-core integrations (such as
+  `@hypervibe/plugin-testmail` for temporary test inboxes) are installed via
+  `hypervibe plugin add <package-or-path>` and automatically register their own
+  providers, `hv_logs` sources, and guidance when loaded.
 - **AWS:** `hv_connections provider="aws" action="connect"` opens an AWS sign-in
   where the person approves the listed changes (Hypervibe selects account and
   region; do not ask). If AWS shows `400 Bad Request`, the browser has an expired

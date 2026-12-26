@@ -25,7 +25,9 @@ import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/servi
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
-import { connectCloudflareInBrowser, connectProviderKeyInBrowser, connectTestmailInBrowser } from '../application/local-connect-page.js';
+import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
+import { getPluginConnectHandler } from '../plugin/registry.js';
+import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -483,27 +485,32 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         return commandSuccess(step.result, { ...(step.hint ? { hint: step.hint } : {}),
           ...(step.ask ? { agentInstruction: { action: 'ask_user', message: step.ask } } : {}), next: ['hv_connections'] });
       }
-      if (requestedAction === 'connect' && provider === 'testmail') {
+      const pluginConnect = requestedAction === 'connect' ? getPluginConnectHandler(provider) : undefined;
+      if (pluginConnect?.provider.connect) {
         const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
         const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
-        const result = await connectTestmailInBrowser({
-          ...(scope?.trim() ? { namespace: scope.trim() } : {}),
-          context: {
-            ...(contextProject?.name ? { project: contextProject.name } : {}),
-            ...(repository ? { repository } : {}),
-            ...(environment ? { environment } : {}),
-            ...(purpose ? { purpose } : {}),
-          },
-        });
+        const result = await pluginConnect.provider.connect(
+          createPluginConnectContext(ctx, pluginConnect.pluginName, pluginConnect.allowedProviders),
+          {
+            ...(scope?.trim() ? { scope: scope.trim() } : {}),
+            context: {
+              ...(contextProject?.name ? { project: contextProject.name } : {}),
+              ...(repository ? { repository } : {}),
+              ...(environment ? { environment } : {}),
+              ...(purpose ? { purpose } : {}),
+            },
+          }
+        );
         if (result.status === 'failed') {
           return commandError('VALIDATION', result.message, { next: ['hv_connections'] });
         }
+        const { connectedHint, connectedNext, ...payload } = result;
         return result.status === 'connected'
-          ? commandSuccess(result, {
-            hint: `Use hv_logs source="test-inbox" tag="<tag>" waitSeconds=30 to read emails sent to ${result.scope || '<namespace>'}.<tag>@inbox.testmail.app.`,
-            next: ['hv_logs'],
+          ? commandSuccess(payload, {
+            ...(connectedHint ? { hint: connectedHint } : {}),
+            next: connectedNext ?? ['hv_connections'],
           })
-          : commandSuccess(result, {
+          : commandSuccess(payload, {
             hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
             next: ['hv_connections'],
           });

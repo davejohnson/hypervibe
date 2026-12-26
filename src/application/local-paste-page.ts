@@ -41,7 +41,7 @@ export interface PastePageSpec {
   link?: { url: string; label: string; hintHtml: string; copy?: { label: string; value: string } };
   /** Shown in step 1 when there is no link. */
   sourceHintHtml?: string;
-  /** Optional non-secret companion field shown above the secret input (for example a Testmail namespace). */
+  /** Optional non-secret companion field shown above the secret input (for example a namespace or account ID). */
   extraInput?: { name: string; label: string; placeholder: string; missing: string; value?: string };
   input: { label: string; placeholder: string; button: string; missing: string };
   details?: { summary: string; items: Array<{ name: string; why: string }>; note: string };
