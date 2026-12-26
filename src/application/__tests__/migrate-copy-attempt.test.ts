@@ -9,6 +9,7 @@ import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.
 import * as reviewService from '../local-review-service.js';
 import { acquireMigrationTargetLease } from '../../adapters/db/migration-target-lease.js';
 import { planRunDocumentSchema } from '../../domain/plan/converge.executor.js';
+import { MigrationInspectionError } from '../../domain/plan/migration-version.contract.js';
 import { PlanService } from '../../domain/plan/plan.service.js';
 import { SpecStore } from '../../domain/spec/spec.store.js';
 import { adapterFactory } from '../../domain/services/adapter.factory.js';
@@ -1080,12 +1081,55 @@ describe('private source values of a Railway copy', () => {
       expect(f.versionInspection.inspect).not.toHaveBeenCalled();
     });
 
+    it('reports an unverified deployment without suggesting a key change or starting SSH', async () => {
+      const f = inspection();
+      const reviewed = await f.preview();
+      f.versionInspection.observe.mockRejectedValueOnce(new Error('synthetic-private-provider-detail'));
+      const result = await f.call(reviewed);
+      expect(result.ok).toBe(false);
+      expect(result.error?.message).toMatch(/could not confirm.*running replica/i);
+      expect(JSON.stringify(result)).not.toMatch(/ssh-add|synthetic-private-provider-detail/);
+      expect(f.versionInspection.inspect).not.toHaveBeenCalled();
+      expect(await f.call(reviewed)).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+    });
+
+    it('requires a new review for a replaced replica and accepts the fresh inspection', async () => {
+      const f = inspection();
+      const approved = await f.preview();
+      f.versionSource.replicaId = 'replacement';
+      const result = await f.call(approved);
+      expect(result.ok).toBe(false);
+      expect(result.error?.message).toMatch(/changed.*review/i);
+      expect(await f.call(approved)).toMatchObject({ ok: false });
+      expect(f.versionInspection.inspect).not.toHaveBeenCalled();
+      expect(await f.call(await f.preview())).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+    });
+
+    it.each([
+      ['ssh', /SSH session failed.*registered with Railway/],
+      ['command', /remote database check.*PostgreSQL socket/],
+      ['reply', /reply was missing, invalid/],
+      ['timeout', /timed out/],
+      ['interrupted', /interrupted/],
+    ] as const)('reports a safe %s failure and rechecks the same approved source on retry', async (reason, expected) => {
+      const f = inspection();
+      const approved = await f.preview();
+      f.versionInspection.inspect.mockRejectedValueOnce(new MigrationInspectionError(reason));
+      const result = await f.call(approved);
+      expect(result.ok).toBe(false);
+      expect(result.error?.message).toMatch(expected);
+      if (reason !== 'ssh') expect(result.error?.message).not.toContain('ssh-add');
+      expect(await f.call(approved)).toMatchObject({ ok: true, data: { status: 'source_inspected' } });
+      expect(f.versionInspection.inspect).toHaveBeenCalledTimes(2);
+    });
+
     it('says why the read of the source database failed instead of pointing at a saved result', async () => {
       const f = inspection();
       f.versionInspection.inspect.mockRejectedValue(new Error('ssh refused'));
       const result = await f.call(await f.preview());
       expect(result.ok).toBe(false);
       expect(result.error?.message).toMatch(/SSH connection.*passphrase.*ssh-add/);
+      expect(JSON.stringify(result)).not.toContain('ssh refused');
     });
 
     it('reports why the private export inside Railway refused, which ends normally with its reason (#854)', async () => {
