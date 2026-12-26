@@ -1,15 +1,15 @@
+import type {
+  PluginConnectionSummary,
+  PluginLogSourceOutcome,
+  PluginRuntimeContext,
+} from '@hypervibe/hypervibe/plugin';
 import {
   normalizeTestmailNamespace,
+  parseTestmailCredentials,
   TestmailAdapter,
   TestmailApiError,
-  TestmailCredentialsSchema,
   TESTMAIL_TAG_PATTERN,
-  type TestmailReadResult,
-} from '../adapters/providers/testmail/testmail.adapter.js';
-import type { Connection } from '../domain/entities/connection.entity.js';
-import { connectionSetupOptions, connectionVerificationMessage } from '../domain/services/connection-guidance.js';
-import { SpecStore } from '../domain/spec/spec.store.js';
-import type { CommandContext } from './context.js';
+} from './testmail.adapter.js';
 
 export interface ReadTestInboxParams {
   project?: string;
@@ -17,46 +17,26 @@ export interface ReadTestInboxParams {
   namespace?: string;
   tag?: string;
   since?: string;
+  until?: string;
   limit?: number;
   waitSeconds?: number;
   fetchImpl?: typeof fetch;
 }
-
-export type ReadTestInboxOutcome =
-  | {
-    success: true;
-    data: TestmailReadResult & {
-      provider: 'testmail';
-      project?: string;
-      environment?: string;
-    };
-    hint?: string;
-  }
-  | {
-    success: false;
-    code: 'VALIDATION' | 'MISSING_CONNECTION' | 'PROVIDER_ERROR';
-    error: string;
-    options?: Record<string, unknown>;
-  };
 
 type DecryptedCredentials =
   | { kind: 'ok'; credentials: { apiKey: string; namespace?: string } }
   | { kind: 'unreadable' }
   | { kind: 'invalid_shape' };
 
-function decryptTestmailCredentials(ctx: CommandContext, connection: Connection): DecryptedCredentials {
-  let raw: unknown;
-  try {
-    raw = ctx.secretStore.decryptObject(connection.credentialsEncrypted);
-  } catch {
-    return { kind: 'unreadable' };
-  }
-  const parsed = TestmailCredentialsSchema.safeParse(raw);
+function decryptTestmailCredentials(ctx: PluginRuntimeContext, connection: PluginConnectionSummary): DecryptedCredentials {
+  const decrypted = ctx.decryptConnection(connection);
+  if (decrypted.kind === 'unreadable') return { kind: 'unreadable' };
+  const parsed = parseTestmailCredentials(decrypted.credentials);
   return parsed.success ? { kind: 'ok', credentials: parsed.data } : { kind: 'invalid_shape' };
 }
 
 function resolveStoredNamespace(
-  connection: Connection,
+  connection: PluginConnectionSummary,
   creds: { namespace?: string } | null
 ): { namespace?: string; conflict?: string } {
   const rawScope = connection.scope?.trim();
@@ -73,17 +53,15 @@ function resolveStoredNamespace(
   return { namespace: scoped ?? configured };
 }
 
-function verifyScopeHint(connection: Connection): string {
+function verifyScopeHint(connection: PluginConnectionSummary): string {
   return `Verify the saved Testmail connection with hv_connections provider="testmail" action="verify"${connection.scope ? ` scope="${connection.scope}"` : ''}.`;
 }
 
 export async function readTestInboxEmails(
-  ctx: CommandContext,
+  ctx: PluginRuntimeContext,
   params: ReadTestInboxParams
-): Promise<ReadTestInboxOutcome> {
-  const project = params.project
-    ? ctx.resolveProjectOrThrow({ project: params.project, readOnly: true })
-    : ctx.resolveProject({ readOnly: true });
+): Promise<PluginLogSourceOutcome> {
+  const project = ctx.resolveProject(params.project);
 
   const requestedEnv = params.env !== undefined ? params.env.trim() : undefined;
   if (params.env !== undefined && !requestedEnv) {
@@ -102,24 +80,22 @@ export async function readTestInboxEmails(
         error: 'Pass project alongside env, or omit env to inspect the connected test inbox directly.',
       };
     }
-    const spec = new SpecStore().inspect(project);
-    if (!spec) {
+    const envInfo = ctx.inspectEnvironment(project.id, requestedEnv);
+    if (!envInfo.hasSpec) {
       return {
         success: false,
         code: 'VALIDATION',
         error: `Project "${project.name}" has no spec declaring non-production environment "${requestedEnv}". Omit env for local testing or define the environment first.`,
       };
     }
-    if (!Object.hasOwn(spec.environments, requestedEnv)) {
-      const available = Object.keys(spec.environments);
+    if (!envInfo.exists) {
       return {
         success: false,
         code: 'VALIDATION',
-        error: `Environment "${requestedEnv}" does not exist in project "${project.name}"${available.length ? ` (available: ${available.join(', ')})` : ''}.`,
+        error: `Environment "${requestedEnv}" does not exist in project "${project.name}"${envInfo.availableEnvironments.length ? ` (available: ${envInfo.availableEnvironments.join(', ')})` : ''}.`,
       };
     }
-    const envSpec = spec.environments[requestedEnv]!;
-    if (envSpec.production !== false) {
+    if (envInfo.production !== false) {
       return {
         success: false,
         code: 'VALIDATION',
@@ -167,13 +143,13 @@ export async function readTestInboxEmails(
     requestedNamespace = normalized;
   }
 
-  const allConnections = ctx.repos.connections.findAll().filter((entry) => entry.provider === 'testmail');
+  const allConnections = ctx.listConnections('testmail');
   if (allConnections.length === 0) {
     return {
       success: false,
       code: 'MISSING_CONNECTION',
       error: 'No Testmail.app connection is configured for temporary test email checks.',
-      options: connectionSetupOptions('testmail', {
+      options: ctx.connectionSetupOptions('testmail', {
         ...(project?.name ? { project: project.name } : {}),
         ...(requestedNamespace ? { scope: requestedNamespace } : {}),
       }),
@@ -196,7 +172,7 @@ export async function readTestInboxEmails(
         success: false,
         code: 'MISSING_CONNECTION',
         error: `No Testmail.app connection is configured for namespace "${requestedNamespace}".`,
-        options: connectionSetupOptions('testmail', {
+        options: ctx.connectionSetupOptions('testmail', {
           ...(project?.name ? { project: project.name } : {}),
           scope: requestedNamespace,
         }),
@@ -248,7 +224,7 @@ export async function readTestInboxEmails(
     return {
       success: false,
       code: 'MISSING_CONNECTION',
-      error: connectionVerificationMessage(selected.connection),
+      error: ctx.connectionVerificationMessage(selected.connection),
       options: {
         next: ['hv_connections'],
         hint: verifyScopeHint(selected.connection),
@@ -268,6 +244,9 @@ export async function readTestInboxEmails(
       ...(params.waitSeconds !== undefined ? { waitSeconds: params.waitSeconds } : {}),
     });
     const targetAddress = result.testAddress ?? result.addressPattern;
+    const warnings = params.until !== undefined
+      ? ['hv_logs ignored until for source="test-inbox".']
+      : undefined;
     return {
       success: true,
       data: {
@@ -276,6 +255,7 @@ export async function readTestInboxEmails(
         ...(requestedEnv ? { environment: requestedEnv } : {}),
         ...result,
       },
+      ...(warnings ? { warnings } : {}),
       ...(result.messages.length === 0
         ? { hint: `No matching test emails found yet. Send a test email to ${targetAddress} and call hv_logs source="test-inbox" again (pass waitSeconds=30 to wait for delivery).` }
         : {}),

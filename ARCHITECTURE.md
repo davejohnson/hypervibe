@@ -507,3 +507,15 @@ Internally managed OpenTofu and its pinned plugins are allowed engine dependenci
 A separately user-installed provider CLI is not a deployment prerequisite. The
 explicitly authorized Railway private SSH diagnostic exception remains narrow;
 it does not authorize infrastructure changes or an automatic fallback.
+
+## Optional Plugins
+
+Non-core integrations (such as temporary test inboxes like `@hypervibe/plugin-testmail`
+under `plugins/testmail/`) belong in optional plugins rather than core Hypervibe.
+Plugins target the versioned `@hypervibe/hypervibe/plugin` contract (`apiVersion: 1`),
+are installed per-user in `<dataDir>/plugins.json` via `hypervibe plugin add|list|remove`,
+and load fail-soft at CLI/MCP startup. Each plugin receives a scoped `PluginRuntimeContext`
+that restricts credential reads, decryption, paste pages, and writes strictly to that
+plugin's own declared providers, cannot collide with built-in providers or `hv_logs`
+sources/options, and leaves the 27-tool core MCP surface unchanged when no plugins are
+installed.

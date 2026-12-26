@@ -1,7 +1,4 @@
-import { z } from 'zod';
-import { providerRegistry } from '../../../domain/registry/provider.registry.js';
-import { localConnectionRoleInputs } from '../../../domain/services/connection-roles.js';
-import { redactExactValues } from '../../../utils/redact-exact-values.js';
+import type { HypervibePluginSdk } from '@hypervibe/hypervibe/plugin';
 
 const TESTMAIL_JSON_API_URL = 'https://api.testmail.app/api/json';
 const DEFAULT_TIMEOUT_MS = 15_000;
@@ -25,50 +22,42 @@ export function testmailAddressPattern(namespace: string): string {
   return `${namespace}.<tag>@inbox.testmail.app`;
 }
 
-export const TestmailCredentialsSchema = z.object({
-  apiKey: z.string().trim().min(1).describe('Testmail.app API key from https://testmail.app/console'),
-  namespace: z.string().trim().toLowerCase().regex(
-    TESTMAIL_NAMESPACE_PATTERN,
-    'Testmail namespace must be 1-32 lowercase letters, digits, or dashes'
-  ).optional().describe('Testmail.app namespace (for example "abc12"); optional when supplied as connection scope.'),
-});
+export interface TestmailCredentials {
+  apiKey: string;
+  namespace?: string;
+}
 
-export type TestmailCredentials = z.infer<typeof TestmailCredentialsSchema>;
+export function createTestmailCredentialsSchema(z: HypervibePluginSdk['z']) {
+  return z.object({
+    apiKey: z.string().trim().min(1).describe('Testmail.app API key from https://testmail.app/console'),
+    namespace: z.string().trim().toLowerCase().regex(
+      TESTMAIL_NAMESPACE_PATTERN,
+      'Testmail namespace must be 1-32 lowercase letters, digits, or dashes'
+    ).optional().describe('Testmail.app namespace (for example "abc12"); optional when supplied as connection scope.'),
+  });
+}
 
-const testmailAttachmentSchema = z.object({
-  filename: z.string().optional(),
-  contentType: z.string().optional(),
-  size: z.number().optional(),
-}).passthrough();
-
-const testmailEmailSchema = z.object({
-  id: z.string().optional(),
-  timestamp: z.number().optional(),
-  subject: z.string().nullable().optional(),
-  from: z.string().nullable().optional(),
-  to: z.string().nullable().optional(),
-  tag: z.string().nullable().optional(),
-  text: z.string().nullable().optional(),
-  html: z.string().nullable().optional(),
-  attachments: z.array(testmailAttachmentSchema).optional(),
-}).passthrough();
-
-const testmailSuccessResponseSchema = z.object({
-  result: z.literal('success'),
-  message: z.string().nullable().optional(),
-  count: z.number().int().nonnegative(),
-  emails: z.array(testmailEmailSchema),
-}).passthrough();
-
-const testmailFailResponseSchema = z.object({
-  result: z.literal('fail'),
-  message: z.string().nullable().optional(),
-}).passthrough();
-
-const testmailResponseSchema = z.discriminatedUnion('result', [
-  testmailSuccessResponseSchema,
-  testmailFailResponseSchema,
-]);
+export function parseTestmailCredentials(input: unknown): { success: true; data: TestmailCredentials } | { success: false; error: string } {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    return { success: false, error: 'Testmail credentials must be an object with apiKey.' };
+  }
+  const obj = input as Record<string, unknown>;
+  if (typeof obj.apiKey !== 'string' || !obj.apiKey.trim()) {
+    return { success: false, error: 'Testmail apiKey is required.' };
+  }
+  const apiKey = obj.apiKey.trim();
+  if (obj.namespace === undefined) {
+    return { success: true, data: { apiKey } };
+  }
+  if (typeof obj.namespace !== 'string') {
+    return { success: false, error: 'Testmail namespace must be a string.' };
+  }
+  const namespace = normalizeTestmailNamespace(obj.namespace);
+  if (!namespace) {
+    return { success: false, error: 'Testmail namespace must be 1-32 lowercase letters, digits, or dashes.' };
+  }
+  return { success: true, data: { apiKey, namespace } };
+}
 
 export interface TestmailReadOptions {
   namespace?: string;
@@ -97,6 +86,65 @@ export interface TestmailReadResult {
   testAddress?: string;
   count: number;
   messages: TestmailMessageSummary[];
+}
+
+interface RawTestmailAttachment {
+  filename?: string;
+  contentType?: string;
+  size?: number;
+}
+
+interface RawTestmailEmail {
+  id?: string;
+  timestamp?: number;
+  subject?: string | null;
+  from?: string | null;
+  to?: string | null;
+  tag?: string | null;
+  text?: string | null;
+  html?: string | null;
+  attachments?: RawTestmailAttachment[];
+}
+
+type RawTestmailResponse =
+  | { result: 'success'; message?: string | null; count: number; emails: RawTestmailEmail[] }
+  | { result: 'fail'; message?: string | null };
+
+function parseTestmailResponse(raw: unknown): RawTestmailResponse | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  if (obj.result === 'fail') {
+    if (obj.message !== undefined && obj.message !== null && typeof obj.message !== 'string') return null;
+    return { result: 'fail', message: (obj.message as string | null | undefined) ?? null };
+  }
+  if (obj.result === 'success') {
+    if (typeof obj.count !== 'number' || !Number.isInteger(obj.count) || obj.count < 0) return null;
+    if (!Array.isArray(obj.emails)) return null;
+    for (const entry of obj.emails) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    }
+    return {
+      result: 'success',
+      message: typeof obj.message === 'string' ? obj.message : null,
+      count: obj.count,
+      emails: obj.emails as RawTestmailEmail[],
+    };
+  }
+  return null;
+}
+
+function redactExactValue<T>(value: T, secret: string): T {
+  if (!secret) return value;
+  if (typeof value === 'string') return value.split(secret).join('[redacted]') as T;
+  if (Array.isArray(value)) return value.map((item) => redactExactValue(item, secret)) as T;
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactExactValue(v, secret);
+    }
+    return out as T;
+  }
+  return value;
 }
 
 const NAMED_HTML_ENTITIES: Record<string, string> = {
@@ -191,7 +239,9 @@ export class TestmailAdapter {
   }
 
   connect(credentials: TestmailCredentials): void {
-    this.credentials = TestmailCredentialsSchema.parse(credentials);
+    const parsed = parseTestmailCredentials(credentials);
+    if (!parsed.success) throw new TestmailApiError(parsed.error, 'validation');
+    this.credentials = parsed.data;
   }
 
   private resolveNamespace(scope?: string): { namespace?: string; conflictError?: string } {
@@ -212,7 +262,7 @@ export class TestmailAdapter {
   }
 
   private redact<T>(value: T): T {
-    return this.credentials ? redactExactValues(value, [this.credentials.apiKey]) : value;
+    return this.credentials ? redactExactValue(value, this.credentials.apiKey) : value;
   }
 
   private async queryJson(params: {
@@ -221,7 +271,7 @@ export class TestmailAdapter {
     sinceMs?: number;
     limit: number;
     waitSeconds?: number;
-  }): Promise<z.infer<typeof testmailSuccessResponseSchema>> {
+  }): Promise<Extract<RawTestmailResponse, { result: 'success' }>> {
     if (!this.credentials) throw new TestmailApiError('Testmail adapter is not connected.', 'auth');
     const url = new URL(TESTMAIL_JSON_API_URL);
     url.searchParams.set('apikey', this.credentials.apiKey);
@@ -267,23 +317,23 @@ export class TestmailAdapter {
     } catch {
       throw new TestmailApiError('Testmail API returned invalid JSON.', 'invalid_response', response.status);
     }
-    const parsed = testmailResponseSchema.safeParse(raw);
-    if (!parsed.success) {
+    const parsed = parseTestmailResponse(raw);
+    if (!parsed) {
       throw new TestmailApiError('Testmail API returned an unexpected or incomplete response shape.', 'invalid_response', response.status);
     }
-    if (parsed.data.result === 'fail') {
-      const detail = this.redact(parsed.data.message?.trim() || 'Testmail rejected the request.');
+    if (parsed.result === 'fail') {
+      const detail = this.redact(parsed.message?.trim() || 'Testmail rejected the request.');
       const category = /auth|key|namespace|permission|unauthoriz/i.test(detail) ? 'auth' : 'validation';
       throw new TestmailApiError(detail, category, response.status);
     }
-    if (parsed.data.count > 0 && params.limit > 0 && parsed.data.emails.length === 0) {
+    if (parsed.count > 0 && params.limit > 0 && parsed.emails.length === 0) {
       throw new TestmailApiError(
-        `Testmail API reported count=${parsed.data.count} but returned no email entries.`,
+        `Testmail API reported count=${parsed.count} but returned no email entries.`,
         'invalid_response',
         response.status
       );
     }
-    return parsed.data;
+    return parsed;
   }
 
   async verify(scope?: string): Promise<{ success: boolean; error?: string; details?: Record<string, unknown> }> {
@@ -338,7 +388,7 @@ export class TestmailAdapter {
       limit,
     };
 
-    let payload: z.infer<typeof testmailSuccessResponseSchema>;
+    let payload: Extract<RawTestmailResponse, { result: 'success' }>;
     try {
       payload = await this.queryJson({
         ...baseQuery,
@@ -389,30 +439,3 @@ export class TestmailAdapter {
     });
   }
 }
-
-providerRegistry.register({
-  metadata: {
-    name: 'testmail',
-    displayName: 'Testmail.app',
-    category: 'email',
-    credentialsSchema: TestmailCredentialsSchema,
-    maturity: {
-      integration: {
-        testInbox: {
-          access: 'read',
-          status: 'live-unverified',
-          summary: 'Non-production test email verification via Testmail.app JSON API (free tier: 100 emails/mo, unlimited {namespace}.{tag}@inbox.testmail.app addresses, zero DNS changes).',
-        },
-      },
-    },
-    credentials: {
-      defaultScalarKey: 'apiKey',
-      localEnvInputs: localConnectionRoleInputs('testmail'),
-    },
-  },
-  factory: (credentials) => {
-    const adapter = new TestmailAdapter();
-    adapter.connect(TestmailCredentialsSchema.parse(credentials));
-    return adapter;
-  },
-});

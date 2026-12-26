@@ -1,0 +1,27 @@
+{
+  "name": "@hypervibe/plugin-testmail",
+  "version": "0.1.0",
+  "description": "Hypervibe plugin for temporary non-production email testing via Testmail.app",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "rm -rf dist && tsc -p tsconfig.json"
+  },
+  "peerDependencies": {
+    "@hypervibe/hypervibe": ">=0.1.55"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

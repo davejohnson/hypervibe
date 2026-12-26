@@ -807,6 +807,13 @@ export class ProviderRegistry {
   }
 
   /**
+   * Unregister a dynamically loaded provider (used when unloading plugins).
+   */
+  unregister(name: string): boolean {
+    return this.providers.delete(name);
+  }
+
+  /**
    * Test whether a provider exposes a lifecycle adapter without teaching
    * generic orchestration about provider names. A deployment/database primary
    * adapter satisfies its matching capability; multi-product providers may

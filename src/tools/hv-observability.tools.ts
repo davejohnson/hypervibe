@@ -1,5 +1,6 @@
 import { traceRequest } from '../application/request-trace.js';
-import { readTestInboxEmails } from '../application/test-inbox.js';
+import { getPluginLogSource, getPluginLogSources } from '../plugin/registry.js';
+import { createPluginRuntimeContext } from '../plugin/runtime-context.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { z } from 'zod';
 import { detectProviderName } from '../domain/services/provider-logs.service.js';
@@ -90,15 +91,30 @@ async function readProviderLogs<T>(
 }
 
 export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: CommandContext): void {
+  const builtinLogSources = ['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request'] as const;
+  const pluginSources = getPluginLogSources();
+  const sourceValues = [
+    ...builtinLogSources,
+    ...pluginSources.map((entry) => entry.source.name),
+  ] as [string, ...string[]];
+  const pluginOptionSchemas: Record<string, z.ZodTypeAny> = {};
+  for (const entry of pluginSources) {
+    Object.assign(pluginOptionSchemas, entry.source.options ?? {});
+  }
+  const baseLogsDescription = 'Fetch runtime service logs, Google Cloud release-command output, build logs, recent deployments, request traces, Stripe webhook status, or sanitized SendGrid delivery logs (requires explicit project and env). Unapplicable selectors are ignored with a warning.';
+  const logsDescription = pluginSources.length > 0
+    ? `${baseLogsDescription} Plugin sources: ${pluginSources.map((entry) => `${entry.source.name} (${entry.source.description})`).join('; ')}.`
+    : baseLogsDescription;
+
   commands.register(
     'hv_logs',
-    'Fetch runtime service logs, Google Cloud release-command output, build logs, recent deployments, request traces, Stripe webhook status, sanitized SendGrid delivery logs (requires explicit project and env), or non-production test-inbox emails (source="test-inbox", with extracted verification links). Unapplicable selectors are ignored with a warning.',
+    logsDescription,
     {
       project: projectField,
       env: envField,
       service: z.string().optional().describe('Service name. Defaults to the first bound service for source=service/build.'),
-      source: z.enum(['service', 'release-command', 'build', 'deployments', 'stripe-webhooks', 'sendgrid', 'request', 'test-inbox']).describe('What to fetch'),
-      limit: z.number().int().min(1).max(500).optional().describe('Max entries or tail lines (default 100 service logs, 10 deployments, 50 SendGrid messages/events, 120 environment build events, 10 test-inbox messages). Service build logs are unbounded when omitted.'),
+      source: z.enum(sourceValues).describe('What to fetch'),
+      limit: z.number().int().min(1).max(500).optional().describe('Max entries or tail lines (default 100 service logs, 10 deployments, 50 SendGrid messages/events, 120 environment build events). Service build logs are unbounded when omitted.'),
       errorsOnly: z.boolean().optional().describe('source=service or release-command: error-like lines; source=sendgrid search: deferred, dropped, bounced or blocked messages'),
       execution: z.string().min(1).max(512).optional().describe('source=release-command only: full Cloud Run execution name from hv_deploy. Omit to view the bound job across executions.'),
       deploymentId: z.string().optional().describe('source=build only: exact build or deployment ID. Required for environment builds. Defaults to latest for service builds.'),
@@ -107,13 +123,29 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
       verifyReceipt: z.boolean().optional().describe('source=request: verify one linked SendGrid receipt using its exact message ID.'),
       messageId: z.string().max(512).optional().describe('source=sendgrid only: exact SendGrid sg_message_id from a prior log search, with event details. Cannot combine with search filters.'),
       recipient: z.string().max(254).optional().describe('source=sendgrid search only: exact recipient email; never returned or persisted. Quotes, backslashes and whitespace are unsupported.'),
-      since: z.string().max(40).optional().describe('Cloud Run service logs: inclusive ISO start with time zone, paired with until. SendGrid/test-inbox: ISO timestamp filtering received/created time (SendGrid: within 30 days, default 24 hours before until).'),
+      since: z.string().max(40).optional().describe('Cloud Run service logs: inclusive ISO start with time zone, paired with until. SendGrid search: ISO timestamp within 30 days, default 24 hours before until.'),
       until: z.string().max(40).optional().describe('Cloud Run service logs: exclusive ISO end with time zone, paired with since. SendGrid search: ISO timestamp no later than now, defaults to now.'),
-      tag: z.string().trim().min(1).max(64).optional().describe('source=test-inbox only: inbox tag matching {namespace}.{tag}@inbox.testmail.app.'),
-      namespace: z.string().trim().min(1).max(32).optional().describe('source=test-inbox only: Testmail.app namespace (auto-selected when one connection exists).'),
-      waitSeconds: z.number().int().min(0).max(45).optional().describe('source=test-inbox only: wait up to 45s for a matching test email via Testmail livequery (default 0).'),
+      ...pluginOptionSchemas,
     },
-    wrapCommandHandler(async (input) => {
+    wrapCommandHandler(async (rawInput) => {
+      const input = rawInput as {
+        project?: string;
+        env?: string;
+        service?: string;
+        source: string;
+        limit?: number;
+        errorsOnly?: boolean;
+        execution?: string;
+        deploymentId?: string;
+        mode?: 'sandbox' | 'live';
+        reference?: string;
+        verifyReceipt?: boolean;
+        messageId?: string;
+        recipient?: string;
+        since?: string;
+        until?: string;
+        [key: string]: unknown;
+      };
       if (input.source === 'request') {
         const { project: ref, env, reference, verifyReceipt, source: _source, ...other } = input;
         if (!ref || !env || !reference || Object.values(other).some(value => value !== undefined)) {
@@ -123,27 +155,35 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
         return commandSuccess(await traceRequest(project, ctx.resolveEnvironmentOrThrow(project, env), reference, verifyReceipt));
       }
       if (input.reference !== undefined || input.verifyReceipt !== undefined) throw new HvError('VALIDATION', 'A support reference or receipt check requires source="request".');
-      const { project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until, tag, namespace, waitSeconds } = input;
-      if (source !== 'test-inbox' && (tag !== undefined || namespace !== undefined || waitSeconds !== undefined)) {
-        throw new HvError('VALIDATION', 'tag, namespace, and waitSeconds require source="test-inbox".');
+      const { project: projectRef, env, service, source, limit, errorsOnly, deploymentId, execution, mode, messageId, recipient, since, until } = input;
+      for (const entry of pluginSources) {
+        if (entry.source.name === source) continue;
+        const foreignOptions = Object.keys(entry.source.options ?? {}).filter((key) => input[key] !== undefined);
+        if (foreignOptions.length > 0) {
+          throw new HvError('VALIDATION', `${foreignOptions.join(', ')} require source="${entry.source.name}".`);
+        }
       }
-      if (source === 'test-inbox') {
-        const result = await readTestInboxEmails(ctx, {
-          project: projectRef,
-          env,
-          namespace,
-          tag,
-          since,
-          limit,
-          waitSeconds,
-        });
+      const pluginSource = getPluginLogSource(source);
+      if (pluginSource) {
+        const options: Record<string, unknown> = {};
+        for (const key of Object.keys(pluginSource.source.options ?? {})) {
+          if (input[key] !== undefined) options[key] = input[key];
+        }
+        const result = await pluginSource.source.read(
+          createPluginRuntimeContext(ctx, pluginSource.allowedProviders),
+          { project: projectRef, env, since, until, limit, options }
+        );
         if (!result.success) {
           throw new HvError(result.code, result.error, result.options);
         }
+        const warnings = [
+          ...(ignoredOptionWarnings('hv_logs', `source="${source}"`, {
+            service, errorsOnly, deploymentId, execution, mode, messageId, recipient,
+          }) ?? []),
+          ...(result.warnings ?? []),
+        ];
         return commandSuccess({ source, ...result.data }, {
-          warnings: ignoredOptionWarnings('hv_logs', `source="${source}"`, {
-            service, errorsOnly, deploymentId, execution, mode, messageId, recipient, until,
-          }),
+          ...(warnings.length > 0 ? { warnings } : {}),
           ...(result.hint ? { hint: result.hint } : {}),
         });
       }

@@ -644,23 +644,6 @@ const GUIDANCE: Record<string, ConnectionGuidance> = {
       'Never install the management credential into application runtime or widen the sending key for setup or readiness checks. Note some restricted keys cannot call GET /v3/scopes, which fails connection verification even for usable keys.',
     ],
   },
-  testmail: {
-    setupMethod: 'manual',
-    provider: 'testmail',
-    displayName: 'Testmail.app',
-    tokenType: 'Testmail.app API key and namespace for temporary non-production email testing ({namespace}.{tag}@inbox.testmail.app)',
-    ...CREDENTIAL_PAGES.testmail,
-    permissions: [
-      'Read received test messages in your Testmail.app namespace via https://api.testmail.app/api/json (no DNS or MX record changes required).',
-    ],
-    credentialExample: 'hv_connections provider="testmail" action="connect"',
-    notes: [
-      'action="connect" opens a local page where you paste your Testmail.app namespace and API key directly; Hypervibe verifies them live and stores them encrypted, never in chat or the app\'s .env.',
-      'A key already stored in a private dotenv file also works: credentialsRef="dotenv:/absolute/path/.env" credentialsMap={"apiKey":"HYPERVIBE_TESTMAIL_API_KEY","namespace":"HYPERVIBE_TESTMAIL_NAMESPACE"}. Keep management variables under HYPERVIBE_* so deploy env loading does not inject them into deployed apps.',
-      'Testmail.app Free Forever includes 100 emails/month, 1-day retention, and unlimited catch-all addresses ({namespace}.{tag}@inbox.testmail.app) with zero DNS changes.',
-      'Once connected, read received test emails (with extracted verification links) using hv_logs source="test-inbox" tag="<tag>" waitSeconds=30. Never use a test inbox for production.',
-    ],
-  },
   stripe: {
     setupMethod: 'manual',
     provider: 'stripe',
@@ -752,11 +735,21 @@ export function cloudflareTokenForm(kind: 'user' | 'account', context: Connectio
     : `Create a User API Token in Cloudflare at My Profile > API Tokens: ${url}`;
 }
 
+const pluginGuidance = new Map<string, ConnectionGuidance>();
+
+export function registerPluginConnectionGuidance(provider: string, guidance: ConnectionGuidance): void {
+  pluginGuidance.set(provider, guidance);
+}
+
+export function unregisterPluginConnectionGuidance(provider: string): void {
+  pluginGuidance.delete(provider);
+}
+
 export function getConnectionGuidance(
   provider: string,
   options: ConnectionGuidanceContext = {}
 ): ConnectionGuidance | undefined {
-  const guidance = GUIDANCE[provider];
+  const guidance = GUIDANCE[provider] ?? pluginGuidance.get(provider);
   if (!guidance || !options.scope && !options.project && !options.repositoryUrl && !options.accountId && !options.zoneId) return guidance;
   const templates = provider === 'cloudflare' ? Object.values(CLOUDFLARE_TOKEN_URLS) : [];
   const replacements = templates.map(template => [template, connectionSetupUrl(template, options)] as const);
