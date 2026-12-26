@@ -1,7 +1,7 @@
 import * as awsLogin from '../aws-sign-in.js';
 import * as azureLogin from '../azure-sign-in.js';
 import * as requestingAgent from '../requesting-agent.js';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -23,6 +23,9 @@ import { recordMcpClient, resetMcpClient } from '../requesting-agent.js';
 import { connectGitHub, resetGitHubSignIn } from '../github-sign-in.js';
 import { saveSignIn } from '../saved-sign-ins.js';
 import { removalOperator } from '../../lib/operator-login.js';
+import { SpecStore } from '../../domain/spec/spec.store.js';
+import { formatCommandResult } from '../presentation.js';
+import { runWithWorkspaceDirectories } from '../../lib/workspace-context.js';
 
 let directory: string;
 beforeEach(() => {
@@ -69,6 +72,168 @@ function fixture() {
   });
   return { ctx, shop, blog, login, token, browser, answer };
 }
+
+function projectAccess() {
+  const { ctx, shop, browser, answer, login } = fixture();
+  const { spec } = new SpecStore().replace(shop, { version: 1, project: shop.name, environments: {
+    live: { hosting: { provider: 'cloudrun', gcpProjectId: 'shop-live' }, services: { web: {} } },
+    test: { hosting: { provider: 'cloudrun', gcpProjectId: 'shop-test' }, services: { web: {} } },
+  } });
+  const select = (identity: string) => ctx.repos.projects.updatePolicies(shop.id, () => ({
+    'localLogin.cloudrun': ctx.secretStore.encryptObject({ projectId: shop.id, provider: 'cloudrun', identity }),
+  }));
+  const signIn = () => {
+    select('42');
+    const session = { id: '42', email: 'team@example.org', token: 'token-42-first',
+      expiresAt: new Date(Date.now() + 3_600_000).toISOString(), clientId: 'client', refreshToken: 'renew-user' };
+    saveSignIn('cloudrun', '42', session);
+  };
+  const commands = createCommandRegistry(ctx);
+  const check = (extra = {}) => commands.execute('hv_connections', {
+    project: shop.name, view: 'google-project-access', environment: 'test', ...extra,
+  });
+  const calls: string[] = [];
+  const project = { name: 'projects/123', projectId: 'shop-test', state: 'ACTIVE', parent: 'organizations/456' };
+  const user = { id: '42', email: 'team@example.org', verified_email: true };
+  const respond = (permissions: () => Response) => vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+    calls.push(url);
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer token-42-first');
+    expect(init.redirect).toBe('error');
+    expect(init.signal).toBeDefined();
+    if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json(user);
+    if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/shop-test') return Response.json(project);
+    expect(url).toBe('https://cloudresourcemanager.googleapis.com/v3/projects/123:testIamPermissions');
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(String(init.body))).toEqual({ permissions: ['resourcemanager.projects.getIamPolicy', 'resourcemanager.projects.setIamPolicy'] });
+    return permissions();
+  });
+  return { check, calls, browser, select, signIn, project, user, respond, ctx, shop, answer, login, spec };
+}
+
+it('checks Google project access for the chosen account and exact environment after restart', async () => {
+  const { check, calls, signIn, respond, browser } = projectAccess();
+  signIn();
+  respond(() => Response.json({ permissions: ['resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.getIamPolicy'] }));
+  const result = await check();
+  expect(result).toMatchObject({ ok: true, data: { status: 'can_manage_access', account: 'team@example.org',
+    environment: 'test', projectId: 'shop-test', parent: 'organizations/456' } });
+  expect(calls).toHaveLength(3);
+  expect(browser).not.toHaveBeenCalled();
+  expect(JSON.stringify(result)).not.toMatch(/token-42-first|renew-user/);
+});
+
+it('can check Google project access after the person follows the project sign-in instruction', async () => {
+  const { check, respond, answer, login, shop } = projectAccess();
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'sign_in_needed' } });
+  respond(() => Response.json({ permissions: ['resourcemanager.projects.getIamPolicy', 'resourcemanager.projects.setIamPolicy'] }));
+  answer('42');
+  expect(await login(shop.name)).toMatchObject({ ok: true, data: { account: 'team@example.org' } });
+  expect(await check()).toMatchObject({ data: { status: 'can_manage_access', account: 'team@example.org' } });
+});
+
+it('distinguishes a viewer from unverified Google project access', async () => {
+  const { check, signIn, respond } = projectAccess();
+  expect(formatCommandResult('hv_connections', await check())).toContain('CONNECTIONS BLOCKED');
+  signIn();
+  respond(() => Response.json({ permissions: ['resourcemanager.projects.getIamPolicy'] }));
+  const viewer = await check();
+  expect(formatCommandResult('hv_connections', viewer)).toContain('CONNECTIONS BLOCKED');
+  expect(viewer).toMatchObject({ ok: true, data: { status: 'blocked', reason: 'missing_permissions', missing: ['resourcemanager.projects.setIamPolicy'] } });
+  respond(() => Response.json({}));
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'missing_permissions', missing: [
+    'resourcemanager.projects.getIamPolicy', 'resourcemanager.projects.setIamPolicy',
+  ] } });
+  for (const response of [Response.json({ error: 'private-detail' }, { status: 403 }),
+    Response.json({ permissions: ['private-detail'] }), Response.json({ permissions: 'private-detail' }),
+    Response.json({ permissions: ['resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.setIamPolicy'] })]) {
+    respond(() => response);
+    const result = await check();
+    expect(result).toMatchObject({ data: { status: 'blocked', reason: 'unverified' } });
+    expect(JSON.stringify(result)).not.toContain('private-detail');
+  }
+  respond(() => { throw new Error('private-detail'); });
+  const unavailable = await check();
+  expect(formatCommandResult('hv_connections', unavailable)).toContain('CONNECTIONS BLOCKED');
+  expect(unavailable).toMatchObject({ data: { status: 'blocked', reason: 'unverified' } });
+  expect(JSON.stringify(unavailable)).not.toContain('private-detail');
+});
+
+it('requires a project sign-in for Google project access and refuses overrides or conflicting bindings', async () => {
+  const { check, calls, browser, select, signIn, respond, ctx, shop } = projectAccess();
+  const ambient = vi.spyOn(GoogleAuth.prototype, 'getClient').mockRejectedValue(new Error('wrong account'));
+  respond(() => Response.json({}));
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'sign_in_needed' } });
+  select('42');
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'sign_in_needed' } });
+  signIn();
+  for (const extra of [{ environment: 'unknown' }, { gcpProjectId: 'other-project' }, { adminAuth: 'default' }, { action: 'prepare' }]) {
+    expect(await check(extra)).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+  }
+  ctx.repos.environments.create({ projectId: shop.id, name: 'test', platformBindings: { provider: 'cloudrun', projectId: 'other-project' } });
+  expect(await check()).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+  expect(calls).toHaveLength(0);
+  expect(ambient).not.toHaveBeenCalled();
+  expect(browser).not.toHaveBeenCalled();
+});
+
+it('checks Google project access for a primary environment that only records the project in its binding', async () => {
+  const { check, ctx, shop, respond, signIn } = projectAccess();
+  new SpecStore().replace(shop, { version: 1, project: shop.name, environments: {
+    test: { hosting: { provider: 'cloudrun' }, services: { web: {} } },
+  } });
+  ctx.repos.environments.create({ projectId: shop.id, name: 'test', platformBindings: { provider: 'cloudrun', projectId: 'shop-test' } });
+  signIn();
+  respond(() => Response.json({ permissions: ['resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.getIamPolicy'] }));
+  expect(await check()).toMatchObject({ data: { status: 'can_manage_access', projectId: 'shop-test' } });
+});
+
+it('rejects a different checkout binding before checking Google project access', async () => {
+  const { check, ctx, shop, spec, calls, respond, signIn } = projectAccess();
+  ctx.repos.environments.create({ projectId: shop.id, name: 'test', platformBindings: { provider: 'cloudrun', projectId: 'shop-test' } });
+  signIn();
+  respond(() => Response.json({}));
+  mkdirSync(join(directory, '.git'));
+  mkdirSync(join(directory, '.hypervibe'));
+  writeFileSync(join(directory, '.hypervibe', 'spec.json'), JSON.stringify(spec));
+  writeFileSync(join(directory, '.hypervibe', 'bindings.json'), JSON.stringify({
+    version: 1, project: shop.name, environments: { test: { platformBindings: { provider: 'cloudrun', projectId: 'other-project' } } },
+  }));
+  vi.stubEnv('HYPERVIBE_DISABLE_REPO_SPEC', '0');
+  const result = await runWithWorkspaceDirectories([directory], () => check());
+  expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringMatching(/bindings differ/i) } });
+  expect(calls).toHaveLength(0);
+  expect(ctx.repos.environments.findByProjectAndName(shop.id, 'test')?.platformBindings.projectId).toBe('shop-test');
+});
+
+it('rejects a Google project access result when the target changed during the permission check', async () => {
+  const { check, ctx, shop, respond, signIn, calls } = projectAccess();
+  const env = ctx.repos.environments.create({ projectId: shop.id, name: 'test', platformBindings: { provider: 'cloudrun', projectId: 'shop-test' } });
+  signIn();
+  respond(() => {
+    ctx.repos.environments.updatePlatformBindings(env.id, { projectId: 'other-project' });
+    return Response.json({ permissions: ['resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.getIamPolicy'] });
+  });
+  expect(await check()).toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+  expect(calls.at(-1)).toMatch(/:testIamPermissions$/);
+});
+
+it('discards Google project access for a mismatched user, project, or sign-in change during the read', async () => {
+  const { check, calls, project, user, select, signIn, respond } = projectAccess();
+  signIn();
+  respond(() => {
+    select('other');
+    return Response.json({ permissions: ['resourcemanager.projects.setIamPolicy', 'resourcemanager.projects.getIamPolicy'] });
+  });
+  user.id = 'different';
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'unverified' } });
+  user.id = '42';
+  project.projectId = 'other-project';
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'unverified' } });
+  expect(calls.some(url => url.endsWith(':testIamPermissions'))).toBe(false);
+  project.projectId = 'shop-test';
+  expect(await check()).toMatchObject({ data: { status: 'blocked', reason: 'unverified' } });
+  expect(calls.at(-1)).toMatch(/:testIamPermissions$/);
+});
 
 it('keeps two personal Google logins across commands, renews only the expired one and rejects another account', async () => {
   const { ctx, shop, blog, login, token, browser, answer } = fixture();

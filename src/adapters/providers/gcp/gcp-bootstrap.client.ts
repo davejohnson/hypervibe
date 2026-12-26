@@ -1,3 +1,4 @@
+import { z } from 'zod';
 import { probeGcpOrgPolicies, type GcpOrgPreflightParams } from './gcp-org-preflight.js';
 import type { OrgPolicyPreflightReport } from '../../../domain/ports/org-policy.port.js';
 import { observeWorkerAccess, type WorkerAccessTarget, type WorkerAccessPins } from './gcp-worker-access.js';
@@ -170,14 +171,18 @@ export class GcpBootstrapClient {
     this.delayMs = dependencies.delayMs ?? DEFAULT_DELAY_MS;
   }
 
-  async getProject(projectId: string): Promise<GcpBootstrapProject | null> {
+  private async lookupProject(projectId: string): Promise<GcpBootstrapProject | null> {
     this.assertProjectId(projectId);
-    let payload: unknown | null;
+    const payload = await this.getNullable(
+      `${CLOUD_RESOURCE_MANAGER_BASE}/projects/${encodeURIComponent(projectId)}`,
+      'project lookup'
+    );
+    return payload === null ? null : this.parseProject(payload, projectId);
+  }
+
+  async getProject(projectId: string): Promise<GcpBootstrapProject | null> {
     try {
-      payload = await this.getNullable(
-        `${CLOUD_RESOURCE_MANAGER_BASE}/projects/${encodeURIComponent(projectId)}`,
-        'project lookup'
-      );
+      return await this.lookupProject(projectId);
     } catch (error) {
       // Resource Manager answers 403, not 404, for a project id that does not
       // exist, so a brand-new project would otherwise look forbidden. Confirm
@@ -188,7 +193,6 @@ export class GcpBootstrapClient {
       if (!(error instanceof GcpBootstrapApiError) || error.status !== 403) throw error;
       return this.searchProject(projectId);
     }
-    return payload === null ? null : this.parseProject(payload, projectId);
   }
 
   private async searchProject(projectId: string): Promise<GcpBootstrapProject | null> {
@@ -313,7 +317,7 @@ export class GcpBootstrapClient {
     });
   }
 
-  async getAuthenticatedUserEmail(): Promise<string | null> {
+  async getAuthenticatedUserEmail(expectedId?: string): Promise<string | null> {
     let response: Response;
     try {
       response = await this.fetchImpl('https://www.googleapis.com/oauth2/v2/userinfo', {
@@ -332,9 +336,26 @@ export class GcpBootstrapClient {
     }
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
     const record = payload as Record<string, unknown>;
+    if (expectedId !== undefined && record.id !== expectedId) return null;
     if (record.verified_email !== true || typeof record.email !== 'string') return null;
     const email = record.email.trim();
     return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) ? email : null;
+  }
+
+  /** Check effective permissions, including those inherited through a group or organization. */
+  async readProjectAccess(projectId: string, expectedUserId: string) {
+    const account = await this.getAuthenticatedUserEmail(expectedUserId);
+    if (!account) return;
+    const project = await this.lookupProject(projectId);
+    if (project?.state !== 'ACTIVE') return;
+    const permissions = ['resourcemanager.projects.getIamPolicy', 'resourcemanager.projects.setIamPolicy'] as const;
+    const result = await this.requestJson(`${CLOUD_RESOURCE_MANAGER_BASE}/${project.name}:testIamPermissions`,
+      { method: 'POST', body: JSON.stringify({ permissions }) }, 'project access check');
+    // Google can omit an empty repeated field. Do not interpret errors or foreign permissions as a denial.
+    const response = z.object({ permissions: z.array(z.enum(permissions)).optional() }).strict().parse(result);
+    const granted = response.permissions ?? [];
+    if (new Set(granted).size !== granted.length) return;
+    return { account, ...(project.parent && { parent: project.parent }), missing: permissions.filter(p => !granted.includes(p)) };
   }
 
   async getProjectBillingInfo(projectId: string): Promise<GcpProjectBillingInfo | null> {
