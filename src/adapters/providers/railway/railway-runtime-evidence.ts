@@ -122,6 +122,22 @@ export async function railwaySshCredentialsForProject(credentials: RailwayRuntim
   if (railwaySshProjectAllowed(credentials, projectId)) return trustedRailwaySshCredentials(credentials);
 }
 
+// These lines can include remote output. They only select fixed advice after
+// a failed session and never establish trust, successful access or a receipt.
+function sshFailure(instanceId: string, diagnostic: string | undefined, output: string): MigrationInspectionError['reason'] {
+  if (diagnostic === undefined) return 'ssh';
+  const lines = diagnostic.split(/\r?\n/);
+  if (lines.includes('Host key verification failed.')) return 'hostKey';
+  if (lines.some(line => line.startsWith('sign_and_send_pubkey: signing failed') && line.endsWith('agent refused operation'))) return 'agent';
+  if (lines.includes(`${instanceId}@ssh.railway.com: Permission denied (publickey).`)) return 'authentication';
+  const missingTarget = `No target found for '${instanceId}'`;
+  if (lines.includes(missingTarget) || output.trim() === missingTarget) return 'target';
+  if (lines.some(line => line.startsWith('ssh: connect to host ssh.railway.com port 22: ')
+    || line.startsWith('ssh: Could not resolve hostname ssh.railway.com: ')
+    || line === 'Connection timed out during banner exchange')) return 'network';
+  return 'ssh';
+}
+
 async function executeRailwayEvidence(instanceId: string, credentials: RailwaySshFiles, input: string,
   interpreter: 'runtime-node' | 'database-sh' = 'runtime-node'): Promise<unknown> {
   // No user ssh config, forwarding, prompts, host-key writes or implicit key
@@ -136,7 +152,14 @@ async function executeRailwayEvidence(instanceId: string, credentials: RailwaySs
   return new Promise((resolve, reject) => {
     let output = '';
     let failure: MigrationInspectionError['reason'] | undefined;
-    const child = childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+    const child = interpreter === 'database-sh'
+      ? childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'pipe'], shell: false })
+      : childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
+    // Keep draining the pipe, but discard incomplete or oversized diagnostics.
+    let diagnostic: string | undefined = '';
+    child.stderr?.setEncoding('utf8').on('data', (chunk: string) => {
+      if (diagnostic !== undefined) diagnostic = diagnostic.length + chunk.length <= 8192 ? diagnostic + chunk : undefined;
+    }).on('error', () => { diagnostic = undefined; });
     const abort = (reason: MigrationInspectionError['reason']) => {
       if (failure) return;
       failure = reason;
@@ -158,7 +181,7 @@ async function executeRailwayEvidence(instanceId: string, credentials: RailwaySs
       if (interpreter === 'database-sh') {
         if (failure) return reject(new MigrationInspectionError(failure));
         if (code === null) return reject(new MigrationInspectionError('interrupted'));
-        if (code !== 0) return reject(new MigrationInspectionError(code === 255 ? 'ssh' : 'command'));
+        if (code !== 0) return reject(new MigrationInspectionError(code === 255 ? sshFailure(instanceId, diagnostic, output) : 'command'));
       }
       try { resolve(!failure && code === 0 ? JSON.parse(output) : null); } catch { resolve(null); }
     });
