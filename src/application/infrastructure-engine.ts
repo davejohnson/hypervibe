@@ -1505,7 +1505,11 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     }
     secretVersions[key] = observed.value.latestVersion;
   }
-  const cloudKeylessContext = { hostingProvider: 'cloudrun' as const, gcpServiceAccountEmail: context.runtimeServiceAccountEmail };
+  const cloudKeylessContext = {
+    hostingProvider: 'cloudrun' as const, gcpServiceAccountEmail: context.runtimeServiceAccountEmail,
+    gcpChooseService: Object.keys(environmentSpec.services).length !== 1 || Boolean(environmentSpec.migrations?.command)
+      || boundWorkloads(context.environment).length > 1 || Object.keys(secretScope.identities).length > 0,
+  };
   if (missingKeys.length && !outsideContainersMissing) {
     return { blocked: [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)], missingOutsideKeys: missingKeys };
   }

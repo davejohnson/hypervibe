@@ -13,7 +13,7 @@ import {
   OPENAI_WIF_DEFAULT_AUDIENCE,
 } from '../workload-identity-federation.js';
 import { projectSpecSchema } from '../../spec/spec.schema.js';
-import { setupAiOidcInBrowser } from '../../../application/ai-oidc-setup.js';
+import { buildAiOidcSpecPatch, setupAiOidcInBrowser } from '../../../application/ai-oidc-setup.js';
 
 interface RecordedRequest {
   method: string;
@@ -81,6 +81,7 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
 
     return {
       deletedKeys,
+      rules,
       handler: (req: RecordedRequest, res: http.ServerResponse) => {
         const pathOnly = req.url.split('?')[0]!;
         if (req.method === 'GET' && pathOnly === '/v1/organization/projects') {
@@ -132,6 +133,27 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
       },
     };
   }
+
+  it('pins both Google claims in OpenAI and keeps the mapping exclusive to the chosen service', async () => {
+    const mock = createStatefulOpenAiMock();
+    const server = await startMockServer(mock.handler);
+    closers.push(server.close);
+    const worker = {
+      kind: 'cloudrun' as const, environment: 'production', service: 'worker',
+      gcpServiceAccountEmail: 'worker@sample-project.iam.gserviceaccount.com', subject: '123456789012345678901',
+    };
+    const result = await provisionOpenAiWorkloadIdentity({
+      adminApiKey: 'sk-admin-test-secret-123456', projectName: 'demo-app', target: worker, baseUrl: server.baseUrl,
+    });
+    const rule = server.requests.find(r => r.method === 'POST' && r.url.endsWith('/federation_rules'));
+    expect(rule?.body?.attribute_matchers).toEqual({ email: worker.gcpServiceAccountEmail, sub: worker.subject });
+    expect(buildAiOidcSpecPatch(result, worker).value).toMatchObject({ environments: ['production'], services: ['worker'] });
+    mock.rules.push({ id: 'old-rule', enabled: true, project_id: 'proj_default', service_account_id: 'old-account',
+      attribute_matchers: { email: worker.gcpServiceAccountEmail } });
+    await expect(provisionOpenAiWorkloadIdentity({
+      adminApiKey: 'sk-admin-test-secret-123456', projectName: 'demo-app', target: worker, baseUrl: server.baseUrl,
+    })).rejects.toThrow(/email-only/);
+  });
 
   it('provisions OpenAI GitHub Actions OIDC, immediately deletes the initial static API key, and is idempotent on re-run', async () => {
     const mock = createStatefulOpenAiMock();
@@ -299,15 +321,15 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
     });
     closers.push(server.close);
 
-    // Cloud Run target on non-default workspace
+    const worker = {
+      kind: 'cloudrun' as const, environment: 'production', service: 'worker',
+      gcpServiceAccountEmail: 'hv-runtime@demo-proj.iam.gserviceaccount.com',
+      subject: '123456789012345678901',
+    };
     const cloudRunRes = await provisionAnthropicWorkloadIdentity({
       adminOAuthToken: 'sk-ant-oat01-org-admin-token',
       projectName: 'demo-app',
-      target: {
-        kind: 'cloudrun',
-        environment: 'production',
-        gcpServiceAccountEmail: 'hv-runtime@demo-proj.iam.gserviceaccount.com',
-      },
+      target: worker,
       workspaceId: 'wrkspc_prod_2',
       baseUrl: server.baseUrl,
     });
@@ -330,29 +352,35 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
       issuer_id: 'fdis_1',
       match: {
         audience: ANTHROPIC_WIF_DEFAULT_AUDIENCE,
-        claims: { email: 'hv-runtime@demo-proj.iam.gserviceaccount.com' },
+        claims: { email: 'hv-runtime@demo-proj.iam.gserviceaccount.com', sub: '123456789012345678901' },
       },
       target: { type: 'service_account', service_account_id: 'svac_1' },
       workspace_id: 'wrkspc_prod_2',
       oauth_scope: 'workspace:developer',
     });
     expect((rulePost?.body?.match as { claims?: Record<string, string> })?.claims?.event_name).toBeUndefined();
+    expect(buildAiOidcSpecPatch(cloudRunRes, worker).value).toMatchObject({ environments: ['production'], services: ['worker'] });
 
     // Idempotent re-run creates no duplicate issuer, service account, or rule
     const postsBefore = server.requests.filter((r) => r.method === 'POST' && !r.url.endsWith('/workspaces')).length;
     const second = await provisionAnthropicWorkloadIdentity({
       adminOAuthToken: 'sk-ant-oat01-org-admin-token',
       projectName: 'demo-app',
-      target: {
-        kind: 'cloudrun',
-        environment: 'production',
-        gcpServiceAccountEmail: 'hv-runtime@demo-proj.iam.gserviceaccount.com',
-      },
+      target: worker,
       workspaceId: 'wrkspc_prod_2',
       baseUrl: server.baseUrl,
     });
     expect(second.created).toEqual({ issuer: false, serviceAccount: false, rule: false });
     expect(server.requests.filter((r) => r.method === 'POST' && !r.url.endsWith('/workspaces')).length).toBe(postsBefore);
+    const again = () => provisionAnthropicWorkloadIdentity({
+      adminOAuthToken: 'sk-ant-oat01-org-admin-token', projectName: 'demo-app', target: worker,
+      workspaceId: 'wrkspc_prod_2', baseUrl: server.baseUrl,
+    });
+    rules.unshift({ ...rules[0], id: 'other', workspace_id: 'wrkspc_default_1' },
+      { ...rules[0], id: 'wrong-scope', oauth_scope: 'org:admin' });
+    expect((await again()).federationRuleId).toBe('fdrl_1');
+    rules.push({ ...rules[2], id: 'old', match: { claims: { email: worker.gcpServiceAccountEmail } } });
+    await expect(again()).rejects.toThrow(/email-only/);
   });
 
   it('runs the local 127.0.0.1 paste page round-trip for OpenAI, returns a valid hv_spec patch, and never leaks the admin key', async () => {

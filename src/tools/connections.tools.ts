@@ -28,7 +28,7 @@ import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.j
 import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
 import { getPluginConnectHandler } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
-import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
+import { aiOidcGuidance, connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { parseSecretRef } from '../domain/ports/secretmanager.port.js';
@@ -232,6 +232,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       vertexAiAccess: z.enum(['user']).optional().describe('GCP prepare: enable Vertex AI and grant roles/aiplatform.user to the runtime identity.'),
       purpose: z.string().max(160).optional().describe('action="connect": short phrase after "so it can" shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements", select declared GCP project/region for bootstrap/prepare, or label connect page.'),
+      service: z.string().trim().min(1).optional().describe('For keyless OpenAI or Anthropic setup, select the Cloud Run service with its own identity.'),
       setupPreviewId: z.string().uuid().optional().describe('Approved AWS or Azure setup preview ID.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('12-digit AWS account ID for approved connect or remove-project.'),
       azureSubscriptionId: z.string().uuid().optional().describe('Azure subscription UUID for connect or remove-project confirmation.'),
@@ -300,6 +301,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         secretScopeAccess,
         purpose,
         environment,
+        service,
         awsAccountId,
         azureSubscriptionId,
         azureApproved,
@@ -313,6 +315,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         confirm: explicitConfirmation,
       } = input;
       let scope = requestedScope;
+      if (service !== undefined && (!environment || (action !== 'describe' && action !== 'connect')
+        || (provider !== 'openai' && provider !== 'anthropic'))) {
+        return commandError('VALIDATION', 'Choose an environment and service together for OpenAI or Anthropic setup.');
+      }
       if (recaptchaAccess) {
         const allowed = ['project', 'environment', 'action', 'provider', 'recaptchaAccess', 'gcpSetupPlanId', 'gcpProjectId', 'region'];
         if (!projectRef || !environment || action !== 'prepare' || provider !== 'cloudrun' ||
@@ -472,6 +478,19 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       }
 
       const requestedAction = action ?? 'add';
+      if ((provider === 'openai' || provider === 'anthropic') && (requestedAction === 'describe' || requestedAction === 'connect')) {
+        const allowed = ['provider', 'project', 'action', 'environment', 'service', 'scope', 'purpose', 'repositoryContext'];
+        if (suppliedOptionNames(input).some(key => !allowed.includes(key))) {
+          return invalidCall('Provide only the AI setup target. Enter any administrator credential privately on the setup page.');
+        }
+        if (requestedAction === 'describe') {
+          const { project: contextProject } = await resolveGuidanceContext();
+          return commandSuccess(aiOidcGuidance(provider, {
+            ...(contextProject ? { project: contextProject.name } : {}),
+            ...(environment ? { environment } : {}), ...(service ? { service } : {}), ...(scope ? { scope } : {}),
+          }), { next: ['hv_connections'] });
+        }
+      }
       const connecting = requestedAction === 'connect' ? cloudEngineForConnection(provider) : undefined;
       if (connecting?.connect) {
         const { project: connectProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
@@ -574,9 +593,10 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           next: ['hv_launch', 'hv_plan'] });
       }
       if (requestedAction === 'connect' && (provider === 'openai' || provider === 'anthropic')) {
-        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const { project: contextProject } = await resolveGuidanceContext();
         const outcome = await connectAiOidcForProject({
           provider,
+          ...(service ? { service } : {}),
           ...(contextProject ? { project: contextProject } : {}),
           ...(environment ? { environment } : {}),
           ...(scope ? { scope } : {}),
@@ -593,7 +613,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         }
         const label = provider === 'openai' ? 'OpenAI' : 'Anthropic';
         return commandSuccess(result, {
-          hint: result.url ? `Have the user finish keyless ${label} setup on the private page, then repeat action="connect" provider="${provider}".` : result.message,
+          hint: result.url ? `Have the user finish keyless ${label} setup on the private page, then repeat this exact call with the same target.` : result.message,
           next: ['hv_connections'],
         });
       }

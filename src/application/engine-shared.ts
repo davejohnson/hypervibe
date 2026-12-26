@@ -214,6 +214,7 @@ export async function openTofuEngine(options: { timeoutMs?: number } = {}): Prom
 export interface CloudKeylessGuidanceContext {
   hostingProvider: CloudRuntimeHostingProvider;
   gcpServiceAccountEmail?: string;
+  gcpChooseService?: boolean;
   awsRoleArn?: string;
   azureTenantId?: string;
   azureIssuer?: string;
@@ -236,6 +237,10 @@ export function missingOutsideKeysMessage(
       const provider = workloadIdentityProviderForKey(key);
       if (!provider || seenProviders.has(provider) || !supportsCloudRuntimeKeylessProvider(provider, cloudContext.hostingProvider)) continue;
       seenProviders.add(provider);
+      if (cloudContext.hostingProvider === 'cloudrun' && cloudContext.gcpChooseService && provider !== 'gemini') {
+        keylessHints.push(`For keyless ${WORKLOAD_IDENTITY_PROVIDERS[provider].serviceName} access, choose a service with a dedicated Google identity. Run hv_connections action="describe" provider="${provider}" environment=${JSON.stringify(environmentName)} service="<service-name>" for that service.`);
+        continue;
+      }
       keylessHints.push(buildCloudKeylessCredentialGuidance({
         provider,
         hostingProvider: cloudContext.hostingProvider,

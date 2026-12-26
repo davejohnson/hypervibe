@@ -41,6 +41,7 @@ export interface PastePageSpec {
   link?: { url: string; label: string; hintHtml: string; copy?: { label: string; value: string } };
   /** Shown in step 1 when there is no link. */
   sourceHintHtml?: string;
+  sourceCopy?: { label: string; value: string };
   /** Optional non-secret companion field shown above the secret input (for example a namespace or account ID). */
   extraInput?: { name: string; label: string; placeholder: string; missing: string; value?: string };
   input: { label: string; placeholder: string; button: string; missing: string };
@@ -152,6 +153,7 @@ export function pageShell(params: TaskPageParams): string {
 
 function renderPastePageView(spec: PastePageSpec, state: { nonce: string; scriptNonce?: string; error?: string; connected?: string }): RenderedLocalPage {
   const rows = renderContextList(spec.rows);
+  const copy = spec.link?.copy ?? spec.sourceCopy;
   const body = state.connected
     ? renderDoneCard({
       title: spec.done.title,
@@ -164,8 +166,8 @@ function renderPastePageView(spec: PastePageSpec, state: { nonce: string; script
 ${rows}
 <ol class="steps">
   <li><span class="num">1</span><div>${spec.link ? `<a class="button" href="${escapeHtml(spec.link.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(spec.link.label)} ↗</a>
-    <p class="muted">${spec.link.hintHtml}</p>${spec.link.copy ? `
-    <p class="copyrow"><span class="muted">${escapeHtml(spec.link.copy.label)}</span> <code class="copy">${escapeHtml(spec.link.copy.value)}</code> <button type="button" class="icon-button" data-copy="${escapeHtml(spec.link.copy.value)}" aria-label="Copy" title="Copy">${COPY_ICON}</button></p>` : ''}` : `<p>${spec.sourceHintHtml ?? 'Copy the value from the service that issued it.'}</p>`}</div></li>
+    <p class="muted">${spec.link.hintHtml}</p>` : `<p>${spec.sourceHintHtml ?? 'Copy the value from the service that issued it.'}</p>`}${copy ? `
+    <p class="copyrow"><span class="muted">${escapeHtml(copy.label)}</span> <code class="copy">${escapeHtml(copy.value)}</code> <button type="button" class="icon-button" data-copy="${escapeHtml(copy.value)}" aria-label="Copy" title="Copy">${COPY_ICON}</button></p>` : ''}</div></li>
   <li><span class="num">2</span><div><p>Paste it here:</p>
 <form method="post" action="/connect/${state.nonce}" autocomplete="off">
   <input type="hidden" name="nonce" value="${state.nonce}">

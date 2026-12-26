@@ -224,6 +224,9 @@ Do not assume they should be invited to the provider or granted wider access.
 For OpenAI and Anthropic OIDC:
 
 0. **One-click automatic setup (GitHub Actions and Google Cloud Run):**
+   - Start with `hv_connections action="describe"` for the provider and project. For Cloud Run, include the environment. When several services share the app, choose one with its own deployed Google service account and pass `service="<name>"` on both describe and connect. Keep the same project, environment, service and optional provider scope on follow-up calls.
+   - A named service needs the verified Google setup described under [API key and webhook services](#api-key-and-webhook-services). If the environment still grants each secret to a shared runtime account, review the removal of those grants separately before limiting a credential. Verify continued access to required secrets before removing anything.
+   - Confirm the Google email and numeric subject on the private page. The provider change does not deploy the app. Review the returned `services` list, any existing trust rules and static credentials before planning the switch. A previous email-only rule remains effective until the owner removes it.
    - Run `hv_connections provider="openai" action="connect" project="<name>"`
      (pass `environment="<env>"` for a bootstrapped Cloud Run environment) to
      open a one-time local `127.0.0.1` page that takes a temporary OpenAI

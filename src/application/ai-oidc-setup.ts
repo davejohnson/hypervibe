@@ -3,6 +3,10 @@ import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { engineGcpAdapter } from './infrastructure-engine.js';
+import { gcpRuntimeBinding } from './gcp-environment-runtime.js';
+import { gcpScopedServices, gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
+import { readVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
+import { verifiedGoogleAiAccount } from '../adapters/providers/gcp/gcp-ai-identity.js';
 import {
   provisionAnthropicWorkloadIdentity,
   provisionOpenAiWorkloadIdentity,
@@ -15,13 +19,36 @@ import {
   ANTHROPIC_WIF_SETUP_URL,
   GCP_OIDC_ISSUER,
   GITHUB_ACTIONS_OIDC_ISSUER,
+  WORKLOAD_IDENTITY_PROVIDERS,
 } from '../domain/services/workload-identity-federation.js';
 import { contextRows, type ConnectContext } from './local-connect-page.js';
 import { escapeHtml, servePastePage, type LocalPasteResult } from './local-paste-page.js';
 import { CREDENTIAL_PAGES, keySetupFor } from '../domain/services/connection-roles.js';
+import type { ConnectionSetupDetails } from '../domain/services/connection-guidance.js';
 import { requestingAgent } from './requesting-agent.js';
 
 export type AiOidcSetupProvider = 'openai' | 'anthropic';
+
+export function aiOidcGuidance(provider: AiOidcSetupProvider, context: {
+  project?: string; environment?: string; service?: string; scope?: string;
+}) {
+  const meta = WORKLOAD_IDENTITY_PROVIDERS[provider];
+  const input = { action: 'connect', provider, ...context };
+  const setupDocsUrl = context.environment
+    ? (provider === 'openai' ? 'https://developers.openai.com/api/docs/guides/workload-identity-federation/google-cloud'
+      : 'https://platform.claude.com/docs/en/manage-claude/wif-providers/gcp')
+    : meta.docsUrl;
+  return {
+    provider: { name: provider, displayName: meta.serviceName }, connectionAction: { command: 'hv_connections', input },
+    connectionSetup: {
+      provider, setupMethod: 'native', setupDocsUrl, setupUrls: [meta.setupUrl],
+      recommendedSetupUrl: meta.setupUrl,
+      requiredPermissions: [provider === 'openai' ? 'OpenAI Organization Admin' : 'Anthropic org:admin OAuth'],
+      credentialExample: 'hv_connections ' + Object.entries(input).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(' '),
+      ...(context.project ? { project: context.project } : {}), ...(context.scope ? { scope: context.scope } : {}),
+    } satisfies ConnectionSetupDetails,
+  };
+}
 
 export interface AiOidcSpecPatch {
   secretKey: 'OPENAI_API_KEY' | 'ANTHROPIC_API_KEY';
@@ -29,6 +56,7 @@ export interface AiOidcSpecPatch {
     ownership: 'federated';
     provider: 'openai' | 'anthropic';
     environments?: string[];
+    services?: string[];
     githubActions?: { repository: true } | { environments: string[] };
     federation:
       | { identityProviderId: string; serviceAccountId: string; audience: string }
@@ -60,7 +88,7 @@ export function buildAiOidcSpecPatch(
 ): AiOidcSpecPatch {
   const targetBinding = target.kind === 'github-actions'
     ? { githubActions: target.environment ? { environments: [target.environment] } : { repository: true as const } }
-    : { environments: [target.environment] };
+    : { environments: [target.environment], ...(target.service ? { services: [target.service] } : {}) };
 
   if (provisioned.provider === 'openai') {
     return {
@@ -105,10 +133,10 @@ function targetSummary(target: AiOidcTarget): { label: string; scope: string; is
     };
   }
   return {
-    label: `Google Cloud Run (${target.environment})`,
-    scope: `${target.environment}:${target.gcpServiceAccountEmail}`,
+    label: target.service ? `${target.service} in ${target.environment} (Google Cloud Run)` : `Google Cloud Run (${target.environment})`,
+    scope: JSON.stringify([target.environment, target.service, target.gcpServiceAccountEmail, target.subject]),
     issuer: GCP_OIDC_ISSUER,
-    trustRow: `email == ${target.gcpServiceAccountEmail}`,
+    trustRow: `${target.gcpServiceAccountEmail} (Google ID ${target.subject})`,
   };
 }
 
@@ -129,6 +157,7 @@ export async function setupAiOidcInBrowser(params: {
   provider: AiOidcSetupProvider;
   projectName: string;
   target: AiOidcTarget;
+  recheckTarget?: () => Promise<void>;
   /** Optional OpenAI project ID (proj_...) or Anthropic workspace ID (wrkspc_...). */
   vendorContainerId?: string;
   context?: Partial<ConnectContext>;
@@ -139,7 +168,7 @@ export async function setupAiOidcInBrowser(params: {
 }): Promise<AiOidcSetupResult> {
   pruneCompleted();
   const targetInfo = targetSummary(params.target);
-  const sessionKey = `ai-oidc:${params.provider}:${params.projectName}:${targetInfo.scope}:${params.vendorContainerId ?? ''}`;
+  const sessionKey = JSON.stringify(['ai-oidc', params.provider, params.projectName, targetInfo.scope, params.vendorContainerId]);
 
   const prior = completedProvisions.get(sessionKey);
   if (prior) {
@@ -157,6 +186,7 @@ export async function setupAiOidcInBrowser(params: {
   const context: ConnectContext = { ...params.context, agent: params.context?.agent ?? requestingAgent() };
   const accept = async (credential: string): Promise<{ ok: true; message: string } | { ok: false; error: string }> => {
     try {
+      await params.recheckTarget?.();
       const provisioned = params.provider === 'openai'
         ? await provisionOpenAiWorkloadIdentity({
             adminApiKey: credential,
@@ -194,6 +224,16 @@ export async function setupAiOidcInBrowser(params: {
   };
 
   const isOpenAi = params.provider === 'openai';
+  const google = params.target.kind === 'cloudrun';
+  const rows: Array<[string, string]> = [
+    ...contextRows(context),
+    ['Target', targetInfo.label],
+    ['OIDC issuer', targetInfo.issuer],
+    [google ? 'Google account' : 'Trusted claim', targetInfo.trustRow],
+  ];
+  if (params.vendorContainerId) rows.push([isOpenAi ? 'OpenAI project' : 'Anthropic workspace', params.vendorContainerId]);
+  const targetNote = params.vendorContainerId ? '' : ` To choose a specific ${isOpenAi ? 'OpenAI project' : 'Anthropic workspace'}, close this page and supply its ID first.`;
+  const stop = 'Close this page before submitting to cancel. To revoke access later, remove the provider trust rule.';
   const antCommand = 'ant auth login --profile admin --admin && ant auth print-credentials --profile admin --access-token';
   const result = await servePastePage({
     key: sessionKey,
@@ -207,21 +247,16 @@ export async function setupAiOidcInBrowser(params: {
           tabTitle: 'Set up keyless OpenAI OIDC',
           eyebrow: 'Keyless OpenAI (OIDC)',
           titleHtml: `Set up keyless OpenAI access for <span class="nowrap">${escapeHtml(params.projectName)}</span>`,
-          leadHtml: `${escapeHtml(context.agent)} will create your OpenAI OIDC provider, keyless service account, and trust rule automatically so no static OpenAI API key ever sits in GitHub or the cloud.`,
-          rows: [
-            ...contextRows(context),
-            ['Target', targetInfo.label],
-            ['OIDC issuer', targetInfo.issuer],
-            ['Trusted claim', targetInfo.trustRow],
-          ],
+          leadHtml: 'Give the target below access to OpenAI with short-lived tokens. This creates or reuses a service account and trust rule. Updating your app is a separate step.' + targetNote,
+          rows,
           link: {
             url: CREDENTIAL_PAGES.openaiAdmin.setupUrl,
             label: 'Create a temporary OpenAI Admin key',
-            hintHtml: 'Create an <strong>Organization Admin key</strong> (you can delete it right after this completes). Standard project API keys cannot manage Workload Identity.',
+            hintHtml: 'Use an Organization Admin key. Delete it in OpenAI after setup or if you cancel.',
           },
           input: {
             label: 'OpenAI Organization Admin key',
-            placeholder: 'Paste your OpenAI Admin key (sk-admin-...)',
+            placeholder: 'OpenAI Admin key',
             button: 'Set up keyless OIDC',
             missing: 'Paste the OpenAI Organization Admin key.',
           },
@@ -232,36 +267,27 @@ export async function setupAiOidcInBrowser(params: {
               { name: 'Project service account (zero static keys)', why: 'separate non-human identity; any auto-generated API key is deleted immediately' },
               { name: 'Federation rule', why: `restrict access strictly to ${targetInfo.trustRow}` },
             ],
-            note: 'Your Admin key is used once in memory and never saved to disk. You may revoke it in OpenAI as soon as setup finishes.',
+            note: 'Your Admin key is used once in memory and never saved to disk. ' + stop,
           },
           done: {
             title: 'Keyless OpenAI OIDC is ready',
             note: 'The Admin key was discarded from memory and only non-secret federation IDs were returned.',
           },
           agent: context.agent,
-          checkedAgainst: 'api.openai.com',
           storedWhere: 'Used once in memory and discarded — never saved to disk',
         }
       : {
           tabTitle: 'Set up keyless Anthropic OIDC',
           eyebrow: 'Keyless Anthropic (OIDC)',
           titleHtml: `Set up keyless Anthropic access for <span class="nowrap">${escapeHtml(params.projectName)}</span>`,
-          leadHtml: `${escapeHtml(context.agent)} will create your Anthropic OIDC issuer, developer service account, and federation rule automatically without Anthropic's default <code>event_name=push</code> restriction.`,
-          rows: [
-            ...contextRows(context),
-            ['Target', targetInfo.label],
-            ['OIDC issuer', targetInfo.issuer],
-            ['Trusted claim', targetInfo.trustRow],
-          ],
-          link: {
-            url: ANTHROPIC_WIF_SETUP_URL,
-            label: 'Or use Anthropic Console wizard',
-            hintHtml: 'Anthropic requires a short-lived <code>org:admin</code> OAuth token (not an Admin API key) for its federation API. Run the command below if you have the <code>ant</code> CLI and paste the printed token — or use the Console wizard button above.',
-            copy: { label: 'Mint token:', value: antCommand },
-          },
+          leadHtml: 'Give the target below access to Anthropic with short-lived tokens. This creates or reuses a developer service account and trust rule. Updating your app is a separate step.' + targetNote
+            + `<br>Prefer manual setup? <a href="${ANTHROPIC_WIF_SETUP_URL}" target="_blank" rel="noopener noreferrer">Use Anthropic Console</a> and close this page.`,
+          rows,
+          sourceHintHtml: 'Run this Anthropic CLI command to get a short-lived <code>org:admin</code> OAuth token. Paste it only on this page.',
+          sourceCopy: { label: 'Command', value: antCommand },
           input: {
             label: 'Anthropic org:admin OAuth token',
-            placeholder: 'Paste your short-lived Anthropic org:admin token',
+            placeholder: 'Anthropic OAuth token',
             button: 'Set up keyless OIDC',
             missing: 'Paste the short-lived Anthropic org:admin OAuth token.',
           },
@@ -272,14 +298,13 @@ export async function setupAiOidcInBrowser(params: {
               { name: 'Developer service account', why: 'separate non-human identity with zero static API keys' },
               { name: 'Federation rule', why: `restrict access to ${targetInfo.trustRow} with audience https://api.anthropic.com` },
             ],
-            note: 'Your short-lived OAuth token is used once in memory and never saved to disk.',
+            note: 'Your short-lived OAuth token is used once in memory and never saved to disk. ' + stop,
           },
           done: {
             title: 'Keyless Anthropic OIDC is ready',
             note: 'The short-lived OAuth token was discarded from memory and only non-secret federation IDs were returned.',
           },
           agent: context.agent,
-          checkedAgainst: 'api.anthropic.com',
           storedWhere: 'Used once in memory and discarded — never saved to disk',
         },
   });
@@ -311,6 +336,7 @@ export async function connectAiOidcForProject(params: {
   provider: AiOidcSetupProvider;
   project?: Project;
   environment?: string;
+  service?: string;
   scope?: string;
   purpose?: string;
   waitMs?: number;
@@ -324,8 +350,10 @@ export async function connectAiOidcForProject(params: {
     : false;
   const vendorContainerId = isContainerScope ? scopeVal : undefined;
   const repoScope = !isContainerScope ? scopeVal : undefined;
+  if (params.environment && repoScope) return { ok: false, error: 'For Cloud Run, use the OpenAI project ID or Anthropic workspace ID as scope, or omit it.' };
 
   let target: AiOidcTarget;
+  let recheckTarget: (() => Promise<void>) | undefined;
   let projectName = params.project?.name;
   let repository = repoScope || parseGitHubRepoFromRemote(params.project?.gitRemoteUrl) || undefined;
 
@@ -356,16 +384,43 @@ export async function connectAiOidcForProject(params: {
         error: `Automatic one-click OIDC setup currently supports GitHub Actions and Google Cloud Run environments. For ${envSpec.hosting.provider}, follow the issuer and claim instructions from hv_plan.`,
       };
     }
-    const existingEnv = new EnvironmentRepository().findByProjectAndName(params.project.id, params.environment);
-    const adapter = await engineGcpAdapter(params.project, envSpec.hosting, existingEnv);
-    const runtimeEmail = adapter?.engineConnection().runtimeServiceAccountEmail;
-    if (!runtimeEmail) {
-      return {
-        ok: false,
-        error: `Environment "${params.environment}" does not have a bootstrapped Google Cloud runtime service account yet. Run hv_launch or hv_connections provider="cloudrun" action="bootstrap" first so Hypervibe knows the exact runtime identity to trust.`,
-      };
-    }
-    target = { kind: 'cloudrun', gcpServiceAccountEmail: runtimeEmail, environment: params.environment };
+    const { project, environment, service } = params;
+    const resolveAccount = async () => {
+      const current = new SpecStore().preview(project);
+      const declared = current?.environments[environment];
+      if (!current || declared?.hosting.provider !== 'cloudrun') throw new Error('Select a Cloud Run environment.');
+      const names = Object.keys(declared.services);
+      if (!service && names.length !== 1) throw new Error('Choose one service for AI access. Pass its name as service.');
+      if (service && !gcpScopedServices(current, environment).includes(service)) {
+        throw new Error(`Give ${service} its own Google identity before connecting AI access. Limit a credential to that service and finish the reviewed service identity setup.`);
+      }
+      const deployed = new EnvironmentRepository().findByProjectAndName(project.id, environment);
+      if (!deployed) throw new Error('Deploy the selected service before setting up AI access.');
+      const adapter = await engineGcpAdapter(project, declared.hosting, deployed);
+      if (!adapter) throw new Error('Connect the selected Google Cloud project first.');
+      const connection = adapter.engineConnection();
+      const projectId = connection.projectId;
+      const runtime = gcpRuntimeBinding(deployed, projectId)?.email ?? connection.runtimeServiceAccountEmail;
+      let email = runtime;
+      if (service) {
+        email = gcpServiceIdentityEmail(projectId, environment, service);
+        const verified = readVerifiedSecretScope(project.id, projectId);
+        if (email === runtime || !verified?.identities.some(i => i.environment === environment && i.service === service && i.email === email)) {
+          throw new Error('Finish and verify the Google service identity setup before connecting AI access.');
+        }
+      }
+      if (!email) throw new Error('The Google runtime account is missing.');
+      return verifiedGoogleAiAccount({ projectId, region: declared.hosting.region, email, service: service ?? names[0],
+        exclusive: Boolean(service), bindings: deployed.platformBindings, token: await adapter.engineAccessToken() });
+    };
+    const account = await resolveAccount();
+    target = { kind: 'cloudrun', environment, ...account, ...(service ? { service } : {}) };
+    recheckTarget = async () => {
+      const latest = await resolveAccount();
+      if (latest.subject !== account.subject || latest.gcpServiceAccountEmail !== account.gcpServiceAccountEmail) {
+        throw new Error('The Google account changed. Start setup again to review the new identity.');
+      }
+    };
   } else {
     if (!repository) {
       const spec = params.project ? new SpecStore().preview(params.project) : undefined;
@@ -385,6 +440,7 @@ export async function connectAiOidcForProject(params: {
     provider: params.provider,
     projectName: projectName ?? 'app',
     target,
+    ...(recheckTarget ? { recheckTarget } : {}),
     ...(vendorContainerId ? { vendorContainerId } : {}),
     context: {
       ...(params.project?.name ? { project: params.project.name } : {}),
