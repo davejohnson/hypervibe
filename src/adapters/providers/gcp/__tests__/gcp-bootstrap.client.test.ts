@@ -75,6 +75,10 @@ describe('GcpBootstrapClient', () => {
     }), { sleep });
     const result = await reader.getWorkerAccess({ gcpProjectId: PROJECT_ID, deployServiceAccountEmail: ACCOUNT_EMAIL, runtimeServiceAccountEmail: runtime }, { deploymentId: '11', runtimeIds: ['22'] });
     expect(result.allPresent).toBe(scenario === 'recovers');
+    expect(result).toMatchObject({ runtimeBaseProjectGrants: [
+      { role: 'roles/cloudsql.client', status: scenario === 'recovers' ? 'absent' : 'unknown' },
+      { role: 'roles/secretmanager.secretAccessor', status: scenario === 'recovers' ? 'absent' : 'unknown' },
+    ] });
     if (scenario === 'recovers') expect(sleep.mock.calls).toEqual([[2000]]);
     else {
       expect(result).toMatchObject({ readIssues: [{ read: 'project_iam_policy', cause: scenario === 'denied' ? 'access_denied' : 'rate_limited' }] });
