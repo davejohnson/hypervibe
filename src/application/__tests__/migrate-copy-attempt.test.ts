@@ -1107,6 +1107,11 @@ describe('private source values of a Railway copy', () => {
 
     it.each([
       ['ssh', /SSH session failed.*registered with Railway/],
+      ['hostKey', /could not verify the Railway gateway.*independently/],
+      ['agent', /agent refused to sign.*Railway key/],
+      ['authentication', /could not authenticate.*registered with your Railway account.*unlocked in the SSH agent/],
+      ['target', /could not find the selected database replica.*review the source again/],
+      ['network', /could not establish a session.*gateway availability.*port 22/],
       ['command', /remote database check.*PostgreSQL socket/],
       ['reply', /reply was missing, invalid/],
       ['timeout', /timed out/],
