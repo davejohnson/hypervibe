@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { gql, type GraphQLClient } from 'graphql-request';
 import { z } from 'zod';
-import { migrationVersionSourceSchema, migrationSourceInventorySchema, type MigrationSourceInventory, type MigrationVersionSource } from '../../../domain/plan/migration-version.contract.js';
+import { MigrationInspectionError, migrationVersionSourceSchema, migrationSourceInventorySchema, type MigrationSourceInventory, type MigrationVersionSource } from '../../../domain/plan/migration-version.contract.js';
 import { isRailwayPostgresImage } from './railway-postgres-template.js';
 
 type Target = Pick<MigrationVersionSource, 'projectId' | 'environmentId' | 'serviceId'>;
@@ -34,11 +34,15 @@ export function createRailwayVersionInspection(clientFor: () => GraphQLClient | 
     return migrationVersionSourceSchema.parse({ projectId, environmentId, serviceId, serviceInstanceId: instance.id, deploymentId,
       replicaId: deployment.instances[0]!.id, volumeId: volume.volumeId, volumeInstanceId: volume.instanceId, imageDigest: deployment.meta.imageDigest });
   }
+  async function verify(reviewed: MigrationVersionSource) {
+    const current = await observe(reviewed).catch(() => { throw new MigrationInspectionError('unverified'); });
+    if (!isDeepStrictEqual(current, reviewed)) throw new MigrationInspectionError('changed');
+  }
   return { observe, async inspect(source: MigrationVersionSource) {
     const reviewed = migrationVersionSourceSchema.parse(source);
-    if (!isDeepStrictEqual(await observe(reviewed), reviewed)) return invalid();
+    await verify(reviewed);
     const inventory = migrationSourceInventorySchema.parse(await read(reviewed));
-    if (!isDeepStrictEqual(await observe(reviewed), reviewed)) return invalid();
+    await verify(reviewed);
     return inventory;
   } };
 }

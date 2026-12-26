@@ -14,6 +14,26 @@ export const migrationSourceInventorySchema = z.object({
   estimatedRows: z.string().regex(/^(?:0|[1-9][0-9]{0,29})$/),
 }).strict();
 export type MigrationSourceInventory = z.infer<typeof migrationSourceInventorySchema>;
+
+// Only these fixed descriptions may cross the inspection boundary. The remote
+// command and provider errors can contain database URLs or private data.
+const inspectionFailures = {
+  unverified: 'Railway could not confirm the reviewed deployment, volume and single running replica. Check the database service state.',
+  access: 'The trusted SSH files are unavailable for the selected Railway project. Check its saved connection.',
+  changed: 'The reviewed database, deployment or inspection changed. Review the current source again.',
+  ssh: 'The SSH session failed. Check the trusted host and the key registered with Railway. If the key has a passphrase, load it with ssh-add.',
+  command: 'The remote database check returned a failure. Check the selected replica, its private database URL and local PostgreSQL socket.',
+  reply: 'The database reply was missing, invalid or did not match this inspection.',
+  timeout: 'The SSH inspection timed out before the database could be verified.',
+  interrupted: 'The SSH inspection was interrupted before a complete reply arrived.',
+};
+
+export class MigrationInspectionError extends Error {
+  constructor(readonly reason: keyof typeof inspectionFailures) {
+    super(`The private source version could not be verified. ${inspectionFailures[reason]}`);
+  }
+}
+
 export type MigrationInspectionAccess = 'inspect' | 'reuse-receipt';
 export interface PrivateMigrationSourceInspection {
   hasTrustedAccess(projectId: string, purpose: MigrationInspectionAccess): Promise<boolean>;

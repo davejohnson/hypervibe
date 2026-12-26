@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { gql, type GraphQLClient } from 'graphql-request';
 import { z } from 'zod';
-import { migrationSourceInventorySchema, type MigrationSourceInventory, type MigrationVersionSource } from '../../../domain/plan/migration-version.contract.js';
+import { MigrationInspectionError, migrationSourceInventorySchema, type MigrationSourceInventory, type MigrationVersionSource } from '../../../domain/plan/migration-version.contract.js';
 import { versionProgram } from './railway-version-program.js';
 
 const POSTGRES_AUTHENTICATION_PROGRAM_SOURCE = String.raw`
@@ -133,26 +133,34 @@ async function executeRailwayEvidence(instanceId: string, credentials: RailwaySs
     '-o', 'LogLevel=ERROR', '-o', `UserKnownHostsFile=${quotedHosts}`, '-o', 'GlobalKnownHostsFile=/dev/null',
     '-i', credentials.sshIdentityFile, `${instanceId}@ssh.railway.com`,
     interpreter === 'runtime-node' ? runtimeCommand : '/bin/sh -s'];
-  return new Promise(resolve => {
-    let output = '', rejected = false;
+  return new Promise((resolve, reject) => {
+    let output = '';
+    let failure: MigrationInspectionError['reason'] | undefined;
     const child = childProcess.spawn('/usr/bin/ssh', args, { stdio: ['pipe', 'pipe', 'ignore'], shell: false });
-    const abort = () => {
-      if (rejected) return;
-      rejected = true;
+    const abort = (reason: MigrationInspectionError['reason']) => {
+      if (failure) return;
+      failure = reason;
       child.kill('SIGKILL');
     };
-    const timer = setTimeout(abort, 60_000);
-    child.on('error', () => { rejected = true; });
-    child.stdin.on('error', abort);
+    const timer = setTimeout(() => abort('timeout'), 60_000);
+    child.on('error', () => { failure ??= 'ssh'; });
+    child.stdin.on('error', () => abort('interrupted'));
     child.stdout.on('data', (data: Buffer) => {
-      if (rejected) return;
+      if (failure) return;
       output += data.toString('utf8');
-      if (Buffer.byteLength(output) > 65_536) abort();
+      if (Buffer.byteLength(output) > 65_536) abort('reply');
     });
     // Node emits close after exit or spawn error and after the stdio streams close.
     child.once('close', code => {
       clearTimeout(timer);
-      try { resolve(!rejected && code === 0 ? JSON.parse(output) : null); } catch { resolve(null); }
+      // OpenSSH reserves 255 for session errors. Other exit codes are the
+      // remote command's status, even if it wrote a plausible reply first.
+      if (interpreter === 'database-sh') {
+        if (failure) return reject(new MigrationInspectionError(failure));
+        if (code === null) return reject(new MigrationInspectionError('interrupted'));
+        if (code !== 0) return reject(new MigrationInspectionError(code === 255 ? 'ssh' : 'command'));
+      }
+      try { resolve(!failure && code === 0 ? JSON.parse(output) : null); } catch { resolve(null); }
     });
     child.stdin.end(input);
   });
@@ -160,11 +168,11 @@ async function executeRailwayEvidence(instanceId: string, credentials: RailwaySs
 
 export async function readRailwayServerVersion(source: MigrationVersionSource, credentials?: RailwayRuntimeCredentials | null): Promise<MigrationSourceInventory> {
   const trusted = await railwaySshCredentialsForProject(credentials, source.projectId);
-  if (!trusted) throw new Error('The exact running Railway database and its private version reply could not be verified.');
+  if (!trusted) throw new MigrationInspectionError('access');
   const nonce = randomBytes(16).toString('hex');
   const value = await executeRailwayEvidence(source.replicaId, trusted, versionProgram(source, nonce), 'database-sh');
   const receipt = z.object({ nonce: z.literal(nonce), inventory: migrationSourceInventorySchema }).strict().safeParse(value);
-  if (!receipt.success) throw new Error('The exact running Railway database and its private version reply could not be verified.');
+  if (!receipt.success) throw new MigrationInspectionError('reply');
   return receipt.data.inventory;
 }
 

@@ -27,6 +27,12 @@ describe('private Railway source version review', () => {
         const script = `let input=''; process.stdin.on('data',chunk=>input+=chunk); process.stdin.on('end',()=>{
           const nonce = /"nonce":"([a-f0-9]{32})"/.exec(input)[1];
           const inventory = {versionNumber:170003,tables:0,estimatedRows:'0'};
+          if (process.argv[1] === 'ssh' || process.argv[1] === 'database') {
+            console.error('synthetic-private-diagnostic');
+            console.log(JSON.stringify({nonce,inventory}));
+            process.exitCode = process.argv[1] === 'ssh' ? 255 : 1;
+            return;
+          }
           if(process.argv[1]==='raw') inventory.privateRow='synthetic-private-row';
           if(process.argv[1]==='invalid') inventory.versionNumber=0;
           console.log(JSON.stringify({nonce:process.argv[1]==='stale'?'old-request':nonce,inventory}));
@@ -44,6 +50,14 @@ describe('private Railway source version review', () => {
       const probe = () => readRailwayServerVersion(source, credentials);
       expect(await probe()).toEqual(inventory);
       for (outcome of ['stale', 'invalid', 'raw']) await expect(probe()).rejects.toThrow('could not be verified');
+      outcome = 'ssh';
+      await expect(probe()).rejects.toMatchObject({ reason: 'ssh', message: expect.not.stringContaining('synthetic-private') });
+      outcome = 'database';
+      await expect(probe()).rejects.toMatchObject({ reason: 'command', message: expect.not.stringContaining('synthetic-private') });
+      outcome = 'raw';
+      await expect(probe()).rejects.toMatchObject({ reason: 'reply', message: expect.not.stringContaining('synthetic-private') });
+      outcome = 'valid';
+      await expect(probe()).resolves.toEqual(inventory);
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
   it('requires the same running database replica and pinned image before counting a version reply', async () => {
@@ -66,6 +80,10 @@ describe('private Railway source version review', () => {
     await expect(reader.inspect(review)).resolves.toEqual(inventory);
     run.mockImplementationOnce(async () => { deployment.meta.imageDigest = 'sha256:' + 'b'.repeat(64); return inventory; });
     await expect(reader.inspect(review)).rejects.toThrow();
+    await expect(reader.inspect(review)).rejects.toMatchObject({ reason: 'changed' });
+    deployment.instances.length = 0;
+    await expect(reader.inspect(review)).rejects.toMatchObject({ reason: 'unverified' });
+    expect(run).toHaveBeenCalledTimes(2);
     expect(f.mutations).toEqual([]);
     expect(f.contractErrors).toEqual([]);
   });

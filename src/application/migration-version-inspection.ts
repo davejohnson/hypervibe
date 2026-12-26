@@ -3,7 +3,7 @@ import { providerRegistry } from '../domain/registry/provider.registry.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { ConvergeExecutor, type ActionResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
-import { migrationVersionActionId, migrationVersionActionSchema, migrationVersionReceiptSchema, migrationSourceInventorySchema,
+import { MigrationInspectionError, migrationVersionActionId, migrationVersionActionSchema, migrationVersionReceiptSchema, migrationSourceInventorySchema,
   type MigrationInspectionAccess, type MigrationVersionMetadata } from '../domain/plan/migration-version.contract.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { adapterFactory } from '../domain/services/adapter.factory.js';
@@ -87,13 +87,20 @@ export async function planMigrationSourceVersion(ctx: CommandContext, selection:
 export async function applyMigrationSourceVersion(ctx: CommandContext, selection: Selection, planId: string, action: PlanAction): Promise<ActionResult> {
   try {
     const reviewed = migrationVersionActionSchema.parse(action);
-    const { metadata, inspection } = await current(ctx, selection);
-    if (!isDeepStrictEqual(reviewed.metadata, metadata)) throw new Error();
+    const verify = async () => {
+      const state = await current(ctx, selection).catch((error: unknown) => {
+        throw new MigrationInspectionError(error instanceof MissingTrustedAccess ? 'access' : 'unverified');
+      });
+      if (!isDeepStrictEqual(reviewed.metadata, state.metadata)) throw new MigrationInspectionError('changed');
+      return state;
+    };
+    const { metadata, inspection } = await verify();
     const inventory = migrationSourceInventorySchema.parse(await inspection.inspect(metadata.source));
-    if (!isDeepStrictEqual((await current(ctx, selection)).metadata, metadata)) throw new Error();
+    await verify();
     return { success: true, message: `The selected running database reported PostgreSQL ${Math.floor(inventory.versionNumber / 10000)}.`,
       data: { sourceVersion: migrationVersionReceiptSchema.parse({ planId, actionId: reviewed.id, metadata, inventory }) } };
-  } catch {
+  } catch (error) {
+    if (error instanceof MigrationInspectionError) return { success: false, status: 'blocked', message: error.message };
     return { success: false, status: 'blocked', message: 'The private source version could not be verified for the reviewed database, image and running replica. Check the existing trusted SSH connection and local PostgreSQL socket: if the SSH key has a passphrase, load it first (ssh-add, or ssh-add --apple-load-keychain on a Mac). Then review the current deployment again.' };
   }
 }
