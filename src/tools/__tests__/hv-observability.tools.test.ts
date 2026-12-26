@@ -342,7 +342,7 @@ describe('hv_logs', () => {
     } finally { await client.close(); }
   });
   it('keeps the reviewed email provider roster explicit for delivery diagnostics', () => {
-    expect(providerRegistry.getByCategory('email').map((provider) => provider.metadata.name).sort()).toEqual(['sendgrid']);
+    expect(providerRegistry.getByCategory('email').map((provider) => provider.metadata.name).sort()).toEqual(['sendgrid', 'testmail']);
   });
 
   it('reads SendGrid delivery evidence in explicit account scope without exposing a recipient', async () => {

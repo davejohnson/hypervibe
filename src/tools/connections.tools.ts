@@ -25,7 +25,7 @@ import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/servi
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
-import { connectCloudflareInBrowser, connectProviderKeyInBrowser } from '../application/local-connect-page.js';
+import { connectCloudflareInBrowser, connectProviderKeyInBrowser, connectTestmailInBrowser } from '../application/local-connect-page.js';
 import { connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
@@ -482,6 +482,31 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if (step.status === 'connected') return commandSuccess(step.result, { ...(step.next ? { next: step.next } : {}) });
         return commandSuccess(step.result, { ...(step.hint ? { hint: step.hint } : {}),
           ...(step.ask ? { agentInstruction: { action: 'ask_user', message: step.ask } } : {}), next: ['hv_connections'] });
+      }
+      if (requestedAction === 'connect' && provider === 'testmail') {
+        const { project: contextProject } = await resolveGuidanceContext().catch(() => ({ project: undefined }));
+        const repository = contextProject?.gitRemoteUrl ? parseGitHubRepoFromRemote(contextProject.gitRemoteUrl) : undefined;
+        const result = await connectTestmailInBrowser({
+          ...(scope?.trim() ? { namespace: scope.trim() } : {}),
+          context: {
+            ...(contextProject?.name ? { project: contextProject.name } : {}),
+            ...(repository ? { repository } : {}),
+            ...(environment ? { environment } : {}),
+            ...(purpose ? { purpose } : {}),
+          },
+        });
+        if (result.status === 'failed') {
+          return commandError('VALIDATION', result.message, { next: ['hv_connections'] });
+        }
+        return result.status === 'connected'
+          ? commandSuccess(result, {
+            hint: `Use hv_logs source="test-inbox" tag="<tag>" waitSeconds=30 to read emails sent to ${result.scope || '<namespace>'}.<tag>@inbox.testmail.app.`,
+            next: ['hv_logs'],
+          })
+          : commandSuccess(result, {
+            hint: result.url ? 'Share the private page link. Call action="connect" again after the user finishes.' : result.message,
+            next: ['hv_connections'],
+          });
       }
       // One key pasted on Hypervibe's local page: a provider's management key, or the GitHub package key when it is named.
       const requestedKey = credentialsKey?.trim() || (typeof role === 'string' ? role : role?.length === 1 ? role[0] : undefined);
