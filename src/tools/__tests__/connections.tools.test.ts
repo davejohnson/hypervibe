@@ -90,6 +90,41 @@ async function makeClient() {
 }
 
 describe('hv_connections', () => {
+  it('never defaults a worker request to a multi-service Cloud Run account', async () => {
+    const project = new ProjectRepository().create({ name: 'invoices', gitRemoteUrl: 'https://github.com/example/invoices.git' });
+    new ProjectSpecRepository().insert(project.id, 1, { version: 1, project: project.name, environments: {
+      live: { hosting: { provider: 'cloudrun', gcpRuntimeSecretGrants: 'per-secret' },
+        services: { web: {}, worker: { workloadKind: 'worker' } } },
+    } });
+    const client = await makeClient();
+    try {
+      const request = { project: project.name, environment: 'live', provider: 'anthropic' };
+      const scoped = { ...request, service: 'worker', scope: 'wrkspc_prod_2' };
+      const guide = await client.call('hv_connections', { ...scoped, action: 'describe' });
+      expect(guide.data.connectionAction.input).toEqual({ ...scoped, action: 'connect' });
+      expect(guide.data.connectionSetup.credentialExample).toContain('service="worker"');
+      const blocked = await client.call('hv_connections', guide.data.connectionAction.input);
+      expect(blocked.error?.message).toContain('own Google identity');
+      const ambiguous = await client.call('hv_connections', { ...request, action: 'connect' });
+      expect(ambiguous.error?.message).toContain('Choose one service');
+    } finally { await client.close(); }
+  });
+
+  it.each(['openai', 'anthropic'])('describes keyless %s setup without creating a connection or opening a form', async provider => {
+    const client = await makeClient();
+    try {
+      const result = await client.call('hv_connections', { action: 'describe', provider });
+      expect(result).toMatchObject({ ok: true, data: { provider: { name: provider }, connectionSetup: {
+        credentialExample: expect.stringContaining('action="connect"'), setupDocsUrl: expect.stringMatching(/^https:\/\//),
+      } } });
+      expect(result.data.url).toBeUndefined();
+      const bad = await client.call('hv_connections', { action: 'describe', provider, credentialsRef: 'env:INVALID' });
+      expect(bad.ok).toBe(false);
+      const noEnvironment = await client.call('hv_connections', { action: 'describe', provider, service: 'worker' });
+      expect(noEnvironment.ok).toBe(false);
+    } finally { await client.close(); }
+  });
+
   it('previews enabling only reCAPTCHA in the exact Google project and verifies after approval', async () => {
     const project = new ProjectRepository().create({ name: 'sample-app', gitRemoteUrl: 'https://github.com/example/sample-app.git' });
     const projectId = 'sample-google-app';

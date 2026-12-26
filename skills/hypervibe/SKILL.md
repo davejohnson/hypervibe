@@ -141,6 +141,10 @@ redeploying). Ask the user only at its stop points:
 
 ## Connections, secrets, and domains (quick rules)
 
+- **Keyless OpenAI and Anthropic:** For Cloud Run, pass the environment and the
+  service that needs access on both describe and connect. Verify its dedicated
+  account first. See [keyless setup](references/onboarding-and-connections.md#keyless-openai-anthropic-and-gemini-vertex-ai-access).
+
 - **Connections:** Follow `connectionSetup.setupMethod`. Prefer `action="connect"`
   (browser sign-in or local key page) and `action="bootstrap"` (GCP). Before
   presenting any credential form, call `hv_connections action="describe"` with

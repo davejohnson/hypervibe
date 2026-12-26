@@ -624,6 +624,17 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
       expect('blocked' in clean).toBe(false);
     });
 
+    it('directs multi-service Google apps to verified service setup without suggesting shared trust', () => {
+      const hint = missingOutsideKeysMessage('prod', ['OPENAI_API_KEY', 'ANTHROPIC_API_KEY'], undefined, undefined, {
+        hostingProvider: 'cloudrun', gcpServiceAccountEmail: 'shared@my-proj.iam.gserviceaccount.com',
+        gcpChooseService: true,
+      });
+      expect(hint).not.toContain('shared@');
+      expect(hint).toContain('provider="openai"');
+      expect(hint).toContain('provider="anthropic"');
+      expect(hint).toContain('service=');
+    });
+
     it('offers keyless OIDC setup with cloud-specific issuer and claims before static keys on GCP, AWS, and Azure', () => {
       const gcpMsg = missingOutsideKeysMessage('prod', ['OPENAI_API_KEY'], undefined, undefined, {
         hostingProvider: 'cloudrun',

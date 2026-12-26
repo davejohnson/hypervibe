@@ -36,7 +36,7 @@ const MAX_LIST_PAGES = 10;
 
 export type AiOidcTarget =
   | { kind: 'github-actions'; repository: string; targetBranch?: string; environment?: string }
-  | { kind: 'cloudrun'; gcpServiceAccountEmail: string; environment: string };
+  | { kind: 'cloudrun'; gcpServiceAccountEmail: string; subject: string; environment: string; service?: string };
 
 export interface OpenAiOidcProvisionResult {
   provider: 'openai';
@@ -87,6 +87,17 @@ export function oidcResourceSlug(prefix: string, raw: string, maxLength = 60): s
   return combined.slice(0, maxLength).replace(/-+$/, '') || prefix;
 }
 
+// Keep the immutable ID ahead of user-chosen names so truncation cannot reuse an old account.
+function resourceTarget(project: string, target: AiOidcTarget, slug: string): string {
+  return target.kind === 'cloudrun' ? `${target.subject}-${project}-${slug}` : `${project}-${slug}`;
+}
+
+function checkPreviousGoogleRule(target: AiOidcTarget, claims?: Record<string, unknown> | null) {
+  if (target.kind === 'cloudrun' && claims?.email === target.gcpServiceAccountEmail && !claims.sub) {
+    throw new Error('An email-only Google rule still grants access. Review it with the provider and replace it with a rule matching both the email and numeric subject before continuing. Hypervibe has not revoked it.');
+  }
+}
+
 function targetSpec(provider: 'openai' | 'anthropic', target: AiOidcTarget): {
   issuer: string;
   audience: string;
@@ -114,8 +125,8 @@ function targetSpec(provider: 'openai' | 'anthropic', target: AiOidcTarget): {
     audience,
     providerLabel: 'Google Cloud (Hypervibe)',
     issuerSlug: 'google-cloud',
-    targetSlug: `${target.environment}-${target.gcpServiceAccountEmail.split('@')[0] ?? 'runtime'}`,
-    claims: { email: target.gcpServiceAccountEmail },
+    targetSlug: target.environment,
+    claims: { email: target.gcpServiceAccountEmail, sub: target.subject },
   };
 }
 
@@ -224,21 +235,21 @@ export async function provisionOpenAiWorkloadIdentity(params: {
     }
   };
 
-  async function listPaginated<T extends { id: string }>(pathBase: string, extraQuery = ''): Promise<T[]> {
+  async function listPaginated<T extends { id: string }>(pathBase: string): Promise<T[]> {
     const items: T[] = [];
     let after: string | undefined;
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-      const sep = extraQuery ? `&${extraQuery}` : '';
       const afterQuery = after ? `&after=${encodeURIComponent(after)}` : '';
       const res = await call<{ data?: T[]; has_more?: boolean; last_id?: string | null }>(
-        `${pathBase}?limit=100${sep}${afterQuery}`
+        `${pathBase}?limit=100${afterQuery}`
       );
-      const batch = Array.isArray(res.data) ? res.data : [];
-      items.push(...batch);
-      if (!res.has_more || !res.last_id || batch.length === 0) break;
+      if (!Array.isArray(res.data)) throw new Error('OpenAI returned an incomplete list.');
+      items.push(...res.data);
+      if (!res.has_more) return items;
+      if (!res.last_id || !res.data.length) break;
       after = res.last_id;
     }
-    return items;
+    throw new Error('Hypervibe could not check every OpenAI page. No further setup was attempted.');
   }
 
   // 1. Resolve target OpenAI project
@@ -291,8 +302,19 @@ export async function provisionOpenAiWorkloadIdentity(params: {
     createdProvider = true;
   }
 
+  const rules = await listPaginated<{
+    id: string;
+    project_id?: string;
+    service_account_id?: string;
+    attribute_matchers?: Record<string, unknown>;
+    enabled?: boolean;
+  }>(`/organization/workload_identity_providers/${encodeURIComponent(providerObj.id)}/federation_rules`);
+  for (const rule of rules) {
+    if (rule.enabled !== false && rule.project_id === project.id) checkPreviousGoogleRule(params.target, rule.attribute_matchers);
+  }
+
   // 3. Reuse or create the project service account (and immediately delete its auto-created static API key)
-  const saName = oidcResourceSlug('hypervibe', `${params.projectName}-${resolved.targetSlug}`);
+  const saName = oidcResourceSlug('hypervibe', resourceTarget(params.projectName, params.target, resolved.targetSlug));
   const serviceAccounts = await listPaginated<{ id: string; name?: string; role?: string }>(
     `/organization/projects/${encodeURIComponent(project.id)}/service_accounts`
   );
@@ -325,16 +347,6 @@ export async function provisionOpenAiWorkloadIdentity(params: {
   }
 
   // 4. Reuse or create the federation rule (service account mapping)
-  const rules = await listPaginated<{
-    id: string;
-    project_id?: string;
-    service_account_id?: string;
-    attribute_matchers?: Record<string, unknown>;
-    enabled?: boolean;
-  }>(
-    `/organization/workload_identity_providers/${encodeURIComponent(providerObj.id)}/federation_rules`,
-    `service_account_id=${encodeURIComponent(serviceAccount.id)}`
-  );
   let rule = rules.find(
     (r) => r.enabled !== false
       && r.project_id === project.id
@@ -349,7 +361,7 @@ export async function provisionOpenAiWorkloadIdentity(params: {
       {
         project_id: project.id,
         service_account_id: serviceAccount.id,
-        name: oidcResourceSlug('hv-rule', `${params.projectName}-${resolved.targetSlug}`),
+        name: oidcResourceSlug('hv-rule', resourceTarget(params.projectName, params.target, resolved.targetSlug)),
         description: 'Keyless OIDC mapping created by Hypervibe',
         attribute_matchers: resolved.claims,
         permissions: { type: 'service_account_default' },
@@ -432,12 +444,13 @@ export async function provisionAnthropicWorkloadIdentity(params: {
       const res = await call<{ data?: T[]; has_more?: boolean; last_id?: string | null }>(
         `${pathBase}?limit=100${sep}${afterQuery}`
       );
-      const batch = Array.isArray(res.data) ? res.data : [];
-      items.push(...batch);
-      if (!res.has_more || !res.last_id || batch.length === 0) break;
+      if (!Array.isArray(res.data)) throw new Error('Anthropic returned an incomplete list.');
+      items.push(...res.data);
+      if (!res.has_more) return items;
+      if (!res.last_id || !res.data.length) break;
       afterId = res.last_id;
     }
-    return items;
+    throw new Error('Hypervibe could not check every Anthropic page. No further setup was attempted.');
   }
 
   // 1. Read organization UUID
@@ -470,8 +483,25 @@ export async function provisionAnthropicWorkloadIdentity(params: {
     throw new Error(`This Anthropic organization has multiple workspaces (${choices}). Pass scope="<wrkspc_id>" to pick one.`);
   }
 
+  const rules = (await listPaginated<{
+    id: string;
+    issuer_id?: string;
+    workspace_id?: string;
+    oauth_scope?: string;
+    archived_at?: string | null;
+    target?: { type?: string; service_account_id?: string };
+    match?: { audience?: string | null; claims?: Record<string, unknown> | null; subject_prefix?: string | null; condition?: string | null };
+  }>('/organizations/federation_rules')).filter((r) => !r.archived_at);
+  const issuers = (await listPaginated<{ id: string; issuer_url?: string; archived_at?: string | null }>(
+    '/organizations/federation_issuers'
+  )).filter((i) => !i.archived_at);
+  const matchingIssuers = issuers.filter(i => typeof i.issuer_url === 'string' && normalizeIssuer(i.issuer_url) === normalizeIssuer(resolved.issuer));
+  for (const rule of rules) {
+    if (matchingIssuers.some(i => i.id === rule.issuer_id)) checkPreviousGoogleRule(params.target, rule.match?.claims);
+  }
+
   // 3. Reuse or create the developer service account
-  const saSlug = oidcResourceSlug('hypervibe', `${params.projectName}-${resolved.targetSlug}`);
+  const saSlug = oidcResourceSlug('hypervibe', resourceTarget(params.projectName, params.target, resolved.targetSlug));
   const serviceAccounts = (await listPaginated<{ id: string; name?: string; archived_at?: string | null }>(
     '/organizations/service_accounts'
   )).filter((sa) => !sa.archived_at);
@@ -499,12 +529,7 @@ export async function provisionAnthropicWorkloadIdentity(params: {
   }
 
   // 4. Reuse or create the OIDC federation issuer
-  const issuers = (await listPaginated<{ id: string; issuer_url?: string; archived_at?: string | null }>(
-    '/organizations/federation_issuers'
-  )).filter((i) => !i.archived_at);
-  let issuerObj = issuers.find(
-    (i) => typeof i.issuer_url === 'string' && normalizeIssuer(i.issuer_url) === normalizeIssuer(resolved.issuer)
-  );
+  let issuerObj = matchingIssuers[0];
   let createdIssuer = false;
   if (!issuerObj) {
     issuerObj = await call<{ id: string }>('/organizations/federation_issuers', 'POST', {
@@ -516,15 +541,10 @@ export async function provisionAnthropicWorkloadIdentity(params: {
   }
 
   // 5. Reuse or create the federation rule (explicitly omits event_name: push so manual verification works)
-  const rules = (await listPaginated<{
-    id: string;
-    issuer_id?: string;
-    archived_at?: string | null;
-    target?: { type?: string; service_account_id?: string };
-    match?: { audience?: string | null; claims?: Record<string, unknown> | null; subject_prefix?: string | null; condition?: string | null };
-  }>('/organizations/federation_rules')).filter((r) => !r.archived_at);
   let rule = rules.find(
     (r) => r.issuer_id === issuerObj.id
+      && r.workspace_id === workspace.id && r.oauth_scope === 'workspace:developer'
+      && r.target?.type === 'service_account'
       && r.target?.service_account_id === serviceAccount.id
       && (r.match?.audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE) === resolved.audience
       && !r.match?.subject_prefix
@@ -534,7 +554,7 @@ export async function provisionAnthropicWorkloadIdentity(params: {
   let createdRule = false;
   if (!rule) {
     rule = await call<{ id: string }>('/organizations/federation_rules', 'POST', {
-      name: oidcResourceSlug('hv-rule', `${params.projectName}-${resolved.targetSlug}`),
+      name: oidcResourceSlug('hv-rule', resourceTarget(params.projectName, params.target, resolved.targetSlug)),
       description: `Keyless OIDC rule created by Hypervibe for ${params.projectName}`,
       issuer_id: issuerObj.id,
       match: {
