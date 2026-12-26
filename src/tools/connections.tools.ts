@@ -238,7 +238,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       azureSubscriptionId: z.string().uuid().optional().describe('Azure subscription UUID for connect or remove-project confirmation.'),
       azureApproved: z.literal(true).optional().describe('provider="azure" action="connect": set true only after user approves preview.'),
       budgetAccess: z.literal(true).optional().describe('GCP prepare: grant billing warning and notification channel access.'),
-      workerAccess: z.enum(['check', 'lifecycle', 'queue']).optional().describe('GCP prepare: check worker state, or preview/apply SQL-waker ("lifecycle") or Cloud Tasks ("queue") worker setup.'),
+      workerAccess: z.enum(['check', 'lifecycle', 'queue']).optional().describe('GCP prepare: check worker state and direct project grants for the runtime account, or preview/apply SQL-waker ("lifecycle") or Cloud Tasks ("queue") worker setup.'),
       secretScopeAccess: z.enum(['lifecycle']).optional().describe('GCP prepare with environment: enforce per-service Secret Manager IAM identities (requires adminAuth or adminAccessTokenRef).'),
       adminAuth: z.literal('default').optional().describe('Use existing Google Application Default Credentials for bootstrap, worker check, or confirmed prepare.'),
       adminCredentialsJson: z.string().optional().describe('action="prepare": one-time admin SA JSON (not stored).'),
