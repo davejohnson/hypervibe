@@ -3,7 +3,7 @@ import type { Project } from '../domain/entities/project.entity.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
-import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
+import { getGcpProjectSetupContribution, runGcpProjectSetup, type GcpProjectSetupParams } from '../domain/services/gcp-project-setup.service.js';
 import {
   GCP_SECRET_SCOPE_CONTRIBUTION, gcpScopedSecrets, gcpScopedServices, gcpSecretScopeDescriptor, gcpSecretScopeProblems, gcpUnlockedSecrets,
   type GcpSecretScopeEnvironment,
@@ -172,9 +172,11 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   ] };
 }
 
+export type SetupConfirmation = Pick<GcpProjectSetupParams, 'confirm' | 'gcpSetupPlanId' | 'requireBrowserApproval'>;
+
 /** Previews or confirms the service identities and Secret Accessor conditions for one Google Cloud project. */
 export async function prepareGcpSecretScope(ctx: Repos, params: {
-  project: Project; spec: ProjectSpec; environmentName: string; gcpProjectId: string; adminToken: () => Promise<string>; confirm?: boolean;
+  project: Project; spec: ProjectSpec; environmentName: string; gcpProjectId: string; adminToken: () => Promise<string>; confirmation: SetupConfirmation;
   /** Test seams: Google's project number, the setup engine and the live reads after apply. */
   dependencies?: {
     projectNumber?: (token: string) => Promise<string | undefined>;
@@ -214,10 +216,10 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
     };
     const setup = await (params.dependencies?.setup ?? runGcpProjectSetup)({ projectId: project.id, projectName: project.name, gcpProjectId,
       auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: gcpProjectId }, redact: [token] },
-      contribution: { id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration }, confirm: params.confirm,
+      contribution: { id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration }, ...params.confirmation,
       allowReplaceAddresses: [...new Set([...secretScopeConditionAddresses(previous), ...secretScopeConditionAddresses(configuration)])].sort() });
     if (!setup.success) return { ...setup, summary };
-    if (!params.confirm) {
+    if (!params.confirmation.confirm) {
       return { ...setup, summary, requiresConfirmation: true,
         message: 'Review these exact Google Cloud identity and Secret Manager access changes, then confirm the saved preview.' };
     }

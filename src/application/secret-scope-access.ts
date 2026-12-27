@@ -3,7 +3,7 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import type { CommandContext } from './context.js';
-import { prepareGcpSecretScope } from './gcp-secret-scope.js';
+import { prepareGcpSecretScope, type SetupConfirmation } from './gcp-secret-scope.js';
 
 /**
  * Previews or confirms the cloud access that makes secrets limited to named
@@ -12,7 +12,7 @@ import { prepareGcpSecretScope } from './gcp-secret-scope.js';
  */
 export async function prepareSecretScopeAccess(ctx: Pick<CommandContext, 'repos'>, params: {
   project: Project; spec: ProjectSpec | undefined; environmentName: string; requestedGcpProjectId?: string;
-  adminAccessToken?: string; confirm?: boolean;
+  adminAccessToken?: string; confirmation: SetupConfirmation;
 }): Promise<Record<string, unknown> & { success: boolean }> {
   const environment = params.spec?.environments[params.environmentName];
   if (!params.spec || !environment || environment.hosting.provider !== 'cloudrun') {
@@ -22,6 +22,6 @@ export async function prepareSecretScopeAccess(ctx: Pick<CommandContext, 'repos'
   if (!gcpProjectId || (params.requestedGcpProjectId !== undefined && params.requestedGcpProjectId !== gcpProjectId)) {
     return { success: false, error: 'The selected environment has no prepared Google Cloud project matching this request. Complete base setup for it first.' };
   }
-  return prepareGcpSecretScope(ctx, { project: params.project, spec: params.spec, environmentName: params.environmentName, gcpProjectId, confirm: params.confirm,
+  return prepareGcpSecretScope(ctx, { project: params.project, spec: params.spec, environmentName: params.environmentName, gcpProjectId, confirmation: params.confirmation,
     adminToken: async () => params.adminAccessToken ?? getDefaultAdminAccessToken() });
 }

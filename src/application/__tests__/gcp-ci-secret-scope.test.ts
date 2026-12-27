@@ -9,7 +9,15 @@ import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
 import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
 import { setupAccess } from '../../adapters/storage/gcp-setup-report.js';
 import { reviewDetail } from '../../presentation/local-review.js';
-import { GCP_SECRET_SCOPE_CONTRIBUTION } from '../../domain/services/gcp-secret-scope.js';
+import { GCP_SECRET_SCOPE_CONTRIBUTION, gcpServiceIdentityEmail } from '../../domain/services/gcp-secret-scope.js';
+import { initializeDatabase, SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { SecretStore } from '../../adapters/secrets/secret-store.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { projectSpecSchema } from '../../domain/spec/spec.schema.js';
+import * as googleSignIn from '../../domain/services/cloud-prepare.execute.js';
+import { registerConnectionsTools } from '../../tools/connections.tools.js';
+import { createCommandContext } from '../context.js';
+import { CommandRegistry } from '../commands.js';
 import { buildSecretScopeConfiguration, readSecretScopeInput, type SecretScopeSetupInput } from '../../adapters/providers/gcp/tofu/secret-scope-setup.js';
 import { readVerifiedSecretScope, recordVerifiedSecretScope } from '../../adapters/providers/gcp/secret-scope-state.js';
 import { buildCiReleaseConfiguration, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
@@ -126,6 +134,64 @@ afterEach(() => {
 });
 
 describe('GCP CI release access with existing per-service secret scoping', () => {
+  it('applies only the exact browser-approved service identity setup through hv_connections', async () => {
+    initializeDatabase();
+    try {
+      const context = createCommandContext();
+      const project = context.repos.projects.create({ name: 'example', gitRemoteUrl: 'https://github.com/owner/example',
+        policies: { cloudPreparation: { cloudrun: {
+          provider: 'cloudrun', version: 'gcp-cloudrun-v2', preparedAt: '2026-01-01T00:00:00.000Z', gcpProjectId: GCP_PROJECT_ID,
+          deployServiceAccountEmail: DEPLOY_EMAIL, runtimeServiceAccountEmail: RUNTIME_EMAIL,
+          requiredApis: [], requiredRoles: [], runtimeRequiredRoles: ['roles/cloudsql.client'],
+        } } } });
+      context.repos.environments.create({ projectId: project.id, name: 'staging' });
+      new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name,
+        environments: { staging: { hosting: { provider: 'cloudrun', gcpRuntimeSecretGrants: 'per-secret' },
+          services: { web: {}, worker: { workloadKind: 'worker', gcpRuntimeIdentity: 'dedicated' } } } } }));
+      vi.spyOn(googleSignIn, 'getDefaultAdminAccessToken').mockResolvedValue('synthetic-token');
+      const commands = new CommandRegistry();
+      registerConnectionsTools(commands, context);
+      const input = { action: 'prepare', provider: 'cloudrun', project: project.name, environment: 'staging', secretScopeAccess: 'lifecycle' };
+      const preview = async () => {
+        const result = await commands.execute('hv_connections', input);
+        expect(result).toMatchObject({ ok: true, data: { planId: expect.stringMatching(/^setup-/) } });
+        const data = result.data;
+        if (!data || typeof data !== 'object' || !('planId' in data) || typeof data.planId !== 'string') throw new Error('Missing plan');
+        return data.planId;
+      };
+      const resume = (gcpSetupPlanId: string) => commands.execute('hv_connections', { ...input, adminAuth: 'default', gcpSetupPlanId });
+      const catalog = new LocalReviewCatalog(directory);
+      const approve = (id: string) => {
+        const approval = catalog.get(id)?.approval;
+        if (!approval) throw new Error('Expected a reviewable plan');
+        catalog.approve(id, approval.digest);
+      };
+      const first = await preview();
+      expect(await resume(first)).toMatchObject({ ok: false, error: { message: expect.stringContaining('still need approval') } });
+      approve(first);
+      const current = await preview();
+      approve(current);
+      expect(await resume(first)).toMatchObject({ ok: false, error: { message: expect.stringContaining('still need approval') } });
+      expect(appliedAddresses).toHaveLength(0);
+      const email = gcpServiceIdentityEmail(GCP_PROJECT_ID, 'staging', 'worker');
+      const projectFetch = fetch;
+      vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+        const pathname = new URL(url instanceof Request ? url.url : url).pathname;
+        if (pathname.endsWith(':getIamPolicy')) return Response.json({ etag: 'etag', bindings: [] });
+        if (pathname.endsWith('/serviceAccounts/' + encodeURIComponent(email))) return Response.json({ name: 'projects/' + GCP_PROJECT_ID + '/serviceAccounts/' + email,
+          projectId: GCP_PROJECT_ID, email, uniqueId: '1234567890' });
+        return projectFetch(url);
+      });
+      const applied = await resume(current);
+      expect(applied, applied.error?.message).toMatchObject({ ok: true, data: { planId: current } });
+      expect(appliedAddresses).toHaveLength(1);
+      expect(readVerifiedSecretScope(project.id, GCP_PROJECT_ID)?.accountIds).toEqual({ [email]: '1234567890' });
+    } finally {
+      SqliteAdapter.resetInstance();
+      SecretStore.resetInstance();
+    }
+  });
+
   it('shows the account and each permission before approval, with exact roles available in the saved review and export', async () => {
     const configuration = buildSecretScopeConfiguration({ ...baseSecretScope, perSecret: true,
       ciReleaseServiceAccountEmail: ciReleaseIdentity(GCP_PROJECT_ID), runtimeExcludedSecretIds: [],

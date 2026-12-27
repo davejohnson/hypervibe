@@ -819,6 +819,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         ? { project: { id: project.id, name: project.name } }
         : {};
 
+      // Browser approval authorizes a specific saved plan. Every setup path must carry that scope with confirmation.
+      const setupConfirmation = { confirm, ...(gcpSetupPlanId && { gcpSetupPlanId }),
+        ...(requireBrowserApproval && { requireBrowserApproval: true }) };
       if (requestedAction === 'bootstrap') {
         const targetProject = project!;
         const payload = await runGcpBootstrap({
@@ -831,9 +834,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           ...(gcpProjectDisplayName !== undefined && { gcpProjectDisplayName }),
           ...(gcpOrganizationId !== undefined && { gcpOrganizationId }),
           ...(recoverProjectState ? { recoverProjectState } : {}),
-          ...(gcpSetupPlanId ? { gcpSetupPlanId } : {}),
-          ...(requireBrowserApproval && { requireBrowserApproval: true }),
-          confirm,
+          ...setupConfirmation,
         });
         if (!payload.success) {
           if (payload.projectRecovery) {
@@ -925,7 +926,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           : adminAccessToken;
         if (secretScopeAccess) {
           const scoped = await prepareSecretScopeAccess(ctx, { project: targetProject, spec: new SpecStore().get(targetProject)?.spec, environmentName: environment!,
-            requestedGcpProjectId: gcpProjectId, adminAccessToken: resolvedAdminAccessToken, confirm });
+            requestedGcpProjectId: gcpProjectId, adminAccessToken: resolvedAdminAccessToken, confirmation: setupConfirmation });
           if (!scoped.success) return commandError('PROVIDER_ERROR', String(scoped.error ?? 'Service identity setup failed'), { details: scoped });
           return commandSuccess({ project: { id: targetProject.id, name: targetProject.name }, ...scoped }, { next: confirm ? ['hv_plan'] : ['hv_connections'] });
         }
@@ -941,8 +942,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           queueAccess,
           vertexAiAccess,
           workerAccess, budgetAccess,
-          ...(gcpSetupPlanId && { gcpSetupPlanId }),
-          ...(requireBrowserApproval && { requireBrowserApproval: true }),
+          ...setupConfirmation,
           adminAuth: (frontendAccess || recaptchaAccess) && confirm ? 'default' : adminAuth,
           adminCredentialsJson: resolvedAdminCredentialsJson,
           adminAccessToken: resolvedAdminAccessToken,
@@ -957,7 +957,6 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
                   : adminAccessToken
                     ? 'access-token-inline'
                     : undefined,
-          confirm,
         });
         if (!payload.success) {
           return commandError('PROVIDER_ERROR', String(payload.error ?? 'Cloud preparation failed'), { details: payload });
