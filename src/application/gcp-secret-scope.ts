@@ -4,10 +4,12 @@ import type { ProjectSpec } from '../domain/spec/spec.schema.js';
 import type { CommandContext } from './context.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup, type GcpProjectSetupParams } from '../domain/services/gcp-project-setup.service.js';
+import { engineSecretId } from '../domain/services/engine-secret-id.js';
 import {
-  GCP_SECRET_SCOPE_CONTRIBUTION, gcpScopedSecrets, gcpScopedServices, gcpSecretScopeDescriptor, gcpSecretScopeProblems, gcpUnlockedSecrets,
+  GCP_SECRET_SCOPE_CONTRIBUTION, gcpSecretScopeDescriptor, gcpUnlockedSecrets,
   type GcpSecretScopeEnvironment,
 } from '../domain/services/gcp-secret-scope.js';
+import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import {
   buildSecretScopeConfiguration, readSecretScopeInput, secretScopeConditionAddresses, SERVICE_IDENTITY_MIRRORED_ROLES,
   type SecretScopeSetupInput,
@@ -79,6 +81,32 @@ export interface GcpSecretScopeGate {
   warnings: string[];
 }
 
+function gcpSecretScopeBlockingProblems(
+  ctx: Repos,
+  project: Project,
+  spec: ProjectSpec,
+  environmentName: string
+): { access: ReturnType<typeof resolveEnvironmentWorkloadAccess>; problems: string[] } {
+  const binding = (ctx.repos.environments.findByProjectAndName(project.id, environmentName)?.platformBindings.engine ?? {}) as {
+    importedSecrets?: string[];
+    pendingImportedSecrets?: string[];
+  };
+  const access = resolveEnvironmentWorkloadAccess(spec, environmentName, {
+    importedSecrets: binding.importedSecrets,
+    pendingImportedSecrets: binding.pendingImportedSecrets,
+    secretContainerId: engineSecretId,
+  });
+  const problems = access.problems
+    .filter((problem) =>
+      problem.code === 'mixed_gcp_grant_modes'
+      || problem.code === 'on_demand_worker_isolation'
+      || problem.code === 'secret_id_collision'
+    )
+    .map((problem) => problem.message)
+    .sort();
+  return { access, problems };
+}
+
 /**
  * Decides whether an environment may be planned with limited secrets.
  *
@@ -98,19 +126,19 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   try {
     verified = readVerifiedSecretScope(project.id, context.gcpProjectId);
     const environments = gcpSecretScopeEnvironments(ctx, project, spec, context.gcpProjectId, environmentName);
-    anyLimited = environments.some((environment) =>
-      Object.keys(gcpScopedSecrets(spec, environment.name)).length > 0
-      || gcpScopedServices(spec, environment.name).length > 0
-    );
+    anyLimited = environments.some((environment) => {
+      const access = resolveEnvironmentWorkloadAccess(spec, environment.name);
+      return Object.keys(access.scopedStoredSecrets).length > 0 || access.dedicatedWorkloads.length > 0;
+    });
     if (!anyLimited && !verified && !getGcpProjectSetupContribution(project.id, context.gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION)) return inactive;
   } catch (error) {
     return { ...inactive, active: true, blocked: error instanceof Error ? error.message : String(error) };
   }
   const stop = (blocked: string): GcpSecretScopeGate => ({ active: true, blocked, identities: {}, warnings: [] });
-  const problems = gcpSecretScopeProblems(spec, environmentName);
+  const { access: envAccess, problems } = gcpSecretScopeBlockingProblems(ctx, project, spec, environmentName);
   if (problems.length) return stop(problems.join(' '));
-  const limited = gcpScopedSecrets(spec, environmentName);
-  const scopedServices = gcpScopedServices(spec, environmentName);
+  const limited = envAccess.scopedStoredSecrets;
+  const scopedServices = envAccess.dedicatedWorkloads;
   if (!spec.environments[environmentName]?.hosting.gcpRuntimeSecretGrants
     && (Object.keys(limited).length || scopedServices.length) && Object.keys(context.runtimeSecretGrantOrigins ?? {}).length) {
     const allScopedKeys = Object.entries(spec.secrets ?? {})
@@ -123,7 +151,7 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   const deployServiceAccountEmail = getCloudPreparation(project, 'cloudrun', environmentProjectId)?.deployServiceAccountEmail;
   if (!deployServiceAccountEmail) return stop('Google Cloud setup for this project has no recorded deployment identity. Run hv_connections provider="cloudrun" action="prepare" first.');
   if (!verified) {
-    if (scopedServices.some(name => spec.environments[environmentName]?.services[name]?.gcpRuntimeIdentity)) {
+    if (envAccess.isolationMode === 'gcp-per-secret' && scopedServices.some((name) => envAccess.workloads[name]?.identity.kind === 'dedicated' && envAccess.workloads[name].identity.reasons.includes('explicit'))) {
       return stop(`The dedicated service identities for ${environmentName} have no verified setup yet. ${next}`);
     }
     return stop(`Secrets limited to named services need their own service identities in Google Cloud project ${context.gcpProjectId}, and no verified setup exists yet. ${next}`);
@@ -158,7 +186,7 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
       return stop(`Hypervibe could not read the IAM policies for limited secrets in Google Cloud project ${context.gcpProjectId}. Retry the plan. If the deployment connection lacks read access, preview the missing permissions with ${secretScopePrepareCall(project, environmentName)}.`);
     }
   }
-  const scoped = new Set(gcpScopedServices(spec, environmentName));
+  const scoped = new Set(scopedServices);
   const identities = Object.fromEntries(verified.identities
     .filter((identity) => identity.environment === environmentName && scoped.has(identity.service))
     .map((identity) => [identity.service, identity.email] as const));
@@ -194,7 +222,7 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
   }
   const runtimeServiceAccountEmail = preparation.runtimeServiceAccountEmail;
   const environments = gcpSecretScopeEnvironments(ctx, project, spec, gcpProjectId, environmentName);
-  const problems = environments.flatMap((entry) => gcpSecretScopeProblems(spec, entry.name));
+  const problems = environments.flatMap((entry) => gcpSecretScopeBlockingProblems(ctx, project, spec, entry.name).problems);
   if (problems.length) return { success: false, error: problems.join(' ') };
   try {
     const token = await params.adminToken();

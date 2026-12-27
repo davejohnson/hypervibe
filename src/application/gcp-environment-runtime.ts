@@ -9,7 +9,7 @@ import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.exe
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import { recordedGcpProjectId } from '../domain/services/gcp-environment-target.js';
-import { gcpScopedSecrets } from '../domain/services/gcp-secret-scope.js';
+import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import { gcpEnvironmentProject } from '../domain/spec/gcp-environment-defaults.js';
 import { primaryEnvironment } from '../domain/spec/environment-purpose.js';
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
@@ -21,10 +21,15 @@ const useRuntimeRole = 'roles/iam.serviceAccountUser';
 const queueRoleId = 'hypervibeQueueRuntimeAccess';
 
 export function gcpRuntimeSecretScopeBlocker(spec: ProjectSpec, name: string): string | undefined {
-  if (Object.values(spec.environments[name]?.services ?? {}).some(service => service.gcpRuntimeIdentity)) {
+  const access = resolveEnvironmentWorkloadAccess(spec, name);
+  if (access.dedicatedWorkloads.some((service) => {
+    const identity = access.workloads[service]?.identity;
+    return identity?.kind === 'dedicated'
+      && (identity.reasons.includes('explicit') || identity.reasons.includes('federated-credential'));
+  })) {
     return 'Dedicated service identities require a dedicated Google project in the environment’s hosting settings.';
   }
-  if (Object.keys(gcpScopedSecrets(spec, name)).length) {
+  if (Object.keys(access.scopedStoredSecrets).length) {
     return 'This environment limits secrets to individual services. Give it a dedicated Google project in its hosting settings.';
   }
 }

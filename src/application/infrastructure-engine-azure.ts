@@ -22,7 +22,8 @@ import { azureProjectEnvironments, commonEngineProblems } from '../domain/servic
 import { azureWorkloadSize, reviewRegions } from '../domain/services/scaling-availability.service.js';
 import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
-import { secretServiceScopeProblems, secretServicesFor } from '../domain/services/secret-service-scope.js';
+import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
+import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
 import { forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
@@ -155,19 +156,19 @@ export { azureProjectEnvironments };
  * service runs as its own identity and no other workload's identity can read the secret.
  */
 export function azureSecretServices(spec: ProjectSpec, environmentName: string): Record<string, string[]> {
-  const declared = (spec.secrets ?? {}) as Record<string, { ownership?: string; environments: string[]; services?: string[] } | undefined>;
-  return Object.fromEntries(Object.keys(declared).filter((key) => declared[key]?.ownership !== 'federated' && declared[key]?.services && declared[key]!.environments.includes(environmentName)).sort()
-    .map((key) => [key, secretServicesFor(spec, environmentName, key)]));
+  const access = resolveEnvironmentWorkloadAccess(spec, environmentName);
+  return Object.fromEntries(
+    Object.keys(access.scopedStoredSecrets).map((key) => [key, [...(access.secretReaders[key] ?? [])]] as const)
+  );
 }
 
 /** Services that need their own Azure managed identity for service-scoped federated OIDC credentials. */
 export function azureFederatedIsolatedServices(spec: ProjectSpec, environmentName: string): string[] {
-  const declared = (spec.secrets ?? {}) as Record<string, { ownership?: string; environments: string[]; services?: string[] } | undefined>;
-  return [...new Set(
-    Object.keys(declared)
-      .filter((key) => declared[key]?.ownership === 'federated' && declared[key]?.services && declared[key]!.environments.includes(environmentName))
-      .flatMap((key) => secretServicesFor(spec, environmentName, key))
-  )].sort();
+  const access = resolveEnvironmentWorkloadAccess(spec, environmentName);
+  return access.dedicatedWorkloads.filter((service) => {
+    const identity = access.workloads[service]?.identity;
+    return identity?.kind === 'dedicated' && identity.reasons.includes('federated-credential');
+  });
 }
 
 /** Limited secrets Azure cannot isolate: they are refused, never accepted with a weaker guarantee. */
@@ -789,10 +790,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const existing = ctx.repos.environments.findByProjectAndName(project.id, environmentName);
   const legacy = Boolean(existing && azureLegacyNames(existing));
   const prefix = azurePrefix(project.name, environmentName, legacy);
-  const namedIdentities = new Set([
-    ...Object.values(azureSecretServices(spec, environmentName)).flat(),
-    ...azureFederatedIsolatedServices(spec, environmentName),
-  ]);
+  const namedIdentities = new Set(resolveEnvironmentWorkloadAccess(spec, environmentName).dedicatedWorkloads);
   problems.push(...workloadNameProblems(environmentSpec.services, (name, service) => {
     const resource = service.workloadKind === 'cron' ? 'Azure Container Apps job' : 'Azure Container App';
     const key = azureKey(name);

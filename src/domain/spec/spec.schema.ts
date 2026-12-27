@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
-import { BUILD_TOKEN_KEYS, isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
+import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import {
   GEMINI_VERTEX_DEFAULT_LOCATION,
   looksLikeStaticAiApiKey,
@@ -18,7 +18,11 @@ import {
   type CloudRuntimeHostingProvider,
 } from '../services/workload-identity-federation.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
-import { gcpReleaseServiceName } from '../services/gcp-runtime-env.js';
+import {
+  gcpAppSecretSelectionSchemaProblems,
+  gcpDedicatedIdentitySchemaProblems,
+  gcpFederatedServiceScopeProblems,
+} from '../services/workload-access.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
 import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
@@ -2328,12 +2332,10 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
   if (environment.cache?.version !== undefined && environment.cache.provider !== 'memorystore') {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
   }
+  for (const problem of gcpDedicatedIdentitySchemaProblems(environment)) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...(problem.path ?? [])], message: problem.message });
+  }
   for (const [serviceName, service] of Object.entries(environment.services)) {
-    if (service.gcpRuntimeIdentity && (environment.hosting.provider !== 'cloudrun' || !environment.hosting.gcpRuntimeSecretGrants
-      || service.onDemand || service.mode === 'on-demand' || gcpReleaseServiceName(environment) === serviceName)) {
-      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'gcpRuntimeIdentity'],
-        message: 'A dedicated Google identity requires per-secret grants and a Cloud Run workload that neither runs on demand nor shares its identity with the release job.' });
-    }
     if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)
       && (service.minInstances !== undefined || service.maxInstances !== undefined || service.concurrency !== undefined)) {
       ctx.addIssue({
@@ -2714,20 +2716,8 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     ? spec.devops.code.provider === 'github' && spec.devops.ci?.provider === 'github-actions'
     : Boolean(spec.github?.repository || /github\.com[:/]/.test(spec.gitRemoteUrl ?? ''));
   for (const [environmentName, environment] of Object.entries(spec.environments)) {
-    for (const [name, service] of Object.entries(environment.services)) {
-      if (service.gcpRuntimeAppSecrets === undefined) continue;
-      const path = ['environments', environmentName, 'services', name, 'gcpRuntimeAppSecrets'];
-      if (!service.gcpRuntimeIdentity) {
-        ctx.addIssue({ code: 'custom', path, message: 'Selecting app secrets requires a dedicated Google service account.' });
-      }
-      for (const [index, key] of service.gcpRuntimeAppSecrets.entries()) {
-        const secret = Object.hasOwn(spec.secrets, key) ? spec.secrets[key] : undefined;
-        if (!secret || secret.ownership === 'federated' || !secret.environments.includes(environmentName)
-          || BUILD_TOKEN_KEYS.some(token => token === key)) {
-          ctx.addIssue({ code: 'custom', path: [...path, index],
-            message: `Select a stored runtime secret declared for ${environmentName}. Build tokens and federated credentials are separate.` });
-        }
-      }
+    for (const problem of gcpAppSecretSelectionSchemaProblems(spec, environmentName)) {
+      ctx.addIssue({ code: 'custom', path: [...(problem.path ?? [])], message: problem.message });
     }
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
@@ -3166,24 +3156,12 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
               });
             }
           }
-          if (environment.hosting.provider === 'cloudrun') {
-            if (environment.hosting.gcpRuntimeSecretGrants && secret.services.some(name => !environment.services[name]?.gcpRuntimeIdentity)) {
-              ctx.addIssue({
-                code: z.ZodIssueCode.custom,
-                path: ['secrets', key, 'services'],
-                message: `Federated credential "${key}" cannot be combined with gcpRuntimeSecretGrants in "${environmentName}" until each named service declares gcpRuntimeIdentity="dedicated".`,
-              });
-            }
-            for (const serviceName of secret.services) {
-              const service = environment.services[serviceName];
-              if (service?.workloadKind === 'worker' && service.onDemand) {
-                ctx.addIssue({
-                  code: z.ZodIssueCode.custom,
-                  path: ['secrets', key, 'services'],
-                  message: `federated credential "${key}" names "${serviceName}", an on-demand worker in "${environmentName}". Its waker must act as the worker's identity, which Hypervibe cannot isolate yet. Name another service or remove onDemand`,
-                });
-              }
-            }
+          for (const problem of gcpFederatedServiceScopeProblems(environment, environmentName, key, secret.services)) {
+            ctx.addIssue({
+              code: z.ZodIssueCode.custom,
+              path: [...(problem.path ?? [])],
+              message: problem.message,
+            });
           }
         }
         const injectedVars = reservedFederatedRuntimeEnvKeys(secret, hostingProvider);

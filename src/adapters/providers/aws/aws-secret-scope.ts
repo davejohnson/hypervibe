@@ -1,5 +1,5 @@
 import type { ProjectSpec } from '../../../domain/spec/spec.schema.js';
-import { federatedAwsOutboundAudiences } from '../../../domain/services/workload-identity-federation.js';
+import { resolveEnvironmentWorkloadAccess } from '../../../domain/services/workload-access.js';
 import { awsRuntimeRoleArn, awsServiceRoleArn } from './tofu/aws-engine.identity.js';
 
 /**
@@ -7,12 +7,9 @@ import { awsRuntimeRoleArn, awsServiceRoleArn } from './tofu/aws-engine.identity
  * (secret key to service names). Undefined when none does: the environment then keeps its
  * single runtime role and its generated configuration does not change.
  */
-export function awsSecretScopes(spec: Pick<ProjectSpec, 'secrets'>, environmentName: string): Record<string, string[]> | undefined {
-  const secrets = (spec.secrets ?? {}) as Record<string, { ownership?: string; environments: string[]; services?: string[] } | undefined>;
-  const scoped = Object.entries(secrets)
-    .filter(([, secret]) => secret?.ownership !== 'federated' && secret?.services && secret.environments.includes(environmentName))
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([key, secret]) => [key, [...secret!.services!].sort()] as const);
+export function awsSecretScopes(spec: Pick<ProjectSpec, 'environments' | 'secrets'>, environmentName: string): Record<string, string[]> | undefined {
+  const scoped: Array<[string, string[]]> = Object.entries(resolveEnvironmentWorkloadAccess(spec, environmentName).scopedStoredSecrets)
+    .map(([key, services]) => [key, [...services]]);
   return scoped.length ? Object.fromEntries(scoped) : undefined;
 }
 
@@ -22,10 +19,8 @@ export function awsSecretScopes(spec: Pick<ProjectSpec, 'secrets'>, environmentN
  * otherwise the environment's shared runtime role. `family` is the workload's ECS task family.
  */
 export function awsWorkloadRoleArn(spec: Pick<ProjectSpec, 'environments' | 'secrets'>, environmentName: string, target: { accountId: string; prefix: string }, service: string, family: string): string {
-  const namedBySecret = Object.values(awsSecretScopes(spec, environmentName) ?? {}).some((services) => services.includes(service));
-  const namedByFederated = Boolean(
-    spec.environments?.[environmentName]
-    && federatedAwsOutboundAudiences(spec, environmentName)?.byService[service]?.length
-  );
-  return (namedBySecret || namedByFederated) ? awsServiceRoleArn(target.accountId, family) : awsRuntimeRoleArn(target);
+  const access = resolveEnvironmentWorkloadAccess(spec, environmentName);
+  return access.workloads[service]?.identity.kind === 'dedicated'
+    ? awsServiceRoleArn(target.accountId, family)
+    : awsRuntimeRoleArn(target);
 }

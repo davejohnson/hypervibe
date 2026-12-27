@@ -1,7 +1,7 @@
 import { storedAccess } from '../domain/plan/access-review.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import type { ProjectSpec } from '../domain/spec/spec.schema.js';
-import { secretServicesFor } from '../domain/services/secret-service-scope.js';
+import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import type { CommandContext } from './context.js';
@@ -10,8 +10,10 @@ import type { Environment } from '../domain/entities/environment.entity.js';
 function declaredAccess(spec: ProjectSpec, name: string) {
   const env = spec.environments[name];
   if (!env) return undefined;
-  const secrets = Object.fromEntries(Object.entries(spec.secrets ?? {}).filter(([, item]) => item.environments.includes(name))
-    .map(([key]) => [key, secretServicesFor(spec, name, key)]));
+  const access = resolveEnvironmentWorkloadAccess(spec, name);
+  const secrets = Object.fromEntries(
+    Object.entries(access.secretReaders).map(([key, readers]) => [key, [...readers]] as const)
+  );
   return { endpoints: Object.entries(env.services).filter(([, service]) => service.workloadKind === 'web')
       .map(([service, config]) => ({ service, audience: config.public === false ? 'private' : 'public', applicationSignIn: 'unverified' })),
     storage: Object.entries(env.storage ?? {}).map(([bucket, config]) => ({ bucket, configuredConsumers: config.injectInto,

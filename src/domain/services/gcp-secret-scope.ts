@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { ProjectSpec } from '../spec/spec.schema.js';
 import { engineSecretId } from './engine-secret-id.js';
+import { resolveEnvironmentWorkloadAccess } from './workload-access.js';
 
 /**
  * Google Cloud access boundary for secrets limited to named services.
@@ -21,22 +22,15 @@ type ScopeSpec = Pick<ProjectSpec, 'environments' | 'secrets'>;
 
 /** Declared secrets that name services in this environment: key -> sorted service names. */
 export function gcpScopedSecrets(spec: ScopeSpec, environmentName: string): Record<string, string[]> {
-  return Object.fromEntries(Object.entries(spec.secrets ?? {})
-    .filter(([, secret]) => secret.ownership !== 'federated' && secret.services && secret.environments.includes(environmentName))
-    .map(([key, secret]) => [key, [...secret.services!].sort()] as const)
-    .sort(([a], [b]) => a.localeCompare(b)));
+  return Object.fromEntries(
+    Object.entries(resolveEnvironmentWorkloadAccess(spec, environmentName).scopedStoredSecrets)
+      .map(([key, services]) => [key, [...services]] as const)
+  );
 }
 
 /** A service can own its account before an external provider binds a credential to it. */
 export function gcpScopedServices(spec: ScopeSpec, environmentName: string): string[] {
-  const declared = spec.environments[environmentName]?.services ?? {};
-  const named = new Set([
-    ...Object.values(gcpScopedSecrets(spec, environmentName)).flat(),
-    ...Object.values(spec.secrets ?? {})
-      .filter((secret) => secret.ownership === 'federated' && secret.services && secret.environments.includes(environmentName))
-      .flatMap((secret) => secret.services ?? []),
-  ]);
-  return Object.keys(declared).filter(service => declared[service]?.gcpRuntimeIdentity || named.has(service)).sort();
+  return [...resolveEnvironmentWorkloadAccess(spec, environmentName).dedicatedWorkloads];
 }
 
 /** Service account id (6-30 characters) for one service of one environment. */
@@ -52,28 +46,10 @@ export function gcpServiceIdentityEmail(gcpProjectId: string, environmentName: s
 
 /** Limited-secret shapes the Google Cloud boundary cannot cover. Any entry must block planning. */
 export function gcpSecretScopeProblems(spec: ScopeSpec, environmentName: string): string[] {
-  const environment = spec.environments[environmentName];
-  if (!environment || environment.hosting.provider !== 'cloudrun') return [];
-  const scoped = gcpScopedSecrets(spec, environmentName);
-  const scopedServices = gcpScopedServices(spec, environmentName);
-  if (!Object.keys(scoped).length && !scopedServices.length) return [];
-  const problems: string[] = [];
-  const allScopedEntries = Object.entries(spec.secrets ?? {})
-    .filter(([, secret]) => secret.services && secret.environments.includes(environmentName))
-    .map(([key, secret]) => [key, secret.services!] as const)
-    .sort(([a], [b]) => a.localeCompare(b));
-  if (environment.hosting.gcpRuntimeSecretGrants && (Object.keys(scoped).length || scopedServices.some(service => !environment.services[service]?.gcpRuntimeIdentity))) {
-    const keys = allScopedEntries.map(([key]) => key);
-    problems.push(`${environmentName} sets gcpRuntimeSecretGrants, which grants each secret to the shared runtime identity. It cannot be combined with secrets limited to named services (${keys.join(', ')}). Remove one of the two.`);
-  }
-  for (const service of scopedServices) {
-    const declared = environment.services[service] as { workloadKind?: string; onDemand?: unknown } | undefined;
-    if (declared?.workloadKind === 'worker' && declared.onDemand) {
-      const keys = allScopedEntries.filter(([, services]) => services.includes(service)).map(([key]) => key);
-      problems.push(`${keys.join(', ')} ${keys.length === 1 ? 'is' : 'are'} limited to ${service}, an on-demand worker. Its waker must act as the worker's identity, which Hypervibe cannot isolate yet. Remove ${service} from "services" or remove its onDemand setting.`);
-    }
-  }
-  return problems.sort();
+  return resolveEnvironmentWorkloadAccess(spec, environmentName).problems
+    .filter((problem) => problem.code === 'mixed_gcp_grant_modes' || problem.code === 'on_demand_worker_isolation')
+    .map((problem) => problem.message)
+    .sort();
 }
 
 /** What one workload was last known to run as and to reference, read from a refreshed plan or a completed apply. */
@@ -132,14 +108,18 @@ export function gcpSecretScopeDescriptor(params: {
   const modes = new Set<boolean>();
   if (params.previous) modes.add(Boolean(params.previous.perSecret));
   for (const entry of params.retained ?? []) pairs.set(`${entry.environment}/${entry.service}`, { environment: entry.environment, service: entry.service });
-  for (const environment of params.environments) {
-    for (const service of gcpScopedServices(spec, environment.name)) {
-      modes.add(Boolean(spec.environments[environment.name]?.services[service]?.gcpRuntimeIdentity));
+  const resolvedEnvironments = params.environments.map((environment) => ({
+    environment,
+    access: resolveEnvironmentWorkloadAccess(spec, environment.name),
+  }));
+  for (const { environment, access } of resolvedEnvironments) {
+    for (const service of access.dedicatedWorkloads) {
+      modes.add(access.isolationMode === 'gcp-per-secret' && Boolean(spec.environments[environment.name]?.services[service]?.gcpRuntimeIdentity));
       pairs.set(`${environment.name}/${service}`, { environment: environment.name, service });
     }
   }
   if (modes.size > 1) throw new Error('This Google project cannot mix service accounts using individual secret grants with accounts using project-wide secret conditions.');
-  const limited = params.environments.flatMap((environment) => Object.entries(gcpScopedSecrets(spec, environment.name))
+  const limited = resolvedEnvironments.flatMap(({ environment, access }) => Object.entries(access.scopedStoredSecrets)
     .map(([key, services]) => ({ environment, secretId: engineSecretId(environment.name, key), services })));
   /** No workload that runs (or may run) as this identity still references the secret. */
   const alreadyExcluded = (identity: string, shared: boolean, secretId: string) => (shared ? params.previous?.runtimeExcludedSecretIds

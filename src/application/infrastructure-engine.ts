@@ -39,9 +39,8 @@ import { readGoogleProjectManagementAccess } from '../adapters/providers/gcp/gcp
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
 import { environmentDomains, routeEnvironment, engineEnvironmentProblems } from '../domain/services/infrastructure-engine-selection.js';
-import { secretTargetsService } from '../domain/services/secret-service-scope.js';
 import { buildDatabaseAliasEnvVars, databaseEnvAliasKeys } from '../domain/services/database-env.js';
-import { gcpReleaseServiceName } from '../domain/services/gcp-runtime-env.js';
+import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import { gcpSecretScopeGate, gcpSecretScopeNotes, RELEASE_WORKLOAD, type GcpSecretScopeGate } from './gcp-secret-scope.js';
 import { recordAppliedWorkloads } from '../adapters/providers/gcp/secret-scope-state.js';
 import type { GcpAppliedWorkload } from '../domain/services/gcp-secret-scope.js';
@@ -264,27 +263,12 @@ function retainedImportConflict(environmentName: string, retainedIds: Set<string
 }
 
 // Google grants access by container id. Check names before the planner deduplicates those ids.
-function scopedSecretConflict(spec: ProjectSpec, environmentName: string, imports: EngineBinding): string | undefined {
-  const environment = spec.environments[environmentName]!;
-  if (!Object.values(environment.services).some(service => service.gcpRuntimeAppSecrets !== undefined)) return;
-  const appKeys = new Set([...engineSecretKeys(spec, environmentName), ...engineOutsideKeys(spec, environmentName, imports.importedSecrets),
-    ...(imports.pendingImportedSecrets ?? [])]);
-  const keys = [...appKeys];
-  if (environment.database) keys.push(ENGINE_DATABASE_URL_KEY);
-  if (environment.cache) keys.push(ENGINE_CACHE_URL_KEY);
-  for (const [name, storage] of Object.entries(environment.storage ?? {})) {
-    if (storage.access === 's3') keys.push(...S3_COMPATIBLE_SECRET_KEYS.map(key => `${name}_${key}`));
-  }
-  const names = new Map<string, string>();
-  for (const key of keys) {
-    const id = engineSecretId(environmentName, key);
-    const other = names.get(id);
-    if (other) {
-      const pair = other === key ? `The app setting ${key} and a managed connection` : `${other} and ${key}`;
-      return `${pair} use the same Google secret. Give each app secret a distinct name before limiting service access.`;
-    }
-    names.set(id, key);
-  }
+function workloadSecretConflict(spec: ProjectSpec, environmentName: string, imports: EngineBinding): string | undefined {
+  return resolveEnvironmentWorkloadAccess(spec, environmentName, {
+    importedSecrets: imports.importedSecrets,
+    pendingImportedSecrets: imports.pendingImportedSecrets,
+    secretContainerId: engineSecretId,
+  }).problems.find((problem) => problem.code === 'secret_id_collision')?.message;
 }
 
 export { engineBucketName } from '../domain/services/resource-names.js';
@@ -501,23 +485,41 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
   serviceIdentities?: Record<string, string>;
 }): GcpCloudRunEngineInput {
   const environmentSpec = spec.environments[environmentName]!;
+  const workloadAccess = resolveEnvironmentWorkloadAccess(spec, environmentName, {
+    importedSecrets: context.importedSecrets,
+  });
   // A package token is for image builds only; running services never receive it.
   const aliasKeys = databaseEnvAliasKeys(environmentSpec);
   const imports = (context.importedSecrets ?? []).filter(key => !isBuildTokenKey(key) && !aliasKeys.has(key));
-  const connections = new Set([...(context.databaseWired ? [ENGINE_DATABASE_URL_KEY] : []), ...(context.cacheWired ? [ENGINE_CACHE_URL_KEY] : [])]);
-  const secretKeys = [...engineSecretKeys(spec, environmentName), ...imports, ...connections];
+  const connectionKeys = [
+    ...(context.databaseWired ? [ENGINE_DATABASE_URL_KEY] : []),
+    ...(context.cacheWired ? [ENGINE_CACHE_URL_KEY] : []),
+  ];
+  const appCandidateKeys = [...engineSecretKeys(spec, environmentName), ...imports];
   // A secret that names services goes only to them; the release command borrows one service's set below.
-  const secretEnvFor = (service: string) => Object.fromEntries(secretKeys
-    .filter((key) => context.secretVersions?.[key] && secretTargetsService(spec, environmentName, key, service,
-      connections.has(key) ? 'connection' : 'app'))
-    .map((key) => [key, { secretId: engineSecretId(environmentName, key), version: context.secretVersions?.[key] ?? 'latest' }]));
+  const secretEnvFor = (service: string) => {
+    const workload = workloadAccess.workloads[service];
+    const allowedAppSecrets = new Set([
+      ...(workload?.storedAppSecrets ?? []),
+      ...(workload?.importedAppSecrets ?? []),
+    ]);
+    const keys = [
+      ...appCandidateKeys.filter((key) => allowedAppSecrets.has(key)),
+      ...connectionKeys,
+    ];
+    return Object.fromEntries(keys
+      .filter((key) => context.secretVersions?.[key])
+      .map((key) => [key, { secretId: engineSecretId(environmentName, key), version: context.secretVersions?.[key] ?? 'latest' }]));
+  };
   // S3-compatible keys go only to the services that use that bucket.
-  const s3SecretEnvFor = (service: string) => Object.fromEntries(Object.entries(environmentSpec.storage ?? {})
-    .filter(([storageName, storage]) => storage.access === 's3' && storage.injectInto.includes(service) && context.s3WiredStorage?.includes(storageName))
-    .flatMap(([storageName]) => S3_COMPATIBLE_SECRET_KEYS.map((key) => {
-      const secretKey = `${storageName}_${key}`;
-      return [key, { secretId: engineSecretId(environmentName, secretKey), version: context.secretVersions?.[secretKey] ?? 'latest' }];
-    })));
+  const s3SecretEnvFor = (service: string) => Object.fromEntries(
+    (workloadAccess.workloads[service]?.managedConnections.s3Storage ?? [])
+      .filter((storageName) => context.s3WiredStorage?.includes(storageName))
+      .flatMap((storageName) => S3_COMPATIBLE_SECRET_KEYS.map((key) => {
+        const secretKey = `${storageName}_${key}`;
+        return [key, { secretId: engineSecretId(environmentName, secretKey), version: context.secretVersions?.[secretKey] ?? 'latest' }];
+      }))
+  );
   const services = Object.entries(environmentSpec.services).sort(([a], [b]) => a.localeCompare(b)).map(([name, service]) => {
       const workload = service.workloadKind === 'cron' ? 'job' as const : service.workloadKind === 'worker' ? 'worker' as const : 'web' as const;
       const secretEnv = { ...secretEnvFor(name), ...s3SecretEnvFor(name) };
@@ -563,7 +565,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
   // The release command runs with the web service's configuration (secrets, database, storage),
   // so it never holds a secret that is limited to other services.
   const command = releaseCommandFor(environmentSpec);
-  const primaryName = gcpReleaseServiceName(environmentSpec);
+  const primaryName = workloadAccess.releaseJob?.inheritedFrom;
   const primary = services.find(service => service.logicalName === primaryName);
   return {
     ...(environmentSpec.billingExport ? { labelForBillingExport: true as const } : {}),
@@ -685,7 +687,7 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
   const imports = retainDatabaseAliasImports(binding ?? {}, databaseEnvAliasKeys(spec.environments[environmentName]!));
   const outside = engineOutsideKeys(spec, environmentName, imports.importedSecrets);
   const retainedIds = new Set(imports.retainedDatabaseAliasImports?.map(key => engineSecretId(environmentName, key)));
-  const conflict = scopedSecretConflict(spec, environmentName, imports) ?? retainedImportConflict(environmentName, retainedIds, outside);
+  const conflict = workloadSecretConflict(spec, environmentName, imports) ?? retainedImportConflict(environmentName, retainedIds, outside);
   if (conflict) return { blocked: conflict };
   for (const key of outside) {
     const observed = await observe(key);
@@ -1299,7 +1301,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
   const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
   const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
-  const conflict = !options.teardown && scopedSecretConflict(spec, environmentName, importBinding);
+  const conflict = !options.teardown && workloadSecretConflict(spec, environmentName, importBinding);
   if (conflict) return { blocked: [conflict] };
   const preparation = ctx.repos.projects.findById(project.id) ?? project;
   const environmentProjectId = context.preparationProjectId;

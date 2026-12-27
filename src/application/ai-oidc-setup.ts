@@ -4,7 +4,8 @@ import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
 import { EnvironmentRepository } from '../adapters/db/repositories/environment.repository.js';
 import { engineGcpAdapter } from './infrastructure-engine.js';
 import { gcpRuntimeBinding } from './gcp-environment-runtime.js';
-import { gcpScopedServices, gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
+import { gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
+import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import { gcpSecretScopeGate, secretScopePrepareCall } from './gcp-secret-scope.js';
 import { verifiedGoogleAiAccount } from '../adapters/providers/gcp/gcp-ai-identity.js';
 import {
@@ -389,11 +390,13 @@ export async function connectAiOidcForProject(params: {
       const current = new SpecStore().preview(project);
       const declared = current?.environments[environment];
       if (!current || declared?.hosting.provider !== 'cloudrun') throw new Error('Select a Cloud Run environment.');
-      const names = Object.keys(declared.services);
-      if (!service && (names.length !== 1 || declared.services[names[0]!]?.gcpRuntimeIdentity)) {
+      const workloadAccess = resolveEnvironmentWorkloadAccess(current, environment);
+      const names = Object.keys(workloadAccess.workloads);
+      const soleIdentity = names.length === 1 ? workloadAccess.workloads[names[0]!]?.identity : undefined;
+      if (!service && (names.length !== 1 || (soleIdentity?.kind === 'dedicated' && soleIdentity.reasons.includes('explicit')))) {
         throw new Error('Choose one service for AI access. Pass its name as service.');
       }
-      if (service && !gcpScopedServices(current, environment).includes(service)) {
+      if (service && workloadAccess.workloads[service]?.identity.kind !== 'dedicated') {
         if (declared.hosting.gcpRuntimeSecretGrants) {
           throw new Error(`Give ${service} its own Google identity with gcpRuntimeIdentity="dedicated". Review ${secretScopePrepareCall(project, environment)} and apply the workload plan before connecting AI access.`);
         }
