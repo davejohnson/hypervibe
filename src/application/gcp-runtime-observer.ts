@@ -5,7 +5,12 @@ import { buildGcpPreparationConfiguration } from '../adapters/providers/gcp/tofu
 import { buildGcpObservationDashboard, type GcpMetricTarget } from '../adapters/providers/gcp/tofu/gcp-observer-dashboard.config.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
+import {
+  authorizationPlanId,
+  isConfirmedAuthorization,
+} from '../domain/plan/setup-authorization.js';
 import type { ActionResult } from '../domain/plan/converge.executor.js';
+import { resolveLaunchSetupAuthorization } from './setup-authorization.js';
 import { isDeepStrictEqual } from 'node:util';
 import { disableGcpObserverConfiguration, observerKey, retainObserverRemovals } from '../adapters/providers/gcp/tofu/gcp-observer.config.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
@@ -169,17 +174,16 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   for (const t of targets) if (t.tenantDatabase) access.push('Monitor deadlocks for PostgreSQL database ' + t.tenantDatabase + ' on ' + t.native + '. Its server CPU is shared across tenants.');
   const allowDestroyAddresses = retainObserverRemovals(config, previous, key, readerGrants);
   if (!monitored && scope.runtimeObserver === null && !scope.runtimeObserverSetupPending && isDeepStrictEqual(config, previous)) return disappeared;
-  const browser = params.browserAccess === 'runtime-observer' && Boolean(params.gcpSetupPlanId);
-  const confirm = browser || Boolean(params.approveAccess?.includes('runtime-observer'));
-  if (confirm && !params.gcpSetupPlanId) return { status: 'blocked', message: 'Confirm runtime monitoring with the gcpSetupPlanId from its saved access preview.' };
+  const authorization = resolveLaunchSetupAuthorization(params, 'runtime-observer');
+  const confirm = isConfirmedAuthorization(authorization);
+  if (confirm && !authorizationPlanId(authorization)) return { status: 'blocked', message: 'Confirm runtime monitoring with the gcpSetupPlanId from its saved access preview.' };
   const token = await getDefaultAdminAccessToken();
   // The setup manifest is written before native apply. A failed reactivation must still be revocable even if the
   // last published binding was null. Record the in-flight operation without changing the exported identity.
   if (confirm && scope.runtimeObserver === null) ctx.repos.environments.updatePlatformBindings(environment.id, { runtimeObserverSetupPending: true });
   const result = await runGcpProjectSetup({ projectId: project.id, projectName: project.name, gcpProjectId: gcpProject,
     contribution: { id: key, configuration: config }, auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token }, redact: [token] },
-    runtimeObservationAccess: access, allowDestroyAddresses, confirm,
-    ...(confirm && { gcpSetupPlanId: params.gcpSetupPlanId, requireBrowserApproval: browser }) });
+    runtimeObservationAccess: access, allowDestroyAddresses, authorization, authorizationPolicy: 'plan_bound' });
   if (!result.success) return { status: 'blocked', message: result.error ?? 'Google runtime observer setup did not complete.' };
   const applied = result.actions?.every(action => action.type === 'noop') && isDeepStrictEqual(previous, config) && !scope.runtimeObserverSetupPending && isDeepStrictEqual(scope.runtimeObserver, binding);
   if (!confirm && !applied) return {

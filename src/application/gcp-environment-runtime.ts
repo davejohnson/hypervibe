@@ -5,6 +5,11 @@ import { buildGcpPreparationConfiguration } from '../adapters/providers/gcp/tofu
 import { scopedCiId } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import {
+  isConfirmedAuthorization,
+  PREVIEW_AUTHORIZATION,
+  type SetupAuthorization,
+} from '../domain/plan/setup-authorization.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
 import { runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
@@ -134,11 +139,13 @@ export function gcpRuntimeSetupConfiguration(projectId: string, environment: Env
 }
 
 export async function prepareGcpEnvironmentRuntime(ctx: Pick<CommandContext, 'repos'>, project: Project,
-  environment: Environment, spec: EnvironmentSpec, gcpProjectId: string, deploy: string, planId?: string) {
+  environment: Environment, spec: EnvironmentSpec, gcpProjectId: string, deploy: string,
+  authorization: SetupAuthorization = PREVIEW_AUTHORIZATION) {
   const previous = gcpRuntimeBinding(environment, gcpProjectId);
   if (environment.platformBindings.gcpRuntime !== undefined && !previous) {
     return { success: false as const, error: 'The recorded runtime account belongs to a different environment or Google project.' };
   }
+  const confirming = isConfirmedAuthorization(authorization);
   const token = await getDefaultAdminAccessToken();
   const google = new GcpBootstrapClient({ accessToken: token, fetch, sleep });
   const native = await google.getProject(gcpProjectId);
@@ -148,9 +155,10 @@ export async function prepareGcpEnvironmentRuntime(ctx: Pick<CommandContext, 're
     projectId: project.id, projectName: project.name, gcpProjectId, authenticationScope: `${native.name}:${environment.id}`,
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: gcpProjectId }, redact: [token] },
     contribution: { id: `runtime-${environment.id}`, configuration },
-    ...(planId ? { confirm: true, gcpSetupPlanId: planId, requireBrowserApproval: true } : {}),
+    authorization,
+    authorizationPolicy: 'browser_only',
   });
-  if (!result.success || (!planId && (!result.actions || result.actions.some(action => action.type !== 'noop')))) return result;
+  if (!result.success || (!confirming && (!result.actions || result.actions.some(action => action.type !== 'noop')))) return result;
   const email = gcpRuntimeEmail(gcpProjectId, environment);
   const account = await google.getServiceAccount(gcpProjectId, runtimeAccountId(environment));
   if (account?.email !== email || account.projectId !== gcpProjectId || account.disabled) {

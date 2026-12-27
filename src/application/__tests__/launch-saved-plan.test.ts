@@ -188,7 +188,7 @@ describe('launch exact saved-plan approval', () => {
     const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', stopAfter: 'ci-workflow' });
     if (proof === 'verified') {
       expect(result.data).toMatchObject({ status: 'needs_access' });
-      expect(f.grant).toHaveBeenCalledWith(expect.objectContaining({ transferredFrom: repository, repository: repo, repositoryId: '123', confirm: false }));
+      expect(f.grant).toHaveBeenCalledWith(expect.objectContaining({ transferredFrom: repository, repository: repo, repositoryId: '123', authorization: { mode: 'preview' } }));
     } else {
       expect(f.grant).not.toHaveBeenCalled();
       expect(preparation.getDefaultAdminAccessToken).not.toHaveBeenCalled();
@@ -253,7 +253,7 @@ describe('launch exact saved-plan approval', () => {
     expect(preview.data).toMatchObject({status: 'needs_access', accessId: 'ci-release', grants: {planId}});
     expect(preview.hint).toContain('browserAccess=ci-release');
     expect(preview.agentInstruction?.message).toContain('stopAfter=ci-workflow');
-    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: false,
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'preview' },
       releases: [{ environmentName: 'staging', branch: 'main', autoDeploy: false }] }));
     expect(f.plan).not.toHaveBeenCalled();
     expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
@@ -269,7 +269,7 @@ describe('launch exact saved-plan approval', () => {
     // A browser continuation remains setup-only even when the caller leaves out stopAfter.
     const result = await launch({browserAccess: 'ci-release', gcpSetupPlanId: planId});
     expect(result.data, JSON.stringify(result)).toMatchObject({status: 'ready', phase: 'ci-workflow', ciWorkflow: {branch: 'main'}});
-    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({confirm: true, requireBrowserApproval: true, gcpSetupPlanId: planId}));
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'browser_approval', planId } }));
     expect(f.plan).not.toHaveBeenCalled();
     expect(infrastructure.releaseEngineServices).not.toHaveBeenCalled();
   });
@@ -320,7 +320,7 @@ describe('launch exact saved-plan approval', () => {
     expect((await f.launch()).data).toMatchObject({ status: 'needs_access', accessId: 'ci-release' });
     const result = await f.commands.execute('hv_launch', { project: f.project.name, env: 'staging', browserAccess: 'ci-release', gcpSetupPlanId: 'scope-review' });
     expect(result.data, JSON.stringify(result)).toMatchObject({ status: 'ready', phase: 'ci-workflow', ciWorkflow: { changed: true, branch: 'main' } });
-    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, requireBrowserApproval: true, gcpSetupPlanId: 'scope-review',
+    expect(f.grant).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'browser_approval', planId: 'scope-review' },
       scoped: { environmentId: env.id, region: 'us-central1' },
       runtimeServiceAccountEmail: runtime, releases: [{ environmentName: 'staging', branch: 'main', autoDeploy: true }],
     }));
@@ -406,7 +406,10 @@ describe('launch exact saved-plan approval', () => {
       },
       apply: async () => ({ outcomes: { [address]: complete ? 'succeeded' : 'failed' }, diagnostics: [] }),
     };
-    const run = (names: string[], confirm = false) => setup.runGcpProjectSetup({ ...target(names), confirm }, { engine });
+    const run = (names: string[], confirm = false) => setup.runGcpProjectSetup({
+      ...target(names),
+      authorization: confirm ? { mode: 'explicit_confirm' } : { mode: 'preview' },
+    }, { engine });
     const narrow = ['staging'], wide = ['moved', 'staging'];
     expect((await run(wide)).success).toBe(true);
     expect((await run(wide, true)).success).toBe(true);
@@ -660,7 +663,7 @@ describe('launch exact saved-plan approval', () => {
       environmentName: 'staging', billingAccountName: 'billingAccounts/existing-account', stopAfter: 'prepare' });
     expect(result).toMatchObject({ status: 'needs_access', accessId: 'storage', grants: { planId: 'saved-storage-permissions' } });
     expect(prepare).toHaveBeenCalledOnce();
-    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ gcsAccess: 'lifecycle', confirm: false }));
+    expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ gcsAccess: 'lifecycle', authorization: { mode: 'preview' } }));
     expect(f.apply).not.toHaveBeenCalled();
   });
 

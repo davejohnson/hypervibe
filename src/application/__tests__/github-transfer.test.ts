@@ -301,7 +301,7 @@ it('previews the existing branch workflow and consumes private proof only on a v
     .mockResolvedValueOnce({ ...preview, actions: [], ciReleaseAlreadyCurrent: true });
   const plan = await launch();
   expect(plan, JSON.stringify(plan)).toMatchObject({ data: { status: 'needs_access', accessId: 'ci-release' } });
-  expect(grant).toHaveBeenCalledWith(expect.objectContaining({ transferredFrom: from, repository: renamed, repositoryId: '725', confirm: false }));
+  expect(grant).toHaveBeenCalledWith(expect.objectContaining({ transferredFrom: from, repository: renamed, repositoryId: '725', authorization: { mode: 'preview' } }));
   expect(ctx.repos.environments.findById(env.id)?.platformBindings.githubTransfer).toBeDefined();
   const done = await launch();
   expect(done, JSON.stringify(done)).toMatchObject({ data: { status: 'ready', phase: 'ci-workflow' } });

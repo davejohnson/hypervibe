@@ -10,6 +10,13 @@ import { getSecretStore } from '../../../secrets/secret-store.js';
 import { preserveSetupReport, saveSetupReport, setupPlansDirectory } from '../../../storage/gcp-setup-report.js';
 import { readReviewApproval, readReviewHistory, recordSetupReviewExecution, reviewDigest, setupDataDigest as digest } from '../../../storage/review-authorization.js';
 import type { PlanReport } from '../../../../domain/plan/plan-report.js';
+import {
+  authorizationPlanId,
+  isSetupAuthorizationPolicy,
+  stricterAuthorizationPolicy,
+  type SetupAuthorization,
+  type SetupAuthorizationPolicy,
+} from '../../../../domain/plan/setup-authorization.js';
 import { getDataDir, hardenPrivateFile } from '../../../storage/paths.js';
 import type { EngineAuthentication, EngineConfiguration, EngineStateIdentity, InfrastructureEngineBackend } from '../../../../domain/ports/infrastructure-engine.port.js';
 import { engineSegmentOf } from '../../../../domain/ports/infrastructure-engine.port.js';
@@ -45,7 +52,10 @@ export interface GcpProjectSetupParams {
   contribution: GcpProjectSetupContribution;
   /** Additional named add-on contributions bundled alongside initial bootstrap, each saved under its own ID. */
   extraContributions?: GcpProjectSetupContribution[];
-  confirm?: boolean;
+  /** Indivisible execution authorization: preview, browser approval, or explicit confirm. */
+  authorization: SetupAuthorization;
+  /** Minimum authorization strength required when confirming this setup capability. */
+  authorizationPolicy?: SetupAuthorizationPolicy;
   backupAccessReview?: BackupAccessReview;
   observeBackupAccessAfterApply?: () => Promise<boolean>;
   dataDir?: string;
@@ -62,9 +72,6 @@ export interface GcpProjectSetupParams {
   projectRename?: ProjectRenameReview;
   /** Authorizes only the reviewed local state repair during a new preview. */
   recoverProjectState?: string;
-  /** Exact saved setup plan approved for cloud changes. */
-  gcpSetupPlanId?: string;
-  requireBrowserApproval?: boolean;
   /** Read back the selected project's reCAPTCHA API at confirmation and after apply. */
   observeRecaptchaApiEnabled?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
@@ -104,6 +111,7 @@ export interface SetupPreview {
   bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
   ciReleaseAccess?: PlanReport['ciReleaseAccess'];
   runtimeObservationAccess?: PlanReport['runtimeObservationAccess'];
+  authorizationPolicy?: SetupAuthorizationPolicy;
   requiresPlanId?: true;
   observedUnlinkedProject?: ObservedUnlinkedProject;
   observedLinkedProject?: ObservedLinkedProject;
@@ -356,7 +364,11 @@ function describeSetupChange(action: PlanAction, address: string | undefined, co
  * extends approval to drift in a previously approved contribution.
  */
 export async function executeGcpProjectSetup(backend: InfrastructureEngineBackend, params: GcpProjectSetupParams, overrides?: GcpProjectSetupDependencies): Promise<GcpProjectSetupResult> {
-  const mode = params.confirm ? 'confirm' : 'preview';
+  const { authorization } = params;
+  const confirming = authorization.mode !== 'preview';
+  const submittedPlanId = authorizationPlanId(authorization);
+  const policy: SetupAuthorizationPolicy = params.authorizationPolicy ?? 'any_confirmed';
+  const mode = confirming ? 'confirm' : 'preview';
   let executing: { planId: string; digest: string } | undefined;
   const dataDir = params.dataDir ?? getDataDir();
   const fail = (error: string): GcpProjectSetupResult => {
@@ -368,8 +380,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
   };
   const recoveryRequested = params.recoverProjectState !== undefined;
   const staleRecovery = 'The local project-state recovery authorization does not match the current evidence. Preview the existing project again.';
-  if (recoveryRequested && (params.confirm || !/^[a-f0-9]{64}$/.test(params.recoverProjectState!))) return fail(staleRecovery);
-  if (!params.confirm && params.gcpSetupPlanId !== undefined) return fail('Supply gcpSetupPlanId when confirming the reviewed Google Cloud setup plan.');
+  if (recoveryRequested && (confirming || !/^[a-f0-9]{64}$/.test(params.recoverProjectState!))) return fail(staleRecovery);
   // API enablement can be reviewed even when the app's unrelated project setup has drifted.
   const provider = params.contribution.id === 'recaptcha-api' ? 'google-recaptcha' : 'gcp';
   const observeRecaptcha = params.observeRecaptchaApiEnabled;
@@ -407,7 +418,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (backupAccess && (params.allowDestroyAddresses?.length || params.allowReplaceAddresses?.length ||
         params.allowImportAddresses?.length || params.existingResourceAddresses?.length || recoveryRequested || params.observedUnlinkedProject || params.observedLinkedProject ||
         params.gcpProjectId !== backupAccess.scope.projectId || digest(params.contribution) !== digest(backupAccessContribution(backupAccess.scope)) ||
-        params.confirm && (!params.gcpSetupPlanId || !params.observeBackupAccessAfterApply))) return fail('Review only the exact original application storage grant for this backup.');
+        confirming && (!submittedPlanId || !params.observeBackupAccessAfterApply))) return fail('Review only the exact original application storage grant for this backup.');
     const rename = params.projectRename;
     const transfer = params.ciReleaseTransfer;
     const transferMismatch = 'The Google plan must change only the GitHub deployment rule. Review other setup changes separately.';
@@ -433,7 +444,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     const recorded = existing.contributions.bootstrap;
     // Keep a previously published plan confirmable under its original template.
     // A new billing recovery can retain the old create exactly, including its labels.
-    if (recorded && (binding ? binding.intent !== intentFor() : observed && !params.confirm)) {
+    if (recorded && (binding ? binding.intent !== intentFor() : observed && !confirming)) {
       const configuration = billingRetryConfiguration(params.contribution.configuration, recorded, params.gcpProjectId);
       params = { ...params, contribution: { ...params.contribution, configuration } };
     }
@@ -471,7 +482,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     }
     if (rename) {
       const retained = existing.contributions.bootstrap;
-      if (params.contribution.id !== 'bootstrap' || !retained || rename.projectId !== params.gcpProjectId || (params.confirm && !params.gcpSetupPlanId)) {
+      if (params.contribution.id !== 'bootstrap' || !retained || rename.projectId !== params.gcpProjectId || (confirming && !submittedPlanId)) {
         return fail('Review the exact saved display name plan for the existing Google project.');
       }
       const expected = withGcpProjectDisplayName(retained, rename.projectId, rename.billingAccountName, rename.after);
@@ -487,31 +498,50 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         ? intentFor(withBootstrapPayer(params.contribution.configuration, binding.selectedAccount)) : intent;
       if (binding.intent !== expectedIntent || !matchesRecoveryObservation(binding, observed ?? linked)
         || (linked && (observed || linked.billingAccountName !== 'billingAccounts/' + selectedAccount))
-        || (changingPayer && (!selectedAccount || !observed || params.confirm))) {
+        || (changingPayer && (!selectedAccount || !observed || confirming))) {
         return fail('Preview the same Google project again. Choosing a different billing account requires Google to verify the project still has no billing account.');
       }
     }
     let saved: SetupPreview;
     let originalReviewDigest: string | undefined;
-    if (params.confirm) {
+    if (authorization.mode !== 'preview') {
       const preview = readJson<SetupPreview | undefined>(previewFile, undefined);
       if (!preview) return fail('Preview this exact Google Cloud setup before confirming it. No infrastructure was changed.');
       originalReviewDigest = reviewDigest('setup', params.projectId, params.gcpProjectId, preview.planId, preview);
-      if (params.contribution.id.startsWith('observer_') && (!params.gcpSetupPlanId || !params.runtimeObservationAccess?.length
+      if (params.contribution.id.startsWith('observer_') && (!submittedPlanId || !params.runtimeObservationAccess?.length
         || !preview.runtimeObservationAccess?.length || digest(params.runtimeObservationAccess) !== digest(preview.runtimeObservationAccess))) {
         return fail('Review this exact runtime observer identity, grants and monitoring resources before applying them.');
       }
-      if (params.requireBrowserApproval) {
-        if (ciRelease && (!params.ciReleaseAccess?.length || !preview.ciReleaseAccess?.length
-          || digest(params.ciReleaseAccess) !== digest(preview.ciReleaseAccess))) {
-          return fail('Preview GitHub release access again to review the workflows, branches, environments and triggers before approving.');
+      if (preview.authorizationPolicy !== undefined && !isSetupAuthorizationPolicy(preview.authorizationPolicy)) {
+        return fail('The saved Google Cloud setup preview has an unreadable approval policy. Preview the setup again.');
+      }
+      const effectivePolicy = stricterAuthorizationPolicy(policy, preview.authorizationPolicy ?? 'any_confirmed');
+      switch (authorization.mode) {
+        case 'browser_approval': {
+          if (ciRelease && (!params.ciReleaseAccess?.length || !preview.ciReleaseAccess?.length
+            || digest(params.ciReleaseAccess) !== digest(preview.ciReleaseAccess))) {
+            return fail('Preview GitHub release access again to review the workflows, branches, environments and triggers before approving.');
+          }
+          if (!authorization.planId.trim() || preview.planId !== authorization.planId
+            || !readReviewApproval(dataDir, preview.planId, originalReviewDigest)
+            || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
+              || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)
+              || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])))) {
+            return { ...fail('This exact setup and its connection scope still need approval. Share the link and ask the owner to open the saved review. Wait for their approval.'),
+              ...(preview.planId === authorization.planId && { planId: preview.planId }) };
+          }
+          break;
         }
-        if (preview.planId !== params.gcpSetupPlanId || !readReviewApproval(dataDir, preview.planId, originalReviewDigest)
-          || (bootstrap && !rename && (!preview.bootstrapConnection || !params.bootstrapConnection
-            || digest(preview.bootstrapConnection) !== digest(params.bootstrapConnection)
-            || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])))) {
-          return { ...fail('This exact setup and its connection scope still need approval. Share the link and ask the owner to open the saved review. Wait for their approval.'),
-            ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
+        case 'explicit_confirm': {
+          if (effectivePolicy === 'browser_only') {
+            return { ...fail('This exact setup and its connection scope still need approval. Share the link and ask the owner to open the saved review. Wait for their approval.'),
+              ...(preview.planId === authorization.planId && { planId: preview.planId }) };
+          }
+          break;
+        }
+        default: {
+          const unreachable: never = authorization;
+          return fail(`Unsupported setup authorization mode: ${String(unreachable)}`);
         }
       }
       if (!preview.requiresPlanId && (binding || preview.observedUnlinkedProject || preview.observedLinkedProject
@@ -519,13 +549,13 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         return fail('Preview the current project and billing account again to obtain a plan-bound Google Cloud setup confirmation.');
       }
       if (bootstrap && (params.extraContributions?.length || preview.bootstrapCapabilityAccess?.length)) {
-        if (!params.gcpSetupPlanId || params.gcpSetupPlanId !== preview.planId
+        if (!submittedPlanId || submittedPlanId !== preview.planId
           || digest(preview.bootstrapCapabilityAccess ?? []) !== digest(params.bootstrapCapabilityAccess ?? [])) {
           return { ...fail('Preview and confirm this exact Google Cloud setup and its bundled capabilities using the saved gcpSetupPlanId.'),
-            ...(preview.planId === params.gcpSetupPlanId && { planId: preview.planId }) };
+            ...(preview.planId === submittedPlanId && { planId: preview.planId }) };
         }
       }
-      if ((preview.requiresPlanId || params.gcpSetupPlanId !== undefined) && params.gcpSetupPlanId !== preview.planId) {
+      if ((effectivePolicy === 'plan_bound' || preview.requiresPlanId || submittedPlanId !== undefined) && submittedPlanId !== preview.planId) {
         return fail('Preview the current Google Cloud setup, review its billing change, and confirm with the gcpSetupPlanId from that preview.');
       }
       if (preview.requiresPlanId && (!binding || !(preview.observedUnlinkedProject && observed && digest(preview.observedUnlinkedProject) === digest(observed))
@@ -555,6 +585,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         ...(bootstrap && params.bootstrapCapabilityAccess?.length && { bootstrapCapabilityAccess: params.bootstrapCapabilityAccess }),
         ...(params.contribution.id.startsWith('observer_') && params.runtimeObservationAccess && { runtimeObservationAccess: params.runtimeObservationAccess }),
         ...(ciRelease && params.ciReleaseAccess && { ciReleaseAccess: params.ciReleaseAccess }),
+        ...(policy !== 'any_confirmed' && { authorizationPolicy: policy }),
         intent, baseline: digest(existing), manifest, configuration, planned: undefined as unknown as EnginePlanResult };
     }
     let engine = overrides?.engine;
@@ -570,7 +601,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
       return checked?.ok && checked.present && checked.value === true;
     };
     if (backupAccess && !await inspectBackupAccess('before')) return fail('The original application storage grant differs from its private Google Cloud project state.');
-    if (!params.confirm) {
+    if (!confirming) {
       let verifiedBackupAccess = false;
       let backupMismatch: string | undefined;
       let verifiedBilling = false;

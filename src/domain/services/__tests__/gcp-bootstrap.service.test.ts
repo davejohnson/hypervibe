@@ -226,7 +226,7 @@ describe('runGcpBootstrap', () => {
       resource: { google_project: { hypervibe: { name: expected, project_id: GCP_PROJECT_ID, deletion_policy: 'PREVENT' } } },
     });
     expect(preview.target).toMatchObject({ projectId: GCP_PROJECT_ID, displayName: expected });
-    expect(input.confirm).toBe(false);
+    expect(input.authorization).toEqual({ mode: 'preview' });
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
   });
 
@@ -342,18 +342,21 @@ describe('runGcpBootstrap', () => {
     expect(preview).toMatchObject({ success: true, actions: [{ type: 'update', diff: [{ field: 'google_project.name' }] }],
       confirmCall: { gcpProjectDisplayName: selection.gcpProjectDisplayName, gcpSetupPlanId: preview.planId } });
     expect(fs.readFileSync(preview.htmlPath as string, 'utf8')).toContain('Field Notes Production');
-    const confirm = { ...selection, confirm: true };
-    for (const change of [{}, { gcpSetupPlanId: 'stale-plan' }, { gcpSetupPlanId: preview.planId as string, gcpProjectDisplayName: 'Something Else' }]) {
-      expect((await runGcpBootstrap({ ...confirm, ...change }, dependencies)).success).toBe(false);
+    for (const change of [
+      { authorization: { mode: 'explicit_confirm' as const } },
+      { authorization: { mode: 'explicit_confirm' as const, planId: 'stale-plan' } },
+      { authorization: { mode: 'explicit_confirm' as const, planId: preview.planId as string }, gcpProjectDisplayName: 'Something Else' },
+    ]) {
+      expect((await runGcpBootstrap({ ...selection, ...change }, dependencies)).success).toBe(false);
     }
     liveProject = { ...observedProject, displayName: 'Operator Changed Name' };
-    expect((await runGcpBootstrap({ ...confirm, gcpSetupPlanId: preview.planId as string }, dependencies)).success).toBe(false);
+    expect((await runGcpBootstrap({ ...selection, authorization: { mode: 'explicit_confirm', planId: preview.planId as string } }, dependencies)).success).toBe(false);
     liveProject = { ...observedProject };
-    const browser = { ...confirm, gcpSetupPlanId: preview.planId as string, requireBrowserApproval: true };
+    const browser = { ...selection, authorization: { mode: 'browser_approval' as const, planId: preview.planId as string } };
     expect((await runGcpBootstrap(browser, dependencies)).success).toBe(false);
     expect(apply).not.toHaveBeenCalled();
     const catalog = new LocalReviewCatalog(tempDir);
-    const artifact = catalog.get(browser.gcpSetupPlanId)!;
+    const artifact = catalog.get(preview.planId as string)!;
     expect(artifact.report?.setupPurpose).toBe('google-project-rename');
     expect(artifact.report?.bootstrapConnection).toBeUndefined();
     const runBootstrap = bootstrap.runGcpBootstrap;
@@ -394,7 +397,7 @@ describe('runGcpBootstrap', () => {
     vi.mocked(client.getProjectBillingInfo).mockResolvedValueOnce({ ...linkedBilling, billingEnabled: false, billingAccountName: '' });
     expect(await runGcpBootstrap(selection, dependencies)).toMatchObject({ success: false, error: expect.stringContaining('billing setup') });
     expect(dependencies.setupProject).not.toHaveBeenCalled();
-    expect(await runGcpBootstrap({ ...selection, confirm: true, gcpSetupPlanId: 'approved-plan' }, dependencies)).toMatchObject({
+    expect(await runGcpBootstrap({ ...selection, authorization: { mode: 'explicit_confirm', planId: 'approved-plan' } }, dependencies)).toMatchObject({
       success: false, error: expect.stringContaining('did not verify the planned project display name'),
     });
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
@@ -421,13 +424,13 @@ describe('runGcpBootstrap', () => {
       retryCall: { project: selection.project.name, environment: 'production', region: selection.region, billingAccountName: BILLING_ACCOUNT,
         gcpProjectId: GCP_PROJECT_ID, recoverProjectState: token, action: 'bootstrap', adminAuth: 'default' } } });
     const evidence = { projectId: GCP_PROJECT_ID, projectNumber: '123456789', scope: SCOPE + '#gcp:' + GCP_PROJECT_ID };
-    expect(dependencies.setupProject).toHaveBeenCalledWith(expect.objectContaining({ observedUnlinkedProject: evidence, confirm: false }));
+    expect(dependencies.setupProject).toHaveBeenCalledWith(expect.objectContaining({ observedUnlinkedProject: evidence, authorization: { mode: 'preview' } }));
     vi.mocked(dependencies.setupProject).mockResolvedValueOnce({ success: true, mode: 'preview', requiresPlanId: true, planId: 'setup-fresh', actions: [] });
     const preview = await runGcpBootstrap({ ...selection, recoverProjectState: token }, dependencies);
     expect(preview).toMatchObject({ success: true, mode: 'preview', requiresConfirmation: true, requiresPlanId: true, planId: 'setup-fresh',
       confirmCall: { project: selection.project.name, environment: 'production', region: selection.region, billingAccountName: BILLING_ACCOUNT,
         gcpProjectId: GCP_PROJECT_ID, gcpSetupPlanId: 'setup-fresh', confirm: true } });
-    expect(dependencies.setupProject).toHaveBeenLastCalledWith(expect.objectContaining({ observedUnlinkedProject: evidence, recoverProjectState: token, confirm: false }));
+    expect(dependencies.setupProject).toHaveBeenLastCalledWith(expect.objectContaining({ observedUnlinkedProject: evidence, recoverProjectState: token, authorization: { mode: 'preview' } }));
     expect(client.getProjectBillingInfo).toHaveBeenCalledTimes(2);
     expect(client.updateProjectBillingInfo).not.toHaveBeenCalled();
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
@@ -437,7 +440,7 @@ describe('runGcpBootstrap', () => {
     const selection = { project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT };
     const dependencies = makeDependencies(makeClient());
     const observedLinkedProject = { scope: SCOPE, projectId: GCP_PROJECT_ID, projectNumber: '123456789', billingAccountName: BILLING_ACCOUNT };
-    for (const update of [{}, { confirm: true, gcpSetupPlanId: 'approved-setup' }]) {
+    for (const update of [{}, { authorization: { mode: 'explicit_confirm' as const, planId: 'approved-setup' } }]) {
       await runGcpBootstrap({ ...selection, ...update }, dependencies);
       const call = vi.mocked(dependencies.setupProject).mock.lastCall![0];
       expect(call).toMatchObject({ observedLinkedProject });
@@ -470,11 +473,13 @@ describe('runGcpBootstrap', () => {
     const dependencies = makeDependencies(client, { setupProject: params => executeGcpProjectSetup(gcpSetupBackend, { ...params, dataDir: tempDir }, { engine: { plan, apply } }) });
     const preview = await runGcpBootstrap(selection, dependencies);
     expect(preview).toMatchObject({ success: true, requiresPlanId: true });
-    const confirm = { ...selection, confirm: true };
-    for (const gcpSetupPlanId of [undefined, 'setup-before-repair']) {
-      expect((await runGcpBootstrap({ ...confirm, gcpSetupPlanId }, dependencies)).success).toBe(false);
+    for (const authorization of [
+      { mode: 'explicit_confirm' as const },
+      { mode: 'explicit_confirm' as const, planId: 'setup-before-repair' },
+    ]) {
+      expect((await runGcpBootstrap({ ...selection, authorization }, dependencies)).success).toBe(false);
     }
-    const approved = { ...confirm, gcpSetupPlanId: preview.confirmCall!.gcpSetupPlanId };
+    const approved = { ...selection, authorization: { mode: 'explicit_confirm' as const, planId: preview.confirmCall!.gcpSetupPlanId as string } };
     vi.mocked(client.getProject).mockResolvedValueOnce({ ...observedProject, name: 'projects/999' });
     expect((await runGcpBootstrap(approved, dependencies)).success).toBe(false);
     expect(apply).not.toHaveBeenCalled();
@@ -505,7 +510,7 @@ describe('runGcpBootstrap', () => {
     const dependencies = makeDependencies(client);
     vi.mocked(dependencies.setupProject).mockResolvedValue({ success: false, mode: 'confirm', error: 'Billing quota exceeded' });
     const result = await runGcpBootstrap({ project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT,
-      confirm: true }, dependencies);
+      authorization: { mode: 'explicit_confirm' } }, dependencies);
     expect(result).toMatchObject({ success: false, error: 'Billing quota exceeded', partialProgress: { project: active ? 'observed-active' : 'not-started' } });
     expect(client.getProject).toHaveBeenCalledTimes(2);
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
@@ -513,7 +518,7 @@ describe('runGcpBootstrap', () => {
 
   it('requires the exact preview ID on confirmation before accessing Google', async () => {
     const dependencies = makeDependencies(makeClient());
-    const result = await runGcpBootstrap({ project: seedProject(), confirm: true }, dependencies);
+    const result = await runGcpBootstrap({ project: seedProject(), authorization: { mode: 'explicit_confirm' } }, dependencies);
     expect(result.success).toBe(false);
     expect(dependencies.getDefaultAdminAccessToken).not.toHaveBeenCalled();
   });
@@ -530,7 +535,7 @@ describe('runGcpBootstrap', () => {
     const preview = await runGcpBootstrap(selection, dependencies);
     expect(preview).toMatchObject({ success: true, target: { projectId: GCP_PROJECT_ID } });
 
-    const confirm = { ...selection, gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, confirm: true };
+    const confirm = { ...selection, gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, authorization: { mode: 'explicit_confirm' as const } };
     const result = await runGcpBootstrap(confirm, dependencies);
     expect(result).toMatchObject({ success: true, partialProgress: { credential: 'created' } });
     expect(providers.map(provider => connections.findByProviderAndScope(provider, SCOPE))).toEqual(staging);
@@ -552,7 +557,7 @@ describe('runGcpBootstrap', () => {
   it('rejects a requested project that differs from the selected environment before accessing Google', async () => {
     const dependencies = makeDependencies(makeClient());
     const result = await runGcpBootstrap({ project: seedProject(), environment: 'production', environmentProjectId: 'production-project',
-      gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, confirm: true }, dependencies);
+      gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, authorization: { mode: 'explicit_confirm' } }, dependencies);
     expect(result.success).toBe(false);
     expect(dependencies.getDefaultAdminAccessToken).not.toHaveBeenCalled();
     expect(new ConnectionRepository().findAll()).toHaveLength(0);
@@ -697,7 +702,8 @@ describe('runGcpBootstrap', () => {
       sleep: vi.fn(async () => undefined) });
     const dependencies = makeDependencies(client);
     const result = await runGcpBootstrap({
-      project: seedProject(), gcpProjectId: GCP_PROJECT_ID, confirm,
+      project: seedProject(), gcpProjectId: GCP_PROJECT_ID,
+      authorization: confirm ? { mode: 'explicit_confirm' } : { mode: 'preview' },
       ...(confirm ? { billingAccountName: closedAccount } : {}),
     }, dependencies);
 
@@ -906,7 +912,7 @@ describe('runGcpBootstrap', () => {
     const missing = await runGcpBootstrap({
       project,
       gcpProjectId: GCP_PROJECT_ID,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(missing).toMatchObject({
@@ -923,7 +929,7 @@ describe('runGcpBootstrap', () => {
       gcpProjectId: GCP_PROJECT_ID,
       scope: SCOPE,
       billingAccountName: 'billingAccounts/CLOSED-123456-ABCDEF',
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(closed).toMatchObject({
@@ -953,7 +959,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, makeDependencies(client));
 
     expect(result).toMatchObject({
@@ -968,10 +974,10 @@ describe('runGcpBootstrap', () => {
     const dependencies = makeDependencies(client);
     const target = { project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT };
     for (const confirm of [false, true]) {
-      const result = await runGcpBootstrap({ ...target, confirm }, dependencies);
+      const result = await runGcpBootstrap({ ...target, authorization: confirm ? { mode: 'explicit_confirm' } : { mode: 'preview' } }, dependencies);
       expect(result).toMatchObject({ success: true, planId: 'saved-setup', htmlPath: '/reports/saved-setup.html' });
     }
-    expect(dependencies.setupProject).toHaveBeenCalledWith(expect.objectContaining({ confirm: true,
+    expect(dependencies.setupProject).toHaveBeenCalledWith(expect.objectContaining({ authorization: { mode: 'explicit_confirm' },
       contribution: expect.objectContaining({ id: 'bootstrap' }) }));
     expect(client.enableService).not.toHaveBeenCalled();
     expect(client.updateProjectBillingInfo).not.toHaveBeenCalled();
@@ -1012,7 +1018,7 @@ describe('runGcpBootstrap', () => {
         success: true, email: SERVICE_ACCOUNT_EMAIL, validatedCredentials: credentials }; }),
     });
     const result = await runGcpBootstrap({ project: seedProject(), gcpProjectId: GCP_PROJECT_ID,
-      billingAccountName: BILLING_ACCOUNT, confirm: true }, dependencies);
+      billingAccountName: BILLING_ACCOUNT, authorization: { mode: 'explicit_confirm' } }, dependencies);
     expect(result).toMatchObject({ success: true, partialProgress: { connections: 'stored', project: 'created' } });
     expect(order).toEqual(['saved-plan', 'verify-infrastructure', 'key', 'cloudrun', 'cloudsql']);
     expect(client.createProject).not.toHaveBeenCalled();
@@ -1031,7 +1037,7 @@ describe('runGcpBootstrap', () => {
     const { privateKey: key, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
     const json = serviceAccountJson({ private_key: key });
     const signatureFailure = { error: 'invalid_grant', error_description: 'Invalid JWT Signature.' };
-    const parameters = () => ({ project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, confirm: true });
+    const parameters = () => ({ project: seedProject(), gcpProjectId: GCP_PROJECT_ID, billingAccountName: BILLING_ACCOUNT, authorization: { mode: 'explicit_confirm' as const } });
     const transport = (fail: (attempt: number) => unknown | undefined, errorStatus = 400) => {
       let attempts = 0;
       return vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
@@ -1160,7 +1166,7 @@ describe('runGcpBootstrap', () => {
   it('reports IAM as already enabled when observed before the saved apply', async () => {
     const client = makeClient();
     const result = await runGcpBootstrap({ project: seedProject(), gcpProjectId: GCP_PROJECT_ID,
-      billingAccountName: BILLING_ACCOUNT, confirm: true }, makeDependencies(client));
+      billingAccountName: BILLING_ACCOUNT, authorization: { mode: 'explicit_confirm' } }, makeDependencies(client));
     expect(result).toMatchObject({ success: true, partialProgress: { iamService: 'already-enabled' } });
     expect(client.enableService).not.toHaveBeenCalled();
   });
@@ -1197,7 +1203,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(client.createServiceAccountKey).not.toHaveBeenCalled();
@@ -1222,7 +1228,7 @@ describe('runGcpBootstrap', () => {
   it('stops credential reuse when the deployment identity is still missing after engine apply', async () => {
     const client = makeClient({ getServiceAccount: vi.fn(async (_projectId, accountId) => accountId === GCP_BOOTSTRAP_ACCOUNT_ID ? null : runtimeServiceAccount) });
     const result = await runGcpBootstrap({ project: seedProject(), gcpProjectId: GCP_PROJECT_ID,
-      billingAccountName: BILLING_ACCOUNT, confirm: true }, makeDependencies(client));
+      billingAccountName: BILLING_ACCOUNT, authorization: { mode: 'explicit_confirm' } }, makeDependencies(client));
     expect(result.success).toBe(false);
     expect(client.getServiceAccountKey).not.toHaveBeenCalled();
     expect(client.createServiceAccount).not.toHaveBeenCalled();
@@ -1246,7 +1252,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, makeDependencies(client));
 
     expect(client.getServiceAccountKey).toHaveBeenCalledWith(KEY_NAME);
@@ -1277,7 +1283,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(client.createServiceAccountKey).toHaveBeenCalledWith(
@@ -1302,7 +1308,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(result).toMatchObject({
@@ -1330,7 +1336,7 @@ describe('runGcpBootstrap', () => {
       project,
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(client.deleteServiceAccountKey).toHaveBeenCalledWith(KEY_NAME);
@@ -1370,7 +1376,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(result).toMatchObject({
@@ -1411,7 +1417,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, makeDependencies(client));
 
     expect(client.deleteServiceAccountKey).not.toHaveBeenCalled();
@@ -1444,7 +1450,7 @@ describe('runGcpBootstrap', () => {
       project: seedProject(),
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, dependencies);
 
     expect(verifyProvider).toHaveBeenCalledTimes(2);
@@ -1494,7 +1500,7 @@ describe('runGcpBootstrap', () => {
       project,
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, makeDependencies(client, { setupProject, sleep, verifyProvider }));
 
     expect(result.success).toBe(true);
@@ -1526,7 +1532,7 @@ describe('runGcpBootstrap', () => {
       project,
       gcpProjectId: GCP_PROJECT_ID,
       billingAccountName: BILLING_ACCOUNT,
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }, makeDependencies(client, { setupProject }));
     expect(reuseResult).toMatchObject({
       success: true,

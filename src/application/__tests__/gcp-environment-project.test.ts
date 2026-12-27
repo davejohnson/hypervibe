@@ -154,7 +154,7 @@ it('launches a preview after approval of its exact runtime setup', async () => {
   });
   expect(setup).toHaveBeenLastCalledWith(expect.objectContaining({
     gcpProjectId: production, authenticationScope: `projects/101:${preview.id}`,
-    confirm: true, requireBrowserApproval: true, gcpSetupPlanId: 'exact-review',
+    authorization: { mode: 'browser_approval', planId: 'exact-review' },
   }));
   expect(await resolveEngineContext(ctx, project, spec, 'rehearsal')).toMatchObject({ gcpProjectId: production, runtimeServiceAccountEmail: email });
   expect(fetch).not.toHaveBeenCalled();
@@ -361,7 +361,7 @@ it('launches a pinned project using the same repository’s verified Google iden
   const regionReview = vi.spyOn(prepare, 'runCloudPrepare').mockResolvedValue({ success: true, requiresConfirmation: true });
   const result = await commands.execute('hv_launch', { project: project.name, env: 'production' });
   expect(result).toMatchObject({ ok: true, data: { status: 'needs_access', accessId: 'gcp-region' } });
-  expect(regionReview).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: production, gcpProjectId: production, confirm: false }));
+  expect(regionReview).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: production, gcpProjectId: production, authorization: { mode: 'preview' } }));
   expect(bootstrapPreview).not.toHaveBeenCalled();
   expect(ctx.repos.connections.findAllByProvider('cloudrun')).toHaveLength(2);
   expect(fetch).not.toHaveBeenCalled();
@@ -372,7 +372,7 @@ it('prepares the pinned project using the deployment identity saved for that rep
   const project = ctx.repos.projects.create(projectInput);
   connect(repository, production);
   // Stop at the administrator boundary after the actual preparation plan has selected its member.
-  const preview = await prepare.runCloudPrepare({ project, provider: 'cloudrun', environmentProjectId: production, confirm: true });
+  const preview = await prepare.runCloudPrepare({ project, provider: 'cloudrun', environmentProjectId: production, authorization: { mode: 'explicit_confirm' } });
   expect(preview).toMatchObject({ success: false, plan: { gcpProjectId: production,
     member: 'serviceAccount:deployer@' + production + '.iam.gserviceaccount.com' } });
   expect(fetch).not.toHaveBeenCalled();
@@ -552,7 +552,7 @@ it('directs both guided journeys to the scoped connection repair before any depl
   const remainingId = 'setup-bd747bf4-7b2c-4401-9f36-24cdb02041e6';
   setup.mockImplementation(async input => {
     if (!input.billingAccountName) return { success: true, mode: 'preview', target: { projectId: production }, openBillingAccounts: [{ name: billingAccountName }] };
-    if (input.confirm) return { success: false, mode: 'confirm', error: 'Stopped at the saved approval boundary.' };
+    if (input.authorization && input.authorization.mode !== 'preview') return { success: false, mode: 'confirm', error: 'Stopped at the saved approval boundary.' };
     return { success: true, mode: 'preview', planId: remainingId, requiresPlanId: true };
   });
   for (const [tool, selector] of [['hv_migrate', { from: 'source', to: 'production' }], ['hv_launch', { env: 'production' }]] as const) {
@@ -560,7 +560,7 @@ it('directs both guided journeys to the scoped connection repair before any depl
     expect(preview).toMatchObject({ ok: true, agentInstruction: { message: expect.stringContaining(remainingId) } });
     setup.mockClear();
     await commands.execute(tool, { ...args, ...selector, approveAccess: ['gcp-setup'], gcpSetupPlanId: remainingId });
-    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ confirm: true, gcpSetupPlanId: remainingId }));
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ authorization: { mode: 'explicit_confirm', planId: remainingId } }));
   }
   expect(fetch).not.toHaveBeenCalled();
 });

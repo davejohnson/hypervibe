@@ -403,7 +403,7 @@ describe('a dedicated runtime identity before and after AI federation', () => {
     const input = setupInput(spec);
     const projectPolicy = { etag: 'e', bindings: [] };
     const prepare = () => prepareGcpSecretScope(ctx, {
-      project, spec, environmentName: 'staging', gcpProjectId: projectId, adminToken: async () => 'test', confirmation: { confirm: true },
+      project, spec, environmentName: 'staging', gcpProjectId: projectId, adminToken: async () => 'test', authorization: { mode: 'explicit_confirm' },
       dependencies: { projectNumber: async () => input.projectNumber,
         setup: async params => { saveContribution(params.contribution.configuration); return { success: true, mode: 'confirm' }; } },
     });
@@ -799,7 +799,7 @@ describe('setting up service identities', () => {
     apply: vi.fn(async (input: { approvedAddresses: string[] }) => ({ outcomes: Object.fromEntries(input.approvedAddresses.map(address => [address, 'succeeded' as const])), diagnostics: [] })),
   });
   const prepare = (spec: ProjectSpec, confirm: boolean, observe: (token: string, input: SecretScopeSetupInput) => Promise<string[]> = async (_token, input) => { vi.stubGlobal('fetch', google(input).fetchImpl); return []; }, managed = engine()) => prepareGcpSecretScope(ctx, {
-    project, spec, environmentName: 'staging', gcpProjectId: projectId, adminToken: async () => 'admin-token', confirmation: { confirm },
+    project, spec, environmentName: 'staging', gcpProjectId: projectId, adminToken: async () => 'admin-token', authorization: confirm ? { mode: 'explicit_confirm' } : { mode: 'preview' },
     dependencies: { projectNumber: async () => '123456789', observe, setup: params => runGcpProjectSetup(params, { engine: managed }) },
   });
 

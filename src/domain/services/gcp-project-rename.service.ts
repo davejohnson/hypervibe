@@ -1,12 +1,14 @@
 import type { Project } from '../entities/project.entity.js';
+import { isConfirmedAuthorization, type SetupAuthorization } from '../plan/setup-authorization.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup, withGcpProjectDisplayName } from './gcp-project-setup.service.js';
 import type { GcpBootstrapClientPort, GcpBootstrapResult } from './gcp-bootstrap.service.js';
 
 export async function runGcpProjectRename(input: {
-  project: Project; projectId: string; displayName: string; scope: string; mode: 'preview' | 'confirm';
-  billingAccountName?: string; gcpSetupPlanId?: string; requireBrowserApproval?: boolean; retryCall: Record<string, string>;
+  project: Project; projectId: string; displayName: string; scope: string; authorization: SetupAuthorization;
+  billingAccountName?: string; retryCall: Record<string, string>;
 }, client: GcpBootstrapClientPort, accessToken: string, setupProject: typeof runGcpProjectSetup): Promise<GcpBootstrapResult> {
-  const { project, projectId, displayName, scope, mode } = input;
+  const { project, projectId, displayName, scope, authorization } = input;
+  const mode: 'preview' | 'confirm' = isConfirmedAuthorization(authorization) ? 'confirm' : 'preview';
   const retained = getGcpProjectSetupContribution(project.id, projectId, 'bootstrap');
   if (!retained?.resources['google_project.hypervibe']) throw new Error('This existing Google project is not owned by the saved bootstrap setup on this computer.');
   const observe = () => Promise.all([client.getProject(projectId), client.getProjectBillingInfo(projectId)]);
@@ -24,7 +26,7 @@ export async function runGcpProjectRename(input: {
   const setup = await setupProject({ projectId: project.id, projectName: project.name, gcpProjectId: projectId, authenticationScope: scope,
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: accessToken, GOOGLE_PROJECT: projectId }, redact: [accessToken] },
     contribution: { id: 'bootstrap', configuration }, projectRename: review, reviewAfterVerification: true,
-    confirm: mode === 'confirm', gcpSetupPlanId: input.gcpSetupPlanId, requireBrowserApproval: input.requireBrowserApproval });
+    authorization, authorizationPolicy: 'plan_bound' });
   const result = { success: setup.success, mode, scope, target: { projectId, projectNumber: number, displayName }, observed: { projectDisplayName: current.displayName },
     planId: setup.planId, htmlPath: setup.htmlPath, actions: setup.actions };
   if (!setup.success) return { ...result, error: setup.error };

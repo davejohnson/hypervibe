@@ -68,11 +68,12 @@ it('reviews the applied Pub/Sub resource in the normal saved infrastructure plan
   vi.spyOn(shared, 'getGcpProjectSetupContribution').mockImplementation((_p, _g, key) => key.startsWith('observer_') ? previous : undefined);
   const setup = vi.spyOn(shared, 'runGcpProjectSetup').mockImplementation(async (p) => {
     expect(p.runtimeObservationAccess?.join(' ')).toContain('queue mail');
-    if (p.confirm) {
-      expect(p.gcpSetupPlanId).toBe(setupPlanId);
+    const confirmed = p.authorization.mode !== 'preview';
+    if (confirmed) {
+      expect(p.authorization.mode === 'preview' ? undefined : p.authorization.planId).toBe(setupPlanId);
       previous = p.contribution.configuration;
     }
-    return { success: true, mode: p.confirm ? 'confirm' : 'preview', planId: setupPlanId, actions: [] };
+    return { success: true, mode: confirmed ? 'confirm' : 'preview', planId: setupPlanId, actions: [] };
   });
   const first = await planInfrastructureEngine(ctx, input);
   if ('blocked' in first) throw Error(first.blocked.join(' '));

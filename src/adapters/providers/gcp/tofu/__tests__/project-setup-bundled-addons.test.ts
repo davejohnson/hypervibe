@@ -43,7 +43,8 @@ describe('first setup of a Google project whose environment declares storage', (
       inspectState: async () => ({ ok: true as const, present: false as const }), recoverTaintedResource: async () => ({ ok: true as const }) };
 
     const preview = await executeGcpProjectSetup(gcpSetupBackend, { projectId: 'local-fixture', gcpProjectId: projectId, dataDir,
-      auth: { env: {}, redact: [] }, contribution: { id: 'bootstrap', configuration }, extraContributions }, { engine });
+      auth: { env: {}, redact: [] }, contribution: { id: 'bootstrap', configuration }, extraContributions,
+      authorization: { mode: 'preview' } }, { engine });
 
     expect(preview.error).toBeUndefined();
     expect(preview.success).toBe(true);
