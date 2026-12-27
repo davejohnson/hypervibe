@@ -1,8 +1,20 @@
-import { engineKey, secretEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { engineKey, secretEngineKey, storageEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import type { PlanReportAction } from '../domain/plan/plan-report.js';
 import { secretReader } from './plan-report-map.js';
 
 type Subjects = Readonly<Record<string, string>>;
+
+/** A bucket grant names its intended service. The exact IAM member may be missing from the saved review. */
+export function bucketGrantTitle(action: PlanReportAction, actions: PlanReportAction[] = []) {
+  if (action.provider !== 'gcp' || action.kind !== 'storage' || action.type !== 'create'
+    || action.id !== 'storage:' + action.name || !action.fieldChanges?.includes('Change access from resource absent to permission to read and write objects.')
+    || !/^OpenTofu will create google_storage_bucket_iam_member\.\w+\.$/.test(action.reason ?? '')) return;
+  const prefix = 'OpenTofu will create google_storage_bucket_iam_member.' + storageEngineKey(action.name) + '_service_';
+  const targets = actions.filter(a => a.provider === 'gcp' && a.kind === 'service' && a.id === 'service:' + a.name
+    && /^[a-z][a-z0-9_-]*$/i.test(a.name) && action.reason === prefix + engineKey(a.name) + '.');
+  return action.verified && targets.length === 1
+    ? `Give the ${targets[0].name} access to files in “${action.name}”` : `Grant access to files in “${action.name}”`;
+}
 
 const googleDatabase = {
   'google_sql_database_instance.db': 'the PostgreSQL server',

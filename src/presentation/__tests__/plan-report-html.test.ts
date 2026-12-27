@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { planIdInSavedReport, type PlanReport, type PlanReportAction } from '../../domain/plan/plan-report.js';
+import { makePlanReport, planIdInSavedReport, type PlanReport, type PlanReportAction } from '../../domain/plan/plan-report.js';
 import { reviewDetail } from '../local-review.js';
 import { pageShell } from '../../application/local-paste-page.js';
 import { renderPlanReportHtml } from '../plan-report-html.js';
@@ -52,7 +52,7 @@ describe('standalone infrastructure plan report', () => {
     expect(html).not.toContain('data-action="' + stored.id + '"');
     expect(html).not.toContain('needs no action');
     expect(html).toContain('data-action="' + grant.id + '"');
-    expect(html).toContain('Needs your OK');
+    expect(html).not.toContain('Needs your OK');
 
     const mixed = renderPlanReportHtml(report([{ ...stored, type: 'create' }, { ...grant, type: 'destroy' }]));
     expect(rowsOf(mixed, 'create')).toBe(1);
@@ -95,11 +95,12 @@ describe('standalone infrastructure plan report', () => {
     expect(html.match(/class="action-row"/g)).toHaveLength(4);
   });
 
-  it('shows counts, confirmation flags, fields, blockers and warnings as static accessible text', () => {
+  it('shows costs, data risks, blockers and warnings without asking for approval in a row', () => {
     const html = renderPlanReportHtml(report([action('db', 'Catalog', {
       type: 'replace', requiresConfirm: true, billable: true, dataBearing: true, verified: false, fields: ['size'],
     })], { blocked: ['Choose target'], warnings: ['Check backup'] }));
-    for (const text of ['Replace', 'May incur charges', 'Needs your OK', 'Holds data',
+    expect(html).not.toContain('Needs your OK');
+    for (const text of ['Replace', 'May incur charges', 'Holds data',
       'Not confirmed with the provider when this plan was made', 'Choose target', 'Check backup']) {
       expect(html).toContain(text);
     }
@@ -159,7 +160,7 @@ describe('standalone infrastructure plan report', () => {
       // Badges summarize a plan too long to list whole.
       ...Array.from({ length: 10 }, (_, index) => action('more' + index, 'more' + index, { verified: false })),
     ]));
-    expect(html).toContain('<span class="badge" data-badge="confirm" title="1 step requires explicit confirmation." aria-label="1 step requires explicit confirmation.">1 flagged for confirmation</span>');
+    expect(html).not.toMatch(/data-badge="confirm"|flagged for confirmation/);
     expect(html).toContain('title="2 steps may incur provider charges."');
     expect(html).toContain('>2 may incur charges</span>');
     expect(html).toContain('title="1 step touches something that stores your data."');
@@ -264,6 +265,70 @@ describe('the review page states each fact once', () => {
     status: 'Awaiting approval', approval: { digest: 'a'.repeat(64) } }, '/v/token/', '/v/token/r/saved-id', [], 'csrf-token');
   const count = (html: string, text: string) => html.split(text).length - 1;
 
+  it('makes one decision for the whole plan and links each secret to its own evidence', () => {
+    const id = 'hv-production-gcp-wor-bb14d716';
+    const account = id + '@example-project.iam.gserviceaccount.com';
+    const grants = ['database-url', 'anthropic-api-key', 'documents-aws-access-key-id', 'documents-aws-secret-access-key'].map(key => {
+      const name = 'hv-production-gcp-' + key;
+      return action('secret-runtime-access:' + name + ':' + id, name, { kind: 'secret', requiresConfirm: true,
+        reason: 'On projects/123456789/secrets/' + name + ', grant Secret Accessor to serviceAccount:' + account + '.',
+        fieldChanges: ['Change access from resource absent to permission to read this secret.'] });
+    });
+    const input = report([...grants, action('service:worker', 'worker', { kind: 'service', type: 'update' }),
+      action('storage:documents', 'documents', { kind: 'storage', requiresConfirm: true, billable: true })],
+    { environment: 'production-gcp', cloudTarget: { provider: 'gcp', projectId: 'example-project' } });
+    const page = local(input);
+    expect(count(page, '<form ')).toBe(1);
+    expect(page).toContain('Approve all 6 actions');
+    expect(page).toContain('href="/v/token/">Leave without approving</a>');
+    expect(page).toContain('name="digest" value="' + 'a'.repeat(64) + '"');
+    expect(page).toContain('name="csrf" value="csrf-token"');
+    for (const html of [page, renderPlanReportHtml(input)]) {
+      const overview = html.split('class="plan-overview"')[1]?.split('</ul>')[0];
+      expect(overview).toContain('Allow the worker to read 4 secrets');
+      expect(overview).not.toContain(id);
+      expect(html).not.toMatch(/Needs your OK|flagged for confirmation|Change access from resource absent/);
+      expect(rowsOf(html, 'grant')).toBe(4);
+      for (const [i, grant] of grants.entries()) {
+        expect(overview).toContain('href="#action-' + i + '"');
+        const row = html.split('data-action="' + grant.id + '"')[1]?.split('</li>')[0] ?? '';
+        expect(row.split('</summary>')[0]).not.toContain(id);
+        expect(row).toContain(account);
+        expect(row).toContain(grant.name);
+        expect(row).not.toMatch(/<button|<form/);
+      }
+    }
+    const other = local({ ...input, environment: 'other' });
+    expect(other).not.toContain('Allow the worker to read');
+    expect(other).toContain(id);
+    const changed = local({ ...input, actions: input.actions.map(a => ({ ...a, verified: false })) });
+    expect(changed).not.toContain('Allow the worker to read 4 secrets');
+    expect(changed).toContain('Not confirmed with the provider');
+  });
+
+  it('distinguishes a bucket permission from a new bucket and keeps an unidentified recipient visible', () => {
+    const address = 'google_storage_bucket_iam_member.storage_documents_service_worker';
+    const input = makePlanReport({ project: 'Example', environment: 'production', planId: 'saved-id', scope: 'infrastructure-engine',
+      actions: [
+        { id: 'storage:documents', type: 'create', resource: { kind: 'storage', name: 'documents', provider: 'gcp' },
+          reason: 'OpenTofu will create ' + address + '.', verified: true, billable: true, requiresConfirm: true, diff: [
+            { field: address + '.member', from: 'resource absent', to: 'unknown' },
+            { field: address + '.role', from: 'resource absent', to: 'permission to read and write objects' },
+          ] },
+        { id: 'service:worker', type: 'update', resource: { kind: 'service', provider: 'gcp', name: 'worker' }, verified: true,
+          diff: [{ field: 'google_cloud_run_v2_worker_pool.template.0.service_account' }] },
+      ] });
+    const summary = local(input).split('<form ')[0];
+    expect(summary).toContain('Give the worker access to files in “documents”');
+    expect(summary).toContain('delete files');
+    expect(summary).toContain('The review does not identify the Google account.');
+    expect(summary).toContain('Storage and requests may incur charges');
+    expect(summary).toContain('Change the Google account the worker runs as.');
+    expect(local({ ...input, actions: input.actions.slice(0, 1) })).toContain('Grant access to files in “documents”');
+    expect(summary).not.toContain('resource absent');
+    expect(local(input)).toContain(address);
+  });
+
   // Earlier plans saved the access review and native operations as a single string.
   const monitoring = report([action('gcp-monitoring:setup-123', 'production', {
     kind: 'environment', type: 'update', billable: true, requiresConfirm: true,
@@ -299,7 +364,7 @@ describe('the review page states each fact once', () => {
       expect(html).toContain('db-123');
       expect(html).not.toContain('alert. create web');
     }
-    expect(local(monitoring)).toContain('Your agent then has permission to carry out this plan immediately.');
+    expect(local(monitoring)).toContain('Your approval covers the entire plan. Your agent can apply it immediately.');
   });
 
   it('names the monitoring reader even if the native grant already exists', () => {
