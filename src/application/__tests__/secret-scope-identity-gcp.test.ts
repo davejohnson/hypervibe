@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import { GoogleAuth } from 'google-auth-library';
 import { createCommandContext } from '../context.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import * as googleIdentity from '../../adapters/providers/gcp/gcp-ai-identity.js';
+import * as localSetup from '../local-paste-page.js';
+import { connectAiOidcForProject } from '../ai-oidc-setup.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
@@ -317,13 +321,13 @@ const projectPolicy = (value: SecretScopeSetupInput) => ({ etag: 'fixture', vers
   ...value.identities.map(identity => ({ role: accessor, members: [`serviceAccount:${identity.email}`], ...(identity.excludedSecretIds.length ? { condition: secretExclusionCondition(value.projectNumber, identity.excludedSecretIds) } : {}) })),
 ] });
 /** Google's answers, keyed by what the real client asks for. */
-function google(value: SecretScopeSetupInput, overrides: { account?: (email: string) => unknown; secretStatus?: number; secretPolicy?: unknown; accountPolicy?: unknown } = {}) {
+function google(value: SecretScopeSetupInput, overrides: { account?: (email: string) => unknown; projectPolicy?: unknown; secretStatus?: number; secretPolicy?: unknown; accountPolicy?: unknown } = {}) {
   const calls: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
   const fetchImpl = (async (url: string | URL) => {
     const target = String(url);
     calls.push(target);
-    if (target.includes('cloudresourcemanager.googleapis.com')) return json(projectPolicy(value));
+    if (target.includes('cloudresourcemanager.googleapis.com')) return json(overrides.projectPolicy ?? projectPolicy(value));
     if (target.includes('secretmanager.googleapis.com')) return json(overrides.secretPolicy ?? { etag: 'e' }, overrides.secretStatus ?? 200);
     if (new URL(target).pathname.endsWith(':getIamPolicy')) return json(overrides.accountPolicy ?? { etag: 'e', bindings: [] });
     const email = decodeURIComponent(target.split('/serviceAccounts/')[1]!);
@@ -332,6 +336,126 @@ function google(value: SecretScopeSetupInput, overrides: { account?: (email: str
   return { fetchImpl, calls };
 }
 
+describe('a dedicated runtime identity before and after AI federation', () => {
+  const worker = gcpServiceIdentityEmail(projectId, 'staging', 'worker');
+  const hosting = { provider: 'cloudrun', gcpRuntimeSecretGrants: 'per-secret' };
+  const service = { workloadKind: 'worker', gcpRuntimeIdentity: 'dedicated' };
+  const configuration = (secrets: Record<string, unknown>) => projectSpecSchema.parse({
+    version: 1, project: 'clone', secrets, environments: { staging: {
+      hosting, services: { web: {}, worker: service },
+      migrations: { mode: 'releaseCommand', command: 'clone migrate' },
+    } },
+  });
+  const targets = { ownership: 'federated', environments: ['staging'], services: ['worker'] };
+
+  it.each([false, true])('keeps project IAM for secrets intact and verifies the account (migration restriction %s)', async migrated => {
+    const spec = configuration({ SOURCE_KEY: delegated });
+    const input = setupInput(spec);
+    expect(input.identities.map(i => i.email)).toEqual([worker]);
+    const setup = buildSecretScopeConfiguration(input);
+    const address = projectIamAddress('serviceAccount:' + runtime, accessor);
+    const condition = { title: 'hv-copy-secret-example', expression: '!resource.name.startsWith("projects/123456789/secrets/hv-transfer-example/")' };
+    const prior = { project: projectId, member: 'serviceAccount:' + runtime, role: accessor, ...(migrated && { condition: [condition] }) };
+    const original = { files: { 'project-setup.tf.json': { resource: { google_project_iam_member: { [address.split('.')[1]!]: prior } } } }, resources: {} };
+    const composed = composeGcpProjectConfiguration({ original, setup });
+    const members = files(composed)['project-setup.tf.json']!.resource!.google_project_iam_member!;
+    expect(Object.values(members).filter(m => m.role === accessor)).toEqual([prior]);
+    const projectPolicy = { version: 3, etag: 'old', bindings: [{ role: accessor, members: [prior.member], ...(migrated && { condition }) }] };
+    saveContribution(setup);
+    recordVerifiedSecretScope(project.id, { ...input, accountIds: { [worker]: '1234567890' } });
+    vi.stubGlobal('fetch', google(input, { projectPolicy }).fetchImpl);
+    const origins = { [SOURCE]: { name: 'projects/123456789/secrets/' + SOURCE, createTime: 'original' } };
+    expect(await gate(spec, origins)).toMatchObject({ identities: { worker }, dedicatedRuntimeAccounts: { [worker]: '1234567890' }, warnings: [] });
+    const federated = configuration({
+      OPENAI_API_KEY: { ...targets, provider: 'openai', federation: { identityProviderId: 'wip_1', serviceAccountId: 'sa_2' } },
+      ANTHROPIC_API_KEY: { ...targets, provider: 'anthropic', federation: { federationRuleId: 'fdrl_1', organizationId: 'org_fixture' } },
+    });
+    expect(await gate(federated, origins)).toMatchObject({ identities: { worker }, warnings: [] });
+    const workloads = buildEngineInput(federated, 'staging', { gcpProjectId: projectId, region: 'us-west1',
+      runtimeServiceAccountEmail: runtime, resourceNameFor: name => name, serviceIdentities: { worker } });
+    expect(workloads.services.find(s => s.logicalName === 'worker')).toMatchObject({ runtimeServiceAccountEmail: worker,
+      env: { ANTHROPIC_FEDERATION_RULE_ID: 'fdrl_1', OPENAI_IDENTITY_PROVIDER_ID: 'wip_1' } });
+    for (const other of [workloads.services.find(s => s.logicalName === 'web'), workloads.releaseJob]) {
+      expect(other?.runtimeServiceAccountEmail).toBe(runtime);
+      expect(Object.keys(other?.env ?? {}).filter(key => /^(OPENAI|ANTHROPIC)_/.test(key))).toEqual([]);
+    }
+    projectPolicy.bindings.push({ role: accessor, members: ['serviceAccount:' + worker] });
+    expect((await gate(spec, origins)).blocked).toContain(worker);
+  });
+
+  it('pins the Google subject through setup, rollback and repeated confirmation, even if the email is reused', async () => {
+    const spec = configuration({});
+    const input = setupInput(spec);
+    const projectPolicy = { etag: 'e', bindings: [] };
+    const prepare = () => prepareGcpSecretScope(ctx, {
+      project, spec, environmentName: 'staging', gcpProjectId: projectId, adminToken: async () => 'test', confirm: true,
+      dependencies: { projectNumber: async () => input.projectNumber,
+        setup: async params => { saveContribution(params.contribution.configuration); return { success: true, mode: 'confirm' }; } },
+    });
+    vi.stubGlobal('fetch', google(input, { projectPolicy }).fetchImpl);
+    expect(await prepare()).toMatchObject({ success: true });
+    const saved = readVerifiedSecretScope(project.id, projectId);
+    expect(saved?.accountIds).toEqual({ [worker]: '1234567890' });
+    const rollback = configuration({});
+    delete rollback.environments.staging!.services.worker!.gcpRuntimeIdentity;
+    expect(await gate(rollback)).toMatchObject({ identities: {}, dedicatedRuntimeAccounts: saved?.accountIds });
+    vi.stubGlobal('fetch', google(input, { projectPolicy, account: email => ({
+      name: `projects/${projectId}/serviceAccounts/${email}`, projectId, email, uniqueId: '9876543210',
+    }) }).fetchImpl);
+    for (const current of [spec, rollback]) expect((await gate(current)).blocked).toContain('different Google account');
+    expect(await prepare()).toMatchObject({ success: false });
+    expect(readVerifiedSecretScope(project.id, projectId)).toEqual(saved);
+    recordVerifiedSecretScope(project.id, { ...saved!, accountIds: undefined });
+    expect((await gate(spec)).blocked).toContain('no verified Google account ID');
+  });
+
+  it('refuses AI trust if the web account gains token creation while the setup form is open', async () => {
+    SqliteAdapter.resetInstance();
+    SqliteAdapter.getInstance(path.join(directory, 'oidc.db')).migrate();
+    try {
+      const command = createCommandContext();
+      const local = command.repos.projects.create({ name: 'clone', gitRemoteUrl: 'https://github.com/example/clone', policies: project.policies });
+      command.repos.environments.create({ projectId: local.id, name: 'staging' });
+      const credentials = command.repos.connections.create({ provider: 'cloudrun', scope: 'example/clone', credentialsEncrypted: command.secretStore.encryptObject({
+        projectId, runtimeServiceAccountEmail: runtime, credentials: JSON.stringify({ type: 'service_account', client_email: deploy, private_key: 'fixture' }),
+      }) });
+      command.repos.connections.updateStatus(credentials.id, 'verified');
+      const spec = configuration({});
+      new ProjectSpecRepository().insert(local.id, 1, spec);
+      const input = setupInput(spec);
+      saveContribution(buildSecretScopeConfiguration(input), {}, local.id);
+      recordVerifiedSecretScope(local.id, { ...input, accountIds: { [worker]: '1234567890' } });
+      const bindings: { role: string; members: string[] }[] = [];
+      const role = 'roles/iam.serviceAccountOpenIdTokenCreator';
+      vi.stubGlobal('fetch', google(input, { projectPolicy: { etag: 'e', bindings } }).fetchImpl);
+      vi.spyOn(CloudRunAdapter.prototype, 'engineAccessToken').mockResolvedValue('test-token');
+      vi.spyOn(googleIdentity, 'verifiedGoogleAiAccount').mockResolvedValue({ gcpServiceAccountEmail: worker, subject: '1234567890' });
+      const page = vi.spyOn(localSetup, 'servePastePage').mockImplementation(async ({ accept, provider, scope }) => {
+        bindings.push({ role, members: ['serviceAccount:' + runtime] });
+        expect(await accept('fixture')).toMatchObject({ ok: false, error: expect.stringContaining(role) });
+        return { status: 'failed', provider, scope, message: 'Stopped before provisioning' };
+      });
+      const fetchImpl = vi.fn(async () => { throw new Error('Unexpected provider call'); });
+      const connect = () => connectAiOidcForProject({ project: local, provider: 'anthropic', environment: 'staging', service: 'worker', fetchImpl });
+      await connect();
+      await expect(connect()).rejects.toThrow(role);
+      expect(page).toHaveBeenCalledOnce();
+      expect(fetchImpl).not.toHaveBeenCalled();
+    } finally {
+      vi.restoreAllMocks();
+      SqliteAdapter.resetInstance();
+    }
+  });
+
+  it('refuses a borrowed release identity, an on-demand worker and a stored secret restricted to the worker', () => {
+    const spec = configuration({});
+    const env = spec.environments.staging!;
+    for (const services of [{ worker: service }, { web: {}, worker: { ...service, mode: 'on-demand' } }]) {
+      expect(projectSpecSchema.safeParse({ ...spec, environments: { staging: { ...env, services } } }).success).toBe(false);
+    }
+    expect(() => configuration({ SOURCE_KEY: { ...delegated, services: ['worker'] } })).toThrow(/cannot be combined/);
+  });
+});
 
 describe('verifying the live project after setup', () => {
   const input = () => {
@@ -363,7 +487,7 @@ describe('verifying the live project after setup', () => {
     expect(secretScopeDirectGrantProblems(value, {}, unread)).toEqual([expect.stringContaining('was not read')]);
   });
 
-  it.each(['roles/editor', 'roles/iam.serviceAccountUser', 'roles/iam.serviceAccountTokenCreator', 'roles/iam.serviceAccountKeyAdmin', 'roles/run.admin', 'roles/run.developer', 'roles/owner'])(
+  it.each(['roles/editor', 'roles/iam.serviceAccountUser', 'roles/iam.serviceAccountTokenCreator', 'roles/iam.serviceAccountOpenIdTokenCreator', 'roles/iam.serviceAccountKeyAdmin', 'roles/run.admin', 'roles/run.developer', 'roles/owner'])(
     'rejects %s on the project for a workload identity', (role) => {
       const value = input();
       const policy = projectPolicy(value);

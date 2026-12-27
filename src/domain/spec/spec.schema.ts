@@ -18,6 +18,7 @@ import {
   type CloudRuntimeHostingProvider,
 } from '../services/workload-identity-federation.js';
 import { SECRET_SERVICE_SCOPE_PROVIDERS } from '../services/secret-service-scope.js';
+import { gcpReleaseServiceName } from '../services/gcp-runtime-env.js';
 import { canonicalizeJson } from '../../lib/canonical-json.js';
 import { nativeDatabaseProvider, sharedCloudSqlConnections, sharedDatabaseServerDefaults, withDefaultDatabaseProvider, withoutEngineFlag } from './database-defaults.js';
 import { dnsHostnameBelongsToZone, dnsHostnameSchema, dnsSpecSchema } from './dns.schema.js';
@@ -93,6 +94,7 @@ export const serviceSpecSchema = z.object({
   workloadKind: z.enum(['web', 'worker', 'cron'], {
     error: () => ({ message: "workloadKind 'job' was removed; use 'worker' (always-on) or 'cron' (scheduled, requires cronSchedule). See README migration notes." }),
   }).default('web'),
+  gcpRuntimeIdentity: z.literal('dedicated').optional(),
   startCommand: z.string().min(1).optional(),
   releaseCommand: z.string().min(1).optional(),
   healthCheckPath: z.string().regex(HEALTH_CHECK_PATH_PATTERN, HEALTH_CHECK_PATH_ERROR).optional(),
@@ -2324,6 +2326,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
   }
   for (const [serviceName, service] of Object.entries(environment.services)) {
+    if (service.gcpRuntimeIdentity && (environment.hosting.provider !== 'cloudrun' || !environment.hosting.gcpRuntimeSecretGrants
+      || service.onDemand || service.mode === 'on-demand' || gcpReleaseServiceName(environment) === serviceName)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'gcpRuntimeIdentity'],
+        message: 'A dedicated Google identity requires per-secret grants and a Cloud Run workload that neither runs on demand nor shares its identity with the release job.' });
+    }
     if (!['cloudrun', 'aws', 'azure'].includes(environment.hosting.provider)
       && (service.minInstances !== undefined || service.maxInstances !== undefined || service.concurrency !== undefined)) {
       ctx.addIssue({
@@ -3142,11 +3149,11 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
             }
           }
           if (environment.hosting.provider === 'cloudrun') {
-            if (environment.hosting.gcpRuntimeSecretGrants) {
+            if (environment.hosting.gcpRuntimeSecretGrants && secret.services.some(name => !environment.services[name]?.gcpRuntimeIdentity)) {
               ctx.addIssue({
                 code: z.ZodIssueCode.custom,
                 path: ['secrets', key, 'services'],
-                message: `federated credential "${key}" is limited to named services, which cannot be combined with gcpRuntimeSecretGrants in "${environmentName}": that setting grants each secret to the shared runtime identity`,
+                message: `Federated credential "${key}" cannot be combined with gcpRuntimeSecretGrants in "${environmentName}" until each named service declares gcpRuntimeIdentity="dedicated".`,
               });
             }
             for (const serviceName of secret.services) {

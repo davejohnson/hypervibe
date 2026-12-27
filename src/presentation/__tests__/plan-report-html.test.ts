@@ -25,6 +25,18 @@ const filler = ['one', 'two', 'three'].map(name => action('filler:' + name, 'fil
 const rowsOf = (html: string, type: string) => (html.match(new RegExp(`class="action-row" data-action="[^"]*" data-type="${type}"`, 'g')) ?? []).length;
 
 describe('standalone infrastructure plan report', () => {
+  it('distinguishes two accounts on one secret from deleting the secret', () => {
+    const key = 'hv-staging-shared';
+    const account = 'hv-staging-worker-01234567';
+    const grant = action('secret-runtime-access:' + key, key, { kind: 'secret', requiresConfirm: true,
+      reason: 'On projects/123456789/secrets/' + key + ', grant Secret Accessor to serviceAccount:shared-runtime@example-project.iam.gserviceaccount.com.' });
+    const html = renderPlanReportHtml(report([grant, { ...grant, id: grant.id + ':' + account, type: 'destroy', reason: undefined }, ...filler]));
+    expect(rowsOf(html, 'grant')).toBe(1);
+    expect(rowsOf(html, 'revoke')).toBe(1);
+    expect(rowsOf(html, 'destroy')).toBe(0);
+    expect(html).toContain('Allow shared-runtime to read ' + key);
+    expect(html).toContain('Remove permission for ' + account + ' to read ' + key);
+  });
   it('distinguishes the stored secret and its read permission, including previously saved plans', () => {
     const key = 'hv-example-api-key';
     const stored = action('secret-container:' + key, key, { kind: 'secret', type: 'noop' });

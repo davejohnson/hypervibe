@@ -3,6 +3,8 @@
 // into such words, drops the ones that only restate the action, and decides which warnings ask something
 // of the reader. The exact record always stays in the action's details.
 
+export const secretGrantReason = /^On projects\/\S+, (?:grant|remove) Secret Accessor (?:to|from) serviceAccount:([a-z][a-z0-9-]{5,29})@\S+$/;
+
 /** A record that says no more than the action's own title does. */
 const restatesTheTitle = [
   /^(?:In sync|OpenTofu reports no changes|Service configuration differs|Configuration differs)[.!]?$/i,
@@ -11,7 +13,7 @@ const restatesTheTitle = [
   /^Object storage bucket "[^"]+" is not deployed\.?$/,
   /^TestFlight group "[^"]+" does not exist\.?$/,
   /^GitHub Actions deploy workflow \S+ is missing\.?$/,
-  /^On projects\/\S+, (?:grant|remove) Secret Accessor (?:to|from) serviceAccount:\S+$/,
+  secretGrantReason,
   /^Delegated secret \S+ has not been supplied by .+$/,
 ];
 

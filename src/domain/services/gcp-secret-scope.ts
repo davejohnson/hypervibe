@@ -27,16 +27,16 @@ export function gcpScopedSecrets(spec: ScopeSpec, environmentName: string): Reco
     .sort(([a], [b]) => a.localeCompare(b)));
 }
 
-/** Services that some limited secret or service-scoped federated OIDC credential names; each runs as its own identity. */
+/** A service can own its account before an external provider binds a credential to it. */
 export function gcpScopedServices(spec: ScopeSpec, environmentName: string): string[] {
-  const declared = Object.keys(spec.environments[environmentName]?.services ?? {});
+  const declared = spec.environments[environmentName]?.services ?? {};
   const named = new Set([
     ...Object.values(gcpScopedSecrets(spec, environmentName)).flat(),
     ...Object.values(spec.secrets ?? {})
       .filter((secret) => secret.ownership === 'federated' && secret.services && secret.environments.includes(environmentName))
       .flatMap((secret) => secret.services ?? []),
   ]);
-  return declared.filter((service) => named.has(service)).sort();
+  return Object.keys(declared).filter(service => declared[service]?.gcpRuntimeIdentity || named.has(service)).sort();
 }
 
 /** Service account id (6-30 characters) for one service of one environment. */
@@ -62,7 +62,7 @@ export function gcpSecretScopeProblems(spec: ScopeSpec, environmentName: string)
     .filter(([, secret]) => secret.services && secret.environments.includes(environmentName))
     .map(([key, secret]) => [key, secret.services!] as const)
     .sort(([a], [b]) => a.localeCompare(b));
-  if (scopedServices.length && (environment.hosting as { gcpRuntimeSecretGrants?: string }).gcpRuntimeSecretGrants) {
+  if (environment.hosting.gcpRuntimeSecretGrants && (Object.keys(scoped).length || scopedServices.some(service => !environment.services[service]?.gcpRuntimeIdentity))) {
     const keys = allScopedEntries.map(([key]) => key);
     problems.push(`${environmentName} sets gcpRuntimeSecretGrants, which grants each secret to the shared runtime identity. It cannot be combined with secrets limited to named services (${keys.join(', ')}). Remove one of the two.`);
   }
@@ -103,6 +103,8 @@ export interface GcpSecretScopeIdentity {
 
 /** The reviewed content of the project-setup contribution, without Google's project number. */
 export interface GcpSecretScopeDescriptor {
+  /** The environment owns the individual grants. Project setup owns only the service accounts. */
+  perSecret?: true;
   gcpProjectId: string;
   runtimeServiceAccountEmail: string;
   identities: GcpSecretScopeIdentity[];
@@ -123,14 +125,20 @@ export function gcpSecretScopeDescriptor(params: {
   environments: GcpSecretScopeEnvironment[];
   retained?: Array<Pick<GcpSecretScopeIdentity, 'environment' | 'service'>>;
   /** The setup already saved. A missing workload record never widens an exclusion it holds. */
-  previous?: Pick<GcpSecretScopeDescriptor, 'identities' | 'runtimeExcludedSecretIds'>;
+  previous?: Pick<GcpSecretScopeDescriptor, 'identities' | 'runtimeExcludedSecretIds' | 'perSecret'>;
 }): GcpSecretScopeDescriptor {
   const { spec, gcpProjectId, runtimeServiceAccountEmail } = params;
   const pairs = new Map<string, { environment: string; service: string }>();
+  const modes = new Set<boolean>();
+  if (params.previous) modes.add(Boolean(params.previous.perSecret));
   for (const entry of params.retained ?? []) pairs.set(`${entry.environment}/${entry.service}`, { environment: entry.environment, service: entry.service });
   for (const environment of params.environments) {
-    for (const service of gcpScopedServices(spec, environment.name)) pairs.set(`${environment.name}/${service}`, { environment: environment.name, service });
+    for (const service of gcpScopedServices(spec, environment.name)) {
+      modes.add(Boolean(spec.environments[environment.name]?.services[service]?.gcpRuntimeIdentity));
+      pairs.set(`${environment.name}/${service}`, { environment: environment.name, service });
+    }
   }
+  if (modes.size > 1) throw new Error('This Google project cannot mix service accounts using individual secret grants with accounts using project-wide secret conditions.');
   const limited = params.environments.flatMap((environment) => Object.entries(gcpScopedSecrets(spec, environment.name))
     .map(([key, services]) => ({ environment, secretId: engineSecretId(environment.name, key), services })));
   /** No workload that runs (or may run) as this identity still references the secret. */
@@ -160,7 +168,7 @@ export function gcpSecretScopeDescriptor(params: {
     throw new Error('Two services resolve to the same service identity name. Rename one of them.');
   }
   return {
-    gcpProjectId, runtimeServiceAccountEmail, identities,
+    gcpProjectId, runtimeServiceAccountEmail, identities, ...(modes.has(true) ? { perSecret: true as const } : {}),
     runtimeExcludedSecretIds: limited.filter((secret) => released(runtimeServiceAccountEmail, true, secret)).map((secret) => secret.secretId).sort(),
   };
 }

@@ -122,6 +122,24 @@ afterEach(() => {
 });
 
 describe('GCP CI release access with existing per-service secret scoping', () => {
+  it('retains the verified Google account ID privately when adding the release identity', async () => {
+    const input = { ...baseSecretScope, perSecret: true as const, runtimeExcludedSecretIds: [],
+      identities: [{ ...baseSecretScope.identities[1]!, excludedSecretIds: [] }] };
+    const accountIds = { [WORKER_IDENTITY]: '1234567890' };
+    writeManifest({ [GCP_SECRET_SCOPE_CONTRIBUTION]: buildSecretScopeConfiguration(input) });
+    recordVerifiedSecretScope(PROJECT_ID, { ...input, accountIds }, directory);
+    const observe = vi.fn(async () => [] as string[]);
+    const preview = await grantCiReleaseAccess({ ...baseAccess, observeSecretScope: observe });
+    const catalog = new LocalReviewCatalog(directory);
+    catalog.approve(preview.planId!, catalog.get(preview.planId!)!.approval!.digest);
+    const applied = await grantCiReleaseAccess({ ...baseAccess, confirm: true, requireBrowserApproval: true,
+      gcpSetupPlanId: preview.planId!, observeSecretScope: observe });
+    expect(applied.success).toBe(true);
+    expect(observe).toHaveBeenCalledWith(baseAccess.adminToken, expect.objectContaining({ accountIds }));
+    expect(readVerifiedSecretScope(PROJECT_ID, GCP_PROJECT_ID, directory)?.accountIds).toEqual(accountIds);
+    expect(JSON.stringify(plannedConfigurations)).not.toContain('1234567890');
+  });
+
   it('bundles per-service actAs grants, orders them after ci_release, discloses them in browser review, and keeps secret-scope verified', async () => {
     const initialSecretScope = buildSecretScopeConfiguration(baseSecretScope);
     writeManifest({ [GCP_SECRET_SCOPE_CONTRIBUTION]: initialSecretScope });

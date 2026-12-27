@@ -102,6 +102,7 @@ import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { CloudRunAdapter } from '../adapters/providers/gcp/cloudrun.adapter.js';
 import {
   buildCloudRunConfiguration,
+  runtimeGrantKey,
   planWithCloudRunRevisionMinimums,
   gcpEngineAuthentication,
   gcpEngineBackend,
@@ -1749,6 +1750,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     extraDomains: [...desiredDomains.map(item => item.domain), ...retiredDomains].filter(domain => ownerFor(domain) !== 'gcp-domain'),
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     ...(secretScope.active ? { serviceIdentityAddresses: true } : {}),
+    ...(secretScope.dedicatedRuntimeAccounts && { dedicatedRuntimeAccounts: Object.keys(secretScope.dedicatedRuntimeAccounts) }),
     storage: Object.entries(environmentSpec!.storage ?? {}).map(([name, storage]) => ({
       name, bucketName: engineBucketName(context.gcpProjectId, environmentName, name), location: storage.region, injectInto: storage.injectInto,
       ...(storage.access === 's3' ? { s3: { wired: s3Ready.includes(name) } } : {}),
@@ -1767,7 +1769,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const result = await engine.plan({ backend: gcpEngineBackend, configuration: configure(adopt), auth: context.auth,
       state: context.state, planId, verifyPlannedChanges: shown => {
         if (options.teardown) plannedTeardownIds = teardownResourceIds(shown, context.gcpProjectId, context.region);
-        grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail);
+        grantChanges = runtimeSecretGrantChanges(shown, context.gcpProjectId, context.runtimeServiceAccountEmail, Object.keys(secretScope.dedicatedRuntimeAccounts ?? {}));
         if (workerSettings?.changed && !reviewHostWorkerSettings(shown, { ...setupScope, projectId: context.gcpProjectId }, workerSettings.desired)) {
           databaseBlocker = 'The saved engine plan does not preserve the verified host and its other database flags.';
           return false;
@@ -1859,17 +1861,21 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const scopeWorkloads = secretScope.active ? plannedScopeWorkloads(input) : undefined;
   if (scopeWorkloads) recordAppliedWorkloads(project.id, context.environment.id, scopeRecordsAtPlan(scopeWorkloads, planned.actions));
   const grantActions = planned.actions.filter(action => action.id.startsWith('secret-runtime-access:') && action.type !== 'noop');
-  if (grantActions.length !== grantChanges.length || !grantActions.every(action =>
-    grantChanges.some(grant => action.id === `secret-runtime-access:${grant.secretId}`))) {
+  const changeIds = new Set(grantChanges.map(grant => 'secret-runtime-access:' + runtimeGrantKey(grant.secretId, grant.accountId)));
+  if (changeIds.size !== grantChanges.length || grantActions.length !== grantChanges.length || !grantActions.every(action => changeIds.has(action.id))) {
     return { blocked: ['The engine changes could not be matched to the reviewed secret grants.'] };
   }
   const runtimeGrants: Record<string, ReviewedRuntimeSecretGrant> = {};
   const reviewGrant = runtimeSecretGrantReviewer(token, context.gcpProjectId, context.environment.id);
   for (const grant of grantChanges) {
+    if (grant.accountId && grant.after && !Object.values(scopeWorkloads ?? {}).some(workload =>
+      grant.after === 'serviceAccount:' + workload.identity && workload.secretIds.includes(grant.secretId))) {
+      return { blocked: ['The proposed secret grant does not match a workload that uses the secret.'] };
+    }
     const checked = await reviewGrant(grant);
     if ('blocked' in checked) return { blocked: [checked.blocked] };
     if (grant.before && !sameGrantOrigin(engineBinding, checked)) return { blocked: [originalSecretRequired(grant.secretId)] };
-    runtimeGrants[`secret-runtime-access:${grant.secretId}`] = checked;
+    runtimeGrants['secret-runtime-access:' + runtimeGrantKey(grant.secretId, grant.accountId)] = checked;
   }
 
   // Releases push to the repository in this environment's region; project setup made only one.
@@ -2079,6 +2085,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(Object.keys(runtimeGrants).length ? { runtimeGrants } : {}),
     ...(googleHttps.observed && { frontend: { phase: googleHttps.observed.phase, fingerprint: googleHttps.observed.fingerprint } }),
     ...(scopeWorkloads ? { scopeWorkloads } : {}),
+    ...(secretScope.dedicatedRuntimeAccounts && { dedicatedRuntimeAccounts: secretScope.dedicatedRuntimeAccounts }),
     ...(workerSettings?.changed && { workerSettingsFingerprint: workerSettings.fingerprint }),
     ...(reviewedSetupLogin ? { setupLogin: reviewedSetupLogin } : {}),
     ...(retireSetupLogin ? { retiredSetupLoginInstance: instanceName } : {}),
@@ -2252,6 +2259,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     runtimeAccount?: string;
     frontend?: Pick<FrontendObservation, 'phase' | 'fingerprint'>;
     scopeWorkloads?: Record<string, GcpAppliedWorkload>;
+    dedicatedRuntimeAccounts?: Record<string, string>;
     imageRepository?: { planId: string; state: EngineStateIdentity };
     sharedDatabase?: unknown; serverRemoval?: boolean;
     domainClaims?: EngineBinding['domainClaims']; cancelledDomainProofs?: Record<string, { zoneFingerprint: string; connectionId: string }> } };
@@ -2302,6 +2310,15 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     }
   }
   const token = await context.adapter.engineAccessToken();
+
+  if (reviewed.dedicatedRuntimeAccounts) {
+    const access = await gcpSecretScopeGate(ctx, params.project, params.spec, environmentName, {
+      gcpProjectId: context.gcpProjectId, runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, accessToken: async () => token,
+    });
+    if (access.blocked || !isDeepStrictEqual(access.dedicatedRuntimeAccounts, reviewed.dedicatedRuntimeAccounts)) {
+      return { kind: 'blocked', reason: access.blocked ?? 'The dedicated runtime accounts changed after review. Run hv_plan again.' };
+    }
+  }
 
   const removingHost = Boolean(reviewed.teardown || !params.spec.environments[environmentName]?.database);
   const host = await resolveDatabaseHost(ctx, params.project, params.spec, context, removingHost);
@@ -2600,7 +2617,10 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       const binding = (ctx.repos.environments.findById(context.environment.id)?.platformBindings.engine as EngineBinding | undefined) ?? {};
       for (const member of grantMembers) {
         const grant = reviewed.runtimeGrants?.[member.id];
-        if (!grant || grant.secretId !== member.resource.name || member.id !== `secret-runtime-access:${grant.secretId}` || (grant.after && grant.after !== `serviceAccount:${context.runtimeServiceAccountEmail}`)) {
+        const email = grant?.accountId ? `${grant.accountId}@${context.gcpProjectId}.iam.gserviceaccount.com` : context.runtimeServiceAccountEmail;
+        if (!grant || grant.secretId !== member.resource.name || member.id !== 'secret-runtime-access:' + runtimeGrantKey(grant.secretId, grant.accountId)
+          || (grant.accountId && (!reviewed.dedicatedRuntimeAccounts?.[email] || (grant.before && grant.before !== 'serviceAccount:' + email)))
+          || (grant.after && grant.after !== 'serviceAccount:' + email)) {
           return stop('The runtime identity differs from the reviewed secret access plan. Run hv_plan again.');
         }
         if (grant.before && !sameGrantOrigin(binding, grant)) return stop(originalSecretRequired(grant.secretId));
@@ -2731,7 +2751,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
 }
 
 function sameGrantOrigin(binding: EngineBinding, grant: ReviewedRuntimeSecretGrant): boolean {
-  const saved = binding.runtimeSecretGrantOrigins?.[grant.secretId];
+  const saved = binding.runtimeSecretGrantOrigins?.[runtimeGrantKey(grant.secretId, grant.accountId)];
   return saved?.name === grant.name && saved?.createTime === grant.createTime;
 }
 function originalSecretRequired(id: string): string {
@@ -2849,8 +2869,9 @@ async function recordServiceBindings(
     if (member.id.startsWith('secret-runtime-access:')) {
       const grant = runtimeGrants![member.id]!;
       const origins = { ...engine.runtimeSecretGrantOrigins };
-      if (member.type === 'destroy') delete origins[grant.secretId];
-      else origins[grant.secretId] = { name: grant.name, createTime: grant.createTime };
+      const key = runtimeGrantKey(grant.secretId, grant.accountId);
+      if (member.type === 'destroy') delete origins[key];
+      else origins[key] = { name: grant.name, createTime: grant.createTime };
       engine.runtimeSecretGrantOrigins = origins;
       continue;
     }

@@ -28,14 +28,14 @@ import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
 import { getGcpProjectSetupContribution, getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION } from '../domain/services/gcp-secret-scope.js';
 import { buildSecretScopeConfiguration, readSecretScopeInput, type SecretScopeSetupInput } from '../adapters/providers/gcp/tofu/secret-scope-setup.js';
-import { observeSecretScope, readVerifiedSecretScope, recordVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
+import { observeSecretScope, readVerifiedSecretScope, recordVerifiedSecretScope, type VerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
 import type { EngineConfiguration } from '../domain/ports/infrastructure-engine.port.js';
 export { CI_RELEASE_ACCOUNT_ID, CI_POOL_ID, CI_PROVIDER_ID, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 function inspectSavedSecretScope(projectId: string, gcpProjectId: string):
   | undefined
   | { invalid: true }
-  | { invalid: false; input: SecretScopeSetupInput; identities: string[]; needsUpdate: boolean; verifyAfterApply: boolean } {
+  | { invalid: false; input: VerifiedSecretScope; identities: string[]; needsUpdate: boolean; verifyAfterApply: boolean } {
   const saved = getGcpProjectSetupContribution(projectId, gcpProjectId, GCP_SECRET_SCOPE_CONTRIBUTION);
   if (!saved) return undefined;
   const existing = readSecretScopeInput(saved);
@@ -50,7 +50,7 @@ function inspectSavedSecretScope(projectId: string, gcpProjectId: string):
     && isDeepStrictEqual(buildSecretScopeConfiguration(verified), buildSecretScopeConfiguration(withoutCi)));
   return {
     invalid: false,
-    input: existing,
+    input: verified?.accountIds ? { ...existing, accountIds: verified.accountIds } : existing,
     identities: existing.identities.map((identity) => identity.email),
     needsUpdate: existing.ciReleaseServiceAccountEmail !== releaseIdentity || verifiedMatchesWithoutCi,
     verifyAfterApply: verifiedMatchesSaved || verifiedMatchesWithoutCi,
@@ -146,7 +146,7 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   const contributionId = params.scoped ? scopedCiContribution(params.scoped.environmentId) : 'ci-release';
   const configuration = buildCiReleaseConfiguration({ ...params, projectId: params.gcpProjectId, projectNumber }, params.scoped);
   const previous = getGcpProjectSetupContribution(params.projectId, params.gcpProjectId, contributionId);
-  let secretScopeUpdate: { input: SecretScopeSetupInput; configuration: EngineConfiguration; verifyAfterApply: boolean } | undefined;
+  let secretScopeUpdate: { input: VerifiedSecretScope; configuration: EngineConfiguration; verifyAfterApply: boolean } | undefined;
   let secretScopeIdentities: string[] = [];
   if (!params.scoped) {
     const secretScope = inspectSavedSecretScope(params.projectId, params.gcpProjectId);
@@ -157,7 +157,7 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
       secretScopeIdentities = secretScope.identities;
       if (secretScope.needsUpdate) {
         if (params.transferredFrom) throw new Error('Review the separate service account changes before moving GitHub release access.');
-        const updatedInput: SecretScopeSetupInput = { ...secretScope.input, ciReleaseServiceAccountEmail: ciReleaseIdentity(params.gcpProjectId) };
+        const updatedInput = { ...secretScope.input, ciReleaseServiceAccountEmail: ciReleaseIdentity(params.gcpProjectId) };
         secretScopeUpdate = {
           input: updatedInput,
           configuration: buildSecretScopeConfiguration(updatedInput),

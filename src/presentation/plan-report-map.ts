@@ -1,4 +1,5 @@
 import type { PlanReportAction } from '../domain/plan/plan-report.js';
+import { secretGrantReason } from './plan-plain-words.js';
 
 export const lanes = ['Project setup', 'Identity and access', 'Public entry', 'App services', 'Data and storage', 'Outside services'] as const;
 type Lane = typeof lanes[number];
@@ -27,8 +28,19 @@ const googleApis: Record<string, string> = {
 
 const namedResourceKinds = new Set(['service', 'database', 'cache', 'volume', 'domain', 'queue']);
 
+export function secretReader({ kind, id, name, provider, reason }: Pick<PlanReportAction, 'kind' | 'id' | 'name' | 'provider' | 'reason'>): string | undefined {
+  const prefix = 'secret-runtime-access:' + name;
+  if (kind !== 'secret') return;
+  if (id === prefix) {
+    return provider === 'gcp' ? reason?.match(secretGrantReason)?.[1] ?? 'the app' : 'the app';
+  }
+  if (provider !== 'gcp' || !id.startsWith(prefix + ':')) return;
+  const account = id.slice(prefix.length + 1);
+  if (/^hv-[a-z0-9-]{1,18}-[a-f0-9]{8}$/.test(account)) return account;
+}
+
 export function isSecretReadPermission(action: PlanReportAction): boolean {
-  return action.kind === 'secret' && action.id === `secret-runtime-access:${action.name}`;
+  return secretReader(action) !== undefined;
 }
 
 export function databaseLoginScope(action: PlanReportAction): 'server' | 'database' | undefined {
@@ -61,7 +73,8 @@ export function providerName(value: string): string {
 }
 
 export function actionTitle(action: PlanReportAction): string {
-  if (isSecretReadPermission(action)) return `App read access to ${action.name}`;
+  const reader = secretReader(action);
+  if (reader) return reader === 'the app' ? `App read access to ${action.name}` : `${reader} read access to ${action.name}`;
   if (isAppIdentity(action)) return 'App runtime identity';
   const api = /^Enable ([a-z0-9-]+)\.googleapis\.com$/i.exec(action.name);
   if (api) return `${Object.hasOwn(googleApis, api[1]) ? googleApis[api[1]] : humanize(api[1])} API`;

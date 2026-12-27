@@ -36,6 +36,7 @@ export function secretExclusionCondition(projectNumber: string, secretIds: strin
 function validate(input: SecretScopeSetupInput): void {
   const suffix = `@${input.gcpProjectId}.iam.gserviceaccount.com`;
   const ids = [...input.runtimeExcludedSecretIds, ...input.identities.flatMap((identity) => identity.excludedSecretIds)];
+  if (input.perSecret && ids.length) throw new Error('Individual grants cannot replace project secret exclusions.');
   if (!/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(input.gcpProjectId) || !/^[1-9][0-9]*$/.test(input.projectNumber)
     || ![input.runtimeServiceAccountEmail, input.deployServiceAccountEmail, ...(input.ciReleaseServiceAccountEmail ? [input.ciReleaseServiceAccountEmail] : [])]
       .every((email) => email.endsWith(suffix))
@@ -49,7 +50,7 @@ function validate(input: SecretScopeSetupInput): void {
 /** Addresses whose access condition this contribution owns; changing a condition replaces the grant. */
 export function secretScopeConditionAddresses(configuration: EngineConfiguration | undefined): string[] {
   const descriptor = configuration && readSecretScopeDescriptor(configuration);
-  if (!descriptor) return [];
+  if (!descriptor || descriptor.perSecret) return [];
   return [descriptor.runtimeServiceAccountEmail, ...descriptor.identities.map((identity) => identity.email)]
     .map((email) => projectIamAddress(`serviceAccount:${email}`, SECRET_ACCESSOR_ROLE)).sort();
 }
@@ -106,10 +107,11 @@ export function buildSecretScopeConfiguration(input: SecretScopeSetupInput): Eng
       add('google_project_iam_member', projectIamAddress(member, role).split('.')[1]!, { project, member, role, depends_on: [account] },
         { name: `${member} ${role}`, requiresConfirm: true });
     }
-    accessor(identity.email, identity.excludedSecretIds, [account]);
+    if (!input.perSecret) accessor(identity.email, identity.excludedSecretIds, [account]);
   }
-  accessor(input.runtimeServiceAccountEmail, input.runtimeExcludedSecretIds);
+  if (!input.perSecret) accessor(input.runtimeServiceAccountEmail, input.runtimeExcludedSecretIds);
   const descriptor: GcpSecretScopeDescriptor = {
+    ...(input.perSecret && { perSecret: input.perSecret }),
     gcpProjectId: input.gcpProjectId, runtimeServiceAccountEmail: input.runtimeServiceAccountEmail,
     identities: input.identities, runtimeExcludedSecretIds: input.runtimeExcludedSecretIds,
   };
@@ -137,7 +139,7 @@ export function readSecretScopeInput(configuration: EngineConfiguration): Secret
 
 export function readSecretScopeDescriptor(configuration: EngineConfiguration): GcpSecretScopeDescriptor | undefined {
   const input = readSecretScopeInput(configuration);
-  return input && { gcpProjectId: input.gcpProjectId, runtimeServiceAccountEmail: input.runtimeServiceAccountEmail,
+  return input && { ...(input.perSecret && { perSecret: input.perSecret }), gcpProjectId: input.gcpProjectId, runtimeServiceAccountEmail: input.runtimeServiceAccountEmail,
     identities: input.identities, runtimeExcludedSecretIds: input.runtimeExcludedSecretIds };
 }
 
@@ -153,12 +155,17 @@ export function secretScopePolicyProblems(policy: IamPolicy, input: SecretScopeS
   const check = (email: string, excluded: string[]) => {
     const member = `serviceAccount:${email}`;
     const bindings = (policy.bindings ?? []).filter((binding) => binding.role === SECRET_ACCESSOR_ROLE && binding.members?.includes(member));
+    if (input.perSecret) {
+      if (bindings.length) problems.push(`${email} has project-level secret access outside its individual grants.`);
+      return;
+    }
     const expected = excluded.length ? secretExclusionCondition(input.projectNumber, excluded) : undefined;
     if (bindings.length !== 1 || (expected ? policy.version !== 3 || !isDeepStrictEqual({ ...bindings[0]!.condition }, expected) : bindings[0]!.condition !== undefined)) {
       problems.push(`${email} does not hold exactly the reviewed Secret Accessor grant.`);
     }
   };
-  check(input.runtimeServiceAccountEmail, input.runtimeExcludedSecretIds);
+  // A pre-existing runtime grant (including a migration restriction) belongs to its original setup.
+  if (!input.perSecret) check(input.runtimeServiceAccountEmail, input.runtimeExcludedSecretIds);
   for (const identity of input.identities) check(identity.email, identity.excludedSecretIds);
   // A project role that reads every secret, or lets its holder act as or deploy as another identity,
   // would bypass the conditions. Conditional bindings of these roles count too.
@@ -184,7 +191,7 @@ export function secretScopePolicyProblems(policy: IamPolicy, input: SecretScopeS
 export const BYPASS_PROJECT_ROLES: readonly string[] = [
   'roles/owner', 'roles/editor', 'roles/secretmanager.admin',
   'roles/iam.serviceAccountUser', 'roles/iam.serviceAccountTokenCreator', 'roles/iam.serviceAccountAdmin', 'roles/iam.workloadIdentityUser',
-  'roles/iam.serviceAccountKeyAdmin', 'roles/iam.securityAdmin', 'roles/resourcemanager.projectIamAdmin',
+  'roles/iam.serviceAccountOpenIdTokenCreator', 'roles/iam.serviceAccountKeyAdmin', 'roles/iam.securityAdmin', 'roles/resourcemanager.projectIamAdmin',
   'roles/run.admin', 'roles/run.developer',
 ];
 
