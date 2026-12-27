@@ -12,7 +12,7 @@ import {
   buildSecretScopeConfiguration, readSecretScopeInput, secretScopeConditionAddresses, SERVICE_IDENTITY_MIRRORED_ROLES,
   type SecretScopeSetupInput,
 } from '../adapters/providers/gcp/tofu/secret-scope-setup.js';
-import { observeSecretScope, readAppliedWorkloads, readVerifiedSecretScope, recordVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
+import { observeSecretScope, readAppliedWorkloads, readVerifiedSecretScope, recordVerifiedSecretScope, type VerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
 import { ciReleaseIdentity } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { readGcpProjectNumber } from '../adapters/providers/gcp/gcp-data.client.js';
 import { isSignInWaitingError } from '../lib/operator-login.js';
@@ -24,7 +24,7 @@ export function secretScopePrepareCall(project: Project, environmentName: string
   return `hv_connections project=${JSON.stringify(project.name)} provider="cloudrun" action="prepare" environment=${JSON.stringify(environmentName)} secretScopeAccess="lifecycle"`;
 }
 
-type Repos = Pick<CommandContext, 'repos'>;
+type Repos = { repos: Pick<CommandContext['repos'], 'environments'> };
 
 /** Cloud Run environments of this spec that live in one Google Cloud project, with local evidence of what their workloads hold. */
 export function gcpSecretScopeEnvironments(ctx: Repos, project: Project, spec: ProjectSpec, gcpProjectId: string, selected?: string): GcpSecretScopeEnvironment[] {
@@ -74,6 +74,8 @@ export interface GcpSecretScopeGate {
   blocked?: string;
   /** Service -> the identity it runs as. Services not listed run as the shared runtime identity. */
   identities: Record<string, string>;
+  /** Include retained accounts so removing a workload can retire its grants. */
+  dedicatedRuntimeAccounts?: Record<string, string>;
   warnings: string[];
 }
 
@@ -91,7 +93,7 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
 }): Promise<GcpSecretScopeGate> {
   const inactive: GcpSecretScopeGate = { active: false, identities: {}, warnings: [] };
   const environmentProjectId = spec.environments[environmentName]?.hosting.gcpProjectId;
-  let verified: SecretScopeSetupInput | undefined;
+  let verified: VerifiedSecretScope | undefined;
   let anyLimited: boolean;
   try {
     verified = readVerifiedSecretScope(project.id, context.gcpProjectId);
@@ -109,7 +111,8 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   if (problems.length) return stop(problems.join(' '));
   const limited = gcpScopedSecrets(spec, environmentName);
   const scopedServices = gcpScopedServices(spec, environmentName);
-  if ((Object.keys(limited).length || scopedServices.length) && Object.keys(context.runtimeSecretGrantOrigins ?? {}).length) {
+  if (!spec.environments[environmentName]?.hosting.gcpRuntimeSecretGrants
+    && (Object.keys(limited).length || scopedServices.length) && Object.keys(context.runtimeSecretGrantOrigins ?? {}).length) {
     const allScopedKeys = Object.entries(spec.secrets ?? {})
       .filter(([, secret]) => secret.services && secret.environments.includes(environmentName))
       .map(([key]) => key)
@@ -120,6 +123,9 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
   const deployServiceAccountEmail = getCloudPreparation(project, 'cloudrun', environmentProjectId)?.deployServiceAccountEmail;
   if (!deployServiceAccountEmail) return stop('Google Cloud setup for this project has no recorded deployment identity. Run hv_connections provider="cloudrun" action="prepare" first.');
   if (!verified) {
+    if (scopedServices.some(name => spec.environments[environmentName]?.services[name]?.gcpRuntimeIdentity)) {
+      return stop(`The dedicated service identities for ${environmentName} have no verified setup yet. ${next}`);
+    }
     return stop(`Secrets limited to named services need their own service identities in Google Cloud project ${context.gcpProjectId}, and no verified setup exists yet. ${next}`);
   }
   // A confirmed setup saves its intent before applying. If that apply stopped part-way or its result was
@@ -144,7 +150,7 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
         : 'The verified Google Cloud access no longer matches the secrets limited to named services (their services, the workloads that hold them, or the project setup changed).';
     return stop(`${reason} ${next}`);
   }
-  if (anyLimited) {
+  if (anyLimited || verified.perSecret) {
     try {
       const unverified = await observeSecretScope(await context.accessToken(), verified);
       if (unverified.length) return stop(`Hypervibe could not verify the current Google Cloud access for limited secrets in ${context.gcpProjectId}. ${unverified.join(' ')} To review the service identity permissions, run ${secretScopePrepareCall(project, environmentName)}.`);
@@ -158,7 +164,9 @@ export async function gcpSecretScopeGate(ctx: Repos, project: Project, spec: Pro
     .map((identity) => [identity.service, identity.email] as const));
   const unlocked = gcpUnlockedSecrets(spec, environmentName, verified);
   const locked = Object.keys(limited).filter((key) => !unlocked.includes(key));
-  return { active: true, identities, warnings: [
+  const dedicatedRuntimeAccounts = verified.perSecret && Object.fromEntries(verified.identities
+    .filter(i => i.environment === environmentName).map(i => [i.email, verified.accountIds![i.email]!]));
+  return { active: true, identities, ...(dedicatedRuntimeAccounts && { dedicatedRuntimeAccounts }), warnings: [
     ...(locked.length ? [`Limited to named services and enforced in Google Cloud: ${locked.map((key) => `${key} (${limited[key]!.join(', ')})`).join('; ')}. Other services of ${environmentName} cannot read ${locked.length === 1 ? 'it' : 'them'} with their runtime identity.`] : []),
     ...(unlocked.length ? [`NOT YET ENFORCED: ${unlocked.map((key) => `${key} (${limited[key]!.join(', ')})`).join('; ')}. Services that held ${unlocked.length === 1 ? 'this secret' : 'these secrets'} can still read ${unlocked.length === 1 ? 'it' : 'them'} through Secret Manager until this plan is applied and the Google Cloud access change is confirmed. After hv_apply: ${secretScopePrepareCall(project, environmentName)}. Further plans stay blocked until then.`] : []),
   ] };
@@ -171,7 +179,7 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
   dependencies?: {
     projectNumber?: (token: string) => Promise<string | undefined>;
     setup?: typeof runGcpProjectSetup;
-    observe?: (token: string, input: SecretScopeSetupInput) => Promise<string[]>;
+    observe?: typeof observeSecretScope;
   };
 }): Promise<Record<string, unknown> & { success: boolean }> {
   const { project, spec, environmentName, gcpProjectId } = params;
@@ -213,13 +221,19 @@ export async function prepareGcpSecretScope(ctx: Repos, params: {
       return { ...setup, summary, requiresConfirmation: true,
         message: 'Review these exact Google Cloud identity and Secret Manager access changes, then confirm the saved preview.' };
     }
-    const unverified = await (params.dependencies?.observe ?? observeSecretScope)(token, input);
+    const verified: VerifiedSecretScope = input.perSecret
+      ? { ...input, accountIds: { ...readVerifiedSecretScope(project.id, gcpProjectId)?.accountIds } } : input;
+    const unverified = await (params.dependencies?.observe ?? observeSecretScope)(token, verified, fetch,
+      (email, id) => { verified.accountIds![email] = id; });
+    if (input.perSecret && input.identities.some(i => !verified.accountIds?.[i.email])) unverified.push('A dedicated Google account ID could not be verified.');
     if (unverified.length) {
       return { success: false, summary, error: `The Google Cloud access change was applied but could not be verified: ${unverified.join(' ')} Limited secrets are not treated as enforced. Preview the setup again.` };
     }
-    recordVerifiedSecretScope(project.id, input);
+    recordVerifiedSecretScope(project.id, verified);
     return { ...setup, success: true, summary,
-      message: summary.notYetEnforced.length
+      message: input.perSecret
+        ? `Service accounts verified. Run hv_plan for ${environmentName} to review individual secret grants and workload changes before applying them.`
+        : summary.notYetEnforced.length
         ? `Service identities are ready. NOT YET ENFORCED: ${summary.notYetEnforced.join(', ')}. Services that already hold ${summary.notYetEnforced.length === 1 ? 'this secret' : 'these secrets'} can still read ${summary.notYetEnforced.length === 1 ? 'it' : 'them'}. Do not store a new value yet. Run hv_plan and hv_apply for ${environmentName}, then run this preparation again to remove the shared identity's access.`
         : 'Service identities are ready and every limited secret is closed to the identities of other services.',
       nextSteps: ['hv_plan, then hv_apply', ...(summary.notYetEnforced.length ? [secretScopePrepareCall(project, environmentName)] : [])] };

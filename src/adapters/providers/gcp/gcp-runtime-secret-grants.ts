@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { fetchWithRetry } from '../../../utils/fetch-retry.js';
 import { readGcpProject } from './gcp-data.client.js';
-import { secretEngineKey } from './tofu/gcp-engine.backend.js';
+import { runtimeGrantKey, secretEngineKey } from './tofu/gcp-engine.backend.js';
 
 const accessor = 'roles/secretmanager.secretAccessor';
 const resourceType = 'google_secret_manager_secret_iam_member';
@@ -17,6 +17,7 @@ const policy = z.object({
 
 export interface RuntimeSecretGrant {
   secretId: string;
+  accountId?: string;
   before?: string;
   after?: string;
 }
@@ -26,7 +27,8 @@ export interface ReviewedRuntimeSecretGrant extends RuntimeSecretGrant {
 }
 
 /** Keep only the exact IAM principals from the refreshed private engine plan. */
-export function runtimeSecretGrantChanges(shown: unknown, projectId: string, runtimeEmail: string): RuntimeSecretGrant[] {
+export function runtimeSecretGrantChanges(shown: unknown, projectId: string, runtimeEmail: string,
+  dedicatedRuntimeAccounts: string[] = []): RuntimeSecretGrant[] {
   const rows = (shown as { resource_changes?: Array<{ address: string; type: string;
     deposed?: unknown; change: { actions: string[]; importing?: unknown; before: unknown; after: unknown } }> }).resource_changes ?? [];
   return rows.filter(row => row.type === resourceType && (row.change.importing || !row.change.actions.includes('no-op'))).map(row => {
@@ -34,13 +36,16 @@ export function runtimeSecretGrantChanges(shown: unknown, projectId: string, run
     const before = row.change.before == null ? undefined : grantValues.parse(row.change.before);
     const after = row.change.after == null ? undefined : grantValues.parse(row.change.after);
     const secretId = (after ?? before)?.secret_id.split('/').at(-1);
-    if (!secretId || !/^[A-Za-z0-9_-]{1,255}$/.test(secretId) || row.address !== `${resourceType}.${secretEngineKey(secretId)}`
-      || after && after.member !== `serviceAccount:${runtimeEmail}`
+    const dedicated = dedicatedRuntimeAccounts.find(email => 'serviceAccount:' + email === (after ?? before)?.member);
+    const accountId = dedicated?.split('@')[0];
+    if (!secretId || !/^[A-Za-z0-9_-]{1,255}$/.test(secretId) || row.address !== `${resourceType}.${secretEngineKey(runtimeGrantKey(secretId, accountId))}`
+      || after && after.member !== `serviceAccount:${dedicated ?? runtimeEmail}`
+      || dedicated && before && before.member !== 'serviceAccount:' + dedicated
       || [before, after].some(value => value && (value.project !== projectId || !value.member.startsWith('serviceAccount:')
         || !value.member.endsWith(`@${projectId}.iam.gserviceaccount.com`) || ![secretId, `projects/${projectId}/secrets/${secretId}`].includes(value.secret_id)))) {
       throw new Error('The runtime secret grant has an unexpected identity.');
     }
-    return { secretId, ...(before ? { before: before.member } : {}), ...(after ? { after: after.member } : {}) };
+    return { secretId, ...(accountId && { accountId }), ...(before ? { before: before.member } : {}), ...(after ? { after: after.member } : {}) };
   });
 }
 

@@ -21,6 +21,9 @@ const useRuntimeRole = 'roles/iam.serviceAccountUser';
 const queueRoleId = 'hypervibeQueueRuntimeAccess';
 
 export function gcpRuntimeSecretScopeBlocker(spec: ProjectSpec, name: string): string | undefined {
+  if (Object.values(spec.environments[name]?.services ?? {}).some(service => service.gcpRuntimeIdentity)) {
+    return 'Dedicated service identities require a dedicated Google project in the environment’s hosting settings.';
+  }
   if (Object.keys(gcpScopedSecrets(spec, name)).length) {
     return 'This environment limits secrets to individual services. Give it a dedicated Google project in its hosting settings.';
   }

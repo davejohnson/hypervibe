@@ -266,6 +266,28 @@ describe.concurrent('OpenTofu engine (real binary, no cloud writes): generated c
     const rollback = await changedGrants(enabled, existing.work);
     expect(rollback.map(grant => [grant.address, grant.change.actions])).toEqual([[address, ['delete']]]);
     expect(legacy.resources[address]).toMatchObject({ requiresConfirm: true });
+
+    // Address emitted by the pre-upgrade shared-only generator.
+    expect(address).toBe('google_secret_manager_secret_iam_member.secret_fe2178c8496d9c06be4c22e4');
+    const account = 'hv-staging-worker-01234567';
+    const worker = account + '@' + projectId + '.iam.gserviceaccount.com';
+    const withWorker = (email: string) => buildCloudRunConfiguration({
+      ...input, gcpRuntimeSecretGrants: 'per-secret', dedicatedRuntimeAccounts: [worker],
+      services: [...input.services, { ...input.services[0]!, logicalName: 'worker', resourceName: 'worker-staging',
+        workload: 'worker', runtimeServiceAccountEmail: email }],
+    });
+    const dedicated = await prepare(withWorker(worker));
+    const retired = withWorker(runtimeServiceAccountEmail);
+    const shared = await prepare(retired);
+    const workerGrant = 'google_secret_manager_secret_iam_member.' + secretEngineKey(consumed + ':' + account);
+    const iam = (rows: Awaited<ReturnType<typeof planTransition>>) => rows.filter(row => row.type.includes('_iam_'));
+    expect(iam(await planTransition(dedicated.work, shared.state))).toMatchObject([
+      { address: workerGrant, change: { actions: ['create'], after: { member: 'serviceAccount:' + worker, secret_id: consumed } } },
+    ]);
+    expect(iam(await planTransition(shared.work, dedicated.state))).toMatchObject([
+      { address: workerGrant, change: { actions: ['delete'] } },
+    ]);
+    expect(retired.resources[workerGrant]).toMatchObject({ requiresConfirm: true });
   }, 300_000);
 
   it('validates Cloud Run wired to engine-managed Cloud SQL', async () => {

@@ -5,7 +5,7 @@ import { EnvironmentRepository } from '../adapters/db/repositories/environment.r
 import { engineGcpAdapter } from './infrastructure-engine.js';
 import { gcpRuntimeBinding } from './gcp-environment-runtime.js';
 import { gcpScopedServices, gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
-import { readVerifiedSecretScope } from '../adapters/providers/gcp/secret-scope-state.js';
+import { gcpSecretScopeGate, secretScopePrepareCall } from './gcp-secret-scope.js';
 import { verifiedGoogleAiAccount } from '../adapters/providers/gcp/gcp-ai-identity.js';
 import {
   provisionAnthropicWorkloadIdentity,
@@ -390,28 +390,41 @@ export async function connectAiOidcForProject(params: {
       const declared = current?.environments[environment];
       if (!current || declared?.hosting.provider !== 'cloudrun') throw new Error('Select a Cloud Run environment.');
       const names = Object.keys(declared.services);
-      if (!service && names.length !== 1) throw new Error('Choose one service for AI access. Pass its name as service.');
+      if (!service && (names.length !== 1 || declared.services[names[0]!]?.gcpRuntimeIdentity)) {
+        throw new Error('Choose one service for AI access. Pass its name as service.');
+      }
       if (service && !gcpScopedServices(current, environment).includes(service)) {
+        if (declared.hosting.gcpRuntimeSecretGrants) {
+          throw new Error(`Give ${service} its own Google identity with gcpRuntimeIdentity="dedicated". Review ${secretScopePrepareCall(project, environment)} and apply the workload plan before connecting AI access.`);
+        }
         throw new Error(`Give ${service} its own Google identity before connecting AI access. Limit a credential to that service and finish the reviewed service identity setup.`);
       }
-      const deployed = new EnvironmentRepository().findByProjectAndName(project.id, environment);
+      const environments = new EnvironmentRepository();
+      const deployed = environments.findByProjectAndName(project.id, environment);
       if (!deployed) throw new Error('Deploy the selected service before setting up AI access.');
       const adapter = await engineGcpAdapter(project, declared.hosting, deployed);
       if (!adapter) throw new Error('Connect the selected Google Cloud project first.');
       const connection = adapter.engineConnection();
       const projectId = connection.projectId;
       const runtime = gcpRuntimeBinding(deployed, projectId)?.email ?? connection.runtimeServiceAccountEmail;
+      if (!runtime) throw new Error('The Google runtime account is missing.');
+      const token = await adapter.engineAccessToken();
       let email = runtime;
+      let subject: string | undefined;
       if (service) {
         email = gcpServiceIdentityEmail(projectId, environment, service);
-        const verified = readVerifiedSecretScope(project.id, projectId);
-        if (email === runtime || !verified?.identities.some(i => i.environment === environment && i.service === service && i.email === email)) {
+        const access = await gcpSecretScopeGate({ repos: { environments } }, project, current, environment,
+          { gcpProjectId: projectId, runtimeServiceAccountEmail: runtime, accessToken: async () => token });
+        if (access.blocked) throw new Error(access.blocked);
+        subject = access.dedicatedRuntimeAccounts?.[email];
+        if (email === runtime || access.identities[service] !== email || (declared.services[service]?.gcpRuntimeIdentity && !subject)) {
           throw new Error('Finish and verify the Google service identity setup before connecting AI access.');
         }
       }
-      if (!email) throw new Error('The Google runtime account is missing.');
-      return verifiedGoogleAiAccount({ projectId, region: declared.hosting.region, email, service: service ?? names[0],
-        exclusive: Boolean(service), bindings: deployed.platformBindings, token: await adapter.engineAccessToken() });
+      const account = await verifiedGoogleAiAccount({ projectId, region: declared.hosting.region, email, service: service ?? names[0],
+        exclusive: Boolean(service), bindings: deployed.platformBindings, token });
+      if (subject && subject !== account.subject) throw new Error('The Google account changed while checking AI access.');
+      return account;
     };
     const account = await resolveAccount();
     target = { kind: 'cloudrun', environment, ...account, ...(service ? { service } : {}) };

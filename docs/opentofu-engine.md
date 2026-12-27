@@ -443,7 +443,7 @@ setup and of workloads is local to the machine that ran setup and apply.
 Refused instead of weakened:
 
 - a limited secret that names a SQL-polling on-demand worker (`onDemand.pendingWorkQuery`; its waker must act as the worker's identity). Queue-triggered `mode: "on-demand"` workers run as private Cloud Run services and support limited secrets;
-- `gcpRuntimeSecretGrants` together with a limited secret, and any per-secret
+- `gcpRuntimeSecretGrants` together with a stored secret limited to named services, and any per-secret
   grant to the shared identity that is still recorded;
 - a project that carries the migration copy restriction on the same grant.
 
@@ -590,6 +590,39 @@ preserves an existing grant if its local apply record cannot confirm the
 original secret, including after an interrupted apply. Project-wide
 grants still apply, and the private transfer still needs its own reviewed job
 and isolated credentials.
+
+#### Give a Cloud Run service its own account before connecting AI
+
+A worker can have a [service identity](https://docs.cloud.google.com/run/docs/configuring/services/service-identity)
+before OpenAI or Anthropic knows about it. Existing projects keep the shared
+account and their existing grant addresses unless you opt in.
+
+1. In a dedicated Google project using `hosting.gcpRuntimeSecretGrants: "per-secret"`,
+   set `gcpRuntimeIdentity: "dedicated"` on the service in `hv_spec`. Leave the
+   current credential in place. Choose a service that runs independently of the
+   release command and does not run on demand.
+2. Preview `hv_connections provider="cloudrun" action="prepare" environment="production" secretScopeAccess="lifecycle"`
+   with your environment name. Review the account, deployment permissions and runtime roles.
+   Confirm this setup separately. It records the verified numeric Google account ID
+   locally and leaves the shared account's project grants and transfer restrictions alone.
+3. Review `hv_plan` and approve the intended `hv_apply`. Each account gets its own
+   [secret grants](https://docs.cloud.google.com/secret-manager/docs/access-control)
+   for the secrets its workloads reference. Changing the service account can restart
+   the workload. Verify the running workload before connecting a provider.
+4. Use `hv_connections action="connect"` with the AI provider, environment and
+   service. Hypervibe checks the Google account, attached workloads and current
+   permissions when opening the form and again before creating trust. Review the
+   returned federated credential and its named services in a separate app change.
+
+The old API key remains usable wherever it was already available until you
+switch the app and retire that key. Individual grants cannot undo broader IAM
+permissions. Do not mix this setup with project-wide exclusions for stored
+secrets limited to named services in the same Google project.
+
+To roll back, restore a working credential before removing the service's
+federated configuration and dedicated identity. Review the plan that moves the
+workload back and removes its individual grants. The service account remains
+in the project. Revoke unused trust separately at the AI provider.
 
 ### App secret access on AWS and Azure
 

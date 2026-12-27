@@ -1,5 +1,5 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
-import { actionTitle, isSecretReadPermission, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
+import { actionTitle, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
 import { describeCloudChanges } from './plan-cloud-changes.js';
 import { addedAccessChange, plainChange, plainReason } from './plan-plain-words.js';
 
@@ -157,8 +157,10 @@ function actionLabel(action: PlanReportAction): string {
     if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
   }
   if (changesSendGridSendingKey(action)) return 'Update the key the app uses to send email through SendGrid';
-  if (isSecretReadPermission(action)) {
-    if (type === 'create') return 'Allow the app to read ' + name;
+  const reader = secretReader(action);
+  if (reader) {
+    if (type === 'create') return 'Allow ' + reader + ' to read ' + name;
+    if (reader !== 'the app') return (type === 'destroy' ? 'Remove' : verbs[type]) + ' permission for ' + reader + ' to read ' + name;
     if (type === 'destroy') return 'Remove the app’s read permission for ' + name;
     return verbs[type] + ' the app’s read permission for ' + name;
   }

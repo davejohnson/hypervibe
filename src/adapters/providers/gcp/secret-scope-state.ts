@@ -54,12 +54,17 @@ export function recordAppliedWorkloads(projectId: string, environmentId: string,
   write(environmentFile(projectId, environmentId, dataDir, true), { workloads });
 }
 
-export function readVerifiedSecretScope(projectId: string, gcpProjectId: string, dataDir?: string): SecretScopeSetupInput | undefined {
-  const saved = read<{ input?: SecretScopeSetupInput }>(projectFile(projectId, gcpProjectId, dataDir))?.input;
+/** Account IDs survive email reuse and belong in private verification evidence, never in project setup. */
+export interface VerifiedSecretScope extends SecretScopeSetupInput {
+  accountIds?: Record<string, string>;
+}
+
+export function readVerifiedSecretScope(projectId: string, gcpProjectId: string, dataDir?: string): VerifiedSecretScope | undefined {
+  const saved = read<{ input?: VerifiedSecretScope }>(projectFile(projectId, gcpProjectId, dataDir))?.input;
   return saved?.gcpProjectId === gcpProjectId ? saved : undefined;
 }
 
-export function recordVerifiedSecretScope(projectId: string, input: SecretScopeSetupInput, dataDir?: string): void {
+export function recordVerifiedSecretScope(projectId: string, input: VerifiedSecretScope, dataDir?: string): void {
   write(projectFile(projectId, input.gcpProjectId, dataDir, true), { input, verifiedAt: new Date().toISOString() });
 }
 
@@ -68,7 +73,8 @@ export function recordVerifiedSecretScope(projectId: string, input: SecretScopeS
  * and each service identity (present, enabled, and not usable by another workload identity).
  * Anything that cannot be read is a problem: unknown is never "enforced".
  */
-export async function observeSecretScope(token: string, input: SecretScopeSetupInput, fetchImpl: typeof fetch = fetch): Promise<string[]> {
+export async function observeSecretScope(token: string, input: VerifiedSecretScope, fetchImpl: typeof fetch = fetch,
+  enroll?: (email: string, id: string) => void): Promise<string[]> {
   const readPolicyResource: typeof fetch = async (url, init) => {
     const timeout = AbortSignal.timeout(15_000);
     const signal = init?.signal ? AbortSignal.any([init.signal, timeout]) : timeout;
@@ -99,6 +105,12 @@ export async function observeSecretScope(token: string, input: SecretScopeSetupI
   for (const identity of input.identities) {
     const account = await client.getServiceAccount(input.gcpProjectId, identity.accountId);
     if (!account || account.email !== identity.email || account.disabled) { problems.push(`${identity.email} is missing or disabled.`); continue; }
+    if (input.perSecret) {
+      const reviewed = input.accountIds?.[identity.email];
+      if (reviewed && reviewed !== account.uniqueId) problems.push(`${identity.email} now refers to a different Google account.`);
+      if (!reviewed && !enroll) problems.push(`${identity.email} has no verified Google account ID.`);
+      if (!reviewed && enroll) enroll(identity.email, account.uniqueId);
+    }
     accountPolicies[identity.email] = await client.getServiceAccountIamPolicy(input.gcpProjectId, account.uniqueId);
   }
   return [...problems, ...secretScopeDirectGrantProblems(input, secretPolicies, accountPolicies)];

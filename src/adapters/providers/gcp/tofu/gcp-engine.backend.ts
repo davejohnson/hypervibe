@@ -144,6 +144,8 @@ export interface GcpCloudRunEngineInput {
   secrets?: Array<{ secretId: string; labels: Record<string, string> }>;
   retiredSecrets?: string[];
   gcpRuntimeSecretGrants?: 'per-secret';
+  /** Verified accounts in this environment, including any whose last grant is being retired. */
+  dedicatedRuntimeAccounts?: string[];
   isolatedRuntime?: true;
   schedulerServiceAccountEmail?: string;
   ciReleaseAccount?: string;
@@ -196,6 +198,11 @@ export interface GcpCloudRunEngineInput {
 
 export function secretEngineKey(secretId: string): string {
   return `secret_${createHash('sha256').update(secretId).digest('hex').slice(0, 24)}`;
+}
+
+/** Preserve the original shared grant's address and receipt. Secret IDs cannot contain a colon. */
+export function runtimeGrantKey(secretId: string, accountId?: string): string {
+  return accountId ? `${secretId}:${accountId}` : secretId;
 }
 
 export const RELEASE_JOB_KEY = 'release_command';
@@ -977,11 +984,22 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     resources[`google_secret_manager_secret.${secretEngineKey(secretId)}`] ??= { actionId: `secret-container:${secretId}`, kind: 'secret', name: secretId, dataBearing: true };
   }
   const runtimeGrants: Record<string, unknown> = {};
+  const accounts = new Map((input.dedicatedRuntimeAccounts ?? []).map(email => {
+    const [account] = email.split('@');
+    if (!account || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(account)
+      || email !== `${account}@${input.projectId}.iam.gserviceaccount.com` || email === input.runtimeServiceAccountEmail) {
+      throw new Error('The dedicated runtime account must belong to this Google project and differ from the shared account.');
+    }
+    return [email, account] as const;
+  }));
   // Keep address mappings through de-selection, opt-out and container retirement.
   for (const id of [...(input.secrets ?? []).map(secret => secret.secretId), ...(input.retiredSecrets ?? [])]) {
-    resources[`google_secret_manager_secret_iam_member.${secretEngineKey(id)}`] = {
-      actionId: `secret-runtime-access:${id}`, kind: 'secret', name: id, requiresConfirm: true,
-    };
+    for (const account of [undefined, ...accounts.values()]) {
+      const key = runtimeGrantKey(id, account);
+      resources[`google_secret_manager_secret_iam_member.${secretEngineKey(key)}`] = {
+        actionId: `secret-runtime-access:${key}`, kind: 'secret', name: id, requiresConfirm: true,
+      };
+    }
   }
   if (input.gcpRuntimeSecretGrants === 'per-secret') {
     const consumers = input.services.map(service => ({
@@ -991,13 +1009,15 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
     for (const { service, workload, key } of consumers) {
       const ids = [...new Set(Object.values(service.secretEnv ?? {}).map(ref => ref.secretId))].sort();
       if (!ids.length) continue;
-      if (service.runtimeServiceAccountEmail !== input.runtimeServiceAccountEmail) throw new Error('The secret consumer must use the bound runtime identity.');
+      const account = accounts.get(service.runtimeServiceAccountEmail);
+      if (!account && service.runtimeServiceAccountEmail !== input.runtimeServiceAccountEmail) throw new Error('The secret consumer must use the bound runtime identity.');
       const dependencies = ids.map(id => {
         const secretKey = secretEngineKey(id);
         if (!secretContainers[secretKey]) throw new Error('Runtime secret access requires a container owned by the same environment.');
-        runtimeGrants[secretKey] = { project: input.projectId, secret_id: `\${google_secret_manager_secret.${secretKey}.secret_id}`,
+        const key = secretEngineKey(runtimeGrantKey(id, account));
+        runtimeGrants[key] = { project: input.projectId, secret_id: `\${google_secret_manager_secret.${secretKey}.secret_id}`,
           role: 'roles/secretmanager.secretAccessor', member: `serviceAccount:${service.runtimeServiceAccountEmail}` };
-        return `google_secret_manager_secret_iam_member.${secretKey}`;
+        return `google_secret_manager_secret_iam_member.${key}`;
       });
       Object.assign(workload[key] as object, { depends_on: dependencies });
     }

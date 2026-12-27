@@ -6,6 +6,8 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
 import { observeSecret, writeSecretVersion, planInfrastructureEngine, recordSecretVersionMetadata } from '../infrastructure-engine.js';
 import * as infrastructure from '../infrastructure-engine.js';
+import * as scope from '../gcp-secret-scope.js';
+import { gcpServiceIdentityAccountId } from '../../domain/services/gcp-secret-scope.js';
 import * as launch from '../launch.js';
 import * as hosting from '../../domain/services/hosting-env.service.js';
 import { migrateEnvironment } from '../migrate.js';
@@ -20,6 +22,7 @@ import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { buildCloudRunConfiguration, secretEngineKey } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
+import { runtimeSecretGrantChanges } from '../../adapters/providers/gcp/gcp-runtime-secret-grants.js';
 import { GCP_DATABASE_SETUP_ADDRESS, GCP_DATABASE_SETUP_LOGIN } from '../../adapters/providers/gcp/tofu/gcp-dedicated-database.js';
 import { WORKER_WAKE_PREPARE_ADDON } from '../../domain/services/cloud-prepare.js';
 
@@ -30,7 +33,7 @@ vi.mock('node:timers/promises', async importOriginal => ({
 
 let directory: string;
 beforeEach(() => { directory = mkdtempSync(path.join(tmpdir(), 'hv-engine-secrets-')); SqliteAdapter.resetInstance(); SqliteAdapter.getInstance(path.join(directory, 'test.db')).migrate(); });
-afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.unstubAllEnvs(); SqliteAdapter.resetInstance(); rmSync(directory, { recursive: true, force: true }); });
 function owned() {
   const ctx = createCommandContext();
   const project = ctx.repos.projects.create({ name: 'engine-secrets', defaultPlatform: 'cloudrun' });
@@ -259,6 +262,24 @@ describe('engine-owned Secret Manager containers', () => {
     expect(resources('workerpools.tf.json').google_cloud_run_v2_worker_pool!.worker!.depends_on).toEqual(grantsFor([...app]));
     expect(resources('jobs.tf.json').google_cloud_run_v2_job!.schedule!.depends_on).toEqual(grantsFor([...app]));
     expect(resources('jobs.tf.json').google_cloud_run_v2_job!.release_command!.depends_on).toEqual(grantsFor([...ids]));
+
+    const worker = 'hv-staging-worker-01234567@demo-project.iam.gserviceaccount.com';
+    const split = buildCloudRunConfiguration({
+      ...input, runtimeServiceAccountEmail: runtime, environmentId: 'env-123',
+      services: input.services.map(s => s.logicalName === 'worker' ? { ...s, runtimeServiceAccountEmail: worker } : s),
+      secrets: allIds.map(secretId => ({ secretId, labels })), dedicatedRuntimeAccounts: [worker],
+    });
+    // Engine files are opaque JSON. Check the Google provider's resource and dependency fields.
+    const byPrincipal = (split.files['secrets.tf.json'] as {
+      resource: { google_secret_manager_secret_iam_member: Record<string, { member: string; secret_id: string }> };
+    }).resource.google_secret_manager_secret_iam_member;
+    expect(byPrincipal).toMatchObject(grants);
+    expect(Object.values(byPrincipal)).toHaveLength(ids.length + app.length);
+    expect(Object.values(byPrincipal).filter(g => g.member === 'serviceAccount:' + worker).map(g => g.secret_id).sort())
+      .toEqual(app.map(id => grants[secretEngineKey(id)].secret_id).sort());
+    const pool = (split.files['workerpools.tf.json'] as { resource: ReturnType<typeof resources> }).resource;
+    expect(pool.google_cloud_run_v2_worker_pool!.worker!.depends_on).toEqual([...app].sort().map(id =>
+      'google_secret_manager_secret_iam_member.' + secretEngineKey(id + ':hv-staging-worker-01234567')));
   });
 
   it.each(['aws', 'azure'])('accepts ordinary %s hosting and rejects the Cloud Run grant setting', (provider) => {
@@ -268,6 +289,26 @@ describe('engine-owned Secret Manager containers', () => {
       ...spec.environments.staging, hosting: { provider, gcpRuntimeSecretGrants: 'per-secret' },
     } } });
     expect(result.error?.issues.map(issue => issue.path)).toEqual([['environments', 'staging', 'hosting', 'gcpRuntimeSecretGrants']]);
+  });
+
+  it('binds the secret, worker account and saved address together for additions and removals', () => {
+    const shared = 'runtime@demo-project.iam.gserviceaccount.com';
+    const accountId = 'hv-staging-worker-01234567';
+    const worker = accountId + '@demo-project.iam.gserviceaccount.com';
+    const type = 'google_secret_manager_secret_iam_member';
+    const address = type + '.' + secretEngineKey(secret + ':' + accountId);
+    const reader = (email: string) => ({ project: 'demo-project', role: 'roles/secretmanager.secretAccessor',
+      secret_id: secret, member: 'serviceAccount:' + email });
+    const check = (before: string | null, after: string | null, accounts = [worker]) =>
+      runtimeSecretGrantChanges({ resource_changes: [{ type, address, change: {
+        actions: after ? ['create'] : ['delete'], before: before && reader(before), after: after && reader(after),
+      } }] }, 'demo-project', shared, accounts);
+    expect(check(null, worker)).toEqual([{ accountId, secretId: secret, after: 'serviceAccount:' + worker }]);
+    expect(check(worker, null)).toEqual([{ accountId, secretId: secret, before: 'serviceAccount:' + worker }]);
+    expect(() => check(null, worker, [])).toThrow(/unexpected identity/);
+    expect(() => check(shared, worker)).toThrow(/unexpected identity/);
+    expect(() => check(null, shared)).toThrow(/unexpected identity/);
+    expect(() => check(shared, null)).toThrow(/unexpected identity/);
   });
 
   it('retains existing imported alias containers without requesting or recreating their versions', async () => {
@@ -389,19 +430,31 @@ describe('engine-owned Secret Manager containers', () => {
     expect(enginePlan.mock.calls.length).toBe(calls + 1);
   });
 
-  it('reviews a scoped grant and rechecks the secret and its policy before the saved apply', async () => {
+  it.each(['shared', 'dedicated'])('reviews and rechecks the secret, policy and %s principal before the saved apply', async kind => {
     const { ctx, project, environment, labels, spec } = engineFixture(true);
-    const member = 'serviceAccount:runtime@demo-project.iam.gserviceaccount.com';
+    const dedicated = kind === 'dedicated';
+    const accountId = dedicated ? gcpServiceIdentityAccountId('staging', 'web') : 'runtime';
+    const email = accountId + '@demo-project.iam.gserviceaccount.com';
+    const member = 'serviceAccount:' + email;
+    const key = dedicated ? secret + ':' + accountId : secret;
+    let subject = '1234567890';
+    let removing = false;
+    if (dedicated) {
+      vi.stubEnv('HYPERVIBE_DATA_DIR', directory);
+      spec.environments.staging!.services.web!.gcpRuntimeIdentity = 'dedicated';
+      vi.spyOn(scope, 'gcpSecretScopeGate').mockImplementation(async (): Promise<scope.GcpSecretScopeGate> => ({
+        active: true, warnings: [], identities: removing ? {} : { web: email }, dedicatedRuntimeAccounts: { [email]: subject },
+      }));
+    }
     const name = `projects/12345/secrets/${secret}`;
     const role = 'roles/secretmanager.secretAccessor';
-    const address = `google_secret_manager_secret_iam_member.${secretEngineKey(secret)}`;
-    const requested = `secret-runtime-access:${secret}`;
+    const address = `google_secret_manager_secret_iam_member.${secretEngineKey(key)}`;
+    const requested = `secret-runtime-access:${key}`;
     const params = { project, spec, specRevision: 2, environmentName: environment.name };
     const actor = { project: 'demo-project', secret_id: secret, member, role };
     const originalTime = '2026-01-02T00:00:00Z';
     let createTime = originalTime;
     let projectNumber = '12345';
-    let removing = false;
     const otherMember = 'serviceAccount:other@demo-project.iam.gserviceaccount.com';
     const independent = { role, members: [member], condition: { expression: 'false' } };
     let policy: unknown = { version: 3, bindings: [independent, { role, members: [otherMember] }] };
@@ -458,32 +511,35 @@ describe('engine-owned Secret Manager containers', () => {
     await expect(planInfrastructureEngine(ctx, params)).resolves.toMatchObject({ blocked: [expect.stringContaining('could not be verified')] });
     projectNumber = '12345';
     const firstGrant = await plan();
+    subject = '9876543210';
     const original = CloudRunAdapter.prototype.engineConnection;
-    const changed = vi.spyOn(CloudRunAdapter.prototype, 'engineConnection').mockImplementation(function (this: CloudRunAdapter) {
+    const changed = !dedicated && vi.spyOn(CloudRunAdapter.prototype, 'engineConnection').mockImplementation(function (this: CloudRunAdapter) {
       return { ...original.call(this), runtimeServiceAccountEmail: 'another@demo-project.iam.gserviceaccount.com' };
     });
     await apply(firstGrant);
     expect(applyEngine).not.toHaveBeenCalled();
-    changed.mockRestore();
+    if (changed) changed.mockRestore();
+    subject = '1234567890';
     const result = await apply(await plan());
     expect(result).toMatchObject({ kind: 'executed', result: { success: true } });
     expect(applyEngine).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ approvedAddresses: [address] }));
     expect(read.mock.calls.some(([url]) => url.endsWith(':access'))).toBe(false);
     const grantBinding = ctx.repos.environments.findById(environment.id)!.platformBindings;
-    expect(() => mergeRepoPlatformBindings({}, { engine: { runtimeSecretGrantOrigins: { [secret]: { name, createTime } } } })).toThrow(/local/);
+    expect(() => mergeRepoPlatformBindings({}, { engine: { runtimeSecretGrantOrigins: { [key]: { name, createTime } } } })).toThrow(/local/);
     expect(() => mergeRepoPlatformBindings(grantBinding, { engine: null })).toThrow(/local/);
     expect(mergeRepoPlatformBindings(grantBinding, { engine: { kind: 'opentofu' } }).engine).toMatchObject({
-      runtimeSecretGrantOrigins: { [secret]: { name, createTime } },
+      runtimeSecretGrantOrigins: { [key]: { name, createTime } },
     });
     // An unsuccessful create on a replacement cannot transfer ownership of a later independent grant.
     createTime = '2026-03-02T00:00:00Z';
     applyEngine.mockResolvedValueOnce({ outcomes: { [address]: 'not_started' }, diagnostics: ['Stale state'] });
     expect(await apply(await plan())).toMatchObject({ kind: 'executed', result: { success: false } });
     expect(ctx.repos.environments.findById(environment.id)?.platformBindings.engine).toMatchObject({
-      runtimeSecretGrantOrigins: { [secret]: { name, createTime: originalTime } },
+      runtimeSecretGrantOrigins: { [key]: { name, createTime: originalTime } },
     });
     // Opting out removes the engine-owned IAM member without retiring an unrelated service of the same name.
     removing = true;
+    delete params.spec.environments.staging!.services.web!.gcpRuntimeIdentity;
     delete params.spec.environments.staging!.hosting.gcpRuntimeSecretGrants;
     policy = { bindings: [{ role, members: [member, otherMember] }] };
     const services = { [secret]: { serviceId: 'collision' } };

@@ -1,5 +1,6 @@
 import { engineKey, secretEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import type { PlanReportAction } from '../domain/plan/plan-report.js';
+import { secretReader } from './plan-report-map.js';
 
 type Subjects = Readonly<Record<string, string>>;
 
@@ -21,7 +22,7 @@ const azureDatabase = {
   'azurerm_private_endpoint.postgres': 'the private network connection to the database',
 };
 
-function subjectsFor({ id, kind, name, provider }: PlanReportAction): Subjects | undefined {
+function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Subjects | undefined {
   if (kind === 'database') {
     if (provider === 'gcp' && id === 'database:postgres' && name === 'postgres') return googleDatabase;
     if (provider === 'aws' && ['database:cluster', 'shared:database'].includes(id) && name === 'postgres') return awsDatabase;
@@ -30,8 +31,10 @@ function subjectsFor({ id, kind, name, provider }: PlanReportAction): Subjects |
       ...azureDatabase, 'azurerm_postgresql_flexible_server_firewall_rule.public': 'the database firewall rule for public connections',
     };
   }
-  if (kind === 'secret' && provider === 'gcp' && id === 'secret-runtime-access:' + name && /^[a-z0-9_-]{1,255}$/i.test(name)) {
-    return { ['google_secret_manager_secret_iam_member.' + secretEngineKey(name)]: 'permission for the app to read this secret' };
+  const reader = secretReader({ id, kind, name, provider, reason });
+  if (reader && provider === 'gcp' && /^[a-z0-9_-]{1,255}$/i.test(name)) {
+    const key = id.slice('secret-runtime-access:'.length);
+    return { ['google_secret_manager_secret_iam_member.' + secretEngineKey(key)]: 'permission for ' + reader + ' to read this secret' };
   }
   if (kind !== 'service') return;
   if (id === 'identity:runtime' && name === 'runtime') {
