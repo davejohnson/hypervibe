@@ -66,6 +66,7 @@ function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Su
   if (provider === 'gcp') return {
     ['google_cloud_run_v2_service.' + key]: 'the service that runs the app',
     ['google_cloud_run_v2_service_iam_member.' + key + '_public']: 'the rule for who can call the app service',
+    ['google_cloud_run_v2_service_iam_member.' + key + '_iap']: 'permission for Google to forward signed-in browser requests',
     ['google_cloud_run_v2_service_iam_member.' + key + '_invoker']: 'permission for the wake queue to invoke the worker service',
     ['google_cloud_run_v2_worker_pool.' + key]: 'the pool of background workers',
     ['google_cloud_tasks_queue.' + key + '_wake']: 'the Cloud Tasks wake queue for the worker',

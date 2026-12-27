@@ -12,6 +12,8 @@ import { resetGoogleLogins } from '../../adapters/providers/gcp/google-operator-
 import { getDb } from '../../adapters/db/sqlite.adapter.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { getDefaultAdminAccessToken } from '../../domain/services/cloud-prepare.execute.js';
+import * as setup from '../../domain/services/gcp-project-setup.service.js';
+import { browserAccessBlocker } from '../google-private-browser.js';
 import { createCommandContext } from '../context.js';
 import { createCommandRegistry } from '../commands.js';
 import { projectGoogleLogin, resetCompletedProjectLogins, withProjectLogin } from '../project-login.js';
@@ -109,6 +111,128 @@ function projectAccess() {
   });
   return { check, calls, browser, select, signIn, project, user, respond, ctx, shop, answer, login, spec };
 }
+
+function privateBrowser() {
+  const { ctx, shop, signIn, user, project, select } = projectAccess();
+  signIn();
+  const projectId = project.projectId;
+  const region = 'us-west1';
+  const serviceId = 'web-test';
+  const service = { serviceId, resourceUid: 'initial', environmentLabel: 'test' };
+  const { spec } = new SpecStore().replace(shop, { version: 1, project: shop.name, environments: {
+    test: { hosting: { provider: 'cloudrun', region, gcpProjectId: projectId }, services: { web: { public: false, gcpIap: true } } },
+  } });
+  const env = ctx.repos.environments.create({ projectId: shop.id, name: 'test', platformBindings: {
+    projectId, provider: 'cloudrun', environmentId: region, services: { web: service },
+  } });
+  ctx.repos.projects.updatePolicies(shop.id, old => ({ ...old.policies, gcpProjectPreparations: {
+    [projectId]: { gcpProjectId: projectId, version: 'v2', preparedAt: '2026-01-01', deployServiceAccountEmail: 'deploy@example.org' },
+  } }));
+  const saved = new Map<string, setup.GcpProjectSetupContribution['configuration']>();
+  saved.set('bootstrap', { files: {}, resources: { 'google_project.hypervibe': { actionId: 'project', kind: 'project', name: projectId } } });
+  vi.spyOn(setup, 'getGcpProjectSetupContribution').mockImplementation((_id, _project, key) => saved.get(key));
+  const planId = 'setup-12345678-1234-1234-1234-123456789012';
+  const finish = vi.fn((ok: boolean) => ok);
+  let commit: (() => void) | undefined;
+  const run = vi.spyOn(setup, 'runGcpProjectSetup').mockImplementation(async params => {
+    if (!params.confirm) return { success: true, mode: 'preview', planId };
+    commit?.();
+    saved.set(params.contribution.id, params.contribution.configuration);
+    return { success: finish(await params.verifyBrowserAccess?.() === true), mode: 'confirm', planId };
+  });
+  const name = 'projects/shop-test/locations/us-west1/services/web-test';
+  const web = { name, uid: 'initial', labels: { 'hv-environment': 'test', 'hv-service': 'web', 'managed-by': 'hypervibe' },
+    terminalCondition: { state: 'CONDITION_SUCCEEDED' }, iapEnabled: true, invokerIamDisabled: false };
+  const invoker = { role: 'roles/run.invoker', members: ['serviceAccount:service-123@gcp-sa-iap.iam.gserviceaccount.com'] };
+  const members: string[] = [];
+  const onApply = (effect: () => void) => { commit = effect; };
+  const request = vi.fn(async (url: string, init: RequestInit) => {
+    expect(new Headers(init.headers).get('Authorization')).toBe('Bearer token-42-first');
+    if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json(user);
+    if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/shop-test') return Response.json(project);
+    if (url === 'https://run.googleapis.com/v2/' + name) return Response.json(web);
+    if (url === 'https://run.googleapis.com/v2/' + name + ':getIamPolicy?options.requestedPolicyVersion=3') {
+      return Response.json({ etag: 'one', bindings: [invoker] });
+    }
+    if (url === 'https://iap.googleapis.com/v1/projects/123/iap_web/cloud_run-us-west1/services/web-test:getIamPolicy') {
+      expect(init.method).toBe('POST');
+      return Response.json({ etag: 'two', bindings: [{ role: 'roles/iap.httpsResourceAccessor', members }] });
+    }
+    throw new Error('Unexpected provider call');
+  });
+  vi.stubGlobal('fetch', request);
+  const commands = createCommandRegistry(ctx);
+  const call = (iapAccess: string, extra = {}) => commands.execute('hv_connections', {
+    project: shop.name, provider: 'cloudrun', action: 'prepare', environment: 'test', service: 'web', iapAccess, ...extra,
+  });
+  return { call, web, user, project, run, saved, env, region, spec, request, members, select, planId, finish, invoker, onApply };
+}
+
+it('prepares only the API and its service identity before a separate private service plan', async () => {
+  const { call, web, run, saved, env, project, region, spec } = privateBrowser();
+  web.iapEnabled = false;
+  const blocked = () => browserAccessBlocker(env, project.projectId, region, spec.environments.test);
+  expect(blocked()).toMatch(/prepare/);
+  expect(await call('prepare')).toMatchObject({ ok: true });
+  const setup = run.mock.calls[0]?.[0];
+  expect(setup?.confirm).toBe(false);
+  expect(Object.keys(setup?.contribution.configuration.resources ?? {})).toEqual([
+    'google_project_service.iap_googleapis_com', 'google_project_service_identity.iap_googleapis_com',
+  ]);
+  if (!setup) throw new Error('Missing setup');
+  saved.set(setup.contribution.id, setup.contribution.configuration);
+  expect(blocked()).toBeUndefined();
+  expect(await call('grant')).toMatchObject({ ok: false });
+  expect(run).toHaveBeenCalledTimes(1);
+});
+
+it('limits browser approval to the signed-in person and exact service and checks Google after applying', async () => {
+  const { call, run, planId, finish, members, env, project, region } = privateBrowser();
+  expect(await call('grant')).toMatchObject({ ok: true, data: { planId } });
+  const preview = run.mock.calls[0]?.[0];
+  if (!preview) throw new Error('Missing preview');
+  expect(preview.confirm).toBe(false);
+  expect(Object.keys(preview.contribution.configuration.resources)).toHaveLength(1);
+  const config = JSON.stringify(preview.contribution.configuration.files);
+  expect(config).toContain('"member":"user:team@example.org"');
+  expect(config).toContain('"cloud_run_service_name":"web-test"');
+  expect(config).not.toContain('token-42-first');
+  expect(await call('grant', { gcpSetupPlanId: planId })).toMatchObject({ ok: false });
+  expect(run.mock.calls[1]?.[0]).toMatchObject({ confirm: true, requireBrowserApproval: true, gcpSetupPlanId: planId,
+    authenticationScope: preview.authenticationScope });
+  expect(finish).toHaveBeenCalledWith(false);
+  members.push('user:team@example.org');
+  expect(browserAccessBlocker(env, project.projectId, region)).toMatch(/Revoke/);
+  expect(await call('revoke')).toMatchObject({ ok: true });
+  expect(run.mock.calls[2]?.[0].allowDestroyAddresses).toEqual(Object.keys(preview.contribution.configuration.resources));
+});
+
+it('confirms a direct grant and its removal only when both are visible at Google', async () => {
+  const { call, planId, members, onApply, env, region, project } = privateBrowser();
+  for (const operation of ['grant', 'revoke']) {
+    expect(await call(operation)).toMatchObject({ ok: true, data: { planId } });
+    onApply(() => { if (operation === 'grant') members.push('user:team@example.org'); else members.pop(); });
+    expect(await call(operation, { gcpSetupPlanId: planId })).toMatchObject({ ok: true, data: { applied: true, action: operation } });
+    expect(Boolean(browserAccessBlocker(env, project.projectId, region))).toBe(operation === 'grant');
+  }
+});
+
+it('stops before planning for a different person, project, service or public caller', async () => {
+  const { call, web, project, user, run, invoker, request, members, select, planId } = privateBrowser();
+  for (const extra of [{ confirm: true }, { adminAuth: 'default' }, { service: 'worker' }, { gcpProjectId: 'another' }]) {
+    expect(await call('grant', extra)).toMatchObject({ ok: false });
+  }
+  expect(request).not.toHaveBeenCalled();
+  const refused = async () => expect(await call('grant', { gcpSetupPlanId: planId })).toMatchObject({ ok: false });
+  user.id = '43'; await refused(); user.id = '42';
+  project.projectId = 'other-project'; await refused(); project.projectId = 'shop-test';
+  web.uid = 'replacement'; await refused(); web.uid = 'initial';
+  web.invokerIamDisabled = true; await refused(); web.invokerIamDisabled = false;
+  invoker.members.push('allUsers'); await refused(); invoker.members.pop();
+  members.push('user:team@example.org'); await refused(); members.pop();
+  select('43'); await refused();
+  expect(run).not.toHaveBeenCalled();
+});
 
 it('checks Google project access for the chosen account and exact environment after restart', async () => {
   const { check, calls, signIn, respond, browser } = projectAccess();

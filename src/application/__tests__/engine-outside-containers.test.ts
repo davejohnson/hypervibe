@@ -1,4 +1,6 @@
 import { hashEnvValue } from '../../domain/ports/observe.port.js';
+import * as setup from '../../domain/services/gcp-project-setup.service.js';
+import { iapAccessKey } from '../../adapters/providers/gcp/google-private-browser.js';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -7,7 +9,7 @@ import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
 import * as domainPlanning from '../infrastructure-engine-domain.js';
 import * as cloudPrepare from '../../domain/services/cloud-prepare.js';
-import { gcpSecretStore, planGcpTeardown, planInfrastructureEngine, strayStateResources } from '../infrastructure-engine.js';
+import { applyInfrastructureEngine, gcpSecretStore, planGcpTeardown, planInfrastructureEngine, strayStateResources } from '../infrastructure-engine.js';
 import { CloudRunAdapter } from '../../adapters/providers/gcp/cloudrun.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
@@ -203,6 +205,29 @@ describe('resources left only in engine state by an apply that was cut off', () 
 });
 
 describe('Google Cloud teardown plan', () => {
+  it('refuses a saved teardown if the service received private browser access after planning', async () => {
+    const f = fixture();
+    f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'web-1' } }, engine: { kind: 'opentofu' } });
+    const original = f.enginePlan.getMockImplementation();
+    if (!original) throw new Error('Missing test engine');
+    f.enginePlan.mockImplementation(async input => {
+      const result = await original(input);
+      if (!result.ok) return result;
+      return { ...result, actions: result.actions.map(action => ({ ...action, type: 'destroy' as const })) };
+    });
+    const params = { project: f.project, spec: f.spec, specRevision: 1, environmentName: 'staging' };
+    const planned = await planGcpTeardown(f.ctx, params);
+    if ('blocked' in planned) throw new Error(planned.blocked.join(', '));
+    const key = iapAccessKey('us-central1', 'web-1');
+    vi.spyOn(setup, 'getGcpProjectSetupContribution').mockImplementation((_id, _target, id) => id === key
+      ? { files: {}, resources: { ['google_iap_web_cloud_run_service_iam_member.' + key]: { actionId: 'web', kind: 'project', name: 'web' } } }
+      : undefined);
+    const apply = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockRejectedValue(new Error('unexpected apply'));
+    const result = await applyInfrastructureEngine(f.ctx, { ...params, planId: planned.planRunId,
+      confirmActions: planned.confirmActions });
+    expect(result).toMatchObject({ kind: 'blocked', reason: expect.stringContaining('Revoke') });
+    expect(apply).not.toHaveBeenCalled();
+  });
   it('plans toward an emptied environment: buckets are emptied first, everything recorded is removed, and a last step checks nothing is left', async () => {
     const f = fixture();
     f.ctx.repos.environments.updatePlatformBindings(f.environment.id, { services: { web: { serviceId: 'web-1' } },
