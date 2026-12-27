@@ -9,7 +9,7 @@ import { cloudFacts } from './plan-report-links.js';
 import { groupPlanNotices } from './plan-report-notices.js';
 import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
-import { planCloudMark } from './plan-cloud-marks.js';
+import { planCloudDefinitions, planCloudMark } from './plan-cloud-marks.js';
 import { addedAccessChange, needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
 import { describePlanAction, googleAccessCopy, describesMonitoringCost, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
@@ -370,6 +370,14 @@ ${keys.size ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the p
   }).join('');
 }
 
+function cloudLabel(provider: string, target = false): string {
+  const mark = planCloudMark(provider, target);
+  const name = escape(providerName(provider));
+  if (!mark) return name;
+  const label = provider === 'aws' ? '<span class="sr-only">AWS</span>' : name;
+  return `<span class="target-cloud">${mark}${label}</span>`;
+}
+
 function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], lightTone: boolean, report: PlanReport) {
   const type = reviewType(action);
   const copy = describePlanAction(action, lightTone, report);
@@ -394,7 +402,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     access.kind === 'project' && access.condition && fact('Limit', 'Project permissions only'),
   ].filter(Boolean).join('') : name;
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
-    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
+    <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${cloudLabel(action.provider)}</span>
     ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
     <div class="detail${access ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
     ${reason && !technical ? `<p>${reason}</p>` : ''}<dl>
@@ -508,12 +516,12 @@ export function renderPlanTarget(report: PlanReport): string {
   const hostname = reportSiteHostname(report.siteHostname);
   const host = targetProvider(report);
   const renameId = report.setupPurpose === 'google-project-rename' && report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
-  const label = host === 'aws' ? '<span class="sr-only">AWS</span>' : host && escape(providerName(host));
-  return `<dl class="context plan-target" aria-label="Plan target">${[
+  const marks = planCloudDefinitions([host ?? '', ...report.actions.map(action => action.provider)]);
+  return `${marks}<dl class="context plan-target" aria-label="Plan target">${[
     fact('Project', escape(report.project)),
     fact('Environment', report.environment ? escape(report.environment) : undefined),
     fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
-    fact('Cloud', host ? `<span class="target-cloud">${planCloudMark(host)}${label}</span>` : undefined),
+    fact('Cloud', host ? cloudLabel(host, true) : undefined),
     fact('Google project ID', renameId ? escape(renameId) : undefined),
   ].join('')}</dl>`;
 }

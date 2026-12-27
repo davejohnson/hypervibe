@@ -393,6 +393,24 @@ describe('the review page states each fact once', () => {
     }
   });
 
+  it('shows each change’s own cloud logo and accessible name even in mixed plans', () => {
+    const changes = ['gcp', 'google', 'cloudrun', 'azure', 'azure', 'aws', 'cloudflare'];
+    const input = { ...engine, actions: changes.map((provider, i) => action('step-' + i, 'step ' + i, { provider })) };
+    for (const html of [local(input), renderPlanReportHtml(input)]) {
+      const rows = html.split('class="action-row"').slice(1).map(row => row.split('</summary>')[0]);
+      expect(rows).toHaveLength(changes.length);
+      for (const [index, name] of ['Google Cloud', 'Google Cloud', 'Cloud Run', 'Azure', 'Azure', 'AWS'].entries()) {
+        const cloud = ['gcp', 'gcp', 'gcp', 'azure', 'azure', 'aws'][index];
+        expect(rows[index]).toContain(name);
+        expect(rows[index]).toContain('aria-hidden="true"');
+        expect(rows[index]).toContain('href="#cloud-' + cloud + '"');
+        expect(count(html, 'id="cloud-' + cloud + '"')).toBe(1);
+      }
+      expect(rows[6]).toContain('Cloudflare');
+      expect(rows[6]).not.toContain('<svg');
+    }
+  });
+
   it('names the plan and when it was saved in the heading only, and keeps the cloud project as one small link', () => {
     for (const input of [engine, setup]) {
       const html = local(input);

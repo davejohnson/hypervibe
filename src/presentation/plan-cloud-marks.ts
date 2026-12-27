@@ -52,11 +52,26 @@ const artwork: Record<string, string> = {
 <path fill="#f90" d="M118 73.348c-4.432.063-9.664 1.052-13.621 3.832-1.223.883-1.012 2.062.336 1.894 4.508-.547 14.44-1.726 16.21.547 1.77 2.23-1.976 11.62-3.663 15.79-.504 1.26.59 1.769 1.726.8 7.41-6.231 9.348-19.242 7.832-21.137-.757-.925-4.388-1.79-8.82-1.726zM1.63 75.859c-.927.116-1.347 1.236-.368 2.121 16.508 14.902 38.359 23.872 62.613 23.872 17.305 0 37.43-5.43 51.281-15.66 2.273-1.688.297-4.254-2.02-3.204-15.534 6.57-32.421 9.77-47.788 9.77-22.778 0-44.8-6.273-62.653-16.633-.39-.231-.755-.304-1.064-.266z"/>`,
 };
 
-export function planCloudMark(provider: string): string {
-  if (!Object.hasOwn(artwork, provider)) {
+function cloudKey(provider: string): string | undefined {
+  if (provider === 'google' || provider === 'cloudrun') return 'gcp';
+  return Object.hasOwn(artwork, provider) ? provider : undefined;
+}
+
+// Share the artwork across rows, including Azure’s gradient IDs, even in an offline export.
+export function planCloudDefinitions(providers: string[]): string {
+  const keys = new Set(providers.map(cloudKey));
+  const marks = Object.keys(artwork).filter(key => keys.has(key))
+    .map(key => `<g id="cloud-${key}">${artwork[key]}</g>`).join('');
+  return marks ? `<svg class="cloud-marks" width="0" height="0" aria-hidden="true"><defs>${license}${marks}</defs></svg>` : '';
+}
+
+export function planCloudMark(provider: string, target = false): string {
+  const key = cloudKey(provider);
+  if (!key) {
+    if (!target) return '';
     return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M7 19a5 5 0 0 1-.8-9.9 6.5 6.5 0 0 1 12.5-1.3A5.6 5.6 0 0 1 17.5 19Z"/></svg>';
   }
   // AWS supplies a horizontal wordmark. Crop the square icon’s empty margins.
   const bounds = provider === 'aws' ? 'width="38" height="23" viewBox="0 24 128 82"' : 'width="20" height="20" viewBox="0 0 128 128"';
-  return `<svg ${bounds} aria-hidden="true">${license}${artwork[provider]}</svg>`;
+  return `<svg ${bounds} aria-hidden="true"><use href="#cloud-${key}"/></svg>`;
 }
