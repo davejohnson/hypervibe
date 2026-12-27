@@ -280,7 +280,9 @@ describe('the review page states each fact once', () => {
     const page = local(input);
     expect(count(page, '<form ')).toBe(1);
     expect(page).toContain('Approve all 6 actions');
-    expect(page).toContain('href="/v/token/">Leave without approving</a>');
+    expect(page).not.toContain('Leave without approving');
+    expect(count(page, 'href="/v/token/">Back to saved reviews</a>')).toBe(1);
+    expect(page.indexOf('Back to saved reviews')).toBeGreaterThan(page.indexOf('class="plan-details"'));
     expect(page).toContain('name="digest" value="' + 'a'.repeat(64) + '"');
     expect(page).toContain('name="csrf" value="csrf-token"');
     for (const html of [page, renderPlanReportHtml(input)]) {

@@ -42,8 +42,6 @@ h2 { font-size: 1.05rem; letter-spacing: -.015em; color: #fff }
 .decision p:empty { display: none }
 .review-approval { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 0; padding: 12px 0 max(12px, env(safe-area-inset-bottom)); background: var(--surface); border-top: 1px solid var(--frame) }
 .review-approval p { margin: 0 }
-.review-approval .leave { font-size: .88rem; padding-block: .55rem; }
-.review-approval form[aria-busy] + .leave { display: none }
 html:has(.review-approval) { scroll-padding-bottom: 8rem }
 #feedback:not(:empty) { flex-basis: 100% }
 .decision form { display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap }
@@ -222,7 +220,6 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
   const canApprove = Boolean(csrf && item.approval);
   const approval = csrf && item.approval ? `<div class="decision review-approval"><form hidden id="approval" class="primary-actions" method="post" action="${path}/approve">
 <input type="hidden" name="csrf" value="${csrf}"><input type="hidden" name="digest" value="${escapeHtml(item.approval.digest)}"><button type="submit" aria-describedby="approval-note">${approveLabel}</button></form>
-<a class="leave" href="${escapeHtml(home)}">Leave without approving</a>
 <p id="approval-note">Your approval covers the entire plan. Your agent can apply it immediately.</p><p id="feedback" role="status" aria-live="polite"></p><noscript>Enable JavaScript to approve this plan.</noscript></div>`
     : item.status === 'Approved' && item.approval?.approvedAt ? `<div class="decision"><h2>Approval recorded</h2><p>Approved ${timeTag(item.approval.approvedAt)}. Your agent can now apply this plan.</p></div>` : '';
   const status = (canApprove && item.status === 'Awaiting approval') || (item.status === 'Approved' && approval)
@@ -245,7 +242,7 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
     title,
     home,
     mainHtml: `<div class="review-decision">${body}${links}</div>`,
-    showBackLink: !canApprove,
+    showBackLink: true,
     withReport: Boolean(report),
     extraScript: canApprove ? approvalScript : undefined,
   });
