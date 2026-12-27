@@ -201,6 +201,15 @@ spec, repository bindings, plans and CI. Two teammates can choose different
 logins for the same infrastructure. This is account selection for trusted
 users, not isolation between processes that can read each other's files.
 
+For a Google Cloud handoff, `hv_connections view="google-project-access"`
+requires the project and environment. It uses the selected person's sign-in,
+verifies their Google ID and the active project, then asks Google for the
+[effective permissions](https://docs.cloud.google.com/resource-manager/reference/rest/v3/projects/testIamPermissions)
+to read and change that project's IAM policy. A permission report describes
+that account at the time of the check. It cannot authorize a later change,
+prove a billing role, or establish that anyone else has access. The existing
+`sign-ins` view stays local.
+
 Every cloud sign-in (Google Cloud, AWS and Azure) lands on Hypervibe's own local
 project context page first—showing the requesting agent, project, repository and
 expected account—before redirecting to the cloud's sign-in screen. Coding agents

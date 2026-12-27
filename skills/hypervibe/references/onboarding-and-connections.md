@@ -147,6 +147,14 @@ no access to infrastructure. Check the target and deployment identity in
 the preview. The machine account list shows system defaults. A plan shows
 the project's personal login when available.
 
+For a Google Cloud handoff, have the incoming administrator check each
+environment on their own computer before removing anyone's access. Run
+`hv_connections view="google-project-access" project="shop" environment="production"`.
+Confirm the returned account and Google project are the intended ones.
+Only `can_manage_access` confirms both permissions to read and change the
+project access policy. Keep existing access if the check is incomplete or
+permissions are missing. This check grants nothing and leaves billing alone.
+
 Hypervibe remembers the choice locally. When work needs the person and the
 session has expired or renewal was refused, it returns a sign-in link naming
 the project and expected account in chat (never stealing focus from another
