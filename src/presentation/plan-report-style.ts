@@ -30,6 +30,7 @@ button, select { cursor: pointer; }
 .plan-target > div { display: contents; }
 .target-cloud { display: inline-flex; align-items: center; gap: 5px; vertical-align: middle; }
 .target-cloud svg { flex: none; }
+.cloud-marks { position: absolute; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .meta { display: flex; gap: 12px 30px; flex-wrap: wrap; margin-top: 18px; }
 .where { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 6px 0 0; color: var(--muted); font-size: .88rem; }
@@ -133,6 +134,8 @@ input, select { width: 100%; font-size: .92rem; }
 .action-main { flex: 1; min-width: 0; gap: 4px 14px; }
 .action-name { flex: 1 1 17rem; min-width: 0; font-weight: 600; color: var(--text); }
 .action-kind { font-size: .8rem; color: var(--muted); }
+.action-kind .target-cloud { vertical-align: bottom; white-space: nowrap; }
+.action-kind .target-cloud svg { width: auto; height: 1.35em; }
 .action-effect { flex-basis: 100%; font-size: .94rem; overflow-wrap: anywhere; }
 .status { flex: 0 0 5.4em; font-weight: 650; }
 .detail { padding: 3px 22px 17px; }
