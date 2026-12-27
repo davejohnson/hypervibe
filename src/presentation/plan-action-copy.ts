@@ -1,6 +1,8 @@
 import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
-import { actionTitle, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
-import { describeCloudChanges } from './plan-cloud-changes.js';
+import { gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
+import { normalizedEngineSecretId } from '../domain/services/engine-secret-id.js';
+import { actionTitle, humanize, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
+import { bucketGrantTitle, describeCloudChanges } from './plan-cloud-changes.js';
 import { addedAccessChange, plainChange, plainReason } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
@@ -89,6 +91,22 @@ const googleSetupGrants = {
 
 type PlanContext = Pick<PlanReport, 'setupPurpose' | 'environment' | 'cloudTarget'> & Partial<Pick<PlanReport, 'actions'>>;
 
+// The account slug can truncate a service name. Match the complete, project-bound identity instead.
+function googleSecretGrant(action: PlanReportAction, report?: PlanContext) {
+  if (action.provider !== 'gcp' || !action.verified || action.type !== 'create' || !report?.environment
+    || report.cloudTarget?.provider !== 'gcp' || !secretReader(action)) return;
+  const { environment, cloudTarget } = report;
+  const match = /^On (projects\/[^/\s]+\/secrets\/([a-z0-9-]+)), grant Secret Accessor to serviceAccount:([^\s]+)\.$/.exec(action.reason ?? '');
+  if (!match || match[2] !== action.name || action.id !== 'secret-runtime-access:' + action.name + ':' + match[3].split('@')[0]) return;
+  const service = report.actions?.find(candidate => candidate.provider === 'gcp' && candidate.kind === 'service'
+    && candidate.id === 'service:' + candidate.name && gcpServiceIdentityEmail(cloudTarget.projectId, environment, candidate.name) === match[3]);
+  if (!service) return;
+  const prefix = normalizedEngineSecretId(environment, '');
+  const key = action.name.startsWith(prefix) ? action.name.slice(prefix.length) : action.name;
+  const secret = humanize(key).replace(/\b(api|aws|url|id)\b/gi, word => word.toUpperCase());
+  return { service: service.name, secret, account: match[3], resource: match[1], title: `Allow the ${service.name} to read “${secret}”` };
+}
+
 /** Keep exact IDs in the disclosure. Only use service names tied to a verified account in this plan. */
 export function googleAccessCopy(action: PlanReportAction, report?: PlanContext) {
   const access = action.setupAccess;
@@ -135,7 +153,7 @@ export function isMonitoringSetup(action: PlanReportAction): boolean {
   return action.provider === 'gcp' && action.kind === 'environment' && action.type === 'update' && action.id.startsWith('gcp-monitoring:');
 }
 
-export function describesMonitoringCost(action: PlanReportAction): boolean {
+function describesMonitoringCost(action: PlanReportAction): boolean {
   return isMonitoringSetup(action) && Boolean(action.reason?.endsWith('Operating native alert policies may incur charges.'));
 }
 
@@ -272,7 +290,9 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false, report?: PlanContext): { title: string; effect?: string; more?: string[] } {
+export function describePlanAction(action: PlanReportAction, lightTone = false, report?: PlanContext): {
+  title: string; effect?: string; more?: string[]; read?: ReturnType<typeof googleSecretGrant>; explainsCost?: boolean;
+} {
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
   const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'
@@ -280,11 +300,13 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   const login = databaseLoginScope(action);
   const consumer = report?.environment ? '“' + report.environment + '”' : 'this environment';
   const grant = googleAccessCopy(action, report) ?? googleSetupGrant(action, report?.cloudTarget);
+  const read = googleSecretGrant(action, report);
+  const bucketGrant = bucketGrantTitle(action, report?.actions);
   const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action) ?? grant;
   const cloud = describeCloudChanges(action);
   const title = login === 'database' ? 'Set up the database and app login for ' + consumer
     : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
-    : rename ? `Rename ${rename[1]} to ${rename[2]}` : specific?.title ?? cloud?.title ?? actionLabel(action);
+    : rename ? `Rename ${rename[1]} to ${rename[2]}` : bucketGrant ?? read?.title ?? specific?.title ?? cloud?.title ?? actionLabel(action);
   const facts: string[] = [];
   const components = cloud?.effects ?? [];
   // An abandoned cloud login leaves management. A generic engine access diff describes
@@ -292,7 +314,15 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   const describedChanges = components.length > 0
     ? (action.fieldChanges ?? []).filter(change => change !== 'Change access from existing access rule to resource absent.')
     : action.fieldChanges ?? [];
-  const changes = grant ? describedChanges.filter(change => change !== addedAccessChange) : describedChanges;
+  const changes = describedChanges.filter(change => !(grant && change === addedAccessChange)
+    && !(read && change === 'Change access from resource absent to permission to read this secret.'))
+    .map(change => {
+      if (bucketGrant && change === 'Change access from resource absent to permission to read and write objects.') {
+        return 'This allows the account to read, create, update and delete files.';
+      }
+      if (bucketGrant && change === 'Change access from resource absent to unknown.') return 'The review does not identify the Google account.';
+      return change;
+    });
   const more = changes.slice(3);
   if (action.dataBearing && (action.type === 'destroy' || action.type === 'replace')) {
     facts.push(isCloudGroup(action) ? 'Hypervibe flags this step because it touches stored data.'
@@ -324,7 +354,9 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
       facts.push(isCloudGroup(action) ? 'The detailed action lists the individual cloud resources.' : 'The plan gives no further detail about this update.');
     }
   }
-  if (action.billable && !describesMonitoringCost(action)) facts.push('This can incur charges.');
+  const explainsCost = action.billable && (Boolean(bucketGrant) || describesMonitoringCost(action));
+  if (action.billable && bucketGrant) facts.push('Storage and requests may incur charges.');
+  else if (action.billable && !explainsCost) facts.push('This can incur charges.');
   if (!action.verified) facts.push('Hypervibe has not confirmed the current state with ' + providerName(action.provider) + '.');
-  return { title, ...(facts.length > 0 && { effect: facts.join(' ') }), ...(more.length > 0 && { more }) };
+  return { title, ...(read && { read }), ...(explainsCost && { explainsCost }), ...(facts.length > 0 && { effect: facts.join(' ') }), ...(more.length > 0 && { more }) };
 }

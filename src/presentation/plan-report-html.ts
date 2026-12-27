@@ -12,7 +12,7 @@ import { planReportStyle } from './plan-report-style.js';
 import { planCloudDefinitions, planCloudMark } from './plan-cloud-marks.js';
 import { addedAccessChange, needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
-import { describePlanAction, googleAccessCopy, describesMonitoringCost, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
+import { describePlanAction, googleAccessCopy, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
 type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
 /** The verb on each action. */
@@ -130,7 +130,6 @@ function headline(report: PlanReport, pending: PlanReportAction[], lightTone: bo
 function attentionBadges(actions: PlanReportAction[], oneListedAction: boolean): string {
   const steps = (count: number) => count === 1 ? '1 step' : `${count} steps`;
   return ([
-    [actions.filter(action => action.requiresConfirm).length, 'confirm', () => 'flagged for confirmation', (n: number) => `${steps(n)} ${n === 1 ? 'requires' : 'require'} explicit confirmation.`],
     [actions.filter(action => action.billable).length, 'cost', () => 'may incur charges', (n: number) => `${steps(n)} may incur provider charges.`],
     [actions.filter(action => action.dataBearing).length, 'data', (n: number) => n === 1 ? 'holds data' : 'hold data', (n: number) => `${steps(n)} ${n === 1 ? 'touches' : 'touch'} something that stores your data.`],
   ] as Array<[number, string, (n: number) => string, (n: number) => string]>).filter(([count, kind]) => count && (!oneListedAction || kind === 'data'))
@@ -218,28 +217,44 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   const sorted = others.slice().sort((a, b) => reviewPriority(a) - reviewPriority(b));
   // Several routine changes of one kind read as one line that names them. A removal or replacement always stands alone.
   const alike = new Map<string, PlanReportAction[]>();
-  for (const action of sorted) {
+  const reads = new Map<string, Map<PlanReportAction, string>>();
+  const descriptions = sorted.map(action => ({ action, copy: describePlanAction(action, lightTone, report) }));
+  for (const { action, copy: told } of descriptions) {
+    if (told.read && !told.effect && !action.dataBearing && !action.billable) {
+      const { account, secret } = told.read;
+      const group = reads.get(account) ?? new Map<PlanReportAction, string>();
+      group.set(action, secret);
+      reads.set(account, group);
+    }
     if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified
       || /^project-setup:google_(?:project_iam_member|service_account(?:_iam_member)?):/.test(action.id)) continue;
     // Only changes that would be told in the same words are told together.
-    const told = describePlanAction(action, lightTone, report);
     const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
     alike.set(key, [...(alike.get(key) ?? []), action]);
   }
   const lines: string[] = [];
   const told = new Set<PlanReportAction>();
-  for (const action of sorted) {
+  for (const { action, copy: { title, effect, read, explainsCost } } of descriptions) {
     if (told.has(action)) continue;
-    const labels = [action.provider !== targetProvider(report) && providerName(action.provider), action.billable && !describesMonitoringCost(action) && 'may incur charges'].filter(Boolean);
+    const grants = read && reads.get(read.account);
+    const labels = [action.provider !== targetProvider(report) && providerName(action.provider),
+      action.billable && !explainsCost && 'may incur charges'].filter(Boolean);
     const where = labels.length ? ` <span class="muted">· ${escape(labels.join(' · '))}</span>` : '';
+    if (read && grants?.has(action) && grants.size > 1 && grants.size <= 8) {
+      const links = Array.from(grants, ([member, secret]) => {
+        told.add(member);
+        return `<a href="#action-${pending.indexOf(member)}">${escape(secret)}</a>`;
+      });
+      lines.push(`<li><strong>Allow the ${escape(read.service)} to read ${links.length} secrets</strong>${where}<p class="secret-links">${links.join('')}</p></li>`);
+      continue;
+    }
     const group = [...alike.values()].find(members => members.length >= 3 && members.includes(action));
     if (group) {
       group.forEach(member => told.add(member));
-      const shared = inBrief(describePlanAction(action, lightTone, report).effect);
+      const shared = inBrief(effect);
       const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
       const many = group.length + ' ' + manyOf(action.kind);
       // The line says what the actions' own titles say, so the list and the details agree.
-      const title = describePlanAction(action, lightTone, report).title;
       const label = /^Bring .* under Hypervibe management(?: and update its settings)?$/.test(title)
         ? `Bring ${many} under Hypervibe management` + (title.endsWith(' and update its settings') ? ' and update their settings' : '')
         : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
@@ -247,7 +262,6 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
       continue;
     }
     told.add(action);
-    const { title, effect } = describePlanAction(action, lightTone, report);
     const rest = inBrief(effect);
     lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(title)}</a>${where}${rest ? `<p>${planEffect(report, action, rest)}</p>` : ''}</li>`);
   }
@@ -385,7 +399,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   const name = actionTitle(action) !== action.name || (action.kind === 'project' && copy.title !== action.name)
     ? fact('Resource name', escape(action.name)) : '';
   const flags = [
-    action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
+    action.billable && 'May incur charges', action.dataBearing && 'Holds data',
   ].filter(Boolean);
   // A prerequisite is named the way its own row is. One the plan does not list has no name to show.
   const dependencies = action.dependsOn.flatMap(id => {
@@ -394,8 +408,10 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   const reason = action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? planText(report, action.reason) : '';
-  const technical = access && /^OpenTofu will create [\w.]+\.$/.test(action.reason ?? '');
-  const details = access ? [
+  const technical = copy.read || (access && /^OpenTofu will create [\w.]+\.$/.test(action.reason ?? ''));
+  const details = copy.read ? [
+    fact('Service', escape(copy.read.service)), fact('Permission', 'Read secret values'),
+  ].join('') : access ? [
     fact(access.kind === 'account' ? 'New account' : 'Granted to', escape(access.account)),
     access.kind !== 'account' && fact('Google role', escape(access.role)),
     fact('Applies to', escape(access.kind === 'service' ? access.target : report.target ?? '')),
@@ -404,15 +420,17 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
     <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${cloudLabel(action.provider)}</span>
     ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
-    <div class="detail${access ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
+    <div class="detail${access || copy.read ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
     ${reason && !technical ? `<p>${reason}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
     ${details}
     ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}
-    ${fact('Checked', access && action.verified ? 'Verified at plan time' : action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}</dl>
-    ${access ? `<details class="technical"><summary>Technical details</summary><dl>${fact('Resource name', escape(action.name))}
-      ${access.kind === 'project' && access.condition ? fact('Condition', escape(access.condition)) : ''}
-      ${technical && reason ? fact('Engine operation', reason) : ''}</dl></details>` : ''}</div></details></li>`;
+    ${fact('Checked', (access || copy.read) && action.verified ? 'Verified at plan time' : action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}</dl>
+    ${access || copy.read ? `<details class="technical"><summary>Technical details</summary><dl>${copy.read
+      ? fact('Google account', escape(copy.read.account)) + fact('Secret', escape(copy.read.resource)) + fact('Google role', 'Secret Accessor')
+      : fact('Resource name', escape(action.name))}
+      ${access?.kind === 'project' && access.condition ? fact('Condition', escape(access.condition)) : ''}
+      ${technical && !copy.read && reason ? fact('Engine operation', reason) : ''}</dl></details>` : ''}</div></details></li>`;
 }
 
 export function renderPlanActions(report: PlanReport): string {

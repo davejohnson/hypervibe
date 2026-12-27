@@ -198,6 +198,11 @@ describe('saving on the local setup pages', { timeout: 60_000 }, () => {
     const proceed = Promise.withResolvers<void>();
     try {
       await page.goto(server.origin + '/v/' + capability + '/r/test-plan');
+      const leave = page.getByRole('link', { name: 'Leave without approving' });
+      await leave.click();
+      await page.getByRole('heading', { name: 'Saved reviews' }).waitFor();
+      expect(approvals).toBe(0);
+      await page.getByRole('link', { name: /Example plan/ }).click();
       const button = page.getByRole('button', { name: 'Approve plan' });
       const started = Promise.withResolvers<void>();
       let posts = 0;
@@ -208,11 +213,13 @@ describe('saving on the local setup pages', { timeout: 60_000 }, () => {
       await started.promise;
       expect(await page.getByRole('status').allTextContents()).toEqual([expect.stringMatching(/saving approval/i)]);
       expect(await page.locator('#approval button').isDisabled()).toBe(true);
+      expect(await leave.isVisible()).toBe(false);
       await page.evaluate("document.querySelector('form').requestSubmit()");
       proceed.resolve();
       await page.getByText(/could not be reached/i).waitFor();
       expect(posts).toBe(1);
       expect(await button.isEnabled()).toBe(true);
+      expect(await leave.isVisible()).toBe(true);
       await page.unroute('**/approve');
       await button.click();
       await page.getByRole('heading', { name: 'Approval recorded' }).waitFor();
