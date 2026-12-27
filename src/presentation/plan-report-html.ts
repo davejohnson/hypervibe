@@ -417,7 +417,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     fact('Applies to', escape(access.kind === 'service' ? access.target : report.target ?? '')),
     access.kind === 'project' && access.condition && fact('Limit', 'Project permissions only'),
   ].filter(Boolean).join('') : name;
-  return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
+  return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}" data-requires-confirmation="${action.requiresConfirm}">${anchor}
     <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${cloudLabel(action.provider)}</span>
     ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
     <div class="detail${access || copy.read ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
