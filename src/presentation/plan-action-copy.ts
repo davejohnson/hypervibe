@@ -87,6 +87,40 @@ const googleSetupGrants = {
   },
 };
 
+type PlanContext = Pick<PlanReport, 'setupPurpose' | 'environment' | 'cloudTarget'> & Partial<Pick<PlanReport, 'actions'>>;
+
+/** Keep exact IDs in the disclosure. Only use service names tied to a verified account in this plan. */
+export function googleAccessCopy(action: PlanReportAction, report?: PlanContext) {
+  const access = action.setupAccess;
+  const target = report?.cloudTarget;
+  if (!access || !report || target?.provider !== 'gcp' || action.provider !== 'gcp' || action.type !== 'create' || !action.verified) return;
+  const suffix = '@' + target.projectId + '.iam.gserviceaccount.com';
+  if (!access.account.endsWith(suffix) || (access.kind === 'service' && !access.target.endsWith(suffix))) return;
+  const label = (email: string) => {
+    const id = email.slice(0, -suffix.length);
+    if (id === 'hypervibe-deploy') return 'Hypervibe';
+    if (id === 'hypervibe-release') return 'GitHub releases';
+    if (id === 'hypervibe-runtime') return 'the shared app account';
+    const account = report.actions?.find(a => a.setupAccess?.kind === 'account' && a.setupAccess.account === email)?.setupAccess;
+    return account?.kind === 'account' ? 'the ' + account.service + ' account' : id;
+  };
+  if (access.kind === 'account') return { actor: access.service, operation: 'Create a dedicated service account',
+    title: `Create a service account for ${access.service}`, effect: `This account is for ${access.environment}. Switching the running service is a separate step.` };
+  const actor = label(access.account);
+  if (access.kind === 'project') {
+    if (access.role === 'roles/browser' && access.condition) return { actor, operation: 'Read project permissions',
+      title: `Let ${actor} read project permissions`, effect: 'This shows who has access to the project. It gives no access to secret values.' };
+    if (access.role === 'roles/cloudsql.client' && !access.condition) return { actor, operation: 'Connect to all Cloud SQL instances in this project',
+      title: `Let ${actor} connect to Cloud SQL`, effect: 'This covers all instances in this project. Database sign-in still requires separate access.' };
+    return;
+  }
+  const subject = label(access.target);
+  if (access.role === 'roles/iam.serviceAccountViewer') return { actor, operation: `Check who can use ${subject}`,
+    title: `Let ${actor} inspect ${subject}`, effect: 'This grants read-only access to account details and permissions.' };
+  if (access.role === 'roles/iam.serviceAccountUser') return { actor, operation: `Use ${subject} for deployments`,
+    title: `Let ${actor} deploy as ${subject}`, effect: 'Code deployed with this account can use its permissions.' };
+}
+
 function googleSetupGrant(action: PlanReportAction, target?: PlanReport['cloudTarget']) {
   if (target?.provider !== 'gcp' || action.provider !== 'gcp' || action.kind !== 'project' || !action.verified || action.type !== 'create'
     || !action.id.startsWith('project-setup:google_project_iam_member:') || action.addresses.length !== 1
@@ -201,6 +235,11 @@ function actionLabel(action: PlanReportAction): string {
   if (title !== name && name.startsWith('serviceAccount:')) {
     return (type === 'create' ? 'Grant' : type === 'destroy' ? 'Remove' : verbs[type]) + ' the “' + title + '” permission';
   }
+  if (kind === 'project' && action.provider === 'gcp' && type === 'create' && action.addresses.length === 1) {
+    if (action.addresses[0]?.startsWith('google_project_iam_member.')) return 'Grant access in this Google project';
+    if (action.addresses[0]?.startsWith('google_service_account_iam_member.')) return 'Grant access to a Google service account';
+    if (action.addresses[0]?.startsWith('google_service_account.')) return 'Create a Google service account';
+  }
   if (action.provider === 'cloudflare-domain-redirects') {
     const verb = type === 'create' ? 'Configure' : type === 'destroy' ? 'Remove' : type === 'noop' ? 'Keep' : 'Update';
     return `${verb} Cloudflare hostname redirects for ${name}`;
@@ -233,14 +272,14 @@ function recordedReason(action: PlanReportAction): string | undefined {
 }
 
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
-export function describePlanAction(action: PlanReportAction, lightTone = false, report?: Pick<PlanReport, 'setupPurpose' | 'environment' | 'cloudTarget'>): { title: string; effect?: string; more?: string[] } {
+export function describePlanAction(action: PlanReportAction, lightTone = false, report?: PlanContext): { title: string; effect?: string; more?: string[] } {
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
   const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'
     && action.type === 'update' && action.name.match(/^Rename Google project [1-9][0-9]* from (“[^”]+”) to (“[^”]+”)$/);
   const login = databaseLoginScope(action);
   const consumer = report?.environment ? '“' + report.environment + '”' : 'this environment';
-  const grant = googleSetupGrant(action, report?.cloudTarget);
+  const grant = googleAccessCopy(action, report) ?? googleSetupGrant(action, report?.cloudTarget);
   const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action) ?? grant;
   const cloud = describeCloudChanges(action);
   const title = login === 'database' ? 'Set up the database and app login for ' + consumer

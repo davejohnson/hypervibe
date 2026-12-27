@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { planIdInSavedReport, type PlanReport } from '../../domain/plan/plan-report.js';
+import { planIdInSavedReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
 
 export interface ReviewArtifact {
   id: string;
@@ -11,6 +11,7 @@ export interface ReviewArtifact {
   createdAt?: string;
   planId?: string;
   report?: PlanReport;
+  setupAccess?: ReadonlyMap<string, SetupAccess>;
   details: string[];
   aliases: string[];
   status: string;

@@ -69,6 +69,17 @@ section { margin-top: 30px; }
 .plan-overview ul { margin: 10px 0; padding-left: 1.25rem; }
 .plan-overview li + li { margin-top: .4rem; }
 .plan-overview li p { margin: .15rem 0 0; }
+.access-overview { margin: 22px 0 14px; }
+.access-overview h2 { font-size: 1.15rem; letter-spacing: -.01em; }
+.access-overview h2 span { color: var(--muted); font-weight: 450; }
+.access-overview p { margin-top: 7px; font-size: .94rem; }
+.access-overview dl { margin: 14px 0; border-block: 1px solid var(--frame); }
+.access-overview dl > div, .access-detail dl > div { display: grid; grid-template-columns: 30% minmax(0, 1fr); gap: 12px; align-items: baseline; padding-block: 10px; }
+.access-overview dl > div + div { border-top: 1px solid var(--frame); }
+.access-overview dt { font-size: .91rem; font-weight: 600; color: var(--text); }
+.access-overview dd { display: grid; gap: 7px; margin: 0; font-size: .95rem; }
+.access-overview a { text-decoration-thickness: 1px; }
+.access-overview small { display: block; color: var(--muted); margin-top: 2px; font-size: .85rem; }
 .plan-points, .plan-facts { display: grid; overflow-wrap: anywhere; margin-top: .4rem; }
 .plan-points { gap: .35rem; padding-left: 1.15rem; }
 .plan-points > span { display: list-item; list-style: disc; }
@@ -119,8 +130,8 @@ input, select { width: 100%; font-size: .92rem; }
 .action-row summary::before { content: '›'; color: var(--muted); font-size: 1.05rem; line-height: 1; }
 .action-row details[open] > summary::before { transform: rotate(90deg); }
 .action-row summary:hover { background: var(--surface); }
-.action-main { flex: 1; gap: 4px 14px; }
-.action-name { flex: 1 1 17rem; min-width: 0; font-weight: 600; }
+.action-main { flex: 1; min-width: 0; gap: 4px 14px; }
+.action-name { flex: 1 1 17rem; min-width: 0; font-weight: 600; color: var(--text); }
 .action-kind { font-size: .8rem; color: var(--muted); }
 .action-effect { flex-basis: 100%; font-size: .94rem; overflow-wrap: anywhere; }
 .status { flex: 0 0 5.4em; font-weight: 650; }
@@ -128,6 +139,18 @@ input, select { width: 100%; font-size: .92rem; }
 .detail dl { margin-top: 10px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 10px 24px; }
 .detail dd { font-size: .9rem; }
 .detail ul { padding-left: 18px; }
+.detail.access-detail dl { display: block; padding: 5px 14px; border-left: 2px solid var(--frame); background: var(--surface); }
+.access-detail dl > div { grid-template-columns: 8.5rem minmax(0, 1fr); padding-block: 5px; }
+.access-detail dt { font-size: .82rem; }
+.access-detail dd { margin: 0; font: .82rem/1.5 var(--mono); color: var(--text); overflow-wrap: anywhere; }
+.access-detail .technical summary { width: fit-content; padding: 8px 0 0; font-size: .85rem; color: var(--signal); }
+.access-detail dd ul { padding: 0; list-style: none; font-family: var(--sans, system-ui); }
+@media (max-width: 570px) {
+  .access-overview dl > div, .access-detail dl > div { grid-template-columns: 1fr; gap: 3px; }
+  .detail.access-detail { padding-inline: 0; }
+  .access-overview dd { gap: 5px; }
+  .review-approval #approval-note { order: -1; }
+}
 .bits { gap: 5px 14px; color: #e9cc97; font-size: .85rem; }
 .bits:empty { display: none; }
 .review-scope a { margin-right: 9px; }

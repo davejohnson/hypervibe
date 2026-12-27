@@ -114,7 +114,7 @@ export const planReportBrowser = localTimeScript + `
   document.getElementById('print')?.addEventListener('click', () => window.print());
   let closed = [];
   window.addEventListener('beforeprint', () => {
-    closed = [...document.querySelectorAll('details.plan-details, .action-row > details')].filter(detail => !detail.open);
+    closed = [...document.querySelectorAll('details.plan-details, .action-row details')].filter(detail => !detail.open);
     closed.forEach(detail => { detail.open = true; });
   });
   window.addEventListener('afterprint', () => { closed.forEach(detail => { detail.open = false; }); });

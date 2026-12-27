@@ -202,7 +202,8 @@ export function reviewIndex(items: ReviewArtifact[], home: string): string {
 }
 
 export function renderReviewDetail(item: ReviewArtifact, home: string, path: string, related: ReviewArtifact[], csrf?: string): RenderedLocalPage {
-  const report = item.report;
+  const report = item.report && item.setupAccess ? { ...item.report, actions: item.report.actions.map(action =>
+    ({ ...action, setupAccess: item.setupAccess?.get(action.id) })) } : item.report;
   const pending = report ? proposedActions(report) : [];
   const sole = pending.length === 1 ? pending[0] : undefined;
   const single = item.kind === 'plan' && report && sole && !sole.repositoryFiles?.length
