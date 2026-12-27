@@ -263,6 +263,30 @@ function retainedImportConflict(environmentName: string, retainedIds: Set<string
   if (reused) return `Secret name ${reused} belongs to a previous database alias import. Choose a separate name for the new runtime secret.`;
 }
 
+// Google grants access by container id. Check names before the planner deduplicates those ids.
+function scopedSecretConflict(spec: ProjectSpec, environmentName: string, imports: EngineBinding): string | undefined {
+  const environment = spec.environments[environmentName]!;
+  if (!Object.values(environment.services).some(service => service.gcpRuntimeAppSecrets !== undefined)) return;
+  const appKeys = new Set([...engineSecretKeys(spec, environmentName), ...engineOutsideKeys(spec, environmentName, imports.importedSecrets),
+    ...(imports.pendingImportedSecrets ?? [])]);
+  const keys = [...appKeys];
+  if (environment.database) keys.push(ENGINE_DATABASE_URL_KEY);
+  if (environment.cache) keys.push(ENGINE_CACHE_URL_KEY);
+  for (const [name, storage] of Object.entries(environment.storage ?? {})) {
+    if (storage.access === 's3') keys.push(...S3_COMPATIBLE_SECRET_KEYS.map(key => `${name}_${key}`));
+  }
+  const names = new Map<string, string>();
+  for (const key of keys) {
+    const id = engineSecretId(environmentName, key);
+    const other = names.get(id);
+    if (other) {
+      const pair = other === key ? `The app setting ${key} and a managed connection` : `${other} and ${key}`;
+      return `${pair} use the same Google secret. Give each app secret a distinct name before limiting service access.`;
+    }
+    names.set(id, key);
+  }
+}
+
 export { engineBucketName } from '../domain/services/resource-names.js';
 
 export interface EngineContext {
@@ -480,11 +504,12 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
   // A package token is for image builds only; running services never receive it.
   const aliasKeys = databaseEnvAliasKeys(environmentSpec);
   const imports = (context.importedSecrets ?? []).filter(key => !isBuildTokenKey(key) && !aliasKeys.has(key));
-  const secretKeys = [...engineSecretKeys(spec, environmentName), ...imports, ...(context.databaseWired ? [ENGINE_DATABASE_URL_KEY] : []),
-    ...(context.cacheWired ? [ENGINE_CACHE_URL_KEY] : [])];
+  const connections = new Set([...(context.databaseWired ? [ENGINE_DATABASE_URL_KEY] : []), ...(context.cacheWired ? [ENGINE_CACHE_URL_KEY] : [])]);
+  const secretKeys = [...engineSecretKeys(spec, environmentName), ...imports, ...connections];
   // A secret that names services goes only to them; the release command borrows one service's set below.
   const secretEnvFor = (service: string) => Object.fromEntries(secretKeys
-    .filter((key) => context.secretVersions?.[key] && secretTargetsService(spec, environmentName, key, service))
+    .filter((key) => context.secretVersions?.[key] && secretTargetsService(spec, environmentName, key, service,
+      connections.has(key) ? 'connection' : 'app'))
     .map((key) => [key, { secretId: engineSecretId(environmentName, key), version: context.secretVersions?.[key] ?? 'latest' }]));
   // S3-compatible keys go only to the services that use that bucket.
   const s3SecretEnvFor = (service: string) => Object.fromEntries(Object.entries(environmentSpec.storage ?? {})
@@ -660,7 +685,7 @@ export async function gcpSecretStore(ctx: CommandContext, project: Project, spec
   const imports = retainDatabaseAliasImports(binding ?? {}, databaseEnvAliasKeys(spec.environments[environmentName]!));
   const outside = engineOutsideKeys(spec, environmentName, imports.importedSecrets);
   const retainedIds = new Set(imports.retainedDatabaseAliasImports?.map(key => engineSecretId(environmentName, key)));
-  const conflict = retainedImportConflict(environmentName, retainedIds, outside);
+  const conflict = scopedSecretConflict(spec, environmentName, imports) ?? retainedImportConflict(environmentName, retainedIds, outside);
   if (conflict) return { blocked: conflict };
   for (const key of outside) {
     const observed = await observe(key);
@@ -1271,6 +1296,11 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
+  const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
+  const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
+  const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
+  const conflict = !options.teardown && scopedSecretConflict(spec, environmentName, importBinding);
+  if (conflict) return { blocked: [conflict] };
   const preparation = ctx.repos.projects.findById(project.id) ?? project;
   const environmentProjectId = context.preparationProjectId;
   if (environmentSpec!.spendWarning && !isCloudPreparedForBudgets(preparation, environmentProjectId)) {
@@ -1347,8 +1377,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   // Database: OpenTofu owns the instance; Hypervibe owns the login and the URL secret.
   const databaseSpec = environmentSpec!.database;
-  const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
-  const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
   const selectedFrontend = environmentSpec!.googleHttpsLoadBalancer;
   let googleHttps: Awaited<ReturnType<typeof planGoogleHttpsRoute>> = {};
   if (selectedFrontend || engineBinding.httpsFrontend) {
@@ -1357,7 +1385,6 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     catch (error) { return { blocked: [error instanceof Error ? error.message : 'The Google HTTPS frontend could not be verified.'] }; }
     if (googleHttps.stage) return googleHttps.stage;
   }
-  const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   // Reuse a recorded identity before inventing one: an interrupted create may have succeeded on Google.
   const dependants = hostDependants(ctx, project, spec, context.environment);
   const protectedHost = dependants.length > 0;

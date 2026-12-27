@@ -8,7 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { googleRoutingBudgetProblem } from './google-routing.js';
 import { GCP_PROJECT_ID_PATTERN } from '../services/gcp-environment-target.js';
 import { parse as parseDomain } from 'tldts';
-import { isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
+import { BUILD_TOKEN_KEYS, isReservedRuntimeEnvKey, RESERVED_RUNTIME_ENV_ERROR } from '../services/runtime-env-policy.js';
 import {
   GEMINI_VERTEX_DEFAULT_LOCATION,
   looksLikeStaticAiApiKey,
@@ -95,6 +95,9 @@ export const serviceSpecSchema = z.object({
     error: () => ({ message: "workloadKind 'job' was removed; use 'worker' (always-on) or 'cron' (scheduled, requires cronSchedule). See README migration notes." }),
   }).default('web'),
   gcpRuntimeIdentity: z.literal('dedicated').optional(),
+  /** Only these stored app secrets reach this account. Resource connections and federation have their own targets. */
+  gcpRuntimeAppSecrets: z.array(applicationEnvVarNameSchema).refine(keys => new Set(keys).size === keys.length,
+    'Each app secret may be selected only once.').optional(),
   startCommand: z.string().min(1).optional(),
   releaseCommand: z.string().min(1).optional(),
   healthCheckPath: z.string().regex(HEALTH_CHECK_PATH_PATTERN, HEALTH_CHECK_PATH_ERROR).optional(),
@@ -2711,6 +2714,21 @@ export const currentProjectSpecSchema = projectSpecFieldsSchema.superRefine((spe
     ? spec.devops.code.provider === 'github' && spec.devops.ci?.provider === 'github-actions'
     : Boolean(spec.github?.repository || /github\.com[:/]/.test(spec.gitRemoteUrl ?? ''));
   for (const [environmentName, environment] of Object.entries(spec.environments)) {
+    for (const [name, service] of Object.entries(environment.services)) {
+      if (service.gcpRuntimeAppSecrets === undefined) continue;
+      const path = ['environments', environmentName, 'services', name, 'gcpRuntimeAppSecrets'];
+      if (!service.gcpRuntimeIdentity) {
+        ctx.addIssue({ code: 'custom', path, message: 'Selecting app secrets requires a dedicated Google service account.' });
+      }
+      for (const [index, key] of service.gcpRuntimeAppSecrets.entries()) {
+        const secret = Object.hasOwn(spec.secrets, key) ? spec.secrets[key] : undefined;
+        if (!secret || secret.ownership === 'federated' || !secret.environments.includes(environmentName)
+          || BUILD_TOKEN_KEYS.some(token => token === key)) {
+          ctx.addIssue({ code: 'custom', path: [...path, index],
+            message: `Select a stored runtime secret declared for ${environmentName}. Build tokens and federated credentials are separate.` });
+        }
+      }
+    }
     if (environment.dns && !environment.domain) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['environments', environmentName, 'dns'],
         message: 'Select DNS only for an environment that has a domain.' });

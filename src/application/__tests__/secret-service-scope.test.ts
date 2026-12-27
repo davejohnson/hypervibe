@@ -143,6 +143,25 @@ describe('a secret limited to named services on Cloud Run', () => {
     expect(projectSpecSchema.safeParse(document({ SOURCE_KEY: delegated }, 'cloudrun', { gcpRuntimeSecretGrants: 'per-secret' })).success).toBe(true);
   });
 
+  it('accepts a stored secret selection only for its own dedicated Google account and environment', () => {
+    function selected(provider: string, keys: string[], dedicated = true) {
+      const app = document({ SOURCE_KEY: delegated, NPM_TOKEN: delegated }, provider,
+        provider === 'cloudrun' ? { gcpRuntimeSecretGrants: 'per-secret' } : {});
+      const worker = app.environments.staging.services.worker;
+      Object.assign(worker, { gcpRuntimeAppSecrets: keys, ...(dedicated && { gcpRuntimeIdentity: 'dedicated' }) });
+      return projectSpecSchema.safeParse(app);
+    }
+    expect(selected('cloudrun', ['SOURCE_KEY']).success).toBe(true);
+    for (const provider of ['cloudrun', 'aws', 'azure', 'railway']) {
+      expect(selected(provider, [], false).error?.issues).toContainEqual(expect.objectContaining({
+        path: ['environments', 'staging', 'services', 'worker', 'gcpRuntimeAppSecrets'],
+      }));
+    }
+    for (const keys of [['SOURCE_KEY', 'SOURCE_KEY'], ['MISSING'], ['NPM_TOKEN']]) {
+      expect(selected('cloudrun', keys).error?.issues.some(issue => issue.path.includes('gcpRuntimeAppSecrets'))).toBe(true);
+    }
+  });
+
   it('reports the services that hold a secret', () => {
     const spec = parse({ SOURCE_KEY: { ...delegated, services: ['catchup'] }, PLAIN: delegated });
     expect(secretServicesFor(spec, 'staging', 'SOURCE_KEY')).toEqual(['catchup']);
