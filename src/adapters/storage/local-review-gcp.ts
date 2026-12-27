@@ -5,7 +5,7 @@ import { makePlanReport, type PlanReport } from '../../domain/plan/plan-report.j
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { matchingReviewEngineFiles } from './local-review-engine.js';
 import { configurationDigest } from '../engine/opentofu/workspace.js';
-import { setupReport, setupReportChecksum } from './gcp-setup-report.js';
+import { setupAccess, setupReport, setupReportChecksum } from './gcp-setup-report.js';
 import { files, nativeId, unreadableReview, reviewRecord, reviewJson, subdirectories, type NativeReviewArtifact } from './local-review-files.js';
 import { reviewDigest, setupDataDigest, type readReviewHistory } from './review-authorization.js';
 
@@ -136,6 +136,9 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
       }
       if (!report) continue;
       const item = reportArtifact(report,'Historical plan');
+      if (saved && saved.planned.segment?.configurationDigest === configurationDigest(saved.configuration)) {
+        item.setupAccess = setupAccess(report, saved.configuration);
+      }
       item.ownerId = scope.projectId;
       item.originalDigest = nativeDigest ?? record?.digest ?? approvedArchiveDigest;
       item.archivedSetup = !saved && !record;

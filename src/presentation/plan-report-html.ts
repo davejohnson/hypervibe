@@ -10,9 +10,9 @@ import { groupPlanNotices } from './plan-report-notices.js';
 import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
 import { planCloudMark } from './plan-cloud-marks.js';
-import { needsAttention, plainNotice } from './plan-plain-words.js';
+import { addedAccessChange, needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
-import { describePlanAction, describesMonitoringCost, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
+import { describePlanAction, googleAccessCopy, describesMonitoringCost, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
 type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
 /** The verb on each action. */
@@ -28,6 +28,7 @@ const tallies: Record<ReviewActionType, string> = {
 
 function reviewType(action: PlanReportAction): ReviewActionType {
   if (isQueueDisconnect(action)) return 'disconnect';
+  if (action.setupAccess && action.setupAccess.kind !== 'account' && action.type === 'create') return 'grant';
   if (isSecretReadPermission(action)) {
     if (action.type === 'create') return 'grant';
     if (action.type === 'destroy') return 'revoke';
@@ -164,10 +165,47 @@ export const inBrief = (effect: string | undefined, cost = false) => (effect ?? 
   .replace(cost ? /$^/ : /\s?This can incur charges\./, '')
   .replace(/\s?(?:The plan gives no further detail about this update|Other settings also change|This plan does not describe (?:them|the changed settings) individually|The detailed action lists the individual cloud resources)\./g, '').trim();
 
+/** Keep each grant visible at the decision, including separate actors with the same role. */
+function accessOverview(report: PlanReport, pending: PlanReportAction[]) {
+  if (pending.length < 2 || pending.length > 12 || !report.approval || report.bootstrapConnection
+    || report.bootstrapCapabilityAccess || report.ciReleaseAccess || report.runtimeObservationAccess) return;
+  const accounts = pending.filter(a => a.setupAccess?.kind === 'account');
+  const account = accounts[0]?.setupAccess;
+  if (accounts.length !== 1 || account?.kind !== 'account') return;
+  const rows = new Map<string, string[]>();
+  for (const [i, action] of pending.entries()) {
+    const copy = googleAccessCopy(action, report);
+    if (!copy || action.billable || action.dataBearing || action.githubSecretTarget || action.repositoryFiles?.length
+      || (action.reason && action.reason !== 'OpenTofu will create ' + action.addresses[0] + '.')
+      || action.fieldChanges?.some(change => change !== addedAccessChange)) return;
+    const grant = action.setupAccess;
+    if (!grant || grant.kind === 'account') continue;
+    if (grant.kind === 'service' && grant.target !== account.account) return;
+    if (grant.role === 'roles/cloudsql.client' && grant.account !== account.account) return;
+    const note = grant.role === 'roles/cloudsql.client' ? 'Database sign-in needs separate access.'
+      : grant.role === 'roles/browser' ? 'This permission cannot read secret values.' : '';
+    const actions = rows.get(copy.actor) ?? [];
+    actions.push(`<span><a href="#action-${i}">${escape(copy.operation)}</a>${note ? '<small>' + note + '</small>' : ''}</span>`);
+    rows.set(copy.actor, actions);
+  }
+  const list = [...rows].map(([actor, links]) =>
+    `<div><dt>${escape(actor.replace(/^the /, '').replace(/^./, c => c.toUpperCase()))}</dt><dd>${links.join('')}</dd></div>`).join('');
+  const deployment = pending.some(action => action.setupAccess?.kind === 'service' && action.setupAccess.role === 'roles/iam.serviceAccountUser');
+  return `<section class="access-overview" aria-labelledby="access-heading">
+    <h2 id="access-heading">Access for ${escape(account.service)} <span>· ${escape(account.environment)}</span></h2>
+    <p><a href="#action-${pending.indexOf(accounts[0])}">Create a dedicated service account</a> in ${escape(report.target ?? '')}.</p>
+    <dl>${list}</dl>
+    ${deployment ? '<p>Code deployed with the new account can use its permissions.</p>' : ''}
+    <p class="muted">No new charges are listed. The running service stays unchanged until a separate plan is applied.</p>
+  </section>`;
+}
+
 /** The decision and the export share the same preview. The complete list stays in plan order. */
 export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeof describePlanAction>): string {
   const pending = proposedActions(report);
   const oneListedAction = pending.length === 1 && !pending[0]!.repositoryFiles?.length;
+  const access = accessOverview(report, pending);
+  if (access) return access;
   const badges = attentionBadges(pending, oneListedAction);
   const flags = badges ? `<span class="badges">${badges}</span>` : '';
   if (single) {
@@ -181,7 +219,8 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   // Several routine changes of one kind read as one line that names them. A removal or replacement always stands alone.
   const alike = new Map<string, PlanReportAction[]>();
   for (const action of sorted) {
-    if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified) continue;
+    if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified
+      || /^project-setup:google_(?:project_iam_member|service_account(?:_iam_member)?):/.test(action.id)) continue;
     // Only changes that would be told in the same words are told together.
     const told = describePlanAction(action, lightTone, report);
     const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
@@ -334,7 +373,9 @@ ${keys.size ? `<p>${consequence}</p>` : ''}${action.billable ? '<p>Running the p
 function actionRow(action: PlanReportAction, index: number, group: MapGroup, indexes: Map<string, number | null>, titles: string[], lightTone: boolean, report: PlanReport) {
   const type = reviewType(action);
   const copy = describePlanAction(action, lightTone, report);
-  const name = actionTitle(action) !== action.name ? fact('Resource name', escape(action.name)) : '';
+  const access = action.setupAccess;
+  const name = actionTitle(action) !== action.name || (action.kind === 'project' && copy.title !== action.name)
+    ? fact('Resource name', escape(action.name)) : '';
   const flags = [
     action.billable && 'May incur charges', action.dataBearing && 'Holds data', action.requiresConfirm && 'Needs your OK',
   ].filter(Boolean);
@@ -344,15 +385,26 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     return typeof target === 'number' ? [`<li><a href="#action-${target}">${escape(titles[target]!)}</a></li>`] : [];
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
+  const reason = action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? planText(report, action.reason) : '';
+  const technical = access && /^OpenTofu will create [\w.]+\.$/.test(action.reason ?? '');
+  const details = access ? [
+    fact(access.kind === 'account' ? 'New account' : 'Granted to', escape(access.account)),
+    access.kind !== 'account' && fact('Google role', escape(access.role)),
+    fact('Applies to', escape(access.kind === 'service' ? access.target : report.target ?? '')),
+    access.kind === 'project' && access.condition && fact('Limit', 'Project permissions only'),
+  ].filter(Boolean).join('') : name;
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}">${anchor}
     <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${escape(providerName(action.provider))}</span>
     ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
-    <div class="detail"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
-    ${action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? `<p>${planText(report, action.reason)}</p>` : ''}<dl>
+    <div class="detail${access ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
+    ${reason && !technical ? `<p>${reason}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
-    ${name}
-    ${fact('Checked', action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}
-    ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}</dl></div></details></li>`;
+    ${details}
+    ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}
+    ${fact('Checked', access && action.verified ? 'Verified at plan time' : action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}</dl>
+    ${access ? `<details class="technical"><summary>Technical details</summary><dl>${fact('Resource name', escape(action.name))}
+      ${access.kind === 'project' && access.condition ? fact('Condition', escape(access.condition)) : ''}
+      ${technical && reason ? fact('Engine operation', reason) : ''}</dl></details>` : ''}</div></details></li>`;
 }
 
 export function renderPlanActions(report: PlanReport): string {
@@ -363,7 +415,7 @@ export function renderPlanActions(report: PlanReport): string {
   const indexes = new Map<string, number | null>();
   actions.forEach((action, i) => indexes.set(action.id, indexes.has(action.id) ? null : i));
   const visibleTypes = Object.entries(types).filter(([type]) => actions.some(action => reviewType(action) === type));
-  const titles = actions.map(actionTitle);
+  const titles = actions.map(action => googleAccessCopy(action, report)?.title ?? actionTitle(action));
   const lightTone = lightToneFor(report);
   // Short plans can be scanned without search controls.
   const brief = actions.length <= 3;

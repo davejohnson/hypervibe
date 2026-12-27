@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makePlanReport, type PlanReport } from '../../domain/plan/plan-report.js';
+import { makePlanReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import { engineStatePaths } from '../engine/opentofu/workspace.js';
 import { getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from './paths.js';
@@ -26,6 +26,66 @@ interface ReportSource {
 
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+/** Join the reviewed addresses to their actual grants. A resource label alone is not evidence of access. */
+export function setupAccess(report: PlanReport, configuration: unknown): Map<string, SetupAccess> {
+  const details = new Map<string, SetupAccess>();
+  const project = report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
+  if (!project || report.target !== project || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) return details;
+  const file = record(record(record(configuration).files)['project-setup.tf.json']);
+  const resources = record(file.resource);
+  const mappings = record(record(configuration).resources);
+  const suffix = '@' + project + '.iam.gserviceaccount.com';
+  const localAccount = (email: string) => /^[a-z][a-z0-9-]{4,28}[a-z0-9]@/.test(email) && email.slice(email.indexOf('@')) === suffix;
+  const account = (key: string) => {
+    const resource = record(record(resources.google_service_account)[key]);
+    const id = resource.account_id;
+    if (resource.project !== project || typeof id !== 'string' || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(id)) return;
+    return id + suffix;
+  };
+  for (const action of report.actions) {
+    const [address] = action.addresses;
+    if (!action.verified || action.provider !== 'gcp' || action.kind !== 'project' || action.type !== 'create'
+      || action.addresses.length !== 1 || !address) continue;
+    const match = /^(google_service_account|google_project_iam_member|google_service_account_iam_member)\.([a-z0-9_]+)$/.exec(address);
+    const mapping = record(mappings[address]);
+    if (!match || mapping.actionId !== action.id || mapping.name !== action.name || mapping.kind !== action.kind
+      || action.id !== 'project-setup:' + address.replace('.', ':')) continue;
+    const [, type, key] = match;
+    const resource = record(record(resources[type])[key]);
+    if (type === 'google_service_account') {
+      const email = account(key);
+      const names = /^Identity for ([a-zA-Z0-9_-]+)\/([a-zA-Z0-9_-]+)$/.exec(action.name);
+      if (email && names && resource.display_name === ('Hypervibe ' + names[1] + '/' + names[2]).slice(0, 100)) {
+        details.set(action.id, { kind: 'account', account: email, environment: names[1], service: names[2] });
+      }
+      continue;
+    }
+    const { member, role, condition, service_account_id: target } = resource;
+    if (typeof member !== 'string' || !member.startsWith('serviceAccount:') ||
+      typeof role !== 'string' || !/^roles\/[a-zA-Z0-9.]+$/.test(role)) continue;
+    const email = member.slice('serviceAccount:'.length);
+    if (!localAccount(email)) continue;
+    if (type === 'google_project_iam_member' && resource.project === project) {
+      const expression = Array.isArray(condition) && condition.length === 1 && record(condition[0]).expression;
+      if (condition === undefined && action.name === member + ' ' + role) {
+        details.set(action.id, { kind: 'project', account: email, role });
+      } else if (key === 'secret_scope_policy_reader' && role === 'roles/browser'
+        && expression === 'resource.type == "cloudresourcemanager.googleapis.com/Project"') {
+        details.set(action.id, { kind: 'project', account: email, role, condition: expression });
+      }
+    } else if (type === 'google_service_account_iam_member' && condition === undefined && typeof target === 'string') {
+      const ref = /^\$\{google_service_account\.([a-z0-9_]+)\.name\}$/.exec(target);
+      const prefix = 'projects/' + project + '/serviceAccounts/';
+      const resolved = ref ? account(ref[1]) : target.startsWith(prefix) && target.slice(prefix.length);
+      if (resolved && localAccount(resolved) && (action.name === member + ' ' + role + ' on ' + resolved ||
+        (ref && role === 'roles/iam.serviceAccountViewer' && key === ref[1] + '_policy_reader'))) {
+        details.set(action.id, { kind: 'service', account: email, role, target: resolved });
+      }
+    }
+  }
+  return details;
 }
 
 /** Check every directory inside the configured data root before reading, writing or creating setup files. */
@@ -102,7 +162,9 @@ export function saveSetupReport(scope: SetupScope, source: ReportSource, redact:
   const report = redactExactValues(setupReport(scope, source), redact);
   const file = path.join(directory, `${source.planId}.report.json`);
   hardenPrivateFile(file);
-  const rendered = writePlanReport(directory, report);
+  const access = setupAccess(report, source.configuration);
+  const rendered = writePlanReport(directory, { ...report, actions: report.actions.map(action =>
+    ({ ...action, setupAccess: redactExactValues(access.get(action.id), redact) })) });
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify({ projectId: scope.projectId, checksum: setupReportChecksum(scope.projectId, report), report }),

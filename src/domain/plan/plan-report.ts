@@ -5,6 +5,12 @@ import { reportField } from './plan-report-fields.js';
 import { parse as parseDomain } from 'tldts';
 import { dnsHostnameSchema } from '../spec/dns.schema.js';
 
+/** Display facts from the matching Google setup configuration. Never part of the saved approval. */
+export type SetupAccess =
+  | { kind: 'account'; account: string; service: string; environment: string }
+  | { kind: 'project'; account: string; role: string; condition?: string }
+  | { kind: 'service'; account: string; role: string; target: string };
+
 export interface PlanReportAction {
   id: string;
   type: PlanActionType;
@@ -21,6 +27,7 @@ export interface PlanReportAction {
   verified: boolean;
   reason?: string;
   addresses: string[];
+  setupAccess?: SetupAccess;
   repositoryFiles?: Array<{ path: string; comments: string[] }>;
 }
 

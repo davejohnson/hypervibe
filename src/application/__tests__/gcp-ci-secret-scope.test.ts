@@ -7,6 +7,7 @@ import * as setup from '../../domain/services/gcp-project-setup.service.js';
 import { configurationDigest, engineStatePaths } from '../../adapters/engine/opentofu/workspace.js';
 import { OPENTOFU_VERSION } from '../../adapters/engine/opentofu/versions.js';
 import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.js';
+import { setupAccess } from '../../adapters/storage/gcp-setup-report.js';
 import { reviewDetail } from '../../presentation/local-review.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION } from '../../domain/services/gcp-secret-scope.js';
 import { buildSecretScopeConfiguration, readSecretScopeInput, type SecretScopeSetupInput } from '../../adapters/providers/gcp/tofu/secret-scope-setup.js';
@@ -94,13 +95,16 @@ beforeEach(() => {
         const actions: PlanAction[] = Object.entries(configuration.resources)
           .filter(([address]) => !omitExtraActions || !address.startsWith('google_service_account_iam_member.'))
           .map(([address, resource]) => {
+            const identitySetup = !configuration.files['ci-release.tf.json'];
             const isCiOrActAs = address.includes('ci_') || resource.name.includes(ciReleaseIdentity(GCP_PROJECT_ID));
             return {
               id: resource.actionId,
-              type: allNoop || !isCiOrActAs ? 'noop' : 'create',
+              type: allNoop || (!identitySetup && !isCiOrActAs) ? 'noop' : 'create',
               verified: true,
               resource: { kind: resource.kind, provider: 'gcp', name: resource.name },
-              reason: resource.name,
+              reason: identitySetup ? `OpenTofu will create ${address}.` : resource.name,
+              ...(identitySetup && address.includes('_iam_member.') && { diff: [{ field: address + '.access',
+                from: 'resource absent', to: 'access rule added, details not reviewed' }] }),
               metadata: { engineSegment: { ...segment, addresses: [address] } },
             };
           });
@@ -122,6 +126,52 @@ afterEach(() => {
 });
 
 describe('GCP CI release access with existing per-service secret scoping', () => {
+  it('shows the account and each permission before approval, with exact roles available in the saved review and export', async () => {
+    const configuration = buildSecretScopeConfiguration({ ...baseSecretScope, perSecret: true,
+      ciReleaseServiceAccountEmail: ciReleaseIdentity(GCP_PROJECT_ID), runtimeExcludedSecretIds: [],
+      identities: [{ ...baseSecretScope.identities[1]!, excludedSecretIds: [] }] });
+    const preview = await setup.runGcpProjectSetup({ projectId: PROJECT_ID, projectName: 'Example', gcpProjectId: GCP_PROJECT_ID,
+      contribution: { id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration }, auth: { env: {}, redact: [] } });
+    const catalog = new LocalReviewCatalog(directory);
+    if (!preview.planId || !preview.htmlPath) throw new Error('Expected a saved setup report');
+    const item = catalog.get(preview.planId);
+    if (!item?.report || !item.approval) throw new Error('Expected an approvable setup');
+    const html = reviewDetail(item, '/', '/reviews/' + preview.planId, [], 'csrf');
+    const decision = html.slice(html.indexOf('<main'), html.indexOf('id="approval"'));
+    expect(decision).toContain('worker');
+    expect(decision).toContain('staging');
+    expect(decision).toContain('Cloud SQL');
+    expect(decision).toContain('project permissions');
+    expect(decision).toContain('release');
+    expect(decision).not.toMatch(/OpenTofu|roles\/|gserviceaccount|permission details are incomplete|Add cloud resources/);
+    const links = [...decision.matchAll(/href="#action-(\d+)"/g)].map(match => match[1]);
+    expect(new Set(links).size).toBe(6);
+    for (const page of [html, fs.readFileSync(preview.htmlPath, 'utf8')]) {
+      expect(page).not.toContain('Add cloud resources for the “Let Hypervibe');
+      expect(page).not.toContain('The permission details are incomplete');
+      for (const id of links) expect(page).toContain(`id="action-${id}"`);
+      for (const fact of [WORKER_IDENTITY, DEPLOY_EMAIL, ciReleaseIdentity(GCP_PROJECT_ID),
+        'roles/browser', 'roles/iam.serviceAccountViewer', 'roles/cloudsql.client', 'roles/iam.serviceAccountUser']) expect(page).toContain(fact);
+    }
+    // A saved display from before the richer review still matches. The approval binds the unmodified snapshot.
+    expect(JSON.stringify(item.report)).not.toContain('setupAccess');
+    expect(setupAccess({ ...item.report, cloudTarget: { provider: 'gcp', projectId: 'another-project' } }, configuration).size).toBe(0);
+    const missing = reviewDetail({ ...item, setupAccess: undefined }, '/', '/reviews/' + preview.planId, [], 'csrf');
+    expect(missing).toContain('The permission details are incomplete');
+    expect(missing).not.toContain('Add cloud resources for the “Let Hypervibe');
+    expect(missing).not.toContain('This permission cannot read secret values');
+    const changed = JSON.parse(JSON.stringify(configuration));
+    const resources = changed.files['project-setup.tf.json'].resource;
+    resources.google_project_iam_member.secret_scope_policy_reader.condition[0].expression = 'unrecognized-private-text';
+    resources.google_service_account_iam_member.hv_staging_worker_22222222_policy_reader.service_account_id = 'unknown-target';
+    const incomplete = reviewDetail({ ...item, setupAccess: setupAccess(item.report, changed) }, '/', '/reviews/' + preview.planId, [], 'csrf');
+    expect(incomplete).toContain('The permission details are incomplete');
+    expect(incomplete).not.toMatch(/unrecognized-private-text|unknown-target|This permission cannot read secret values|roles\/browser|roles\/iam.serviceAccountViewer/);
+    expect(() => catalog.approve(item.id, '0'.repeat(64))).toThrow('no longer awaiting approval');
+    catalog.approve(preview.planId, item.approval.digest);
+    expect(catalog.get(preview.planId)?.status).toBe('Approved');
+  });
+
   it('retains the verified Google account ID privately when adding the release identity', async () => {
     const input = { ...baseSecretScope, perSecret: true as const, runtimeExcludedSecretIds: [],
       identities: [{ ...baseSecretScope.identities[1]!, excludedSecretIds: [] }] };
