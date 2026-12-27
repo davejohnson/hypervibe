@@ -13,19 +13,20 @@ type ScopeSpec = {
   secrets?: Record<string, { environments: string[]; services?: string[] } | undefined>;
 };
 
-/** The services of one environment that receive a declared secret: all of them unless it names services. */
+/** Federation supplies identity settings, not a stored application secret. */
 export function secretServicesFor(spec: Pick<ProjectSpec, 'environments' | 'secrets'>, environmentName: string, key: string): string[] {
-  const scope = spec as ScopeSpec;
-  const all = Object.keys(scope.environments[environmentName]?.services ?? {});
-  const named = scope.secrets?.[key]?.services;
-  return (named ? all.filter((service) => named.includes(service)) : all).sort();
+  const all = Object.keys(spec.environments[environmentName]?.services ?? {});
+  const source = spec.secrets?.[key]?.ownership === 'federated' ? 'federation' : 'app';
+  return all.filter(service => secretTargetsService(spec, environmentName, key, service, source)).sort();
 }
 
-/** A key with no declaration (a derived or imported setting) reaches every service, as before. */
-export function secretTargetsService(spec: Pick<ProjectSpec, 'environments' | 'secrets'>, environmentName: string, key: string, service: string): boolean {
-  const declared = (spec as ScopeSpec).secrets?.[key];
-  if (!declared?.services || !declared.environments.includes(environmentName)) return true;
-  return declared.services.includes(service);
+/** Migrated values are also app secrets, even when they were never declared in the destination spec. */
+export function secretTargetsService(spec: Pick<ProjectSpec, 'environments' | 'secrets'>, environmentName: string, key: string,
+  service: string, source: 'app' | 'connection' | 'federation'): boolean {
+  const declared = spec.secrets?.[key];
+  if (declared?.services && declared.environments.includes(environmentName) && !declared.services.includes(service)) return false;
+  const selected = spec.environments[environmentName]?.services[service]?.gcpRuntimeAppSecrets;
+  return source !== 'app' || selected === undefined || selected.includes(key);
 }
 
 /** Secrets that name services in an environment whose hosting cannot limit them. Any entry must block planning. */

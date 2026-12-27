@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { createCommandContext } from '../context.js';
+import { ownerAccessReview } from '../owner-access-review.js';
 import { observeSecret, writeSecretVersion, planInfrastructureEngine, recordSecretVersionMetadata } from '../infrastructure-engine.js';
 import * as infrastructure from '../infrastructure-engine.js';
 import * as scope from '../gcp-secret-scope.js';
@@ -227,6 +228,85 @@ describe('engine-owned Secret Manager containers', () => {
       expect.objectContaining({ actionId: 'secret-container:hv-staging-retired', kind: 'secret', dataBearing: true }),
     ]));
     expect(JSON.stringify(configuration)).not.toContain('private-value');
+  });
+
+  it('limits a dedicated worker’s app secrets in its environment, Google grants and access review', () => {
+    const { ctx, project, environment, labels } = owned();
+    const runtime = 'runtime@demo-project.iam.gserviceaccount.com';
+    const account = gcpServiceIdentityAccountId('staging', 'worker');
+    const worker = account + '@demo-project.iam.gserviceaccount.com';
+    const keys = ['SIGNING_KEY', 'MODEL_KEY', 'IMPORTED_TOKEN', 'DATABASE_URL', 'files_AWS_ACCESS_KEY_ID', 'files_AWS_SECRET_ACCESS_KEY'];
+    const document = { version: 1, project: project.name, environments: { staging: {
+      hosting: { provider: 'cloudrun', gcpRuntimeSecretGrants: 'per-secret' },
+      services: { web: {}, worker: { workloadKind: 'worker', gcpRuntimeIdentity: 'dedicated' } },
+      migrations: { mode: 'releaseCommand', command: 'node migrate.js' },
+      storage: { files: { provider: 'gcs', type: 'bucket', region: 'us-central1', access: 's3', injectInto: ['web', 'worker'] } },
+    } }, secrets: {
+      SIGNING_KEY: { ownership: 'hypervibe', generator: 'random-base64url-32-v1', generation: 1, environments: ['staging'] },
+      MODEL_KEY: { ownership: 'delegated', principal: 'operator', environments: ['staging'] },
+    } };
+    const render = (selection?: string[]) => {
+      const staging = document.environments.staging;
+      const service = selection ? { ...staging.services.worker, gcpRuntimeAppSecrets: selection } : staging.services.worker;
+      const spec = projectSpecSchema.parse({ ...document, environments: { staging: { ...staging, services: { web: {}, worker: service } } } });
+      const input = infrastructure.buildEngineInput(spec, 'staging', { gcpProjectId: 'demo-project', region: 'us-central1',
+        runtimeServiceAccountEmail: runtime, resourceNameFor: name => name, databaseWired: true, s3WiredStorage: ['files'],
+        serviceIdentities: { worker }, importedSecrets: ['MODEL_KEY', 'IMPORTED_TOKEN'],
+        secretVersions: Object.fromEntries(keys.map(key => [key, '2'])) });
+      const config = buildCloudRunConfiguration({ ...input, runtimeServiceAccountEmail: runtime, environmentId: environment.id,
+        secrets: keys.map(key => ({ secretId: infrastructure.engineSecretId('staging', key), labels })), dedicatedRuntimeAccounts: [worker] });
+      return { input, config, readers: ownerAccessReview(ctx, project.id, environment, spec, 'staging').declared?.secretReaders };
+    };
+    const original = render();
+    const limited = render(['MODEL_KEY']);
+    const workerKeys = (result: typeof limited) => Object.keys(result.input.services.find(s => s.logicalName === 'worker')?.secretEnv ?? {}).sort();
+    const storageAndDb = ['AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY', 'DATABASE_URL'];
+    expect(workerKeys(original)).toEqual([...storageAndDb, 'IMPORTED_TOKEN', 'MODEL_KEY', 'SIGNING_KEY']);
+    expect(workerKeys(limited)).toEqual([...storageAndDb, 'MODEL_KEY']);
+    expect(workerKeys(render([]))).toEqual(storageAndDb);
+    expect(limited.input.services.find(s => s.logicalName === 'web')).toEqual(original.input.services.find(s => s.logicalName === 'web'));
+    expect(limited.input.releaseJob).toEqual(original.input.releaseJob);
+    expect(limited.readers).toEqual(expect.arrayContaining([{ name: 'MODEL_KEY', services: ['web', 'worker'] }, { name: 'SIGNING_KEY', services: ['web'] }]));
+    const grants = limited.config.files['secrets.tf.json'];
+    for (const key of keys) {
+      const id = infrastructure.engineSecretId('staging', key);
+      const grant = (key: string) => ['resource', 'google_secret_manager_secret_iam_member', secretEngineKey(key)];
+      expect(grants).toHaveProperty(grant(id), expect.objectContaining({ member: 'serviceAccount:' + runtime }));
+      const path = grant(id + ':' + account);
+      if (['SIGNING_KEY', 'IMPORTED_TOKEN'].includes(key)) expect(grants).not.toHaveProperty(path);
+      else expect(grants).toHaveProperty(path, expect.objectContaining({ member: 'serviceAccount:' + worker }));
+    }
+  });
+
+  it.each([
+    ['importedSecrets', 'JWT__SECRET', 'JWT_SECRET'],
+    ['pendingImportedSecrets', 'DATABASE__URL', 'DATABASE_URL'],
+    ['importedSecrets', 'DATABASE_URL', 'DATABASE_URL'],
+    ['importedSecrets', 'FILES_AWS_ACCESS_KEY_ID', 'files_AWS_ACCESS_KEY_ID'],
+  ])('blocks planning and secret collection when %s contains %s sharing the Google id of %s', async (source, key, other) => {
+    const { ctx, project, environment, spec, labels } = engineFixture(true);
+    const updated = projectSpecSchema.parse({ ...spec, environments: { staging: { ...spec.environments.staging,
+      services: { web: {}, worker: { workloadKind: 'worker', gcpRuntimeIdentity: 'dedicated', gcpRuntimeAppSecrets: ['JWT_SECRET'] } },
+      database: { provider: 'cloudsql' },
+      storage: { files: { provider: 'gcs', type: 'bucket', region: 'us-central1', access: 's3', injectInto: ['worker'] } },
+    } } });
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { kind: 'opentofu', [source]: [key] } });
+    vi.stubGlobal('fetch', vi.fn(() => { throw new Error('Unexpected provider call'); }));
+    expect(infrastructure.engineSecretId('staging', key)).toEqual(infrastructure.engineSecretId('staging', other));
+    const problem = expect.stringContaining('same Google secret');
+    expect(await planInfrastructureEngine(ctx, { project, spec: updated, specRevision: 1, environmentName: 'staging' }))
+      .toMatchObject({ blocked: [problem] });
+    expect(await infrastructure.gcpSecretStore(ctx, project, updated, 'staging')).toMatchObject({ blocked: problem });
+    expect(fetch).not.toHaveBeenCalled();
+
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { kind: 'opentofu', [source]: ['OTHER_KEY'] } });
+    const name = 'projects/demo-project/secrets/hv-staging-other-key';
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith(name)) return Response.json({ name, labels });
+      if (url.endsWith(name + '/versions/latest')) return Response.json({ name: name + '/versions/2', state: 'ENABLED' });
+      throw new Error('Unexpected provider request');
+    }));
+    expect(await infrastructure.gcpSecretStore(ctx, project, updated, 'staging')).toMatchObject({ name: 'Google Secret Manager' });
   });
 
   it('stages only consumed runtime grants from the saved environment spec', () => {

@@ -340,13 +340,28 @@ describe('a dedicated runtime identity before and after AI federation', () => {
   const worker = gcpServiceIdentityEmail(projectId, 'staging', 'worker');
   const hosting = { provider: 'cloudrun', gcpRuntimeSecretGrants: 'per-secret' };
   const service = { workloadKind: 'worker', gcpRuntimeIdentity: 'dedicated' };
-  const configuration = (secrets: Record<string, unknown>) => projectSpecSchema.parse({
+  const configuration = (secrets: Record<string, unknown>, gcpRuntimeAppSecrets?: string[]) => projectSpecSchema.parse({
     version: 1, project: 'clone', secrets, environments: { staging: {
-      hosting, services: { web: {}, worker: service },
+      hosting, services: { web: {}, worker: { ...service, gcpRuntimeAppSecrets } },
       migrations: { mode: 'releaseCommand', command: 'clone migrate' },
     } },
   });
   const targets = { ownership: 'federated', environments: ['staging'], services: ['worker'] };
+
+  it('keeps federation on the worker after its last stored app secret is removed', () => {
+    const secrets = {
+      ANTHROPIC_API_KEY: { ...targets, provider: 'anthropic', federation: { federationRuleId: 'fdrl_1', organizationId: 'org_fixture' } },
+    };
+    expect(() => configuration(secrets, ['ANTHROPIC_API_KEY'])).toThrow(/stored runtime secret/);
+    const spec = configuration(secrets, []);
+    const input = buildEngineInput(spec, 'staging', { gcpProjectId: projectId, region: 'us-west1', serviceIdentities: { worker },
+      runtimeServiceAccountEmail: runtime, resourceNameFor: name => name, importedSecrets: ['OLD_TOKEN'], secretVersions: { OLD_TOKEN: '1' } });
+    expect(input.services.find(s => s.logicalName === 'worker')).toMatchObject({
+      runtimeServiceAccountEmail: worker, env: { ANTHROPIC_FEDERATION_RULE_ID: 'fdrl_1' },
+    });
+    expect(input.services.find(s => s.logicalName === 'worker')?.secretEnv).toEqual({});
+    expect(input.releaseJob?.env).not.toHaveProperty('ANTHROPIC_FEDERATION_RULE_ID');
+  });
 
   it.each([false, true])('keeps project IAM for secrets intact and verifies the account (migration restriction %s)', async migrated => {
     const spec = configuration({ SOURCE_KEY: delegated });

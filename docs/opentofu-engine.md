@@ -447,8 +447,8 @@ Refused instead of weakened:
   grant to the shared identity that is still recorded;
 - a project that carries the migration copy restriction on the same grant.
 
-Not isolated: every identity can read secrets that name no services, including
-those of other environments in the same Google Cloud project. Database access
+With project-wide grants, every identity can read secrets that name no services,
+including those of other environments in the same Google Cloud project. Database access
 is shared (one database login per environment). Pub/Sub roles are project-wide
 for every identity. The shared runtime identity keeps project-wide object
 access where storage setup granted it; only service identities are limited to
@@ -601,6 +601,15 @@ account and their existing grant addresses unless you opt in.
    set `gcpRuntimeIdentity: "dedicated"` on the service in `hv_spec`. Leave the
    current credential in place. Choose a service that runs independently of the
    release command and does not run on demand.
+   To limit the account's access to stored app secrets, set
+   `gcpRuntimeAppSecrets` on that service to a list of secret names, such as
+   `["MODEL_KEY"]`. Each name must be a stored app secret declared for this
+   environment. This excludes unlisted keys, including values copied in during
+   migration. Use `[]` for no app secrets. Omitting the field preserves the
+   existing behavior. Database, cache, bucket connections and federated
+   credentials keep their own wiring. Names must map to distinct Google
+   secrets. For example, `MODEL_KEY` and `MODEL__KEY` map to the same secret,
+   so Hypervibe blocks planning and collection until the conflict is resolved.
 2. Preview `hv_connections provider="cloudrun" action="prepare" environment="production" secretScopeAccess="lifecycle"`
    with your environment name. Review the account, deployment permissions and runtime roles.
    Confirm this setup separately. It records the verified numeric Google account ID
@@ -613,6 +622,8 @@ account and their existing grant addresses unless you opt in.
    service. Hypervibe checks the Google account, attached workloads and current
    permissions when opening the form and again before creating trust. Review the
    returned federated credential and its named services in a separate app change.
+   When replacing a stored key with federation, remove its name from the list
+   in that same change. Keep the empty list if that was the last key.
 
 The old API key remains usable wherever it was already available until you
 switch the app and retire that key. Individual grants cannot undo broader IAM
