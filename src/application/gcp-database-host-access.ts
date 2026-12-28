@@ -62,14 +62,16 @@ export async function planDatabaseHostAccess(target: DatabaseHostAccessTarget, t
     if (!planned.ok || planned.blockers.length || planned.unmanagedDeletes.length) {
       throw new Error('OpenTofu could not verify an exact change to the original database host connection grants. Review the host project access and plan again.');
     }
-    const rows = addresses.map(address => {
+    const grants = addresses.map(address => {
       const grant = desired[address] ?? owned[address];
-      return (desired[address] ? 'Grant ' : 'Remove ') + grant.role + ' for ' + grant.member + '.';
+      return { action: (desired[address] ? 'grant' : 'remove') as 'grant' | 'remove', role: grant.role, member: grant.member };
     });
+    const rows = grants.map(grant => `${grant.action === 'grant' ? 'Grant' : 'Remove'} ${grant.role} for ${grant.member}.`);
     return { id: 'database-host-access:' + planId, type: 'update', resource: { kind: 'project', provider: 'gcp', name: target.hostEnvironment.gcpProjectId },
       reason: 'Change Google IAM access only to Cloud SQL instance ' + target.hostEnvironment.gcpProjectId + ':' + target.region + ':' + target.hostEnvironment.instanceName + '. ' + rows.join(' '),
       requiresConfirm: true, verified: true, metadata: { operation, gcpProjectId: target.consumerProjectId, hostEnvironmentId: target.hostEnvironment.id,
-        planId, fingerprint, segment: { ...planned.segment, addresses } } } satisfies PlanAction;
+        planId, fingerprint, segment: { ...planned.segment, addresses },
+        hostAccessReview: { hostProjectId: target.hostEnvironment.gcpProjectId, region: target.region, instanceName: target.hostEnvironment.instanceName, grants } } } satisfies PlanAction;
   } catch (error) {
     if (isSignInWaitingError(error)) throw error;
     return { blocked: safeMessage(error) };

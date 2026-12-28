@@ -1,11 +1,29 @@
 import type { PlanAction } from './plan.types.js';
 import { monitorsEnvironment } from '../spec/runtime-observation.js';
 import type { ProjectSpec } from '../spec/spec.schema.js';
+import type { PlanNotice } from './plan-notices.js';
 
-/** Make gaps in the enrolled environment visible beside the changes a user approves. */
-export function runtimeMonitoringCoverage(spec: ProjectSpec, environmentName: string, actions: PlanAction[]): string[] {
+const ROUTINE_COVERAGE_SUPPORT = new Set([
+  'release command',
+  'secrets',
+  'identities and access grants',
+  'the image build and registry',
+  'the base network and environment',
+  'the source repository',
+]);
+
+function isRoutineMonitoringGap(label: string): boolean {
+  return ROUTINE_COVERAGE_SUPPORT.has(label) || /^Google sign-in for [\w-]+$/.test(label);
+}
+
+/** Structured monitoring-coverage notice distinguishing routine support items from real coverage gaps. */
+export function runtimeMonitoringCoverageNotice(
+  spec: ProjectSpec,
+  environmentName: string,
+  actions: PlanAction[],
+): PlanNotice | undefined {
   const env = spec.environments[environmentName];
-  if (!monitorsEnvironment(env)) return [];
+  if (!monitorsEnvironment(env)) return undefined;
   const gaps: string[] = [];
   if (env.hosting.provider === 'cloudrun' && env.database?.hostEnvironment) gaps.push('Cloud SQL metrics for the database hosted in ' + env.database.hostEnvironment);
   else if (env.hosting.provider === 'cloudrun' && env.database?.placement === 'app') gaps.push('CPU usage attributable to a single tenant on the shared Cloud SQL instance');
@@ -35,5 +53,18 @@ export function runtimeMonitoringCoverage(spec: ProjectSpec, environmentName: st
     }
   }
   for (const name of support) if (!gaps.includes(name)) gaps.push(name);
-  return gaps.length ? ['Runtime monitoring has no dedicated health signal for ' + gaps.join(', ') + '.'] : [];
+  if (!gaps.length) return undefined;
+  const joined = gaps.join(', ');
+  const text = 'Runtime monitoring has no dedicated health signal for ' + joined + '.';
+  const display = 'No separate alerts for ' + joined + '.';
+  const routineOnly = gaps.every(isRoutineMonitoringGap);
+  return routineOnly
+    ? { kind: 'technical', text, display }
+    : { kind: 'decision', text, display };
+}
+
+/** Make gaps in the enrolled environment visible beside the changes a user approves. */
+export function runtimeMonitoringCoverage(spec: ProjectSpec, environmentName: string, actions: PlanAction[]): string[] {
+  const notice = runtimeMonitoringCoverageNotice(spec, environmentName, actions);
+  return notice ? [notice.text] : [];
 }

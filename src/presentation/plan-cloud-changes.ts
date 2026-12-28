@@ -62,7 +62,8 @@ const azureDatabase = {
   'azurerm_private_endpoint.postgres': 'the private network connection to the database',
 };
 
-function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Subjects | undefined {
+function subjectsFor(action: PlanReportAction): Subjects | undefined {
+  const { id, kind, name, provider } = action;
   if (kind === 'database') {
     if (provider === 'gcp' && id === 'database:postgres' && name === 'postgres') return googleDatabase;
     if (provider === 'aws' && ['database:cluster', 'shared:database'].includes(id) && name === 'postgres') return awsDatabase;
@@ -71,7 +72,7 @@ function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Su
       ...azureDatabase, 'azurerm_postgresql_flexible_server_firewall_rule.public': 'the database firewall rule for public connections',
     };
   }
-  const reader = secretReader({ id, kind, name, provider, reason });
+  const reader = secretReader(action);
   if (reader && provider === 'gcp' && /^[a-z0-9_-]{1,255}$/i.test(name)) {
     const key = id.slice('secret-runtime-access:'.length);
     return { ['google_secret_manager_secret_iam_member.' + secretEngineKey(key)]: 'permission for ' + reader + ' to read this secret' };

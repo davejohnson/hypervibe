@@ -9,7 +9,8 @@ import { ProjectSpecRepository } from '../adapters/db/repositories/spec.reposito
 import { workloadNameProblems } from '../domain/services/resource-names.js';
 import { createHash } from 'node:crypto';
 import { reviewAzureSharedMonitoring } from '../adapters/providers/azure/tofu/azure-monitoring.config.js';
-import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
+import type { PlanNotice } from '../domain/plan/plan-notices.js';
+import { runtimeMonitoringCoverageNotice } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { azureDatabaseCost, azureNetworkMonthlyUsd, continuousWorkerWarnings } from './environment-costs.js';
@@ -590,11 +591,12 @@ const importedOf = (environment: Environment) => (environment.platformBindings a
 // Azure deletes can take over 20 minutes (a Container Apps environment drains before its workspace goes).
 const engineFor = () => openTofuEngine({ timeoutMs: 60 * 60 * 1000 });
 
-export function recordAzurePlan(context: AzureEngineContext, params: EnginePlanParams, actions: PlanAction[], warnings: string[], engine: Record<string, unknown>): InfrastructurePlanResult {
+export function recordAzurePlan(context: AzureEngineContext, params: EnginePlanParams, actions: PlanAction[], warnings: string[], engine: Record<string, unknown>, reviewNotices?: PlanNotice[]): InfrastructurePlanResult {
   const { project, environmentName, specRevision, spec } = params;
   const { subscriptionId, resourceGroup } = context.connection;
   const location = azureLocationFor(spec, environmentName, context.connection);
   return recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision, actions, warnings,
+    ...(reviewNotices?.length ? { reviewNotices } : {}),
     engine: { state: context.state, azure: { subscriptionId, resourceGroup, location, prefix: context.prefix }, ...engine } });
 }
 
@@ -863,7 +865,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     action: (key, stored) => ({
       id: `secret:${key}`, type: stored ? 'noop' : 'create', verified: true, resource: { kind: 'secret', name: key, provider: 'azure' },
       reason: stored ? `Secret ${key} is stored in Key Vault.` : `Hypervibe will generate ${key} and store it in Key Vault (${context.vault.name}/${azureVaultSecretName(environmentName, key)}).`,
-      metadata: { operation: AZURE_SECRET_OPERATION, subscriptionId: context.connection.subscriptionId, key },
+      metadata: { operation: AZURE_SECRET_OPERATION, subscriptionId: context.connection.subscriptionId, key, ...(stored ? {} : { generatesSecret: true }) },
     }),
   });
   if ('blocked' in secrets) return secrets;
@@ -993,11 +995,12 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   }
   const prerequisites = [...changing(aliasReview.actions), ...sharedChanging, ...changing(secretActions), ...changing(buildInfrastructureActions), ...changing(buildActions), ...changing(loginActions)];
   const actions = afterWorkloads([...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)], secrets.retirements);
+  const coverageNotice = runtimeMonitoringCoverageNotice(spec, environmentName, actions);
   const warnings = [
     ...residencyWarnings(spec, environmentName, context.environment, { azureSetup: context.connection.location }),
     ...regions.warnings, ...placement.warnings,
     ...continuousWorkerWarnings(environmentSpec),
-    ...runtimeMonitoringCoverage(spec, environmentName, actions),
+    ...(coverageNotice ? [coverageNotice.text] : []),
     `Azure environments in ${location} share the project's private network (about $${azureNetworkMonthlyUsd}/month).`,
     ...(sharedInput.database ? [`Databases with app placement share one private PostgreSQL server (${azureDatabaseCost(spec.databaseServers?.azure).estimate}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Azure PostgreSQL automatically backs up the whole server. A new server starts with seven days of retention. An existing server keeps its retention and backup redundancy.'] : []),
@@ -1009,7 +1012,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     ...(logsEnvironmentPending ? ['The alarm for errors in the logs is created by the next plan: it reads the shared app environment, which this apply creates. Run hv_plan and hv_apply once more after this apply.'] : []),
     ...(!image && workloads ? ['Hypervibe could not find this project\'s local repository, so the workloads are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
-  const recorded = recordAzurePlan(context, params, actions, warnings, { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), initialImage: binding.image ?? null, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } });
+  const recorded = recordAzurePlan(context, params, actions, warnings, { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), initialImage: binding.image ?? null, build: { planId: buildPlanId, state: context.buildState }, shared: { planId: sharedPlanId, state: context.shared.state } }, coverageNotice ? [coverageNotice] : undefined);
   return actions.every(action => action.type === 'noop') && Object.keys(domainObservations).length ? { ...recorded, domainObservations } : recorded;
 }
 

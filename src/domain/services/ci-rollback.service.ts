@@ -1,4 +1,5 @@
 import { CI_ROLLBACK_NOTE } from '../plan/plan-notes.js';
+import { ciRollbackNotice } from '../plan/plan-notices.js';
 import { releaseSource, rollbackArtifactsForAttempt, rollbackHistory } from './github-release-source.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
@@ -510,6 +511,7 @@ export async function executeManagedCiRollback(params: {
     observedFingerprint: null,
     actions: [action],
     warnings: params.redeployCurrent ? [] : [CI_ROLLBACK_NOTE],
+    ...(params.redeployCurrent ? {} : { reviewNotices: [ciRollbackNotice()] }),
   };
   const planRun = runRepo.create({
     projectId: params.project.id,

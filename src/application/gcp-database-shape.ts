@@ -18,6 +18,8 @@ export interface GcpDatabaseShape {
   transactionLogDays: number;
   /** One sentence for the plan: size, monthly cost and protection. */
   summary: string;
+  /** Reader-facing database cost and protection notice for standard single-instance plans. */
+  displayCostSummary?: string;
 }
 
 const SIZES = {
@@ -39,9 +41,13 @@ export function gcpDatabaseShape(database: NonNullable<EnvironmentSpec['database
   const deletionProtection = database.deletionProtection ?? newCloudSqlSettings.deletionProtection;
   const retainedBackups = 14;
   const transactionLogDays = 7;
+  const displayCostSummary = !regional && !database.automatedBackups
+    ? `${size.label}, about US$${monthlyUsd} a month plus storage. New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery. Existing backup and recovery settings are preserved. Deletion protection is ${deletionProtection ? 'on' : 'off'}.`
+    : undefined;
   return {
     tier: size.tier, monthlyUsd, deletionProtection, retainedBackups, transactionLogDays,
     preserveTier: database.size === undefined, preserveProtection: database.deletionProtection === undefined,
+    ...(displayCostSummary ? { displayCostSummary } : {}),
     summary: `Database: ${size.label}, about US$${monthlyUsd} a month${regional ? ' for the primary and standby' : ''} plus storage. `
       + (database.automatedBackups
         ? `New databases start with ${retainedBackups} daily backups and ${transactionLogDays} days of point-in-time recovery. Automated backups stay enabled. Existing backup retention, location and point-in-time recovery settings are preserved. `

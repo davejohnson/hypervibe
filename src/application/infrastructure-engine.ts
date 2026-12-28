@@ -64,7 +64,7 @@ import { createStorageHmacKey, deleteBucketObject, listBucketObjects, readBucket
 export type { WorkloadKind } from '../adapters/providers/gcp/gcp-cloud-run.client.js';
 import { ENGINE_PLAN_SCOPE, checkFederatedSecretConflicts, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, lastEnvironmentRemovalHint, missingOutsideKeysMessage, openTofuEngine, recordEnginePlan, removeProjectCall, forgetTornDownEnvironment, teardownSpecBlocker } from './engine-shared.js';
 import { federatedRuntimeEnvVarsForService, hasGcpNativeFederatedGemini } from '../domain/services/workload-identity-federation.js';
-import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
+import { runtimeMonitoringCoverageNotice } from '../domain/plan/runtime-monitoring-coverage.js';
 import { incidentEmailSuggestions, monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { applyGcpRuntimeObserver, planGcpRuntimeObserver, gcpObserverNeedsRevocation } from './gcp-runtime-observer.js';
 import { googleBackupTeardownWarnings } from './gcp-bucket-backup-records.js';
@@ -115,6 +115,18 @@ export type { EngineReleaseResult } from '../domain/ports/infrastructure-engine.
 import { engineSegmentOf } from '../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
 import { gcpInfrastructureNotes } from '../domain/plan/gcp-infrastructure-notes.js';
+import {
+  costNotice,
+  DATABASE_STAGE_FOLLOWUP_WARNING,
+  EXISTING_CLOUD_SQL_SETTINGS_WARNING,
+  gcpNextPrerequisiteNotice,
+  gcpReleaseStepNotice,
+  noServicesDeclaredNotice,
+  PlanNoticeCollector,
+  suppressNotice,
+  technicalNotice,
+  type PlanNotice,
+} from '../domain/plan/plan-notices.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import type { Service } from '../domain/entities/service.entity.js';
@@ -1379,7 +1391,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       resource: { kind: 'secret', name: key, provider: 'gcp' },
       verified: true,
       reason: ready ? `Secret ${key} is stored in Secret Manager.` : `Hypervibe will generate ${key} and store it in Secret Manager (${secretId}).`,
-      metadata: { operation: ENGINE_SECRET_OPERATION, gcpProjectId: context.gcpProjectId, secretId, labels },
+      metadata: { operation: ENGINE_SECRET_OPERATION, gcpProjectId: context.gcpProjectId, secretId, labels, ...(ready ? {} : { generatesSecret: true }) },
     });
   }
   // Database: OpenTofu owns the instance; Hypervibe owns the login and the URL secret.
@@ -1401,9 +1413,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const removingHost = Boolean(options.teardown || !databaseSpec);
   const host = await resolveDatabaseHost(ctx, project, spec, context, removingHost, secretScope);
   if (host && 'blocked' in host) return { blocked: [host.blocked!] };
-  const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>) => {
+  const recordPlan = (actions: PlanAction[], warnings: string[], engine: Record<string, unknown>, reviewNotices?: PlanNotice[]) => {
     const save = () => recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName,
-      specRevision: params.specRevision, actions, warnings, ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
+      specRevision: params.specRevision, actions, warnings, ...(reviewNotices?.length ? { reviewNotices } : {}), ...(host && { lockEnvironmentIds: [host.receipt.identity.id] }),
       engine: { ...engine, ...(host && { databaseHost: host.receipt }),
         ...(context.schedulerServiceAccountEmail && { runtimeAccount: context.runtimeServiceAccountEmail }) } });
     // Use the same host that this plan locks, including a recorded host during removal.
@@ -1424,11 +1436,11 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (step || forget) {
       const action = step ?? forget!;
       action.metadata = { ...action.metadata, gcpProjectId: context.gcpProjectId };
-      return recordPlan([action], ['Run hv_plan again after this step to continue the database attachment or removal.'], {
+      return recordPlan([action], [DATABASE_STAGE_FOLLOWUP_WARNING], {
         planId: crypto.randomUUID(), state: context.state, gcpProjectId: context.gcpProjectId, region: context.region,
         ...(options.teardown && { teardown: true }),
         ...((aliasKeys.size || importBinding.retainedDatabaseAliasImports?.length) && { databaseAliasImports: importBinding.retainedDatabaseAliasImports ?? [] }),
-      });
+      }, [technicalNotice(DATABASE_STAGE_FOLLOWUP_WARNING, 'Any further database changes need a separate plan.')]);
     }
   }
   const databaseBlocker = gcpDatabasePlanBlocker(context.gcpProjectId, engineBinding, context.environment.id);
@@ -1971,7 +1983,19 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     const grant = runtimeGrants[action.id];
     if (grant) {
       const changes = [grant.before && `remove Secret Accessor from ${grant.before}`, grant.after && `grant Secret Accessor to ${grant.after}`].filter(Boolean);
-      return { ...action, reason: `On ${grant.name}, ${changes.join(' and ')}.` };
+      return {
+        ...action,
+        reason: `On ${grant.name}, ${changes.join(' and ')}.`,
+        metadata: {
+          ...action.metadata,
+          secretGrant: {
+            resource: grant.name,
+            secretId: grant.secretId,
+            ...(grant.before ? { before: grant.before } : {}),
+            ...(grant.after ? { after: grant.after } : {}),
+          },
+        },
+      };
     }
     if (!action.id.startsWith('domain:') || !['create', 'update', 'replace'].includes(action.type)) return action;
     const extra = domainPlans.get(action.resource.name)?.before.filter(before => before.type !== 'noop').map(before => before.id) ?? [];
@@ -2110,30 +2134,44 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const hostTransitionWarnings = host?.legacySqlWakerRetained
     ? ['The hosted database still keeps its legacy SQL-waker login and access grant so you can roll back to onDemand.pendingWorkQuery while verifying the new worker; teardown removes them when the environment is retired.']
     : [];
+  const notices = new PlanNoticeCollector();
+  const incidentOffers = !options.teardown ? incidentEmailSuggestions(spec, environmentName) : [];
+  for (const offer of incidentOffers) notices.add(suppressNotice(offer));
+  const releaseNote = notices.add(gcpReleaseStepNotice())!;
+  const noServicesNote = !anyService ? notices.add(noServicesDeclaredNotice()) : undefined;
+  let databaseNote: string | undefined;
+  if (databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt)) {
+    if (boundDatabase && (databaseSpec?.size === undefined || databaseSpec.deletionProtection === undefined)) {
+      databaseNote = notices.add(technicalNotice(EXISTING_CLOUD_SQL_SETTINGS_WARNING));
+    } else {
+      databaseNote = databaseShape.displayCostSummary
+        ? notices.add(costNotice(databaseShape.summary, databaseShape.displayCostSummary))
+        : databaseShape.summary;
+    }
+  }
+  const redisNextNote = cacheSpec && !cacheReady && anyService ? notices.add(gcpNextPrerequisiteNotice('redis')) : undefined;
+  const databaseNextNote = databaseSpec && !databaseCredentialReady && anyService ? notices.add(gcpNextPrerequisiteNotice('database')) : undefined;
   const warnings = [
     ...(!options.teardown ? residencyWarnings(spec, environmentName, context.environment) : []),
-    ...(!options.teardown ? incidentEmailSuggestions(spec, environmentName) : []),
+    ...incidentOffers,
     ...(regions?.warnings ?? []), ...secretScope.warnings,
-    gcpInfrastructureNotes.release,
+    releaseNote,
     ...(missingKeys.length ? [missingOutsideKeysMessage(environmentName, missingKeys, environmentSpec?.recaptcha, environmentSpec?.turnstile, cloudKeylessContext)] : []),
-    ...(!anyService ? ['This environment declares no services; any previously created services will be deleted.'] : []),
-    ...(databaseShape && databaseAction && databaseAction.type !== 'noop' && !(dedicatedAutomatedBackups && databaseAction.metadata?.engineAdopt) ? [boundDatabase && (databaseSpec?.size === undefined || databaseSpec.deletionProtection === undefined)
-        ? 'The existing Cloud SQL instance keeps its current size and deletion protection wherever those settings are omitted.' : databaseShape.summary] : []),
-    ...(cacheSpec && !cacheReady && anyService
-      ? [gcpInfrastructureNotes.redis] : []),
-    ...(databaseSpec && !databaseCredentialReady && anyService
-      ? [gcpInfrastructureNotes.database]
-      : []),
+    ...(noServicesNote ? [noServicesNote] : []),
+    ...(databaseNote ? [databaseNote] : []),
+    ...(redisNextNote ? [redisNextNote] : []),
+    ...(databaseNextNote ? [databaseNextNote] : []),
     ...(placed?.warnings ?? []),
     ...workerCutoverWarnings,
     ...hostTransitionWarnings,
     ...continuousWorkerWarnings(environmentSpec!),
   ];
   if (!options.teardown && (monitorsEnvironment(environmentSpec) || gcpObserverNeedsRevocation(project.id, environmentName, context.environment.platformBindings))) {
-    warnings.push(...runtimeMonitoringCoverage(spec, environmentName, actions));
+    const coverage = runtimeMonitoringCoverageNotice(spec, environmentName, actions);
+    if (coverage) warnings.push(notices.add(coverage)!);
     const pending = ordinary.filter(action => action.type !== 'noop');
     if (pending.some(action => action.metadata?.operation !== 'gcpDomainReady')) {
-      warnings.push(gcpInfrastructureNotes.monitoring);
+      warnings.push(notices.add(suppressNotice(gcpInfrastructureNotes.monitoring))!);
     } else {
       const monitoring = await planGcpRuntimeObserver(ctx, params);
       if (monitoring && 'blocked' in monitoring) return monitoring;
@@ -2166,7 +2204,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     ...(imageRepository ? { imageRepository } : {}),
     ...(cacheSpec ? { cache: { instanceName: cacheInstanceName } } : {}),
     domainClaims, cancelledDomainProofs,
-  }), customDomains, primary);
+  }, options.teardown ? undefined : notices.notices()), customDomains, primary);
 }
 
 /** Plan action that changes a workload's identity or secret references. */

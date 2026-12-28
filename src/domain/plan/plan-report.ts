@@ -1,11 +1,15 @@
 import { requiresActionConfirmation, type PlanActionType } from './plan.types.js';
+import type { PlanNotice } from './plan-notices.js';
 import {
   collectActionDiff,
   displayReportString,
   isGitHubPublicationAction,
   isValidReportRepositoryPath,
+  reviewActionReason,
+  reviewMessage,
   type ActionReviewFacts,
 } from './plan-review-facts.js';
+export { reviewActionReason } from './plan-review-facts.js';
 import { parse as parseDomain } from 'tldts';
 import { dnsHostnameSchema } from '../spec/dns.schema.js';
 
@@ -81,6 +85,8 @@ export interface PlanReport {
   actions: PlanReportAction[];
   blocked: string[];
   warnings: string[];
+  /** Display-only structured review notices. Never persisted or part of the saved approval. */
+  reviewNotices?: readonly PlanNotice[];
 }
 
 const actionTypes = new Set<unknown>(['create', 'update', 'replace', 'destroy', 'noop']);
@@ -116,34 +122,6 @@ function strings(value: unknown, format = display): string[] {
 }
 
 export const isReportRepositoryPath = isValidReportRepositoryPath;
-
-// Older plan records embed unrestricted shell commands in these descriptions.
-// The review can explain their effect without copying command arguments to disk.
-function reviewMessage(value: string): string {
-  if (value.startsWith('migrations.mode="releaseCommand" is set but no web service exists')) {
-    return 'The migration release command has no web service to run it. Configure a service to run the migration.';
-  }
-  if (value.startsWith('migrations.mode="releaseCommand" is set to ')) {
-    return 'A web service has an explicit release command. Check that it runs the configured migration.';
-  }
-  if (value.startsWith('Project runtime changes from ')) return 'Update the project runtime configuration.';
-  if (value.startsWith('Open or update a pull request in ')) {
-    return display(value.replace(/( to review the managed repository files) \([\s\S]*$/, '$1.'));
-  }
-  // These native reasons append the original field list. A historical or provider field
-  // name can itself contain private text. Keep independent observations, such as a failed deployment.
-  if (value.startsWith('Redis configuration drift on ')) return 'The running cache settings differ from the requested settings.';
-  if (value.startsWith('A prior Redis reconciliation is unverified and configuration still differs on ')) {
-    return 'The previous cache update is unverified and the running settings still differ.';
-  }
-  if (/^(?:Queue|TestFlight group) "[^"\r\n]+" config drifted \(/.test(value)) return 'Configuration differs.';
-  return display(value.replace(/(^|; )Configuration drift on [\s\S]*$/, '$1Service configuration differs.'));
-}
-
-export function reviewActionReason(id: unknown, value: string): string {
-  return id === 'release-command:migrations'
-    ? 'Run the configured release command before switching services to the new code.' : reviewMessage(value);
-}
 
 function githubSecretLocation(type: unknown, metadata: Record<string, unknown> | undefined): string | undefined {
   const sync = metadata?.operation === 'githubDelegatedSecretSync' && (type === 'update' || type === 'noop');

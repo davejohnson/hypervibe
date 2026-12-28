@@ -1,5 +1,5 @@
 import { browserPermissionKey, type PlanReportAction } from '../domain/plan/plan-report.js';
-import { secretGrantReason } from './plan-plain-words.js';
+import { resolveActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 
 export const lanes = ['Project setup', 'Identity and access', 'Public entry', 'App services', 'Data and storage', 'Outside services'] as const;
 type Lane = typeof lanes[number];
@@ -28,11 +28,23 @@ const googleApis: Record<string, string> = {
 
 const namedResourceKinds = new Set(['service', 'database', 'cache', 'volume', 'domain', 'queue']);
 
-export function secretReader({ kind, id, name, provider, reason }: Pick<PlanReportAction, 'kind' | 'id' | 'name' | 'provider' | 'reason'>): string | undefined {
+function serviceAccountShortId(member: string | undefined): string | undefined {
+  if (!member?.startsWith('serviceAccount:')) return undefined;
+  const email = member.slice('serviceAccount:'.length);
+  const at = email.indexOf('@');
+  if (at <= 0) return undefined;
+  const accountId = email.slice(0, at);
+  return /^[a-z][a-z0-9-]{5,29}$/.test(accountId) ? accountId : undefined;
+}
+
+export function secretReader(action: PlanReportAction): string | undefined {
+  const { kind, id, name, provider } = action;
   const prefix = 'secret-runtime-access:' + name;
   if (kind !== 'secret') return;
   if (id === prefix) {
-    return provider === 'gcp' ? reason?.match(secretGrantReason)?.[1] ?? 'the app' : 'the app';
+    if (provider !== 'gcp') return 'the app';
+    const grant = resolveActionReviewFacts(action).secretGrant;
+    return serviceAccountShortId(grant?.after ?? grant?.before) ?? 'the app';
   }
   if (provider !== 'gcp' || !id.startsWith(prefix + ':')) return;
   const account = id.slice(prefix.length + 1);
@@ -77,13 +89,18 @@ export function actionTitle(action: PlanReportAction): string {
   const reader = secretReader(action);
   if (reader) return reader === 'the app' ? `App read access to ${action.name}` : `${reader} read access to ${action.name}`;
   if (isAppIdentity(action)) return 'App runtime identity';
-  const api = /^Enable ([a-z0-9-]+)\.googleapis\.com$/i.exec(action.name);
-  if (api) return `${Object.hasOwn(googleApis, api[1]) ? googleApis[api[1]] : humanize(api[1])} API`;
+  const facts = resolveActionReviewFacts(action);
+  if (facts.googleApiService) {
+    const api = facts.googleApiService;
+    return `${Object.hasOwn(googleApis, api) ? googleApis[api] : humanize(api)} API`;
+  }
   // The full grant (principal, role and target) stays in the action detail.
-  const role = /^serviceAccount:\S+ roles\/(\w+)\.([\w.]+)(?: on \S+)?$/.exec(action.name);
-  if (!role) return action.name;
-  const product = Object.hasOwn(googleApis, role[1]) ? googleApis[role[1]] : humanize(role[1]);
-  return `${product} · ${humanize(role[2])}`;
+  if (facts.googleIamLabel) {
+    const { product, roleName } = facts.googleIamLabel;
+    const label = Object.hasOwn(googleApis, product) ? googleApis[product] : humanize(product);
+    return `${label} · ${humanize(roleName)}`;
+  }
+  return action.name;
 }
 
 type GroupDescription = Pick<MapGroup, 'lane' | 'title' | 'icon'>;

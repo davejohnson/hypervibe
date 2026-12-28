@@ -6,6 +6,7 @@ import { buildGcpPreparationConfiguration } from '../adapters/providers/gcp/tofu
 import { buildGcpObservationDashboard, type GcpMetricTarget } from '../adapters/providers/gcp/tofu/gcp-observer-dashboard.config.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
+import { monitoringReviewReason, type MonitoringAccessFact, type MonitoringOperationFact, type MonitoringReviewFacts } from '../domain/plan/plan-review-facts.js';
 import {
   authorizationPlanId,
   isConfirmedAuthorization,
@@ -127,6 +128,12 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   const binding = null;
   let access: string[];
   let readerGrants: string[] = [];
+  const monitoringSummary: string[] = [];
+  const monitoringAccess: MonitoringAccessFact[] = [];
+  const monitoringIncidentEmails: string[] = [];
+  const monitoringHttpErrors: string[] = [];
+  const monitoringWorkerMemory: string[] = [];
+  const monitoringResources: string[] = [];
   const region = scope.environmentId;
   if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) || (env.hosting.region && env.hosting.region !== region)) throw new Error('The monitoring region does not match the applied Google environment.');
   const targets = monitored ? appliedGcpMetricTargets(env, environmentName, scope, gcpProject, region, environment.id) : [];
@@ -158,6 +165,26 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
     const dashboard = buildGcpObservationDashboard({ repository: project.name, environmentName, services,
       gcp: { projectId: gcpProject }, alarmEmail: env.alarmEmail }, key, targets);
     config = { files: { ...base.files, ...dashboard.files }, resources: { ...base.resources, ...dashboard.resources } };
+    if (alarmServices) {
+      monitoringSummary.push('Set up the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket.', 'No GitHub repository is used.');
+    } else {
+      monitoringSummary.push('Reconcile native Cloud Monitoring charts and alert policies.', 'No GitHub collector is needed for this resource-only environment.');
+    }
+    if (env.alarmEmail) {
+      monitoringIncidentEmails.push(`Google Cloud will email ${Array.isArray(env.alarmEmail) ? env.alarmEmail.join(', ') : env.alarmEmail} when metric incidents open and close in ${environmentName}.`);
+      monitoringHttpErrors.push('HTTP alerts require at least three server errors in five minutes per service.');
+    } else {
+      monitoringSummary.push('Dashboard only.');
+      monitoringIncidentEmails.push('No incident emails will be sent.');
+    }
+    if (pools.length) {
+      monitoringWorkerMemory.push(`Monitor out-of-memory events with a separate log alert for each worker pool (${pools.join(', ')}).`);
+      if (env.alarmEmail) {
+        monitoringWorkerMemory.push('Repeat events can send another email every five minutes, up to 20 notifications per day per pool.', 'No closing email is sent for log alerts.');
+      }
+    }
+    if (reader) monitoringAccess.push({ kind: 'viewer-grant', account: reader });
+    if (scope.runtimeObserver) monitoringAccess.push({ kind: 'note', text: 'Revoke legacy workload collector access and disable its identity.' });
     access = [alarmServices ? 'Set up the Cloud Monitoring dashboard and one alert policy per service, database, cache, queue and bucket. No GitHub repository is used.'
       : 'Reconcile native Cloud Monitoring charts and alert policies. No GitHub collector is needed for this resource-only environment.',
       env.alarmEmail ? `Google Cloud will email ${Array.isArray(env.alarmEmail) ? env.alarmEmail.join(', ') : env.alarmEmail} when metric incidents open and close in ${environmentName}. HTTP alerts require at least three server errors in five minutes per service.`
@@ -170,10 +197,35 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
     if (!previous) return disappeared;
     config = disableGcpObserverConfiguration(previous, key);
     readerGrants = withoutAlarmReader(config);
+    if (readerGrants.length) monitoringAccess.push({ kind: 'note', text: 'Remove the read-only Cloud Monitoring access given to the deployment identity for these alarms.' });
+    monitoringAccess.push(
+      { kind: 'note', text: 'Revoke impersonation and all legacy observer log and execution grants.' },
+      { kind: 'note', text: 'Disable the dedicated identity, pool and provider.' },
+    );
+    monitoringSummary.push('Remove the monitoring dashboard and alert policies.');
     access = [...(readerGrants.length ? ['Remove the read-only Cloud Monitoring access given to the deployment identity for these alarms.'] : []), 'Revoke impersonation and all legacy observer log and execution grants. Disable the dedicated identity, pool and provider. Remove the monitoring dashboard and alert policies.'];
   }
-  access.push(...targets.map(t => `Monitor ${t.kind} ${t.name} (${t.native}) in Google project ${gcpProject}.`));
-  for (const t of targets) if (t.tenantDatabase) access.push('Monitor deadlocks for PostgreSQL database ' + t.tenantDatabase + ' on ' + t.native + '. Its server CPU is shared across tenants.');
+  for (const t of targets) {
+    const line = `Monitor ${t.kind} ${t.name} (${t.native}) in Google project ${gcpProject}.`;
+    access.push(line);
+    monitoringResources.push(line);
+  }
+  for (const t of targets) {
+    if (!t.tenantDatabase) continue;
+    const deadlocks = 'Monitor deadlocks for PostgreSQL database ' + t.tenantDatabase + ' on ' + t.native + '.';
+    const cpu = 'Its server CPU is shared across tenants.';
+    access.push(`${deadlocks} ${cpu}`);
+    monitoringResources.push(deadlocks, cpu);
+  }
+  const monitoringReviewBase: Omit<MonitoringReviewFacts, 'operations' | 'administratorApply' | 'explainsCost' | 'cost'> = {
+    summary: monitoringSummary,
+    setup: [],
+    access: monitoringAccess,
+    incidentEmails: monitoringIncidentEmails,
+    httpErrors: monitoringHttpErrors,
+    workerMemory: monitoringWorkerMemory,
+    resources: monitoringResources,
+  };
   const allowDestroyAddresses = retainObserverRemovals(config, previous, key, readerGrants);
   if (!monitored && scope.runtimeObserver === null && !scope.runtimeObserverSetupPending && isDeepStrictEqual(config, previous)) return disappeared;
   const authorization = resolveLaunchSetupAuthorization(params, 'runtime-observer');
@@ -189,7 +241,7 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   if (!result.success) return { status: 'blocked', message: result.error ?? 'Google runtime observer setup did not complete.' };
   const applied = result.actions?.every(action => action.type === 'noop') && isDeepStrictEqual(previous, config) && !scope.runtimeObserverSetupPending && isDeepStrictEqual(scope.runtimeObserver, binding);
   if (!confirm && !applied) return {
-    status: 'needs_access', accessId: 'runtime-observer', access: access.join(' '), grants: { gcpProjectId: gcpProject, access, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions },
+    status: 'needs_access', accessId: 'runtime-observer', access: access.join(' '), grants: { gcpProjectId: gcpProject, access, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions, monitoringReviewBase },
     confirmationHint: `Review the observer setup. Approve runtime-observer with gcpSetupPlanId ${result.planId}.`,
   };
   if (confirm) ctx.repos.environments.updatePlatformBindings(environment.id, { runtimeObserver: binding, runtimeObserverSetupPending: false });
@@ -203,16 +255,30 @@ export async function planGcpRuntimeObserver(ctx: CommandContext, params: Setup)
   const review = await ensureGcpRuntimeObserver(ctx, { project, spec, environmentName });
   if (!review) return;
   if (review.status === 'blocked') return { blocked: [review.message] };
-  const { planId, gcpProjectId, actions, htmlPath } = review.grants;
+  const { planId, gcpProjectId, actions, htmlPath, monitoringReviewBase } = review.grants;
   if (typeof planId !== 'string' || typeof gcpProjectId !== 'string' || !Array.isArray(actions)) {
     return { blocked: ['The project monitoring review did not return a saved native plan. Run hv_plan again.'] };
   }
   const changes = (actions as PlanAction[]).filter(action => action.type !== 'noop');
+  const operations: MonitoringOperationFact[] = changes.flatMap(action =>
+    action.type === 'create' || action.type === 'update' || action.type === 'destroy' || action.type === 'replace'
+      ? [{ verb: action.type, name: action.resource.name }] : []);
+  const monitoringReview: MonitoringReviewFacts | undefined = monitoringReviewBase && typeof monitoringReviewBase === 'object'
+    ? {
+      ...(monitoringReviewBase as Omit<MonitoringReviewFacts, 'operations' | 'administratorApply' | 'explainsCost' | 'cost'>),
+      cost: ['Operating native alert policies may incur charges.'],
+      operations,
+      administratorApply: true,
+      explainsCost: true,
+    } : undefined;
   return { id: 'gcp-monitoring:' + planId, type: 'update', resource: { kind: 'environment', name: params.environmentName, provider: 'gcp' },
-    reason: [review.access, ...changes.map(a => a.type + ' ' + a.resource.name + '.'),
-      'Apply the saved Google project setup with administrator access. Operating native alert policies may incur charges.'].join(' '),
+    reason: monitoringReview
+      ? monitoringReviewReason(monitoringReview)
+      : [review.access, ...changes.map(a => a.type + ' ' + a.resource.name + '.'),
+        'Apply the saved Google project setup with administrator access. Operating native alert policies may incur charges.'].join(' '),
     verified: true, requiresConfirm: true, billable: changes.some(a => a.billable),
-    metadata: { operation: 'gcpRuntimeObserverSetup', gcpProjectId, setupPlanId: planId, ...(htmlPath ? { htmlPath } : {}) } };
+    metadata: { operation: 'gcpRuntimeObserverSetup', gcpProjectId, setupPlanId: planId,
+      ...(htmlPath ? { htmlPath } : {}), ...(monitoringReview ? { monitoringReview } : {}) } };
 }
 
 export async function applyGcpRuntimeObserver(ctx: CommandContext, params: Setup, action: PlanAction, confirmed: readonly string[]): Promise<ActionResult> {

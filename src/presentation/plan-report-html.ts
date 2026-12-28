@@ -1,7 +1,7 @@
-import { CI_ROLLBACK_NOTE } from '../domain/plan/plan-notes.js';
 import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
 import { browserPermissionKey, planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import type { PlanNotice } from '../domain/plan/plan-notices.js';
 import { resolveActionReviewFacts, type ReviewedRepositoryFile } from '../domain/plan/plan-review-facts.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
 import { actionTitle, buildReportMap, humanize, isNamedResource, setupResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
@@ -11,9 +11,9 @@ import { groupPlanNotices, startupMigrationWarning } from './plan-report-notices
 import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
 import { planCloudDefinitions, planCloudMark } from './plan-cloud-marks.js';
-import { approvalWords, isAddedAccessRule, needsAttention, plainNotice, plainReason } from './plan-plain-words.js';
+import { approvalWords, isAddedAccessRule } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
-import { describePlanAction, googleAccessCopy, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
+import { describePlanAction, formatMonitoringFacts, googleAccessCopy, isMonitoringSetup, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
 type ReviewActionType = PlanActionType | 'grant' | 'revoke' | 'disconnect';
 /** The verb on each action. */
@@ -59,10 +59,10 @@ function fact(label: string, value?: string) {
 }
 function notice(label: string, messages: string[], className: string, detail?: { index: number; label: string }) {
   const link = detail ? ` <a href="#action-${detail.index}">${escape(detail.label)}</a>` : '';
-  return messages.length ? `<div class="notice ${className}"><h3>${label}</h3><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul>${link}</div>` : '';
+  return messages.length ? `<div class="notice ${className}"><h3>${label}</h3><ul>${messages.map(message => `<li>${escape(approvalWords(message))}</li>`).join('')}</ul>${link}</div>` : '';
 }
 function folded(label: string, messages: string[]) {
-  return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(plainNotice(message))}</li>`).join('')}</ul></details>` : '';
+  return messages.length ? `<details class="notice info"><summary>${escape(label)}</summary><ul>${messages.map(message => `<li>${escape(approvalWords(message))}</li>`).join('')}</ul></details>` : '';
 }
 function node(group: MapGroup) {
   const provider = providerName(group.provider);
@@ -179,7 +179,8 @@ function accessOverview(report: PlanReport, pending: PlanReportAction[]) {
     const facts = resolveActionReviewFacts(action);
     const simpleCreateEngineReason = !action.reason
       || (facts.engineOperations?.length === 1 && facts.engineOperations[0]!.operation === 'create'
-        && facts.engineOperations[0]!.address === action.addresses[0] && !plainReason(action.reason));
+        && facts.engineOperations[0]!.address === action.addresses[0]
+        && (!facts.reasonSummary || facts.reasonSummary.kind === 'omit'));
     if (!copy || action.billable || action.dataBearing || action.githubSecretTarget || facts.repositoryFiles?.length
       || !simpleCreateEngineReason
       || facts.fieldChanges.some(change => !isAddedAccessRule(change))) return;
@@ -216,7 +217,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   const flags = badges ? `<span class="badges">${badges}</span>` : '';
   if (single) {
     const effect = single.singleEffect;
-    return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planEffect(report, pending[0], effect)}</p>` : '') + flags;
+    return (effect ? `<p class="single-effect${pending[0]?.type === 'destroy' ? ' removal-effect' : ''}">${planEffect(report, pending[0], effect, 'single')}</p>` : '') + flags;
   }
   const lightTone = lightToneFor(report);
   const others = pending.filter(action => !resolveActionReviewFacts(action).repositoryFiles?.length);
@@ -310,25 +311,37 @@ const sentences = new Intl.Segmenter('en', { granularity: 'sentence' });
 
 // A saved action can be a whole review in one string. Split before escaping so file
 // links, addresses and decimals stay intact. Summaries allow phrasing content only.
-function planEffect(report: PlanReport, action: PlanReportAction | undefined, value: string, detailed = false): string {
-  const monitoring = action && isMonitoringSetup(action);
-  if (!monitoring && value.length < 200) return planText(report, value);
+function planEffect(
+  report: PlanReport,
+  action: PlanReportAction | undefined,
+  value: string,
+  mode: 'single' | 'overview' | 'detail' = 'overview',
+): string {
+  const monitoring = action && isMonitoringSetup(action) ? resolveActionReviewFacts(action).monitoring : undefined;
+  if (monitoring) {
+    const detailed = mode === 'detail';
+    const extraCost = mode !== 'overview' && action?.billable && !monitoring.explainsCost
+      ? ['This can incur charges.'] : undefined;
+    const extraNotes = action && !action.verified
+      ? ['Hypervibe has not confirmed the current state with ' + providerName(action.provider) + '.'] : undefined;
+    const { facts, operations } = formatMonitoringFacts(monitoring, detailed, {
+      ...(extraCost ? { extraCost } : {}),
+      ...(extraNotes ? { extraNotes } : {}),
+    });
+    const row = (label: string, html: string) => `<span class="plan-fact" role="listitem"><strong>${escape(label)}</strong><span>${html}</span></span>`;
+    const rows = Object.entries(facts).filter(([, items]) => items.length).map(([label, items]) =>
+      row(label, items.map(item => `<span>${planText(report, item)}</span>`).join('')));
+    if (operations.length) {
+      const changes = operations.map(({ verb, name }) =>
+        `<span class="plan-operation" role="listitem" data-type="${escape(verb)}"><b>${escape(humanize(verb))}</b><span>${planText(report, name)}</span></span>`).join('');
+      rows.push(row(`Changes (${operations.length})`, `<span role="list">${changes}</span>`));
+    }
+    return `<span class="plan-facts" role="list">${rows.join('')}</span>`;
+  }
+  if (value.length < 200) return planText(report, value);
   const lines = Array.from(sentences.segment(value), part => part.segment.trim()).filter(Boolean);
-  if (!monitoring) {
-    if (lines.length < 2) return planText(report, value);
-    return `<span class="plan-points" role="list">${lines.map(line => `<span role="listitem">${planText(report, line)}</span>`).join('')}</span>`;
-  }
-
-  const { facts, operations } = monitoringFacts(lines, detailed);
-  const row = (label: string, html: string) => `<span class="plan-fact" role="listitem"><strong>${escape(label)}</strong><span>${html}</span></span>`;
-  const rows = Object.entries(facts).filter(([, items]) => items.length).map(([label, items]) =>
-    row(label, items.map(item => `<span>${planText(report, item)}</span>`).join('')));
-  if (operations.length) {
-    const changes = operations.map(({ verb, name }) =>
-      `<span class="plan-operation" role="listitem" data-type="${escape(verb)}"><b>${escape(humanize(verb))}</b><span>${planText(report, name)}</span></span>`).join('');
-    rows.push(row(`Changes (${operations.length})`, `<span role="list">${changes}</span>`));
-  }
-  return `<span class="plan-facts" role="list">${rows.join('')}</span>`;
+  if (lines.length < 2) return planText(report, value);
+  return `<span class="plan-points" role="list">${lines.map(line => `<span role="listitem">${planText(report, line)}</span>`).join('')}</span>`;
 }
 
 function repositoryFileLink(action: PlanReportAction, file: ReviewedRepositoryFile, label = file.path): string {
@@ -409,7 +422,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
   const facts = resolveActionReviewFacts(action);
-  const recorded = action.reason && !facts.repositoryFiles?.length ? approvalWords(action.reason) : '';
+  const recorded = action.reason && !facts.repositoryFiles?.length && !facts.monitoring ? approvalWords(action.reason) : '';
   const reason = recorded && !copy.effect?.includes(recorded) ? planText(report, recorded) : '';
   const operation = !copy.read && facts.hasRawEngineOperationSummary && reason;
   const details = copy.read ? [
@@ -422,7 +435,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   ].filter(Boolean).join('') : name;
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}" data-requires-confirmation="${action.requiresConfirm}">${anchor}
     <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${cloudLabel(action.provider)}</span>
-    ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
+    ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, 'detail')}</span>` : ''}</span></summary>
     <div class="detail${access || copy.read ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
     ${reason && !copy.read && !operation ? `<p>${reason}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
@@ -461,75 +474,60 @@ ${brief ? '' : `<div class="tools" data-interactive hidden><label>Search actions
 </section>`;
 }
 
-/** Recommendations match a complete planner message. Keep unfamiliar qualifications visible. */
-function decisionWarnings(report: PlanReport, warnings: string[]): string {
+/** Render decision warnings directly from typed PlanNotice entries. Unrecognized notices stay visible verbatim. */
+function decisionWarnings(report: PlanReport, warnings: readonly PlanNotice[]): string {
   if (!warnings.length) return '';
-  const lines = warnings.map(warning => {
-    const fileWarning = /^Publication requires ownership of (\S+)\. Review the existing file before adopting it into the managed repository manifest\.$/.exec(warning)
-      ?? /^Cannot verify the current contents of (\S+)\. Restore read access and run hv_plan again\.$/.exec(warning);
-    if (fileWarning) {
-      const path = fileWarning[1]!;
-      const link = fileMention(report, path, repositoryFileLabel(path));
-      return warning.startsWith('Publication')
-        ? `Hypervibe doesn’t manage ${link} yet, so it can’t open this pull request. The existing file stays in place.`
-        : `Hypervibe couldn’t read ${link} to compare it with the proposed version. The changes to this file are unverified.`;
+  const lines = warnings.map(entry => {
+    switch (entry.kind) {
+      case 'file-ownership': {
+        const link = fileMention(report, entry.path, repositoryFileLabel(entry.path));
+        return `Hypervibe doesn’t manage ${link} yet, so it can’t open this pull request. The existing file stays in place.`;
+      }
+      case 'file-unreadable': {
+        const link = fileMention(report, entry.path, repositoryFileLabel(entry.path));
+        return `Hypervibe couldn’t read ${link} to compare it with the proposed version. The changes to this file are unverified.`;
+      }
+      case 'partial-observation':
+        return 'Some changes may be missing because Hypervibe could only check part of this environment. Wait for a complete preview before approving.';
+      case 'no-services-declared':
+        return 'This plan removes any services still running in this environment. Websites served here will go offline and background jobs running here will stop.';
+      case 'unverified-database-binding':
+        return 'Hypervibe couldn’t verify which database the running app uses. This plan leaves that connection in place.';
+      case 'ci-rollback': {
+        const restarting = report.actions.some(action => resolveActionReviewFacts(action).rollbackRestart !== undefined);
+        const release = restarting ? 'This restarts the current release.' : 'The earlier app version must work with the current database layout.';
+        return release + ' ' + startupMigrationWarning;
+      }
+      case 'shared-env-fallback':
+        return escape(`“${entry.environmentName}” will use the shared setting for ${entry.keys.join(', ')}. To use a separate value in this environment, change that setting before approving.`);
+      case 'decision':
+        return planText(report, approvalWords(entry.display ?? entry.text));
+      default:
+        return planText(report, approvalWords(entry.text));
     }
-    if (warning === 'Observation was partial; some diffs may be incomplete.') {
-      return 'Some changes may be missing because Hypervibe could only check part of this environment. Wait for a complete preview before approving.';
-    }
-    if (warning === 'This environment declares no services; any previously created services will be deleted.') {
-      return 'This plan removes any services still running in this environment. Websites served here will go offline and background jobs running here will stop.';
-    }
-    if (warning === 'The database runtime URL reference could not be independently verified. No binding repair is authorized.') {
-      return 'Hypervibe couldn’t verify which database the running app uses. This plan leaves that connection in place.';
-    }
-    if (warning === CI_ROLLBACK_NOTE) {
-      const restarting = report.actions.some(action => action.id.endsWith(':rollback') && action.reason?.startsWith('Redeploy the verified '));
-      const release = restarting ? 'This restarts the current release.' : 'The earlier app version must work with the current database layout.';
-      return release + ' ' + startupMigrationWarning;
-    }
-    const shared = /^Using ([A-Za-z0-9_, ]+) from the shared \.env(?:, because [^\r\n]+ has no value for (?:it|them))?\. Check (?:this is|these are|it is) right for "([^"\r\n]+)"\.$/.exec(warning);
-    if (shared) return escape(`“${shared[2]}” will use the shared setting for ${shared[1]}. To use a separate value in this environment, change that setting before approving.`);
-    return planText(report, plainNotice(warning));
   });
   return `<div class="notice warning"><h3>Check before you approve</h3><ul>${[...new Set(lines)].map(line => `<li>${line}</li>`).join('')}</ul></div>`;
 }
 
 export function renderPlanNotices(report: PlanReport) {
   const grouped = groupPlanNotices(report);
-  const { costs, detail, background } = grouped;
-  const next = [...grouped.next];
-  const notes: string[] = [];
-  const warnings = grouped.warnings.filter(warning => {
-    if (warning === 'Run hv_plan again after this step to continue the database attachment or removal.') {
-      notes.push('Any further database changes need a separate plan.');
-      return false;
-    }
-    if (warning === 'This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.') {
-      next.push('The running app picks up the new secrets on its next deployment. Redeploying the current version also activates them.');
-      return false;
-    }
-    return true;
-  });
-  // Only what asks something of the reader interrupts the decision. The planner's other notes are kept, folded.
-  notes.push(...warnings.filter(warning => !needsAttention(warning)));
-  const notices = notice('Blockers', report.blocked, 'blocked') + decisionWarnings(report, warnings.filter(needsAttention))
+  const { costs, detail, background, next, technical, warnings, nextAffectsCost } = grouped;
+  const notices = notice('Blockers', report.blocked, 'blocked') + decisionWarnings(report, warnings)
     + notice('Permissions by capability', report.bootstrapCapabilityAccess ?? [], 'info')
     + notice('Scheduled runtime monitoring', report.runtimeObservationAccess ?? [], 'info')
     + notice('GitHub release access', report.ciReleaseAccess ?? [], 'info')
     + notice('Database cost and protection', costs, 'info');
-  const reference = folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', notes);
+  const reference = folded('Not checked yet, because this is the first step', background ?? []) + folded('Technical notes', technical);
   const section = (content: string) => content ? `<section class="notices" aria-label="Plan notices">${content}</section>` : '';
   // The button follows what the reader must weigh. What comes after approval, and the folded notes, follow the button,
-  // unless a line about what comes next names a cost: that is part of the decision.
-  const costly = next.some(line => /\b(?:charg|cost|bill)/i.test(line));
+  // unless a next-step notice explicitly affects cost: that is part of the decision.
   const changes = report.actions.filter(action => action.type !== 'noop');
   const checkSending = !report.blocked.length && changes.length <= 2 && changes.some(changesSendGridSendingKey);
-  const followUp = costly ? [] : [...next];
+  const followUp = nextAffectsCost ? [] : [...next];
   if (checkSending) followUp.push('Once the app is using the new key, send a test email from the app to your own inbox and check that it arrives.');
   return {
-    decision: section(notices + (costly ? notice('What happens next', next, 'info', detail) : '')),
-    followUp: section(notice('What happens next', followUp, 'info', costly ? undefined : detail) + reference),
+    decision: section(notices + (nextAffectsCost ? notice('What happens next', next, 'info', detail) : '')),
+    followUp: section(notice('What happens next', followUp, 'info', nextAffectsCost ? undefined : detail) + reference),
   };
 }
 
