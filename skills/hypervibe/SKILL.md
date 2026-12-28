@@ -28,7 +28,7 @@ without the corresponding tool result.
 
 ## Reference guides (read only what the task needs)
 
-- **New app, connections, local cloud login, reCAPTCHA/Turnstile, keyless AI, or secrets:**
+- **New app, connections, local cloud login, private Cloud Run browser access, reCAPTCHA/Turnstile, keyless AI, or secrets:**
   [onboarding and connections](references/onboarding-and-connections.md)
 - **Deploy/promote, settings-only rollout, rollback, backups, pause/handoff, alarms, migrations, shared DB upgrades, domains/DNS, teardown, GitHub transfers, or teammate setup:**
   [deployment and recovery](references/deployment-and-recovery.md)

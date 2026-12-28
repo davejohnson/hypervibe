@@ -20,6 +20,7 @@ import {
 import { secretManagerRegistry } from '../domain/registry/secretmanager.registry.js';
 import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { prepareRecaptchaApi } from '../application/recaptcha-api-setup.js';
+import { preparePrivateBrowser } from '../application/google-private-browser.js';
 import { prepareSecretScopeAccess } from '../application/secret-scope-access.js';
 import { existingRepositoryGcpProjectId, runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { gcpEnvironmentBindingConflict } from '../domain/services/gcp-environment-target.js';
@@ -232,7 +233,8 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       vertexAiAccess: z.enum(['user']).optional().describe('GCP prepare: enable Vertex AI and grant roles/aiplatform.user to the runtime identity.'),
       purpose: z.string().max(160).optional().describe('action="connect": short phrase after "so it can" shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements", select the Google Cloud environment for google-project-access, bootstrap or prepare, or label the connect page.'),
-      service: z.string().trim().min(1).optional().describe('For keyless OpenAI or Anthropic setup, select the Cloud Run service with its own identity.'),
+      service: z.string().trim().min(1).optional().describe('Select the Cloud Run service for private browser access or keyless OpenAI or Anthropic setup.'),
+      iapAccess: z.enum(['prepare', 'grant', 'revoke']).optional().describe('Cloud Run prepare with project, environment and service. Prepare Google sign-in, or grant or revoke browser access for the project’s signed-in Google account. Each change needs its saved review.'),
       setupPreviewId: z.string().uuid().optional().describe('Approved AWS or Azure setup preview ID.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('12-digit AWS account ID for approved connect or remove-project.'),
       azureSubscriptionId: z.string().uuid().optional().describe('Azure subscription UUID for connect or remove-project confirmation.'),
@@ -322,6 +324,22 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         confirm: explicitConfirmation,
       } = input;
       let scope = requestedScope;
+      if (input.iapAccess) {
+        const allowed = ['action', 'provider', 'project', 'environment', 'service', 'iapAccess', 'gcpSetupPlanId'];
+        if (provider !== 'cloudrun' || action !== 'prepare' || !projectRef || !environment || !service ||
+            suppliedOptionNames(input).some(name => !allowed.includes(name)) ||
+            (gcpSetupPlanId !== undefined && !/^setup-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(gcpSetupPlanId))) {
+          return commandError('VALIDATION', 'Review private browser access by itself with project, environment and service. Continue with the approved setup plan ID only.');
+        }
+        const result = await preparePrivateBrowser(ctx, projectRef, environment, service, input.iapAccess, gcpSetupPlanId);
+        if (result.applied) return commandSuccess(result);
+        const retryInput = { project: projectRef, environment, service, provider, action,
+          iapAccess: input.iapAccess, gcpSetupPlanId: result.planId };
+        return {
+          ...commandSuccess(result, { agentInstruction: { action: 'ask_user', message: result.message } }),
+          confirmation: { message: result.message, retryInput, completeInput: true },
+        };
+      }
       if (service !== undefined && (!environment || (action !== 'describe' && action !== 'connect')
         || (provider !== 'openai' && provider !== 'anthropic'))) {
         return commandError('VALIDATION', 'Choose an environment and service together for OpenAI or Anthropic setup.');

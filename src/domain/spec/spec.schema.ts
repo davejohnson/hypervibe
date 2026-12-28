@@ -95,6 +95,7 @@ export const serviceSpecSchema = z.object({
     error: () => ({ message: "workloadKind 'job' was removed; use 'worker' (always-on) or 'cron' (scheduled, requires cronSchedule). See README migration notes." }),
   }).default('web'),
   gcpRuntimeIdentity: z.literal('dedicated').optional(),
+  gcpIap: z.literal(true).optional(),
   /** Only these stored app secrets reach this account. Resource connections and federation have their own targets. */
   gcpRuntimeAppSecrets: z.array(applicationEnvVarNameSchema).refine(keys => new Set(keys).size === keys.length,
     'Each app secret may be selected only once.').optional(),
@@ -2329,6 +2330,11 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['cache', 'version'], message: 'cache.version is used only by Google Memorystore caches. Remove it for this provider.' });
   }
   for (const [serviceName, service] of Object.entries(environment.services)) {
+    if (service.gcpIap && (environment.hosting.provider !== 'cloudrun' || !environment.hosting.gcpProjectId
+        || service.workloadKind !== 'web' || service.public !== false || service.onDemand || environment.googleHttpsLoadBalancer)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'gcpIap'],
+        message: 'Google browser access needs a private Cloud Run web service (public: false) with a named Google project and no load balancer.' });
+    }
     if (service.gcpRuntimeIdentity && (environment.hosting.provider !== 'cloudrun' || !environment.hosting.gcpRuntimeSecretGrants
       || service.onDemand || service.mode === 'on-demand' || gcpReleaseServiceName(environment) === serviceName)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'gcpRuntimeIdentity'],

@@ -46,7 +46,7 @@ export const accessClasses: Record<string, AccessClass> = {
     google_pubsub_subscription_iam_member google_sql_user aws_iam_role aws_iam_role_policy aws_iam_role_policy_attachment
     aws_iam_role_policy_attachments_exclusive aws_iam_role_policies_exclusive aws_s3_bucket_cors_configuration
     aws_s3_bucket_ownership_controls`),
-  ...classed('ask', `aws_cloudfront_distribution azurerm_container_app_custom_domain azapi_resource_action
+  ...classed('ask', `aws_cloudfront_distribution azurerm_container_app_custom_domain azapi_resource_action google_iap_web_cloud_run_service_iam_member
     google_compute_backend_service google_compute_global_forwarding_rule google_compute_target_https_proxy google_compute_target_http_proxy google_compute_url_map
     google_compute_region_network_endpoint_group google_certificate_manager_certificate_map_entry
     google_iam_deny_policy google_iam_workload_identity_pool google_iam_workload_identity_pool_provider google_recaptcha_enterprise_key
@@ -57,7 +57,7 @@ export const accessClasses: Record<string, AccessClass> = {
   aws_ecs_service: { ask: ['network_configuration'] },
   aws_ecs_express_gateway_service: { ask: ['network_configuration'] },
   aws_ecr_repository: { ask: ['policy'] },
-  google_cloud_run_v2_service: { ask: ['ingress'] },
+  google_cloud_run_v2_service: { ask: ['ingress', 'iap_enabled'] },
   google_redis_instance: { ask: ['authorized_network', 'auth_enabled', 'connect_mode'] },
   google_artifact_registry_repository: { ask: ['mode'] },
   azurerm_key_vault: { ask: ['access_policy', 'network_acls', 'public_network_access_enabled', 'rbac_authorization_enabled', 'enable_rbac_authorization'] },

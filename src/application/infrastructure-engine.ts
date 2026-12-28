@@ -7,6 +7,7 @@ import { isCloudPreparedForHttps } from '../domain/services/cloud-prepare.js';
 import { googleRoutingBudgetProblem } from '../domain/spec/google-routing.js';
 import { planGoogleHttpsRoute, googleHttpsAbsent, loadBalancerOrigin, observeGoogleHttps, verifyFrontendPrerequisites, verifyFrontendRelease, type FrontendObservation, type FrontendReceipt } from './google-https-route.js';
 import { retainedGoogleCallbackOwner } from './engine-workload-bindings.js';
+import { browserAccessBlocker } from './google-private-browser.js';
 import { hashEnvValue } from '../domain/ports/observe.port.js';
 import { hostWorkerSettings, reviewHostWorkerSettings } from './gcp-database-worker-settings.js';
 import { claimDatabaseHostReceipt, freshHostConsumer, hostDeletionBlocker, hostDependants, hostPrerequisite, resolveDatabaseHost, type HostReceipt } from './gcp-database-host.js';
@@ -548,6 +549,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         env: { ...buildQueueEnvVars({ environmentSpec, environment: { name: environmentName, platformBindings: { projectId: context.gcpProjectId } }, backend: environmentSpec.queues ? 'pubsub' : undefined, gcpProjectId: context.gcpProjectId }), ...environmentSpec.envVars, ...federatedEnv },
         secretEnv,
         public: service.public ?? workload === 'web',
+        ...(service.gcpIap && { iap: true as const }),
         ...(service.healthCheckPath ? { healthCheckPath: service.healthCheckPath } : {}),
         ...(service.cpu ? { cpu: service.cpu } : {}),
         ...(service.memory ? { memory: service.memory } : {}),
@@ -1297,6 +1299,8 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   const context = await resolveEngineContext(ctx, project, spec, environmentName);
   if ('blocked' in context) return { blocked: [context.blocked] };
   const engineBinding = (context.environment.platformBindings as { engine?: EngineBinding }).engine ?? {};
+  const browserBlocker = browserAccessBlocker(context.environment, context.gcpProjectId, context.region, options.teardown ? undefined : environmentSpec);
+  if (browserBlocker) return { blocked: [browserBlocker] };
   const aliasKeys = databaseEnvAliasKeys(environmentSpec!);
   const importBinding = retainDatabaseAliasImports(engineBinding, aliasKeys);
   const conflict = !options.teardown && scopedSecretConflict(spec, environmentName, importBinding);
@@ -1744,6 +1748,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       : engineBinding.httpsFrontend ? { retiredHttpsLoadBalancer: engineBinding.httpsFrontend.hostname } : {}),
     ...input,
     retiredServices: boundServices.filter((name) => !environmentSpec!.services[name]),
+    retainedWebServices: boundServices.filter(name => boundServiceEntries[name]?.serviceId),
     ...(retainedQueueWorkers.length ? { retainedQueueWorkers } : {}),
     ...(placed?.connection ? { databaseConnection: placed.connection } : {}),
     ...(databaseSpec && databaseShape && !placed ? { database: { instanceName, databaseName: database.databaseName, wireServices: databaseCredentialReady,
@@ -2295,6 +2300,9 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
   const context = await resolveEngineContext(ctx, params.project, params.spec, environmentName);
   if ('blocked' in context) return { kind: 'blocked', reason: context.blocked };
   const reviewed = document.engine;
+  const browserBlocker = browserAccessBlocker(context.environment, context.gcpProjectId, context.region,
+    reviewed.teardown ? undefined : params.spec.environments[environmentName]);
+  if (browserBlocker) return { kind: 'blocked', reason: browserBlocker };
   if (reviewed.teardown && (monitorsEnvironment(params.spec.environments[environmentName]) || gcpObserverNeedsRevocation(params.project.id, environmentName, context.environment.platformBindings))) {
     return { kind: 'blocked', reason: 'Remove Google monitoring alarms and any legacy observer access with hv_plan and hv_apply before applying this environment teardown.' };
   }
