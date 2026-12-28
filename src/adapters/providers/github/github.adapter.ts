@@ -95,12 +95,12 @@ export interface GitHubActionsVariable {
 
 function gitHubRateLimitDetails(
   status: number,
-  headers: Headers,
+  headers: Headers | undefined,
   message: string
 ): { rateLimited: boolean; retryAfterSeconds?: number } {
-  const retryAfterHeader = parseRetryAfterSeconds(headers.get('retry-after'));
-  const remaining = headers.get('x-ratelimit-remaining');
-  const resetHeader = headers.get('x-ratelimit-reset');
+  const retryAfterHeader = parseRetryAfterSeconds(headers?.get?.('retry-after'));
+  const remaining = headers?.get?.('x-ratelimit-remaining') ?? null;
+  const resetHeader = headers?.get?.('x-ratelimit-reset') ?? null;
   const rateLimited = status === 429
     || (status === 403 && (remaining === '0' || retryAfterHeader !== undefined || /rate limit/i.test(message)));
   if (!rateLimited) return { rateLimited: false };

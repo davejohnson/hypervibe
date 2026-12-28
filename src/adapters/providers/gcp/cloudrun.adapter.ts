@@ -720,7 +720,7 @@ export class CloudRunAdapter implements
       if (!runResponse.ok) {
         const text = await runResponse.text();
         const providerCode = this.parseGoogleApiErrorCode(text);
-        const retryAfterSeconds = parseRetryAfterSeconds(runResponse.headers.get('retry-after'));
+        const retryAfterSeconds = parseRetryAfterSeconds(runResponse.headers?.get?.('retry-after'));
         const diagnostic = this.scrubDiagnostic(failureDiagnostic({
           category: classifyHttpFailure(runResponse.status),
           provider: 'cloudrun',
@@ -2167,7 +2167,7 @@ export class CloudRunAdapter implements
       if (!response.ok) {
         const text = await response.text();
         const providerCode = this.parseGoogleApiErrorCode(text);
-        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
         throw new FailureDiagnosticError(
           this.scrubDiagnostic(failureDiagnostic({
             category: classifyHttpFailure(response.status),
@@ -2375,7 +2375,7 @@ export class CloudRunAdapter implements
       if (!response.ok) {
         const text = await response.text();
         const providerCode = this.parseGoogleApiErrorCode(text);
-        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
         throw new FailureDiagnosticError(
           this.scrubDiagnostic(failureDiagnostic({
             category: classifyHttpFailure(response.status),
@@ -3231,7 +3231,7 @@ export class CloudRunAdapter implements
       const rawText = await response.text();
       const text = rawText.slice(0, 500);
       const providerCode = this.parseGoogleApiErrorCode(rawText);
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
       throw new FailureDiagnosticError(
         this.scrubDiagnostic(failureDiagnostic({
           category: classifyHttpFailure(response.status),
@@ -3287,7 +3287,7 @@ export class CloudRunAdapter implements
       const rawText = await response.text();
       const text = rawText.slice(0, 500);
       const providerCode = this.parseGoogleApiErrorCode(rawText);
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
       throw new FailureDiagnosticError(
         this.scrubDiagnostic(failureDiagnostic({
           category: classifyHttpFailure(response.status),
@@ -3424,7 +3424,7 @@ export class CloudRunAdapter implements
       const rawText = await response.text();
       const text = rawText.slice(0, 500);
       const providerCode = this.parseGoogleApiErrorCode(rawText);
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
       throw new FailureDiagnosticError(
         this.scrubDiagnostic(failureDiagnostic({
           category: classifyHttpFailure(response.status),

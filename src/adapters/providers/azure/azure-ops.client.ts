@@ -57,7 +57,7 @@ export async function azureClientToken(access: AzureAccess, scope: string, fetch
     throw new InvalidAzureClientSecret(message);
   }
   const providerCode = sanitizeProviderCode(body.error);
-  const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
   throw new FailureDiagnosticError(
     failureDiagnostic({
       category: classifyHttpFailure(response.status),
@@ -97,7 +97,7 @@ export async function azureRest(tokens: AzureTokenProvider, scope: string, metho
   const text = await response.text();
   let parsed: Record<string, unknown> = {};
   try { parsed = text ? JSON.parse(text) as Record<string, unknown> : {}; } catch { parsed = { text: text.slice(0, 2000) }; }
-  const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
   return { status: response.status, body: parsed, ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}) };
 }
 

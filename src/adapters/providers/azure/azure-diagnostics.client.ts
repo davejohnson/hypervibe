@@ -130,7 +130,7 @@ export class AzureWorkloadDiagnostics {
         "project TimeGenerated, Message=Log_s, Severity=tostring(column_ifexists('LogLevel_s', ''))"].join(' | ');
       const until = new Date().toISOString(); const since = new Date(Date.parse(until) - 24 * 60 * 60_000).toISOString();
       const response = await this.tokens.fetchImpl(`https://api.loganalytics.azure.com/v1/workspaces/${b.workspaceId}/query`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ query, timespan: `${since}/${until}` }), signal: AbortSignal.timeout(30_000) });
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
       let body: { error?: unknown; tables?: Array<{ name?: string; columns?: Array<{ name: string }>; rows?: unknown[][] }> };
       try {
         body = await response.json() as typeof body;

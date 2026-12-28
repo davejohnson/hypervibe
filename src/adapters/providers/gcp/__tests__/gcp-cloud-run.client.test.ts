@@ -32,7 +32,16 @@ describe('Cloud Run image release', () => {
     cloudRun(() => ({ status: 404 }));
     expect(await cloudRunGet('t', 'demo', 'us-central1', 'web')).toEqual({ state: 'absent' });
     cloudRun(() => ({ status: 503 }));
-    expect(await cloudRunGet('t', 'demo', 'us-central1', 'web')).toEqual({ state: 'unknown', reason: 'Cloud Run returned HTTP 503 for web.' });
+    expect(await cloudRunGet('t', 'demo', 'us-central1', 'web')).toEqual({
+      state: 'unknown',
+      reason: 'Cloud Run returned HTTP 503 for web.',
+      diagnostic: {
+        category: 'execution',
+        provider: 'cloudrun',
+        operation: 'read_deployment',
+        httpStatus: 503,
+      },
+    });
   });
 
   it('sends only the container list with the observed etag and reports the service URL', async () => {

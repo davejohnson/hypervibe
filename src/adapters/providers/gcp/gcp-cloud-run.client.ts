@@ -56,7 +56,7 @@ export async function cloudRunGet(token: string, gcpProjectId: string, region: s
     } catch {
       // Unparseable error body; HTTP status still classifies the failure.
     }
-    const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+    const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
     return {
       state: 'unknown',
       reason: `Cloud Run returned HTTP ${response.status} for ${name}.`,

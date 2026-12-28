@@ -372,7 +372,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     // No request waits forever on a stalled connection.
     options.signal = AbortSignal.timeout(60_000);
     const response = await fetch(`${CLOUDFLARE_API_URL}${endpoint}`, options);
-    const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+    const retryAfterSeconds = parseRetryAfterSeconds(response.headers?.get?.('retry-after'));
     let data: CloudflareResponse<T>;
     try {
       data = (await response.json()) as CloudflareResponse<T>;
