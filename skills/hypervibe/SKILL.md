@@ -143,7 +143,9 @@ redeploying). Ask the user only at its stop points:
 
 - **Keyless OpenAI and Anthropic:** For Cloud Run, pass the environment and the
   service that needs access on both describe and connect. Verify its dedicated
-  account first. See [keyless setup](references/onboarding-and-connections.md#keyless-openai-anthropic-and-gemini-vertex-ai-access).
+  account first. On Google Cloud, AWS and Azure, review the switch and removal
+  of the matching managed cloud key in one infrastructure plan. Never ask for
+  a manual deletion first. See [keyless setup](references/onboarding-and-connections.md#keyless-openai-anthropic-and-gemini-vertex-ai-access).
 
 - **Connections:** Follow `connectionSetup.setupMethod`. Prefer `action="connect"`
   (browser sign-in or local key page) and `action="bootstrap"` (GCP). Before

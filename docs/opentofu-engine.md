@@ -625,15 +625,32 @@ account and their existing grant addresses unless you opt in.
    When replacing a stored key with federation, remove its name from the list
    in that same change. Keep the empty list if that was the last key.
 
-The old API key remains usable wherever it was already available until you
-switch the app and retire that key. Individual grants cannot undo broader IAM
-permissions. Do not mix this setup with project-wide exclusions for stored
-secrets limited to named services in the same Google project.
+Individual grants cannot undo broader IAM permissions. Do not mix this setup
+with project-wide exclusions for stored secrets limited to named services
+in the same Google project.
+
+### Replace a stored AI key with workload identity
+
+Once the provider trusts the workload and the app supports keyless access,
+change the existing credential to federated ownership in the target environment.
+Review one infrastructure plan for the workload change and deletion of the
+matching managed secret. Check every service that used the old key. The
+workload can restart and an old revision may stop working without the key.
+
+The plan names the key and the cloud store. Google Secret Manager deletes the
+container and its versions. AWS deletes the Parameter Store parameter. Azure
+deletes the Key Vault secret without purging recoverable versions. A missing
+ownership record, a different conflicting key or a changed version can block
+the switch. If a change is interrupted, make a fresh plan to check what remains.
+
+Verify the app can use its new identity. Deleting the cloud copy does not
+revoke the original key at the AI provider or change another environment.
+Revoke the original at the issuer once all its users have switched.
 
 To roll back, restore a working credential before removing the service's
-federated configuration and dedicated identity. Review the plan that moves the
-workload back and removes its individual grants. The service account remains
-in the project. Revoke unused trust separately at the AI provider.
+federated configuration and dedicated identity. On Google, review the plan
+that moves the workload back and removes its individual grants. The service
+account remains in the project. Revoke unused trust separately at the AI provider.
 
 ### App secret access on AWS and Azure
 

@@ -582,6 +582,29 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
   });
 
   describe('conflict detection and keyless-first guidance across all three clouds', () => {
+    it.each(['aws', 'azure'] as const)('reviews the exact imported key after the %s workload switches', async provider => {
+      const key = 'OPENAI_API_KEY';
+      const spec = multiCloudSpec({ [key]: {
+        ownership: 'federated', provider: 'openai', environments: [provider],
+        federation: { identityProviderId: 'idp_demo', serviceAccountId: 'sa_demo',
+          ...(provider === 'azure' && { audience: 'api://00000000-1111-2222-3333-444444444444' }) },
+      } });
+      const result = await planEngineSecrets({
+        spec, environmentName: provider, storeName: provider, importedSecrets: [key],
+        outside: [], generated: [], observe: async () => 'present',
+        action: () => { throw new Error('No key generation expected'); },
+        retirement: {
+          scope: provider === 'aws' ? { accountId: '123456789012' } : { subscriptionId: 'subscription' },
+          owned: new Set([key]), destination: name => '/demo/' + name,
+          inspect: async () => ({ version: 'reviewed-generation' }),
+        },
+      });
+      expect(result).toMatchObject({ actions: [], retirements: [{
+        type: 'destroy', requiresConfirm: true, resource: { provider, name: key },
+        metadata: { destination: '/demo/OPENAI_API_KEY', version: 'reviewed-generation' },
+      }] });
+    });
+
     it('blocks when a conflicting static secret exists or cannot be observed, and passes when absent', async () => {
       const spec = multiCloudSpec({
         ANTHROPIC_API_KEY: {
@@ -662,6 +685,10 @@ describe('cloud runtime workload OIDC federation (GCP, AWS, Azure -> OpenAI & An
       expect(azureMsg).toContain('https://login.microsoftonline.com/22222222-2222-2222-2222-222222222222/v2.0');
       expect(azureMsg).toContain('api://<entra-app-id>');
       expect(azureMsg).toContain('IDENTITY_ENDPOINT');
+      for (const message of [gcpMsg, awsMsg, azureMsg]) {
+        expect(message).toContain('in one infrastructure plan');
+        expect(message).toContain('revoke');
+      }
     });
   });
 

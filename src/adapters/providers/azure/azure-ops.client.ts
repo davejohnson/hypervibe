@@ -94,6 +94,8 @@ export interface AzureKeyVaultSecretStore {
   write(key: string, value: string): Promise<string | undefined>;
   /** Only the owner's local reveal page may receive this value. */
   read(key: string): Promise<{ value: string } | { error: string }>;
+  generation(key: string): Promise<{ version: string } | 'absent' | { unknown: string }>;
+  remove(key: string): Promise<void>;
 }
 
 /**
@@ -106,11 +108,48 @@ export function azureKeyVaultSecretStore(tokens: AzureTokenProvider, vaultUri: s
   const hasVersion = (id: unknown, key: string): boolean => typeof id === 'string'
     && id.startsWith(`${secretUrl(key)}/`) && /^[^/?#]+$/.test(id.slice(secretUrl(key).length + 1));
   const call = async (method: string, key: string, body?: unknown) => tokens.fetchImpl(`${secretUrl(key)}?api-version=7.4`, {
-    method, headers: { authorization: `Bearer ${await tokens.get(AZURE_SCOPES.vault)}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    method, ...(method === 'DELETE' && { redirect: 'error' }), headers: { authorization: `Bearer ${await tokens.get(AZURE_SCOPES.vault)}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}), signal: AbortSignal.timeout(20_000),
   });
   return {
     name: 'Azure Key Vault',
+    async generation(key) {
+      const present = await this.observe(key);
+      if (present !== 'present') return present;
+      // Delete Secret covers every version. Review the complete set without reading their values.
+      const path = new URL(secretUrl(key) + '/versions');
+      let next = path.href + '?api-version=7.4&maxresults=25';
+      const seen = new Set<string>();
+      const versions = new Set<string>();
+      const unknown = { unknown: 'Key Vault did not verify all versions of the managed secret.' };
+      try {
+        while (seen.size < 100 && !seen.has(next)) {
+          const url = new URL(next);
+          if (url.origin !== path.origin || url.pathname !== path.pathname || url.username || url.password || url.hash) return unknown;
+          seen.add(next);
+          const response = await tokens.fetchImpl(next, { method: 'GET', redirect: 'error',
+            headers: { authorization: `Bearer ${await tokens.get(AZURE_SCOPES.vault)}` }, signal: AbortSignal.timeout(20_000) });
+          if (response.status !== 200) { await response.body?.cancel(); return unknown; }
+          const page = await response.json() as { value?: Array<{ id?: string; tags?: Record<string, string> }>; nextLink?: string | null };
+          if (!Array.isArray(page.value)) return unknown;
+          for (const item of page.value) {
+            if (!item.id || !hasVersion(item.id, key) || versions.has(item.id) || item.tags?.['managed-by'] !== 'hypervibe') return unknown;
+            versions.add(item.id);
+          }
+          if (page.nextLink == null && versions.size) return { version: crypto.createHash('sha256').update(JSON.stringify([...versions].sort())).digest('hex') };
+          if (typeof page.nextLink !== 'string' || !page.nextLink) return unknown;
+          next = page.nextLink;
+        }
+      } catch (error) {
+        return { unknown: RejectedCloudCredential.reason(error, unknown.unknown) };
+      }
+      return unknown;
+    },
+    async remove(key) {
+      const response = await call('DELETE', key);
+      await response.body?.cancel();
+      if (response.status !== 200) throw new Error(`Key Vault did not confirm deletion (HTTP ${response.status}).`);
+    },
     async observe(key) {
       try {
         // List Secrets gives current/base metadata without values. Listing versions

@@ -31,7 +31,11 @@ import { deepMergeSpec, SpecStore } from '../domain/spec/spec.store.js';
 import { removeReleaseWorkflow } from './infrastructure-engine-ci.js';
 import { repoEnvFileRemovalWarning } from '../domain/spec/repo-env-file.js';
 import { localRepositoryFor } from './local-repository.js';
-import type { InfrastructurePlanResult } from './infrastructure-engine.js';
+import type { EngineBinding, InfrastructurePlanResult } from './infrastructure-engine.js';
+import type { CommandContext } from './context.js';
+import type { Environment } from '../domain/entities/environment.entity.js';
+import type { ActionResult } from '../domain/plan/converge.executor.js';
+import { federatedReplacement } from './engine-secrets.js';
 
 /** Helpers every cloud engine uses. Add shared engine behavior here, not to one cloud's module. */
 
@@ -257,6 +261,98 @@ export function missingOutsideKeysMessage(
   return keylessHints.length ? `${keylessHints.join(' ')} Fallback: ${collectFallback}` : collectFallback;
 }
 
+/** Parameter Store and Key Vault hold values outside OpenTofu's workload graph. */
+export interface KeyRetirement {
+  scope: { accountId: string } | { subscriptionId: string };
+  owned: ReadonlySet<string>;
+  destination(key: string): string;
+  inspect(key: string): Promise<{ version: string } | 'absent' | { unknown: string }>;
+}
+
+type RuntimeTarget = { accountId: string; region: string; prefix: string }
+  | { subscriptionId: string; resourceGroup: string; prefix: string };
+
+export function managedRuntimeKeys(ctx: CommandContext, environment: Environment, spec: ProjectSpec, target: RuntimeTarget): Set<string> {
+  const binding = environment.platformBindings.engine as EngineBinding | undefined;
+  const name = environment.name;
+  const candidates = Object.keys(spec.secrets ?? {}).filter(key => federatedReplacement(spec, name, key)
+    && !binding?.pendingImportedSecrets?.includes(key) && !binding?.retainedDatabaseAliasImports?.includes(key));
+  const keys = new Set(candidates.filter(key => binding?.importedSecrets?.includes(key)));
+  if (keys.size === candidates.length) return keys;
+  // Only a successful full apply on this target proves a required outside key was present.
+  const previous = ctx.repos.runs.infrastructureAccessHistory(environment.projectId, environment.id, name).successful;
+  const planId = (previous?.plan as { planRunId?: string } | undefined)?.planRunId;
+  if (!planId) return keys;
+  const plan = ctx.repos.runs.findById(planId)?.plan as { specRevision: number; engine?: {
+    build?: unknown; teardown?: boolean; aws?: Record<string, string>; azure?: Record<string, string>;
+  } } | undefined;
+  const provider = 'accountId' in target ? 'aws' : 'azure';
+  if (!plan || !plan.engine?.build || plan.engine.teardown
+    || Object.entries(target).some(([key, value]) => plan.engine?.[provider]?.[key] !== value)) return keys;
+  const saved = new SpecStore().getHistoricalRevision(environment.projectId, plan.specRevision);
+  if (saved.status === 'parsed' && saved.spec.environments[name]?.hosting.provider === provider) {
+    for (const key of candidates) {
+      const secret = saved.spec.secrets[key];
+      if (secret?.ownership === 'delegated' && secret.required && secret.environments.includes(name)) keys.add(key);
+    }
+  }
+  return keys;
+}
+
+export function afterWorkloads(actions: PlanAction[], retirements?: PlanAction[]): PlanAction[] {
+  if (!retirements?.length) return actions;
+  const dependsOn = actions.filter(action => action.type !== 'noop').map(action => action.id);
+  return [...actions, ...retirements.map(action => ({ ...action, dependsOn }))];
+}
+
+async function checkRetirement(environment: Environment, spec: ProjectSpec, action: PlanAction, store: KeyRetirement) {
+  const key = action.resource.name;
+  const review = action.metadata;
+  if (!review || action.id !== 'retire-key:' + key || !action.requiresConfirm || action.type !== 'destroy'
+    || !federatedReplacement(spec, environment.name, key) || !store.owned.has(key)
+    || Object.entries(store.scope).some(([name, value]) => review[name] !== value)
+    || review.destination !== store.destination(key)) {
+    return { blocked: 'The stored key or its destination changed. Review a new plan.' };
+  }
+  const observed = await store.inspect(key);
+  if (observed === 'absent') return observed;
+  if ('unknown' in observed) return { blocked: observed.unknown };
+  if (observed.version !== review.version) return { blocked: `The stored ${key} changed after review. Review a new plan.` };
+  return 'ready' as const;
+}
+
+export async function preflightKeyRetirements(actions: PlanAction[], environment: Environment, spec: ProjectSpec, store: () => KeyRetirement) {
+  for (const action of actions) {
+    if (action.metadata?.operation !== 'retireRuntimeKey') continue;
+    const check = await checkRetirement(environment, spec, action, store());
+    if (typeof check === 'object') return check.blocked;
+  }
+  return undefined;
+}
+
+export async function retireRuntimeKey(ctx: CommandContext, environment: Environment, spec: ProjectSpec, action: PlanAction,
+  store: KeyRetirement & { remove(key: string): Promise<void> }): Promise<ActionResult> {
+  const key = action.resource.name;
+  const stop = (message: string): ActionResult => ({ success: false, status: 'blocked', message });
+  const check = await checkRetirement(environment, spec, action, store);
+  if (typeof check === 'object') return stop(check.blocked);
+  if (check === 'ready') {
+    await store.remove(key);
+    const observed = await store.inspect(key);
+    if (observed !== 'absent') return stop(`Removal of ${key} is unconfirmed. Check the next plan before continuing.`);
+  }
+  const current = ctx.repos.environments.findById(environment.id);
+  const binding = current?.platformBindings.engine as EngineBinding | undefined;
+  if (current && binding?.importedSecrets?.includes(key)) {
+    const engine = { ...binding, importedSecrets: binding.importedSecrets.filter(item => item !== key) };
+    if (!ctx.repos.environments.replacePlatformBindingsIfUnchanged(current, { ...current.platformBindings, engine })) {
+      return stop('The import list changed while removing the key. Review a new plan.');
+    }
+    ctx.repos.environments.syncRepoBindingsForId(current.id);
+  }
+  return { success: true, message: `Removed the stored ${key} from ${environment.name}.` };
+}
+
 /**
  * Checks that no conflicting static OpenAI/Anthropic secret remains in the cloud
  * secret store (or migration imports) when a federated runtime credential targets
@@ -268,6 +364,8 @@ export async function checkFederatedSecretConflicts(params: {
   environmentName: string;
   storeName: string;
   importedSecrets?: readonly string[];
+  /** These exact slots have a provider-owned retirement in the same reviewed plan. */
+  retiring?: ReadonlySet<string>;
   observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
 }): Promise<{ blocked: string[] } | undefined> {
   const conflicts = federatedConflictingRuntimeSecretKeys(params.spec, params.environmentName);
@@ -275,12 +373,13 @@ export async function checkFederatedSecretConflicts(params: {
   const blockers: string[] = [];
   const imported = new Set(params.importedSecrets ?? []);
   for (const conflict of conflicts) {
+    if (conflict.secretKey === conflict.slotKey && params.retiring?.has(conflict.secretKey)) continue;
     const serviceName = WORKLOAD_IDENTITY_PROVIDERS[conflict.provider].serviceName;
     if (imported.has(conflict.secretKey)) {
       blockers.push(
         `Conflicting static secret ${conflict.secretKey} is still imported for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
         + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation. ' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC. ' : ''}`
-        + `Remove ${conflict.secretKey} from ${params.storeName} and clear the old import before using keyless federation.`
+        + `Hypervibe could not match this import to a managed replacement. Verify the original import and target in ${params.storeName} before switching.`
       );
       continue;
     }
@@ -291,7 +390,8 @@ export async function checkFederatedSecretConflicts(params: {
     if (observed === 'present') {
       blockers.push(
         `Conflicting static secret ${conflict.secretKey} is still present in ${params.storeName} for ${params.environmentName} alongside keyless ${serviceName} federation (${conflict.slotKey}). `
-        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation and must be removed first.' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC and must be removed first.' : 'Remove the old static key from the secret store before running keyless.'}`
+        + `${conflict.provider === 'anthropic' ? 'Static Anthropic keys override workload identity federation. ' : conflict.provider === 'gemini' ? 'Static Gemini/Google API keys conflict with Vertex AI ADC. ' : ''}`
+        + 'Verify who owns this key and which services still use it. Hypervibe cannot safely remove it in this plan.'
       );
     }
   }
@@ -313,18 +413,44 @@ export async function planEngineSecrets(params: {
   spec?: ProjectSpec;
   storeName?: string;
   importedSecrets?: readonly string[];
+  retirement?: KeyRetirement;
   cloudContext?: CloudKeylessGuidanceContext;
   /** Outside keys the spec declares required: false. Without a value they never block; they are returned in unset so workloads leave them out. */
   optional?: string[];
   observe: (key: string) => Promise<'present' | 'absent' | { unknown: string }>;
   action: (key: string, stored: boolean) => PlanAction;
-}): Promise<{ actions: PlanAction[]; unset?: string[] } | { blocked: string[]; missingOutsideKeys?: string[] }> {
+}): Promise<{ actions: PlanAction[]; unset?: string[]; retirements?: PlanAction[] } | { blocked: string[]; missingOutsideKeys?: string[] }> {
+  const retirements: PlanAction[] = [];
   if (params.spec && params.storeName) {
+    const store = params.retirement;
+    if (store) {
+      const provider = 'accountId' in store.scope ? 'aws' : 'azure';
+      for (const key of store.owned) {
+        if (!federatedReplacement(params.spec, params.environmentName, key)) continue;
+        const destination = store.destination(key);
+        if ([...params.generated, ...params.outside].some(other => store.destination(other) === destination)) {
+          return { blocked: [`A current setting still uses the destination of ${key}.`] };
+        }
+        const observed = await store.inspect(key);
+        if (observed !== 'absent' && 'unknown' in observed) return { blocked: [observed.unknown] };
+        if (observed === 'absent' && !params.importedSecrets?.includes(key)) continue;
+        const effect = provider === 'azure' ? 'Key Vault recovery policies still apply.' : 'This cannot be undone.';
+        retirements.push({
+          id: 'retire-key:' + key, type: 'destroy', verified: true, requiresConfirm: true,
+          resource: { kind: 'secret', name: key, provider },
+          reason: observed === 'absent' ? `Remove the import record for ${key}. ${params.storeName} already reports it absent.`
+            : `Switch to workload identity and delete ${key} from ${params.storeName}. ${effect} This does not revoke the key at its issuer.`,
+          metadata: { operation: 'retireRuntimeKey', ...store.scope, destination,
+            version: observed === 'absent' ? null : observed.version },
+        });
+      }
+    }
     const conflict = await checkFederatedSecretConflicts({
       spec: params.spec,
       environmentName: params.environmentName,
       storeName: params.storeName,
       ...(params.importedSecrets ? { importedSecrets: params.importedSecrets } : {}),
+      retiring: new Set(retirements.map(action => action.resource.name)),
       observe: params.observe,
     });
     if (conflict) return conflict;
@@ -348,7 +474,7 @@ export async function planEngineSecrets(params: {
     if (typeof observed === 'object') return { blocked: [observed.unknown] };
     actions.push(params.action(key, observed === 'present'));
   }
-  return { actions, ...(unset.length ? { unset } : {}) };
+  return { actions, ...(unset.length ? { unset } : {}), ...(retirements.length ? { retirements } : {}) };
 }
 
 /**

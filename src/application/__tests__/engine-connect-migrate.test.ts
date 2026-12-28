@@ -362,7 +362,10 @@ describe('settings-only migration', () => {
     const source = ctx.repos.environments.create({ projectId: project.id, name: 'production' });
     const target = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
     ctx.repos.services.create({ projectId: project.id, name: 'web' });
-    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name, environments: {
+    new ProjectSpecRepository().insert(project.id, 1, projectSpecSchema.parse({ version: 1, project: project.name, secrets: {
+      ANTHROPIC_API_KEY: { ownership: 'federated', provider: 'anthropic', environments: ['testing'],
+        federation: { federationRuleId: 'fdrl_demo', organizationId: '11111111-1111-1111-1111-111111111111' } },
+    }, environments: {
       production: { hosting: { provider: 'railway' }, database: { provider: 'railway' },
         services: { web: { databaseEnvAliases: { SOURCE_APP_DB: 'DATABASE_URL' } } } },
       testing: { hosting: { provider: 'aws', engine: 'opentofu' }, database: { provider: 'rds' },
@@ -370,6 +373,7 @@ describe('settings-only migration', () => {
     } }));
     vi.spyOn(hostingEnv, 'readHostingEnvVars').mockResolvedValue({ success: true, provider: 'railway',
       variables: { STRIPE_KEY: 'sk_live_value', SENTRY_DSN: 'https://dsn.example', PORT: '8080', EMPTY: '',
+        ANTHROPIC_API_KEY: 'obsolete', ANTHROPIC_AUTH_TOKEN: 'obsolete',
         SOURCE_APP_DB: 'service=legacy', TARGET_APP_DB: 'service=old' } } as never);
     const writes: string[] = [];
     vi.spyOn(engineSecrets, 'engineSecretStore').mockResolvedValue({

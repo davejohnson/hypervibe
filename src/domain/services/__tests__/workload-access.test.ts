@@ -238,6 +238,9 @@ describe('resolveEnvironmentWorkloadAccess', () => {
       });
       const access = resolveEnvironmentWorkloadAccess(spec, 'prod');
       expect(access.isolationMode).toBe(expectedMode);
+      const migrated = resolveEnvironmentWorkloadAccess(spec, 'prod', { importedSecrets: ['OPENAI_API_KEY', 'LEGACY_KEY'] });
+      expect(migrated.workloads.ai!.importedAppSecrets).toEqual(['LEGACY_KEY']);
+      expect(migrated.workloads.ai!.federatedCredentials).toEqual(['OPENAI_API_KEY']);
       expect(access.dedicatedWorkloads).toEqual(['ai', 'worker']);
       expect(access.scopedStoredSecrets).toEqual({ WORKER_SECRET: ['worker'] });
       expect(access.workloads.ai!.identity).toEqual({ kind: 'dedicated', reasons: ['federated-credential'] });

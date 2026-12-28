@@ -25,7 +25,7 @@ import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { resolveEnvironmentWorkloadAccess } from '../domain/services/workload-access.js';
 import { federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
+import { afterWorkloads, managedRuntimeKeys, preflightKeyRetirements, retireRuntimeKey, forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { recordProjectStateLineage } from './project-management-state.js';
 import { withProjectState } from '../adapters/providers/project-engine-state.js';
@@ -391,6 +391,19 @@ export function azureEnvironmentSecretStore(context: Pick<AzureEngineContext, 't
   const name = (key: string) => azureVaultSecretName(context.environmentName, key);
   return withRuntimeInspection(azureKeyVaultSecretStore(context.tokens, context.vault.uri, name),
     key => context.vault.id + '/secrets/' + name(key));
+}
+
+function azureKeyRetirement(ctx: CommandContext, context: AzureEngineContext, spec: ProjectSpec) {
+  const store = azureEnvironmentSecretStore(context);
+  return {
+    scope: { subscriptionId: context.connection.subscriptionId },
+    owned: managedRuntimeKeys(ctx, context.environment, spec, {
+      subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix,
+    }),
+    destination: (key: string) => context.vault.id + '/secrets/' + azureVaultSecretName(context.environmentName, key),
+    inspect: (key: string) => store.generation(key),
+    remove: (key: string) => store.remove(key),
+  };
 }
 
 export async function azureSecretStore(ctx: CommandContext, project: Project, spec: ProjectSpec, environmentName: string): Promise<EngineSecretStore | { blocked: string }> {
@@ -830,13 +843,15 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   // Outside keys must already have a value; Hypervibe never invents them.
   const store = azureEnvironmentSecretStore(context);
   const keys = azureEnvironmentSecretKeys(spec, environmentName, aliasReview.imported);
-  const reused = retainedAliasConflict(aliasReview.databaseAliasImports, keys.all, key => azureVaultSecretName(environmentName, key));
+  const retirement = azureKeyRetirement(ctx, context, spec);
+  const reused = retainedAliasConflict(aliasReview.databaseAliasImports, [...keys.all, ...retirement.owned], key => azureVaultSecretName(environmentName, key));
   if (reused) return { blocked: [reused] };
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
     turnstile: spec.environments[environmentName]?.turnstile,
     spec,
     storeName: 'Azure Key Vault',
+    retirement,
     importedSecrets: aliasReview.imported,
     cloudContext: {
       hostingProvider: 'azure',
@@ -977,7 +992,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     if (reach.length) return { blocked: reach };
   }
   const prerequisites = [...changing(aliasReview.actions), ...sharedChanging, ...changing(secretActions), ...changing(buildInfrastructureActions), ...changing(buildActions), ...changing(loginActions)];
-  const actions = [...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)];
+  const actions = afterWorkloads([...aliasReview.actions, ...sharedActions, ...secretActions, ...buildInfrastructureActions, ...buildActions, ...loginActions, ...withDependencies(planned.actions, prerequisites)], secrets.retirements);
   const warnings = [
     ...residencyWarnings(spec, environmentName, context.environment, { azureSetup: context.connection.location }),
     ...regions.warnings, ...placement.warnings,
@@ -1161,6 +1176,8 @@ export async function runAzureAction(ctx: CommandContext, context: AzureEngineCo
     environmentId: c.shared.appsEnvironmentId, host, user: azureDeployAppName(c.project.name),
   }, script));
   switch (metadata.operation) {
+    case 'retireRuntimeKey':
+      return retireRuntimeKey(ctx, context.environment, params.spec, action, azureKeyRetirement(ctx, context, params.spec));
     case 'engineRetainDatabaseAliasImports':
       return applyDatabaseAliasImports(ctx, context.environment.id, params.spec.environments[context.environmentName]!, metadata.keys);
     case AZURE_SECRET_OPERATION: {
@@ -1296,6 +1313,8 @@ export async function applyAzureInfrastructureEngine(ctx: CommandContext, params
   if (!reviewed.teardown && !reviewedDatabaseAliasesMatch(context.environment, params.spec.environments[environmentName]!, reviewed.databaseAliasImports, document.actions)) {
     return { kind: 'blocked', reason: 'Run hv_plan again to review the current target database aliases.' };
   }
+  const changedKey = await preflightKeyRetirements(document.actions, context.environment, params.spec, () => azureKeyRetirement(ctx, context, params.spec));
+  if (changedKey) return { kind: 'blocked', reason: changedKey };
   if (initializesAzureWorkload(document.actions) && reviewed.initialImage !== (azureBinding(context.environment).image ?? null)) {
     return { kind: 'blocked', reason: 'The saved plan does not confirm the current image for new Azure workloads. Re-run hv_plan.' };
   }

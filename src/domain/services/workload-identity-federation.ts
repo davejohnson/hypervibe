@@ -342,6 +342,8 @@ export function federatedConflictingRuntimeSecretKeys(
   return found;
 }
 
+const managedKeySwitch = 'Review the switch and removal of the matching managed cloud key in one infrastructure plan. Deleting the cloud copy does not revoke the key at its issuer.';
+
 /**
  * Cloud-specific keyless OIDC/IAM setup instructions for Google Cloud (Cloud Run),
  * AWS (ECS), and Azure (Container Apps) workloads calling OpenAI, Anthropic, or Gemini (Vertex AI).
@@ -369,7 +371,7 @@ export function buildCloudKeylessCredentialGuidance(params: {
       `Keyless option (recommended for ${params.environmentName}): call Gemini through Vertex AI using Cloud Run's native GCP service account (${sa}) instead of storing a static ${meta.defaultKeyName}.`,
       'No external OIDC provider is needed: declare secrets.GEMINI_API_KEY with ownership="federated", provider="gemini", environments=["' + params.environmentName + '"], and federation={ location: "global" }.',
       'Hypervibe enables aiplatform.googleapis.com, grants roles/aiplatform.user to the Cloud Run runtime identity during hv_launch (or hv_connections provider="cloudrun" action="prepare" vertexAiAccess="user"), and injects GOOGLE_GENAI_USE_VERTEXAI=true, GOOGLE_CLOUD_PROJECT, and GOOGLE_CLOUD_LOCATION automatically.',
-      'Remove any existing static GEMINI_API_KEY or GOOGLE_API_KEY secret because static keys conflict with Vertex AI ADC.',
+      managedKeySwitch,
     ].join(' ');
     return {
       provider: 'gemini',
@@ -440,9 +442,7 @@ export function buildCloudKeylessCredentialGuidance(params: {
     `Ask the owner to set up ${meta.setupUrl} with issuer "${issuer}", audience "${audience}", and trust ${claimsToTrust.join('; ')}.`,
     cloudNote,
     `Then record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in hv_spec under secrets.${meta.defaultKeyName} with ownership="federated", provider="${params.provider}", and environments=["${params.environmentName}"].`,
-    params.provider === 'anthropic'
-      ? 'Remove any existing static ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN secret because static keys override federation.'
-      : 'Remove any existing static OPENAI_API_KEY secret once switched.',
+    managedKeySwitch,
   ].join(' ');
 
   return {
@@ -520,7 +520,7 @@ export function buildKeylessCredentialGuidance(params: {
     `For console setup, ask the owner to visit ${meta.setupUrl}, choose Connect workload -> GitHub Actions (issuer "${GITHUB_ACTIONS_OIDC_ISSUER}", audience "${ANTHROPIC_WIF_DEFAULT_AUDIENCE}"), and trust ${claimsToTrust.join('; ')}.`,
     `If the Anthropic wizard adds a default event_name == "push" condition, remove it so manual workflow_dispatch verification and non-push workflows can match.`,
     `Record the non-secret IDs (${collectFields.map((f) => f.name).join(', ')}) in secrets.ANTHROPIC_API_KEY with ownership="federated", provider="anthropic", and your githubActions target.`,
-    `Note: remove any existing ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN secret in GitHub Actions because static keys override federation. Fallback: keep ownership="delegated" and supply a static API key via secretRefs.`,
+    `GitHub Actions keeps ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN until the verification workflow confirms the token exchange. Review removal in the next GitHub plan. Fallback: keep ownership="delegated" and supply a static API key via secretRefs.`,
   ].join(' ');
   return {
     provider: 'anthropic',

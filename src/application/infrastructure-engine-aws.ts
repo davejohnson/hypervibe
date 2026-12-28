@@ -23,7 +23,7 @@ import { residencyWarnings } from './data-residency.js';
 import { isQueueOnDemandWorker, workerWakeEnvNames } from '../domain/spec/worker-mode.js';
 import { secretServiceScopeProblems } from '../domain/services/secret-service-scope.js';
 import { federatedAwsOutboundAudiences, federatedRuntimeEnvVarsForService } from '../domain/services/workload-identity-federation.js';
-import { describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
+import { afterWorkloads, managedRuntimeKeys, preflightKeyRetirements, retireRuntimeKey, describeFixedWorkerCountChanges, describeStorageAutoTieringChanges, forgetTornDownEnvironment, teardownSpecBlocker, lastEnvironmentRemovalHint, openTofuEngine, planEngineSecrets, recordEnginePlan, removeProjectCall, retainedFileBackupWarning } from './engine-shared.js';
 import crypto from 'crypto';
 import { awsProjectOperatorAuthentication, awsProjectStateBucket } from './aws-project-operator.js';
 import { projectStateBindingSchema } from '../domain/spec/project-engine-state.js';
@@ -34,7 +34,7 @@ import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
 import { execFileSync } from 'child_process';
 import { AwsEngineCredentialsSchema, type AwsEngineCredentials } from '../adapters/providers/aws/aws-engine.adapter.js';
 import {
-  deleteFinalSnapshot, describeDatabaseCluster, dropAuroraEnvironmentDatabase, emptyBucket, ensureDatabaseLogin, ensureGeneratedParameter, newestAuroraVersion, parameterExists,
+  deleteFinalSnapshot, deleteRuntimeParameter, describeDatabaseCluster, dropAuroraEnvironmentDatabase, emptyBucket, ensureDatabaseLogin, ensureGeneratedParameter, newestAuroraVersion, parameterExists, parameterGeneration,
   putParameter, readParameter, removeLeftovers, s3Endpoint, tlsRequiredByDefault, type AwsAccess, type AwsEnvironmentDatabase,
   clusterSnapshotState,
 } from '../adapters/providers/aws/aws-engine.client.js';
@@ -497,6 +497,18 @@ export function buildAwsEngineInput(spec: ProjectSpec, environmentName: string, 
 }
 
 /** AWS Parameter Store as an environment's secret store. */
+function awsKeyRetirement(ctx: CommandContext, context: AwsEngineContext, spec: ProjectSpec) {
+  const access = awsAccess(context);
+  const { accountId, region } = context.connection;
+  const name = (key: string) => context.parameterPath + key;
+  return {
+    scope: { accountId }, owned: managedRuntimeKeys(ctx, context.environment, spec, { accountId, region, prefix: context.prefix }),
+    destination: (key: string) => `arn:aws:ssm:${region}:${accountId}:parameter${name(key)}`,
+    inspect: (key: string) => parameterGeneration(access, accountId, name(key)),
+    remove: (key: string) => deleteRuntimeParameter(access, name(key)),
+  };
+}
+
 export async function awsSecretStore(ctx: CommandContext, project: Project, environmentName: string, spec?: ProjectSpec): Promise<EngineSecretStore | { blocked: string }> {
   const context = await resolveAwsEngineContext(ctx, project, environmentName, spec);
   if ('blocked' in context) return context;
@@ -777,13 +789,15 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const generated = engineSecretKeys(spec, environmentName);
   // Outside keys (declared in the spec or copied by a migration) must have a value; Hypervibe never invents them.
   const imported = engineOutsideKeys(spec, environmentName, aliasReview.imported);
-  const reused = retainedAliasConflict(aliasReview.databaseAliasImports, [...generated, ...imported, ...(environmentSpec.database ? [ENGINE_DATABASE_URL_KEY] : [])]);
+  const retirement = awsKeyRetirement(ctx, context, spec);
+  const reused = retainedAliasConflict(aliasReview.databaseAliasImports, [...generated, ...imported, ...retirement.owned, ...(environmentSpec.database ? [ENGINE_DATABASE_URL_KEY] : [])]);
   if (reused) return { blocked: [reused] };
   const secrets = await planEngineSecrets({
     recaptcha: spec.environments[environmentName]?.recaptcha,
     turnstile: spec.environments[environmentName]?.turnstile,
     spec,
     storeName: 'AWS Parameter Store',
+    retirement,
     importedSecrets: aliasReview.imported,
     cloudContext: {
       hostingProvider: 'aws',
@@ -959,7 +973,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     ...(loginDependsOn.length ? { dependsOn: [...new Set(loginDependsOn)] } : {}),
     metadata: { ...loginMetadata, appLogin: false, queryCredential, wakerSecrets },
   }] : [];
-  const actions = [...aliasReview.actions, ...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...built.forgetDomains, ...laterLoginActions];
+  const actions = afterWorkloads([...aliasReview.actions, ...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...built.forgetDomains, ...laterLoginActions], secrets.retirements);
   const warnings = [
     `AWS region ${context.connection.region}.`,
     ...residencyWarnings(spec, environmentName, context.environment),
@@ -994,6 +1008,8 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
   if (!teardown && !reviewedDatabaseAliasesMatch(context.environment, params.spec.environments[environmentName]!, reviewed.databaseAliasImports, document.actions)) {
     return { kind: 'blocked', reason: 'Run hv_plan again to review the current target database aliases.' };
   }
+  const changedKey = await preflightKeyRetirements(document.actions, context.environment, params.spec, () => awsKeyRetirement(ctx, context, params.spec));
+  if (changedKey) return { kind: 'blocked', reason: changedKey };
   // A saved older plan may have approved only the original image. Re-plan before adding another build output.
   const buildAction = document.actions.find(action => action.metadata?.operation === AWS_IMAGE_BUILD_OPERATION);
   if (buildAction) {
@@ -1036,6 +1052,9 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
         return applyDatabaseAliasImports(ctx, context.environment.id, environmentSpec, action.metadata?.keys);
       }
       try {
+        if (metadata.operation === 'retireRuntimeKey') {
+          return await retireRuntimeKey(ctx, context.environment, params.spec, action, awsKeyRetirement(ctx, context, params.spec));
+        }
         if (metadata.operation === 'awsDomainForget') {
           const current = ctx.repos.environments.findById(context.environment.id)!;
           const review = reviewed.domainReviews?.find(review => review.intent.domain === action.resource.name);

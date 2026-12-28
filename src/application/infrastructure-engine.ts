@@ -94,7 +94,7 @@ const execFileAsync = promisify(execFile);
 import { applyDatabaseAliasImports, retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 export { retainDatabaseAliasImports } from './engine-database-alias-imports.js';
 import type { CommandContext } from './context.js';
-import { buildTokenKey, engineOutsideKeys, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore, type SecretStoreBlocked } from './engine-secrets.js';
+import { buildTokenKey, engineOutsideKeys, federatedReplacement, isBuildTokenKey, optionalOutsideKeys, type EngineSecretStore, type SecretStoreBlocked } from './engine-secrets.js';
 import { resourceName } from '../domain/services/resource-names.js';
 import { ConvergeExecutor, planRunDocumentSchema, type ActionResult, type PlanRunDocument } from '../domain/plan/converge.executor.js';
 import { RunRepository } from '../adapters/db/repositories/run.repository.js';
@@ -1501,12 +1501,20 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   // A teardown keeps nothing, imported values included.
   const pendingImportedSecrets = options.teardown ? [] : importBinding.pendingImportedSecrets ?? [];
   const importedSecrets = options.teardown ? [] : engineOutsideKeys(spec, environmentName, importBinding.importedSecrets);
+  const replacements = new Map<string, string>();
+  const replacementVersions = new Map<string, string>();
   if (!options.teardown) {
+    for (const key of Object.keys(spec.secrets ?? {})) {
+      if (!federatedReplacement(spec, environmentName, key)) continue;
+      const id = engineSecretId(environmentName, key);
+      if (engineBinding.secrets?.includes(id) && !pendingImportedSecrets.includes(key)) replacements.set(id, key);
+    }
     const federatedConflict = await checkFederatedSecretConflicts({
       spec,
       environmentName,
       storeName: 'Google Secret Manager',
-      importedSecrets: [...importedSecrets, ...pendingImportedSecrets],
+      retiring: new Set(replacements.values()),
+      importedSecrets: [...(importBinding.importedSecrets ?? []), ...pendingImportedSecrets],
       observe: async (key) => {
         const observed = await observeSecret(token, context.gcpProjectId, engineSecretId(environmentName, key));
         if (observed.state === 'unknown') return { unknown: observed.reason };
@@ -1561,6 +1569,9 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
   const untrackedRetired = existingIds.filter((id) => !desiredIds.has(id) && !retainedAliasIds.has(id) && !engineBinding.secrets?.includes(id));
   const retiredSecrets = (engineBinding.secrets ?? []).filter((id) => !desiredIds.has(id) && !retainedAliasIds.has(id));
+  for (const id of replacements.keys()) {
+    if (!retiredSecrets.includes(id)) return { blocked: [`Another setting still uses Google secret ${id}. Review its name before switching to workload identity.`] };
+  }
   const containers: NonNullable<GcpCloudRunEngineInput['secrets']> = [];
   const adoptSecrets: string[] = [];
   for (const secretId of [...new Set([...desiredIds, ...retainedAliasIds, ...untrackedRetired, ...retiredSecrets])].sort()) {
@@ -1572,6 +1583,10 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
       const ownership = observed.value.containerLabels ?? observed.value.labels;
       if (ownership['managed-by'] !== 'hypervibe' || ownership['hv-environment'] !== labels['hv-environment']) {
         return { blocked: [`Secret Manager already has ${secretId}, but its ownership does not match this environment.`] };
+      }
+      if (replacements.has(secretId)) {
+        if (!observed.value.latestVersion) return { blocked: [`Google did not confirm the version of ${secretId} to retire.`] };
+        replacementVersions.set(secretId, observed.value.latestVersion);
       }
       if (desiredIds.has(secretId) || retainedAliasIds.has(secretId) || untrackedRetired.includes(secretId)) {
         adoptSecrets.push(secretId);
@@ -1909,6 +1924,21 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     if (grant.before && !sameGrantOrigin(engineBinding, checked)) return { blocked: [originalSecretRequired(grant.secretId)] };
     runtimeGrants['secret-runtime-access:' + runtimeGrantKey(grant.secretId, grant.accountId)] = checked;
   }
+  const replacementIdentities = new Map<string, ReviewedRuntimeSecretGrant>();
+  for (const id of replacementVersions.keys()) {
+    if (!planned.actions.some(action => action.id === 'secret-container:' + id && action.type === 'destroy' && action.requiresConfirm)) {
+      return { blocked: [`The saved Google plan could not verify removal of the original secret ${id}.`] };
+    }
+    // A previous attempt can remove a grant before the secret itself is deleted.
+    const original = Object.values(runtimeGrants).find(grant => grant.secretId === id && grant.before && !grant.after)
+      ?? await reviewGrant({ secretId: id });
+    if ('blocked' in original) return { blocked: [original.blocked] };
+    if (Object.entries(engineBinding.runtimeSecretGrantOrigins ?? {}).some(([key, origin]) =>
+      key.split(':')[0] === id && (origin.name !== original.name || origin.createTime !== original.createTime))) {
+      return { blocked: [originalSecretRequired(id)] };
+    }
+    replacementIdentities.set(id, original);
+  }
 
   // Releases push to the repository in this environment's region; project setup made only one.
   const repository = await observeImageRepository(token, context.gcpProjectId, context.region, fetch, !options.teardown && !engineBinding.kind);
@@ -1928,6 +1958,13 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
 
   const domainBefore = [...new Map([...domainPlans.values()].flatMap(plan => plan.before).map(action => [action.id, action])).values()];
   const serviceActions = planned.actions.map(action => {
+    const id = action.resource.name;
+    const original = replacementIdentities.get(id);
+    if (action.id === 'secret-container:' + id && original) {
+      return { ...action, reason: `Switch to workload identity and permanently delete ${id} and all its versions from Google Secret Manager. This does not revoke the key at its issuer.`,
+        metadata: { ...action.metadata, replacedKey: replacements.get(id), replacedVersion: replacementVersions.get(id),
+          replacedName: original.name, replacedCreateTime: original.createTime } };
+    }
     const grant = runtimeGrants[action.id];
     if (grant) {
       const changes = [grant.before && `remove Secret Accessor from ${grant.before}`, grant.after && `grant Secret Accessor to ${grant.after}`].filter(Boolean);
@@ -2665,6 +2702,17 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
       }
       for (const member of members.filter((entry) => entry.id.startsWith('secret-container:'))) {
         const observed = await observeSecret(token, context.gcpProjectId, member.resource.name);
+        const key = member.metadata?.replacedKey;
+        if (typeof key === 'string') {
+          const original = await reviewGrant({ secretId: member.resource.name });
+          if ('blocked' in original) return stop(original.blocked);
+          if (member.type !== 'destroy' || !member.requiresConfirm || !binding.secrets?.includes(member.resource.name)
+            || !federatedReplacement(params.spec, environmentName, key) || member.resource.name !== engineSecretId(environmentName, key)
+            || original.name !== member.metadata?.replacedName || original.createTime !== member.metadata?.replacedCreateTime
+            || observed.state !== 'present' || observed.value.latestVersion !== member.metadata?.replacedVersion) {
+            return stop('The Google key changed after review. Run hv_plan again before switching to workload identity.');
+          }
+        }
         const changed = observed.state === 'unknown'
           || (observed.state === 'present' && (member.type === 'create' || observed.value.labels['managed-by'] !== 'hypervibe' || observed.value.labels['hv-environment'] !== labelValue(context.environment.id)))
           || (observed.state === 'absent' && member.type !== 'create' && member.type !== 'destroy');
@@ -2903,6 +2951,9 @@ async function recordServiceBindings(
     if (!allSucceeded) continue;
     if (member.id.startsWith('secret-runtime-access:')) {
       const grant = runtimeGrants![member.id]!;
+      // The container owns this identity until deletion succeeds, even if access was already removed.
+      if (member.type === 'destroy' && members.some(entry =>
+        entry.id === 'secret-container:' + grant.secretId && entry.type === 'destroy' && entry.metadata?.replacedKey)) continue;
       const origins = { ...engine.runtimeSecretGrantOrigins };
       const key = runtimeGrantKey(grant.secretId, grant.accountId);
       if (member.type === 'destroy') delete origins[key];
@@ -2914,6 +2965,11 @@ async function recordServiceBindings(
       const remaining = (engine.secrets ?? []).filter((id) => id !== member.resource.name);
       const secretMetadata = { ...engine.secretMetadata };
       if (member.type === 'destroy') delete secretMetadata[member.resource.name];
+      if (member.type === 'destroy' && typeof member.metadata?.replacedKey === 'string') {
+        if (engine.importedSecrets) engine.importedSecrets = engine.importedSecrets.filter(key => key !== member.metadata?.replacedKey);
+        engine.runtimeSecretGrantOrigins = Object.fromEntries(Object.entries(engine.runtimeSecretGrantOrigins ?? {})
+          .filter(([key]) => key.split(':')[0] !== member.resource.name));
+      }
       engine = { ...engine, secretMetadata, secrets: member.type === 'destroy' ? remaining : [...remaining, member.resource.name].sort() };
       continue;
     }
