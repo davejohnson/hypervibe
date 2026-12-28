@@ -4,6 +4,7 @@ import { stateResources, stateString, workloadBinding, workloadOwnerTag, type En
 import { redactEngineOutput } from '../../engine/opentofu/runner.js';
 import type { AzureEngineCredentials } from './azure-engine.adapter.js';
 import { ARM, AZURE_SCOPES, AzureTokens, azureRest, sameAzureLocation } from './azure-ops.client.js';
+import { azureWorkloadCreatedAt } from './azure-release.client.js';
 const APPS_API = 'api-version=2025-01-01';
 
 import { azureKey } from './tofu/azure-engine.config.js';
@@ -105,6 +106,10 @@ export class AzureWorkloadDiagnostics {
     try {
       const b = this.binding(environment, serviceName); const resource = await this.workload(b);
       if (!resource) return { presence: 'absent', status: 'failed', reason: 'Azure reports that the bound workload is missing.' };
+      if ((b.resourceCreatedAt && azureWorkloadCreatedAt(resource) !== b.resourceCreatedAt)
+        || (b.ownerEnvironmentId && workloadOwnerTag(resource.tags) !== b.ownerEnvironmentId)) {
+        return { presence: 'unknown', status: 'unknown', reason: 'Azure did not confirm the original workload creation time and owner.' };
+      }
       const properties = record(resource.properties);
       if (properties.provisioningState === 'Failed' || properties.provisioningState === 'Canceled') return { presence: 'present', status: 'failed' };
       if (b.resourceType === 'container-job') {

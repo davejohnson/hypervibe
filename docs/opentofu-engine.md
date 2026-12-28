@@ -536,6 +536,14 @@ type. Google uses separate service, job and worker pool names. During an
 interrupted conversion the infrastructure engine keeps the earlier service
 for recovery. A read cannot choose between two active identities.
 
+Deployment health checks a saved Google resource UID or AWS and Azure
+creation time when one exists. A mismatch or an unreadable saved identity
+leaves health unknown and omits activity counts. Existing records without
+a creation time retain their previous checks. A successful infrastructure
+apply records the creation time for ordinary ECS services as well as Express
+gateways. Cloud Run needs a ready condition for the current service. Its URL
+alone cannot establish readiness.
+
 For Cloud Run, `hv_inspect` checks the [worker pool list](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.workerPools/list)
 against the saved identities. A failed list or a replacement makes coverage
 unknown. `hv_secrets` checks the [exact pool](https://docs.cloud.google.com/run/docs/reference/rest/v2/projects.locations.workerPools/get)
