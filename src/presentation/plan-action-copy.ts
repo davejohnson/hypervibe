@@ -1,4 +1,4 @@
-import type { PlanReport, PlanReportAction } from '../domain/plan/plan-report.js';
+import { browserPermissionKey, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import { gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
 import { normalizedEngineSecretId } from '../domain/services/engine-secret-id.js';
 import { actionTitle, humanize, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
@@ -112,6 +112,13 @@ export function googleAccessCopy(action: PlanReportAction, report?: PlanContext)
   const access = action.setupAccess;
   const target = report?.cloudTarget;
   if (!access || !report || target?.provider !== 'gcp' || action.provider !== 'gcp' || action.type !== 'create' || !action.verified) return;
+  if (access.kind === 'browser') {
+    if (!browserPermissionKey(action)) return;
+    const multiple = report.actions?.some(other => other !== action && other.type !== 'noop');
+    const subject = multiple ? access.account + ' can open “' + access.target + '” in ' + access.region : 'This account can open the site';
+    return { actor: access.account, operation: 'Open ' + access.target, title: 'Grant browser access',
+      effect: subject + ' with Google. The app’s own sign-in still applies.' };
+  }
   const suffix = '@' + target.projectId + '.iam.gserviceaccount.com';
   if (!access.account.endsWith(suffix) || (access.kind === 'service' && !access.target.endsWith(suffix))) return;
   const label = (email: string) => {
@@ -202,6 +209,10 @@ export function monitoringFacts(lines: string[], detailed: boolean) {
 
 function actionLabel(action: PlanReportAction): string {
   const { id, kind, name, type } = action;
+  if (browserPermissionKey(action)) return ({
+    create: 'Grant browser access', destroy: 'Remove browser access', update: 'Change browser access',
+    replace: 'Replace browser access', noop: 'Keep browser access',
+  })[type];
   if (isMonitoringSetup(action)) return 'Update Google Cloud monitoring';
   if (type === 'update' && kind === 'database' && action.verified) {
     if (id.startsWith('database-credential-aliases:')) return 'Database connection settings';
@@ -307,6 +318,10 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
     : rename ? `Rename ${rename[1]} to ${rename[2]}` : bucketGrant ?? read?.title ?? specific?.title ?? cloud?.title ?? actionLabel(action);
   const facts: string[] = [];
+  if (!grant && browserPermissionKey(action)) {
+    facts.push(action.name + '.');
+    if (action.type === 'destroy') facts.push('Other permissions may still allow sign-in.');
+  }
   const components = cloud?.effects ?? [];
   // An abandoned cloud login leaves management. A generic engine access diff describes
   // its state in the plan and cannot establish that the database revoked access.
@@ -314,6 +329,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     ? (action.fieldChanges ?? []).filter(change => change !== 'Change access from existing access rule to resource absent.')
     : action.fieldChanges ?? [];
   const changes = describedChanges.filter(change => !(grant && change === addedAccessChange)
+    && !(action.type === 'destroy' && browserPermissionKey(action) && change === 'Change access from existing access rule to resource absent.')
     && !(change === 'Change access from resource absent to permission to invoke this service.'
       && describedChanges.includes('Change access from resource absent to Google sign-in service.'))
     && !(read && change === 'Change access from resource absent to permission to read this secret.'))

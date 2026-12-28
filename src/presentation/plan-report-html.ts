@@ -1,7 +1,7 @@
 import { CI_ROLLBACK_NOTE } from '../domain/plan/plan-notes.js';
 import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
-import { planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { browserPermissionKey, planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
 import { actionTitle, buildReportMap, humanize, isNamedResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
 import { planReportBrowser } from './plan-report-browser.js';
@@ -29,7 +29,7 @@ const tallies: Record<ReviewActionType, string> = {
 function reviewType(action: PlanReportAction): ReviewActionType {
   if (isQueueDisconnect(action)) return 'disconnect';
   if (action.setupAccess && action.setupAccess.kind !== 'account' && action.type === 'create') return 'grant';
-  if (isSecretReadPermission(action)) {
+  if (isSecretReadPermission(action) || browserPermissionKey(action)) {
     if (action.type === 'create') return 'grant';
     if (action.type === 'destroy') return 'revoke';
   }
@@ -178,6 +178,7 @@ function accessOverview(report: PlanReport, pending: PlanReportAction[]) {
       || (action.reason && action.reason !== 'OpenTofu will create ' + action.addresses[0] + '.')
       || action.fieldChanges?.some(change => change !== addedAccessChange)) return;
     const grant = action.setupAccess;
+    if (grant?.kind === 'browser') return;
     if (!grant || grant.kind === 'account') continue;
     if (grant.kind === 'service' && grant.target !== account.account) return;
     if (grant.role === 'roles/cloudsql.client' && grant.account !== account.account) return;
@@ -415,7 +416,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   ].join('') : access ? [
     fact(access.kind === 'account' ? 'New account' : 'Granted to', escape(access.account)),
     access.kind !== 'account' && fact('Google role', escape(access.role)),
-    fact('Applies to', escape(access.kind === 'service' ? access.target : report.target ?? '')),
+    fact('Applies to', escape(access.kind === 'service' || access.kind === 'browser' ? access.target : report.target ?? '')),
     access.kind === 'project' && access.condition && fact('Limit', 'Project permissions only'),
   ].filter(Boolean).join('') : name;
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}" data-requires-confirmation="${action.requiresConfirm}">${anchor}
@@ -429,7 +430,7 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     ${fact('Checked', (access || copy.read) && action.verified ? 'Verified at plan time' : action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}</dl>
     ${access || copy.read || operation ? `<details class="technical"><summary>Technical details</summary><dl>${copy.read
       ? fact('Google account', escape(copy.read.account)) + fact('Secret', escape(copy.read.resource)) + fact('Google role', 'Secret Accessor')
-      : access ? fact('Resource name', escape(action.name)) : ''}
+      : access && access.kind !== 'browser' ? fact('Resource name', escape(action.name)) : ''}
       ${access?.kind === 'project' && access.condition ? fact('Condition', escape(access.condition)) : ''}
       ${operation ? fact('Cloud changes', operation) : ''}</dl></details>` : ''}</div></details></li>`;
 }
@@ -535,13 +536,19 @@ export function renderPlanTarget(report: PlanReport): string {
   const hostname = reportSiteHostname(report.siteHostname);
   const host = targetProvider(report);
   const renameId = report.setupPurpose === 'google-project-rename' && report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
+  const pending = proposedActions(report);
+  const [only] = pending;
+  const browser = pending.length === 1 && only?.setupAccess?.kind === 'browser' && googleAccessCopy(only, report) && only.setupAccess;
   const marks = planCloudDefinitions([host ?? '', ...report.actions.map(action => action.provider)]);
   return `${marks}<dl class="context plan-target" aria-label="Plan target">${[
     fact('Project', escape(report.project)),
     fact('Environment', report.environment ? escape(report.environment) : undefined),
     fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
     fact('Cloud', host ? cloudLabel(host, true) : undefined),
-    fact('Google project ID', renameId ? escape(renameId) : undefined),
+    fact('Google project ID', renameId ? escape(renameId) : browser && report.target ? escape(report.target) : undefined),
+    fact('Google account', browser ? escape(browser.account) : undefined),
+    fact('Service', browser ? escape(browser.target) : undefined),
+    fact('Region', browser ? escape(browser.region) : undefined),
   ].join('')}</dl>`;
 }
 
@@ -563,7 +570,11 @@ export function renderPlanFacts(report: PlanReport, localReview = false): string
 }
 
 export function renderPlanReportHtml(report: PlanReport, options: { localReview?: boolean } = {}): string {
-  const title = 'Infrastructure plan';
+  const pending = proposedActions(report);
+  const [only] = pending;
+  const single = pending.length === 1 && only && browserPermissionKey(only)
+    ? describePlanAction(only, lightToneFor(report), report) : undefined;
+  const title = escape(single?.title ?? 'Infrastructure plan');
   return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${planReportPolicy}">
 <meta name="viewport" content="width=device-width,initial-scale=1">${planIdMeta(report.planId)}<title>${escape(report.project)} · ${title} · Hypervibe</title>
@@ -572,5 +583,5 @@ export function renderPlanReportHtml(report: PlanReport, options: { localReview?
 ${options.localReview ? '' : `<header class="mast"><div class="mast-inner"><div class="brand">
 ${wordmark} <span class="brand-topic">${title}</span></div><button id="print" class="button" data-interactive hidden>Print report</button></div></header>`}
 <main><h1>${title}</h1>${renderPlanTarget(report)}
-${renderPlanOverview(report)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${Object.values(renderPlanNotices(report)).join('')}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
+${renderPlanOverview(report, single)}${renderPlanFacts(report, options.localReview)}${repositoryPullRequestReview(report)}${Object.values(renderPlanNotices(report)).join('')}${renderPlanActions(report)}</main><script>${planReportBrowser}</script></body></html>\n`;
 }

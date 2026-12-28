@@ -1,4 +1,4 @@
-import type { PlanReportAction } from '../domain/plan/plan-report.js';
+import { browserPermissionKey, type PlanReportAction } from '../domain/plan/plan-report.js';
 import { secretGrantReason } from './plan-plain-words.js';
 
 export const lanes = ['Project setup', 'Identity and access', 'Public entry', 'App services', 'Data and storage', 'Outside services'] as const;
@@ -73,6 +73,7 @@ export function providerName(value: string): string {
 }
 
 export function actionTitle(action: PlanReportAction): string {
+  if (browserPermissionKey(action)) return 'Browser access';
   const reader = secretReader(action);
   if (reader) return reader === 'the app' ? `App read access to ${action.name}` : `${reader} read access to ${action.name}`;
   if (isAppIdentity(action)) return 'App runtime identity';
@@ -96,6 +97,7 @@ function describe(action: PlanReportAction): GroupDescription {
   const store = (title: string, icon: MapGroup['icon']): GroupDescription => ({ lane: 'Data and storage', title, icon });
   const app = (title: string): GroupDescription => ({ lane: 'App services', title, icon: 'service' });
   if (databaseLoginScope(action) || isDatabaseHostAccess(action)) return access('Database access', 'key');
+  if (browserPermissionKey(action)) return access('Browser access', 'key');
   if (isSecretReadPermission(action)) return access('Secret permissions', 'key');
   if (isAppIdentity(action)) return access('App identity and permissions', 'identity');
   if (/\bgoogle_project_service[.:]/.test(resources)) return setup('Cloud APIs', 'api');

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { makePlanReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
+import { browserPermissionKey, makePlanReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
+import { iapAccessKey } from '../providers/gcp/google-private-browser.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import { engineStatePaths } from '../engine/opentofu/workspace.js';
 import { getDataDir, hardenPrivateFile, PRIVATE_FILE_MODE } from './paths.js';
@@ -33,7 +34,8 @@ export function setupAccess(report: PlanReport, configuration: unknown): Map<str
   const details = new Map<string, SetupAccess>();
   const project = report.cloudTarget?.provider === 'gcp' && report.cloudTarget.projectId;
   if (!project || report.target !== project || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) return details;
-  const file = record(record(record(configuration).files)['project-setup.tf.json']);
+  const files = record(record(configuration).files);
+  const file = record(files['project-setup.tf.json']);
   const resources = record(file.resource);
   const mappings = record(record(configuration).resources);
   const suffix = '@' + project + '.iam.gserviceaccount.com';
@@ -48,10 +50,26 @@ export function setupAccess(report: PlanReport, configuration: unknown): Map<str
     const [address] = action.addresses;
     if (!action.verified || action.provider !== 'gcp' || action.kind !== 'project' || action.type !== 'create'
       || action.addresses.length !== 1 || !address) continue;
-    const match = /^(google_service_account|google_project_iam_member|google_service_account_iam_member)\.([a-z0-9_]+)$/.exec(address);
     const mapping = record(mappings[address]);
-    if (!match || mapping.actionId !== action.id || mapping.name !== action.name || mapping.kind !== action.kind
-      || action.id !== 'project-setup:' + address.replace('.', ':')) continue;
+    if (mapping.actionId !== action.id || mapping.name !== action.name || mapping.kind !== action.kind) continue;
+    const browser = browserPermissionKey(action);
+    if (browser) {
+      const google = record(record(files['provider.tf.json']).provider).google;
+      if (!Array.isArray(google) || google.length !== 1 || record(google[0]).project !== project) continue;
+      const grant = record(record(resources.google_iap_web_cloud_run_service_iam_member)[browser]);
+      const { member, role, location, cloud_run_service_name: service } = grant;
+      const email = typeof member === 'string' && /^user:([a-zA-Z0-9._+-]+@[a-zA-Z0-9.-]+)$/.exec(member)?.[1];
+      if (email && grant.project === project && role === 'roles/iap.httpsResourceAccessor' && grant.condition === undefined
+        && typeof service === 'string' && /^[a-z][a-z0-9-]{0,61}[a-z0-9]$/.test(service)
+        && typeof location === 'string' && /^[a-z]+-[a-z0-9]+[0-9]$/.test(location) && iapAccessKey(location, service) === browser
+        && action.name === 'Browser access for ' + email + ' to ' + service + ' through Google sign-in'
+        && action.reason === 'OpenTofu will create ' + address + '.') {
+        details.set(action.id, { kind: 'browser', account: email, role, target: service, region: location });
+      }
+      continue;
+    }
+    const match = /^(google_service_account|google_project_iam_member|google_service_account_iam_member)\.([a-z0-9_]+)$/.exec(address);
+    if (!match || action.id !== 'project-setup:' + address.replace('.', ':')) continue;
     const [, type, key] = match;
     const resource = record(record(resources[type])[key]);
     if (type === 'google_service_account') {
