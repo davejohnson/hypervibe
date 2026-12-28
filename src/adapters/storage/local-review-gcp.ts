@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { makePlanReport, type PlanReport } from '../../domain/plan/plan-report.js';
+import { extractPlanReviewFacts } from '../../domain/plan/plan-review-facts.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { matchingReviewEngineFiles } from './local-review-engine.js';
 import { configurationDigest } from '../engine/opentofu/workspace.js';
@@ -139,6 +140,7 @@ function setupReviews(directory: string, scope: Scope, history: ReviewHistory, w
       if (saved && saved.planned.segment?.configurationDigest === configurationDigest(saved.configuration)) {
         item.setupAccess = setupAccess(report, saved.configuration);
       }
+      if (saved) item.reviewFacts = extractPlanReviewFacts(saved.planned.actions);
       item.ownerId = scope.projectId;
       item.originalDigest = nativeDigest ?? record?.digest ?? approvedArchiveDigest;
       item.archivedSetup = !saved && !record;

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { browserPermissionKey, makePlanReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
+import { extractPlanReviewFacts, hydratePlanReport } from '../../domain/plan/plan-review-facts.js';
 import { iapAccessKey } from '../providers/gcp/google-private-browser.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
 import { engineStatePaths } from '../engine/opentofu/workspace.js';
@@ -181,8 +182,13 @@ export function saveSetupReport(scope: SetupScope, source: ReportSource, redact:
   const file = path.join(directory, `${source.planId}.report.json`);
   hardenPrivateFile(file);
   const access = setupAccess(report, source.configuration);
-  const rendered = writePlanReport(directory, { ...report, actions: report.actions.map(action =>
-    ({ ...action, setupAccess: redactExactValues(access.get(action.id), redact) })) });
+  const facts = extractPlanReviewFacts(source.planned.actions);
+  const redactedAccess = new Map([...access].map(([id, entry]) => [id, redactExactValues(entry, redact)]));
+  const redactedFacts = new Map([...facts].map(([id, entry]) => [id, redactExactValues(entry, redact)]));
+  const rendered = writePlanReport(directory, hydratePlanReport(report, {
+    setupAccess: redactedAccess,
+    reviewFacts: redactedFacts,
+  }));
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify({ projectId: scope.projectId, checksum: setupReportChecksum(scope.projectId, report), report }),

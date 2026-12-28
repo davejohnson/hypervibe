@@ -97,12 +97,35 @@ describe('loopback review service', () => {
       expect(directive).toContain("'sha256-" + createHash('sha256').update(content!).digest('base64') + "'");
     }
   });
-  it('keeps existing full-report links interactive and read-only', async () => {
+  it('keeps existing full-report links interactive, hydrated and read-only', async () => {
+    const key = 'iap_' + 'a'.repeat(24);
+    const address = 'google_iap_web_cloud_run_service_iam_member.' + key;
+    const actionId = 'project-setup:' + address;
+    plan = {
+      ...plan,
+      report: {
+        ...plan.report!,
+        target: 'example-staging',
+        actions: [{
+          id: actionId, kind: 'project', name: 'Browser access for builder@example.org to web-a1b2c3 through Google sign-in',
+          provider: 'gcp', type: 'create', fields: [address + '.access'],
+          fieldChanges: ['Change access from resource absent to access rule added, details not reviewed.'],
+          dependsOn: [], billable: false, dataBearing: false, requiresConfirm: false, verified: true,
+          addresses: [address], reason: 'OpenTofu will create ' + address + '.',
+        }, ...plan.report!.actions],
+      },
+      setupAccess: new Map([[actionId, {
+        kind: 'browser', account: 'builder@example.org', role: 'roles/iap.httpsResourceAccessor', target: 'web-a1b2c3', region: 'us-west1',
+      }]]),
+    };
     const report = await fetch(running.origin + path + '/report');
     expect(report.headers.get('content-security-policy')).toContain('sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox;');
     const html = await report.text();
     expect(html).toContain('class="map-node"');
     expect(html).toContain('id="search"');
+    expect(html).toContain('builder@example.org');
+    expect(html).toContain('roles/iap.httpsResourceAccessor');
+    expect(html).not.toContain('permission details are incomplete');
     expect(html).toMatch(/href="https:\/\/console\.cloud\.google\.com[^"]*" target="_blank" rel="noopener noreferrer"/i);
   });
   it('requires the private link and allows only top-level cross-site navigation', async () => {

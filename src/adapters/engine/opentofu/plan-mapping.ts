@@ -1,12 +1,14 @@
 import { reviewedAccess } from './access-review.js';
 import {
   ENGINE_ACTION_TYPE,
+  engineSegmentOf,
   type EngineActionSegment,
   type EngineAddressOutcome,
   type EngineChangeAction,
   type EngineConfiguration,
   type EngineResourceChange,
 } from '../../../domain/ports/infrastructure-engine.port.js';
+import { parseLegacyEngineOperations, structuredEngineOperations } from '../../../domain/plan/engine-operations.js';
 import type { PlanAction, PlanFieldDiff } from '../../../domain/plan/plan.types.js';
 
 interface RawResourceChange {
@@ -213,11 +215,12 @@ export function translateEnginePlan(params: {
       // Name the changed leaf (never its value), so "template" does not hide which setting inside it moves.
       .flatMap((change) => [...new Set(change.changedAttributePaths.map((path) => path.join('.') || '*'))].sort()
         .map((field) => ({ field: `${change.type}.${field}` })));
-    const mutating = changes.filter((change) => change.action !== 'noop').map((change) => change.address);
-    const operations = changes.some(change => change.action === 'delete')
-      && changes.some(change => ['create', 'update', 'import', 'replace'].includes(change.action))
-      ? Object.fromEntries(changes.filter(change => change.action !== 'noop').map(change => [change.address, change.action]))
-      : undefined;
+    const mutatingChanges = changes.filter((change) => change.action !== 'noop');
+    const mutating = mutatingChanges.map((change) => change.address);
+    const operations = Object.fromEntries(mutatingChanges.map((change) => [change.address, change.action]));
+    const updatedOnImport = mutatingChanges
+      .filter((change) => change.action === 'import' && change.updateOnImport)
+      .map((change) => change.address);
     const access = changes.flatMap(change => (change.access ?? []).map(fact => ({ ...fact, field: change.address + '.' + fact.field })));
     const accessChanges = access.filter(fact => fact.from !== fact.to);
     const confirmAccess = changes.some(change => change.accessNeedsApproval
@@ -230,7 +233,7 @@ export function translateEnginePlan(params: {
       verified: true,
       reason: type === 'noop'
         ? 'OpenTofu reports no changes.'
-        : `OpenTofu will ${changes.filter((c) => c.action !== 'noop').map((c) => c.action === 'import'
+        : `OpenTofu will ${mutatingChanges.map((c) => c.action === 'import'
           ? `adopt the explicitly selected existing ${c.address}${c.updateOnImport ? ' and update its settings' : ''}` : `${c.action} ${c.address}`).join(', ')}.${removal}`,
       ...(diff.length ? { diff } : {}),
       ...(changes.some(change => (change.action === 'delete' || change.action === 'replace')
@@ -239,7 +242,17 @@ export function translateEnginePlan(params: {
       // Replacing, deleting or adopting anything is never implied by approving the plan as a whole.
       ...(destructive || adopting || majorUpgrade || costChange || confirmAccess || (type !== 'noop' && mapping.requiresConfirm) ? { requiresConfirm: true } : {}),
       ...(type === 'noop' ? (access.length ? { metadata: { access } } : {}) : {
-        metadata: { ...(access.length ? { access } : {}), engineSegment: { ...params.segment, addresses: mutating, ...(operations ? { operations } : {}) } satisfies EngineActionSegment, ...(adopting ? { engineAdopt: true } : {}), ...(majorUpgrade ? { engineMajorUpgrade: true } : {}) },
+        metadata: {
+          ...(access.length ? { access } : {}),
+          engineSegment: {
+            ...params.segment,
+            addresses: mutating,
+            operations,
+            ...(updatedOnImport.length ? { updatedOnImport } : {}),
+          } satisfies EngineActionSegment,
+          ...(adopting ? { engineAdopt: true } : {}),
+          ...(majorUpgrade ? { engineMajorUpgrade: true } : {}),
+        },
       }),
     });
   }
@@ -269,7 +282,14 @@ export function interpretApplyEvents(stdout: string, addresses: string[]): Recor
   return outcomes;
 }
 
-/** Whether a planned action creates this resource, read from the reason written above. A replacement does not count. */
-export function actionCreates(action: { reason?: string } | undefined, address: string): boolean {
-  return (action?.reason ?? '').split(/will |, /).some((part) => part.replace(/\.$/, '').replace(/\. .*$/, '') === `create ${address}`);
+/** Whether a planned action creates this resource. Prefers structured segment operations; falls back to legacy reasons. */
+export function actionCreates(action: Pick<PlanAction, 'reason' | 'metadata'> | undefined, address: string): boolean {
+  if (!action) return false;
+  const segment = engineSegmentOf(action);
+  if (segment?.operations !== undefined) {
+    const ops = structuredEngineOperations(segment);
+    return Boolean(ops?.some((entry) => entry.address === address && entry.operation === 'create'));
+  }
+  const legacy = parseLegacyEngineOperations(action.reason, undefined, { allowTrailingSentences: true });
+  return Boolean(legacy?.some((entry) => entry.address === address && entry.operation === 'create'));
 }

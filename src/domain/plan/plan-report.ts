@@ -1,7 +1,11 @@
-import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 import { requiresActionConfirmation, type PlanActionType } from './plan.types.js';
-import { githubFileReviewComments } from '../services/github-file-review.js';
-import { reportField } from './plan-report-fields.js';
+import {
+  collectActionDiff,
+  displayReportString,
+  isGitHubPublicationAction,
+  isValidReportRepositoryPath,
+  type ActionReviewFacts,
+} from './plan-review-facts.js';
 import { parse as parseDomain } from 'tldts';
 import { dnsHostnameSchema } from '../spec/dns.schema.js';
 
@@ -29,6 +33,8 @@ export interface PlanReportAction {
   reason?: string;
   addresses: string[];
   setupAccess?: SetupAccess;
+  /** Display-only structured review facts. Never persisted or part of the saved approval. */
+  reviewFacts?: ActionReviewFacts;
   repositoryFiles?: Array<{ path: string; comments: string[] }>;
 }
 
@@ -92,11 +98,7 @@ function record(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined;
 }
 
-function display(value: string): string {
-  return redactSensitiveString(value)
-    .replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
-    .replace(/(https?:\/\/[^\s?#]+)\?[^\s]*/gi, '$1?[redacted]');
-}
+const display = displayReportString;
 
 // Keep only identifiers used for display and navigation. Native connection objects may carry credentials.
 export function displayCloudTarget(target: ReportCloudTarget): ReportCloudTarget {
@@ -113,10 +115,7 @@ function strings(value: unknown, format = display): string[] {
   return Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === 'string').map(format) : [];
 }
 
-export function isReportRepositoryPath(value: string): boolean {
-  return value.length <= 512 && !/[^A-Za-z0-9._/-]/.test(value)
-    && value.split('/').every(part => part && part !== '.' && part !== '..');
-}
+export const isReportRepositoryPath = isValidReportRepositoryPath;
 
 // Older plan records embed unrestricted shell commands in these descriptions.
 // The review can explain their effect without copying command arguments to disk.
@@ -167,45 +166,16 @@ export function actionForReport(value: unknown, confirmIds?: ReadonlySet<string>
   const segment = record(metadata?.engineSegment);
   const githubSecretTarget = resource.kind === 'secret' && resource.provider === 'github'
     ? githubSecretLocation(action.type, metadata) : undefined;
-  // The public command omits execution metadata. Its canonical action ID still identifies a workflow PR.
-  const publication = action.type === 'update' && resource.kind === 'repo' && resource.provider === 'github'
-    && (metadata?.operation === 'githubInfrastructurePullRequest'
-      || (metadata?.operation === undefined && action.id === 'repo:github-infrastructure-pr'));
-  const repositoryFiles: NonNullable<PlanReportAction['repositoryFiles']> = [];
-  const fields: string[] = [];
-  const fieldChanges = new Set<string>();
-  const unexplained = new Set<string>();
-  const explained = new Set<string>();
-  for (const value of Array.isArray(action.diff) ? action.diff : []) {
-    const entry = record(value);
-    if (!entry || typeof entry.field !== 'string') {
-      unexplained.add('Other settings');
-      continue;
-    }
-    if (publication && entry.field.startsWith('file:')) {
-      const candidate = entry.field.slice(5);
-      const path = isReportRepositoryPath(candidate) ? display(candidate) : 'Unrecognized file path';
-      repositoryFiles.push({ path, comments: githubFileReviewComments(entry) });
-      fields.push('file:' + path);
-    } else {
-      const change = reportField(resource.kind, entry);
-      if (change) {
-        fields.push(display(entry.field));
-        fieldChanges.add(change.description);
-        if (change.alsoDescribes) explained.add(change.alsoDescribes);
-      } else unexplained.add(entry.field);
-    }
-  }
-  for (const field of explained) {
-    if (unexplained.delete(field)) fields.push(display(field));
-  }
-  if (unexplained.size) {
-    // Historical setup reviews replay the field list. Preserve the gap without saving a private map key.
-    fields.push('Other settings');
-    fieldChanges.add(fieldChanges.size || repositoryFiles.length
-      ? 'Other settings also change. This plan does not describe them individually.'
-      : 'This plan does not describe the changed settings individually.');
-  }
+  const publication = isGitHubPublicationAction(
+    action.type,
+    { kind: resource.kind, provider: resource.provider },
+    action.id,
+    metadata,
+  );
+  const collected = collectActionDiff({ diff: action.diff, resourceKind: resource.kind, publication });
+  const repositoryFiles = collected.repositoryFiles.map(({ path, comments }) => ({ path, comments: [...comments] }));
+  const fields = collected.fields;
+  const fieldChanges = collected.fieldChanges.map(change => change.description);
   const flags = { type: action.type as PlanActionType, billable: action.billable === true,
     dataBearing: action.dataBearing === true, requiresConfirm: action.requiresConfirm === true };
   const requiresConfirm = confirmIds === 'all' || (confirmIds?.has(action.id) ?? requiresActionConfirmation(flags));
@@ -214,7 +184,7 @@ export function actionForReport(value: unknown, confirmIds?: ReadonlySet<string>
     kind: display(resource.kind), name: display(resource.name), provider: display(resource.provider),
     fields, dependsOn: strings(action.dependsOn), addresses: strings(segment?.addresses),
     ...(repositoryFiles.length > 0 && { repositoryFiles }),
-    ...(fieldChanges.size > 0 && action.type !== 'noop' && { fieldChanges: [...fieldChanges] }),
+    ...(fieldChanges.length > 0 && action.type !== 'noop' && { fieldChanges }),
     ...(githubSecretTarget && { githubSecretTarget }),
     billable: flags.billable, dataBearing: flags.dataBearing, requiresConfirm, verified: action.verified === true,
     ...(typeof action.reason === 'string' ? { reason: reviewActionReason(action.id, action.reason) } : {}),

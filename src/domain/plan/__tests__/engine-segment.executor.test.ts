@@ -152,6 +152,43 @@ describe('engine plan documents', () => {
     });
     expect(translated.actions.some(action => action.type === 'noop' && !action.metadata?.engineSegment)).toBe(true);
     expect(planRunDocumentSchema.safeParse({ ...document, actions: translated.actions }).success).toBe(true);
+    const createdDnsAction = translated.actions.find(candidate => candidate.type === 'create')!;
+    const createdSegment = createdDnsAction.metadata!.engineSegment as Record<string, unknown>;
+    expect(planRunDocumentSchema.safeParse({
+      ...document,
+      actions: [{ ...createdDnsAction, metadata: { ...createdDnsAction.metadata, engineSegment: { ...createdSegment, operations: { 'cloudflare_dns_record.other': 'delete' } } } }],
+    }).success).toBe(false);
+    expect(planRunDocumentSchema.safeParse({
+      ...document,
+      actions: [{
+        ...createdDnsAction,
+        metadata: {
+          ...createdDnsAction.metadata,
+          engineSegment: {
+            ...createdSegment,
+            operations: Object.fromEntries((createdSegment.addresses as string[]).map(addr => [addr, 'delete'])),
+          },
+        },
+      }],
+    }).success).toBe(false);
+    expect(planRunDocumentSchema.safeParse({
+      ...document,
+      actions: [{
+        ...createdDnsAction,
+        type: 'update',
+        metadata: {
+          ...createdDnsAction.metadata,
+          engineSegment: {
+            ...createdSegment,
+            operations: Object.fromEntries((createdSegment.addresses as string[]).map(addr => [addr, 'import'])),
+          },
+        },
+      }],
+    }).success).toBe(false);
+    expect(planRunDocumentSchema.safeParse({
+      ...document,
+      actions: [{ ...createdDnsAction, metadata: { ...createdDnsAction.metadata, engineSegment: { ...createdSegment, updatedOnImport: createdSegment.addresses } } }],
+    }).success).toBe(false);
   });
 
   it('accept every action shape the OpenTofu stage persists', async () => {

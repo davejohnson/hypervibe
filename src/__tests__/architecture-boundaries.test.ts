@@ -70,6 +70,12 @@ const rules: Rule[] = [
       && (target.startsWith('src/adapters/providers/') || PER_CLOUD_APPLICATION.test(target)),
   },
   {
+    name: 'presentation-imports-provider',
+    why: 'src/presentation renders reviewed domain facts. It must not import provider adapters directly.',
+    violates: ({ file, target, external }) => !external && file.startsWith('src/presentation/')
+      && target.startsWith('src/adapters/providers/'),
+  },
+  {
     name: 'shared-database-internals',
     why: 'The app\'s shared database server is reached only through src/application/shared-database/index. Nothing outside that folder may import its other files or the tenant SQL module.',
     violates: ({ file, target, external }) => !external && !file.startsWith('src/application/shared-database/')

@@ -10,6 +10,7 @@ import { parseJsonColumn } from '../json.codec.js';
 import { runPlanColumnSchema, runReceiptsColumnSchema } from '../column.schemas.js';
 import type { Run, CreateRunInput, RunStatus, RunReceipt } from '../../../domain/entities/run.entity.js';
 import { engineSegmentOf, type AppliedEngineDeclaration, type EngineRetirementScope, type EngineStateIdentity } from '../../../domain/ports/infrastructure-engine.port.js';
+import { parseLegacyEngineOperations } from '../../../domain/plan/engine-operations.js';
 import type { PlanAction } from '../../../domain/plan/plan.types.js';
 
 export interface ReserveApplyInput {
@@ -49,16 +50,10 @@ function retainedAfterApply(action: PlanAction, address: string): boolean {
 
   // Older plans recorded the individual operations in their generated review sentence.
   // Require an exact clause for every segment address, in the same order, before using it.
-  const prefix = 'OpenTofu will ';
-  if (typeof action.reason !== 'string' || !action.reason.startsWith(prefix) || !action.reason.endsWith('.')) return false;
-  const clauses = action.reason.slice(prefix.length, -1).split(', ');
-  if (clauses.length !== segment.addresses.length) return false;
-  const operations = clauses.map((clause, index) => {
-    const match = /^(create|update|replace|delete|adopt the explicitly selected existing) (\S+)$/.exec(clause);
-    return match?.[2] === segment.addresses[index] ? match?.[1] : undefined;
-  });
-  return operations.every(Boolean) && (action.type !== 'destroy' || operations.includes('delete'))
-    && operations[segment.addresses.indexOf(address)] !== 'delete';
+  const parsed = parseLegacyEngineOperations(action.reason, segment.addresses);
+  if (!parsed) return false;
+  if (action.type === 'destroy' && !parsed.some(entry => entry.operation === 'delete')) return false;
+  return parsed.find(entry => entry.address === address)?.operation !== 'delete';
 }
 
 export const INTERRUPTED_APPLY = 'The process that started this apply stopped before it finished, so its outcome is unknown. Check the environment with hv_status, then plan again.';
