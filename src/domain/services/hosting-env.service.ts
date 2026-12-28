@@ -2,7 +2,7 @@ import { SpecStore } from '../spec/spec.store.js';
 import type { Environment } from '../entities/environment.entity.js';
 import { UNCONFIGURED_HOSTING_PROVIDER, type Project } from '../entities/project.entity.js';
 import type { Service } from '../entities/service.entity.js';
-import { parseHostingBindings, type IHostingAdapter } from '../ports/hosting.port.js';
+import { hostingWorkloadTarget, parseHostingBindings, type IHostingAdapter } from '../ports/hosting.port.js';
 import type { Receipt } from '../ports/provider.port.js';
 import { isProviderEnvironmentVariablesAdapter } from '../ports/provider-env-vars.port.js';
 import { providerRegistry } from '../registry/provider.registry.js';
@@ -28,11 +28,15 @@ export function providerDisplayName(provider: string): string {
 
 export function boundHostingServices(environment: Environment) {
   const services = parseHostingBindings(environment).services ?? {};
-  return new Map(Object.entries(services).filter(([, binding]) => binding.serviceId || binding.jobName));
+  return new Map(Object.entries(services).filter(([, binding]) => hostingWorkloadTarget(binding)));
 }
 
-export function serviceHasHostingBinding(environment: Environment, serviceName: string): boolean {
-  return boundHostingServices(environment).has(serviceName);
+export const workerIdentityConflict = 'The worker has multiple deployment identities. Review the current infrastructure plan.';
+
+export function hasServiceOrJobBinding(environment: Environment, serviceName: string): boolean {
+  // Direct changes and one-off tasks only support service and job targets.
+  const target = hostingWorkloadTarget(parseHostingBindings(environment).services?.[serviceName]);
+  return target !== undefined && target.kind !== 'workerPools';
 }
 
 export function isHostingEnvRemovalAction(action: {
@@ -63,7 +67,7 @@ export async function syncHostingEnvVars(params: {
   const provider = hostingProviderForEnvironment(params.project, params.environment);
   const displayName = providerDisplayName(provider);
 
-  if (!serviceHasHostingBinding(params.environment, params.service.name)) {
+  if (!hasServiceOrJobBinding(params.environment, params.service.name)) {
     return {
       success: false,
       message: `${params.service.name} is not deployed to ${displayName} in ${params.environment.name}`,
@@ -167,7 +171,7 @@ export async function removeHostingEnvVars(params: {
     };
   }
 
-  if (!serviceHasHostingBinding(params.environment, params.service.name)) {
+  if (!hasServiceOrJobBinding(params.environment, params.service.name)) {
     return {
       success: false,
       message: `${params.service.name} is not deployed to ${displayName} in ${params.environment.name}`,
@@ -222,11 +226,13 @@ export async function readHostingEnvVars(params: {
   const provider = hostingProviderForEnvironment(params.project, params.environment);
   const displayName = providerDisplayName(provider);
 
-  if (!serviceHasHostingBinding(params.environment, params.service.name)) {
+  const binding = parseHostingBindings(params.environment).services?.[params.service.name];
+  if (!hostingWorkloadTarget(binding)) {
     return {
       success: false,
       provider,
-      error: `Service ${params.service.name} is not deployed to ${displayName} in ${params.environment.name}`,
+      error: binding?.workerPoolName ? workerIdentityConflict
+        : `Service ${params.service.name} is not deployed to ${displayName} in ${params.environment.name}`,
     };
   }
 

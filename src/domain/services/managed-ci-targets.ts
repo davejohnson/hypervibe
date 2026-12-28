@@ -10,7 +10,7 @@ import type {
   BranchDeployTarget,
   CloudRunIosReleaseSource,
 } from '../ports/ci-deploy.port.js';
-import { parseHostingBindings } from '../ports/hosting.port.js';
+import { hostingWorkloadTarget, parseHostingBindings } from '../ports/hosting.port.js';
 import { withMigrationReleaseCommand } from '../spec/spec-bootstrap.js';
 import { effectiveBranchCiAutoDeploy, type ProjectSpec } from '../spec/spec.schema.js';
 import { engineCiIntent } from '../spec/engine-ci.js';
@@ -223,9 +223,9 @@ function resolveCloudRunIosRelease(project: Project, spec: ProjectSpec, source: 
   if (!workflowFingerprints.length) throw problem();
   const resources = Object.keys(spec.environments[source]!.services).map(service => {
     const bound = bindings.services?.[service];
-    const name = bound?.serviceId ?? bound?.jobName ?? bound?.workerPoolName;
-    const kind = bound?.serviceId ? 'services' : bound?.jobName ? 'jobs' : 'workerPools';
-    if (!name || !bound?.resourceUid) throw problem();
+    const target = hostingWorkloadTarget(bound);
+    if (!target || !bound?.resourceUid) throw problem();
+    const { kind, resource: name } = target;
     return { service, resourceUid: bound.resourceUid,
       serviceId: `projects/${bindings.projectId}/locations/${bindings.region}/${kind}/${name}`,
       imageRepository: `${bindings.region}-docker.pkg.dev/${bindings.projectId}/hypervibe/${source}-${service}`.toLowerCase() };

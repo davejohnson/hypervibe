@@ -10,7 +10,7 @@ import type { PlanAction } from '../plan/plan.types.js';
 import type { ActionResult } from '../plan/converge.executor.js';
 import { SENDGRID_EVENT_PUBLIC_KEY, type EnvironmentSpec } from '../spec/spec.schema.js';
 import { adapterFactory } from './adapter.factory.js';
-import { syncHostingEnvVars, removeHostingEnvVars, serviceHasHostingBinding } from './hosting-env.service.js';
+import { syncHostingEnvVars, removeHostingEnvVars, hasServiceOrJobBinding } from './hosting-env.service.js';
 import { resolveEmailCallbackTarget } from './email-callback-target.js';
 
 export const EMAIL_SIGNING_OPERATIONS = { signing: 'emailEventSigning', key: 'emailEventVerificationKey' } as const;
@@ -135,7 +135,7 @@ export async function applyEventSigning(params: { project: Project; environment:
     const expectedHash = target.signatureVerification && live.publicKey ? hashEnvValue(live.publicKey) : null;
     if (metadata.expectedHash !== expectedHash) return fail('The verification key changed after planning; review a fresh plan.');
     const service = new ServiceRepository().findByProjectAndName(params.project.id, target.service);
-    if (!service || !serviceHasHostingBinding(params.environment, target.service)) return fail('The exact receiving service is not durably bound.');
+    if (!service || !hasServiceOrJobBinding(params.environment, target.service)) return fail('The exact receiving service is not durably bound.');
     const current = runtimeKey(await observeHosting(params.project, params.environment, params.spec), target.service, params.environment);
     if (!current.known) return fail('Runtime key observation is unknown; no hosting writes were made.');
     if (!target.signatureVerification && current.present && (binding.service !== target.service || binding.keyHash !== current.hash)) return fail('The live key is not proven owned; it will not be removed.');

@@ -161,8 +161,9 @@ redeploying). Ask the user only at its stop points:
 - **Secrets:** Let Hypervibe generate secrets it owns. Use `hv_secrets action="collect"`
   for external keys and `hv_secrets action="reveal"` (GCP) to let the user copy
   a Hypervibe-generated value privately. For masked hosting reads, pass `env`
-  explicitly; omit `service` only when unambiguous and always name the selected
-  service and environment in your reply.
+  explicitly. Name the service and environment in your reply. Use the worker's
+  logical service name for a Cloud Run worker pool. Settings confirm wiring
+  only. A successful token exchange needs separate evidence.
 - **Domains & bot protection:** Configure `environment.dns` and `environment.domain` /
   `domains` independently of hosting; use `scope="domain-redirects"` for
   Cloudflare `www` -> apex, `scope="email-routing"` for Cloudflare Email

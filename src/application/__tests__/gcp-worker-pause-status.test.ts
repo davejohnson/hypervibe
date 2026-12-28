@@ -35,4 +35,27 @@ it('reports explicit Cloud Run worker counts and leaves an omitted count unknown
     const status = await engineWorkerStatus(ctx, project, spec, 'staging');
     expect(status).toEqual({ workers: [{ service: 'worker', mode: 'pause-requested', ...(count === undefined ? {} : { instances: count }) }], warnings: [] });
   }
+  for (const unverified of [{ name: 'projects/elsewhere/locations/us-central1/workerPools/fixed-worker' },
+    { deleteTime: '2026-12-12T00:00:00Z' }, { reconciling: true }, { generation: '2', observedGeneration: '1' }]) {
+    vi.stubGlobal('fetch', async () => Response.json({ ...unverified, scaling: { manualInstanceCount: 2 } }));
+    const result = await engineWorkerStatus(ctx, project, spec, 'staging');
+    if ('blocked' in result) throw new Error(result.blocked);
+    expect(result.workers[0]?.instances).toBeUndefined();
+  }
+  const saved = ctx.repos.environments.findById(env.id);
+  if (!saved) throw new Error('Missing environment');
+  ctx.repos.environments.updatePlatformBindings(saved.id, { services: { worker: {
+    workerPoolName: 'fixed-worker', resourceUid: 'original', environmentLabel: 'env-prod',
+  } } });
+  for (const [uid, reconciling] of [['replacement', false], ['original', true], ['original', false]] as const) {
+    vi.stubGlobal('fetch', async () => Response.json({
+      name: 'projects/demo-project/locations/us-central1/workerPools/fixed-worker', uid, reconciling,
+      generation: '3', observedGeneration: reconciling ? '2' : '3', terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+      labels: { 'hv-environment': 'env-prod', 'managed-by': 'hypervibe', 'hv-service': 'worker' },
+      scaling: { manualInstanceCount: 2 },
+    }));
+    const result = await engineWorkerStatus(ctx, project, spec, 'staging');
+    if ('blocked' in result) throw new Error(result.blocked);
+    expect(result.workers[0]?.instances).toBe(uid === 'original' && !reconciling ? 2 : undefined);
+  }
 });

@@ -1,4 +1,5 @@
 import { engineBucketName } from '../domain/services/resource-names.js';
+import { hostingWorkloadTarget, type WorkloadAddress } from '../domain/ports/hosting.port.js';
 import { gcpDatabaseLocation, gcpDatabaseOnSharedServer, gcpDatabasePlanBlocker, type GcpDatabaseBinding } from '../domain/services/gcp-database-location.js';
 import { pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 import { buildGcpPreparationConfiguration } from '../adapters/providers/gcp/tofu/gcp-setup.backend.js';
@@ -130,14 +131,15 @@ export async function ensureGcpRuntimeObserver(ctx: CommandContext, params: Setu
   if (typeof region !== 'string' || !/^[a-z0-9-]+$/.test(region) || (env.hosting.region && env.hosting.region !== region)) throw new Error('The monitoring region does not match the applied Google environment.');
   const targets = monitored ? appliedGcpMetricTargets(env, environmentName, scope, gcpProject, region, environment.id) : [];
   const appliedServices = (): Record<string, MonitoredGcpService> => {
-    const resources = scope.services as Record<string, { serviceId?: string; workerPoolName?: string; jobName?: string }> | undefined;
+    const resources = scope.services as Record<string, WorkloadAddress> | undefined;
     const services: Record<string, MonitoredGcpService> = {};
     for (const [name, service] of Object.entries(env.services)) {
       const kind = service.workloadKind ?? 'web';
-      const native = resources?.[name];
-      const collection = kind === 'cron' ? 'jobs' : native?.workerPoolName ? 'workerPools' : 'services';
-      const short = kind === 'cron' ? native?.jobName : native?.workerPoolName ?? native?.serviceId;
-      if (!short || !/^[a-z][a-z0-9-]{0,62}$/.test(short)) throw new Error('Monitoring needs an applied Cloud Run workload identity for ' + name + '. Apply the environment first.');
+      const target = hostingWorkloadTarget(resources?.[name]);
+      if (!target || (kind === 'cron') !== (target.kind === 'jobs') || !/^[a-z][a-z0-9-]{0,62}$/.test(target.resource)) {
+        throw new Error('Monitoring needs an applied Cloud Run workload identity for ' + name + '. Apply the environment first.');
+      }
+      const { kind: collection, resource: short } = target;
       services[name] = { workloadKind: kind, region, serviceId: `projects/${gcpProject}/locations/${region}/${collection}/${short}` };
     }
     return services;

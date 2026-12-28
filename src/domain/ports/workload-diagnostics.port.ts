@@ -1,4 +1,5 @@
 import type { Environment } from '../entities/environment.entity.js';
+import { hostingWorkloadTarget } from './hosting.port.js';
 
 /** Read-only deployment evidence. Present does not imply healthy or successful execution. */
 export interface WorkloadActivity {
@@ -47,7 +48,7 @@ export function workloadOwnerTag(tags: unknown): string | undefined {
 }
 export function workloadBinding(environment: Environment, name: string): EngineWorkloadBinding {
   const binding = (environment.platformBindings as { services?: Record<string, EngineWorkloadBinding> }).services?.[name];
-  if (!binding?.serviceId || !binding.region || !binding.resourceType) throw new Error('No exact engine workload binding is recorded. Run hv_plan and hv_apply to record identities from the retained engine state.');
+  if (!binding || hostingWorkloadTarget(binding)?.kind !== 'services' || !binding.region || !binding.resourceType) throw new Error('No exact engine workload binding is recorded. Run hv_plan and hv_apply to record identities from the retained engine state.');
   return binding;
 }
 /** Allowlist resource values privately; never return the state or unrelated attributes. */
