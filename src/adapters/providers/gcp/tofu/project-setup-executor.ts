@@ -67,6 +67,8 @@ export interface GcpProjectSetupParams {
   requireBrowserApproval?: boolean;
   /** Read back the selected project's reCAPTCHA API at confirmation and after apply. */
   observeRecaptchaApiEnabled?: () => Promise<boolean>;
+  /** Verify the exact browser grant while still holding the project setup lock. */
+  verifyBrowserAccess?: () => Promise<boolean>;
   reviewAfterVerification?: boolean;
   bootstrapConnection?: PlanReport['bootstrapConnection'];
   bootstrapCapabilityAccess?: PlanReport['bootstrapCapabilityAccess'];
@@ -90,6 +92,7 @@ export interface GcpProjectSetupResult {
 }
 export interface SetupManifest {
   contributions: Record<string, EngineConfiguration>;
+  verifiedBrowserApi?: true;
   /** Set only after the shared CI configuration converges. Older executors drop this receipt when recording approved CI intent. */
   verifiedCiRelease?: string;
   verifiedScopedCiReleases?: Record<string, string>;
@@ -134,7 +137,9 @@ function verifiedCiManifest(manifest: SetupManifest, contribution: GcpProjectSet
 }
 export function getGcpProjectSetupContribution(projectId: string, gcpProjectId: string, id: string, dataDir?: string): EngineConfiguration | undefined {
   const paths = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
-  return readJson<SetupManifest>(path.join(paths.root, 'setup-manifest.json'), { contributions: {} }).contributions[id];
+  const manifest = readJson<SetupManifest>(path.join(paths.root, 'setup-manifest.json'), { contributions: {} });
+  if (id === 'iap-api' && !manifest.verifiedBrowserApi) return;
+  return manifest.contributions[id];
 }
 export function getGcpProjectSetupContributions(projectId: string, gcpProjectId: string, dataDir?: string): Record<string, EngineConfiguration> {
   const paths = engineStatePaths({ provider: 'gcp', projectId, environmentId: gcpProjectId, partition: 'project-shared' }, dataDir);
@@ -444,6 +449,7 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     if (scopedCi) delete verifiedScopedCiReleases[params.contribution.id];
     const extraContributionMap = Object.fromEntries((params.extraContributions ?? []).map(item => [item.id, item.configuration]));
     const manifest = { contributions: { ...existing.contributions, [params.contribution.id]: params.contribution.configuration, ...extraContributionMap },
+      ...(existing.verifiedBrowserApi && params.contribution.id !== 'iap-api' && { verifiedBrowserApi: existing.verifiedBrowserApi }),
       ...(!legacyCi && existing.verifiedCiRelease && { verifiedCiRelease: existing.verifiedCiRelease }),
       ...(Object.keys(verifiedScopedCiReleases).length && { verifiedScopedCiReleases }) };
     const protectedAddresses = new Set<string>();
@@ -717,9 +723,11 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
     recordSetupReviewExecution(dataDir, params.projectId, params.gcpProjectId, saved.planId, executionDigest, 'running');
     executing = { planId: saved.planId, digest: executionDigest };
     const addresses = saved.planned.actions.filter((action) => action.type !== 'noop').flatMap((action) => engineSegmentOf(action)?.addresses ?? []);
+    // Additions need their ownership saved before a partial apply. For removals, keep
+    // the old grant until Google confirms it is gone so a retry can still identify it.
+    const removingBrowserGrant = params.verifyBrowserAccess && params.allowDestroyAddresses?.length;
+    if (!removingBrowserGrant) writeJson(manifestFile, saved.manifest);
     if (addresses.length > 0) {
-      // Keep approved intent after a partial apply so retry cannot orphan completed resources.
-      writeJson(manifestFile, saved.manifest);
       const applied = await engine.apply({ backend, auth: params.auth, state, planId: saved.planId,
         segment: { ...saved.planned.segment, addresses }, approvedAddresses: addresses,
         ...((archiveGuards.length || transfer) && { verifySavedPlan: (raw: unknown) => verifyTransfer(raw)
@@ -730,7 +738,12 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         const propagation = provider === 'gcp' ? serviceStillTurningOn(diagnostics, addresses) : '';
         return fail((diagnostics || 'Project setup has not converged. Preview again to inspect the remaining work.') + propagation);
       }
-    } else writeJson(manifestFile, saved.manifest);
+    }
+    if (params.verifyBrowserAccess) {
+      if (!await params.verifyBrowserAccess()) return fail('Google did not confirm the browser access change. Check it again before continuing.');
+      if (removingBrowserGrant) writeJson(manifestFile, saved.manifest);
+      if (params.contribution.id === 'iap-api') writeJson(manifestFile, { ...saved.manifest, verifiedBrowserApi: true });
+    }
     if (backupAccess && (!await params.observeBackupAccessAfterApply!() || !await inspectBackupAccess('after'))) {
       return fail('The Google project did not confirm the original app account is excluded from the archive. Run the daily backup plan again.');
     }

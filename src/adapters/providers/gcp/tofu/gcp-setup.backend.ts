@@ -101,7 +101,7 @@ export function buildGcpPreparationConfiguration(input: GcpPreparationInput, boo
     apiDependencies.push(address);
     add('google_project_service', name, { project, service: api, disable_on_destroy: false,
       ...(bootstrap ? { depends_on: ['google_project.hypervibe'] } : {}) }, `Enable ${api}`);
-    if (api === 'workflows.googleapis.com') add('google_project_service_identity', name, {
+    if (api === 'workflows.googleapis.com' || api === 'iap.googleapis.com') add('google_project_service_identity', name, {
       provider: 'google-beta', project, service: api, depends_on: [address],
     }, `Create ${api} service identity`);
   }
