@@ -2,7 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GetParameterCommand, ParameterNotFound, SSMClient } from '@aws-sdk/client-ssm';
+import { DeleteParameterCommand, GetParameterCommand, ParameterNotFound, SSMClient } from '@aws-sdk/client-ssm';
+import { parameterGeneration, deleteRuntimeParameter } from '../../adapters/providers/aws/aws-engine.client.js';
+import { afterWorkloads, managedRuntimeKeys, preflightKeyRetirements, planEngineSecrets, recordEnginePlan, retireRuntimeKey } from '../engine-shared.js';
+import { ProjectSpecRepository } from '../../adapters/db/repositories/spec.repository.js';
+import { engineOutsideKeys } from '../engine-secrets.js';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
@@ -46,6 +50,97 @@ function fixture() {
 }
 
 describe('AWS outside-key collection continuation', () => {
+  const target = { accountId: '123456789012', region: 'us-west-2', prefix: 'testing' };
+  it.each([false, true])('uses a prior credential only if required on this exact target (required=%s)', required => {
+    const { ctx, project, spec } = fixture();
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'testing' });
+    const prior = projectSpecSchema.parse({ ...spec, secrets: { OPENAI_API_KEY: {
+      ownership: 'delegated', principal: 'team', environments: ['testing'], required,
+    } } });
+    new ProjectSpecRepository().insert(project.id, 1, prior);
+    const applied = { projectId: project.id, environmentId: env.id, environmentName: 'testing', specRevision: 1 };
+    const plan = recordEnginePlan({ ...applied, actions: [], warnings: [], engine: { planId: 'previous', build: {}, aws: target } });
+    const run = ctx.repos.runs.reserveApply({ ...applied, planRunId: plan.planRunId });
+    if (!run.reserved) throw new Error('Missing previous apply');
+    ctx.repos.runs.updateStatus(run.run.id, 'succeeded');
+    const desired = projectSpecSchema.parse({ ...spec, secrets: { OPENAI_API_KEY: {
+      ownership: 'federated', provider: 'openai', environments: ['testing'],
+      federation: { identityProviderId: 'idp_target', serviceAccountId: 'sa_target' },
+    } } });
+    expect(managedRuntimeKeys(ctx, env, desired, target).has('OPENAI_API_KEY')).toBe(required);
+    expect(managedRuntimeKeys(ctx, env, desired, { ...target, accountId: '111111111111' }).size).toBe(0);
+  });
+
+  it.each(['confirmed', 'response lost'])('retires only the reviewed parameter and clears the import once (%s)', async outcome => {
+    const { ctx, project, spec } = fixture();
+    const key = 'OPENAI_API_KEY';
+    const name = '/hypervibe/testing/' + key;
+    const accountId = '123456789012';
+    const arn = 'arn:aws:ssm:us-west-2:123456789012:parameter' + name;
+    const access = { region: 'us-west-2', credentials: { accessKeyId: 'fixture', secretAccessKey: 'fixture', sessionToken: 'fixture' } };
+    const env = ctx.repos.environments.create({ projectId: project.id, name: 'testing',
+      platformBindings: { engine: { importedSecrets: [key, 'OTHER'] } } });
+    const desired = projectSpecSchema.parse({ ...spec, secrets: { [key]: {
+      ownership: 'federated', provider: 'openai', environments: ['testing'],
+      federation: { identityProviderId: 'idp_target', serviceAccountId: 'sa_target' },
+    } } });
+    const outside = engineOutsideKeys(desired, 'testing', [key, 'OTHER']);
+    expect(outside).toEqual(['OTHER']);
+    expect(engineOutsideKeys(desired, 'other', [key])).toEqual([key]);
+    const deletes: string[] = [];
+    let denied = true;
+    let version = 1;
+    let absent = false;
+    vi.spyOn(SSMClient.prototype, 'send').mockImplementation(async command => {
+      if (command instanceof GetParameterCommand) {
+        expect(command.input).toEqual({ Name: name, WithDecryption: false });
+        if (absent) throw new ParameterNotFound({ message: 'missing', $metadata: {} });
+        return { Parameter: { Name: name, ARN: arn, Type: 'SecureString', Version: version,
+          LastModifiedDate: new Date('2026-01-15T00:00:00Z'), Value: 'never-print' } };
+      }
+      if (!(command instanceof DeleteParameterCommand) || command.input.Name !== name) throw new Error('Unreviewed deletion');
+      if (denied) throw new Error('AccessDenied');
+      deletes.push(command.input.Name);
+      absent = true;
+      if (outcome === 'response lost') throw new Error('Connection interrupted');
+      return {};
+    });
+    const retirement = {
+      scope: { accountId }, owned: managedRuntimeKeys(ctx, env, desired, target), destination: () => arn,
+      inspect: () => parameterGeneration(access, accountId, name), remove: () => deleteRuntimeParameter(access, name),
+    };
+    const result = await planEngineSecrets({
+      spec: desired, environmentName: 'testing', storeName: 'AWS Parameter Store', importedSecrets: [key],
+      generated: [], outside: [], retirement, observe: async () => 'absent', action: () => { throw new Error('Unexpected create'); },
+    });
+    if ('blocked' in result) throw new Error(result.blocked.join(' '));
+    const actions = afterWorkloads([{ id: 'service:web', type: 'update', verified: true, reason: 'Switch to OIDC',
+      resource: { provider: 'aws', kind: 'service', name: 'web' } }], result.retirements);
+    expect(JSON.stringify(actions)).not.toContain('never-print');
+    const deletion = actions[1];
+    if (!deletion) throw new Error('Missing retirement');
+    expect(deletion.dependsOn).toEqual(['service:web']);
+    expect(await preflightKeyRetirements(actions, env, desired, () => retirement)).toBeUndefined();
+    version++;
+    expect(await preflightKeyRetirements(actions, env, desired, () => retirement)).toMatch(/changed after review/);
+    expect(await retireRuntimeKey(ctx, env, desired, deletion, retirement)).toMatchObject({ status: 'blocked' });
+    version--;
+    expect(await retireRuntimeKey(ctx, env, desired, deletion, { ...retirement, destination: () => 'elsewhere' })).toMatchObject({ status: 'blocked' });
+    expect(deletes).toEqual([]);
+    await expect(retireRuntimeKey(ctx, env, desired, deletion, retirement)).rejects.toThrow('AccessDenied');
+    denied = false;
+    expect(ctx.repos.environments.findById(env.id)?.platformBindings.engine).toEqual({ importedSecrets: [key, 'OTHER'] });
+    if (outcome === 'response lost') {
+      await expect(retireRuntimeKey(ctx, env, desired, deletion, retirement)).rejects.toThrow('Connection interrupted');
+      expect(ctx.repos.environments.findById(env.id)?.platformBindings.engine).toEqual({ importedSecrets: [key, 'OTHER'] });
+    } else {
+      expect(await retireRuntimeKey(ctx, env, desired, deletion, retirement)).toMatchObject({ success: true });
+    }
+    expect(await retireRuntimeKey(ctx, env, desired, deletion, retirement)).toMatchObject({ success: true });
+    expect(deletes).toEqual([name]);
+    expect(ctx.repos.environments.findById(env.id)?.platformBindings.engine).toEqual({ importedSecrets: ['OTHER'] });
+  });
+
   it('returns missing keys for shared launch collection after Parameter Store confirms absence', async () => {
     const f = fixture();
     const reads: string[] = [];

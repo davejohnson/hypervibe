@@ -312,7 +312,14 @@ For OpenAI and Anthropic OIDC:
    generated workflows, and blocks or schedules confirmed removal of any
    conflicting static secret (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
    `ANTHROPIC_AUTH_TOKEN`) because static Anthropic keys override federation.
-4. Confirm GitHub Actions federation by running the generated
+4. For a cloud workload, confirm the app can use the identity. Keep the same
+   credential name and review one infrastructure plan covering the switch and
+   removal of the matching managed key. Verify the environment, other services
+   using that key, restart risk and deletion before applying. If ownership is
+   unclear or another key conflicts, identify it before proceeding. A fresh
+   migration skips conflicting static credentials. Removing the cloud copy
+   does not revoke the original key at the AI provider.
+5. Confirm GitHub Actions federation by running the generated
    `Hypervibe: Verify AI OIDC federation` manual workflow (`workflow_dispatch`).
    For Anthropic, remove the wizard's default `event_name == "push"` match
    condition if present so `workflow_dispatch` runs match, and check the

@@ -341,18 +341,15 @@ export function resolveEnvironmentWorkloadAccess(
     ? databaseEnvAliasKeys(environment as Pick<EnvironmentSpec, 'services'>)
     : new Set<string>();
   const removedVars = new Set(environment.removeEnvVars ?? []);
-  const declaredStoredKeySet = new Set(
-    declaredSecrets
-      .filter(([, secret]) => secret.ownership !== 'federated')
-      .map(([key]) => key)
-  );
+  // A migrated value must not reappear as an app secret after its slot switches to federation.
+  const declaredKeys = new Set(declaredSecrets.map(([key]) => key));
   const declaredStoredRuntimeKeys = declaredSecrets
     .filter(([key, secret]) => secret.ownership !== 'federated' && !isBuildToken(key))
     .map(([key]) => key);
   const declaredFederatedSecrets = declaredSecrets.filter(([, secret]) => secret.ownership === 'federated');
   const filteredImportedKeys = [...new Set(
     (options?.importedSecrets ?? []).filter((key) =>
-      !isBuildToken(key) && !aliasKeys.has(key) && !removedVars.has(key) && !declaredStoredKeySet.has(key)
+      !isBuildToken(key) && !aliasKeys.has(key) && !removedVars.has(key) && !declaredKeys.has(key)
     )
   )].sort((a, b) => a.localeCompare(b));
 

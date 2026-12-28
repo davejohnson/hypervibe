@@ -10,6 +10,7 @@ import { acquireMigrationTargetLease, type MigrationTargetLease } from '../adapt
 import { cloudEngineFor } from './cloud-engines.js';
 import { infrastructurePlanCall } from './command-environment.js';
 import { engineSecretStore } from './engine-secrets.js';
+import { federatedConflictingRuntimeSecretKeys } from '../domain/services/workload-identity-federation.js';
 import { ConvergeExecutor, type ActionReceipt } from '../domain/plan/converge.executor.js';
 import { createCommandRegistry } from './commands.js';
 import { MAINTENANCE_OPERATIONS } from '../domain/services/maintenance-plan.service.js';
@@ -243,6 +244,7 @@ Promise<{ values: Record<string, string>; keys: string[]; notCopied: { conflicti
   // Compare native secret IDs too: distinct variable names can share a destination.
   const reserved = retainedAliasMatcher([
     ...(params.retainedDatabaseAliasImports ?? []), ...BUILD_TOKEN_KEYS,
+    ...federatedConflictingRuntimeSecretKeys(params.spec, params.to).map(conflict => conflict.secretKey),
     ...Object.values(issuedPairSlots(targetSpec, 'recaptcha') ?? {}),
     ...(siteOnly ? ['RECAPTCHA_SITE_KEY', 'RECAPTCHA_SECRET_KEY', ...Object.values(issuedPairSlots(params.sourceSpec, 'recaptcha') ?? {})] : []),
     ...Object.values(issuedPairSlots(targetSpec, 'turnstile') ?? {}),

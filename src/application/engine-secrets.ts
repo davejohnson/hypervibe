@@ -85,6 +85,13 @@ export async function engineSecretStore(ctx: CommandContext, project: Project, s
   };
 }
 
+/** Only an explicit switch of this exact slot supersedes a stored credential. */
+export function federatedReplacement(spec: ProjectSpec, environment: string, key: string): boolean {
+  const slot = spec.secrets?.[key];
+  return slot?.ownership === 'federated' && slot.environments.includes(environment)
+    && workloadIdentityProviderForKey(key) === slot.provider;
+}
+
 /**
  * Runtime settings an outside service issues (API keys and the like), which
  * Hypervibe never invents: keys declared in the spec for this environment
@@ -98,7 +105,8 @@ export function engineOutsideKeys(spec: ProjectSpec, environmentName: string, im
   // The managed engines supply declared database aliases from the target login, even if an old migration imported the same name.
   const aliases = environment?.services && isEngineManaged(environment) ? databaseEnvAliasKeys(environment) : undefined;
   const removed = new Set(environment?.removeEnvVars ?? []);
-  return [...new Set([...declared, ...importedSecrets.filter(key => !aliases?.has(key) && !removed.has(key))])].sort();
+  return [...new Set([...declared, ...importedSecrets.filter(key =>
+    !aliases?.has(key) && !removed.has(key) && !federatedReplacement(spec, environmentName, key))])].sort();
 }
 
 /** Outside keys the spec declares required: false: the app runs without them, so a missing value never blocks. */

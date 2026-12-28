@@ -7,7 +7,7 @@ import { DeleteDBClusterSnapshotCommand, DescribeDBClusterSnapshotsCommand, Desc
 import { ExecuteStatementCommand, RDSDataClient } from '@aws-sdk/client-rds-data';
 import { DeleteObjectsCommand, ListObjectVersionsCommand, S3Client } from '@aws-sdk/client-s3';
 import { PutSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-secrets-manager';
-import { DeleteParametersCommand, GetParameterCommand, GetParametersByPathCommand, ParameterNotFound, PutParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
+import { DeleteParameterCommand, DeleteParametersCommand, GetParameterCommand, GetParametersByPathCommand, ParameterNotFound, PutParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 import type { ActionResult } from '../../../domain/plan/converge.executor.js';
 import { scramVerifier } from '../../../utils/scram.js';
 
@@ -139,6 +139,25 @@ export async function removeLeftovers(access: AwsAccess, metadata: { parameterPa
 }
 
 /** Present, absent or unknown: only a confirmed ParameterNotFound is absence. */
+export async function parameterGeneration(access: AwsAccess, accountId: string, name: string) {
+  try {
+    const { Parameter: parameter } = await new SSMClient(access).send(new GetParameterCommand({ Name: name, WithDecryption: false }));
+    if (parameter?.Name === name && parameter.Type === 'SecureString'
+      && parameter.ARN === `arn:aws:ssm:${access.region}:${accountId}:parameter${name}`
+      && parameter.Version && parameter.LastModifiedDate) {
+      return { version: `${parameter.Version}/${parameter.LastModifiedDate.toISOString()}` };
+    }
+  } catch (error) {
+    if (error instanceof ParameterNotFound) return 'absent' as const;
+    return { unknown: 'Parameter Store could not verify the key for removal.' };
+  }
+  return { unknown: 'Parameter Store did not confirm the exact secure parameter and version.' };
+}
+
+export async function deleteRuntimeParameter(access: AwsAccess, name: string): Promise<void> {
+  await new SSMClient({ ...access, maxAttempts: 1 }).send(new DeleteParameterCommand({ Name: name }));
+}
+
 export async function parameterExists(access: AwsAccess, name: string): Promise<'present' | 'absent' | { unknown: string }> {
   try { await new SSMClient(access).send(new GetParameterCommand({ Name: name })); return 'present'; } catch (error) {
     if (error instanceof ParameterNotFound) return 'absent';

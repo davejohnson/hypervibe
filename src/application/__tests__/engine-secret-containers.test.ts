@@ -457,6 +457,116 @@ describe('engine-owned Secret Manager containers', () => {
     expect(enginePlan).toHaveBeenCalledTimes(3);
   });
 
+  it('switches a migrated Anthropic key to workload identity in one reviewed Google plan', async () => {
+    const { ctx, project, environment, labels, spec } = engineFixture(true);
+    const key = 'ANTHROPIC_API_KEY';
+    const id = 'hv-staging-anthropic-api-key';
+    const name = `projects/12345/secrets/${id}`;
+    const createTime = '2026-01-02T00:00:00Z';
+    const member = 'serviceAccount:runtime@demo-project.iam.gserviceaccount.com';
+    const role = 'roles/secretmanager.secretAccessor';
+    const updated = projectSpecSchema.parse({ ...spec, secrets: { [key]: {
+      ownership: 'federated', provider: 'anthropic', environments: ['staging'],
+      federation: { federationRuleId: 'fdrl_demo', organizationId: '11111111-1111-1111-1111-111111111111' },
+    } } });
+    const params = { project, spec: updated, specRevision: 2, environmentName: 'staging' };
+    const binding = { kind: 'opentofu', importedSecrets: [key], secrets: [id], runtimeSecretGrantOrigins: { [id]: { name, createTime } } };
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: binding });
+    let version = 3;
+    let owner = labels;
+    let removed = false;
+    let grantRemoved = false;
+    let created = createTime;
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') throw new Error('Unexpected provider write');
+      if (url.includes('cloudresourcemanager.googleapis.com')) return Response.json({ projectId: 'demo-project', name: 'projects/12345' });
+      if (url.includes('artifactregistry.googleapis.com')) return Response.json({ name: 'projects/demo-project/locations/us-central1/repositories/hypervibe', format: 'DOCKER' });
+      if (url.includes('/secrets?')) return Response.json({ secrets: removed ? [] : [{ name }] });
+      if (!removed && url.endsWith('/' + id)) return Response.json({ name, labels: owner, createTime: created });
+      if (!removed && url.endsWith(id + '/versions/latest')) return Response.json({ name: name + '/versions/' + version, state: 'ENABLED' });
+      if (!removed && url.includes(id + ':getIamPolicy')) return Response.json({ bindings: grantRemoved ? [] : [{ role, members: [member] }] });
+      return new Response('', { status: 404 });
+    }));
+    const container = 'google_secret_manager_secret.' + secretEngineKey(id);
+    const grant = 'google_secret_manager_secret_iam_member.' + secretEngineKey(id);
+    const service = 'google_cloud_run_v2_service.web';
+    const planEngine = vi.spyOn(OpenTofuEngine.prototype, 'plan').mockImplementation(async ({ configuration, planId, verifyPlannedChanges }) => {
+      const segment = { id: 'opentofu:' + planId, engine: 'opentofu' as const, planDigest: 'a'.repeat(64),
+        configurationDigest: 'b'.repeat(64), engineVersion: '1.13.9', providerVersions: { google: '8.9.0' } };
+      const runtime = JSON.stringify(configuration.files['cloudrun.tf.json']);
+      expect(runtime).toContain('ANTHROPIC_FEDERATION_RULE_ID');
+      expect(runtime).not.toContain(key);
+      expect(JSON.stringify(configuration.files['secrets.tf.json'])).not.toContain(id);
+      const unchanged = { template: [{ scaling: [] }] };
+      const shown = { format_version: '1.2', resource_changes: removed ? [
+        { address: service, type: 'google_cloud_run_v2_service', change: { actions: ['no-op'], before: unchanged, after: unchanged } },
+      ] : [
+        { address: service, type: 'google_cloud_run_v2_service', change: { actions: ['update'],
+          before: { template: [{ scaling: [], containers: [{ env: [{ name: key }] }] }] },
+          after: { template: [{ scaling: [], containers: [{ env: [{ name: 'ANTHROPIC_FEDERATION_RULE_ID' }] }] }] } } },
+        ...grantRemoved ? [] : [{ address: grant, type: 'google_secret_manager_secret_iam_member', change: { actions: ['delete'],
+          before: { project: 'demo-project', secret_id: id, member, role }, after: null } }],
+        { address: container, type: 'google_secret_manager_secret', change: { actions: ['delete'],
+          before: { project: 'demo-project', secret_id: id, labels }, after: null } },
+      ] };
+      expect(verifyPlannedChanges?.(shown)).toBe(true);
+      return { ok: true, segment, segmentId: segment.id, planFile: 'synthetic', ...translateEnginePlan({
+        provider: 'gcp', parsed: parseEnginePlan(JSON.stringify(shown)), configuration, segment,
+      }) };
+    });
+    const applyEngine = vi.spyOn(OpenTofuEngine.prototype, 'apply').mockImplementation(async () => {
+      if (!grantRemoved) {
+        grantRemoved = true;
+        return { outcomes: { [container]: 'failed', [grant]: 'succeeded', [service]: 'succeeded' }, diagnostics: ['Interrupted cleanup'] };
+      }
+      removed = true;
+      return { outcomes: { [container]: 'succeeded', [service]: 'succeeded' }, diagnostics: [] };
+    });
+    const plan = async () => {
+      const result = await planInfrastructureEngine(ctx, params);
+      if ('blocked' in result) throw new Error(result.blocked.join(' '));
+      return result;
+    };
+    const first = await plan();
+    expect(first.actions).toContainEqual(expect.objectContaining({ id: 'secret-container:' + id, type: 'destroy', requiresConfirm: true }));
+    expect(first.confirmActions).toEqual(expect.arrayContaining(['secret-container:' + id, 'secret-runtime-access:' + id]));
+    const apply = (planId: string, confirmActions: string[]) => infrastructure.applyInfrastructureEngine(ctx, { ...params, planId, confirmActions });
+    await apply(first.planRunId, first.confirmActions.filter(action => action !== 'secret-container:' + id));
+    expect(applyEngine).not.toHaveBeenCalled();
+    const stale = await plan();
+    version++;
+    await apply(stale.planRunId, stale.confirmActions);
+    expect(applyEngine).not.toHaveBeenCalled();
+    owner = { ...labels, 'hv-environment': 'other' };
+    await expect(plan()).rejects.toThrow(/ownership|owned/);
+    owner = labels;
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: { ...binding, secrets: [] } });
+    await expect(plan()).rejects.toThrow(/secret/i);
+    ctx.repos.environments.updatePlatformBindings(environment.id, { engine: binding });
+    expect(planEngine).toHaveBeenCalledTimes(2);
+    const interrupted = await plan();
+    await apply(interrupted.planRunId, interrupted.confirmActions);
+    expect(grantRemoved).toBe(true);
+    expect(removed).toBe(false);
+    expect(ctx.repos.environments.findById(environment.id)?.platformBindings.engine).toMatchObject({ importedSecrets: [key], secrets: [id] });
+    created = '2026-02-01T00:00:00Z';
+    await expect(plan()).rejects.toThrow(/original secret/);
+    created = createTime;
+    const retry = await plan();
+    expect(retry.confirmActions).not.toContain('secret-runtime-access:' + id);
+    created = '2026-03-01T00:00:00Z';
+    await apply(retry.planRunId, retry.confirmActions);
+    expect(removed).toBe(false);
+    created = createTime;
+    const current = await plan();
+    expect(await apply(current.planRunId, current.confirmActions)).toMatchObject({ kind: 'executed', result: { success: true } });
+    expect(ctx.repos.environments.findById(environment.id)?.platformBindings.engine).toMatchObject({
+      importedSecrets: [], secrets: [], runtimeSecretGrantOrigins: {},
+    });
+    expect((await plan()).actions.filter(action => action.type !== 'noop')).toEqual([]);
+    expect(applyEngine).toHaveBeenCalledTimes(2);
+  });
+
   it('plans containers before value writes and wires services only after enabled versions exist', async () => {
     const { ctx, project, environment, labels, spec } = engineFixture();
     const configurations: EngineConfiguration[] = [];

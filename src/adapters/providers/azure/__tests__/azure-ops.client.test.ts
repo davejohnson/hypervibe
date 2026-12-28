@@ -19,6 +19,38 @@ function fake(route: (method: string, url: string, body?: string) => Response) {
 }
 
 describe('Azure Key Vault secret store', () => {
+  it('checks every version before deleting one managed secret without reading or purging its value', async () => {
+    const vault = 'https://hv-app-abc123.vault.azure.net/';
+    const id = vault + 'secrets/test--openai-api-key';
+    let next = id + '/versions?skiptoken=page2&api-version=7.4';
+    let version = 'v2';
+    const item = (suffix: string) => ({ id: id + '/' + suffix, tags: { 'managed-by': 'hypervibe' } });
+    const azure = fake((method, url) => {
+      if (method === 'DELETE' && url === id + '?api-version=7.4') return json(200, { recoveryId: 'unused' });
+      if (url.startsWith(vault + 'secrets?')) return json(200, { value: [{ id, attributes: { enabled: true } }] });
+      if (url.startsWith(id + '/versions?skiptoken=')) return json(200, { value: [item(version)] });
+      if (url.startsWith(id + '/versions?')) return json(200, { value: [item('v1')], nextLink: next });
+      throw new Error('Unexpected request');
+    });
+    const store = azureKeyVaultSecretStore(azure.tokens, vault, () => 'test--openai-api-key');
+    const first = await store.generation('OPENAI_API_KEY');
+    expect(first).toMatchObject({ version: expect.any(String) });
+    version = 'v3';
+    expect(await store.generation('OPENAI_API_KEY')).not.toEqual(first);
+    next = 'https://other.vault.azure.net/secrets/test--openai-api-key/versions?skiptoken=page2';
+    expect(await store.generation('OPENAI_API_KEY')).toHaveProperty('unknown');
+    expect(azure.calls.some(call => call.url.startsWith('https://other.'))).toBe(false);
+    await store.remove('OPENAI_API_KEY');
+    expect(azure.calls.filter(call => call.method === 'DELETE').map(call => call.url)).toEqual([id + '?api-version=7.4']);
+  });
+
+  it.each([403, 503])('stops on an unconfirmed Key Vault deletion (HTTP %i)', async status => {
+    const azure = fake(() => json(status, { error: 'private' }));
+    const store = azureKeyVaultSecretStore(azure.tokens, 'https://hv-app-abc123.vault.azure.net/');
+    await expect(store.remove('OPENAI_API_KEY')).rejects.toThrow(`Key Vault did not confirm deletion (HTTP ${status}).`);
+    expect(azure.calls.filter(call => call.method === 'DELETE')).toHaveLength(1);
+  });
+
   it('writes under the environment\'s names, observes presence without returning the value, and never counts errors as absent', async () => {
     let metadataStatus = 200;
     const azure = fake((method, url) => {
