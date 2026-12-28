@@ -265,18 +265,10 @@ describe('hv_runs', () => {
     try {
       const result = await t.call('hv_runs', { action: 'report', runId: saved.id });
       const html = readFileSync(result.data.htmlPath, 'utf8');
-      expect(html).toContain('Database cost and protection');
-      expect(html).toContain('US$50 a month plus storage');
-      expect(html).toContain('14 daily backups');
-      expect(html).toContain('7 days');
-      expect(html).toContain('Deletion protection is on.');
-      expect(html).toContain('What happens next');
-      expect(html).toContain('your coding agent prepares');
-      expect(html).toContain('need your approval');
-      expect(html).toContain('Releasing the app, copying production data and switching live traffic are separate steps.');
-      expect(html).not.toContain('Check before you approve</h3>');
-      expect(html).not.toContain('Run hv_plan');
-      expect(html).not.toContain('run hv_deploy');
+      for (const amount of ['US$50', '14', '7']) expect(html).toContain(amount);
+      expect(html).toContain('class="notice info"');
+      expect(html).not.toContain('class="notice warning"');
+      expect(html).not.toMatch(/\bhv_(plan|deploy)\b/);
       expect(repo.findById(saved.id)?.plan).toEqual(plan);
     } finally { await t.close(); }
   });

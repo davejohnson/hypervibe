@@ -60,7 +60,7 @@ function isAppIdentity(action: PlanReportAction): boolean {
 }
 
 export function isNamedResource(action: PlanReportAction): boolean {
-  return namedResourceKinds.has(action.kind) && !isAppIdentity(action);
+  return namedResourceKinds.has(action.kind) && !isAppIdentity(action) && !setupResource(action);
 }
 
 export function humanize(value: string): string {
@@ -88,24 +88,47 @@ export function actionTitle(action: PlanReportAction): string {
 
 type GroupDescription = Pick<MapGroup, 'lane' | 'title' | 'icon'>;
 
+type SetupResource = GroupDescription & { subject: string; operation?: 'permission' | 'api' };
+
+// A setup label can describe an entire operation. Only the resource address identifies
+// what changes. Older reports sometimes carry it in the action ID alone.
+export function setupResource(action: PlanReportAction): SetupResource | undefined {
+  if (action.kind === 'project') {
+    if (action.id === 'project:' + action.provider || action.id === 'project:' + action.provider + ':previous-destroy') return;
+  } else if (!/^(?:project-setup|artifact-repository):/.test(action.id)) return;
+  const fallback: SetupResource = { lane: lanes[0], title: 'Project setup', icon: 'project', subject: 'a project setting' };
+  if (action.provider !== 'gcp' || action.addresses.length > 1) return fallback;
+  const address = action.addresses[0] ?? action.id.replace(/^project-setup:/, '');
+  const type = /^([a-z_]+)[.:]/.exec(address)?.[1];
+  const access = (title: string, subject: string): SetupResource => ({
+    lane: lanes[1], title, icon: 'key', subject, operation: type?.endsWith('_member') ? 'permission' : undefined,
+  });
+  if (browserPermissionKey(action)) return access('Browser access', 'browser access');
+  switch (type) {
+    case 'google_project_service': return { lane: lanes[0], title: 'Cloud APIs', icon: 'api', operation: 'api', subject: 'a Google Cloud API' };
+    case 'google_storage_bucket': return { lane: 'Data and storage', title: 'Storage', icon: 'storage', subject: 'a storage bucket' };
+    case 'google_project_iam_custom_role': return { lane: lanes[1], title: 'Project roles', icon: 'key', subject: 'a project role' };
+    case 'google_project_service_identity':
+    case 'google_service_account': return { lane: lanes[1], title: 'Service accounts', icon: 'identity', subject: 'a Google service account' };
+    case 'google_artifact_registry_repository': return { lane: 'Data and storage', title: 'Artifact Registry', icon: 'storage', subject: 'an image repository' };
+    case 'google_project': return { ...fallback, title: 'Cloud project', subject: 'the Google Cloud project' };
+  }
+  if (/^google_project_iam_(member|binding|policy)$/.test(type ?? '')) return access('Project permissions', 'project access');
+  if (/^google_service_account_iam_(member|binding|policy)$/.test(type ?? '')) return access('Service account permissions', 'service account access');
+  if (/^google_storage_bucket_iam_(member|binding|policy)$/.test(type ?? '')) return access('Bucket permissions', 'bucket access');
+  return fallback;
+}
+
 function describe(action: PlanReportAction): GroupDescription {
-  // Project setup maps many distinct provider resources to the same 'project'
-  // kind. Use the recorded engine address to distinguish APIs and grant scopes.
-  const resources = [action.id, ...action.addresses].join(' ');
   const setup = (title: string, icon: MapGroup['icon']): GroupDescription => ({ lane: lanes[0], title, icon });
   const access = (title: string, icon: MapGroup['icon']): GroupDescription => ({ lane: lanes[1], title, icon });
   const store = (title: string, icon: MapGroup['icon']): GroupDescription => ({ lane: 'Data and storage', title, icon });
   const app = (title: string): GroupDescription => ({ lane: 'App services', title, icon: 'service' });
   if (databaseLoginScope(action) || isDatabaseHostAccess(action)) return access('Database access', 'key');
-  if (browserPermissionKey(action)) return access('Browser access', 'key');
+  const resource = setupResource(action);
+  if (resource) return resource;
   if (isSecretReadPermission(action)) return access('Secret permissions', 'key');
   if (isAppIdentity(action)) return access('App identity and permissions', 'identity');
-  if (/\bgoogle_project_service[.:]/.test(resources)) return setup('Cloud APIs', 'api');
-  if (/\bgoogle_(?:project_service_identity|service_account)[.:]/.test(resources)) return access('Service accounts', 'identity');
-  if (/\bgoogle_project_iam_(member|binding|policy)[.:]/.test(resources)) return access('Project permissions', 'key');
-  if (/\bgoogle_service_account_iam_(member|binding|policy)[.:]/.test(resources)) return access('Service account permissions', 'key');
-  if (/\bgoogle_storage_bucket_iam_(member|binding|policy)[.:]/.test(resources)) return access('Bucket permissions', 'key');
-  if (/\bgoogle_artifact_registry_repository[.:]/.test(resources)) return store('Artifact Registry', 'storage');
   switch (action.kind) {
     case 'project': return setup('Cloud project', 'project');
     case 'environment': return setup('Environment', 'project');

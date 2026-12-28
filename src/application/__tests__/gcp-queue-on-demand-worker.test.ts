@@ -212,7 +212,7 @@ describe('GCP queue-triggered on-demand workers', () => {
     ]));
   });
 
-  it('maps a legacy Worker Pool + SQL waker replacement cleanly onto service:worker with plain-language descriptions', () => {
+  it('maps a legacy Worker Pool + SQL waker replacement cleanly onto service:worker with each resource operation', () => {
     const spec = projectSpecSchema.parse({
       version: 1, project: 'billforge',
       environments: { staging: {
@@ -253,12 +253,13 @@ describe('GCP queue-triggered on-demand workers', () => {
       addresses: (translated.actions[0]!.metadata as any).engineSegment.addresses,
       fields: [], dependsOn: [], requiresConfirm: true, billable: true, dataBearing: false,
     });
-    expect(described?.effects).toEqual(expect.arrayContaining([
-      'Remove the pool of background workers.',
-      'Create the Cloud Tasks wake queue for the worker.',
-      'Grant permission to enqueue worker wakes.',
-      'Create the 5-minute fallback schedule for waking the worker.',
-      'Grant permission for the wake queue to invoke the worker service.',
+    const changes = described?.components.filter(item => item.subject).map(({ operation, address }) => [operation, address]);
+    expect(changes).toEqual(expect.arrayContaining([
+      ['delete', 'google_cloud_run_v2_worker_pool.worker'],
+      ['create', 'google_cloud_tasks_queue.worker_wake'],
+      ['create', 'google_cloud_tasks_queue_iam_member.worker_enqueuer_runtime'],
+      ['create', 'google_cloud_scheduler_job.worker_fallback'],
+      ['create', 'google_cloud_run_v2_service_iam_member.worker_invoker'],
     ]));
   });
 

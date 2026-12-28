@@ -3,10 +3,10 @@ import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-
 import { createHash } from 'node:crypto';
 import { browserPermissionKey, planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
-import { actionTitle, buildReportMap, humanize, isNamedResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
+import { actionTitle, buildReportMap, humanize, isNamedResource, setupResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
 import { planReportBrowser } from './plan-report-browser.js';
 import { cloudFacts } from './plan-report-links.js';
-import { groupPlanNotices } from './plan-report-notices.js';
+import { groupPlanNotices, startupMigrationWarning } from './plan-report-notices.js';
 import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
 import { planCloudDefinitions, planCloudMark } from './plan-cloud-marks.js';
@@ -29,7 +29,7 @@ const tallies: Record<ReviewActionType, string> = {
 function reviewType(action: PlanReportAction): ReviewActionType {
   if (isQueueDisconnect(action)) return 'disconnect';
   if (action.setupAccess && action.setupAccess.kind !== 'account' && action.type === 'create') return 'grant';
-  if (isSecretReadPermission(action) || browserPermissionKey(action)) {
+  if (isSecretReadPermission(action) || setupResource(action)?.operation === 'permission') {
     if (action.type === 'create') return 'grant';
     if (action.type === 'destroy') return 'revoke';
   }
@@ -144,7 +144,7 @@ export function lightToneFor(report: PlanReport): boolean {
 
 function reviewPriority(action: PlanReportAction): number {
   if (action.type === 'destroy' || action.type === 'replace') return 0;
-  if (isSecretReadPermission(action) || action.fieldChanges?.some(change => /^Change (?:service )?access from /.test(change))) return 1;
+  if (reviewType(action) === 'grant' || action.fieldChanges?.some(change => /^Change (?:service )?access from /.test(change))) return 1;
   if (action.dataBearing || action.billable || action.requiresConfirm || !action.verified) return 1;
   return 2;
 }
@@ -227,15 +227,14 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
       group.set(action, secret);
       reads.set(account, group);
     }
-    if (action.type !== 'create' && action.type !== 'update' || reviewType(action) !== action.type || !action.verified
-      || /^project-setup:google_(?:project_iam_member|service_account(?:_iam_member)?):/.test(action.id)) continue;
-    // Only changes that would be told in the same words are told together.
-    const key = [action.type, action.kind, action.provider, action.billable, told.title.replace(told.title.includes('“' + action.name + '”') ? '“' + action.name + '”' : action.name, ''), inBrief(told.effect)].join('|');
+    if (!told.group || setupResource(action) || reviewType(action) !== action.type || !action.verified) continue;
+    const key = JSON.stringify([told.group, action.kind, action.provider, action.billable, action.dataBearing,
+      action.requiresConfirm, action.fieldChanges, told.effect]);
     alike.set(key, [...(alike.get(key) ?? []), action]);
   }
   const lines: string[] = [];
   const told = new Set<PlanReportAction>();
-  for (const { action, copy: { title, effect, read, explainsCost } } of descriptions) {
+  for (const { action, copy: { title, effect, read, explainsCost, group: operation } } of descriptions) {
     if (told.has(action)) continue;
     const grants = read && reads.get(read.account);
     const labels = [action.provider !== targetProvider(report) && providerName(action.provider),
@@ -256,9 +255,9 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
       const names = group.slice(0, 8).map(member => member.name).join(', ') + (group.length > 8 ? ` and ${group.length - 8} more` : '');
       const many = group.length + ' ' + manyOf(action.kind);
       // The line says what the actions' own titles say, so the list and the details agree.
-      const label = /^Bring .* under Hypervibe management(?: and update its settings)?$/.test(title)
-        ? `Bring ${many} under Hypervibe management` + (title.endsWith(' and update its settings') ? ' and update their settings' : '')
-        : /^Add cloud resources for /.test(title) ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
+      const label = operation === 'adopt' || operation === 'adopt-update'
+        ? `Bring ${many} under Hypervibe management` + (operation === 'adopt-update' ? ' and update their settings' : '')
+        : operation === 'cloud-create' ? `Add cloud resources for ${many}` : `${action.type === 'create' ? 'Add' : 'Update'} ${many}`;
       lines.push(`<li><a href="#action-${pending.indexOf(action)}">${escape(label)}</a>${where}<p>${escape(names)}${shared ? '. ' + planEffect(report, action, shared) : ''}</p></li>`);
       continue;
     }
@@ -272,7 +271,7 @@ export function renderPlanOverview(report: PlanReport, single?: ReturnType<typeo
   const items = lines.slice(0, limit).join('');
   const more = whole ? '' : lines.length ? `<a href="#review">See all ${pending.length} changes ↓</a>` : '';
   const counted = headline(report, pending, lightTone);
-  const sentence = whole && /^\d+ proposed actions?[.,]/.test(counted) ? '' : `<span>${escape(counted)}</span>`;
+  const sentence = whole && !onlyPullRequestFiles(report.actions)?.length ? '' : `<span>${escape(counted)}</span>`;
   // The data badge stays on any plan. The others repeat what each listed line already says.
   const kept = whole ? attentionBadges(pending, true) : '';
   const summed = whole ? (kept ? `<span class="badges">${kept}</span>` : '') : flags;
@@ -485,7 +484,7 @@ function decisionWarnings(report: PlanReport, warnings: string[]): string {
     if (warning === CI_ROLLBACK_NOTE) {
       const restarting = report.actions.some(action => action.id.endsWith(':rollback') && action.reason?.startsWith('Redeploy the verified '));
       const release = restarting ? 'This restarts the current release.' : 'The earlier app version must work with the current database layout.';
-      return release + ' Hypervibe does not undo database migrations or manual cloud changes. The app may run migrations when it deploys or starts.';
+      return release + ' ' + startupMigrationWarning;
     }
     const shared = /^Using ([A-Za-z0-9_, ]+) from the shared \.env(?:, because [^\r\n]+ has no value for (?:it|them))?\. Check (?:this is|these are|it is) right for "([^"\r\n]+)"\.$/.exec(warning);
     if (shared) return escape(`“${shared[2]}” will use the shared setting for ${shared[1]}. To use a separate value in this environment, change that setting before approving.`);

@@ -3,6 +3,8 @@ import { incidentEmailOffer } from '../domain/spec/runtime-observation.js';
 import { STAGED_PLAN_NOTE_PREFIX } from '../domain/plan/staged-plan-note.js';
 import type { PlanReport } from '../domain/plan/plan-report.js';
 
+export const startupMigrationWarning = 'Hypervibe does not undo database migrations or manual cloud changes. The app may run migrations when it deploys or starts.';
+
 // Recognize only the complete database summary recorded by the planner. If it
 // gains a new qualification, keep the full message visible as a warning.
 const databaseSummary = /^Database: (?:shared CPU|\d+ vCPU), \d+(?:\.\d+)? GB, about US\$\d+ a month plus storage\. New databases start with \d+ daily backups and \d+ days of point-in-time recovery; existing backup and recovery settings are preserved\. Deletion protection is (?:on|off)\.$/;

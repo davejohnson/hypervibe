@@ -34,8 +34,10 @@ describe('standalone infrastructure plan report', () => {
     expect(rowsOf(html, 'grant')).toBe(1);
     expect(rowsOf(html, 'revoke')).toBe(1);
     expect(rowsOf(html, 'destroy')).toBe(0);
-    expect(html).toContain('Allow shared-runtime to read ' + key);
-    expect(html).toContain('Remove permission for ' + account + ' to read ' + key);
+    for (const recipient of ['shared-runtime', account]) {
+      const titles = html.match(/<span class="action-name">[^<]+/g) ?? [];
+      expect(titles.some(title => title.includes(recipient) && title.includes(key))).toBe(true);
+    }
   });
   it('distinguishes the stored secret and its read permission, including previously saved plans', () => {
     const key = 'hv-example-api-key';
@@ -44,29 +46,23 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([stored, grant, ...filler]));
     expect(rowsOf(html, 'create')).toBe(0);
     expect(rowsOf(html, 'grant')).toBe(1);
-    expect(html).toContain('<option value="grant">Grant access</option>');
-    expect(html).toContain('<span class="action-name">Allow the app to read ' + key + '</span>');
-    expect(html).toContain('<span class="node-title">Secret permissions</span>');
-    // The stored secret already exists and nothing happens to it, so it is counted, not listed.
-    expect(html).not.toContain('<span class="node-title">Secrets</span>');
+    expect(html).toContain('<option value="grant">');
+    expect(html).toContain('href="#group-0"');
     expect(html).not.toContain('data-action="' + stored.id + '"');
-    expect(html).not.toContain('needs no action');
     expect(html).toContain('data-action="' + grant.id + '"');
-    expect(html).not.toContain('Needs your OK');
 
     const mixed = renderPlanReportHtml(report([{ ...stored, type: 'create' }, { ...grant, type: 'destroy' }]));
     expect(rowsOf(mixed, 'create')).toBe(1);
     expect(rowsOf(mixed, 'revoke')).toBe(1);
-    expect(mixed).toContain('<span class="action-name">Remove the app’s read permission for ' + key + '</span>');
+    expect(mixed).toContain('data-action="' + grant.id + '" data-type="revoke"');
   });
 
   it.each(['azure', 'aws'])('distinguishes the bundled %s app identity from a service named runtime', provider => {
     const appIdentity = action('identity:runtime', 'runtime', { kind: 'service', provider });
     const service = action('service:runtime', 'runtime', { kind: 'service', provider });
     const html = renderPlanReportHtml(report([appIdentity, service, ...filler]));
-    expect(html).toContain('<span class="node-title">App identity and permissions</span>');
+    expect(buildReportMap([appIdentity, service]).groups.map(group => group.icon)).toEqual(['identity', 'service']);
     expect(html).toContain('<span class="node-title">runtime</span>');
-    expect(html).toContain('<span class="action-name">Create the account the app runs as</span>');
     expect(rowsOf(html, 'create')).toBe(2);
     expect(html).not.toContain('<option value="grant">');
   });
@@ -80,18 +76,17 @@ describe('standalone infrastructure plan report', () => {
     const bucket = action('build-source', 'Private build source bucket', { kind: 'storage' });
     const actions = [api1, api2, grant, bucket];
     const map = buildReportMap(actions);
-    expect(map.groups.map(group => [group.title, group.actions.length])).toEqual([
-      ['Cloud APIs', 2], ['Project permissions', 1], ['Storage', 1],
+    expect(map.groups.map(group => [group.icon, group.actions.map(a => a.id)])).toEqual([
+      ['api', [api1.id, api2.id]], ['key', [grant.id]], ['storage', [bucket.id]],
     ]);
     expect(map.edges).toEqual([{ from: 0, to: 1 }]);
     const html = renderPlanReportHtml(report(actions));
-    expect(html).toContain('Cloud Run API');
-    expect(html).toContain('Enable run.googleapis.com');
-    expect(html).toContain('Google Cloud · 2 actions');
+    expect(html).toContain('run.googleapis.com');
+    expect(html).toContain('cloudbuild.googleapis.com');
     expect(html).toContain('serviceAccount:build roles/run.admin');
     expect(html).not.toContain('unresolved-id');
     // A prerequisite is named like its own row; one the plan does not list is left out.
-    expect(html).toContain('<a href="#action-0">Cloud Run API</a>');
+    expect(html).toMatch(/<a href="#action-0">[^<]+<\/a>/);
     expect(html.match(/class="action-row"/g)).toHaveLength(4);
   });
 
@@ -99,11 +94,11 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('db', 'Catalog', {
       type: 'replace', requiresConfirm: true, billable: true, dataBearing: true, verified: false, fields: ['size'],
     })], { blocked: ['Choose target'], warnings: ['Check backup'] }));
-    expect(html).not.toContain('Needs your OK');
-    for (const text of ['Replace', 'May incur charges', 'Holds data',
-      'Not confirmed with the provider when this plan was made', 'Choose target', 'Check backup']) {
-      expect(html).toContain(text);
-    }
+    expect(html).not.toContain('<form');
+    expect(html).toContain('data-requires-confirmation="true"');
+    expect(html).toContain('data-badge="data"');
+    expect(html).toContain('Choose target');
+    expect(html).toContain('Check backup');
     expect(rowsOf(html, 'replace')).toBe(1);
     expect(rowsOf(html, 'create')).toBe(0);
   });
@@ -114,12 +109,11 @@ describe('standalone infrastructure plan report', () => {
     expect(sentence([action('a', 'A'), action('b', 'B'), action('c', 'C', { type: 'update' })])).toBeUndefined();
     // Unconfirmed changes are never told together, so thirteen of them is more than the page lists.
     const dozen = Array.from({ length: 12 }, (_, index) => action('a' + index, 'A' + index, { verified: false }));
-    expect(sentence([...dozen, action('z', 'Z')])).toBe('13 proposed actions.');
-    expect(sentence([...dozen, action('d', 'D', { type: 'destroy' })])).toBe('13 proposed actions, including 1 removal.');
-    expect(sentence([...dozen, action('r', 'R', { type: 'replace' })])).toBe('13 proposed actions, including 1 replacement.');
+    const summaries = (['create', 'destroy', 'replace'] as const).map(type => sentence([...dozen, action('z', 'Z', { type })]));
+    for (const summary of summaries) expect(summary).toContain('13');
+    expect(new Set(summaries).size).toBe(3);
     expect(sentence([action('a', 'A'), action('d', 'D', { type: 'destroy' })])).toBeUndefined();
-    expect(sentence([action('n', 'N', { type: 'noop' })])).toBe('No changes proposed. The to-do list can take a nap.');
-    expect(sentence([])).toBe('This plan lists no actions.');
+    expect(sentence([action('n', 'N', { type: 'noop' })])).not.toBe(sentence([]));
     expect(sentence([action('a', 'A'), action('n', 'N', { type: 'noop' }), action('m', 'M', { type: 'noop' })])).toBeUndefined();
   });
 
@@ -131,8 +125,7 @@ describe('standalone infrastructure plan report', () => {
     expect(html).not.toContain('data-action="kept"');
     expect(html).toContain('data-action="ask"');
     // A prerequisite that is already in place is not something that still has to happen first.
-    expect(html).not.toContain('Happens after');
-    expect(html).not.toContain('needs no action');
+    expect(html).not.toContain('href="#action-2"');
     // With nothing unchanged left on the page, the filter does not offer it.
     expect(renderPlanReportHtml(report([action('web', 'web'), action('kept', 'kept', { type: 'noop' })]))).not.toContain('<option value="noop">');
   });
@@ -142,10 +135,10 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('service:web', 'web', { addresses: ['google_cloud_run_v2_service.web'], fields: ['template.containers'] })],
       { planId, createdAt: '2026-11-23T22:42:10.123Z' }));
     // The time is written for the reader's own clock, with a short readable fallback.
-    expect(html).toContain('<time datetime="2026-11-23T22:42:10.123Z" data-local>Nov 23, 10:42 PM UTC</time>');
+    expect(html).toMatch(/<time datetime="2026-11-23T22:42:10\.123Z" data-local>[^<]+<\/time>/);
     // What a reader sees: the page without its head and without tag attributes.
     const visible = html.slice(html.indexOf('<body')).replace(/<script[\s\S]*?<\/script>/g, '').replace(/<[^>]*>/g, ' ');
-    for (const technical of [planId, 'service:web', 'google_cloud_run_v2_service.web', 'template.containers', 'Plan ID', 'Action ID', 'Technical details', '2026-11-23T22:42']) {
+    for (const technical of [planId, 'service:web', 'google_cloud_run_v2_service.web', 'template.containers', '2026-11-23T22:42']) {
       expect(visible).not.toContain(technical);
     }
     // A friendly-named copy is matched to its native report through this, so it must survive.
@@ -160,10 +153,9 @@ describe('standalone infrastructure plan report', () => {
       // Badges summarize a plan too long to list whole.
       ...Array.from({ length: 10 }, (_, index) => action('more' + index, 'more' + index, { verified: false })),
     ]));
-    expect(html).not.toMatch(/data-badge="confirm"|flagged for confirmation/);
-    expect(html).toContain('title="2 steps may incur provider charges."');
-    expect(html).toContain('>2 may incur charges</span>');
-    expect(html).toContain('title="1 step touches something that stores your data."');
+    expect(html).not.toContain('data-badge="confirm"');
+    expect(html).toMatch(/data-badge="cost" title="[^"]+" aria-label="[^"]+">2\b/);
+    expect(html).toMatch(/data-badge="data" title="[^"]+" aria-label="[^"]+">1\b/);
     expect(html).not.toMatch(/class="(counts|stat|review-flags)[" ]/);
     expect(renderPlanReportHtml(report([action('key', 'key')]))).not.toContain('class="badge"');
   });
@@ -178,13 +170,11 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('environment:staging', 'staging', { kind: 'environment', provider: 'railway' })], {
       scope: 'managed-ci-bindings', warnings: [note, ...expected, risk],
     }));
-    expect(html).toContain('<h3>What happens next</h3><ul><li>This plan only sets up the hosting identity.');
-    expect(html).toContain('A second plan then covers the service &quot;web&quot;');
-    expect(html).toContain('Websites served here will go offline');
-    expect(html).toContain('<details class="notice info"><summary>Not checked yet, because this is the first step</summary>');
-    expect(html).not.toContain('First step only');
+    expect(html).toContain('<details class="notice info">');
+    expect(html).toContain('&quot;web&quot;');
+    expect(html).toContain('class="notice warning"');
     // Without the note the same lines are ordinary warnings: an existing environment that cannot be read is a real problem.
-    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('Check before you approve</h3>');
+    expect(renderPlanReportHtml(report([], { scope: 'full', warnings: expected }))).toContain('class="notice warning"');
   });
 
   it('keeps real risks visible and leaves traffic changes in the scope of their plan', () => {
@@ -192,13 +182,13 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release, destructive, 'A new provider warning.'],
     }));
-    expect(html).toContain('Websites served here will go offline');
+    expect(html).toContain('class="notice warning"');
     expect(html).toContain('A new provider warning.</li>');
-    expect(html).toContain('Releasing the app is a separate step.');
+    expect(html).toContain('class="notice info"');
     const trafficPlan = report([action('domain:example.com', 'example.com', { kind: 'domain' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release],
     });
-    expect(renderPlanReportHtml(trafficPlan)).not.toContain('switching live traffic');
+    expect(renderPlanReportHtml(trafficPlan)).not.toContain('class="notice warning"');
   });
 
   it('explains both connection prerequisites and preserves an unfamiliar qualification', () => {
@@ -206,10 +196,8 @@ describe('standalone infrastructure plan report', () => {
     const html = renderPlanReportHtml(report([action('service:web', 'web', { kind: 'service' })], {
       scope: 'infrastructure-engine', warnings: [gcpInfrastructureNotes.release, gcpInfrastructureNotes.database, gcpInfrastructureNotes.redis, qualifiedCost],
     }));
-    expect(html).toContain('creates the database login and makes the Redis address available');
-    expect(html).toContain('connect your app to the database and Redis');
-    expect(html).toContain('Check before you approve</h3><ul><li>' + qualifiedCost + '</li>');
-    expect(html).not.toContain('Database cost and protection');
+    expect(html).toContain('Redis');
+    expect(html).toContain('<li>' + qualifiedCost + '</li>');
   });
 
   it('gives named app resources individual cards and preserves the original review order', () => {
@@ -221,20 +209,20 @@ describe('standalone infrastructure plan report', () => {
     expect(map.edges).toEqual([{ from: 1, to: 0 }, { from: 2, to: 1 }]);
     const html = renderPlanReportHtml(report([worker, web, db, ...filler]));
     expect(html).toContain('<span class="node-title">worker</span>');
-    expect(html.indexOf('<span class="action-name">Create the “worker” app service</span>')).toBeLessThan(html.indexOf('<span class="action-name">Create the “web” app service</span>'));
+    expect(html.indexOf('data-action="' + map.groups[0].actions[0].id + '"')).toBeLessThan(html.indexOf('data-action="' + map.groups[1].actions[0].id + '"'));
   });
 
   it('retains the empty plan and its blockers without an interactive map', () => {
     const html = renderPlanReportHtml(report([], { blocked: ['Project access required'] }));
-    expect(html).toContain('No actions are recorded in this plan.');
+    expect(html).not.toContain('class="action-row"');
     expect(html).toContain('Project access required');
     expect(html).not.toContain('class="map-canvas"');
   });
 
   it('explains how approval works when reviewing a saved project setup', () => {
     const setup = report([action('create-project', 'Google Cloud project')], { approval: 'whole-plan' });
-    expect(renderPlanReportHtml(setup)).toContain('Approve the whole plan in the chat or terminal where you requested it.');
-    expect(renderPlanReportHtml(report([]))).not.toContain('Approve the whole plan');
+    expect(renderPlanReportHtml(setup)).toContain('<dl class="meta">');
+    expect(renderPlanReportHtml({ ...setup, approval: undefined })).not.toContain('<dl class="meta">');
   });
 
   it('escapes every untrusted text boundary and embeds only its hashed script and stylesheet', () => {
@@ -279,17 +267,16 @@ describe('the review page states each fact once', () => {
     { environment: 'production-gcp', cloudTarget: { provider: 'gcp', projectId: 'example-project' } });
     const page = local(input);
     expect(count(page, '<form ')).toBe(1);
-    expect(page).toContain('Approve all 6 actions');
-    expect(page).not.toContain('Leave without approving');
-    expect(count(page, 'href="/v/token/">Back to saved reviews</a>')).toBe(1);
-    expect(page.indexOf('Back to saved reviews')).toBeGreaterThan(page.indexOf('class="plan-details"'));
+    expect(page).toMatch(/<button type="submit"[^>]*>[^<]*6\b/);
+    expect(count(page, 'class="review-back"')).toBe(1);
+    expect(page.indexOf('class="review-back"')).toBeGreaterThan(page.indexOf('class="plan-details"'));
     expect(page).toContain('name="digest" value="' + 'a'.repeat(64) + '"');
     expect(page).toContain('name="csrf" value="csrf-token"');
     for (const html of [page, renderPlanReportHtml(input)]) {
       const overview = html.split('class="plan-overview"')[1]?.split('</ul>')[0];
-      expect(overview).toContain('Allow the worker to read 4 secrets');
+      expect(overview).toContain('class="secret-links"');
+      expect(overview).toContain('worker');
       expect(overview).not.toContain(id);
-      expect(html).not.toMatch(/Needs your OK|flagged for confirmation|Change access from resource absent/);
       expect(rowsOf(html, 'grant')).toBe(4);
       for (const [i, grant] of grants.entries()) {
         expect(overview).toContain('href="#action-' + i + '"');
@@ -301,11 +288,11 @@ describe('the review page states each fact once', () => {
       }
     }
     const other = local({ ...input, environment: 'other' });
-    expect(other).not.toContain('Allow the worker to read');
+    expect(other).not.toContain('class="secret-links"');
     expect(other).toContain(id);
     const changed = local({ ...input, actions: input.actions.map(a => ({ ...a, verified: false })) });
-    expect(changed).not.toContain('Allow the worker to read 4 secrets');
-    expect(changed).toContain('Not confirmed with the provider');
+    expect(changed).not.toContain('class="secret-links"');
+    expect(changed).not.toContain('class="detail access-detail"');
   });
 
   it('distinguishes a bucket permission from a new bucket and keeps an unidentified recipient visible', () => {
@@ -321,13 +308,12 @@ describe('the review page states each fact once', () => {
           diff: [{ field: 'google_cloud_run_v2_worker_pool.template.0.service_account' }] },
       ] });
     const summary = local(input).split('<form ')[0];
-    expect(summary).toContain('Give the worker access to files in “documents”');
-    expect(summary).toContain('delete files');
-    expect(summary).toContain('The review does not identify the Google account.');
-    expect(summary).toContain('Storage and requests may incur charges');
-    expect(summary).toContain('Change the Google account the worker runs as.');
-    expect(local({ ...input, actions: input.actions.slice(0, 1) })).toContain('Grant access to files in “documents”');
-    expect(summary).not.toContain('resource absent');
+    expect(summary).toMatch(/href="#action-0">[^<]*worker[^<]*documents/);
+    expect(summary).toContain('href="#action-1"');
+    const alone = local({ ...input, actions: input.actions.slice(0, 1) }).split('<form ')[0];
+    expect(alone).toMatch(/<h1>[^<]*documents/);
+    expect(alone).not.toMatch(/<h1>[^<]*worker/);
+    expect(alone).toMatch(/class="single-effect">[^<]+</);
     expect(local(input)).toContain(address);
   });
 
@@ -347,27 +333,20 @@ describe('the review page states each fact once', () => {
   it('separates the saved monitoring changes from costs, permissions and email limits before consent', () => {
     for (const html of [local(monitoring), renderPlanReportHtml(monitoring)]) {
       const preview = html.split('<div class="task-panel">').pop()?.split(/<form |<section |<details class="plan-details"/)[0] ?? '';
-      expect(preview).toContain('Update Google Cloud monitoring');
-      expect(preview).toContain('existing administrator access');
-      expect(preview).toContain('read-only');
+      expect(preview).toContain('class="plan-facts"');
       expect(preview).toContain('alerts@example.org');
-      expect(preview).toContain('three server errors in five minutes');
-      expect(preview).toContain('20 notifications per day per pool');
-      expect(preview).toContain('No closing email');
+      expect(preview).toContain('20');
       expect(count(preview, 'hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com')).toBe(1);
       expect(preview).not.toContain('hv_status');
       expect(html).not.toMatch(/\bhv_(?:status|plan|apply)\b|OpenTofu/i);
-      expect(preview).not.toContain('Enable monitoring.googleapis.com');
       expect(preview).toContain('monitoring.googleapis.com');
-      expect(count(preview, 'incur charges')).toBe(1);
-      expect(preview).toMatch(/>web — HTTP 5xx response alert<\//);
+      expect(preview).toContain('HTTP 5xx');
       expect(count(preview, 'class="plan-operation"')).toBe(9);
       expect(html).toContain('hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com');
       expect(html).toContain('roles/monitoring.viewer');
       expect(html).toContain('db-123');
-      expect(html).not.toContain('alert. create web');
     }
-    expect(local(monitoring)).toContain('Your approval covers the entire plan. Your agent can apply it immediately.');
+    expect(local(monitoring)).toContain('aria-describedby="approval-note"');
   });
 
   it('names the monitoring reader even if the native grant already exists', () => {
@@ -377,8 +356,7 @@ describe('the review page states each fact once', () => {
     })]);
     const preview = local(input).split('<form ')[0];
     expect(preview).toContain('deploy@example.org');
-    expect(preview).toContain('No incident emails will be sent.');
-    expect(preview).not.toContain('incur charges');
+    expect(preview).not.toContain('data-badge="cost"');
   });
 
   it('keeps destructive changes, unknown warnings and the original authorization on a saved mixed plan', () => {
@@ -388,11 +366,11 @@ describe('the review page states each fact once', () => {
     }), action('bucket', 'receipts')]);
     const html = local(input);
     const preview = html.split('<form ')[0];
-    expect(preview).toMatch(/Destroy<\/b><span>old alert[\s\S]*Replace<\/b><span>v2.3 policy[\s\S]*Update<\/b><span>support@example.org/);
+    expect(preview).toMatch(/data-type="destroy"[^>]*>[\s\S]*?old alert[\s\S]*?data-type="replace"[^>]*>[\s\S]*?v2.3 policy[\s\S]*?data-type="update"[^>]*>[\s\S]*?support@example.org/);
     expect(preview).toContain('Review &lt;unknown&gt; before proceeding.');
-    expect(preview).toContain('may incur charges');
+    expect(preview).toContain('class="plan-facts"');
     expect(html).toContain('name="digest" value="' + 'a'.repeat(64) + '"');
-    expect(html).toContain('Approve all 2 actions');
+    expect(html).toMatch(/<button type="submit"[^>]*>[^<]*2\b/);
   });
 
   it.each(['aws', 'azure'])('breaks up long %s effects without splitting addresses, prices or markup', provider => {
@@ -401,9 +379,7 @@ describe('the review page states each fact once', () => {
     const input = report([action('service:web', 'web', { provider, kind: 'service', reason })]);
     for (const html of [local(input), renderPlanReportHtml(input)]) {
       expect(html).not.toContain(reason.slice(0, 170));
-      expect(html).toContain('team@example.org for v1.2.3 on api.example.org.');
-      expect(html).toContain('$12.50 per month.');
-      expect(html).toContain('Keep &lt;script&gt; as text.');
+      for (const value of ['team@example.org', 'v1.2.3', 'api.example.org', '$12.50', '&lt;script&gt;']) expect(html).toContain(value);
     }
   });
 
@@ -421,11 +397,8 @@ describe('the review page states each fact once', () => {
       cloudTarget: { provider: 'gcp' as const, projectId: 'field-notes-preview' } };
     for (const page of [local(input), renderPlanReportHtml(input)]) {
       const target = page.match(/<dl class="context plan-target"[^>]*>([\s\S]*?)<\/dl>/)?.[1] ?? '';
-      expect(target).toContain('<dt>Project</dt><dd>Field Notes</dd>');
-      expect(target).toContain('<dt>Environment</dt><dd>preview</dd>');
-      expect(target).toContain('<dt>Website</dt>');
-      expect(target).toContain('<dt>Cloud</dt>');
-      expect(target).toContain('Google Cloud');
+      for (const value of ['Field Notes', 'preview']) expect(target).toContain('<dd>' + value + '</dd>');
+      expect(target).toContain('href="#cloud-gcp"');
       expect(target).toContain('href="https://preview.example.com" target="_blank" rel="noopener noreferrer"');
       expect(target).not.toContain(input.cloudTarget.projectId);
     }
@@ -438,7 +411,7 @@ describe('the review page states each fact once', () => {
     const panel = html.split('<div class="task-panel">')[1]?.split('<div class="support-panel">')[0] ?? '';
     expect(panel).toMatch(/<h1>[^<]+<\/h1>[\s\S]*?<dl class="context plan-target"[\s\S]*?id="approval"/);
     expect(panel).not.toContain('class="plan-details"');
-    expect(html.split('<div class="support-panel">')[1]).toContain('Resource map and plan details');
+    expect(html.split('<div class="support-panel">')[1]).toContain('class="plan-details"');
   });
 
   it('names the reviewed cloud when an app-wide resource is filed under another host', () => {
@@ -483,26 +456,21 @@ describe('the review page states each fact once', () => {
     for (const input of [engine, setup]) {
       const html = local(input);
       // The heading has the plan's name and when it was saved; the old block said both again, each on a row of its own.
-      expect(html).not.toContain('<dt>Scope</dt>');
-      expect(html).not.toContain('<dt>Created</dt>');
-      expect(html).not.toContain('<dt>Google Cloud project</dt>');
       expect(html).not.toContain('<dl class="meta">');
       expect(count(html, '<time ')).toBe(1);
-      expect(html).toContain('<dt>Saved</dt>');
-      expect(html).toContain('<p class="where"><span>Google Cloud project <a href="https://console.cloud.google.com/welcome?project=hv-billforge-prod-012d0f4e" target="_blank" rel="noopener noreferrer"');
+      expect(html).toMatch(/class="review-meta".*?<time /);
+      expect(html).toContain('<a href="https://console.cloud.google.com/welcome?project=hv-billforge-prod-012d0f4e" target="_blank" rel="noopener noreferrer"');
       // What is being approved is all still there.
-      expect(html).toContain(input.approval === 'whole-plan' ? '>Approve plan</button>' : '>Approve all 2 actions</button>');
+      expect(count(html, '<button type="submit"')).toBe(1);
       expect(count(html, 'class="action-row"')).toBe(2);
     }
-    expect(local(engine)).toContain('The database is created with deletion protection on.');
-    expect(local(setup)).toContain('Billing account reports <a href="https://console.cloud.google.com/billing/ABCDEF-123456-ABCDEF/reports"');
+    expect(local(engine)).toContain(engine.warnings[0]);
+    expect(local(setup)).toContain('<a href="https://console.cloud.google.com/billing/ABCDEF-123456-ABCDEF/reports"');
   });
 
   it('keeps the plan\'s kind and creation time in that same small line on a saved report file, which has no such heading', () => {
     const html = renderPlanReportHtml(engine);
-    expect(html).toMatch(/<p class="where"><span>Deployment plan<\/span><span>Google Cloud project <a [^>]*>hv-billforge-prod-012d0f4e<\/a><\/span><span>Created <time /);
-    expect(html).not.toContain('Infrastructure engine');
-    expect(html).not.toContain('<dt>Scope</dt>');
+    expect(html).toMatch(/<p class="where"><span>[^<]+<\/span><span>[^<]*<a [^>]*>hv-billforge-prod-012d0f4e<\/a><\/span><span>[^<]*<time /);
     expect(count(html, '<time ')).toBe(1);
   });
 

@@ -219,6 +219,11 @@ CLI/MCP explanations, approvals and errors:
   such as “Grant the app permission to read files.” Keep execution logs and
   engine narration in the audit record. Test the whole rendered review,
   including disclosures, against both saved and newly generated plans.
+  Choose headings, groups and approval scope from the recorded action and
+  resource type. A description can be a whole sentence. Never treat it as the
+  project name or read a rendered title back to decide what the plan does.
+  Test the operation, target, recipient, risks and approval behavior. A copy
+  edit that preserves those facts should pass without updating a test.
 - **Explain failures from evidence.** Say what worked, what remains incomplete
   and the supported next action. Unknown does not mean absent or permission
   denied. A retry or administrator invitation must address the observed failure.
