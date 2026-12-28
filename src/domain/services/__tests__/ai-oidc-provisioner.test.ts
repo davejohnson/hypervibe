@@ -261,7 +261,10 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
     const issuers: Array<Record<string, unknown>> = [];
     const serviceAccounts: Array<Record<string, unknown>> = [];
     const rules: Array<Record<string, unknown>> = [];
-    const workspaceMemberships: Array<{ saId: string; workspaceId: string }> = [];
+    const workspaceMemberships: Array<{ service_account_id: string; workspace_id: string; workspace_role: string }> = [];
+    const defaultMembership = {
+      service_account_id: 'svac_1', workspace_id: 'wrkspc_default_1', workspace_role: 'workspace_user', implicit: true,
+    };
 
     const server = await startMockServer((req, res) => {
       expect(req.headers['anthropic-version']).toBe(ANTHROPIC_ADMIN_API_VERSION);
@@ -282,7 +285,7 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
         return;
       }
       if (req.method === 'GET' && pathOnly === '/v1/organizations/service_accounts') {
-        sendJson(res, 200, { data: serviceAccounts, has_more: false });
+        sendJson(res, 200, { data: serviceAccounts, next_page: null });
         return;
       }
       if (req.method === 'POST' && pathOnly === '/v1/organizations/service_accounts') {
@@ -291,14 +294,24 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
         sendJson(res, 200, sa);
         return;
       }
-      if (req.method === 'POST' && /^\/v1\/organizations\/service_accounts\/[^/]+\/workspaces$/.test(pathOnly!)) {
-        const saId = pathOnly!.split('/')[4]!;
-        workspaceMemberships.push({ saId, workspaceId: String(req.body?.workspace_id) });
-        sendJson(res, 200, { workspace_id: req.body?.workspace_id });
+      if (pathOnly === '/v1/organizations/service_accounts/svac_1/workspaces') {
+        if (req.method === 'GET') {
+          sendJson(res, 200, new URLSearchParams(query).get('page') === 'member+/='
+            ? { data: workspaceMemberships, next_page: null }
+            : { data: [defaultMembership], next_page: workspaceMemberships.length ? 'member+/=' : null });
+          return;
+        }
+        if (!req.body?.workspace_role) {
+          sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'workspace_role: Field required' } });
+          return;
+        }
+        const membership = { service_account_id: 'svac_1', workspace_id: 'wrkspc_prod_2', workspace_role: 'workspace_developer' };
+        workspaceMemberships.push(membership);
+        sendJson(res, 200, membership);
         return;
       }
       if (req.method === 'GET' && pathOnly === '/v1/organizations/federation_issuers') {
-        sendJson(res, 200, { data: issuers, has_more: false });
+        sendJson(res, 200, { data: issuers, next_page: null });
         return;
       }
       if (req.method === 'POST' && pathOnly === '/v1/organizations/federation_issuers') {
@@ -308,11 +321,11 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
         return;
       }
       if (req.method === 'GET' && pathOnly === '/v1/organizations/federation_rules') {
-        sendJson(res, 200, { data: rules, has_more: false });
+        sendJson(res, 200, { data: rules, next_page: null });
         return;
       }
       if (req.method === 'POST' && pathOnly === '/v1/organizations/federation_rules') {
-        const rule = { id: `fdrl_${rules.length + 1}`, ...req.body, archived_at: null };
+        const rule = { id: `fdrl_${rules.length + 1}`, ...req.body, archived_at: null, applies_to_all_workspaces: false, workspace_ids: [] };
         rules.push(rule);
         sendJson(res, 200, rule);
         return;
@@ -343,7 +356,8 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
       issuerId: 'fdis_1',
       created: { issuer: true, serviceAccount: true, rule: true },
     });
-    expect(workspaceMemberships).toEqual([{ saId: 'svac_1', workspaceId: 'wrkspc_prod_2' }]);
+    expect(server.requests.find((r) => r.method === 'POST' && r.url.endsWith('/workspaces'))?.body)
+      .toEqual({ workspace_id: 'wrkspc_prod_2', workspace_role: 'workspace_developer' });
 
     const issuerPost = server.requests.find((r) => r.method === 'POST' && r.url.endsWith('/federation_issuers'));
     expect(issuerPost?.body).toMatchObject({ issuer_url: GCP_OIDC_ISSUER, jwks: { type: 'discovery' } });
@@ -361,26 +375,103 @@ describe('one-click AI OIDC provisioner (OpenAI & Anthropic)', () => {
     expect((rulePost?.body?.match as { claims?: Record<string, string> })?.claims?.event_name).toBeUndefined();
     expect(buildAiOidcSpecPatch(cloudRunRes, worker).value).toMatchObject({ environments: ['production'], services: ['worker'] });
 
-    // Idempotent re-run creates no duplicate issuer, service account, or rule
-    const postsBefore = server.requests.filter((r) => r.method === 'POST' && !r.url.endsWith('/workspaces')).length;
-    const second = await provisionAnthropicWorkloadIdentity({
-      adminOAuthToken: 'sk-ant-oat01-org-admin-token',
-      projectName: 'demo-app',
-      target: worker,
-      workspaceId: 'wrkspc_prod_2',
-      baseUrl: server.baseUrl,
-    });
-    expect(second.created).toEqual({ issuer: false, serviceAccount: false, rule: false });
-    expect(server.requests.filter((r) => r.method === 'POST' && !r.url.endsWith('/workspaces')).length).toBe(postsBefore);
-    const again = () => provisionAnthropicWorkloadIdentity({
+    // Reusing the workspace must not overwrite a role, even with the same value.
+    const postsBefore = server.requests.filter((r) => r.method === 'POST').length;
+    const again = (workspaceId = 'wrkspc_prod_2') => provisionAnthropicWorkloadIdentity({
       adminOAuthToken: 'sk-ant-oat01-org-admin-token', projectName: 'demo-app', target: worker,
-      workspaceId: 'wrkspc_prod_2', baseUrl: server.baseUrl,
+      workspaceId, baseUrl: server.baseUrl,
     });
-    rules.unshift({ ...rules[0], id: 'other', workspace_id: 'wrkspc_default_1' },
-      { ...rules[0], id: 'wrong-scope', oauth_scope: 'org:admin' });
+    expect((await again()).created).toEqual({ issuer: false, serviceAccount: false, rule: false });
+    workspaceMemberships[0]!.workspace_role = 'workspace_restricted_developer';
+    await expect(again()).rejects.toThrow(/workspace role/i);
+    workspaceMemberships[0]!.workspace_role = 'workspace_developer';
+    const original = rules[0]!;
+    rules.unshift({ ...original, id: 'other', workspace_id: 'wrkspc_default_1' },
+      { ...original, id: 'wrong-scope', oauth_scope: 'org:admin' });
     expect((await again()).federationRuleId).toBe('fdrl_1');
-    rules.push({ ...rules[2], id: 'old', match: { claims: { email: worker.gcpServiceAccountEmail } } });
+    expect((await again('wrkspc_default_1')).federationRuleId).toBe('other');
+    rules.unshift({ ...original, id: 'broad', applies_to_all_workspaces: true },
+      { ...original, id: 'multi', workspace_ids: ['wrkspc_prod_2', 'wrkspc_default_1'] });
+    original.workspace_id = null;
+    original.workspace_ids = ['wrkspc_prod_2'];
+    expect((await again()).federationRuleId).toBe('fdrl_1');
+    expect(server.requests.filter((r) => r.method === 'POST').length).toBe(postsBefore);
+    rules.push({ ...original, id: 'old', match: { claims: { email: worker.gcpServiceAccountEmail } } });
     await expect(again()).rejects.toThrow(/email-only/);
+  });
+
+  it('resumes Anthropic setup after account creation and stops on uncertain workspace access', async () => {
+    const account = {
+      id: 'svac_old', name: 'hypervibe-123456789012345678901-demo-app-production', organization_role: 'developer',
+    };
+    const membership = { service_account_id: account.id, workspace_id: 'wrkspc_prod', workspace_role: 'workspace_developer' };
+    const implicitOnly = {
+      data: [{ service_account_id: account.id, workspace_id: 'wrkspc_default', workspace_role: 'workspace_user', implicit: true }],
+      next_page: null,
+    };
+    let memberships: unknown = implicitOnly;
+    const otherRule = {
+      id: 'other', issuer_id: 'other-issuer', target: { type: 'service_account', service_account_id: account.id },
+      applies_to_all_workspaces: true, workspace_ids: [] as string[],
+    };
+    const rules = [otherRule];
+    let response = { status: 409, body: {} };
+    const server = await startMockServer((req, res) => {
+      const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+      switch (pathname) {
+        case '/v1/organizations/me':
+          return sendJson(res, 200, { id: 'org_1' });
+        case '/v1/organizations/workspaces':
+          return sendJson(res, 200, searchParams.get('after_id') === 'wrkspc_other'
+            ? { data: [{ id: 'wrkspc_prod', name: 'demo-app' }], has_more: false }
+            : { data: [{ id: 'wrkspc_other', name: 'Other' }], has_more: true, last_id: 'wrkspc_other' });
+        case '/v1/organizations/service_accounts':
+          if (req.method === 'POST') return sendJson(res, 409, {});
+          return sendJson(res, 200, searchParams.get('page') === 'sa/2'
+            ? { data: [account], next_page: null }
+            : { data: [{ ...account, name: 'other', id: 'svac_other' }], next_page: 'sa/2' });
+        case '/v1/organizations/service_accounts/svac_old/workspaces':
+          return req.method === 'GET' ? sendJson(res, 200, memberships) : sendJson(res, response.status, response.body);
+        case '/v1/organizations/federation_rules':
+          return sendJson(res, 200, req.method === 'GET' ? { data: rules, next_page: null } : { id: 'created' });
+        case '/v1/organizations/federation_issuers':
+          return sendJson(res, 200, req.method === 'GET' ? { data: [], next_page: null } : { id: 'created' });
+        default:
+          return sendJson(res, 404, {});
+      }
+    });
+    closers.push(server.close);
+    const resume = () => provisionAnthropicWorkloadIdentity({
+      adminOAuthToken: 'org-admin-token', projectName: 'demo-app', baseUrl: server.baseUrl,
+      target: { kind: 'cloudrun', environment: 'production', service: 'worker',
+        gcpServiceAccountEmail: 'hv-runtime@demo-proj.iam.gserviceaccount.com', subject: '123456789012345678901' },
+    });
+    const posts = () => server.requests.filter(r => r.method === 'POST').map(r => r.url);
+    const add = '/v1/organizations/service_accounts/svac_old/workspaces';
+    await expect(resume()).rejects.toThrow(/another federation rule/i);
+    otherRule.applies_to_all_workspaces = false;
+    otherRule.workspace_ids = ['wrkspc_prod'];
+    await expect(resume()).rejects.toThrow(/another federation rule/i);
+    expect(posts()).toEqual([]);
+    otherRule.workspace_ids = ['wrkspc_other'];
+    await expect(resume()).rejects.toThrow(/HTTP 409/);
+    expect(posts()).toEqual([add]);
+    response = { status: 200, body: { ...membership, workspace_id: 'wrkspc_other' } };
+    await expect(resume()).rejects.toThrow(/membership/i);
+    expect(posts()).toEqual([add, add]);
+    memberships = { data: [{ ...membership, service_account_id: 'svac_other' }], next_page: null };
+    await expect(resume()).rejects.toThrow(/membership/i);
+    memberships = { data: [] };
+    await expect(resume()).rejects.toThrow(/incomplete list/i);
+    expect(posts()).toEqual([add, add]);
+    memberships = implicitOnly;
+    account.organization_role = 'admin';
+    await expect(resume()).rejects.toThrow(/developer service account/i);
+    expect(posts()).toEqual([add, add]);
+    account.organization_role = 'developer';
+    response = { status: 200, body: membership };
+    expect((await resume()).created).toEqual({ issuer: true, serviceAccount: false, rule: true });
+    expect(posts().slice(2)).toEqual([add, '/v1/organizations/federation_issuers', '/v1/organizations/federation_rules']);
   });
 
   it('runs the local 127.0.0.1 paste page round-trip for OpenAI, returns a valid hv_spec patch, and never leaks the admin key', async () => {
