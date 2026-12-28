@@ -1,4 +1,5 @@
 import type { CommandContext } from './context.js';
+import type { FailureDiagnostic } from '../domain/errors/failure-diagnostic.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
@@ -57,7 +58,7 @@ async function serverRequest(ctx: CommandContext, project: Project, target: Pick
   };
 }
 
-export async function planGcpSharedDatabaseRemoval(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[] }> {
+export async function planGcpSharedDatabaseRemoval(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[]; diagnostics?: FailureDiagnostic[] }> {
   const environments = ctx.repos.environments.findByProjectId(params.project.id);
   const named = params.environmentName ? environments.filter((environment) => environment.name === params.environmentName) : environments;
   const targets = googleTargets(named);
@@ -73,7 +74,7 @@ export async function planGcpSharedDatabaseRemoval(ctx: CommandContext, params: 
   const request = await serverRequest(ctx, params.project, target);
   if ('blocked' in request) return { blocked: [request.blocked] };
   const planned = await sharedDatabase.planServerRemoval(request);
-  if ('blocked' in planned) return { blocked: [planned.blocked] };
+  if ('blocked' in planned) return { blocked: [planned.blocked], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   if ('none' in planned) return { blocked: [`${params.project.name} has no shared database server in ${target.gcpProjectId} (${target.region}). There is nothing to remove.`] };
   return recordEnginePlan({
     projectId: params.project.id, environmentId: target.anchor.id, environmentName: target.anchor.name, specRevision: params.specRevision,

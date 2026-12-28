@@ -1045,13 +1045,19 @@ export function boundEngine(auth: EngineContext['auth']): SharedDatabaseEngine {
   return {
     async plan(configuration, state, planId, review, destroy) {
       const engine = await openTofuEngine();
-      if ('blocked' in engine) return { ok: false, error: engine.blocked };
+      if ('blocked' in engine) return { ok: false, error: engine.blocked, ...(engine.diagnostic ? { diagnostic: engine.diagnostic } : {}) };
       const planned = await engine.plan({ backend: gcpEngineBackend, configuration, auth, state, planId, verifyPlannedChanges: review, ...(destroy ? { destroy } : {}) });
-      return planned.ok ? planned : { ok: false, error: redactEngineOutput(planned.error, auth.redact) };
+      return planned.ok ? planned : { ok: false, error: redactEngineOutput(planned.error, auth.redact), ...(planned.diagnostic ? { diagnostic: planned.diagnostic } : {}) };
     },
     async apply(state, planId, segment, review) {
       const engine = await openTofuEngine();
-      if ('blocked' in engine) return { outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'not_started' as const])), diagnostics: [engine.blocked] };
+      if ('blocked' in engine) {
+        return {
+          outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'not_started' as const])),
+          diagnostics: [engine.blocked],
+          ...(engine.diagnostic ? { structuredDiagnostics: [engine.diagnostic] } : {}),
+        };
+      }
       const outcome = await engine.apply({ backend: gcpEngineBackend, auth, state, planId, segment, approvedAddresses: segment.addresses, verifySavedPlan: review });
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, auth.redact)) };
     },
@@ -1462,7 +1468,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     others: ctx.repos.environments.findByProjectId(project.id).filter((other) => other.id !== context.environment.id)
       .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
   });
-  if (placed && 'blocked' in placed) return { blocked: [placed.blocked] };
+  if (placed && 'blocked' in placed) return { blocked: [placed.blocked], ...(placed.diagnostic ? { diagnostics: [placed.diagnostic] } : {}) };
   const boundDatabase = placed ? undefined : gcpDatabaseLocation(context.gcpProjectId, engineBinding);
   // An instance not recorded yet is one this environment is about to own, so it gets the defaults.
   const database = boundDatabase ?? gcpDatabaseLocation(context.gcpProjectId, { database: {
@@ -1749,7 +1755,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   const engine = await openTofuEngine();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   const boundServiceEntries = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; workerPoolName?: string }> }).services ?? {};
   const boundServices = Object.keys(boundServiceEntries);
   const retainedQueueWorkers = boundServices.filter((name) => Boolean(boundServiceEntries[name]?.serviceId)
@@ -1878,7 +1884,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     planId = crypto.randomUUID();
     planned = await planEnvironment();
   }
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   // A create for something that already exists means engine state lost track of it (for example,
   // an apply interrupted mid-create). Adopt it only with proof it is ours; otherwise block.
   const leftovers = await findOwnLeftovers(token, context, environmentName, planned.actions, databaseSpec && !placed && checkCreatingInstance ? instanceName : undefined,
@@ -1887,7 +1893,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (leftovers.databaseInstance || leftovers.buckets.length) {
     planId = crypto.randomUUID();
     planned = await planEnvironment(leftovers);
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   }
   // Queues, services and buckets recorded only in engine state are Hypervibe's own: the state belongs to this
   // environment alone. They get there when queue bindings were not yet recorded, or when an apply was cut off
@@ -1902,7 +1908,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     boundServices.push(...strayServices);
     planId = crypto.randomUUID();
     planned = await planEnvironment(leftovers);
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   }
   if (planned.blockers.length) return { blocked: planned.blockers };
   if ((host || protectedHost) && (planned.unmanagedDeletes.some(a => a.startsWith('google_sql_')) || planned.actions.some(action =>
@@ -1965,7 +1971,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     imageRepository = { planId: crypto.randomUUID(), state: imageRepositoryState(project.id, context.region, environmentProjectId) };
     const repositoryPlanned = await engine.plan({ backend: gcpEngineBackend, configuration: imageRepositoryConfiguration(context.gcpProjectId, context.region),
       auth: context.auth, state: imageRepository.state, planId: imageRepository.planId });
-    if (!repositoryPlanned.ok) return { blocked: [redactEngineOutput(repositoryPlanned.error, context.auth.redact)] };
+    if (!repositoryPlanned.ok) return { blocked: [redactEngineOutput(repositoryPlanned.error, context.auth.redact)], ...(repositoryPlanned.diagnostic ? { diagnostics: [repositoryPlanned.diagnostic] } : {}) };
     if (repositoryPlanned.blockers.length) return { blocked: repositoryPlanned.blockers };
     imageRepositoryActions = repositoryPlanned.actions.filter((action) => action.type !== 'noop');
     if (!imageRepositoryActions.length) imageRepository = undefined;

@@ -23,6 +23,7 @@ import { dnsZoneIdentity } from '../services/dns-policy.service.js';
 import { RunRepository } from '../../adapters/db/repositories/run.repository.js';
 import type { Run, RunReceipt } from '../entities/run.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
+import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineSegmentResult } from '../ports/infrastructure-engine.port.js';
 import { engineGroupActionType, structuredEngineOperations } from './engine-operations.js';
 import { planNoticeSchema } from './plan-notices.js';
@@ -847,18 +848,53 @@ export type EngineSegmentHandler = (
   context: ActionExecutionContext
 ) => Promise<EngineSegmentResult>;
 
+const MAX_ACTION_DIAGNOSTICS = 20;
+
 /** Collapses per-address engine outcomes into one truthful action result. */
 export function engineSegmentActionResult(action: PlanAction, segment: EngineActionSegment, result: EngineSegmentResult): ActionResult {
   const outcomes = segment.addresses.map((address) => result.outcomes[address] ?? 'not_started');
   const diagnostics = result.diagnostics.join('\n') || undefined;
-  const data = { engineSegment: segment.id, outcomes: Object.fromEntries(segment.addresses.map((a, i) => [a, outcomes[i]])) };
+  const succeeded = outcomes.every((outcome) => outcome === 'succeeded');
+  const actionDiagnostics: FailureDiagnostic[] = [];
+  if (!succeeded) {
+    const addressSet = new Set(segment.addresses);
+    const seen = new Set<string>();
+    const addDiagnostic = (diag: FailureDiagnostic) => {
+      if (actionDiagnostics.length >= MAX_ACTION_DIAGNOSTICS) return;
+      const key = `${diag.category}|${diag.stage ?? ''}|${diag.providerCode ?? ''}|${diag.httpStatus ?? ''}|${diag.summary ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      actionDiagnostics.push(diag);
+    };
+    if (result.addressDiagnostics) {
+      for (const address of segment.addresses) {
+        const entries = result.addressDiagnostics[address];
+        if (entries?.length) {
+          for (const entry of entries) addDiagnostic(entry);
+        }
+      }
+    }
+    // Keep genuinely shared segment-wide failures (no resource address, or matching this action's addresses)
+    // without leaking another resource's specific failure onto an unrelated action.
+    for (const segDiag of result.structuredDiagnostics ?? []) {
+      const addresses = segDiag.addresses;
+      if (!addresses || addresses.length === 0 || addresses.some((entry) => addressSet.has(entry.address))) {
+        addDiagnostic(segDiag);
+      }
+    }
+  }
+  const data: Record<string, unknown> = {
+    engineSegment: segment.id,
+    outcomes: Object.fromEntries(segment.addresses.map((a, i) => [a, outcomes[i]])),
+    ...(actionDiagnostics.length > 0 ? { diagnostics: actionDiagnostics } : {}),
+  };
   if (outcomes.some((outcome) => outcome === 'failed')) {
     return { success: false, message: `OpenTofu failed to change ${action.resource.name}.`, error: diagnostics ?? 'Engine apply failed.', data };
   }
   if (outcomes.some((outcome) => outcome === 'unknown')) {
     return { success: false, status: 'pending', message: `The outcome for ${action.resource.name} is unknown. Observe it with hv_status before planning a retry.`, error: diagnostics, data };
   }
-  if (outcomes.every((outcome) => outcome === 'succeeded')) {
+  if (succeeded) {
     return { success: true, message: `OpenTofu applied ${segment.addresses.length} change(s) for ${action.resource.name}.`, data };
   }
   return { success: false, status: 'blocked', message: `OpenTofu did not start changes for ${action.resource.name}.`, error: diagnostics, data };

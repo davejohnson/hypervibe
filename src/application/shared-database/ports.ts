@@ -1,3 +1,4 @@
+import type { FailureDiagnostic } from '../../domain/errors/failure-diagnostic.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import type { EngineActionSegment, EngineConfiguration, EngineSegmentResult, EngineStateIdentity } from '../../domain/ports/infrastructure-engine.port.js';
@@ -68,7 +69,7 @@ export interface SharedDatabaseEngine {
    * from the saved plan, before it is applied. Unless it answers true the plan is not saved, or nothing is applied.
    */
   plan(configuration: EngineConfiguration, state: EngineStateIdentity, planId: string, review: EnginePlanReview, destroy?: boolean): Promise<
-    { ok: true; actions: PlanAction[]; blockers: string[]; segment: Omit<EngineActionSegment, 'addresses'> } | { ok: false; error: string }>;
+    { ok: true; actions: PlanAction[]; blockers: string[]; segment: Omit<EngineActionSegment, 'addresses'> } | { ok: false; error: string; diagnostic?: FailureDiagnostic }>;
   apply(state: EngineStateIdentity, planId: string, segment: EngineActionSegment, review: EnginePlanReview): Promise<EngineSegmentResult>;
 }
 

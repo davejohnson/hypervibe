@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { FailureDiagnostic } from '../../domain/errors/failure-diagnostic.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { TenantServer, TenantSession } from '../../adapters/providers/database/tenant-database.js';
 import type { SharedDatabaseCloud, SqlSession } from './ports.js';
@@ -11,7 +12,8 @@ export class Stop extends Error {
     this.name = 'Stop';
   }
 }
-export const blocked = (message: string) => new Stop({ success: false, status: 'blocked', message });
+export const blocked = (message: string, diagnostic?: FailureDiagnostic) =>
+  new Stop({ success: false, status: 'blocked', message, ...(diagnostic ? { data: { diagnostics: [diagnostic] } } : {}) });
 export const pending = (message: string) => new Stop({ success: false, status: 'pending', message });
 
 /** Said whenever two changes to the server meet. It is never a sign of damage: the second one simply runs again. */

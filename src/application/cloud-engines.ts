@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import type { FailureDiagnostic } from '../domain/errors/failure-diagnostic.js';
 import type { DailyBucketArchive } from '../domain/services/daily-bucket-backup.service.js';
 import type { writeEngineCiWorkflow } from './engine-ci-workflow.js';
 import { awsCostReview, azureCostReview, gcpCostReview, type EnvironmentCostReview } from './environment-costs.js';
@@ -33,6 +34,7 @@ export interface EngineReleaseParams {
 }
 export type EnginePlanOutcome = InfrastructurePlanResult | {
   blocked: string[];
+  diagnostics?: FailureDiagnostic[];
   missingOutsideKeys?: string[];
   suggestedDns?: DnsSpec;
   suggestedDnsHostname?: string;
@@ -115,9 +117,9 @@ export interface CloudEngine {
   observeBucketBackup?(project: Project, environment: Environment, spec: EnvironmentSpec, storageName: string): Promise<
     { source: string; archive: string; latestAt: string; startedAt?: string; archiveLocation?: string; recoveryPoints?: Array<{ date: string; manifestKey: string }> } | undefined>;
   /** Removes the app's shared database server, which belongs to no single environment, as a reviewed plan of its own. */
-  planSharedDatabaseRemoval?(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[] }>;
+  planSharedDatabaseRemoval?(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[]; diagnostics?: FailureDiagnostic[] }>;
   /** Removes a whole environment as one reviewed plan. */
-  planTeardown?(ctx: CommandContext, params: EnginePlanParams & { deleteFinalSnapshot?: boolean }): Promise<InfrastructurePlanResult | { blocked: string[] }>;
+  planTeardown?(ctx: CommandContext, params: EnginePlanParams & { deleteFinalSnapshot?: boolean }): Promise<InfrastructurePlanResult | { blocked: string[]; diagnostics?: FailureDiagnostic[] }>;
   /**
    * Removes what Hypervibe's own setup created in the cloud, once nothing depends on it: the whole
    * project on Google, Hypervibe's account access on AWS. A preview until called again with that
@@ -294,7 +296,7 @@ export function cloudEngineForPlan(document: PlanRunDocument, spec: ProjectSpec,
 }
 
 /** Plans removing the app's shared database server on the cloud that has one. */
-export async function planSharedDatabaseRemoval(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[] }> {
+export async function planSharedDatabaseRemoval(ctx: CommandContext, params: { project: Project; specRevision: number; environmentName?: string }): Promise<InfrastructurePlanResult | { blocked: string[]; diagnostics?: FailureDiagnostic[] }> {
   const engine = cloudEngines.find((candidate) => candidate.planSharedDatabaseRemoval);
   return engine?.planSharedDatabaseRemoval ? engine.planSharedDatabaseRemoval(ctx, params) : { blocked: ['No cloud has a shared database server to remove.'] };
 }

@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import { removeProjectCall } from '../engine-shared.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { GcpDatabaseConnection } from '../../adapters/providers/gcp/tofu/gcp-database-connection.js';
+import type { FailureDiagnostic } from '../../domain/errors/failure-diagnostic.js';
 import type { ActionResult } from '../../domain/plan/converge.executor.js';
 import type { PlanAction } from '../../domain/plan/plan.types.js';
 import { engineSegmentOf } from '../../domain/ports/infrastructure-engine.port.js';
@@ -93,7 +94,7 @@ export interface SharedServerRemovalPlan { instanceName: string; action: PlanAct
 
 export interface SharedDatabaseEntry {
   /** Undefined when this environment's database is not, and is not asked to be, on the shared server: the caller carries on as before. */
-  plan(request: SharedDatabasePlanRequest): Promise<SharedDatabasePlan | { blocked: string } | undefined>;
+  plan(request: SharedDatabasePlanRequest): Promise<SharedDatabasePlan | { blocked: string; diagnostic?: FailureDiagnostic } | undefined>;
   /** True for the actions `plan` and `planServerRemoval` return. */
   handles(action: PlanAction): boolean;
   apply(request: SharedDatabaseApplyRequest): Promise<ActionResult>;
@@ -101,7 +102,7 @@ export interface SharedDatabaseEntry {
    * Removing the server itself; never part of an environment's plan. `none` when the app has no shared server.
    * Planning reads no database: the step itself refuses, at the last moment, while any database is on the server.
    */
-  planServerRemoval(request: SharedServerRequest): Promise<SharedServerRemovalPlan | { none: true } | { blocked: string }>;
+  planServerRemoval(request: SharedServerRequest): Promise<SharedServerRemovalPlan | { none: true } | { blocked: string; diagnostic?: FailureDiagnostic }>;
   /** Which database, owned by which role, a copy into this environment may clear and fill; or why none may run now. Reads only the saved record. */
   migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'gcpProjectId' | 'binding'>): { databaseName: string; owner: string } | { blocked: string };
   applyServerRemoval(request: SharedServerRequest & { action: PlanAction; reviewed: unknown }): Promise<ActionResult>;
@@ -136,6 +137,11 @@ const hasNoChange = (shown: unknown): boolean => {
   return Array.isArray(rows) && rows.every((row) => !row.change?.importing && row.change?.actions?.length === 1 && ['no-op', 'read'].includes(String(row.change.actions[0])));
 };
 
+function stopDiagnostic(error: Stop): FailureDiagnostic | undefined {
+  const list = (error.result.data as { diagnostics?: FailureDiagnostic[] } | undefined)?.diagnostics;
+  return Array.isArray(list) ? list[0] : undefined;
+}
+
 /**
  * Plans one change to the server through the engine, in the server's own saved state, and accepts the result only
  * when it is exactly that change. Anything else the engine wants to do to the server is refused, never folded in.
@@ -150,7 +156,7 @@ async function planServerChange(request: Pick<SharedDatabaseRequest, 'engine'>, 
   const review = serverPlanReview(change === 'take-over' || change === 'unprotect' ? 'update' : change, instanceName, scope, majorVersion);
   const planned = await request.engine.plan(sharedServerConfiguration({ scope, instanceName, ...(change === 'take-over' ? { adopt: true } : {}), ...(majorVersion ? { majorVersion } : {}), protect: change === 'create' || change === 'protect' || change === 'upgrade' }),
     state, planId, (shown) => { reviewed = true; return hasNoChange(shown) || review(shown); }, change === 'delete');
-  if (!planned.ok) throw blocked(reviewed ? `${planned.error} The engine's plan was not exactly "${change}" on shared database server ${instanceName}, the one Google lists for this app; its saved state may describe a different server. Nothing was planned.` : planned.error);
+  if (!planned.ok) throw blocked(reviewed ? `${planned.error} The engine's plan was not exactly "${change}" on shared database server ${instanceName}, the one Google lists for this app; its saved state may describe a different server. Nothing was planned.` : planned.error, planned.diagnostic);
   if (planned.blockers.length) throw blocked(planned.blockers.join(' '));
   const changes = planned.actions.filter((action) => action.type !== 'noop');
   if (!changes.length) return undefined;
@@ -189,7 +195,7 @@ function migrationTarget(request: Pick<SharedDatabaseRequest, 'environment' | 'g
   }
 }
 
-async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabasePlan | { blocked: string } | undefined> {
+async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabasePlan | { blocked: string; diagnostic?: FailureDiagnostic } | undefined> {
   const { environment, binding, desired, cloud } = request;
   const bound = gcpDatabaseOnSharedServer(binding);
   const wanted = desired?.placement === 'app' || Boolean(desired?.hostEnvironment);
@@ -327,12 +333,15 @@ async function plan(request: SharedDatabasePlanRequest): Promise<SharedDatabaseP
       reviewed: { instanceName, ...(scope.host && { host: scope.host }), ...(server ? { server } : {}) } satisfies Reviewed,
     };
   } catch (error) {
-    if (error instanceof Stop) return { blocked: error.result.message };
+    if (error instanceof Stop) {
+      const diagnostic = stopDiagnostic(error);
+      return { blocked: error.result.message, ...(diagnostic ? { diagnostic } : {}) };
+    }
     throw error;
   }
 }
 
-async function planServerRemoval(request: SharedServerRequest): Promise<SharedServerRemovalPlan | { none: true } | { blocked: string }> {
+async function planServerRemoval(request: SharedServerRequest): Promise<SharedServerRemovalPlan | { none: true } | { blocked: string; diagnostic?: FailureDiagnostic }> {
   try {
     const scope = scopeOf(request);
     const users = recordedOn(scope, request.recorded);
@@ -361,7 +370,10 @@ async function planServerRemoval(request: SharedServerRequest): Promise<SharedSe
     if (!prepare) return { blocked: 'The engine found nothing to change on the shared database server, yet could not plan its deletion. Run the removal again.' };
     return step('unprotect-server', prepare, 'update', `Turn off deletion protection on ${request.project.name}'s shared database server (${instanceName}) so it can be deleted in a second step. ${only}`);
   } catch (error) {
-    if (error instanceof Stop) return { blocked: error.result.message };
+    if (error instanceof Stop) {
+      const diagnostic = stopDiagnostic(error);
+      return { blocked: error.result.message, ...(diagnostic ? { diagnostic } : {}) };
+    }
     throw error;
   }
 }

@@ -82,7 +82,7 @@ export async function planCloudBucketBackups(ctx: CommandContext, params: Engine
   const sources = selectedStorage(params.spec, params.environmentName);
   if (!sources.length) return { blocked: ['Choose at least one source with storage.<name>.automatedBackups: true.'] };
   const engine = await openTofuEngine();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   const actions: PlanAction[] = [];
   const programs = [];
   const states = new Set<string>();
@@ -98,7 +98,7 @@ export async function planCloudBucketBackups(ctx: CommandContext, params: Engine
     environmentId = target.environmentId;
     const planId = randomUUID();
     const planned = await engine.plan({ ...target, planId, verifyPlannedChanges: raw => readReviewedChanges(target, raw) });
-    if (!planned.ok) return { blocked: [planned.error] };
+    if (!planned.ok) return { blocked: [planned.error], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
     if (planned.blockers.length) return { blocked: planned.blockers };
     if (planned.unmanagedDeletes.length || planned.actions.some(action => action.type === 'destroy' || action.type === 'replace')) {
       return { blocked: ['The file backup plan would remove or replace existing resources. Preserve the archive and review its ownership.'] };

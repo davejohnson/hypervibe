@@ -75,7 +75,19 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
     expect(partial.diagnostics[0]).toMatch(/approved/);
     fs.appendFileSync(planned.planFile, 'x');
     const tampered = await engine.apply({ backend: builtinBackend, auth, state, planId: 'plan-3', segment, approvedAddresses: segment.addresses });
-    expect(tampered).toEqual({ outcomes: { 'terraform_data.extra': 'not_started' }, diagnostics: ['The saved engine plan changed after review. Re-run hv_plan.'] });
+    expect(tampered).toEqual({
+      outcomes: { 'terraform_data.extra': 'not_started' },
+      diagnostics: ['The saved engine plan changed after review. Re-run hv_plan.'],
+      structuredDiagnostics: [
+        {
+          category: 'drift',
+          provider: 'opentofu',
+          operation: 'apply',
+          stage: 'plan verification',
+          summary: 'The saved engine plan changed after review. Re-run hv_plan.',
+        },
+      ],
+    });
   }, 300_000);
 
   it('checks the exact private plan values before saving a reviewed change', async () => {
@@ -97,7 +109,18 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
       observed = entry?.change;
       return entry?.change.before.input.account === 'old' && entry?.change.after.input.account === 'approved';
     };
-    const mismatch = { ok: false, stage: 'plan review', error: 'The saved engine plan does not match the reviewed change.' };
+    const mismatch = {
+      ok: false,
+      stage: 'plan review',
+      error: 'The saved engine plan does not match the reviewed change.',
+      diagnostic: {
+        category: 'drift',
+        provider: 'opentofu',
+        operation: 'plan',
+        stage: 'plan review',
+        summary: 'The saved engine plan does not match the reviewed change.',
+      },
+    };
     const denied = await engine.plan({ ...params, configuration: settings('other'), planId: 'wrong-account', verifyPlannedChanges });
     expect(denied).toEqual(mismatch);
     expect(observed).toMatchObject({ actions: ['update'], before: { input: { account: 'old', credential: '[redacted]' } },
@@ -125,7 +148,19 @@ describe('OpenTofu engine (real binary, no cloud writes): plan, apply and recove
       const change = (shown as Shown).resource_changes.find((row) => row.address === addresses[0])?.change;
       return change?.actions.join(',') === operation && (change.before ?? change.after)?.input === name;
     };
-    const refused = { outcomes: { 'terraform_data.server': 'not_started' }, diagnostics: ['The saved engine plan does not do what was reviewed. Nothing was applied. Re-run hv_plan.'] };
+    const refused = {
+      outcomes: { 'terraform_data.server': 'not_started' },
+      diagnostics: ['The saved engine plan does not do what was reviewed. Nothing was applied. Re-run hv_plan.'],
+      structuredDiagnostics: [
+        {
+          category: 'drift',
+          provider: 'opentofu',
+          operation: 'apply',
+          stage: 'plan review',
+          summary: 'The saved engine plan does not do what was reviewed. Nothing was applied. Re-run hv_plan.',
+        },
+      ],
+    };
     const created = await engine.plan({ ...params, configuration: config({ server: { input: 'server-a' } }), planId: 'make' });
     if (!created.ok) throw new Error(created.error);
     const make = { ...created.segment, addresses };

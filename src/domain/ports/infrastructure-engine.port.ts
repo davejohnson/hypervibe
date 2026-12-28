@@ -9,6 +9,7 @@
  * an {@link InfrastructureEngineBackend}; nothing in this file may depend on a
  * specific cloud.
  */
+import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import type { PlanAction, PlanActionType, PlanResourceKind } from '../plan/plan.types.js';
 import type { ProviderLifecycleCapability } from '../registry/provider.registry.js';
 
@@ -188,6 +189,10 @@ export interface EngineSegmentResult {
   outcomes: Record<string, EngineAddressOutcome>;
   /** Sanitized diagnostics; never contains supplied secret values. */
   diagnostics: string[];
+  /** Bounded, redacted segment-level structured failure diagnostics (optional for legacy results). */
+  structuredDiagnostics?: FailureDiagnostic[];
+  /** Bounded, redacted per-address structured failure diagnostics keyed by engine resource address. */
+  addressDiagnostics?: Record<string, FailureDiagnostic[]>;
 }
 
 export const ENGINE_ACTION_TYPE: Record<Exclude<EngineChangeAction, 'read'>, PlanActionType> = {

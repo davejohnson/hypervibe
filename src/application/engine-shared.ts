@@ -17,6 +17,7 @@ import { RunRepository } from '../adapters/db/repositories/run.repository.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { engineStatePaths } from '../adapters/engine/opentofu/workspace.js';
+import type { FailureDiagnostic } from '../domain/errors/failure-diagnostic.js';
 import type { EngineStateIdentity } from '../domain/ports/infrastructure-engine.port.js';
 import { OpenTofuEngine } from '../adapters/engine/opentofu/engine.js';
 import { ensureEngineBinary, enginePluginCacheDir } from '../adapters/engine/opentofu/install.js';
@@ -208,9 +209,9 @@ export function describeStorageAutoTieringChanges(actions: PlanAction[], environ
 export const ENGINE_PLAN_SCOPE = 'infrastructure-engine';
 
 /** The pinned OpenTofu engine with Hypervibe's state cipher and private plugin cache. */
-export async function openTofuEngine(options: { timeoutMs?: number } = {}): Promise<OpenTofuEngine | { blocked: string }> {
+export async function openTofuEngine(options: { timeoutMs?: number } = {}): Promise<OpenTofuEngine | { blocked: string; diagnostic?: FailureDiagnostic }> {
   const binary = await ensureEngineBinary();
-  if (!binary.ok) return { blocked: binary.error };
+  if (!binary.ok) return { blocked: binary.error, ...(binary.diagnostic ? { diagnostic: binary.diagnostic } : {}) };
   return new OpenTofuEngine({ projectOwnsSharedPartition: state => projectOwnsSharedPartition(state, new EnvironmentRepository().findByProjectId(state.projectId)),
     appliedDeclarations: (state, scope, addresses) => new RunRepository().appliedEngineDeclarations(state, scope, addresses),
     binary: binary.binary, cipher: getSecretStore(), pluginCacheDir: enginePluginCacheDir(), ...(options.timeoutMs ? { timeoutMs: options.timeoutMs } : {}) });
