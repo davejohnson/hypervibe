@@ -4,8 +4,11 @@ import type { PastePageSpec } from '../application/local-paste-page.js';
 import type { ProviderCategory, ProviderIntegrationEvidence } from '../domain/registry/provider.registry.js';
 import type { ConnectionGuidance } from '../domain/services/connection-guidance.js';
 import type { CredentialRole } from '../domain/services/connection-roles.js';
+import type { EnvironmentSpec, ServiceSpec } from '../domain/spec/spec.schema.js';
 
-export const HYPERVIBE_PLUGIN_API_VERSION = 1 as const;
+export const HYPERVIBE_PLUGIN_API_VERSION = 2 as const;
+export const SUPPORTED_PLUGIN_API_VERSIONS = [1, 2] as const;
+export type HypervibePluginApiVersion = (typeof SUPPORTED_PLUGIN_API_VERSIONS)[number];
 
 /**
  * Runtime helpers passed to plugin factory functions so plugins share
@@ -165,13 +168,131 @@ export interface HypervibePluginLogSource {
   ) => Promise<PluginLogSourceOutcome>;
 }
 
+export type PluginHostingProvider = 'cloudrun' | 'aws' | 'azure' | 'railway';
+
+export interface PluginServiceExtensionValidationContext {
+  environmentName: string;
+  environmentSpec: EnvironmentSpec;
+  serviceName: string;
+  serviceSpec: ServiceSpec;
+  config: unknown;
+}
+
+export interface PluginServiceExtensionValidationIssue {
+  /** Optional relative path beneath `extensions.<name>` or absolute service field path. */
+  path?: string;
+  message: string;
+  hint?: string;
+}
+
+export interface PluginGcpCloudRunStartupProbePatch {
+  initialDelaySeconds?: number;
+  periodSeconds?: number;
+  timeoutSeconds?: number;
+  failureThreshold?: number;
+}
+
+export interface PluginGcpCloudRunInvokerMember {
+  /** Deterministic identifier suffix (alphanumeric/underscore, max 32 chars). */
+  key: string;
+  /** Specific IAM principal (serviceAccount:, user:, or group: — never allUsers). */
+  member: string;
+  /** Human-readable label surfaced in plan review. */
+  displayName: string;
+}
+
+/**
+ * Pure, allowlisted OpenTofu resource additions a plugin service extension may
+ * contribute to a Cloud Run v2 web service. Hypervibe core validates every field,
+ * compiles the OpenTofu JSON, enforces approvals, and executes OpenTofu itself.
+ */
+export interface PluginGcpCloudRunServicePatch {
+  template?: {
+    node_selector?: Array<{ accelerator: string }>;
+    gpu_zonal_redundancy_disabled?: boolean;
+    timeout?: string;
+  };
+  container?: {
+    /** Extra non-CPU/memory resource limits, e.g. `{ 'nvidia.com/gpu': '1' }`. */
+    resourceLimits?: Record<string, string>;
+    cpuIdle?: boolean;
+    startupProbe?: PluginGcpCloudRunStartupProbePatch;
+  };
+  /** Additional private `roles/run.invoker` IAM bindings mapped with `requiresConfirm: true`. */
+  invokerMembers?: PluginGcpCloudRunInvokerMember[];
+  /** Additional billable cost attribute paths tracked on the Cloud Run service resource. */
+  costAttributes?: string[];
+}
+
+export interface PluginGcpCloudRunBuildContext {
+  projectId: string;
+  region: string;
+  serviceKey: string;
+  logicalName: string;
+  resourceName: string;
+  workload: 'web' | 'worker' | 'job';
+  public: boolean;
+  cpu?: string;
+  memory?: string;
+  minInstances?: number;
+  maxInstances?: number;
+  concurrency?: number;
+  alwaysOn?: boolean;
+  healthCheckPath?: string;
+  config: unknown;
+}
+
+export interface PluginServiceCostLine {
+  item: string;
+  estimate: string;
+  fixedMonthlyUsd?: number;
+  sharedMonthlyUsd?: number;
+}
+
+export interface PluginServiceCostContribution {
+  /** When true, replaces Hypervibe's default CPU-only compute cost line for this service. */
+  replacesDefaultCompute?: boolean;
+  lines: PluginServiceCostLine[];
+}
+
+/**
+ * Declarative service extension contributed by an apiVersion 2 Hypervibe plugin.
+ * Declared under `environments.<env>.services.<service>.extensions["<name>"]`.
+ */
+export interface HypervibePluginServiceExtension {
+  /** Unique extension key (lowercase alphanumeric and hyphens, e.g. "gcp-gpu"). */
+  name: string;
+  /** Short description shown in diagnostics and help. */
+  description: string;
+  /** Recommended npm package name shown if a repository declares this extension without installing it. */
+  packageName?: string;
+  /** Hosting providers where this extension is valid. */
+  hostingProviders: readonly PluginHostingProvider[];
+  /** Zod schema validating the config object under `extensions[name]`. */
+  configSchema: z.ZodTypeAny;
+  /** Pure cross-field validation against the enclosing service and environment spec. */
+  validateService?: (ctx: PluginServiceExtensionValidationContext) => PluginServiceExtensionValidationIssue[];
+  /** Pure OpenTofu patch builder for GCP Cloud Run v2 services. */
+  gcpCloudRun?: (ctx: PluginGcpCloudRunBuildContext) => PluginGcpCloudRunServicePatch;
+  /** Optional monthly cost model contribution shown in hv_plan cost review. */
+  estimateMonthlyCost?: (ctx: {
+    environmentName?: string;
+    environmentSpec: EnvironmentSpec;
+    serviceName: string;
+    serviceSpec: ServiceSpec;
+    config: unknown;
+  }) => PluginServiceCostContribution;
+}
+
 export interface HypervibePlugin {
-  apiVersion: typeof HYPERVIBE_PLUGIN_API_VERSION;
+  apiVersion: HypervibePluginApiVersion;
   name: string;
   version: string;
   description: string;
   providers?: HypervibePluginProvider[];
   logSources?: HypervibePluginLogSource[];
+  /** Declarative service extensions (requires apiVersion 2). */
+  serviceExtensions?: HypervibePluginServiceExtension[];
   /** Short operating guidance appended to hypervibe://guidance only when this plugin is loaded. */
   skill?: string;
 }

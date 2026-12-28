@@ -24,6 +24,8 @@ import { browserApprovedRunActions } from './browser-approved-run.js';
 import { environmentDomains, environmentHttpsRoutes, sharedDatabaseSpecProblems } from '../domain/services/infrastructure-engine-selection.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
 import { strictHealthCheck } from '../domain/services/release-health.js';
+import { getPluginServiceExtension } from '../plugin/registry.js';
+import { engineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { firstProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
 import type { CommandContext } from './context.js';
 import { buildTokenKey, collectOutsideKeys, type CollectResult } from './engine-secrets.js';
@@ -729,15 +731,64 @@ export function ciReleaseCommand(environmentSpec: EnvironmentSpec, releaseJob: s
   return { job: releaseJob, service: migrationService.name };
 }
 
+function extensionGrantsCiInvoker(
+  service: EnvironmentSpec['services'][string],
+  name: string,
+  resource: string,
+  target: { region: string; gcpProjectId: string; releaseIdentity?: string },
+): boolean {
+  if (!target.releaseIdentity || !service.extensions) return false;
+  const expectedMember = `serviceAccount:${target.releaseIdentity}`;
+  for (const [extName, rawConfig] of Object.entries(service.extensions)) {
+    const registered = getPluginServiceExtension(extName);
+    if (!registered?.extension.gcpCloudRun) continue;
+    const parsed = registered.extension.configSchema.safeParse(rawConfig);
+    if (!parsed.success) continue;
+    const patch = registered.extension.gcpCloudRun({
+      projectId: target.gcpProjectId,
+      region: target.region,
+      serviceKey: engineKey(name),
+      logicalName: name,
+      resourceName: resource,
+      workload: 'web',
+      public: service.public ?? true,
+      cpu: service.cpu,
+      memory: service.memory,
+      minInstances: service.minInstances,
+      maxInstances: service.maxInstances,
+      concurrency: service.concurrency,
+      alwaysOn: service.alwaysOn,
+      healthCheckPath: service.healthCheckPath,
+      config: parsed.data,
+    });
+    if (patch.invokerMembers?.some((invoker) => invoker.member === expectedMember)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** What the release workflow updates: every bound service, scheduled job and worker pool. */
 export function ciReleaseTargets(environmentSpec: EnvironmentSpec, bindings: Record<string, { serviceId?: string; jobName?: string; workerPoolName?: string }> | undefined,
-  target: { region: string; gcpProjectId: string; environmentName: string; imageRepository?: string }) {
+  target: { region: string; gcpProjectId: string; environmentName: string; imageRepository?: string; releaseIdentity?: string }) {
   return Object.entries(environmentSpec.services).flatMap(([name, service]) => {
     const bound = bindings?.[name];
     const resource = bound?.serviceId ?? bound?.jobName ?? bound?.workerPoolName;
     const kind = bound?.serviceId ? 'services' as const : bound?.jobName ? 'jobs' as const : 'workerPools' as const;
+    const authHealthIdentity = kind === 'services'
+      && service.workloadKind !== 'worker'
+      && service.public === false
+      && Boolean(service.healthCheckPath)
+      && extensionGrantsCiInvoker(service, name, resource ?? name, target)
+      ? target.releaseIdentity
+      : undefined;
     return resource ? [{
-      name, resource, kind, ...(kind === 'services' && service.workloadKind !== 'worker' ? { healthPath: service.healthCheckPath ?? '/', ...(strictHealthCheck(service) ? { strictHealth: true } : {}) } : {}),
+      name, resource, kind,
+      ...(kind === 'services' && service.workloadKind !== 'worker' ? {
+        healthPath: service.healthCheckPath ?? '/',
+        ...(strictHealthCheck(service) || authHealthIdentity ? { strictHealth: true } : {}),
+        ...(authHealthIdentity ? { authHealthIdentity } : {}),
+      } : {}),
       ...(kind !== 'jobs' && service.startCommand ? { startCommand: service.startCommand } : {}),
       image: `${target.region}-docker.pkg.dev/${target.gcpProjectId}/${target.imageRepository ?? GCP_ARTIFACT_REPOSITORY}/${target.environmentName}-${name}`.toLowerCase(),
     }] : [];
@@ -861,7 +912,7 @@ export function gcpBoundRelease(spec: ProjectSpec, environmentName: string,
   const runtime = spec.runtime as ProjectRuntime | undefined;
   // Each service gets its own generated Dockerfile, since web and workers start differently.
   const services = ciReleaseTargets(environmentSpec, binding.services, { region: context.region, gcpProjectId: context.gcpProjectId, environmentName,
-    imageRepository: ci.imageRepository })
+    imageRepository: ci.imageRepository, releaseIdentity: ci.releaseIdentity })
     .map((target) => {
       if (!runtime) return target;
       try { return { ...target, generatedDockerfile: generatedContainerDockerfile(runtime, environmentSpec.services[target.name]?.startCommand) }; } catch { return target; }

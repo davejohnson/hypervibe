@@ -20,6 +20,7 @@ const heavyGroups = {
     'src/adapters/engine/opentofu/__tests__/engine-ci-config.test.ts',
     'src/adapters/engine/opentofu/__tests__/build-token-config.test.ts',
     'src/adapters/engine/opentofu/__tests__/cloud-run-scaling-plan.test.ts',
+    'src/adapters/engine/opentofu/__tests__/cloud-run-gpu-plugin-plan.test.ts',
   ],
   'heavy-2': [
     'src/adapters/providers/database/__tests__/tenant-database.postgres.test.ts',

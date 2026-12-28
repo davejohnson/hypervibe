@@ -511,10 +511,15 @@ it does not authorize infrastructure changes or an automatic fallback.
 ## Optional Plugins
 
 Non-core integrations (such as temporary test inboxes like `@hypervibe/plugin-testmail`
-under `plugins/testmail/`) belong in optional plugins rather than core Hypervibe.
-Plugins target the versioned `@hypervibe/hypervibe/plugin` contract (`apiVersion: 1`),
+under `plugins/testmail/` and declarative Cloud Run GPU extensions like `@hypervibe/plugin-gcp-gpu`
+under `plugins/gcp-gpu/`) belong in optional plugins rather than core Hypervibe.
+Plugins target the versioned `@hypervibe/hypervibe/plugin` contract (`apiVersion: 1` for
+providers and log sources; `apiVersion: 2` adding declarative `serviceExtensions` whose
+allowlisted OpenTofu patches, IAM review, and cost estimates execute strictly inside core),
 are installed per-user in `<dataDir>/plugins.json` via `hypervibe plugin add|list|remove`,
-and load fail-soft at CLI/MCP startup. Plugins execute in-process with the local user's
+and load fail-soft at CLI/MCP startup (while any spec declaring a `serviceExtensions` key
+fails closed if its providing plugin is missing so infrastructure settings are never silently
+stripped). Plugins execute in-process with the local user's
 Node privileges—users should install only trusted plugins. The host provides least-privilege
 API contexts (`PluginReadContext` for read-only `hv_logs` readers and `PluginConnectContext`
 with host-owned paste-page keys for `hv_connections action="connect"`) for cooperative

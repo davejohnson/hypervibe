@@ -562,6 +562,7 @@ export function buildEngineInput(spec: ProjectSpec, environmentName: string, con
         ...(workload === 'worker' && service.onDemand ? { pendingWorkQuery: service.onDemand.pendingWorkQuery } : {}),
         ...(workload === 'worker' && isQueueOnDemandWorker(service) ? { queueOnDemand: true } : {}),
         ...(workload === 'job' ? { schedule: service.cronSchedule, timeZone: service.timeZone ?? 'UTC', jobCommand: service.startCommand } : {}),
+        ...(service.extensions && Object.keys(service.extensions).length ? { extensions: service.extensions } : {}),
       };
     });
   // The release command runs with the web service's configuration (secrets, database, storage),
@@ -3518,17 +3519,35 @@ async function releaseGcpImage(context: EngineContext, name: string, serviceSpec
   const result: EngineReleaseResult = { service: name, imageUri, ...released };
   if (released.status === 'released' && released.url && serviceSpec.workloadKind !== 'worker') {
     const path = serviceSpec.healthCheckPath ?? '/';
+    const privateDeclaredHealth = serviceSpec.public === false && Boolean(serviceSpec.healthCheckPath);
     try {
-      const response = await fetchWithRetry(new URL(path, released.url), { redirect: 'manual', signal: AbortSignal.timeout(30_000) });
+      const headers: Record<string, string> = {};
+      let authenticatedPrivateProbe = false;
+      if (privateDeclaredHealth && typeof context.adapter.engineIdToken === 'function') {
+        const idToken = await context.adapter.engineIdToken(released.url);
+        headers.Authorization = `Bearer ${idToken}`;
+        authenticatedPrivateProbe = true;
+      }
+      const response = await fetchWithRetry(new URL(path, released.url), {
+        redirect: 'manual',
+        ...(authenticatedPrivateProbe ? { headers } : {}),
+        signal: AbortSignal.timeout(30_000),
+      });
       result.health = { status: response.status, path };
-      if (healthCheckFailed(response.status, strictHealthCheck(serviceSpec))) {
+      const strict = authenticatedPrivateProbe || strictHealthCheck(serviceSpec);
+      if (healthCheckFailed(response.status, strict)) {
         result.status = 'failed';
         result.message = `The new release is serving, but ${path} returned HTTP ${response.status}.`;
       }
-    } catch {
+    } catch (error) {
       result.health = { status: 0, path };
-      result.status = 'unknown';
-      result.message = `The new release is ready, but ${path} could not be reached to verify health.`;
+      if (privateDeclaredHealth && error instanceof Error && error.message.includes('OIDC identity token')) {
+        result.status = 'failed';
+        result.message = `The new release is ready, but ${error.message}`;
+      } else {
+        result.status = 'unknown';
+        result.message = `The new release is ready, but ${path} could not be reached to verify health.`;
+      }
     }
   }
   return result;

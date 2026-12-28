@@ -218,7 +218,7 @@ export interface ReleaseWorkflowInput {
   provider: string;
   releaseIdentity: string;
   /** generatedDockerfile is used only when the repository has no Dockerfile of its own; it carries that service's start command. */
-  services: Array<{ name: string; resource: string; healthPath?: string; strictHealth?: boolean; image: string; kind?: 'services' | 'jobs' | 'workerPools'; generatedDockerfile?: string;
+  services: Array<{ name: string; resource: string; healthPath?: string; strictHealth?: boolean; authHealthIdentity?: string; image: string; kind?: 'services' | 'jobs' | 'workerPools'; generatedDockerfile?: string;
     /** Services and workers: the declared start command, applied with each release. */
     startCommand?: string }>;
   /** Name of the repository's Actions secret holding a private-package token; mounted into builds as npm_token. */
@@ -323,12 +323,14 @@ export function renderReleaseWorkflow(input: ReleaseWorkflowInput): string {
     );
   }
   for (const service of input.services) {
+    if (service.authHealthIdentity !== undefined) plain('health check identity', service.authHealthIdentity);
     lines.push(
       ...verifySource(`Recheck production branch before releasing ${service.name}`),
       `      - name: Release ${service.name}`,
       `        id: release_${stepId(service.name)}`,
       '        env:',
-      ...(service.strictHealth ? ["          HYPERVIBE_HEALTH_STRICT: '1'"] : []),
+      ...(service.strictHealth || service.authHealthIdentity ? ["          HYPERVIBE_HEALTH_STRICT: '1'"] : []),
+      ...(service.authHealthIdentity ? [`          HYPERVIBE_HEALTH_AUTH_SA: ${service.authHealthIdentity}`] : []),
       '          GCP_TOKEN: ${{ steps.auth.outputs.access_token }}',
       '        run: |',
       ...script,

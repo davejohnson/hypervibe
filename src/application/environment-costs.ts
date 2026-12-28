@@ -5,6 +5,7 @@ import { azureProjectEnvironments, environmentDomains } from '../domain/services
 import { azureWorkloadSize } from '../domain/services/scaling-availability.service.js';
 import { gcpDatabaseShape, gcpSmallestDatabaseSize } from './gcp-database-shape.js';
 import { isOnDemandWorker, isQueueOnDemandWorker } from '../domain/spec/worker-mode.js';
+import { getPluginServiceExtension, recommendedPluginPackageForExtension } from '../plugin/registry.js';
 
 export interface CostLine { item: string; estimate: string; fixedMonthlyUsd?: number; sharedMonthlyUsd?: number }
 
@@ -196,13 +197,42 @@ export function gcpCostReview(environment: EnvironmentSpec, _name?: string) {
   if (environment.googleHttpsLoadBalancer) lines.push({ item: `Dedicated Google HTTPS frontend for ${environment.googleHttpsLoadBalancer.hostname}`,
     estimate: `Budget $${googleForwardingMonthlyUsd} for 730 hours of forwarding, plus requests, processing and transfer. Keeping a reserved IP after a partial setup can incur charges.`,
     fixedMonthlyUsd: googleForwardingMonthlyUsd });
-  const web = Object.values(environment.services).filter(service => (service.workloadKind ?? 'web') === 'web' && !service.alwaysOn && (service.minInstances ?? 0) === 0).length;
+  const customComputeServices = new Set<string>();
+  const extensionCostLines: CostLine[] = [];
+  for (const [name, service] of Object.entries(environment.services)) {
+    for (const [extName, rawConfig] of Object.entries(service.extensions ?? {})) {
+      const registered = getPluginServiceExtension(extName);
+      if (!registered) {
+        customComputeServices.add(name);
+        extensionCostLines.push({
+          item: `Service ${name} (extension "${extName}" not installed)`,
+          estimate: `Cost estimate unavailable until plugin ${recommendedPluginPackageForExtension(extName)} is installed.`,
+        });
+        continue;
+      }
+      if (!registered.extension.estimateMonthlyCost) continue;
+      const parsed = registered.extension.configSchema.safeParse(rawConfig);
+      if (!parsed.success) continue;
+      const contributed = registered.extension.estimateMonthlyCost({
+        environmentName: _name,
+        environmentSpec: environment,
+        serviceName: name,
+        serviceSpec: service,
+        config: parsed.data,
+      });
+      if (contributed.replacesDefaultCompute) customComputeServices.add(name);
+      extensionCostLines.push(...contributed.lines);
+    }
+  }
+  const web = Object.entries(environment.services).filter(([name, service]) => !customComputeServices.has(name) && (service.workloadKind ?? 'web') === 'web' && !service.alwaysOn && (service.minInstances ?? 0) === 0).length;
   if (web) lines.push({ item: `${web} Cloud Run web service(s) that scale to zero`, estimate: '$0 for compute at zero instances' });
+  lines.push(...extensionCostLines);
   if (environment.googleHttpsLoadBalancer?.redirectHttp) lines.push({ item: 'HTTP-to-HTTPS redirect on the same Google IP',
     estimate: 'Adds one global forwarding rule. Extra rules beyond the included allowance can increase the monthly cost.' });
   const jobs = Object.values(environment.services).filter(service => service.workloadKind === 'cron').length;
   if (jobs) lines.push({ item: `${jobs} scheduled job(s)`, estimate: 'Compute is billed during scheduled runs even with zero web traffic.' });
   for (const [name, service] of Object.entries(environment.services)) {
+    if (customComputeServices.has(name)) continue;
     const warmWebCount = (service.workloadKind ?? 'web') === 'web' ? Math.max(service.minInstances ?? 0, service.alwaysOn ? 1 : 0) : 0;
     if (service.workloadKind !== 'worker' && warmWebCount === 0) continue;
     if (service.workerPaused) {

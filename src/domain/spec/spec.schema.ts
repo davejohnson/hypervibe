@@ -161,6 +161,15 @@ export const serviceSpecSchema = z.object({
     applicationEnvVarNameSchema,
     databaseEnvAliasSourceSchema
   ).optional(),
+  /**
+   * Declarative service extensions provided by installed Hypervibe plugins
+   * (for example `{ "gcp-gpu": { "accelerator": "nvidia-l4" } }`).
+   * Validated fail-closed against installed plugins before plan, apply, or deploy.
+   */
+  extensions: z.record(
+    z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, 'Extension names must be lowercase letters, numbers, and hyphens starting with a letter.'),
+    z.record(z.string(), z.unknown())
+  ).optional(),
 }).strict().superRefine((service, ctx) => {
   if (service.workloadKind === 'cron' && !service.cronSchedule) {
     ctx.addIssue({

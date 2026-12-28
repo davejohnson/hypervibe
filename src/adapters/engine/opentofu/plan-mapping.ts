@@ -169,6 +169,21 @@ export function translateEnginePlan(params: {
       mappings[change.address] = { actionId: 'database:restore-copy', kind: 'database', name: change.previousRecoveryCopy,
         dataBearing: true, billable: true, requiresConfirm: true };
     }
+    // Removing a plugin service extension's private Cloud Run invoker (or the extension/service itself)
+    // drops its IAM member resource; map that exact deletion cleanly with mandatory confirmation.
+    const retiredExtInvoker = !mappings[change.address] && params.environmentState && change.action === 'delete'
+      && params.provider === 'gcp' && change.type === 'google_cloud_run_v2_service_iam_member'
+      ? /^google_cloud_run_v2_service_iam_member\.([a-z_][a-z0-9_]*)_ext_([a-z0-9_]+)_([a-z0-9_]{1,32})$/.exec(change.address)
+      : null;
+    if (retiredExtInvoker) {
+      const [, serviceKey, extKey, memberKey] = retiredExtInvoker;
+      mappings[change.address] = {
+        actionId: `service-invoker:${serviceKey}:${extKey}:${memberKey}`,
+        kind: 'service',
+        name: `Private invoker access for ${serviceKey}`,
+        requiresConfirm: true,
+      };
+    }
     const mapping = mappings[change.address];
     if (!mapping) {
       if (change.action === 'delete') unmanagedDeletes.push(change.address);
