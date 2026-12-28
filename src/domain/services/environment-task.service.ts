@@ -7,7 +7,7 @@ import { adapterFactory } from './adapter.factory.js';
 import {
   hostingProviderForEnvironment,
   providerDisplayName,
-  serviceHasHostingBinding,
+  hasServiceOrJobBinding,
 } from './hosting-env.service.js';
 
 const serviceRepo = new ServiceRepository();
@@ -84,7 +84,7 @@ export async function runEnvironmentTask(params: {
     };
   }
 
-  if (!serviceHasHostingBinding(params.environment, service.name)) {
+  if (!hasServiceOrJobBinding(params.environment, service.name)) {
     return {
       success: false,
       provider,

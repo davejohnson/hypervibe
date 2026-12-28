@@ -67,6 +67,18 @@ async function makeClient() {
 }
 
 describe('hv_logs', () => {
+  it('offers only addressable workloads when a worker has two targets during recovery', async () => {
+    const project = new ProjectRepository().create({ name: 'readable-logs', defaultPlatform: 'cloudrun' });
+    new EnvironmentRepository().create({ projectId: project.id, name: 'production',
+      platformBindings: { provider: 'cloudrun', projectId: 'example-cloud', environmentId: 'us-west1',
+        services: { future: {}, busy: { serviceId: 'old', workerPoolName: 'new' }, pool: { workerPoolName: 'worker-abc' } } } });
+    const client = await makeClient();
+    try {
+      const result = await client.call('hv_logs', { project: project.name, env: 'production', source: 'service', service: 'busy' });
+      expect(result).toMatchObject({ ok: false, error: { code: 'NOT_FOUND', details: { available: ['pool'] } } });
+    } finally { await client.close(); }
+  });
+
   async function incidentClient() {
     const project = new ProjectRepository().create({ name: 'example-logs', defaultPlatform: 'cloudrun' });
     new EnvironmentRepository().create({ projectId: project.id, name: 'production',

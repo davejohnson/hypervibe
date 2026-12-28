@@ -15,7 +15,8 @@ import { secretManagerRegistry } from '../domain/registry/secretmanager.registry
 import { connectionFailureOptions } from '../domain/services/connection-guidance.js';
 import { requireVerifiedConnection } from '../application/spec-connections.js';
 import { getGitHubAdapter } from '../domain/services/github-ops.service.js';
-import { boundHostingServices, readHostingEnvVars } from '../domain/services/hosting-env.service.js';
+import { boundHostingServices, readHostingEnvVars, workerIdentityConflict } from '../domain/services/hosting-env.service.js';
+import { hostingWorkloadTarget, parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { environmentName } from '../domain/spec/environment-names.js';
 import { SpecStore } from '../domain/spec/spec.store.js';
 import { parseGitHubRepoFromRemote } from '../lib/git-remote.js';
@@ -65,11 +66,16 @@ function resolveHostingService(
     const displayName = environmentName(spec?.environmentNames, environment.name);
     const bindings = boundHostingServices(environment);
     const services = [...bindings.keys()].filter(name => stored.has(name) || declared.has(name)).sort();
-    if (!services.length) throw new HvError('NOT_FOUND', `No deployed service found in ${displayName}.`);
+    if (!services.length) {
+      if (Object.values(parseHostingBindings(environment).services ?? {}).some(binding => binding.workerPoolName && !hostingWorkloadTarget(binding))) {
+        throw new HvError('VALIDATION', workerIdentityConflict);
+      }
+      throw new HvError('NOT_FOUND', `No deployed service found in ${displayName}.`);
+    }
     const web = services.filter(name => {
       const binding = bindings.get(name);
       const kind = binding?.workloadKind ?? declared.get(name)?.workloadKind ?? stored.get(name)?.buildConfig.workloadKind;
-      return !binding?.jobName && kind === 'web';
+      return hostingWorkloadTarget(binding)?.kind === 'services' && kind === 'web';
     });
     serviceName = services.length === 1 ? services[0] : web.length === 1 ? web[0] : undefined;
     if (!serviceName) {

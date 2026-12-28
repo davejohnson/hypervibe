@@ -1,4 +1,6 @@
 import { googleTokenError } from './google-key-rejection.js';
+import { cloudRunGet } from './gcp-cloud-run.client.js';
+import { retainedGoogleWorkloadOwner, workerPoolEvidence } from './gcp-workload-owner.js';
 import { readGcpProjectNumber } from './gcp-data.client.js';
 import { googleOperatorToken, parseImpersonationCredential } from './gcp-project-operator.js';
 import { getDefaultAdminAccessToken } from '../../../domain/services/cloud-prepare.execute.js';
@@ -14,7 +16,7 @@ import type {
 import type { Environment } from '../../../domain/entities/environment.entity.js';
 import { serviceWorkloadKind, type Service } from '../../../domain/entities/service.entity.js';
 import { providerRegistry, type ProviderInspectionRequest } from '../../../domain/registry/provider.registry.js';
-import { parseHostingBindings, type EnvironmentTaskOptions, type GetLogsOptions, type LogEntry } from '../../../domain/ports/hosting.port.js';
+import { hostingWorkloadTarget, parseHostingBindings, type ParsedHostingBindings, type EnvironmentTaskOptions, type GetLogsOptions, type LogEntry } from '../../../domain/ports/hosting.port.js';
 import { hashEnvValue, type ObservedService, type ObservedState } from '../../../domain/ports/observe.port.js';
 import { generatedContainerDockerfile } from '../../../domain/services/generated-container.js';
 import type {
@@ -78,6 +80,24 @@ export class InvalidCloudRunCredentials extends Error {
 const DEFAULT_CLOUD_RUN_REGION = 'us-central1';
 const CloudRunRegionSchema = z.string().trim().min(1, 'GCP region is required');
 type ConnectedCloudRunCredentials = CloudRunCredentials & { region: string };
+
+const workerPoolSchema = z.object({
+  name: z.string(), uid: z.string().min(1), labels: z.record(z.string(), z.string()),
+  deleteTime: z.never().optional(), reconciling: z.boolean().optional(),
+  generation: z.string().optional(), observedGeneration: z.string().optional(),
+  terminalCondition: z.object({ state: z.string() }).optional(),
+  template: z.object({ serviceAccount: z.string().optional(), containers: z.tuple([z.object({
+    env: z.array(z.object({ name: z.string().min(1), value: z.string().optional(), valueSource: z.unknown().optional() })).optional(),
+  })]) }),
+});
+
+function verifiedWorkerPool(value: unknown, target: NonNullable<ParsedHostingBindings['services']>[string], fullName: string, service: string) {
+  const pool = workerPoolSchema.safeParse(value);
+  if (!pool.success || !retainedGoogleWorkloadOwner(target, pool.data, fullName, service)) return;
+  const entries = pool.data.template.containers[0].env ?? [];
+  if (new Set(entries.map(entry => entry.name)).size !== entries.length) return;
+  return pool.data;
+}
 
 interface CloudRunService {
   name: string;
@@ -573,12 +593,16 @@ export class CloudRunAdapter implements
     if (principal === this.serviceAccountCreds?.client_email) {
       throw new Error('Cloud Run workload runtime identity cannot be the deployment identity.');
     }
-    const bindings = environment.platformBindings as {
-      services?: Record<string, { serviceId?: string; jobName?: string }>;
-    };
+    const bindings = parseHostingBindings(environment);
     const isJob = serviceWorkloadKind(service) === 'cron';
     const binding = bindings.services?.[service.name];
-    const boundId = isJob ? binding?.jobName : binding?.serviceId;
+    const target = hostingWorkloadTarget(binding);
+    if (target?.kind === 'workerPools') {
+      const pool = await this.readBoundWorkerPool(bindings, service.name, await this.getAccessToken());
+      if (pool.template.serviceAccount !== principal) throw new Error('The worker pool uses a different runtime identity.');
+      return { provider: 'gcp', principal, scope: { projectId }, source: 'observed' };
+    }
+    const boundId = target?.kind === (isJob ? 'jobs' : 'services') ? target.resource : undefined;
     if (binding && !boundId) throw new Error('Cloud Run workload binding has no matching runtime resource identity.');
     const name = this.workloadResourceName(environment, service.name, boundId);
     if (!/^[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(name)) {
@@ -703,18 +727,22 @@ export class CloudRunAdapter implements
         || binding.schedulerJobName === deploymentId
       ));
       // Background workers run as worker pools: no URL, readiness from the pool's own condition.
-      const workerPool = Object.values(bindings.services ?? {}).some((binding) => (binding as { workerPoolName?: unknown }).workerPoolName === deploymentId);
+      const pools = Object.entries(bindings.services ?? {}).filter(([, binding]) => binding.workerPoolName === deploymentId);
+      const workerPool = pools[0];
       if (workerPool) {
+        if (targetBinding || pools.length > 1 || hostingWorkloadTarget(workerPool[1])?.kind !== 'workerPools') {
+          return { status: 'unknown', reason: 'The deployment name refers to multiple Cloud Run resources.' };
+        }
         const { projectId, region } = this.credentials;
-        const response = await fetch(`https://run.googleapis.com/v2/projects/${projectId}/locations/${region}/workerPools/${encodeURIComponent(deploymentId)}`,
-          { headers: { Authorization: `Bearer ${token}` } });
-        if (response.status === 404) return { status: 'unknown', reason: `Cloud Run worker pool ${deploymentId} is absent in region ${region}.` };
-        if (!response.ok) return { status: 'unknown', reason: `Cloud Run worker pool observation failed: ${response.status}` };
-        const pool = await response.json() as { terminalCondition?: { state?: string; message?: string } };
-        const state = pool.terminalCondition?.state;
-        if (state === 'CONDITION_SUCCEEDED') return { status: 'deployed' };
-        if (state === 'CONDITION_FAILED') return { status: 'failed', reason: pool.terminalCondition?.message ?? `Worker pool ${deploymentId} failed to start.` };
-        return { status: 'deploying' };
+        if (!boundRegion || projectId !== bindings.projectId) return { status: 'unknown', reason: 'The worker pool project or region is unverified.' };
+        const pool = await cloudRunGet(token, projectId, region, deploymentId, 'workerPools');
+        if (pool.state === 'absent') return { status: 'unknown', reason: `Cloud Run worker pool ${deploymentId} is absent in region ${region}.` };
+        if (pool.state === 'unknown') return { status: 'unknown', reason: pool.reason };
+        const fullName = `projects/${projectId}/locations/${region}/workerPools/${deploymentId}`;
+        const { status } = workerPoolEvidence(workerPool[1], pool.value, fullName, workerPool[0]);
+        if (status === 'unknown') return { status, reason: 'The worker pool identity is unverified.' };
+        if (status === 'failed') return { status, reason: pool.value.terminalCondition?.message ?? `Worker pool ${deploymentId} failed to start.` };
+        return { status };
       }
       const resourceType = targetBinding?.resourceType;
       const workloadKind = targetBinding?.workloadKind;
@@ -896,8 +924,7 @@ export class CloudRunAdapter implements
       errorsOnly: request.errorsOnly,
       ...(request.window && { since: new Date(request.window.since), until: new Date(request.window.until) }),
     });
-    const workerPool = (serviceBinding as { workerPoolName?: unknown }).workerPoolName;
-    const deploymentId = serviceBinding.serviceId ?? (typeof workerPool === 'string' ? workerPool : undefined);
+    const deploymentId = hostingWorkloadTarget(serviceBinding)?.resource;
     const status = deploymentId
       ? await this.getDeployStatus(request.environment, deploymentId)
       : undefined;
@@ -935,18 +962,18 @@ export class CloudRunAdapter implements
     const serviceBinding = bindings.services?.[serviceName];
     // Logs live in the environment's own region, which may differ from the connection default.
     if (bindings.environmentId) this.configureTarget({ region: bindings.environmentId });
-    const workerPool = (serviceBinding as { workerPoolName?: unknown } | undefined)?.workerPoolName;
-    const workerPoolName = typeof workerPool === 'string' ? workerPool : undefined;
-    const targetName = workerPoolName ?? serviceBinding?.jobName ?? serviceBinding?.serviceId ?? serviceName;
+    const target = hostingWorkloadTarget(serviceBinding);
+    if (serviceBinding?.workerPoolName && !target) throw new Error('The worker has conflicting Cloud Run bindings.');
+    const targetName = target?.resource ?? serviceName;
     if (options?.until && (bindings.projectId !== this.credentials.projectId || !bindings.environmentId
-      || !(workerPoolName ?? serviceBinding?.jobName ?? serviceBinding?.serviceId))) {
+      || !target)) {
       throw new Error('Historical logs need the bound Google project, region and workload.');
     }
     const isJob = serviceBinding?.resourceType === 'scheduledJob' || Boolean(serviceBinding?.jobName);
     const logs = await this.queryCloudLogging({
       token,
       targetName,
-      targetKind: workerPoolName ? 'workerPool' : isJob ? 'job' : 'service',
+      targetKind: target?.kind === 'workerPools' ? 'workerPool' : isJob ? 'job' : 'service',
       limit: options?.limit ?? 100,
       since: options?.since,
       until: options?.until,
@@ -966,13 +993,16 @@ export class CloudRunAdapter implements
     const token = await this.getAccessToken();
     const bindings = parseHostingBindings(environment);
     const serviceBinding = bindings.services?.[serviceName];
-    const targetName = serviceBinding?.jobName ?? serviceBinding?.serviceId;
+    const target = hostingWorkloadTarget(serviceBinding);
+    const targetName = target?.resource;
     if (!targetName) {
       throw new Error(`Service ${serviceName} is not bound to Cloud Run`);
     }
 
     const isJob = serviceBinding?.resourceType === 'scheduledJob' || Boolean(serviceBinding?.jobName);
-    const container = isJob
+    const container = target?.kind === 'workerPools'
+      ? (await this.readBoundWorkerPool(bindings, serviceName, token)).template.containers[0]
+      : isJob
       ? this.primaryJobContainer(await this.getCloudRunJob(targetName, token))
       : this.primaryContainer(await this.getCloudRunService(targetName, token));
     const vars: Record<string, string> = {};
@@ -984,17 +1014,34 @@ export class CloudRunAdapter implements
     return vars;
   }
 
+  private async readBoundWorkerPool(bindings: ParsedHostingBindings, service: string, token: string) {
+    const target = bindings.services?.[service];
+    const native = hostingWorkloadTarget(target);
+    if (!this.credentials || bindings.provider !== this.name || bindings.projectId !== this.credentials.projectId
+      || bindings.environmentId !== this.credentials.region || native?.kind !== 'workerPools' || !target?.resourceUid) {
+      throw new Error('The exact worker pool binding is missing.');
+    }
+    const { projectId, region } = this.credentials;
+    const live = await cloudRunGet(token, projectId, region, native.resource, native.kind);
+    const fullName = `projects/${projectId}/locations/${region}/workerPools/${native.resource}`;
+    const pool = live.state === 'present' && verifiedWorkerPool(live.value, target, fullName, service);
+    if (!pool) throw new Error('The exact worker pool could not be verified.');
+    return pool;
+  }
+
   async readProviderEnvironmentVariables(request: ProviderEnvironmentVariablesRequest): Promise<ProviderEnvironmentVariablesResult> {
     try {
       if (!this.credentials) throw new Error();
       const binding = parseHostingBindings(request.environment);
       const target = binding.services?.[request.service.name];
-      const id = target?.jobName ?? target?.serviceId;
+      const native = hostingWorkloadTarget(target);
+      const id = native?.resource;
       if (binding.provider !== this.name || binding.projectId !== this.credentials.projectId || binding.environmentId !== this.credentials.region
         || !id || !/^[a-z][a-z0-9-]*$/.test(id) || !target?.resourceUid) throw new Error();
-      const token = await this.getAccessToken(); const job = Boolean(target.jobName);
-      const current = job ? await this.getCloudRunJob(id, token) : await this.getCloudRunService(id, token);
-      const expectedName = `projects/${binding.projectId}/locations/${this.credentials.region}/${job ? 'jobs' : 'services'}/${id}`;
+      const token = await this.getAccessToken(); const job = native.kind === 'jobs';
+      const current = native.kind === 'workerPools' ? await this.readBoundWorkerPool(binding, request.service.name, token)
+        : job ? await this.getCloudRunJob(id, token) : await this.getCloudRunService(id, token);
+      const expectedName = `projects/${binding.projectId}/locations/${this.credentials.region}/${native.kind}/${id}`;
       if (!current || current.name !== expectedName || current.uid !== target.resourceUid) throw new Error();
       const container = job ? this.primaryJobContainer(current as CloudRunJob) : this.primaryContainer(current as CloudRunService);
       const entries = container?.env ?? [];
@@ -1027,9 +1074,8 @@ export class CloudRunAdapter implements
     }
 
     const token = await this.getAccessToken();
-    const bindings = environment.platformBindings as {
-      services?: Record<string, { serviceId?: string; url?: string; jobName?: string; resourceType?: string }>;
-    };
+    const bindings = parseHostingBindings(environment);
+    if (bindings.environmentId) this.configureTarget({ region: bindings.environmentId });
     const serviceBindings = bindings.services ?? {};
     const targets = serviceName
       ? [[serviceName, serviceBindings[serviceName]] as const]
@@ -1047,9 +1093,18 @@ export class CloudRunAdapter implements
 
     for (const [name, binding] of targets) {
       if (!binding) continue;
-      if (binding.resourceType === 'scheduledJob' || binding.jobName) {
-        const jobName = binding.jobName ?? binding.serviceId;
-        if (!jobName) continue;
+      const target = hostingWorkloadTarget(binding);
+      if (!target) {
+        if (binding.workerPoolName) throw new Error('The worker has conflicting Cloud Run bindings.');
+        continue;
+      }
+      if (target.kind === 'workerPools') {
+        const { status } = await this.getDeployStatus(environment, target.resource);
+        deployments.push({ id: target.resource, status, service: name, type: 'workerPool' });
+        continue;
+      }
+      if (binding.resourceType === 'scheduledJob' || target.kind === 'jobs') {
+        const jobName = target.resource;
         const executions = await this.listCloudRunJobExecutions(jobName, token, limit);
         for (const execution of executions) {
           deployments.push({
@@ -1064,8 +1119,7 @@ export class CloudRunAdapter implements
         continue;
       }
 
-      const serviceId = binding.serviceId;
-      if (!serviceId) continue;
+      const serviceId = target.resource;
       const service = await this.getCloudRunService(serviceId, token);
       const revisions = await this.listCloudRunRevisions(serviceId, token, limit);
       if (revisions.length === 0) {
@@ -1148,6 +1202,50 @@ export class CloudRunAdapter implements
     return { deployment: { id, status: this.cloudRunServiceReadiness(service).ready ? 'ready' : 'unknown',
       ...(known ? { activeDeploymentIds: [...new Set(traffic!.filter(target => (target.percent ?? 0) > 0 || Boolean(target.tag)).map(target => revisionId(target.revision)!))].sort(), activeDeploymentCoverage: 'traffic' as const } : {}),
     } };
+  }
+
+  /** The broad and environment-scoped inventories must agree about worker identity and read failures. */
+  private async workerPoolInventory(bindings: ParsedHostingBindings, token: string, environmentId?: string) {
+    const services: ObservedService[] = [];
+    const warnings: string[] = [];
+    const entries = Object.entries(bindings.services ?? {}).filter(([, binding]) => binding.workerPoolName);
+    // Legacy service-only environments predate worker pools and do not require list permission.
+    if (!entries.length && !bindings.engine) return { services, warnings };
+    if (!this.credentials || bindings.projectId !== this.credentials.projectId || bindings.environmentId !== this.credentials.region) {
+      return { services, warnings: ['The worker pool project or region could not be verified.'] };
+    }
+    const { projectId, region } = this.credentials;
+    const base = `projects/${projectId}/locations/${region}/workerPools`;
+    let pools;
+    try {
+      pools = await this.listCloudRunResources<{ name: string; labels?: Record<string, string> }>(
+        'https://run.googleapis.com/v2/' + base, 'workerPools', token);
+    } catch {
+      return { services, warnings: ['Cloud Run could not list worker pools. Check read access to this project and region.'] };
+    }
+    const byName = new Map(pools.map(pool => [pool.name, pool]));
+    const seen = new Set<string>();
+    for (const [name, binding] of entries) {
+      const target = hostingWorkloadTarget(binding);
+      const fullName = base + '/' + binding.workerPoolName;
+      const pool = target?.kind === 'workerPools' && verifiedWorkerPool(byName.get(fullName), binding, fullName, name);
+      if (!pool || seen.has(fullName)) {
+        warnings.push(`Cloud Run could not verify the original worker pool for ${name}.`);
+        continue;
+      }
+      seen.add(fullName);
+      const { status } = workerPoolEvidence(binding, pool, fullName, name);
+      services.push({
+        name, externalId: target.resource, resourceUid: pool.uid, workloadKind: 'worker', customDomains: [], config: {},
+        ...this.observedEnvFromContainer(pool.template.containers[0]),
+        status: status === 'deployed' ? 'running' : status === 'failed' ? 'failed' : 'unknown',
+      });
+    }
+    if (environmentId && pools.some(pool => pool.labels?.['hv-environment'] === environmentId.toLowerCase()
+      && !entries.some(([, binding]) => pool.name === base + '/' + binding.workerPoolName))) {
+      warnings.push('Cloud Run reports a worker pool for this environment without a matching saved identity.');
+    }
+    return { services, warnings };
   }
 
   async observe(environment: Environment): Promise<ObservedState> {
@@ -1364,6 +1462,10 @@ export class CloudRunAdapter implements
       });
     }
 
+    const pools = await this.workerPoolInventory(bindings, token, environment.id);
+    services.push(...pools.services);
+    warnings.push(...pools.warnings);
+    if (pools.warnings.length) serviceObservationKnown = false;
     return {
       provider: this.name,
       observedAt,
@@ -1398,10 +1500,8 @@ export class CloudRunAdapter implements
     const environmentLabel = request.environment
       ? this.labelValue(request.environment.name)
       : undefined;
-    const rawServiceBindings = request.binding?.services;
-    const serviceBindings = rawServiceBindings && typeof rawServiceBindings === 'object' && !Array.isArray(rawServiceBindings)
-      ? rawServiceBindings as Record<string, Record<string, unknown>>
-      : {};
+    const bindings = parseHostingBindings({ platformBindings: request.binding ?? {} });
+    const serviceBindings = bindings.services ?? {};
     const boundIds = new Set(Object.values(serviceBindings).flatMap((binding) => [
       typeof binding.serviceId === 'string' ? binding.serviceId : undefined,
       typeof binding.jobName === 'string' ? binding.jobName : undefined,
@@ -1488,6 +1588,13 @@ export class CloudRunAdapter implements
       });
     }
 
+    const schedulerKnown = warnings.length === 0;
+    const pools = await this.workerPoolInventory(bindings, token, request.environment?.id);
+    warnings.push(...pools.warnings);
+    for (const pool of pools.services) {
+      resources.push({ name: pool.name, id: pool.externalId, workloadKind: pool.workloadKind, resourceType: 'workerPool',
+        matchesEnvironment: true, managedByHypervibe: true });
+    }
     const matched = resources.filter((resource) => resource.matchesEnvironment === true);
     const selected = matched.slice(0, request.limit);
     const otherResources = resources
@@ -1495,7 +1602,7 @@ export class CloudRunAdapter implements
       .slice(0, request.limit)
       .map(({ matchesEnvironment: _matchesEnvironment, ...resource }) => resource);
     return {
-      observation: selected.length > 0 ? 'present' : 'absent',
+      observation: selected.length > 0 ? 'present' : pools.warnings.length ? 'unknown' : 'absent',
       resource: 'environment',
       project: { id: this.credentials.projectId },
       environment: {
@@ -1505,8 +1612,8 @@ export class CloudRunAdapter implements
       services: selected,
       otherResources,
       completeness: {
-        services: 'complete',
-        scheduler: warnings.length > 0 ? 'unknown' : 'complete',
+        services: pools.warnings.length || selected.length < matched.length ? 'unknown' : 'complete',
+        scheduler: schedulerKnown ? 'complete' : 'unknown',
       },
       partial: selected.length < matched.length || otherResources.length < resources.length - matched.length || warnings.length > 0,
       warnings,

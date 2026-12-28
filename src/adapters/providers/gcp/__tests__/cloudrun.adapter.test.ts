@@ -733,6 +733,80 @@ it('rejects a runtime service account from a different GCP project', async () =>
     expect(body.filter).toContain('severity>=WARNING');
   });
 
+  async function poolInventory() {
+    const adapter = new CloudRunAdapter();
+    await adapter.connectProjectOperator('gcp-project', 'us-central1', 'deploy@gcp-project.iam.gserviceaccount.com',
+      'runtime@gcp-project.iam.gserviceaccount.com', async () => ({ token: 'test', expiresAt: Date.now() + 300_000 }));
+    const now = new Date();
+    const environment: Environment = { id: 'env-prod', name: 'production', projectId: 'project', createdAt: now, updatedAt: now,
+      platformBindings: { provider: 'cloudrun', projectId: 'gcp-project', environmentId: 'us-central1', engine: { kind: 'opentofu' },
+        services: { worker: { workerPoolName: 'worker-abc', resourceUid: 'original', environmentLabel: 'env-prod' } } } };
+    const pool = { name: 'projects/gcp-project/locations/us-central1/workerPools/worker-abc', uid: 'original',
+      labels: { 'hv-environment': 'env-prod', 'managed-by': 'hypervibe', 'hv-service': 'worker' },
+      generation: '2', observedGeneration: '2', terminalCondition: { state: 'CONDITION_SUCCEEDED' },
+      template: { containers: [{ env: [{ name: 'OPENAI_IDENTITY_PROVIDER_ID', value: 'private-identifier' }] }] } };
+    let denied = false;
+    vi.stubGlobal('fetch', async (input: string | Request | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname.endsWith('/domainmappings')) return Response.json({ items: [] });
+      if (url.pathname.endsWith('/services')) return Response.json({ services: [] });
+      if (url.pathname.endsWith('/jobs')) return Response.json({ jobs: [] });
+      if (url.pathname === '/v2/' + pool.name) return Response.json(pool);
+      if (url.pathname === '/v2/projects/gcp-project/locations/us-central1/workerPools') {
+        if (denied) return Response.json({ message: 'private-denial' }, { status: 403 });
+        return url.searchParams.get('pageToken') === 'next'
+          ? Response.json({ workerPools: [pool] })
+          : Response.json({ workerPools: [{ ...pool, name: pool.name + '-staging', uid: 'other',
+            labels: { ...pool.labels, 'hv-environment': 'other' } }], nextPageToken: 'next' });
+      }
+      throw new Error('Unexpected Cloud Run request');
+    });
+    const inspect = () => adapter.inspectEnvironmentResources({ resource: 'environment', limit: 20,
+      environment, binding: environment.platformBindings });
+    return { observe: () => adapter.observe(environment), inspect, pool, deny: () => { denied = true; },
+      health: () => adapter.getDeployStatus(environment, 'worker-abc'),
+      deployments: () => adapter.listDeployments(environment, 'worker') };
+  }
+
+  it('includes the bound pool on the second page in live and forensic inventories', async () => {
+    const { observe, inspect } = await poolInventory();
+    const current = await observe();
+    expect(current.services).toMatchObject([{ name: 'worker', externalId: 'worker-abc', workloadKind: 'worker',
+      resourceUid: 'original', status: 'running', envVarKeys: ['OPENAI_IDENTITY_PROVIDER_ID'] }]);
+    expect(current).toMatchObject({ partial: false, completeness: { services: 'complete' } });
+    const report = await inspect();
+    expect(report).toMatchObject({ observation: 'present', partial: false,
+      services: [{ id: 'worker-abc', name: 'worker', resourceType: 'workerPool', workloadKind: 'worker' }] });
+    expect(JSON.stringify([current, report])).not.toContain('private-');
+  });
+
+  it('refuses a healthy-looking replacement when the pool identity is recorded', async () => {
+    const { pool, health } = await poolInventory();
+    expect(await health()).toMatchObject({ status: 'deployed' });
+    pool.uid = 'replacement';
+    expect(await health()).toMatchObject({ status: 'unknown' });
+  });
+
+  it('reports the current worker pool deployment and does not report stale generation as deployed', async () => {
+    const { deployments, pool, health } = await poolInventory();
+    expect(await deployments()).toMatchObject([{ id: 'worker-abc', service: 'worker', type: 'workerPool', status: 'deployed' }]);
+    pool.observedGeneration = '1';
+    expect(await health()).toMatchObject({ status: 'deploying' });
+    expect(await deployments()).toMatchObject([{ status: 'deploying' }]);
+  });
+
+  it.each(['denied', 'replaced', 'wrong environment'])('does not claim complete inventory for a %s pool', async problem => {
+    const { observe, inspect, pool, deny } = await poolInventory();
+    if (problem === 'denied') deny();
+    if (problem === 'replaced') pool.uid = 'replacement';
+    if (problem === 'wrong environment') pool.labels['hv-environment'] = 'env-staging';
+    const current = await observe();
+    expect(current).toMatchObject({ services: [], partial: true, completeness: { services: 'unknown' } });
+    const report = await inspect();
+    expect(report).toMatchObject({ observation: 'unknown', partial: true, completeness: { services: 'unknown' } });
+    expect(JSON.stringify([current, report])).not.toMatch(/private-|OPENAI_IDENTITY/);
+  });
+
   it('reads logs from the environment region and from worker pools', async () => {
     const adapter = new CloudRunAdapter();
     await adapter.connect({
