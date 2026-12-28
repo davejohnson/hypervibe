@@ -36,18 +36,28 @@ function listed(items: string[]): string {
   return items.length <= 1 ? items.join('') : `${items.slice(0, -1).join(', ')} and ${items.at(-1)}`;
 }
 
-export function stagedPlanNote(input: {
+export interface StagedPlanNoteInput {
   environmentName: string;
   inThisPlan: readonly PlanAction[];
   later: readonly PlanAction[];
   /** Externally owned values the later plan will ask for; this step does not need them. */
   laterSecretInputs: readonly string[];
-}): string | undefined {
+}
+
+export function stagedPlanSummary(input: StagedPlanNoteInput): { text: string; display: string } | undefined {
   const later = describe(input.later.filter(action => action.type !== 'noop'));
   if (!later.length) return undefined;
   const now = describe(input.inThisPlan.filter(action => action.type !== 'noop'));
   const inputs = [...new Set(input.laterSecretInputs)].sort();
-  return `${STAGED_PLAN_NOTE_PREFIX}this plan only sets up ${listed(now) || 'the hosting identity'}. `
+  const body = `this plan only sets up ${listed(now) || 'the hosting identity'}. `
     + `A second plan then covers ${listed(later)}, for you to approve separately.`
     + (inputs.length ? ` It needs values for ${listed(inputs)}; this one does not.` : '');
+  return {
+    text: `${STAGED_PLAN_NOTE_PREFIX}${body}`,
+    display: body.replace(/^./, first => first.toUpperCase()),
+  };
+}
+
+export function stagedPlanNote(input: StagedPlanNoteInput): string | undefined {
+  return stagedPlanSummary(input)?.text;
 }

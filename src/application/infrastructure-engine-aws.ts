@@ -10,7 +10,7 @@ import { HvError } from './results.js';
 import { ProjectSpecRepository } from '../adapters/db/repositories/spec.repository.js';
 import { workloadNameProblems } from '../domain/services/resource-names.js';
 import { projectAwsDatabaseQuerySecret } from '../adapters/providers/aws/aws-database-query-secret.js';
-import { runtimeMonitoringCoverage } from '../domain/plan/runtime-monitoring-coverage.js';
+import { runtimeMonitoringCoverageNotice } from '../domain/plan/runtime-monitoring-coverage.js';
 import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js';
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
@@ -811,7 +811,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
         id: `secret:${key}`, type: stored ? 'noop' : 'create', verified: true,
         resource: { kind: 'secret', name: key, provider: 'aws' },
         reason: stored ? `Secret ${key} is stored in Parameter Store.` : `Hypervibe will generate ${key} and store it in Parameter Store (${name}).`,
-        metadata: { operation: AWS_PARAMETER_OPERATION, accountId: context.connection.accountId, name },
+        metadata: { operation: AWS_PARAMETER_OPERATION, accountId: context.connection.accountId, name, ...(stored ? {} : { generatesSecret: true }) },
       };
     },
   });
@@ -974,18 +974,20 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     metadata: { ...loginMetadata, appLogin: false, queryCredential, wakerSecrets },
   }] : [];
   const actions = afterWorkloads([...aliasReview.actions, ...secretActions, ...sharedActions, ...buildPlanned.actions, ...imageActions, ...appLoginActions, ...engineActions, ...built.forgetDomains, ...laterLoginActions], secrets.retirements);
+  const coverageNotice = runtimeMonitoringCoverageNotice(spec, environmentName, actions);
   const warnings = [
     `AWS region ${context.connection.region}.`,
     ...residencyWarnings(spec, environmentName, context.environment),
     ...placement.warnings,
     ...continuousWorkerWarnings(environmentSpec),
-    ...runtimeMonitoringCoverage(spec, environmentName, actions),
+    ...(coverageNotice ? [coverageNotice.text] : []),
     ...(environmentSpec.database ? [`${environmentName} gets its own database and logins on ${context.shared.placement === 'app' ? "the app's shared" : 'its dedicated'} Aurora cluster (${context.shared.clusterIdentifier}).`] : []),
     ...(environmentSpec.database?.automatedBackups ? ['Aurora automatically backs up the whole cluster. A new cluster starts with one day of retention. An existing cluster keeps its retention window.'] : []),
     ...newWorkloadImageNote(actions, Object.keys(environmentSpec.services), { released: Boolean(previous.imageUri) && !commit, fromThisCommit: releasedHere || Boolean(fresh) }),
     ...(!binding.imageUri && !commit && workloads ? ['Hypervibe could not find this project\'s local repository, so the services are created after the first image build: run hv_deploy after this apply, then plan again.'] : []),
   ];
   const result = recordEnginePlan({ projectId: project.id, environmentId: context.environment.id, environmentName, specRevision: params.specRevision, actions, warnings,
+    ...(coverageNotice ? { reviewNotices: [coverageNotice] } : {}),
     engine: { planId, ...(aliasReview.databaseAliasImports && { databaseAliasImports: aliasReview.databaseAliasImports }), domainReviews: built.domainReviews, state: context.state, build: { planId: buildPlanId, state: context.buildState }, ...(sharedActions.length ? { shared: { planId: sharedPlanId, state: context.shared.state } } : {}), aws: { accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } } });
   return built.domainReviews.length ? { ...result, domainObservations: built.domainObservations } : result;
 }

@@ -708,8 +708,13 @@ export async function executeGcpProjectSetup(backend: InfrastructureEngineBacken
         }
       } else if (rename) {
         const projectAction = planned.actions.find(action => action.id === 'project-setup:' + bootstrapProjectAddress);
-        if (projectAction) projectAction.resource.name = rename.before === rename.after ? `Google project “${rename.after}”`
-          : `Rename Google project ${rename.projectNumber} from “${rename.before}” to “${rename.after}”`;
+        if (projectAction) {
+          projectAction.resource.name = rename.before === rename.after ? `Google project “${rename.after}”`
+            : `Rename Google project ${rename.projectNumber} from “${rename.before}” to “${rename.after}”`;
+          if (rename.before !== rename.after) {
+            projectAction.metadata = { ...projectAction.metadata, projectRename: { before: rename.before, after: rename.after } };
+          }
+        }
       } else if (bootstrap) {
         const projectAction = soleProjectAction(planned.actions);
         const project = configuredBootstrapProject(configuration);

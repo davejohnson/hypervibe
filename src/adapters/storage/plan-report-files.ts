@@ -4,6 +4,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Run } from '../../domain/entities/run.entity.js';
 import { displayCloudTarget, makePlanReport, reportSiteHostname, type PlanReport, type ReportCloudTarget } from '../../domain/plan/plan-report.js';
+import { extractPlanReviewNotices } from '../../domain/plan/plan-notices.js';
 import { extractPlanReviewFacts, hydratePlanReport } from '../../domain/plan/plan-review-facts.js';
 import { savedEngineTarget } from '../../domain/plan/saved-engine-target.js';
 import { getDb } from '../db/sqlite.adapter.js';
@@ -84,9 +85,12 @@ export function savedRunReport(run: Pick<Run, 'id' | 'type' | 'createdAt' | 'pla
 export function writeRunPlanReport(run: Run): { htmlPath: string } {
   const project = new ProjectRepository().findById(run.projectId);
   const db = getDb();
-  const actions = savedWorkflowReviewActions(db, run.id, (run.plan as Record<string, unknown>).actions);
-  const report = hydratePlanReport(savedRunReport(run, project?.name ?? run.projectId, actions, db), {
+  const document = run.plan as Record<string, unknown>;
+  const actions = savedWorkflowReviewActions(db, run.id, document.actions);
+  const baseReport = savedRunReport(run, project?.name ?? run.projectId, actions, db);
+  const report = hydratePlanReport(baseReport, {
     reviewFacts: extractPlanReviewFacts(actions),
+    reviewNotices: extractPlanReviewNotices(document, baseReport),
   });
   return writePlanReport(reportDirectory(), report);
 }

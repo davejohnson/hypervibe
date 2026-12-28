@@ -2,12 +2,12 @@ import { ABSENT, CHANGED, EXISTING, googleSignIn } from '../domain/plan/access-r
 import { secretEngineKey } from '../domain/plan/engine-resource-keys.js';
 import { browserPermissionKey, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { ReviewedFieldChange } from '../domain/plan/plan-report-fields.js';
-import { resolveActionReviewFacts, type ActionReviewFacts } from '../domain/plan/plan-review-facts.js';
+import { resolveActionReviewFacts, type ActionReviewFacts, type MonitoringReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
 import { normalizedEngineSecretId } from '../domain/services/engine-secret-id.js';
 import { actionTitle, setupResource, humanize, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
 import { bucketGrantTitle, componentEffects, describeCloudChanges } from './plan-cloud-changes.js';
-import { isAddedAccessRule, plainFieldChange, plainReason } from './plan-plain-words.js';
+import { isAddedAccessRule, plainActionReason, plainFieldChange } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
   project: 'project', environment: 'environment', service: 'app service', volume: 'storage volume',
@@ -17,6 +17,7 @@ const resourceNames: Record<string, string> = {
 };
 const verbs = { create: 'Create', update: 'Update', replace: 'Replace', destroy: 'Delete', noop: 'Keep' } as const;
 const githubPublication = 'repo:github-infrastructure-pr';
+const CLOUD_SQL_HOST_ACCOUNT = /^serviceAccount:([a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com)$/;
 
 export function routinePlanActions(actions: PlanReportAction[]): boolean {
   return actions.every(action => {
@@ -29,35 +30,39 @@ export function routinePlanActions(actions: PlanReportAction[]): boolean {
 }
 
 const isCloudGroup = (facts: ActionReviewFacts) => facts.isEngineAction;
+
 export const isQueueDisconnect = (action: PlanReportAction) => action.kind === 'queue' && action.type === 'destroy'
-  && action.id === 'queue:' + action.name + ':destroy' && action.reason?.endsWith('clearing the binding (postgres tables are app-managed and untouched)');
+  && action.id === 'queue:' + action.name + ':destroy' && resolveActionReviewFacts(action).queueBackend === 'postgres';
 
 export function changesSendGridSendingKey(action: PlanReportAction): boolean {
   // Accepting an existing value or creating an empty secret slot has no effect on mail delivery.
   return action.kind === 'secret' && action.type === 'update' && action.name === 'SENDGRID_API_KEY'
-    && action.id === 'secret:SENDGRID_API_KEY' && !!action.reason?.startsWith('Converge delegated secret SENDGRID_API_KEY from an explicit plan input owned by ');
+    && action.id === 'secret:SENDGRID_API_KEY' && resolveActionReviewFacts(action).delegatedSecretInput === true;
 }
 
-function generatedSessionKey(action: PlanReportAction) {
+function generatedSessionKey(action: PlanReportAction, facts: ActionReviewFacts) {
   if (!action.verified || action.kind !== 'secret' || action.name !== 'SESSION_SECRET' || action.id !== 'secret:SESSION_SECRET'
-    || (action.type !== 'create' && action.type !== 'update')) return;
-  const store = /^Hypervibe will generate SESSION_SECRET and store it in (Secret Manager|Parameter Store|Key Vault) \([^()\s]+\)\.$/.exec(action.reason ?? '')?.[1];
-  if (!store) return;
-  return { title: 'Generate a key to protect sign-in sessions', effect: 'Hypervibe will store the key in ' + store + '.' };
+    || (action.type !== 'create' && action.type !== 'update') || !facts.generatedSessionSecret) return;
+  return {
+    title: 'Generate a key to protect sign-in sessions',
+    effect: 'Hypervibe will store the key in ' + facts.generatedSessionSecret.store + '.',
+  };
 }
 
-function databaseHostPermissions(action: PlanReportAction, environment: string) {
-  if (!action.verified || !isDatabaseHostAccess(action)) return;
-  const scope = /^Change Google IAM access only to Cloud SQL instance ([a-z0-9-]+):[a-z0-9-]+:[a-z0-9-]+\. (.+)\.$/.exec(action.reason ?? '');
-  if (!scope || scope[1] !== action.name) return;
+function databaseHostPermissions(action: PlanReportAction, facts: ActionReviewFacts, environment: string) {
+  const hostAccess = facts.databaseHostAccess;
+  if (!action.verified || !isDatabaseHostAccess(action) || !hostAccess || hostAccess.hostProjectId !== action.name) return;
   const grants = new Set<string>(), removals = new Set<string>();
   let account: string | undefined;
-  for (const clause of scope[2].split('. ')) {
-    const row = /^(Grant|Remove) roles\/cloudsql\.(client|instanceUser) for serviceAccount:([a-z0-9-]+@[a-z0-9-]+\.iam\.gserviceaccount\.com)$/.exec(clause);
-    if (!row || (account && row[3] !== account)) return;
-    account = row[3];
-    (row[1] === 'Grant' ? grants : removals).add(row[2]);
+  for (const row of hostAccess.grants) {
+    const member = CLOUD_SQL_HOST_ACCOUNT.exec(row.member)?.[1];
+    const role = row.role === 'roles/cloudsql.client' ? 'client'
+      : row.role === 'roles/cloudsql.instanceUser' ? 'instanceUser' : undefined;
+    if (!member || !role || (account && member !== account)) return;
+    account = member;
+    (row.action === 'grant' ? grants : removals).add(role);
   }
+  if (!account) return;
   const effects: string[] = [];
   for (const [verb, roles] of [['gains', grants], ['loses', removals]] as const) {
     if (!roles.size) continue;
@@ -96,19 +101,21 @@ const googleSetupGrants = {
 type PlanContext = Pick<PlanReport, 'setupPurpose' | 'environment' | 'cloudTarget'> & Partial<Pick<PlanReport, 'actions'>>;
 
 // The account slug can truncate a service name. Match the complete, project-bound identity instead.
-function googleSecretGrant(action: PlanReportAction, report?: PlanContext) {
+function googleSecretGrant(action: PlanReportAction, facts: ActionReviewFacts, report?: PlanContext) {
+  const grant = facts.secretGrant;
   if (action.provider !== 'gcp' || !action.verified || action.type !== 'create' || !report?.environment
-    || report.cloudTarget?.provider !== 'gcp' || !secretReader(action)) return;
+    || report.cloudTarget?.provider !== 'gcp' || !secretReader(action) || !grant || !grant.after || grant.before) return;
+  if (!grant.after.startsWith('serviceAccount:') || grant.secretId !== action.name) return;
+  const account = grant.after.slice('serviceAccount:'.length);
+  if (action.id !== 'secret-runtime-access:' + action.name + ':' + account.split('@')[0]) return;
   const { environment, cloudTarget } = report;
-  const match = /^On (projects\/[^/\s]+\/secrets\/([a-z0-9-]+)), grant Secret Accessor to serviceAccount:([^\s]+)\.$/.exec(action.reason ?? '');
-  if (!match || match[2] !== action.name || action.id !== 'secret-runtime-access:' + action.name + ':' + match[3].split('@')[0]) return;
   const service = report.actions?.find(candidate => candidate.provider === 'gcp' && candidate.kind === 'service'
-    && candidate.id === 'service:' + candidate.name && gcpServiceIdentityEmail(cloudTarget.projectId, environment, candidate.name) === match[3]);
+    && candidate.id === 'service:' + candidate.name && gcpServiceIdentityEmail(cloudTarget.projectId, environment, candidate.name) === account);
   if (!service) return;
   const prefix = normalizedEngineSecretId(environment, '');
   const key = action.name.startsWith(prefix) ? action.name.slice(prefix.length) : action.name;
   const secret = humanize(key).replace(/\b(api|aws|url|id)\b/gi, word => word.toUpperCase());
-  return { service: service.name, secret, account: match[3], resource: match[1], title: `Allow the ${service.name} to read “${secret}”` };
+  return { service: service.name, secret, account, resource: grant.resource, title: `Allow the ${service.name} to read “${secret}”` };
 }
 
 /** Keep exact IDs in the disclosure. Only use service names tied to a verified account in this plan. */
@@ -152,13 +159,10 @@ export function googleAccessCopy(action: PlanReportAction, report?: PlanContext)
     title: `Let ${actor} deploy as ${subject}`, effect: 'Code deployed with this account can use its permissions.' };
 }
 
-function googleSetupGrant(action: PlanReportAction, target?: PlanReport['cloudTarget']) {
-  if (target?.provider !== 'gcp' || action.provider !== 'gcp' || action.kind !== 'project' || !action.verified || action.type !== 'create'
-    || !action.id.startsWith('project-setup:google_project_iam_member:') || action.addresses.length !== 1
-    || !action.addresses[0]!.startsWith('google_project_iam_member.')) return;
-  const grant = /^serviceAccount:([a-z0-9-]+)@([a-z0-9-]+)\.iam\.gserviceaccount\.com (roles\/[\w.]+)$/.exec(action.name);
-  if (!grant || grant[2] !== target.projectId) return;
-  const key = `${grant[1]} ${grant[3]}`;
+function googleSetupGrant(facts: ActionReviewFacts, target?: PlanReport['cloudTarget']) {
+  const grant = facts.googleSetupGrant;
+  if (!grant || target?.provider !== 'gcp' || grant.projectId !== target.projectId) return;
+  const key = `${grant.accountId} ${grant.role}`;
   if (Object.hasOwn(googleSetupGrants, key)) return googleSetupGrants[key as keyof typeof googleSetupGrants];
 }
 
@@ -166,51 +170,47 @@ export function isMonitoringSetup(action: PlanReportAction): boolean {
   return action.provider === 'gcp' && action.kind === 'environment' && action.type === 'update' && action.id.startsWith('gcp-monitoring:');
 }
 
-function describesMonitoringCost(action: PlanReportAction): boolean {
-  return isMonitoringSetup(action) && Boolean(action.reason?.endsWith('Operating native alert policies may incur charges.'));
+function describesMonitoringCost(action: PlanReportAction, facts: ActionReviewFacts): boolean {
+  return isMonitoringSetup(action) && Boolean(facts.monitoring?.explainsCost);
 }
 
-// Saved plans flatten permissions, notifications and native operations into one reason.
-// Keep unfamiliar text visible alongside the overview.
-export function monitoringFacts(lines: string[], detailed: boolean) {
-  // Native operations start with lower-case verbs, so they aren't sentence
-  // boundaries. Keep their original order, including removals and replacements.
-  const facts: Record<string, string[]> = {
-    Monitoring: [], Cost: [], Setup: [], Access: [], 'Incident emails': [], 'HTTP errors': [], 'Worker memory': [], Resources: [],
-  };
-  const operations: { verb: string; name: string }[] = [];
-  for (const line of lines.flatMap(text => text.split(/(?<=\.)\s+(?=(?:create|update|destroy|replace) )/))) {
-    const operation = /^(create|update|destroy|replace) (.+)\.$/.exec(line);
-    if (operation) {
-      const [, verb, name] = operation;
-      if (!detailed && verb === 'create' && name === 'Enable monitoring.googleapis.com') {
-        operations.push({ verb: 'enable', name: 'monitoring.googleapis.com' });
-      } else {
-        operations.push({ verb, name });
-      }
-      continue;
-    }
-    if (!detailed && line === 'Apply the saved Google project setup with administrator access.') {
-      facts.Setup.push('Hypervibe uses the configured Google account’s existing administrator access to apply these changes.');
-      continue;
-    }
-    const label = /^(Operating native alert policies |This can incur charges)/.test(line) ? 'Cost'
-      : line.startsWith('Apply the saved ') ? 'Setup'
-      : /^(Grant |Revoke |Remove the read-only |Disable the dedicated )/.test(line) ? 'Access'
-      : /^(Google Cloud will email |No incident emails )/.test(line) ? 'Incident emails'
-      : line.startsWith('HTTP alerts ') ? 'HTTP errors'
-      : /^(Monitor out-of-memory |Repeat events |No closing email )/.test(line) ? 'Worker memory'
-      : /^(Monitor |Its server CPU )/.test(line) ? 'Resources' : 'Monitoring';
-    facts[label].push(line);
+/** Format structured monitoring facts for either the decision overview or the detailed action row. */
+export function formatMonitoringFacts(
+  monitoring: MonitoringReviewFacts,
+  detailed: boolean,
+  extra?: { extraCost?: readonly string[]; extraNotes?: readonly string[] },
+): {
+  facts: Record<string, string[]>;
+  operations: { verb: string; name: string }[];
+} {
+  const operations = monitoring.operations.map(op => (!detailed && op.verb === 'create' && op.name === 'Enable monitoring.googleapis.com'
+    ? { verb: 'enable', name: 'monitoring.googleapis.com' }
+    : { verb: op.verb, name: op.name }));
+  const setup = [...monitoring.setup];
+  if (monitoring.administratorApply) {
+    setup.push(detailed
+      ? 'Apply the saved Google project setup with administrator access.'
+      : 'Hypervibe uses the configured Google account’s existing administrator access to apply these changes.');
   }
-  facts.Access = facts.Access.map(line => {
-    const grant = /^Grant (\S+) roles\/monitoring\.viewer, read-only, so hv_status can read the state of these alert policies\.$/.exec(line);
-    if (!grant) return line;
-    if (detailed) return 'Grant ' + grant[1] + ' roles/monitoring.viewer so Hypervibe can check alert status (read-only).';
-    const repeated = operations.some(op => op.verb === 'create' && op.name === 'serviceAccount:' + grant[1] + ' roles/monitoring.viewer');
-    return 'Give ' + (repeated ? 'the deployment account' : grant[1]) + ' read-only access to Cloud Monitoring so Hypervibe can check alert status.';
+  const access = monitoring.access.map(entry => {
+    if (entry.kind === 'note') return entry.text;
+    if (detailed) return 'Grant ' + entry.account + ' roles/monitoring.viewer so Hypervibe can check alert status (read-only).';
+    const repeated = operations.some(op => op.verb === 'create' && op.name === 'serviceAccount:' + entry.account + ' roles/monitoring.viewer');
+    return 'Give ' + (repeated ? 'the deployment account' : entry.account) + ' read-only access to Cloud Monitoring so Hypervibe can check alert status.';
   });
-  return { facts, operations };
+  return {
+    facts: {
+      Monitoring: [...monitoring.summary, ...(extra?.extraNotes ?? [])],
+      Cost: [...monitoring.cost, ...(extra?.extraCost ?? [])],
+      Setup: setup,
+      Access: access,
+      'Incident emails': [...monitoring.incidentEmails],
+      'HTTP errors': [...monitoring.httpErrors],
+      'Worker memory': [...monitoring.workerMemory],
+      Resources: [...monitoring.resources],
+    },
+    operations,
+  };
 }
 
 export type GroupOperation = 'adopt' | 'adopt-update' | 'cloud-create' | 'create' | 'update';
@@ -259,7 +259,7 @@ function actionLabel(action: PlanReportAction, facts: ActionReviewFacts): string
     return 'Test restoring the existing database into a temporary copy';
   }
   if (isQueueDisconnect(action)) return 'Disconnect the “' + name + '” queue from Hypervibe';
-  if (kind === 'queue' && id === 'queue:' + name && type === 'create' && action.reason?.includes('hypervibe wires env vars only; tables are app-managed')) {
+  if (kind === 'queue' && id === 'queue:' + name && type === 'create' && facts.queueBackend === 'postgres') {
     return 'Connect the app to its “' + name + '” PostgreSQL queue';
   }
   if (kind === 'service' && id === 'build:image' && (type === 'create' || type === 'update')) return 'Build the app image';
@@ -267,14 +267,11 @@ function actionLabel(action: PlanReportAction, facts: ActionReviewFacts): string
     return isCloudGroup(facts) && type !== 'noop' ? 'Change the app’s account or its permissions' : verbs[type] + ' the account the app runs as';
   }
   if (kind === 'service' && id === 'service:' + name + ':env-remove' && type === 'update') return 'Remove retired settings from the “' + name + '” service';
-  // The planner's own names for a deploy pipeline and a DNS record are identifiers, not descriptions.
-  const branch = kind === 'ci' ? /^deploy-branch:(.+)$/.exec(name) : null;
-  if (branch && type !== 'noop') {
-    return ({ create: 'Set up', update: 'Update', replace: 'Replace', destroy: 'Remove' } as const)[type] + ' automatic deploys for “' + branch[1] + '”';
+  if (facts.deployBranch && type !== 'noop') {
+    return ({ create: 'Set up', update: 'Update', replace: 'Replace', destroy: 'Remove' } as const)[type] + ' automatic deploys for “' + facts.deployBranch + '”';
   }
-  const record = kind === 'domain' ? /^(\S+?)\.? (TXT|CNAME|A|AAAA|MX|NS|CAA)$/.exec(name) : null;
-  if (record && type !== 'noop') {
-    return ({ create: 'Add', update: 'Update', replace: 'Replace', destroy: 'Delete' } as const)[type] + ' the ' + record[2] + ' DNS record for ' + record[1];
+  if (facts.dnsRecord && type !== 'noop') {
+    return ({ create: 'Add', update: 'Update', replace: 'Replace', destroy: 'Delete' } as const)[type] + ' the ' + facts.dnsRecord.recordType + ' DNS record for ' + facts.dnsRecord.host;
   }
   if (action.provider === 'cloudflare-domain-redirects') {
     const verb = type === 'create' ? 'Configure' : type === 'destroy' ? 'Remove' : type === 'noop' ? 'Keep' : 'Update';
@@ -293,19 +290,13 @@ function actionLabel(action: PlanReportAction, facts: ActionReviewFacts): string
   return type === 'create' || type === 'update' ? { title: label, group: type } : label;
 }
 
-function recordedReason(action: PlanReportAction): string | undefined {
-  // The provider operation list and the exact record stay in the disclosure. Any cost, migration,
-  // cutover or data warning the record carries is kept, in the reader's words where they are known.
-  // Older saved plans predate the planner naming the affected settings.
-  if (action.verified && action.kind === 'database' && action.type === 'update' && action.id.startsWith('database-credential-aliases:')) {
-    if (action.reason === 'Make database connection aliases reference the existing issuer password without changing SQL authentication or deploying.') {
-      return 'Use the password saved on the database service for the app’s database connection settings.';
-    }
-    if (action.reason === 'Verify the original database alias repair without repeating an uncertain write.') {
-      return 'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.';
-    }
+function recordedReason(facts: ActionReviewFacts): string | undefined {
+  if (facts.databaseAliasRepair) {
+    return facts.databaseAliasRepair.readOnlyVerification
+      ? 'Check whether the earlier change to the database connection settings took effect. This step only reads the settings.'
+      : 'Use the password saved on the database service for the app’s database connection settings.';
   }
-  return plainReason(action.reason);
+  return plainActionReason(facts);
 }
 
 interface DescribedFact {
@@ -333,17 +324,17 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   // Existing saved rename reviews have a verified, name-only change and carry both names in the label.
   const rename = report?.setupPurpose === 'google-project-rename' && action.kind === 'project' && action.provider === 'gcp'
     && action.id === 'project-setup:google_project.hypervibe'
-    && action.type === 'update' && action.name.match(/^Rename Google project [1-9][0-9]* from (“[^”]+”) to (“[^”]+”)$/);
+    && action.type === 'update' ? reviewFacts.projectRename : undefined;
   const login = databaseLoginScope(action);
   const consumer = report?.environment ? '“' + report.environment + '”' : 'this environment';
-  const grant = googleAccessCopy(action, report) ?? googleSetupGrant(action, report?.cloudTarget);
-  const read = googleSecretGrant(action, report);
+  const grant = googleAccessCopy(action, report) ?? googleSetupGrant(reviewFacts, report?.cloudTarget);
+  const read = googleSecretGrant(action, reviewFacts, report);
   const bucketGrant = bucketGrantTitle(action, report?.actions);
-  const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action) ?? grant;
+  const specific = databaseHostPermissions(action, reviewFacts, consumer) ?? generatedSessionKey(action, reviewFacts) ?? grant;
   const cloud = describeCloudChanges(action);
   const label = login === 'database' ? 'Set up the database and app login for ' + consumer
     : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
-    : rename ? `Rename ${rename[1]} to ${rename[2]}` : bucketGrant ?? read?.title ?? specific?.title ?? cloud?.title ?? actionLabel(action, reviewFacts);
+    : rename ? `Rename “${rename.before}” to “${rename.after}”` : bucketGrant ?? read?.title ?? specific?.title ?? cloud?.title ?? actionLabel(action, reviewFacts);
   const facts: DescribedFact[] = [];
   const push = (text: string, flags?: Pick<DescribedFact, 'detailOnly' | 'genericCost'>) => {
     facts.push(flags ? { text, ...flags } : { text });
@@ -415,7 +406,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     push('The app keeps its PostgreSQL tables.');
   } else {
     for (const component of components) push(component);
-    const reason = specific?.effect ?? recordedReason(action);
+    const reason = specific?.effect ?? recordedReason(reviewFacts);
     if (reason) push(reason);
     for (const change of keptChanges.slice(0, 3)) {
       if (rename && change.kind === 'other' && !change.hasDescribedChanges) continue;
@@ -430,7 +421,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
         { detailOnly: true });
     }
   }
-  const explainsCost = action.billable && (Boolean(bucketGrant) || describesMonitoringCost(action));
+  const explainsCost = action.billable && (Boolean(bucketGrant) || describesMonitoringCost(action, reviewFacts));
   if (action.billable && bucketGrant) push('Storage and requests may incur charges.');
   else if (action.billable && !explainsCost) push('This can incur charges.', { genericCost: true });
   if (!action.verified) push('Hypervibe has not confirmed the current state with ' + providerName(action.provider) + '.');

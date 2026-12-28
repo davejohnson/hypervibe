@@ -7,12 +7,14 @@ import { setupDataDigest } from '../../../adapters/storage/review-authorization.
 import { describePlanAction } from '../../../presentation/plan-action-copy.js';
 import { bucketGrantTitle, componentEffects, describeCloudChanges } from '../../../presentation/plan-cloud-changes.js';
 import { renderPlanReportHtml } from '../../../presentation/plan-report-html.js';
+import { reviewDetail } from '../../../presentation/local-review.js';
 import { ABSENT, ADDED, CHANGED, EXISTING, googleSignIn } from '../access-review.js';
 import { parseLegacyEngineOperations, structuredEngineOperations } from '../engine-operations.js';
 import { engineKey, secretEngineKey, storageEngineKey } from '../engine-resource-keys.js';
 import { makePlanReport, type PlanReportAction } from '../plan-report.js';
 import { parseLegacyFieldChange } from '../plan-report-fields.js';
-import { extractActionReviewFacts, extractPlanReviewFacts, hydratePlanReport } from '../plan-review-facts.js';
+import { extractActionReviewFacts, extractPlanReviewFacts, hydratePlanReport, monitoringReviewReason } from '../plan-review-facts.js';
+import { DELEGATED_SECRET_OPERATION } from '../../services/delegated-secret.service.js';
 import { PINNED_ACTIONS } from '../../services/pinned-actions.js';
 import { reviewGitHubFile } from '../../services/github-file-review.js';
 
@@ -354,5 +356,258 @@ describe('structured plan review facts contract', () => {
       expect(row.split('</summary>')[0]).not.toContain(accountId);
       expect(row).toContain(account);
     }
+  });
+
+  it('renders structured monitoring facts directly, fails closed on mismatched destructive reasons, and preserves generic cost warnings', () => {
+    const monitoringReview = {
+      summary: ['Set up the Cloud Monitoring dashboard and alert policies.'],
+      setup: [],
+      access: [{ kind: 'viewer-grant' as const, account: 'deploy@hv-example-prod.iam.gserviceaccount.com' }],
+      incidentEmails: ['Google Cloud will email ops@example.org when metric incidents open and close.'],
+      httpErrors: ['HTTP alerts require at least three server errors in five minutes per service.'],
+      workerMemory: [],
+      resources: ['Monitor database postgres (db-123) in Google project hv-example-prod.'],
+      cost: ['Operating native alert policies may incur charges.'],
+      operations: [
+        { verb: 'create' as const, name: 'Enable monitoring.googleapis.com' },
+        { verb: 'create' as const, name: 'serviceAccount:deploy@hv-example-prod.iam.gserviceaccount.com roles/monitoring.viewer' },
+        { verb: 'destroy' as const, name: 'legacy alert policy' },
+      ],
+      administratorApply: true,
+      explainsCost: true,
+    };
+    const rawMonitoring = {
+      id: 'gcp-monitoring:setup-00000000-0000-4000-8000-000000000010',
+      type: 'update' as const,
+      verified: true,
+      requiresConfirm: true,
+      billable: true,
+      resource: { kind: 'environment', name: 'production', provider: 'gcp' },
+      reason: monitoringReviewReason(monitoringReview),
+      metadata: {
+        operation: 'gcpRuntimeObserverSetup',
+        gcpProjectId: 'hv-example-prod',
+        setupPlanId: 'setup-00000000-0000-4000-8000-000000000010',
+        monitoringReview,
+      },
+    };
+    const report = hydratePlanReport(
+      makePlanReport({ planId: 'mon-1', project: 'Example', environment: 'production', scope: 'infrastructure-engine', actions: [rawMonitoring] }),
+      { reviewFacts: extractPlanReviewFacts([rawMonitoring]) },
+    );
+    const described = describePlanAction(report.actions[0]!);
+    expect(described.explainsCost).toBe(true);
+    expect(described.effect).not.toContain('This can incur charges.');
+
+    const html = renderPlanReportHtml(report);
+    expect(html).toContain('class="plan-facts"');
+    expect(html).toContain('ops@example.org');
+    expect(html).toContain('data-type="destroy"');
+    expect(html).toContain('legacy alert policy');
+    expect(html).toContain('the deployment account');
+    expect(html).not.toContain('hv_status');
+
+    // If structured monitoringReview omits a destructive operation present in reason, fail closed and render the full reason.
+    const mismatched = {
+      ...rawMonitoring,
+      reason: 'Disable the dedicated identity, pool and provider. destroy old alert.',
+      metadata: {
+        ...rawMonitoring.metadata,
+        monitoringReview: { ...monitoringReview, operations: [] },
+      },
+    };
+    const mismatchedReport = hydratePlanReport(
+      makePlanReport({ planId: 'mon-2', project: 'Example', environment: 'production', scope: 'infrastructure-engine', actions: [mismatched] }),
+      { reviewFacts: extractPlanReviewFacts([mismatched]) },
+    );
+    const mismatchedHtml = renderPlanReportHtml(mismatchedReport);
+    expect(mismatchedHtml).toContain('data-type="destroy"');
+    expect(mismatchedHtml).toContain('old alert');
+
+    // A single billable monitoring action without an explicit cost sentence keeps the generic cost warning above approval.
+    const billableLegacy = makePlanReport({
+      planId: 'mon-3',
+      project: 'Example',
+      environment: 'production',
+      scope: 'infrastructure-engine',
+      actions: [{
+        id: 'gcp-monitoring:setup-00000000-0000-4000-8000-000000000011',
+        type: 'update',
+        verified: true,
+        requiresConfirm: true,
+        billable: true,
+        resource: { kind: 'environment', name: 'production', provider: 'gcp' },
+        reason: 'Disable the dedicated identity, pool and provider.',
+      }],
+    });
+    const approvalPage = reviewDetail({
+      id: billableLegacy.planId,
+      kind: 'plan',
+      title: 'Deployment plan',
+      project: billableLegacy.project,
+      report: billableLegacy,
+      details: [],
+      aliases: [],
+      status: 'Awaiting approval',
+      approval: { digest: 'a'.repeat(64) },
+    }, '/v/', '/v/r/mon-3', [], 'csrf');
+    const beforeApproval = approvalPage.split('<form ')[0]!;
+    expect(beforeApproval).toContain('This can incur charges.');
+  });
+
+  it('redacts private command arguments and configuration field names in hydrated review facts', () => {
+    const rawActions = [
+      {
+        id: 'release-command:migrations',
+        type: 'update' as const,
+        verified: true,
+        resource: { kind: 'service', name: 'web', provider: 'gcp' },
+        reason: 'Run the release command (node migrate.js --connection private-command-argument) with the new code before any service switches.',
+      },
+      {
+        id: 'project:runtime',
+        type: 'update' as const,
+        verified: true,
+        resource: { kind: 'project', name: 'demo', provider: 'railway' },
+        reason: 'Project runtime changes from secret-runtime-command --flag=1 to node server.js',
+      },
+      {
+        id: 'service:web',
+        type: 'update' as const,
+        verified: true,
+        resource: { kind: 'service', name: 'web', provider: 'railway' },
+        reason: 'Service web changed; Configuration drift on private_field_name, secret_header',
+      },
+    ];
+    const report = hydratePlanReport(
+      makePlanReport({ planId: 'redact-1', project: 'Demo', scope: 'full', actions: rawActions }),
+      { reviewFacts: extractPlanReviewFacts(rawActions) },
+    );
+    const html = renderPlanReportHtml(report);
+    expect(html).not.toContain('private-command-argument');
+    expect(html).not.toContain('secret-runtime-command');
+    expect(html).not.toContain('private_field_name');
+    expect(html).not.toContain('secret_header');
+    expect(html).toContain('Run the configured release command before switching services to the new code.');
+    expect(html).toContain('Update the project runtime configuration.');
+  });
+
+  it('uses structured database host access, generated secret, rename, queue, and delegated secret facts while failing closed on unexpected grants', () => {
+    const hostAction = {
+      id: 'database-host-access:00000000-0000-4000-8000-000000000001',
+      type: 'update' as const,
+      verified: true,
+      requiresConfirm: true,
+      resource: { kind: 'project', name: 'sample-host', provider: 'gcp' },
+      reason: 'Custom wording without legacy IAM regex pattern',
+      metadata: {
+        operation: 'gcpDatabaseHostAccess',
+        hostAccessReview: {
+          hostProjectId: 'sample-host',
+          region: 'us-central1',
+          instanceName: 'shared-db',
+          grants: [
+            { action: 'grant', role: 'roles/cloudsql.client', member: 'serviceAccount:runtime@sample-app.iam.gserviceaccount.com' },
+            { action: 'remove', role: 'roles/cloudsql.instanceUser', member: 'serviceAccount:runtime@sample-app.iam.gserviceaccount.com' },
+          ],
+        },
+      },
+    };
+    const hostReport = hydratePlanReport(
+      makePlanReport({ planId: 'host-1', project: 'Demo', environment: 'staging', scope: 'infrastructure-engine', actions: [hostAction] }),
+      { reviewFacts: extractPlanReviewFacts([hostAction]) },
+    );
+    const hostCopy = describePlanAction(hostReport.actions[0]!, false, hostReport);
+    expect(hostCopy.title).toBe('Change database access for “staging”');
+    expect(hostCopy.effect).toContain('gains permission to connect to the shared server');
+    expect(hostCopy.effect).toContain('loses permission to sign in to the shared server with its Google account');
+
+    // Unexpected role fails closed and preserves raw reason verbatim.
+    const adminHostAction = {
+      ...hostAction,
+      reason: 'Escalated role roles/cloudsql.admin must remain visible.',
+      metadata: {
+        ...hostAction.metadata,
+        hostAccessReview: {
+          ...hostAction.metadata.hostAccessReview,
+          grants: [{ action: 'grant', role: 'roles/cloudsql.admin', member: 'serviceAccount:runtime@sample-app.iam.gserviceaccount.com' }],
+        },
+      },
+    };
+    const adminReport = hydratePlanReport(
+      makePlanReport({ planId: 'host-2', project: 'Demo', environment: 'staging', scope: 'infrastructure-engine', actions: [adminHostAction] }),
+      { reviewFacts: extractPlanReviewFacts([adminHostAction]) },
+    );
+    expect(describePlanAction(adminReport.actions[0]!, false, adminReport).effect).toContain('roles/cloudsql.admin');
+
+    const generatedSecret = {
+      id: 'secret:SESSION_SECRET',
+      type: 'create' as const,
+      verified: true,
+      resource: { kind: 'secret', name: 'SESSION_SECRET', provider: 'gcp' },
+      reason: 'Custom generation wording',
+      metadata: { operation: 'gcpSecretManagerEnsure', generatesSecret: true },
+    };
+    const nonGeneratedSecret = {
+      ...generatedSecret,
+      reason: 'The owner must choose which value to keep.',
+      metadata: { operation: 'gcpSecretManagerEnsure', generatesSecret: false },
+    };
+    const secretReport = hydratePlanReport(
+      makePlanReport({ planId: 'sec-1', project: 'Demo', scope: 'infrastructure-engine', actions: [generatedSecret] }),
+      { reviewFacts: extractPlanReviewFacts([generatedSecret]) },
+    );
+    expect(describePlanAction(secretReport.actions[0]!).title).toBe('Generate a key to protect sign-in sessions');
+    expect(describePlanAction(secretReport.actions[0]!).effect).toContain('Secret Manager');
+
+    const customSecretReport = hydratePlanReport(
+      makePlanReport({ planId: 'sec-2', project: 'Demo', scope: 'infrastructure-engine', actions: [nonGeneratedSecret] }),
+      { reviewFacts: extractPlanReviewFacts([nonGeneratedSecret]) },
+    );
+    expect(describePlanAction(customSecretReport.actions[0]!).effect).toContain('The owner must choose which value to keep.');
+
+    const renameAction = {
+      id: 'project-setup:google_project.hypervibe',
+      type: 'update' as const,
+      verified: true,
+      resource: { kind: 'project', name: 'Updated Google project display name', provider: 'gcp' },
+      reason: 'Update display name',
+      metadata: { projectRename: { before: 'Old Name', after: 'New Name' } },
+    };
+    const renameReport = hydratePlanReport(
+      makePlanReport({ planId: 'ren-1', project: 'Demo', scope: 'Google Cloud project setup', setupPurpose: 'google-project-rename', actions: [renameAction] }),
+      { reviewFacts: extractPlanReviewFacts([renameAction]) },
+    );
+    expect(describePlanAction(renameReport.actions[0]!, false, renameReport).title).toBe('Rename “Old Name” to “New Name”');
+
+    const queueDisconnect = {
+      id: 'queue:jobs:destroy',
+      type: 'destroy' as const,
+      verified: false,
+      resource: { kind: 'queue', name: 'jobs', provider: 'railway' },
+      reason: 'Custom queue removal wording',
+      metadata: { operation: 'queueDestroy', queueName: 'jobs', backend: 'postgres' },
+    };
+    const queueReport = hydratePlanReport(
+      makePlanReport({ planId: 'q-1', project: 'Demo', scope: 'full', actions: [queueDisconnect] }),
+      { reviewFacts: extractPlanReviewFacts([queueDisconnect]) },
+    );
+    expect(describePlanAction(queueReport.actions[0]!).title).toBe('Disconnect the “jobs” queue from Hypervibe');
+    expect(renderPlanReportHtml(queueReport)).toContain('data-action="queue:jobs:destroy" data-type="disconnect"');
+
+    const sendgridAction = {
+      id: 'secret:SENDGRID_API_KEY',
+      type: 'update' as const,
+      verified: true,
+      resource: { kind: 'secret', name: 'SENDGRID_API_KEY', provider: 'railway' },
+      reason: 'Custom SendGrid update wording',
+      metadata: { operation: DELEGATED_SECRET_OPERATION, inputProvided: true },
+    };
+    const sendgridReport = hydratePlanReport(
+      makePlanReport({ planId: 'sg-1', project: 'Demo', scope: 'full', actions: [sendgridAction] }),
+      { reviewFacts: extractPlanReviewFacts([sendgridAction]) },
+    );
+    expect(describePlanAction(sendgridReport.actions[0]!).title).toBe('Update the key the app uses to send email through SendGrid');
+    expect(renderPlanReportHtml(sendgridReport)).toContain('send a test email');
   });
 });

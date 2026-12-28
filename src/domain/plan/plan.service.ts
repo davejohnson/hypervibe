@@ -1,5 +1,17 @@
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
-import { stagedPlanNote } from './staged-plan-note.js';
+import {
+  nextStepNotice,
+  PARTIAL_OBSERVATION_WARNING,
+  partialObservationNotice,
+  PlanNoticeCollector,
+  SELECTED_SECRETS_NEXT_WARNING,
+  sharedEnvFallbackNotice,
+  stagedBackgroundNotice,
+  stagedPlanNotice,
+  technicalNotice,
+  UNVERIFIED_DATABASE_BINDING_WARNING,
+  unverifiedDatabaseBindingNotice,
+} from './plan-notices.js';
 import { localSecretRefs } from '../services/local-secret-refs.js';
 import { hasSendGridEmail, isEngineManaged } from '../services/infrastructure-engine-selection.js';
 import { databaseConsumerReadiness, type DatabaseConsumerReadiness } from '../services/database-consumer-readiness.service.js';
@@ -1162,6 +1174,7 @@ export class PlanService {
       actions,
       unmanaged: [],
       warnings: [...specWarnings, ...github.warnings, ...collaboration.warnings],
+      ...(github.reviewNotices?.length ? { reviewNotices: github.reviewNotices } : {}),
       ...(scope === 'repository' && blocked.length ? { reviewBlockers: blocked.map(block => block.reason) } : {}),
       ...(github.inputRequired.length > 0 ? { inputRequired: github.inputRequired } : {}),
       ...(Object.keys(delegatedSecretValues).length > 0
@@ -1698,9 +1711,14 @@ export class PlanService {
     if (privatePair && (planned.blockers.length || actions.length !== keys.length || !actions.every(isScopedSecretAction))) {
       return { error: 'Every declared reCAPTCHA runtime setting must be eligible for private installation.' };
     }
-    warnings.push('This plan updates only the selected secrets. Services keep running with their current configuration until the managed CI deployment completes. To activate without new commits, run hv_deploy with redeployCurrent=true.');
+    const secretsNextNotice = nextStepNotice(
+      SELECTED_SECRETS_NEXT_WARNING,
+      'The running app picks up the new secrets on its next deployment. Redeploying the current version also activates them.',
+      false,
+    );
+    warnings.push(secretsNextNotice.text);
     const document: PlanRunDocument = { kind: 'hv_plan', scope: 'secrets', environmentName, specRevision: specResult.revision,
-      observedFingerprint: evidence.fingerprint, actions, warnings,
+      observedFingerprint: evidence.fingerprint, actions, warnings, reviewNotices: [secretsNextNotice],
       overrides: { delegatedSecretKeys: keys, ...(privatePair
         ? { recaptchaRuntimePairEncrypted: getSecretStore().encryptObject({ projectId: project.id, environmentId: environment.id, revision: specResult.revision, values }) }
         : { delegatedSecretVarsEncrypted: getSecretStore().encryptObject(values) }) } };
@@ -2066,8 +2084,16 @@ export class PlanService {
       && (!observed.projectExists || observed.projectId !== sharedProjectBinding.bindings.projectId)) {
       return { error: `The shared project ${sharedProjectBinding.bindings.projectId} could not be verified for ${environmentName}. Reconcile its project binding before planning changes.` };
     }
+    const planNotices = new PlanNoticeCollector();
     const databaseConsumers = databaseConsumerReadiness({ spec: environmentSpec, environment: environmentForObserve, observed });
-    for (const consumer of databaseConsumers) if (consumer.reason) observeWarnings.push(`Database consumer ${consumer.service}: ${consumer.reason} SQL authentication and application operation remain unchecked.`);
+    for (const consumer of databaseConsumers) {
+      if (!consumer.reason) continue;
+      const text = `Database consumer ${consumer.service}: ${consumer.reason} SQL authentication and application operation remain unchecked.`;
+      observeWarnings.push(text);
+      if (consumer.reason !== 'Exact consumer identity and provider scope could not be verified.') {
+        planNotices.add(technicalNotice(text));
+      }
+    }
     const hostingMetadata = providerRegistry.getMetadata(environmentSpec.hosting.provider);
     const boundEnvironmentId = recordValue(effectiveBindingRecord, 'environmentId');
     const destinationsAreKnownAbsent = Boolean(
@@ -2134,7 +2160,11 @@ export class PlanService {
         const fromShared = inherited.filter((key) => found.shared.includes(key));
         const fromOwn = inherited.filter((key) => !found.shared.includes(key));
         if (fromOwn.length) delegatedSecrets.warnings.push(`Using ${fromOwn.join(', ')} from ${path.basename(options.localSecretFiles[0])}.`);
-        if (fromShared.length) delegatedSecrets.warnings.push(`Using ${fromShared.join(', ')} from the shared .env, because ${path.basename(options.localSecretFiles[0])} has no value for ${fromShared.length > 1 ? 'them' : 'it'}. Check ${fromShared.length > 1 ? 'these are' : 'this is'} right for "${environmentName}".`);
+        if (fromShared.length) {
+          const sharedNotice = sharedEnvFallbackNotice(fromShared, environmentName, path.basename(options.localSecretFiles[0]));
+          planNotices.add(sharedNotice);
+          delegatedSecrets.warnings.push(sharedNotice.text);
+        }
       }
     }
     const managedSecretValues = {
@@ -3058,25 +3088,25 @@ export class PlanService {
       if (loadedKeys.length > 0) {
         const inherited = loadedKeys.filter(key => envFile.inheritedKeys?.includes(key));
         const sources = inherited.length ? `${envFile.path} and ${envFile.baseEnvPath} (inherited ${inherited.join(', ')})` : envFile.path;
-        envFileWarnings.push(`Loaded ${loadedKeys.length} deploy env var(s) from ${sources}.`);
+        envFileWarnings.push(planNotices.add(technicalNotice(`Loaded ${loadedKeys.length} deploy env var(s) from ${sources}.`))!);
       }
       if (envFile.ignoredKeys.length > 0) {
-        envFileWarnings.push(`Ignored ${envFile.ignoredKeys.length} .env key(s) that do not match envFile policy: ${envFile.ignoredKeys.join(', ')}.`);
+        envFileWarnings.push(planNotices.add(technicalNotice(`Ignored ${envFile.ignoredKeys.length} .env key(s) that do not match envFile policy: ${envFile.ignoredKeys.join(', ')}.`))!);
       }
       if (envFile.excludedKeys.length > 0) {
-        envFileWarnings.push(`Excluded ${envFile.excludedKeys.length} .env key(s) by envFile.exclude: ${envFile.excludedKeys.join(', ')}.`);
+        envFileWarnings.push(planNotices.add(technicalNotice(`Excluded ${envFile.excludedKeys.length} .env key(s) by envFile.exclude: ${envFile.excludedKeys.join(', ')}.`))!);
       }
       if (envFile.localValueKeys.length > 0) {
-        envFileWarnings.push(`Skipped ${envFile.localValueKeys.length} .env key(s) with local-only values in runtime mode: ${envFile.localValueKeys.join(', ')}.`);
+        envFileWarnings.push(planNotices.add(technicalNotice(`Skipped ${envFile.localValueKeys.length} .env key(s) with local-only values in runtime mode: ${envFile.localValueKeys.join(', ')}.`))!);
       }
       if (envFile.emptyKeys.length > 0) {
         envFileWarnings.push(`Missing values for ${envFile.emptyKeys.length} selected .env key(s): ${envFile.emptyKeys.join(', ')}. Fill them locally, then rerun hv_plan and review the new plan before applying.`);
       }
       if (shadowedByManaged.length > 0) {
-        envFileWarnings.push(`Ignored ${shadowedByManaged.length} .env key(s) because Hypervibe manages them from infrastructure: ${shadowedByManaged.join(', ')}.`);
+        envFileWarnings.push(planNotices.add(technicalNotice(`Ignored ${shadowedByManaged.length} .env key(s) because Hypervibe manages them from infrastructure: ${shadowedByManaged.join(', ')}.`))!);
       }
       if (envFile.skippedKeys.length > 0) {
-        envFileWarnings.push(`Skipped ${envFile.skippedKeys.length} provider-only .env key(s): ${envFile.skippedKeys.join(', ')}.`);
+        envFileWarnings.push(planNotices.add(technicalNotice(`Skipped ${envFile.skippedKeys.length} provider-only .env key(s): ${envFile.skippedKeys.join(', ')}.`))!);
       }
     }
 
@@ -3153,6 +3183,43 @@ export class PlanService {
       };
     }
 
+    if (githubInfrastructure.reviewNotices?.length) planNotices.addMany(githubInfrastructure.reviewNotices);
+    if (diff.warnings.includes(PARTIAL_OBSERVATION_WARNING)) planNotices.add(partialObservationNotice());
+    if (databaseScopeBinding.warnings.includes(UNVERIFIED_DATABASE_BINDING_WARNING)) planNotices.add(unverifiedDatabaseBindingNotice());
+    if (ciConfigurationPending) {
+      for (const message of appliedSpecHash.warnings) {
+        planNotices.add(ciBindingStageActive ? stagedBackgroundNotice(message) : technicalNotice(message));
+      }
+    }
+    if (ciBindingStage || (pendingVolumes && identityOnlyWorkloads.length > 0)) {
+      for (const message of ciDeploy.warnings) {
+        if (ciBindingStageActive) planNotices.add(stagedBackgroundNotice(message));
+        else if (message.startsWith('Managed CI reconciliation is deferred until ')) planNotices.add(technicalNotice(message));
+      }
+    }
+    if (ciWorkflowPublicationStageActive) {
+      planNotices.add(technicalNotice('This plan is limited to managed CI workflow publication. Merge and re-observe the reviewed files, then re-run hv_plan for provider reconciliation.'));
+    }
+    for (const message of maintenance.warnings) {
+      if (message === `Maintenance transition for "${environmentName}" must complete before unrelated reconciliation.`) {
+        planNotices.add(technicalNotice(message));
+      }
+    }
+    if (ciBindingStageActive) {
+      for (const message of [...sharedProjectBinding.warnings, ...observeWarnings]) {
+        if (
+          message.startsWith('Reusing ')
+          || message.startsWith('Could not resolve ')
+          || message.startsWith('Database observation failed: ')
+          || message.startsWith('Storage observation unavailable (')
+          || message.startsWith('Service-volume attachment observation is incomplete')
+          || /^Database consumer [^:]+: Exact consumer identity and provider scope could not be verified\./.test(message)
+        ) {
+          planNotices.add(stagedBackgroundNotice(message));
+        }
+      }
+    }
+
     const document: PlanRunDocument = {
       kind: 'hv_plan',
       scope: persistedScope,
@@ -3178,15 +3245,20 @@ export class PlanService {
       const laterInputs = delegatedSecrets.inputRequired.filter((requirement) => !neededNow.has(requirement.key));
       const laterWarnings = new Set(delegatedSecrets.warnings.filter((warning) =>
         laterInputs.some((requirement) => warning.startsWith(`${requirement.reason}.`))));
-      const note = stagedPlanNote({
+      const staged = stagedPlanNotice({
         environmentName,
         inThisPlan: actions,
         later: stagedLaterActions,
         laterSecretInputs: laterInputs.map((requirement) => requirement.key),
       });
-      if (note) document.warnings = [note, ...(document.warnings ?? []).filter((warning) => !laterWarnings.has(warning))];
+      if (staged) {
+        planNotices.add(staged);
+        document.warnings = [staged.text, ...(document.warnings ?? []).filter((warning) => !laterWarnings.has(warning))];
+      }
     }
     document.warnings = [...(document.warnings ?? []), ...databaseScopeBinding.warnings];
+    const collectedNotices = planNotices.notices();
+    if (collectedNotices.length > 0) document.reviewNotices = collectedNotices;
 
     // Plans for untracked environments can't reference an environment row;
     // create the local record now so runs can attach to it.

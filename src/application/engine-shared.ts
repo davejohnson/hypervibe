@@ -24,6 +24,7 @@ import { getSecretStore } from '../adapters/secrets/secret-store.js';
 import { storageEngineKey } from '../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import { awsKey } from '../adapters/providers/aws/tofu/aws-engine.config.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
+import type { PlanNotice } from '../domain/plan/plan-notices.js';
 import type { Project } from '../domain/entities/project.entity.js';
 import { currentProjectSpecSchema, type EnvironmentSpec, type ProjectSpec } from '../domain/spec/spec.schema.js';
 import { environmentName } from '../domain/spec/environment-names.js';
@@ -485,6 +486,7 @@ export async function planEngineSecrets(params: {
 export function recordEnginePlan(params: {
   projectId: string; environmentId: string; environmentName: string; specRevision: number;
   actions: PlanAction[]; warnings: string[];
+  reviewNotices?: PlanNotice[];
   /** Engine-specific plan identity: plan id, state, and the cloud's own target. */
   engine: Record<string, unknown>;
   scope?: 'bucket-backups' | 'project-engine-state';
@@ -496,7 +498,9 @@ export function recordEnginePlan(params: {
   const runRepo = new RunRepository();
   const run = runRepo.create({ projectId: params.projectId, environmentId: params.environmentId, type: 'plan', plan: {
     kind: 'hv_plan', scope: params.scope ?? ENGINE_PLAN_SCOPE, environmentName, specRevision,
-    observedFingerprint: null, actions, unmanaged: [], warnings, engine: params.engine, reviewConfirmActions: confirmActions, ...(params.lockEnvironmentIds && { lockEnvironmentIds: params.lockEnvironmentIds }),
+    observedFingerprint: null, actions, unmanaged: [], warnings,
+    ...(params.reviewNotices?.length ? { reviewNotices: params.reviewNotices } : {}),
+    engine: params.engine, reviewConfirmActions: confirmActions, ...(params.lockEnvironmentIds && { lockEnvironmentIds: params.lockEnvironmentIds }),
   } as unknown as Record<string, unknown> });
   runRepo.updateStatus(run.id, 'succeeded');
   return {

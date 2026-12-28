@@ -204,9 +204,9 @@ export function reviewIndex(items: ReviewArtifact[], home: string): string {
 }
 
 /** Attach display-only setup access and structured review facts without altering the saved report. */
-export function hydrateReviewReport(item: Pick<ReviewArtifact, 'report' | 'setupAccess' | 'reviewFacts'>): PlanReport | undefined {
+export function hydrateReviewReport(item: Pick<ReviewArtifact, 'report' | 'setupAccess' | 'reviewFacts' | 'reviewNotices'>): PlanReport | undefined {
   if (!item.report) return undefined;
-  return hydratePlanReport(item.report, { setupAccess: item.setupAccess, reviewFacts: item.reviewFacts });
+  return hydratePlanReport(item.report, { setupAccess: item.setupAccess, reviewFacts: item.reviewFacts, reviewNotices: item.reviewNotices });
 }
 
 export function renderReviewDetail(item: ReviewArtifact, home: string, path: string, related: ReviewArtifact[], csrf?: string): RenderedLocalPage {

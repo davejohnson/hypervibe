@@ -13,6 +13,7 @@ import { parseGitHubRepoFromRemote } from '../../lib/git-remote.js';
 import type { Project } from '../entities/project.entity.js';
 import type { Environment } from '../entities/environment.entity.js';
 import type { PlanAction } from '../plan/plan.types.js';
+import { fileOwnershipNotice, fileUnreadableNotice, type PlanNotice } from '../plan/plan-notices.js';
 import { hashEnvValue } from '../ports/observe.port.js';
 import type {
   DelegatedSecretSpec,
@@ -2193,6 +2194,7 @@ export async function planGitHubInfrastructure(params: {
 }): Promise<{
   actions: PlanAction[];
   warnings: string[];
+  reviewNotices?: PlanNotice[];
   blocked: GitHubInfrastructureConnectionBlock[];
   inputRequired: DelegatedSecretInputRequirement[];
 }> {
@@ -2366,6 +2368,7 @@ export async function planGitHubInfrastructure(params: {
       ? managedManifestFile(file.content, files.map(item => item.path)) : file);
   }
   const fileDiff: NonNullable<PlanAction['diff']> = [];
+  const reviewNotices: PlanNotice[] = [];
   const desiredPaths = new Set(files.map(file => file.path));
   const retired = [...ownedPaths].filter(path => !desiredPaths.has(path));
   let unownedFile = false;
@@ -2379,12 +2382,16 @@ export async function planGitHubInfrastructure(params: {
       fileDiff.push(reviewGitHubFile(file.path, current, file.content));
       if (current !== null && file.path !== GITHUB_INFRASTRUCTURE_MANIFEST && !ownedPaths.has(file.path)) {
         unownedFile = true;
-        warnings.push(`Publication requires ownership of ${file.path}. Review the existing file before adopting it into the managed repository manifest.`);
+        const notice = fileOwnershipNotice(file.path);
+        reviewNotices.push(notice);
+        warnings.push(notice.text);
       }
     } catch {
       verified = false;
       fileDiff.push(reviewGitHubFile(file.path, undefined, file.content));
-      warnings.push(`Cannot verify the current contents of ${file.path}. Restore read access and run hv_plan again.`);
+      const notice = fileUnreadableNotice(file.path);
+      reviewNotices.push(notice);
+      warnings.push(notice.text);
     }
   }
   const drift = fileDiff.map(change => change.field.slice('file:'.length));
@@ -2666,6 +2673,7 @@ export async function planGitHubInfrastructure(params: {
             },
           }),
     warnings,
+    ...(reviewNotices.length ? { reviewNotices } : {}),
     blocked,
     inputRequired: delegatedSecrets.inputRequired,
   };

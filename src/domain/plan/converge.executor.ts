@@ -25,6 +25,7 @@ import type { Run, RunReceipt } from '../entities/run.entity.js';
 import type { ObservedState } from '../ports/observe.port.js';
 import { engineSegmentOf, type EngineActionSegment, type EngineSegmentResult } from '../ports/infrastructure-engine.port.js';
 import { engineGroupActionType, structuredEngineOperations } from './engine-operations.js';
+import { planNoticeSchema } from './plan-notices.js';
 import { validBucketBackupActions } from './bucket-backup-plan.contract.js';
 import { handoffReviewSchema, handoffSteps } from './domain-handoff.js';
 import { resolvePlanActionAuthority } from './action-authority.js';
@@ -288,6 +289,7 @@ export const planRunDocumentSchema = z.object({
   actions: z.array(planActionSchema),
   unmanaged: z.array(z.object({ kind: z.string(), name: z.string(), detail: z.string().optional() })).optional(),
   warnings: z.array(z.string()).optional(),
+  reviewNotices: z.array(planNoticeSchema).optional(),
   dnsBlockers: z.array(z.object({
     category: z.literal('prerequisite'),
     provider: z.string().min(1),
@@ -331,7 +333,7 @@ export const planRunDocumentSchema = z.object({
     return;
   }
   if (document.scope === 'repository') {
-    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewBlockers'];
+    const fields = ['kind', 'scope', 'environmentName', 'specRevision', 'observedFingerprint', 'actions', 'unmanaged', 'warnings', 'reviewNotices', 'reviewBlockers'];
     const invalidAction = document.actions.some(action => action.resource.kind !== 'repo' || action.resource.provider !== 'github'
       || action.resource.name !== action.metadata?.repository
       || !(isGitHubInfrastructureAction(action) || isGitHubNativeSettingAction(action)
