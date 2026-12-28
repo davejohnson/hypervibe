@@ -8,6 +8,7 @@ import { dnsHostnameSchema } from '../spec/dns.schema.js';
 /** Display facts from the matching Google setup configuration. Never part of the saved approval. */
 export type SetupAccess =
   | { kind: 'account'; account: string; service: string; environment: string }
+  | { kind: 'browser'; account: string; role: 'roles/iap.httpsResourceAccessor'; target: string; region: string }
   | { kind: 'project'; account: string; role: string; condition?: string }
   | { kind: 'service'; account: string; role: string; target: string };
 
@@ -35,6 +36,14 @@ export type ReportCloudTarget =
   | { provider: 'gcp'; projectId: string }
   | { provider: 'aws'; accountId: string; region?: string; partition?: string }
   | { provider: 'azure'; subscriptionId: string; resourceGroup?: string; tenantId?: string };
+
+/** The address identifies a browser permission, but never proves who receives it. */
+export function browserPermissionKey(action: PlanReportAction): string | undefined {
+  const [address] = action.addresses;
+  if (action.provider !== 'gcp' || action.kind !== 'project' || action.addresses.length !== 1 ||
+      !address || action.id !== 'project-setup:' + address) return;
+  return /^google_iap_web_cloud_run_service_iam_member\.(iap_[a-f0-9]{24})$/.exec(address)?.[1];
+}
 
 /**
  * A saved report page names its plan so a friendly-named copy can be matched to the
