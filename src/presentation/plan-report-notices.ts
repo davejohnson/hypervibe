@@ -1,4 +1,5 @@
 import { gcpInfrastructureNotes } from '../domain/plan/gcp-infrastructure-notes.js';
+import { incidentEmailOffer } from '../domain/spec/runtime-observation.js';
 import { STAGED_PLAN_NOTE_PREFIX } from '../domain/plan/staged-plan-note.js';
 import type { PlanReport } from '../domain/plan/plan-report.js';
 
@@ -25,12 +26,16 @@ export function groupPlanNotices(report: PlanReport): { warnings: string[]; cost
   const warnings: string[] = [];
   const costs: string[] = [];
   const next: string[] = [];
-  if (report.scope !== 'infrastructure-engine' || !report.warnings.includes(gcpInfrastructureNotes.release)) {
-    const staged = report.warnings.find(message => message.startsWith(STAGED_PLAN_NOTE_PREFIX));
-    if (!staged) return { warnings: report.warnings, costs, next };
+  // Keep optional questions and follow-up commands for the agent. Match the whole
+  // saved message so additional consequences still reach the person approving it.
+  const offer = report.environment && incidentEmailOffer(report.project, report.environment);
+  const messages = report.warnings.filter(message => message !== offer && message !== gcpInfrastructureNotes.monitoring);
+  if (report.scope !== 'infrastructure-engine' || !messages.includes(gcpInfrastructureNotes.release)) {
+    const staged = messages.find(message => message.startsWith(STAGED_PLAN_NOTE_PREFIX));
+    if (!staged) return { warnings: messages, costs, next };
     // The later parts do not exist yet, so Hypervibe could not look at them. In a first step that is
     // expected, not a risk: those lines are kept, folded away. Anything unrecognised stays in view.
-    const rest = report.warnings.filter(message => message !== staged);
+    const rest = messages.filter(message => message !== staged);
     const background = rest.filter(message => notYetCreated.some(pattern => pattern.test(message)));
     return { warnings: rest.filter(message => !background.includes(message)), costs,
       next: [staged.slice(STAGED_PLAN_NOTE_PREFIX.length).replace(/^./, first => first.toUpperCase())], background };
@@ -38,7 +43,7 @@ export function groupPlanNotices(report: PlanReport): { warnings: string[]; cost
 
   const prerequisites: string[] = [];
   const connections: string[] = [];
-  for (const message of report.warnings) {
+  for (const message of messages) {
     if (message === gcpInfrastructureNotes.database) {
       prerequisites.push('creates the database login');
       connections.push('the database');

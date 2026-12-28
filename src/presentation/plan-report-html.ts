@@ -1,7 +1,7 @@
 import { CI_ROLLBACK_NOTE } from '../domain/plan/plan-notes.js';
 import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
-import { planIdMeta, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
 import { actionTitle, buildReportMap, humanize, isNamedResource, isSecretReadPermission, lanes, providerName, type MapGroup } from './plan-report-map.js';
 import { planReportBrowser } from './plan-report-browser.js';
@@ -10,7 +10,7 @@ import { groupPlanNotices } from './plan-report-notices.js';
 import { wordmark } from './local-page-theme.js';
 import { planReportStyle } from './plan-report-style.js';
 import { planCloudDefinitions, planCloudMark } from './plan-cloud-marks.js';
-import { addedAccessChange, needsAttention, plainNotice } from './plan-plain-words.js';
+import { addedAccessChange, approvalWords, needsAttention, plainNotice } from './plan-plain-words.js';
 import { timeTag } from './local-time.js';
 import { describePlanAction, googleAccessCopy, isMonitoringSetup, monitoringFacts, routinePlanActions, isQueueDisconnect, changesSendGridSendingKey } from './plan-action-copy.js';
 
@@ -407,8 +407,9 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     return typeof target === 'number' ? [`<li><a href="#action-${target}">${escape(titles[target]!)}</a></li>`] : [];
   });
   const anchor = group.actions[0] === action ? `<span id="group-${group.index}"></span>` : '';
-  const reason = action.reason && !action.repositoryFiles?.length && !copy.effect?.includes(action.reason) ? planText(report, action.reason) : '';
-  const technical = copy.read || (access && /^OpenTofu will create [\w.]+\.$/.test(action.reason ?? ''));
+  const recorded = action.reason && !action.repositoryFiles?.length ? approvalWords(action.reason) : '';
+  const reason = recorded && !copy.effect?.includes(recorded) ? planText(report, recorded) : '';
+  const operation = !copy.read && /\bOpenTofu will /i.test(action.reason ?? '') && reason;
   const details = copy.read ? [
     fact('Service', escape(copy.read.service)), fact('Permission', 'Read secret values'),
   ].join('') : access ? [
@@ -421,16 +422,16 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
     <details><summary><span class="action-main"><span class="action-name">${escape(copy.title)}</span><span class="action-kind">${escape(group.title)} · ${cloudLabel(action.provider)}</span>
     ${copy.effect ? `<span class="action-effect">${planEffect(report, action, copy.effect, true)}</span>` : ''}</span></summary>
     <div class="detail${access || copy.read ? ' access-detail' : ''}"><div class="bits">${flags.map(label => `<span>${label}</span>`).join('')}</div>
-    ${reason && !technical ? `<p>${reason}</p>` : ''}<dl>
+    ${reason && !copy.read && !operation ? `<p>${reason}</p>` : ''}<dl>
     ${copy.more?.length ? fact('Additional setting changes', `<ul>${copy.more.map(change => `<li>${escape(change)}</li>`).join('')}</ul>`) : ''}
     ${details}
     ${fact('Happens after', dependencies.length ? `<ul>${dependencies.join('')}</ul>` : undefined)}
     ${fact('Checked', (access || copy.read) && action.verified ? 'Verified at plan time' : action.verified ? 'Confirmed with the provider when this plan was made' : 'Not confirmed with the provider when this plan was made')}</dl>
-    ${access || copy.read ? `<details class="technical"><summary>Technical details</summary><dl>${copy.read
+    ${access || copy.read || operation ? `<details class="technical"><summary>Technical details</summary><dl>${copy.read
       ? fact('Google account', escape(copy.read.account)) + fact('Secret', escape(copy.read.resource)) + fact('Google role', 'Secret Accessor')
-      : fact('Resource name', escape(action.name))}
+      : access ? fact('Resource name', escape(action.name)) : ''}
       ${access?.kind === 'project' && access.condition ? fact('Condition', escape(access.condition)) : ''}
-      ${technical && !copy.read && reason ? fact('Engine operation', reason) : ''}</dl></details>` : ''}</div></details></li>`;
+      ${operation ? fact('Cloud changes', operation) : ''}</dl></details>` : ''}</div></details></li>`;
 }
 
 export function renderPlanActions(report: PlanReport): string {
@@ -549,7 +550,7 @@ export function renderPlanFacts(report: PlanReport, localReview = false): string
   // above already names the plan and when it was saved, so neither is repeated here; a saved report file has no such
   // heading and keeps both, in this same line.
   const where = [
-    localReview ? '' : escape(humanize(report.scope)),
+    localReview ? '' : escape(planReviewTitle(report.scope)),
     ...cloudFacts(report).map(({ label, value, href }) => typeof value === 'string' ? `${escape(label)} ${href
       ? `<a href="${escape(href)}" ${localReview ? 'target="_blank" rel="noopener noreferrer"' : 'rel="noreferrer"'} aria-label="${escape(label + ' ' + value)}">${escape(value)}</a>`
       : escape(value)}` : ''),

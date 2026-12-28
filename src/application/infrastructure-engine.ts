@@ -1273,8 +1273,6 @@ export async function planGcpTeardown(ctx: CommandContext, params: {
   return planGcpInfrastructureEngine(ctx, { ...params, spec: { ...params.spec, secrets, environments: { ...params.spec.environments, [name]: emptied } } }, { teardown: true });
 }
 
-const GCP_MONITORING_NEXT_STAGE = 'After the infrastructure settles, run hv_plan again and review the Google project monitoring changes for the applied resource identities. Apply its saved plan with hv_apply.';
-
 export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   project: Project;
   spec: ProjectSpec;
@@ -2093,7 +2091,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     warnings.push(...runtimeMonitoringCoverage(spec, environmentName, actions));
     const pending = ordinary.filter(action => action.type !== 'noop');
     if (pending.some(action => action.metadata?.operation !== 'gcpDomainReady')) {
-      warnings.push(GCP_MONITORING_NEXT_STAGE);
+      warnings.push(gcpInfrastructureNotes.monitoring);
     } else {
       const monitoring = await planGcpRuntimeObserver(ctx, params);
       if (monitoring && 'blocked' in monitoring) return monitoring;
@@ -2781,7 +2779,7 @@ export async function applyGcpInfrastructureEngine(ctx: CommandContext, params: 
     runtimeServiceAccountEmail: context.runtimeServiceAccountEmail,
     accessToken: async () => token,
     runtimeSecretGrantOrigins: (current.platformBindings as { engine?: EngineBinding }).engine?.runtimeSecretGrantOrigins });
-  if (document.warnings?.includes(GCP_MONITORING_NEXT_STAGE)) warnings.push(GCP_MONITORING_NEXT_STAGE);
+  if (document.warnings?.includes(gcpInfrastructureNotes.monitoring)) warnings.push(gcpInfrastructureNotes.monitoring);
   return { kind: 'executed', envName: environmentName, result, ...(warnings.length ? { warnings } : {}) };
 }
 

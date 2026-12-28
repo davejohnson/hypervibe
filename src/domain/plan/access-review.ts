@@ -26,6 +26,7 @@ export const accessFields: Record<string, Record<string, Choices>> = {
 };
 export const ABSENT = 'resource absent', EXISTING = 'existing access rule', ADDED = 'access rule added, details not reviewed',
   CHANGED = 'access rule changed, details not reviewed', UNREAD = 'changed to a value the review cannot read';
+export const googleSignIn = { agent: 'Google sign-in service', enabled: 'Google sign-in required', disabled: 'Google sign-in turned off' } as const;
 
 /**
  * What a resource type means for who can reach or read the app:
@@ -101,6 +102,11 @@ export function storedAccess(value: unknown): PlanFieldDiff[] {
     if (!type || !resource || !/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(resource)) return [];
     const kind = accessClassOf(type);
     const field = path.join('.');
+    if ((type === 'google_cloud_run_v2_service' && field === 'iap_enabled' && fact.from === EXISTING
+        && (fact.to === googleSignIn.enabled || fact.to === googleSignIn.disabled))
+      || (type === 'google_cloud_run_v2_service_iam_member' && field === 'member' && fact.from === ABSENT && fact.to === googleSignIn.agent)) {
+      return [{ field: fact.field, from: fact.from, to: fact.to }];
+    }
     const choices = kind === 'fields' ? accessFields[type]?.[field] : undefined;
     const allowed = choices ? ['unknown', ABSENT, UNREAD, ...Object.values(choices)]
       : kind === 'none' || kind === 'fields' ? undefined

@@ -1,7 +1,8 @@
 // The planner records why each action exists in its own exact terms, for an engineer reading the record.
 // The person approving a plan needs the outcome in everyday words. This module turns the commonest records
 // into such words, drops the ones that only restate the action, and decides which warnings ask something
-// of the reader. The exact record always stays in the action's details.
+// of the reader. Keep the original record for the agent and the audit log.
+import { gcpInfrastructureNotes } from '../domain/plan/gcp-infrastructure-notes.js';
 
 export const secretGrantReason = /^On projects\/\S+, (?:grant|remove) Secret Accessor (?:to|from) serviceAccount:([a-z][a-z0-9-]{5,29})@\S+$/;
 
@@ -42,6 +43,12 @@ const rewrites: Array<[RegExp, string]> = [
   [/^Redeploy the verified [\w-]+ release (\S+) that is already running\.?$/, 'Restarts the app on the code it is already running ($1).'],
 ];
 
+/** Keep operations and qualifications from saved plans, without narrating the executor. */
+export function approvalWords(text: string) {
+  return text.replace(/(^|[.!?]\s+|\n)OpenTofu will ([a-z])/g, (_, start: string, first: string) => start + first.toUpperCase())
+    .replace(/^OpenTofu reports no changes\.?$/, 'No changes.');
+}
+
 /** The reason to show beside an action, or nothing when it adds nothing. */
 export function plainReason(recorded: string | undefined): string | undefined {
   let reason = recorded?.replace(/OpenTofu will [^\n]*?(?:\.(?=\s|$)|$)/, '').replace(/;? ?(?:Service c|C)onfiguration differs\.?$/, '').trim();
@@ -52,7 +59,7 @@ export function plainReason(recorded: string | undefined): string | undefined {
   // A full commit ID is no easier to recognise than its first characters.
   reason = reason.replace(/\b([0-9a-f]{7})[0-9a-f]{5,}\b/g, '$1');
   // Other sentences follow this one.
-  return /[.!?]$/.test(reason) ? reason : reason + '.';
+  return approvalWords(/[.!?]$/.test(reason) ? reason : reason + '.');
 }
 
 // The planner's working notes: what it loaded, what it left for a later step, what it could not look at
@@ -81,6 +88,9 @@ const workingNotes = [
  * warning is never hidden by default.
  */
 export function needsAttention(warning: string): boolean {
+  const coverage = /^Runtime monitoring has no dedicated health signal for (.+)\.$/.exec(warning);
+  if (coverage && coverage[1].split(', ').every(item =>
+    /^(?:Google sign-in for [\w-]+|release command|secrets|identities and access grants|the image build and registry|the base network and environment|the source repository)$/.test(item))) return false;
   return !workingNotes.some(pattern => pattern.test(warning));
 }
 
@@ -88,6 +98,10 @@ export const addedAccessChange = 'Change access from resource absent to access r
 
 /** A setting change the review could name but not read, told as what it means for the reader. */
 export function plainChange(change: string): string {
+  if (change === 'Change access from existing access rule to Google sign-in required.') return 'Visitors will need to sign in with an approved Google account.';
+  if (change === 'Change access from existing access rule to Google sign-in turned off.') return 'Google will no longer check visitors before they reach the app.';
+  if (change === 'Change access from resource absent to Google sign-in service.') return 'Google’s sign-in service receives this permission.';
+  if (change === 'Change access from resource absent to permission to invoke this service.') return 'The account can send requests to this service.';
   if (change === 'Change access from existing access rule to access rule changed, details not reviewed.') return 'Changes an access rule. The permission details are incomplete.';
   if (change === addedAccessChange) return 'Adds an access rule. The permission details are incomplete.';
   return change;
@@ -96,6 +110,10 @@ export function plainChange(change: string): string {
 /** A plan saved by an earlier build keeps the words of its day. The page shows them in today's. */
 export function plainNotice(recorded: string): string {
   let text = recorded
+    .replace(gcpInfrastructureNotes.release, 'Releasing the app is a separate step.')
+    .replace(gcpInfrastructureNotes.database, 'Connecting the app to the database needs a separate review.')
+    .replace(gcpInfrastructureNotes.monitoring, 'Monitoring needs a separate review.')
+    .replace(/^Runtime monitoring has no dedicated health signal for /, 'No separate alerts for ')
     .replace(/^New service "([^"]+)" will receive the managed database contract through (\w+)\. .*$/s,
       'The new service "$1" gets its database address as $2. If the app reads a different name, add it to databaseEnvAliases for this service.')
     .replace(/The rest of "[^"]+" cannot be planned until that exists\. After this plan is applied, a second plan covers (.+?); it is shown for approval before anything in it is created\./,
@@ -106,5 +124,5 @@ export function plainNotice(recorded: string): string {
     before = text;
     text = text.replace(/(the [\w ]+ "[^"]+"), \1(?=,| and )/g, '$1');
   }
-  return text;
+  return approvalWords(text);
 }

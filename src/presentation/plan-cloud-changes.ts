@@ -127,6 +127,24 @@ export function describeCloudChanges(action: PlanReportAction): { effects: strin
   const prefix = 'OpenTofu will ';
   const reason = action.reason;
   if (!action.verified || !reason?.startsWith(prefix) || !reason.endsWith('.') || reason.length > 8192) return;
+  if (action.provider === 'gcp' && action.kind === 'service') {
+    const service = /^(?:iap-invoker|service):([a-z][a-z0-9_-]{0,127})$/i.exec(action.id)?.[1];
+    if (service) {
+      const key = engineKey(service);
+      const only = (verb: string, address: string) => reason === prefix + verb + ' ' + address + '.'
+        && (!action.addresses.length || (action.addresses.length === 1 && action.addresses[0] === address));
+      if (action.type === 'create' && action.id === 'iap-invoker:' + service && action.name === 'Google sign-in for ' + service
+          && only('create', 'google_cloud_run_v2_service_iam_member.' + key + '_iap')) {
+        return { title: 'Add permission for Google sign-in on “' + service + '”', effects: [] };
+      }
+      const address = 'google_cloud_run_v2_service.' + key;
+      if (action.type === 'update' && action.id === 'service:' + service && action.name === service && only('update', address)
+          && action.fields.includes(address + '.iap_enabled')
+          && action.fields.every(field => field === address + '.iap_enabled' || field === 'google_cloud_run_v2_service.iap_enabled')) {
+        return { title: 'Change Google sign-in for “' + service + '”', effects: [] };
+      }
+    }
+  }
   const subjects = subjectsFor(action);
   if (!subjects) return;
 

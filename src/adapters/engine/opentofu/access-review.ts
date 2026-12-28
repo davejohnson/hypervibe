@@ -1,5 +1,5 @@
 import type { PlanFieldDiff } from '../../../domain/plan/plan.types.js';
-import { ABSENT, ADDED, CHANGED, EXISTING, UNREAD, accessClassOf, accessFields } from '../../../domain/plan/access-review.js';
+import { ABSENT, ADDED, CHANGED, EXISTING, UNREAD, accessClassOf, accessFields, googleSignIn } from '../../../domain/plan/access-review.js';
 
 export { accessClasses, notResourceTypes, storedAccess, type AccessClass } from '../../../domain/plan/access-review.js';
 
@@ -31,12 +31,18 @@ export interface AccessReview {
  */
 export function reviewedAccess(type: string, change: Change, action = 'update', changed: Array<Array<string | number>> = []): AccessReview {
   const kind = accessClassOf(type);
+  const visibleAfter = (key: string) => setting(change.after_sensitive, key, true) || setting(change.after_unknown, key, true)
+    ? undefined : setting(change.after, key);
   if (kind === 'none' || action === 'noop' && kind !== 'fields') return { facts: [], approve: false };
   if (kind !== 'fields') {
     if (typeof kind === 'object') {
       const touched = action === 'update' || action === 'replace'
         ? kind.ask.filter(attribute => changed.some(path => path[0] === attribute)) : [];
-      return { facts: touched.map(field => ({ field, from: EXISTING, to: CHANGED })), approve: touched.length > 0 };
+      const facts = touched.map(field => {
+        const enabled = type === 'google_cloud_run_v2_service' && field === 'iap_enabled' ? visibleAfter(field) : undefined;
+        return { field, from: EXISTING, to: typeof enabled !== 'boolean' ? CHANGED : enabled ? googleSignIn.enabled : googleSignIn.disabled };
+      });
+      return { facts, approve: touched.length > 0 };
     }
     const fact = action === 'create' || action === 'import' ? { field: 'access', from: ABSENT, to: ADDED }
       : action === 'delete' ? { field: 'access', from: EXISTING, to: ABSENT }
@@ -58,7 +64,11 @@ export function reviewedAccess(type: string, change: Change, action = 'update', 
     // Two values the review cannot read are not the same value. The engine says whether this setting moves.
     const steps = key.split('.');
     if (from === 'unknown' && to === 'unknown' && changed.some(path => path.every((step, index) => index >= steps.length || String(step) === steps[index]))) to = UNREAD;
-    facts.push({ field: key, from, to });
+    // Naming the service for the reader must not alter the approval decision.
+    const member = type === 'google_cloud_run_v2_service_iam_member' && key === 'member' && from === ABSENT && to === 'unknown'
+      ? visibleAfter(key) : undefined;
+    const isProxy = typeof member === 'string' && /^serviceAccount:service-[1-9]\d*@gcp-sa-iap\.iam\.gserviceaccount\.com$/.test(member);
+    facts.push({ field: key, from, to: isProxy ? googleSignIn.agent : to });
     if (from === to || to === ABSENT) continue;
     // Opening something for the first time counts. So does a first value the review cannot read on a setting that can open.
     approve ||= from !== ABSENT || open.has(to) || (to === 'unknown' && Object.values(choices).some(choice => open.has(choice)));

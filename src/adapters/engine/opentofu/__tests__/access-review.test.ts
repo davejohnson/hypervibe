@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { accessClasses, notResourceTypes, storedAccess } from '../access-review.js';
+import { accessClasses, notResourceTypes, reviewedAccess, storedAccess } from '../access-review.js';
 import { parseEnginePlan, translateEnginePlan } from '../plan-mapping.js';
 
 const segment = { id: 'opentofu:p1', engine: 'opentofu' as const, planDigest: 'd', configurationDigest: 'c', engineVersion: '1.13.9', providerVersions: {} };
@@ -35,10 +35,32 @@ describe('access review covers every resource type Hypervibe can generate', () =
 });
 
 describe('the first time something is opened counts as an access change', () => {
+  it('keeps the sign-in direction and service identity in the review without exposing account identifiers', () => {
+    const member = 'serviceAccount:service-123456789@gcp-sa-iap.iam.gserviceaccount.com';
+    const type = 'google_cloud_run_v2_service_iam_member';
+    const grant = review({ type, actions: ['create'], after: { member, role: 'roles/run.invoker' } });
+    expect(grant.confirm).toBe(true);
+    expect(storedAccess(grant.diff)).toContainEqual({ field: type + '.item.member', from: 'resource absent', to: 'Google sign-in service' });
+    expect(JSON.stringify(grant.diff)).not.toContain('123456789');
+    for (const extra of [{ after_unknown: { member: true } }, { after_sensitive: true }, { after_sensitive: { member: true } },
+      { after: { member: member + '.other' } }]) {
+      expect(reviewedAccess(type, { before: null, after: { member }, ...extra }, 'create').facts[0]?.to).toBe('unknown');
+    }
+    for (const key of ['after_sensitive', 'after_unknown']) {
+      const change = { before: { iap_enabled: false }, after: { iap_enabled: true }, [key]: { iap_enabled: true } };
+      expect(reviewedAccess('google_cloud_run_v2_service', change, 'update', [['iap_enabled']])).toEqual({
+        approve: true, facts: [{ field: 'iap_enabled', from: 'existing access rule', to: 'access rule changed, details not reviewed' }],
+      });
+    }
+  });
+
   it('requires a review to toggle Google browser authentication or grant service access', () => {
     for (const enabled of [true, false]) {
-      expect(review({ type: 'google_cloud_run_v2_service', actions: ['update'],
-        before: { iap_enabled: !enabled }, after: { iap_enabled: enabled } }).confirm).toBe(true);
+      const result = review({ type: 'google_cloud_run_v2_service', actions: ['update'],
+        before: { iap_enabled: !enabled }, after: { iap_enabled: enabled } });
+      expect(result.confirm).toBe(true);
+      expect(storedAccess(result.diff)).toContainEqual({ field: 'google_cloud_run_v2_service.item.iap_enabled',
+        from: 'existing access rule', to: enabled ? 'Google sign-in required' : 'Google sign-in turned off' });
     }
     const grant = review({ type: 'google_iap_web_cloud_run_service_iam_member', actions: ['create'],
       after: { member: 'user:private@example.org', role: 'roles/iap.httpsResourceAccessor' } });

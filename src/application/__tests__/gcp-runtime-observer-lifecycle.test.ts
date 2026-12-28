@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SqliteAdapter } from '../../adapters/db/sqlite.adapter.js';
+import { makePlanReport } from '../../domain/plan/plan-report.js';
+import { renderPlanReportHtml } from '../../presentation/plan-report-html.js';
 import { SecretStore } from '../../adapters/secrets/secret-store.js';
 import { OpenTofuEngine } from '../../adapters/engine/opentofu/engine.js';
 import * as install from '../../adapters/engine/opentofu/install.js';
@@ -78,6 +80,9 @@ it('reviews the applied Pub/Sub resource in the normal saved infrastructure plan
   const first = await planInfrastructureEngine(ctx, input);
   if ('blocked' in first) throw Error(first.blocked.join(' '));
   expect(first.warnings.join(' ')).toContain('After the infrastructure settles');
+  expect(first.warnings.join(' ')).toContain('Would you like incident emails');
+  const review = makePlanReport({ ...first, scope: 'infrastructure-engine', planId: first.planRunId, project: project.name, environment: 'test' });
+  expect(renderPlanReportHtml(review)).not.toMatch(/Would you like incident emails|\bhv_(?:plan|apply)\b|OpenTofu/i);
   expect(setup).not.toHaveBeenCalled();
   settled = true;
   const plan = await planInfrastructureEngine(ctx, input);

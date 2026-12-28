@@ -19,7 +19,11 @@ export function incidentEmailSuggestions(spec: ProjectSpec, environment?: string
     && (Object.keys(env.services).length || env.database || env.cache || Object.keys(env.storage ?? {}).length || Object.keys(env.queues ?? {}).length))
     .map(([name]) => name);
   if (!names.length) return [];
-  return [`${spec.project} (${names.join(', ')}) — Would you like incident emails when problems start and end? `
+  return [incidentEmailOffer(spec.project, names.join(', '))];
+}
+
+export function incidentEmailOffer(project: string, environments: string): string {
+  return `${project} (${environments}) — Would you like incident emails when problems start and end? `
     + 'HTTP alerts start at three server errors per service in five minutes. Google may charge for monitoring. '
-    + 'Choose a team inbox that can appear in the repository, or keep current settings. Delivery starts only after approval.'];
+    + 'Choose a team inbox that can appear in the repository, or keep current settings. Delivery starts only after approval.';
 }
