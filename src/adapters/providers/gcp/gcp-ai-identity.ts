@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { GcpBootstrapClient } from './gcp-bootstrap.client.js';
 import { allTrafficOnReadyRevision, cloudRunGet } from './gcp-cloud-run.client.js';
 import { retainedGoogleWorkloadOwner } from './gcp-workload-owner.js';
+import { hostingWorkloadTarget } from '../../../domain/ports/hosting.port.js';
 
 const resource = z.string().regex(/^[a-z][a-z0-9-]*$/);
 const identity = z.object({
@@ -54,12 +55,11 @@ export async function verifiedGoogleAiAccount(input: {
 }
 
 async function attachedAccount(token: string, projectId: string, region: string, service: string, binding: z.infer<typeof workload>) {
-  if ([binding.serviceId, binding.workerPoolName, binding.jobName].filter(Boolean).length !== 1) {
+  const target = hostingWorkloadTarget(binding);
+  if (!target || (binding.serviceId && binding.jobName)) {
     throw new Error('Choose a single deployed Cloud Run workload.');
   }
-  const kind = binding.serviceId ? 'services' : binding.workerPoolName ? 'workerPools' : 'jobs';
-  const name = binding.serviceId ?? binding.workerPoolName ?? binding.jobName;
-  if (!name) throw new Error('The Cloud Run workload has no name.');
+  const { kind, resource: name } = target;
   const live = await cloudRunGet(token, projectId, region, name, kind);
   const fullName = `projects/${projectId}/locations/${region}/${kind}/${name}`;
   if (live.state !== 'present' || !retainedGoogleWorkloadOwner(binding, live.value, fullName, service)

@@ -647,7 +647,9 @@ describe('ci-deploy.service', () => {
       const plan = await planGitHubActionsDeploy(params);
       expect(plan.action?.metadata?.workflowPublicationRequired).toBe(true);
       const report = makePlanReport({ planId: 'test', project: 'example', environment: 'production', scope: 'full', actions: [plan.action] });
-      expect(renderPlanReportHtml(report).split('id="action-')[0]).toContain('pushing code will no longer deploy to “production”');
+      const overview = renderPlanReportHtml(report).split('id="action-')[0];
+      expect(overview).toMatch(/<span role="listitem">[^<]*production[^<]*<\/span>/);
+      expect(overview).toContain('deploy.autoDeploy=true');
       expect(plan.action?.reason).toContain('deploy.autoDeploy=true');
       expect(plan.action?.reason).toContain('production=false');
       mockVerifiedGitHub();

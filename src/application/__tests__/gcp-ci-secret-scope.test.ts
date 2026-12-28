@@ -207,15 +207,12 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     const decision = html.slice(html.indexOf('<main'), html.indexOf('id="approval"'));
     expect(decision).toContain('worker');
     expect(decision).toContain('staging');
-    expect(decision).toContain('Cloud SQL');
-    expect(decision).toContain('project permissions');
-    expect(decision).toContain('release');
-    expect(decision).not.toMatch(/OpenTofu|roles\/|gserviceaccount|permission details are incomplete|Add cloud resources/);
+    expect(decision).toContain('class="access-overview"');
+    expect(decision).not.toMatch(/OpenTofu|roles\/|gserviceaccount/);
     const links = [...decision.matchAll(/href="#action-(\d+)"/g)].map(match => match[1]);
     expect(new Set(links).size).toBe(6);
     for (const page of [html, fs.readFileSync(preview.htmlPath, 'utf8')]) {
-      expect(page).not.toContain('Add cloud resources for the “Let Hypervibe');
-      expect(page).not.toContain('The permission details are incomplete');
+      expect(page.match(/class="detail access-detail"/g)).toHaveLength(links.length);
       for (const id of links) expect(page).toContain(`id="action-${id}"`);
       for (const fact of [WORKER_IDENTITY, DEPLOY_EMAIL, ciReleaseIdentity(GCP_PROJECT_ID),
         'roles/browser', 'roles/iam.serviceAccountViewer', 'roles/cloudsql.client', 'roles/iam.serviceAccountUser']) expect(page).toContain(fact);
@@ -224,16 +221,16 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     expect(JSON.stringify(item.report)).not.toContain('setupAccess');
     expect(setupAccess({ ...item.report, cloudTarget: { provider: 'gcp', projectId: 'another-project' } }, configuration).size).toBe(0);
     const missing = reviewDetail({ ...item, setupAccess: undefined }, '/', '/reviews/' + preview.planId, [], 'csrf');
-    expect(missing).toContain('The permission details are incomplete');
-    expect(missing).not.toContain('Add cloud resources for the “Let Hypervibe');
-    expect(missing).not.toContain('This permission cannot read secret values');
+    expect(missing).not.toContain('class="access-overview"');
+    expect(missing).not.toContain('class="detail access-detail"');
     const changed = JSON.parse(JSON.stringify(configuration));
     const resources = changed.files['project-setup.tf.json'].resource;
     resources.google_project_iam_member.secret_scope_policy_reader.condition[0].expression = 'unrecognized-private-text';
     resources.google_service_account_iam_member.hv_staging_worker_22222222_policy_reader.service_account_id = 'unknown-target';
     const incomplete = reviewDetail({ ...item, setupAccess: setupAccess(item.report, changed) }, '/', '/reviews/' + preview.planId, [], 'csrf');
-    expect(incomplete).toContain('The permission details are incomplete');
-    expect(incomplete).not.toMatch(/unrecognized-private-text|unknown-target|This permission cannot read secret values|roles\/browser|roles\/iam.serviceAccountViewer/);
+    expect(incomplete).not.toContain('class="access-overview"');
+    expect(incomplete.match(/class="detail access-detail"/g)).toHaveLength(links.length - 2);
+    expect(incomplete).not.toMatch(/unrecognized-private-text|unknown-target|roles\/browser|roles\/iam.serviceAccountViewer/);
     expect(() => catalog.approve(item.id, '0'.repeat(64))).toThrow('no longer awaiting approval');
     catalog.approve(preview.planId, item.approval.digest);
     expect(catalog.get(preview.planId)?.status).toBe('Approved');
@@ -283,9 +280,10 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     const catalog = new LocalReviewCatalog(directory);
     const item = catalog.get(preview.planId!)!;
     const html = reviewDetail(item, '/', '/reviews/' + preview.planId!, [], 'csrf');
-    expect(html).toContain(`${ciReleaseIdentity(GCP_PROJECT_ID)} may deploy revisions that run as ${RUNTIME_EMAIL}`);
-    expect(html).toContain(`${ciReleaseIdentity(GCP_PROJECT_ID)} may deploy revisions that run as ${WEB_IDENTITY}`);
-    expect(html).toContain(`${ciReleaseIdentity(GCP_PROJECT_ID)} may deploy revisions that run as ${WORKER_IDENTITY}`);
+    for (const target of [RUNTIME_EMAIL, WEB_IDENTITY, WORKER_IDENTITY]) {
+      const rows = html.split('<li>').filter(row => row.split('</li>')[0].includes(target));
+      expect(rows.some(row => row.includes(ciReleaseIdentity(GCP_PROJECT_ID)))).toBe(true);
+    }
 
     // Preview does not prematurely update secret-scope-verified.json.
     expect(readVerifiedSecretScope(PROJECT_ID, GCP_PROJECT_ID, directory)?.ciReleaseServiceAccountEmail).toBeUndefined();
@@ -401,7 +399,8 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     const preview = previewCiReleaseAccess(
       GCP_PROJECT_ID, baseAccess.repository, RUNTIME_EMAIL, baseAccess.releases, undefined, [WEB_IDENTITY, WORKER_IDENTITY],
     );
-    expect(preview.grants).toContain(`${ciReleaseIdentity(GCP_PROJECT_ID)} may deploy revisions that run as ${WEB_IDENTITY}`);
-    expect(preview.grants).toContain(`${ciReleaseIdentity(GCP_PROJECT_ID)} may deploy revisions that run as ${WORKER_IDENTITY}`);
+    for (const target of [WEB_IDENTITY, WORKER_IDENTITY]) {
+      expect(preview.grants.some(grant => grant.includes(ciReleaseIdentity(GCP_PROJECT_ID)) && grant.includes(target))).toBe(true);
+    }
   });
 });

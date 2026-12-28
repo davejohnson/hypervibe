@@ -1,4 +1,5 @@
 import { RejectedCloudCredential } from '../domain/errors/rejected-cloud-credential.js';
+import { hostingWorkloadTarget, parseHostingBindings } from '../domain/ports/hosting.port.js';
 import { gcpDatabaseLocation, type GcpDatabaseBinding } from '../domain/services/gcp-database-location.js';
 import { pubsubQueueResourceIds } from '../domain/services/queue-env.js';
 import { engineBucketName } from '../domain/services/resource-names.js';
@@ -23,18 +24,15 @@ export async function gcpMetrics({ ctx, project, environment, spec, signal }: Sp
   const region = typeof bindings.environmentId === 'string' && bindings.environmentId
     ? bindings.environmentId
     : desired.hosting.region ?? 'us-central1';
-  const boundServices = bindings.services as Record<string, { serviceId?: string; workerPoolName?: string; jobName?: string }> | undefined;
+  const boundServices = parseHostingBindings(environment).services;
 
   const services: Array<{ logicalName: string; kind: 'web' | 'worker' | 'cron'; nativeName: string; region: string }> = [];
   for (const [logicalName, svc] of Object.entries(desired.services)) {
     const kind = svc.workloadKind ?? 'web';
     const isQueueWorker = isQueueOnDemandWorker(svc);
-    const native = boundServices?.[logicalName];
-    const nativeName = kind === 'cron'
-      ? native?.jobName
-      : kind === 'worker' && !isQueueWorker
-        ? native?.workerPoolName
-        : native?.serviceId;
+    const native = hostingWorkloadTarget(boundServices?.[logicalName]);
+    const collection = kind === 'cron' ? 'jobs' : kind === 'worker' && !isQueueWorker ? 'workerPools' : 'services';
+    const nativeName = native?.kind === collection ? native.resource : undefined;
     if (nativeName) services.push({ logicalName, kind: isQueueWorker ? 'web' : kind, nativeName, region });
   }
 
@@ -77,13 +75,13 @@ export async function awsMetrics({ ctx, project, environment, spec, signal }: Sp
   const desired = spec.environments[environment.name];
   if (!desired) return unavailableMetrics('Environment not found in project spec.');
 
-  const boundServices = environment.platformBindings.services as Record<string, { serviceId?: string; resourceType?: string }> | undefined;
+  const boundServices = parseHostingBindings(environment).services;
   const services: Array<{ logicalName: string; serviceName: string }> = [];
   for (const [logicalName, svc] of Object.entries(desired.services)) {
     if (svc.workloadKind === 'cron') continue;
-    const binding = boundServices?.[logicalName];
-    const rawId = binding?.serviceId;
-    if (!rawId) continue;
+    const target = hostingWorkloadTarget(boundServices?.[logicalName]);
+    if (target?.kind !== 'services') continue;
+    const rawId = target.resource;
     const serviceName = rawId.includes('/') ? rawId.split('/').at(-1)! : rawId;
     if (serviceName) services.push({ logicalName, serviceName });
   }
@@ -120,11 +118,14 @@ export async function azureMetrics({ project, environment, spec }: SpendContext)
   const group = `/subscriptions/${access.connection.subscriptionId}/resourceGroups/${access.connection.resourceGroup}`;
   const legacy = azureLegacyNames(environment);
   const layout = azureEngineLayout(project, environment.name, environment.id, access.connection, legacy);
-  const boundServices = environment.platformBindings.services as Record<string, { serviceId?: string }> | undefined;
+  const boundServices = parseHostingBindings(environment).services;
 
-  const services = Object.entries(desired.services).map(([logicalName, svc]) => {
+  const services = Object.entries(desired.services).flatMap(([logicalName, svc]) => {
     const kind = svc.workloadKind ?? 'web';
-    const rawId = boundServices?.[logicalName]?.serviceId;
+    const binding = boundServices?.[logicalName];
+    const target = hostingWorkloadTarget(binding);
+    if (binding && target?.kind !== 'services') return [];
+    const rawId = target?.resource;
     const collection = kind === 'cron' ? 'jobs' : 'containerApps';
     const resourceId = rawId?.startsWith('/subscriptions/')
       ? rawId

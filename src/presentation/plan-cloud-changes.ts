@@ -123,20 +123,26 @@ function subjectsFor({ id, kind, name, provider, reason }: PlanReportAction): Su
   };
 }
 
-const verbs: Record<Exclude<MutatingEngineOperation, 'import'>, string> = {
-  create: 'Create',
-  update: 'Update',
-  delete: 'Remove',
-  replace: 'Replace',
-};
+const verbs = { create: 'Create', update: 'Update', delete: 'Remove', replace: 'Replace' } as const;
+type Operation = keyof typeof verbs | 'adopt' | 'adopt-update';
+interface Component {
+  address: string;
+  subject?: string;
+  operation: Operation;
+  deletionWarning?: string;
+}
 
-function componentEffect(entry: EnginePlannedOperation, subject: string, action: PlanReportAction): string {
-  const { address, operation, updateOnImport } = entry;
-  if (operation === 'import') {
-    return updateOnImport
-      ? 'Bring ' + subject + ' under Hypervibe management and update its settings.'
-      : 'Bring ' + subject + ' under Hypervibe management.';
+export function componentEffects(components: Component[], action: PlanReportAction): string[] {
+  const effects: string[] = [];
+  for (const component of components) {
+    if (component.subject) effects.push(componentEffect(component, component.subject, action));
   }
+  const remaining = components.length - effects.length;
+  if (remaining) effects.push(remaining === 1 ? 'This step includes one other cloud change.' : 'This step includes ' + remaining + ' other cloud changes.');
+  return effects;
+}
+
+function componentEffect({ address, operation, deletionWarning }: Component, subject: string, action: PlanReportAction): string {
   if (operation === 'delete' && action.type === 'destroy') {
     if (address.startsWith('aws_ecs_express_gateway_service.')) {
       return `Visitors will no longer be able to reach “${action.name}” at its web address.`;
@@ -145,20 +151,19 @@ function componentEffect(entry: EnginePlannedOperation, subject: string, action:
       return `The “${action.name}” service will stop running. Any requests still sent to it will fail.`;
     }
   }
-  // Older declarations used the same login address with a different deletion policy.
-  // Neither the report nor the command includes the policy for the login or the app database.
-  if ((operation === 'delete' || operation === 'replace')
-    && (address === 'google_sql_user.worker_waker' || address === 'google_sql_database.app')) {
-    const resource = address === 'google_sql_user.worker_waker' ? 'login' : 'database';
+  if (operation === 'adopt-update') return 'Bring ' + subject + ' under Hypervibe management and update its settings.';
+  if (operation === 'adopt') return 'Bring ' + subject + ' under Hypervibe management.';
+  if (deletionWarning) {
     const change = operation === 'delete' ? 'Remove ' + subject + ' from Hypervibe’s configuration.' : 'Set up a replacement for ' + subject + '.';
-    return change + ' The review omits the setting that determines whether this also deletes the existing ' + resource + '.';
+    return change + ' ' + deletionWarning;
   }
-  const verb = operation === 'create' && subject.startsWith('permission ') ? 'Grant' : verbs[operation];
+  const permission = /^(?:google_\w+_iam_member|azurerm_role_assignment)\./.test(address);
+  const verb = operation === 'create' && permission ? 'Grant' : verbs[operation];
   return verb + ' ' + subject + '.';
 }
 
 /** Describe engine component changes from structured operations (or the legacy compatibility parser). */
-export function describeCloudChanges(action: PlanReportAction): { effects: string[]; title?: string } | undefined {
+export function describeCloudChanges(action: PlanReportAction): { components: Component[]; title?: string } | undefined {
   const operations = verifiedEngineOperations(action);
   if (!operations) return;
   if (action.provider === 'gcp' && action.kind === 'service') {
@@ -169,32 +174,37 @@ export function describeCloudChanges(action: PlanReportAction): { effects: strin
         operations.length === 1 && operations[0]!.operation === operation && operations[0]!.address === address;
       if (action.type === 'create' && action.id === 'iap-invoker:' + service && action.name === 'Google sign-in for ' + service
           && only('create', 'google_cloud_run_v2_service_iam_member.' + key + '_iap')) {
-        return { title: 'Add permission for Google sign-in on “' + service + '”', effects: [] };
+        return { title: 'Add permission for Google sign-in on “' + service + '”', components: [] };
       }
       const address = 'google_cloud_run_v2_service.' + key;
       if (action.type === 'update' && action.id === 'service:' + service && action.name === service && only('update', address)
           && action.fields.includes(address + '.iap_enabled')
           && action.fields.every(field => field === address + '.iap_enabled' || field === 'google_cloud_run_v2_service.iap_enabled')) {
-        return { title: 'Change Google sign-in for “' + service + '”', effects: [] };
+        return { title: 'Change Google sign-in for “' + service + '”', components: [] };
       }
     }
   }
   const subjects = subjectsFor(action);
   if (!subjects) return;
 
-  const effects: string[] = [];
+  const components: Component[] = [];
   let deletesWebService = false;
   for (const entry of operations) {
-    if (Object.hasOwn(subjects, entry.address)) {
-      effects.push(componentEffect(entry, subjects[entry.address]!, action));
-      if (entry.operation === 'delete' && entry.address.startsWith('aws_ecs_express_gateway_service.')) deletesWebService = true;
-    }
+    const { address } = entry;
+    const operation: Operation = entry.operation === 'import'
+      ? (entry.updateOnImport ? 'adopt-update' : 'adopt')
+      : entry.operation;
+    const subject = Object.hasOwn(subjects, address) ? subjects[address] : undefined;
+    // Older declarations used the same addresses with different deletion policies.
+    const resource = address === 'google_sql_user.worker_waker' ? 'login' : address === 'google_sql_database.app' ? 'database' : undefined;
+    const deletionWarning = resource && (operation === 'delete' || operation === 'replace')
+      ? 'The review omits the setting that determines whether this also deletes the existing ' + resource + '.' : undefined;
+    components.push({ address, subject, operation, deletionWarning });
+    if (subject && operation === 'delete' && address.startsWith('aws_ecs_express_gateway_service.')) deletesWebService = true;
   }
 
   // translateEnginePlan ranks the whole group. A delete plus a create is a replacement
   // even when the two operations refer to different components.
-  if (action.type !== engineGroupActionType(operations) || !effects.length) return;
-  const remaining = operations.length - effects.length;
-  if (remaining) effects.push(remaining === 1 ? 'This step includes one other cloud change.' : 'This step includes ' + remaining + ' other cloud changes.');
-  return { effects, ...(action.type === 'destroy' && deletesWebService && { title: `Delete the “${action.name}” web service` }) };
+  if (action.type !== engineGroupActionType(operations) || !components.some(component => component.subject)) return;
+  return { components, ...(action.type === 'destroy' && deletesWebService && { title: `Delete the “${action.name}” web service` }) };
 }

@@ -5,8 +5,8 @@ import type { ReviewedFieldChange } from '../domain/plan/plan-report-fields.js';
 import { resolveActionReviewFacts, type ActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
 import { normalizedEngineSecretId } from '../domain/services/engine-secret-id.js';
-import { actionTitle, humanize, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
-import { bucketGrantTitle, describeCloudChanges } from './plan-cloud-changes.js';
+import { actionTitle, setupResource, humanize, secretReader, databaseLoginScope, isDatabaseHostAccess, providerName } from './plan-report-map.js';
+import { bucketGrantTitle, componentEffects, describeCloudChanges } from './plan-cloud-changes.js';
 import { isAddedAccessRule, plainFieldChange, plainReason } from './plan-plain-words.js';
 
 const resourceNames: Record<string, string> = {
@@ -112,7 +112,9 @@ function googleSecretGrant(action: PlanReportAction, report?: PlanContext) {
 }
 
 /** Keep exact IDs in the disclosure. Only use service names tied to a verified account in this plan. */
-export function googleAccessCopy(action: PlanReportAction, report?: PlanContext) {
+export function googleAccessCopy(action: PlanReportAction, report?: PlanContext): {
+  actor: string; operation: string; title?: string; effect: string;
+} | undefined {
   const access = action.setupAccess;
   const target = report?.cloudTarget;
   if (!access || !report || target?.provider !== 'gcp' || action.provider !== 'gcp' || action.type !== 'create' || !action.verified) return;
@@ -120,7 +122,7 @@ export function googleAccessCopy(action: PlanReportAction, report?: PlanContext)
     if (!browserPermissionKey(action)) return;
     const multiple = report.actions?.some(other => other !== action && other.type !== 'noop');
     const subject = multiple ? access.account + ' can open “' + access.target + '” in ' + access.region : 'This account can open the site';
-    return { actor: access.account, operation: 'Open ' + access.target, title: 'Grant browser access',
+    return { actor: access.account, operation: 'Open ' + access.target,
       effect: subject + ' with Google. The app’s own sign-in still applies.' };
   }
   const suffix = '@' + target.projectId + '.iam.gserviceaccount.com';
@@ -211,93 +213,84 @@ export function monitoringFacts(lines: string[], detailed: boolean) {
   return { facts, operations };
 }
 
-export type ActionOverviewGroupKind = 'adopt' | 'adopt-update' | 'add-cloud-resources';
+export type GroupOperation = 'adopt' | 'adopt-update' | 'cloud-create' | 'create' | 'update';
 
-function actionLabel(action: PlanReportAction, facts: ActionReviewFacts): { label: string; groupKind?: ActionOverviewGroupKind } {
+const isPublication = (action: PlanReportAction, facts: ActionReviewFacts) => action.kind === 'repo' && action.provider === 'github'
+  && action.type === 'update' && (action.id === githubPublication || Boolean(facts.repositoryFiles?.length));
+
+function actionLabel(action: PlanReportAction, facts: ActionReviewFacts): string | { title: string; group: GroupOperation } {
   const { id, kind, name, type } = action;
-  if (browserPermissionKey(action)) {
-    return {
-      label: ({
-        create: 'Grant browser access', destroy: 'Remove browser access', update: 'Change browser access',
-        replace: 'Replace browser access', noop: 'Keep browser access',
-      })[type],
-    };
-  }
-  if (isMonitoringSetup(action)) return { label: 'Update Google Cloud monitoring' };
-  if (type === 'update' && kind === 'database' && action.verified) {
-    if (id.startsWith('database-credential-aliases:')) return { label: 'Database connection settings' };
-    if (id.startsWith('database-scope:')) return { label: 'Update Hypervibe’s record of this database' };
-  }
-  if (changesSendGridSendingKey(action)) return { label: 'Update the key the app uses to send email through SendGrid' };
-  const reader = secretReader(action);
-  if (reader) {
-    if (type === 'create') return { label: 'Allow ' + reader + ' to read ' + name };
-    if (reader !== 'the app') return { label: (type === 'destroy' ? 'Remove' : verbs[type]) + ' permission for ' + reader + ' to read ' + name };
-    if (type === 'destroy') return { label: 'Remove the app’s read permission for ' + name };
-    return { label: verbs[type] + ' the app’s read permission for ' + name };
-  }
-  if (kind === 'repo' && action.provider === 'github' && type === 'update' && (id === githubPublication || facts.repositoryFiles?.length)) {
-    return { label: 'Open or update a pull request in ' + name };
-  }
-  if (kind === 'secret' && action.provider === 'github' && (action.githubSecretTarget || id.startsWith('secret:github:'))) {
-    return { label: (type === 'create' || type === 'update' ? 'Set' : verbs[type]) + ' the GitHub Actions secret ' + name };
-  }
-  if (id === 'database-host:rehearse-restore' && kind === 'database' && type === 'create' && action.provider === 'gcp') {
-    return { label: 'Test restoring the existing database into a temporary copy' };
-  }
-  if (isQueueDisconnect(action)) return { label: 'Disconnect the “' + name + '” queue from Hypervibe' };
-  if (kind === 'queue' && id === 'queue:' + name && type === 'create' && action.reason?.includes('hypervibe wires env vars only; tables are app-managed')) {
-    return { label: 'Connect the app to its “' + name + '” PostgreSQL queue' };
-  }
-  if (kind === 'service' && id === 'build:image' && (type === 'create' || type === 'update')) return { label: 'Build the app image' };
-  if (kind === 'service' && id === 'identity:runtime') {
-    return { label: isCloudGroup(facts) && type !== 'noop' ? 'Change the app’s account or its permissions' : verbs[type] + ' the account the app runs as' };
-  }
-  if (kind === 'service' && id === 'service:' + name + ':env-remove' && type === 'update') return { label: 'Remove retired settings from the “' + name + '” service' };
-  // The planner's own names for a deploy pipeline and a DNS record are identifiers, not descriptions.
-  const branch = kind === 'ci' ? /^deploy-branch:(.+)$/.exec(name) : null;
-  if (branch && type !== 'noop') {
-    return { label: ({ create: 'Set up', update: 'Update', replace: 'Replace', destroy: 'Remove' } as const)[type] + ' automatic deploys for “' + branch[1] + '”' };
-  }
-  const record = kind === 'domain' ? /^(\S+?)\.? (TXT|CNAME|A|AAAA|MX|NS|CAA)$/.exec(name) : null;
-  if (record && type !== 'noop') {
-    return { label: ({ create: 'Add', update: 'Update', replace: 'Replace', destroy: 'Delete' } as const)[type] + ' the ' + record[2] + ' DNS record for ' + record[1] };
-  }
-  const title = actionTitle(action);
+  const setup = setupResource(action);
   const singleAdoption = type === 'update' && action.verified
     && facts.engineOperations?.length === 1 && facts.engineOperations[0]!.operation === 'import'
     ? facts.engineOperations[0] : undefined;
   if (singleAdoption) {
     return {
-      label: 'Bring ' + title + ' under Hypervibe management' + (singleAdoption.updateOnImport ? ' and update its settings' : ''),
-      groupKind: singleAdoption.updateOnImport ? 'adopt-update' : 'adopt',
+      group: singleAdoption.updateOnImport ? 'adopt-update' : 'adopt',
+      title: 'Bring ' + (setup?.subject ?? actionTitle(action)) + ' under Hypervibe management'
+        + (singleAdoption.updateOnImport ? ' and update its settings' : ''),
     };
   }
-  if (kind === 'project' && /^Enable [a-z0-9-]+\.googleapis\.com$/i.test(name)) {
-    return { label: (type === 'create' ? 'Enable' : type === 'destroy' ? 'Disable' : verbs[type]) + ' the ' + title };
+  if (setup) {
+    const verb = setup.operation === 'permission' ? { ...verbs, create: 'Grant', destroy: 'Remove', update: 'Change' } :
+      setup.operation === 'api' ? { ...verbs, create: 'Enable', destroy: 'Disable' } : verbs;
+    return verb[type] + ' ' + setup.subject;
   }
-  if (title !== name && name.startsWith('serviceAccount:')) {
-    return { label: (type === 'create' ? 'Grant' : type === 'destroy' ? 'Remove' : verbs[type]) + ' the “' + title + '” permission' };
+  if (isMonitoringSetup(action)) return 'Update Google Cloud monitoring';
+  if (type === 'update' && kind === 'database' && action.verified) {
+    if (id.startsWith('database-credential-aliases:')) return 'Database connection settings';
+    if (id.startsWith('database-scope:')) return 'Update Hypervibe’s record of this database';
   }
-  if (kind === 'project' && action.provider === 'gcp' && type === 'create' && action.addresses.length === 1) {
-    if (action.addresses[0]?.startsWith('google_project_iam_member.')) return { label: 'Grant access in this Google project' };
-    if (action.addresses[0]?.startsWith('google_service_account_iam_member.')) return { label: 'Grant access to a Google service account' };
-    if (action.addresses[0]?.startsWith('google_service_account.')) return { label: 'Create a Google service account' };
+  if (changesSendGridSendingKey(action)) return 'Update the key the app uses to send email through SendGrid';
+  const reader = secretReader(action);
+  if (reader) {
+    if (type === 'create') return 'Allow ' + reader + ' to read ' + name;
+    if (reader !== 'the app') return (type === 'destroy' ? 'Remove' : verbs[type]) + ' permission for ' + reader + ' to read ' + name;
+    if (type === 'destroy') return 'Remove the app’s read permission for ' + name;
+    return verbs[type] + ' the app’s read permission for ' + name;
+  }
+  if (isPublication(action, facts)) {
+    return 'Open or update a pull request in ' + name;
+  }
+  if (kind === 'secret' && action.provider === 'github' && (action.githubSecretTarget || id.startsWith('secret:github:'))) {
+    return (type === 'create' || type === 'update' ? 'Set' : verbs[type]) + ' the GitHub Actions secret ' + name;
+  }
+  if (id === 'database-host:rehearse-restore' && kind === 'database' && type === 'create' && action.provider === 'gcp') {
+    return 'Test restoring the existing database into a temporary copy';
+  }
+  if (isQueueDisconnect(action)) return 'Disconnect the “' + name + '” queue from Hypervibe';
+  if (kind === 'queue' && id === 'queue:' + name && type === 'create' && action.reason?.includes('hypervibe wires env vars only; tables are app-managed')) {
+    return 'Connect the app to its “' + name + '” PostgreSQL queue';
+  }
+  if (kind === 'service' && id === 'build:image' && (type === 'create' || type === 'update')) return 'Build the app image';
+  if (kind === 'service' && id === 'identity:runtime') {
+    return isCloudGroup(facts) && type !== 'noop' ? 'Change the app’s account or its permissions' : verbs[type] + ' the account the app runs as';
+  }
+  if (kind === 'service' && id === 'service:' + name + ':env-remove' && type === 'update') return 'Remove retired settings from the “' + name + '” service';
+  // The planner's own names for a deploy pipeline and a DNS record are identifiers, not descriptions.
+  const branch = kind === 'ci' ? /^deploy-branch:(.+)$/.exec(name) : null;
+  if (branch && type !== 'noop') {
+    return ({ create: 'Set up', update: 'Update', replace: 'Replace', destroy: 'Remove' } as const)[type] + ' automatic deploys for “' + branch[1] + '”';
+  }
+  const record = kind === 'domain' ? /^(\S+?)\.? (TXT|CNAME|A|AAAA|MX|NS|CAA)$/.exec(name) : null;
+  if (record && type !== 'noop') {
+    return ({ create: 'Add', update: 'Update', replace: 'Replace', destroy: 'Delete' } as const)[type] + ' the ' + record[2] + ' DNS record for ' + record[1];
   }
   if (action.provider === 'cloudflare-domain-redirects') {
     const verb = type === 'create' ? 'Configure' : type === 'destroy' ? 'Remove' : type === 'noop' ? 'Keep' : 'Update';
-    return { label: `${verb} Cloudflare hostname redirects for ${name}` };
+    return `${verb} Cloudflare hostname redirects for ${name}`;
   }
   const noun = Object.hasOwn(resourceNames, kind) ? resourceNames[kind] : 'resource';
   const subject = name.toLowerCase().endsWith(' ' + noun) ? 'the ' + name : 'the “' + name + '” ' + noun;
   // One cloud action can cover several components of a named app resource. A deletion inside
   // that group does not establish that the entire logical resource will disappear.
   if (isCloudGroup(facts) && type !== 'noop') {
-    if (type === 'destroy') return { label: 'Remove resources from the cloud configuration for ' + subject };
-    if (type === 'replace') return { label: 'Replace part of the cloud setup for ' + subject };
-    if (type === 'create') return { label: 'Add cloud resources for ' + subject, groupKind: 'add-cloud-resources' };
+    if (type === 'destroy') return 'Remove resources from the cloud configuration for ' + subject;
+    if (type === 'replace') return 'Replace part of the cloud setup for ' + subject;
+    if (type === 'create') return { group: 'cloud-create', title: 'Add cloud resources for ' + subject };
   }
-  return { label: verbs[type] + ' ' + subject };
+  const label = verbs[type] + ' ' + subject;
+  return type === 'create' || type === 'update' ? { title: label, group: type } : label;
 }
 
 function recordedReason(action: PlanReportAction): string | undefined {
@@ -328,10 +321,10 @@ function isRemovedAccessRule(change: ReviewedFieldChange): boolean {
 /** The title names the proposed operation. Only the saved plan can supply a reason or changed values. */
 export function describePlanAction(action: PlanReportAction, lightTone = false, report?: PlanContext): {
   title: string;
+  group?: GroupOperation;
   effect?: string;
   singleEffect?: string;
   overviewEffect?: string;
-  groupKind?: ActionOverviewGroupKind;
   more?: string[];
   read?: ReturnType<typeof googleSecretGrant>;
   explainsCost?: boolean;
@@ -348,19 +341,16 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   const bucketGrant = bucketGrantTitle(action, report?.actions);
   const specific = databaseHostPermissions(action, consumer) ?? generatedSessionKey(action) ?? grant;
   const cloud = describeCloudChanges(action);
-  const fallbackLabel = actionLabel(action, reviewFacts);
-  const explicitTitle = login === 'database' ? 'Set up the database and app login for ' + consumer
+  const label = login === 'database' ? 'Set up the database and app login for ' + consumer
     : login === 'server' ? (action.type === 'destroy' ? 'Remove' : 'Set up') + ' database logins for ' + consumer
-    : rename ? `Rename ${rename[1]} to ${rename[2]}` : bucketGrant ?? read?.title ?? specific?.title ?? cloud?.title;
-  const title = explicitTitle ?? fallbackLabel.label;
-  const groupKind = explicitTitle ? undefined : fallbackLabel.groupKind;
+    : rename ? `Rename ${rename[1]} to ${rename[2]}` : bucketGrant ?? read?.title ?? specific?.title ?? cloud?.title ?? actionLabel(action, reviewFacts);
   const facts: DescribedFact[] = [];
   const push = (text: string, flags?: Pick<DescribedFact, 'detailOnly' | 'genericCost'>) => {
     facts.push(flags ? { text, ...flags } : { text });
   };
-  if (!grant && browserPermissionKey(action)) {
+  if (!specific && !rename && setupResource(action)) {
     push(action.name + '.');
-    if (action.type === 'destroy') push('Other permissions may still allow sign-in.');
+    if (browserPermissionKey(action) && action.type === 'destroy') push('Other permissions may still allow sign-in.');
   }
   const verifiedSingleSecretGrant = Boolean(
     read
@@ -368,7 +358,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     && reviewFacts.engineOperations[0]!.operation === 'create'
     && reviewFacts.engineOperations[0]!.address === 'google_secret_manager_secret_iam_member.' + secretEngineKey(action.id.slice('secret-runtime-access:'.length)),
   );
-  const components = verifiedSingleSecretGrant ? [] : cloud?.effects ?? [];
+  const components = verifiedSingleSecretGrant || !cloud ? [] : componentEffects(cloud.components, action);
   // An abandoned cloud login leaves management. A generic engine access diff describes
   // its state in the plan and cannot establish that the database revoked access.
   const describedChanges = components.length > 0
@@ -419,7 +409,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     push('Replacement removes the old resource.');
   }
   if (action.githubSecretTarget) push('The secret is scoped to ' + action.githubSecretTarget + '.');
-  if (title.startsWith('Open or update a pull request in ')) {
+  if (isPublication(action, reviewFacts)) {
     push('The repository files change when the pull request merges.');
   } else if (isQueueDisconnect(action)) {
     push('The app keeps its PostgreSQL tables.');
@@ -448,8 +438,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   const singleEffect = facts.filter(item => !item.detailOnly).map(item => item.text).join(' ');
   const overviewEffect = facts.filter(item => !item.detailOnly && !item.genericCost).map(item => item.text).join(' ');
   return {
-    title,
-    ...(groupKind && { groupKind }),
+    ...(typeof label === 'string' ? { title: label } : label),
     ...(read && { read }),
     ...(explainsCost && { explainsCost }),
     ...(effect && { effect }),

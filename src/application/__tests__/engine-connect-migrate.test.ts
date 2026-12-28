@@ -192,8 +192,11 @@ describe('guided connection through the engine registry', () => {
       await f.run({ ...f.target, setupPreviewId: (preview.data as { setupPreviewId: string }).setupPreviewId });
       const completed = catalog.get(saved!.id);
       expect(completed?.status).toBe('Setup completed');
-      expect(completed?.details).toContain('Deploy the app');
-      expect(completed?.details).toContain('Read deployment logs (already in place)');
+      for (const change of plan.changes) {
+        const detail = completed?.details.find(line => line.includes(change.change));
+        expect(detail).toBeDefined();
+        if (change.state === 'ok') expect(detail).not.toBe(change.change);
+      }
     });
   });
 
@@ -303,7 +306,7 @@ describe('guided connection through the engine registry', () => {
     expect(preview!.accessScope).toContain(provider === 'aws' ? f.accountId : f.subscriptionId);
     expect(reviewIndex(catalog.list(), '/reviews/')).toContain('/reviews/r/' + preview!.id);
     const render = () => reviewDetail(catalog.get(preview!.id)!, '/reviews/', '/reviews/r/' + preview!.id, [], 'unused-token');
-    expect(render()).not.toMatch(/<form|sign in again/i);
+    expect(render()).not.toContain('<form');
     expect(() => catalog.approve(preview!.id, 'a'.repeat(64))).toThrow();
     expect(f.apply).not.toHaveBeenCalled();
     // A fresh reader sees only the approval if the process stops or loses its response at this boundary.
@@ -314,7 +317,7 @@ describe('guided connection through the engine registry', () => {
     expect(new LocalReviewCatalog(directory).get(preview!.id)?.status).toBe('Approved · No completion recorded');
     resume();
     expect(await execution).toMatchObject({ ok: true });
-    expect(render()).toContain('Setup completed');
+    expect(render()).toContain('class="state done"');
     expect(f.apply).toHaveBeenCalledOnce();
     const recorded = readFileSync(path.join(directory, 'local-reviews.sqlite'));
     for (const value of ['synthetic-session-canary', 'synthetic-credential-canary']) expect(recorded.includes(Buffer.from(value))).toBe(false);

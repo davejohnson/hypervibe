@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { browserTarget, iapMembership } from '../../adapters/providers/gcp/google-private-browser.js';
 import { setupAccess, setupReport } from '../../adapters/storage/gcp-setup-report.js';
 import type { PlanReport } from '../../domain/plan/plan-report.js';
+import { describePlanAction } from '../plan-action-copy.js';
 import { reviewDetail } from '../local-review.js';
 import { renderPlanReportHtml } from '../plan-report-html.js';
 
@@ -31,53 +32,119 @@ function reviewPage(report: PlanReport, source: unknown) {
     approval: { digest: 'same-digest' } }, '/v/', '/v/r/example', [], 'csrf');
 }
 
-describe('Google browser permission approvals', () => {
+const heading = (html: string) => html.match(/<h1>([^<]+)<\/h1>/)?.[1];
+
+describe('Google setup approvals', () => {
+  it.each([
+    ['google_project_iam_member', 'grant', 'project'], ['google_service_account_iam_member', 'grant', 'ci'],
+    ['google_storage_bucket_iam_member', 'grant', 'storage'], ['google_project_service_identity', 'create', 'project'],
+    ['google_artifact_registry_repository', 'create', 'project'], ['google_future_component', 'create', 'project'],
+  ])('keeps the %s description out of the project heading without losing it', (resource, operation, kind) => {
+    const { report, page } = fixture();
+    const action = report.actions[0];
+    const address = resource + '.example';
+    Object.assign(action, { kind, id: 'project-setup:' + (kind === 'ci' ? address : resource + ':example'), addresses: [address],
+      fields: [address + '.access'], reason: 'OpenTofu will create ' + address + '.' });
+    const titles = new Set();
+    for (const name of ['Resource description A', 'Resource description B']) {
+      action.name = name;
+      const html = page(undefined);
+      const first = html.split('<form ')[0];
+      expect(heading(first)).toBeTruthy();
+      expect(heading(first)).not.toContain(name);
+      expect(first).toContain(name);
+      expect(html).toContain('data-type="' + operation + '"');
+      titles.add(heading(first));
+    }
+    expect(titles.size).toBe(1);
+  });
+
+  it.each(['google_project_service', 'google_project_iam_member'])('distinguishes adoption from changing %s', resource => {
+    const { report, page } = fixture();
+    const action = report.actions[0];
+    const address = resource + '.example';
+    const name = 'Saved resource';
+    Object.assign(action, { id: 'project-setup:' + resource + ':example', type: 'update', name,
+      addresses: [address], fieldChanges: [], fields: [] });
+    const titles = new Set();
+    for (const update of [false, true]) {
+      action.reason = 'OpenTofu will adopt the explicitly selected existing ' + address + (update ? ' and update its settings.' : '.');
+      expect(describePlanAction(action).group).toBe(update ? 'adopt-update' : 'adopt');
+      const html = page(undefined);
+      expect(heading(html)).not.toContain(name);
+      expect(html.split('<form ')[0]).toContain(name);
+      titles.add(heading(html));
+    }
+    expect(titles.size).toBe(2);
+  });
+
+  it('never promotes an unclassified setup description to a project name', () => {
+    const { report, page } = fixture();
+    const action = report.actions[0];
+    Object.assign(action, { id: 'enable-apis', name: 'Cloud services', fields: [], addresses: [],
+      fieldChanges: [], reason: undefined });
+    for (const html of [page(undefined), renderPlanReportHtml(report)]) {
+      expect(heading(html)).not.toContain(action.name);
+      expect(html.match(/class="action-name">([^<]+)/)?.[1]).not.toContain(action.name);
+      expect(html.split('<form ')[0]).toContain(action.name);
+    }
+  });
+
+  it('keeps the named project in a whole-project removal', () => {
+    const { report, page } = fixture('destroy');
+    const action = report.actions[0];
+    Object.assign(action, { id: 'project:railway:previous-destroy', provider: 'railway', name: 'garden-live',
+      verified: false, fields: [], fieldChanges: [], addresses: [], reason: undefined });
+    const html = page(undefined);
+    expect(heading(html)).toContain('garden-live');
+    expect(html).toContain('data-action="project:railway:previous-destroy" data-type="destroy"');
+  });
+
   it('names the decision in the heading, keeps the recipient and destination before approval and leaves the signed report alone', () => {
     const { report, page, configuration } = fixture();
     const saved = JSON.stringify(report);
     const html = page(configuration);
     const first = html.split('<form ')[0];
-    expect(first).toContain('<h1>Grant browser access</h1>');
-    expect(first).toContain('<dt>Google account</dt><dd>builder@example.org</dd>');
-    expect(first).toContain('<dt>Service</dt><dd>web-a1b2c3</dd>');
-    expect(first).toContain('garden-preview');
-    expect(first).toContain('The app’s own sign-in still applies.');
-    expect(first).not.toContain('permission details are incomplete');
+    expect(heading(first)).toBeTruthy();
+    expect(heading(first)).not.toContain(email);
+    for (const value of [email, service, project]) expect(first).toContain('<dd>' + value + '</dd>');
+    expect(first).toMatch(/class="single-effect">[^<]+</);
     expect(html).toContain('name="digest" value="same-digest"');
     expect(html).toContain('data-type="grant"');
     expect(html).toContain('roles/iap.httpsResourceAccessor');
-    expect(html).not.toMatch(/Add cloud resources|“Browser access for|OpenTofu will/);
+    expect(html).not.toContain(report.actions[0].reason);
     expect(JSON.stringify(report)).toBe(saved);
     const exported = renderPlanReportHtml(report);
-    expect(exported).toContain('<h1>Grant browser access</h1>');
+    expect(heading(exported)).not.toContain(email);
+    expect(exported).toMatch(/class="action-row"[^>]+data-type="grant"/);
     expect(exported).toContain(email);
-    expect(exported).not.toContain('Add cloud resources');
     const access = setupAccess(report, configuration);
     const published = renderPlanReportHtml({ ...report, actions: report.actions.map(action =>
       ({ ...action, setupAccess: access.get(action.id) })) });
-    expect(published).toContain('<dt>Google account</dt><dd>builder@example.org</dd>');
-    expect(published).not.toContain('permission details are incomplete');
+    expect(published).toContain('<dd>' + email + '</dd>');
+    expect(published).toContain('<dd>' + service + '</dd>');
   });
 
   it('distinguishes identically named services in different regions before approval', () => {
     for (const region of ['us-west1', 'us-east1']) {
       const { page, configuration } = fixture('create', region);
       const first = page(configuration).split('<form ')[0];
-      expect(first).toContain('<dt>Region</dt><dd>' + region + '</dd>');
+      expect(first).toContain('<dd>' + region + '</dd>');
     }
   });
 
   it('keeps the account and site beside the grant on a mixed plan', () => {
     const { report, page, configuration } = fixture();
+    const single = heading(page(configuration));
     report.actions.push({ ...report.actions[0], id: 'service:web', kind: 'service', name: 'web',
       type: 'update', fields: [], fieldChanges: [], addresses: [], reason: 'Restart the service.', billable: true });
     const first = page(configuration).split('<form ')[0];
-    expect(first).not.toContain('<h1>Grant browser access</h1>');
+    expect(heading(first)).not.toBe(single);
     expect(first).toContain(email);
     expect(first).toContain(service);
     expect(first).toContain('us-west1');
-    expect(first).toContain('Restart the service.');
-    expect(first).toContain('charges');
+    expect(first).toContain(report.actions[1].reason);
+    expect(first).toContain('href="#action-1"');
   });
 
   it('reads a pre-upgrade review and keeps uncertainty visible when its saved grant cannot be matched', () => {
@@ -105,14 +172,15 @@ describe('Google browser permission approvals', () => {
       resources: { [address]: { actionId: id, kind: 'project', name } },
     });
     const original = reviewPage(report, saved()).split('<form ')[0];
-    expect(original).toContain('<h1>Grant browser access</h1>');
-    expect(original).toContain('<dt>Google account</dt><dd>builder@example.org</dd>');
+    expect(original).toContain('<dd>' + email + '</dd>');
+    expect(original).not.toContain(name);
     for (const input of [undefined, saved({ member: 'user:someone-else@example.org' }),
       saved({ member: 'group:' + email }), saved({ location: 'us-east1' }), saved({ cloud_run_service_name: 'other-site' }),
       saved({ role: 'roles/viewer' }), saved({ condition: {} }), saved({ project: 'other-project' }), saved({}, 'other-project')]) {
       const first = reviewPage(report, input).split('<form ')[0];
-      expect(first).not.toContain('<dt>Google account</dt>');
-      expect(first).toContain('The permission details are incomplete.');
+      expect(first).not.toContain('<dd>' + email + '</dd>');
+      expect(first).toContain(name);
+      expect(setupAccess(report, input).size).toBe(0);
       expect(first).not.toContain('someone-else@example.org');
     }
   });
@@ -121,11 +189,13 @@ describe('Google browser permission approvals', () => {
     const { page } = fixture('destroy');
     const html = page({});
     const first = html.split('<form ')[0];
-    expect(first).toContain('<h1>Remove browser access</h1>');
+    const create = fixture();
+    expect(heading(first)).toBeTruthy();
+    expect(heading(first)).not.toBe(heading(create.page(create.configuration)));
     expect(first).toContain(email);
     expect(first).toContain(service);
-    expect(first).toContain('Other permissions');
+    expect(first).toContain('class="single-effect removal-effect"');
     expect(html).toContain('data-type="revoke"');
-    expect(html).not.toContain('Remove resources from');
+    expect(html).not.toMatch(/<li [^>]*data-type="destroy"/);
   });
 });

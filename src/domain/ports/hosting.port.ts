@@ -266,6 +266,9 @@ const hostingServiceBindingSchema = z.object({
   resourceType: z.string().optional(),
   resourceUid: nonEmptyHostingBindingString.optional(),
   jobName: nonEmptyHostingBindingString.optional(),
+  workerPoolName: z.string().regex(/^[a-z][a-z0-9-]*$/).optional(),
+  environmentLabel: nonEmptyHostingBindingString.optional(),
+  releaseIdentityUnknown: z.boolean().optional(),
   schedulerJobName: nonEmptyHostingBindingString.optional(),
   releaseJobName: nonEmptyHostingBindingString.optional(),
   scheduleActivation: pendingScheduleActivationSchema.optional(),
@@ -349,6 +352,21 @@ export const hostingBindingsSchema = z.object({
 }).passthrough().default({});
 
 export type ParsedHostingBindings = z.infer<typeof hostingBindingsSchema>;
+export type WorkloadAddress = Pick<z.infer<typeof hostingServiceBindingSchema>, 'serviceId' | 'jobName' | 'workerPoolName'>;
+
+/** Resolve the durable address, never the desired role. A worker may also be an ordinary service. */
+export function hostingWorkloadTarget(binding: WorkloadAddress | undefined, purpose: 'current' | 'recovery' = 'current') {
+  // The engine must still find the original service during a partially applied conversion.
+  if (purpose === 'recovery' && binding?.serviceId) return { kind: 'services', resource: binding.serviceId } as const;
+  if (binding?.workerPoolName) {
+    // Interrupted queue-worker conversions retain two resources for cleanup. Neither is a safe default.
+    if (binding.serviceId || binding.jobName) return undefined;
+    return { kind: 'workerPools', resource: binding.workerPoolName } as const;
+  }
+  if (binding?.jobName) return { kind: 'jobs', resource: binding.jobName } as const;
+  if (binding?.serviceId) return { kind: 'services', resource: binding.serviceId } as const;
+  return undefined;
+}
 
 /**
  * Read an environment's platformBindings as HostingBindings-shaped data.

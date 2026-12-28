@@ -39,11 +39,12 @@ import type { ProviderRuntimeLogsRequest } from '../domain/ports/provider-logs.p
 import type { EnvironmentSpec, ProjectSpec } from '../domain/spec/spec.schema.js';
 import { ignoredOptionWarnings } from '../application/command-options.js';
 import { readEnvironmentBuildLogs } from '../application/environment-build-logs.js';
+import { boundHostingServices } from '../domain/services/hosting-env.service.js';
 
 function resolveEnvOrThrow(ctx: CommandContext, projectRef: string | undefined, envName: string | undefined) {
   const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: 'existing' });
   const environment = ctx.resolveEnvironmentOrThrow(project, envName);
-  const bindings = environment.platformBindings as { provider?: string; services?: Record<string, { serviceId: string }> };
+  const bindings = environment.platformBindings as { provider?: string };
   const provider = detectProviderName(project.defaultPlatform, bindings.provider);
   return { project, environment, bindings, provider };
 }
@@ -280,8 +281,8 @@ export function registerHvObservabilityTools(commands: CommandRegistrar, ctx: Co
               ...(logWarning ? [logWarning] : [])] });
         }
       }
-      const boundServices = Object.keys(bindings.services ?? {});
-      if (source !== 'release-command' && service && !bindings.services?.[service]) {
+      const boundServices = [...boundHostingServices(environment).keys()];
+      if (source !== 'release-command' && service && !boundServices.includes(service)) {
         throw new HvError('NOT_FOUND', `Service "${service}" is not bound in ${environment.name}.`, {
           details: { available: boundServices },
           hint: 'Choose a bound service, or converge its desired-state binding with hv_plan and hv_apply first.',

@@ -5,7 +5,7 @@ import { buildCloudRunConfiguration } from '../../../adapters/providers/gcp/tofu
 import { setupReportChecksum } from '../../../adapters/storage/gcp-setup-report.js';
 import { setupDataDigest } from '../../../adapters/storage/review-authorization.js';
 import { describePlanAction } from '../../../presentation/plan-action-copy.js';
-import { bucketGrantTitle, describeCloudChanges } from '../../../presentation/plan-cloud-changes.js';
+import { bucketGrantTitle, componentEffects, describeCloudChanges } from '../../../presentation/plan-cloud-changes.js';
 import { renderPlanReportHtml } from '../../../presentation/plan-report-html.js';
 import { ABSENT, ADDED, CHANGED, EXISTING, googleSignIn } from '../access-review.js';
 import { parseLegacyEngineOperations, structuredEngineOperations } from '../engine-operations.js';
@@ -298,7 +298,7 @@ describe('structured plan review facts contract', () => {
       { address: imported, operation: 'import', updateOnImport: true },
       { address: deleted, operation: 'delete' },
     ]);
-    expect(describeCloudChanges(report.actions[0]!)?.effects).toEqual([
+    expect(componentEffects(describeCloudChanges(report.actions[0]!)!.components, report.actions[0]!)).toEqual([
       'Bring permission for the app to read its container images under Hypervibe management and update its settings.',
       'Remove permission for the app to read and write its files.',
     ]);

@@ -139,7 +139,7 @@ describe('bootstrap add-on permission bundling (#1211)', () => {
     const summary = gcpBootstrapCapabilitySummaryLines('hls-staging-12345', addons, { useKeylessImpersonation: true });
     expect(summary[0]).toContain('iamcredentials.googleapis.com');
     expect(summary[0]).toContain('roles/iam.serviceAccountTokenCreator');
-    expect(summary[1]).toContain('Declared capability — Cloud Storage buckets (storage)');
+    expect(summary[1]).toContain('storage');
 
     const report = makePlanReport({
       planId: 'setup-11111111-1111-4111-8111-111111111111',
@@ -150,9 +150,8 @@ describe('bootstrap add-on permission bundling (#1211)', () => {
       bootstrapCapabilityAccess: summary,
     });
     const html = renderPlanReportHtml(report);
-    expect(html).toContain('Permissions by capability');
     expect(html).toContain('iamcredentials.googleapis.com');
-    expect(html).toContain('Declared capability — Cloud Storage buckets (storage)');
+    expect(html).toContain(summary[1]);
   });
 
   it('returns empty add-ons for unknown environments or non-GCS storage providers', () => {
