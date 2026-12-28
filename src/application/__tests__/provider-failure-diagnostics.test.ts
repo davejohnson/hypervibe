@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { failureDiagnostic, failureDiagnosticSchema, FailureDiagnosticError } from '../../domain/errors/failure-diagnostic.js';
+import {
+  classifyErrorToDiagnostic,
+  failureDiagnostic,
+  failureDiagnosticSchema,
+  FailureDiagnosticError,
+} from '../../domain/errors/failure-diagnostic.js';
 import { RejectedCloudCredential } from '../../domain/errors/rejected-cloud-credential.js';
 import { fingerprintObservedState } from '../../domain/plan/converge.executor.js';
 import type { ObservedState } from '../../domain/ports/observe.port.js';
@@ -617,5 +622,280 @@ describe('PR 2 structured failure diagnostics boundary regressions', () => {
       SqliteAdapter.resetInstance();
       fs.rmSync(dbDir, { recursive: true, force: true });
     }
+  });
+
+  it('covers all PR 2 peer-review regressions (HTML 404 uncertainty, providerCode secret scrubbing, Railway delay, RejectedCloudCredential, scoped transient hints, 403/400 throttling, Cloud Run observe & worker pools, audit redaction, SSL-only drift, body ECONNRESET, Azure token 503)', async () => {
+    // 1. Cloudflare HTML 404 must NOT become CloudflareApiError (must not confirm absence)
+    const cf = new CloudflareAdapter();
+    cf.connect({ apiToken: 'cf-html-404-token' });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('<html>404 Not Found</html>', { status: 404, headers: { 'content-type': 'text/html' } })));
+    const htmlErr = await cf.getDynamicRedirectRuleset('a'.repeat(32)).then(() => null, (e: unknown) => e);
+    expect(htmlErr).toBeInstanceOf(FailureDiagnosticError);
+    expect(htmlErr).not.toBeInstanceOf(CloudflareApiError);
+    expect((htmlErr as FailureDiagnosticError).diagnostic).toMatchObject({
+      category: 'invalid_response',
+      provider: 'cloudflare',
+      httpStatus: 404,
+    });
+
+    // 2. Credential echoed in Azure providerCode is dropped before leaving adapter
+    const secretCode = 'azure_secret_canary_code_123';
+    const subId = '11111111-1111-1111-1111-111111111111';
+    const rg = 'hv-rg';
+    const azEnv: Environment = {
+      id: 'env-az2',
+      projectId: 'proj-az2',
+      name: 'staging',
+      platformBindings: {
+        provider: 'azure',
+        services: {
+          web: {
+            serviceId: `/subscriptions/${subId}/resourceGroups/${rg}/providers/Microsoft.App/containerApps/demo-web`,
+            workloadKind: 'web',
+            resourceType: 'container-app',
+            region: 'eastus',
+            managedEnvironmentId: `/subscriptions/${subId}/resourceGroups/${rg}/providers/Microsoft.App/managedEnvironments/demo-env`,
+            workspaceId: '22222222-2222-2222-2222-222222222222',
+          },
+        },
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const azCreds = {
+      tenantId: '33333333-3333-3333-3333-333333333333',
+      clientId: '44444444-4444-4444-4444-444444444444',
+      deployPrincipalId: '55555555-5555-5555-5555-555555555555',
+      clientSecret: secretCode,
+      clientSecretExpiresAt: '2027-01-01T00:00:00.000Z',
+      subscriptionId: subId,
+      resourceGroup: rg,
+      location: 'eastus',
+    };
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      if (String(input).includes('oauth2/v2.0/token')) return Response.json({ access_token: 'az_tok', expires_in: 3600 });
+      return Response.json({ error: { code: secretCode, message: 'denied' } }, { status: 403 });
+    }));
+    const azErr = await new AzureWorkloadDiagnostics(azCreds).readDeployment(azEnv, 'web').then(() => null, (e: unknown) => e);
+    expect(azErr).toBeInstanceOf(FailureDiagnosticError);
+    expect((azErr as FailureDiagnosticError).diagnostic.providerCode).toBeUndefined();
+    expect(JSON.stringify(azErr)).not.toContain(secretCode);
+
+    // 3. Railway structured rate_limit without retryAfterSeconds still extracts 92s from warning prose
+    const railwayObserved: ObservedState = {
+      provider: 'railway',
+      observedAt: '2026-12-28T00:00:00.000Z',
+      projectExists: true,
+      services: [],
+      databases: [],
+      caches: [],
+      storage: [],
+      partial: true,
+      warnings: ['Observation failed (railway): Rate limit exceeded, please try again in 91.94 seconds.'],
+      diagnostics: [failureDiagnostic({ category: 'rate_limit', provider: 'railway', operation: 'observe_hosting', httpStatus: 429 })],
+    };
+    expect(rateLimitObservationBlocker(railwayObserved, 'railway')?.reason).toContain('Wait about 92 seconds');
+
+    // 4. RejectedCloudCredential sets .name and propagates out of CloudRunAdapter.readReleaseCommandLogs
+    expect(classifyErrorToDiagnostic(new RejectedCloudCredential('Google Cloud'), { provider: 'cloudrun', operation: 'read_logs' })).toMatchObject({
+      category: 'authorization',
+    });
+    const cr = new CloudRunAdapter();
+    await cr.connect({
+      projectId: 'demo-gcp-proj',
+      region: 'us-central1',
+      credentials: JSON.stringify({
+        type: 'service_account',
+        client_email: 'hv@demo-gcp-proj.iam.gserviceaccount.com',
+        private_key: '-----BEGIN PRIVATE KEY-----\nfake\n-----END PRIVATE KEY-----\n',
+      }),
+    });
+    vi.spyOn(cr as unknown as { getAccessToken(): Promise<string> }, 'getAccessToken').mockRejectedValueOnce(new RejectedCloudCredential('Google Cloud'));
+    const crEnv: Environment = {
+      id: 'env-cr',
+      projectId: 'proj-cr',
+      name: 'staging',
+      platformBindings: {
+        provider: 'cloudrun',
+        projectId: 'demo-gcp-proj',
+        environmentId: 'us-central1',
+        engine: { kind: 'opentofu', releaseJob: 'demo-release' },
+        services: { worker: { workerPoolName: 'demo-worker', resourceType: 'workerPool' } },
+      },
+      createdAt: now,
+      updatedAt: now,
+    };
+    await expect(cr.readReleaseCommandLogs({ environment: crEnv, limit: 10 })).rejects.toBeInstanceOf(RejectedCloudCredential);
+
+    // 5 & 8. Scoped GitHub transient 503 preserves scope, suppresses browser sign-in agentInstruction,
+    // and unrelated token canary in upstream error is scrubbed from SQLite audit records
+    const dbDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hv-conn-review-'));
+    try {
+      SqliteAdapter.getInstance(path.join(dbDir, 'state.db')).migrate();
+      const scopedConn = new ConnectionRepository().create({
+        provider: 'github',
+        scope: 'acme/app',
+        credentialsEncrypted: getSecretStore().encryptObject({ apiToken: 'ghp_savedToken1234567890abcdefghij' }),
+      });
+      const ctx = createCommandContext();
+      const registry = new CommandRegistry();
+      registerConnectionsTools(registry, ctx);
+
+      const unrelatedToken = 'ghp_unrelatedLeakToken99999999999999999';
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(
+        JSON.stringify({ message: `Temporary outage echoing ${unrelatedToken}` }),
+        { status: 503, headers: { 'content-type': 'application/json' } }
+      )));
+      const res503 = await registry.execute('hv_connections', { provider: 'github', scope: 'acme/app', action: 'verify' }) as {
+        ok: boolean;
+        hint?: string;
+        agentInstruction?: { action: string; message: string };
+        error?: { details?: Record<string, unknown> };
+      };
+      expect(res503.ok).toBe(false);
+      expect(res503.hint).toContain('scope="acme/app"');
+      expect(res503.agentInstruction?.action).toBe('stop_and_report');
+      expect(res503.error?.details?.setup).toBeUndefined();
+      const audits = new AuditRepository().findByResource('connection', scopedConn.id);
+      expect(JSON.stringify(audits)).not.toContain(unrelatedToken);
+
+      // 6a. GitHub rate-limit HTTP 403 (x-ratelimit-remaining: 0) classifies as rate_limit (transient, NOT credential replacement)
+      const resetEpoch = Math.floor(Date.now() / 1000) + 120;
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(
+        JSON.stringify({ message: 'API rate limit exceeded for user ID 1' }),
+        { status: 403, headers: { 'content-type': 'application/json', 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': String(resetEpoch) } }
+      )));
+      const res403Rate = await registry.execute('hv_connections', { provider: 'github', scope: 'acme/app', action: 'verify' }) as {
+        ok: boolean;
+        hint?: string;
+        error?: { details?: { diagnostic?: { category?: string; retryAfterSeconds?: number } } };
+      };
+      expect(res403Rate.error?.details?.diagnostic?.category).toBe('rate_limit');
+      expect(res403Rate.error?.details?.diagnostic?.retryAfterSeconds).toBeGreaterThan(0);
+      expect(res403Rate.hint).toMatch(/not proven invalid/i);
+    } finally {
+      SqliteAdapter.resetInstance();
+      fs.rmSync(dbDir, { recursive: true, force: true });
+    }
+
+    // 6b. AWS CloudWatch HTTP 400 ThrottlingException with $response.headers Retry-After -> rate_limit
+    const cwThrottle = Object.assign(new Error('Rate exceeded'), {
+      name: 'ThrottlingException',
+      $metadata: { httpStatusCode: 400 },
+      $response: { headers: { 'retry-after': '25' } },
+    });
+    expect(classifyErrorToDiagnostic(cwThrottle, { provider: 'aws', operation: 'read_logs' })).toMatchObject({
+      category: 'rate_limit',
+      provider: 'aws',
+      httpStatus: 400,
+      providerCode: 'ThrottlingException',
+      retryAfterSeconds: 25,
+    });
+
+    // 7. Cloud Run observe() with HTTP 429 body "busy" + Retry-After surfaces structured rate_limit diagnostic
+    vi.spyOn(cr as unknown as { getAccessToken(): Promise<string> }, 'getAccessToken').mockResolvedValue('ya29.fake-token-obs');
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/services?')) {
+        return new Response('busy', { status: 429, headers: { 'retry-after': '35' } });
+      }
+      return Response.json({ items: [], jobs: [] });
+    }));
+    const observedCr = await cr.observe(crEnv);
+    expect(observedCr.partial).toBe(true);
+    expect(observedCr.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ category: 'rate_limit', provider: 'cloudrun', httpStatus: 429, retryAfterSeconds: 35 }),
+    ]));
+    expect(rateLimitObservationBlocker(observedCr, 'cloudrun')?.reason).toContain('Wait about 35 seconds');
+
+    // 9. Cloudflare SSL-only 503 produces honest warning + diagnostic even when DNS records succeed
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/dns_records')) {
+        return Response.json({
+          success: true,
+          errors: [],
+          messages: [],
+          result: [{ id: 'r1', name: 'app.example.com', type: 'CNAME', content: 'target.example.net', ttl: 1, proxied: true }],
+        });
+      }
+      if (url.includes('/settings/ssl')) {
+        return Response.json({ success: false, errors: [{ code: 5003, message: 'Service unavailable' }], messages: [], result: null }, { status: 503 });
+      }
+      return Response.json({ success: true, errors: [], messages: [], result: [] });
+    }));
+    const cfSsl = new CloudflareAdapter();
+    cfSsl.connect({ apiToken: 'cf-ssl-token' });
+    vi.spyOn(cloudflareOps, 'getCloudflareAdapter').mockReturnValue({ adapter: cfSsl, scope: 'example.com' });
+    const sslDrift = await observeCloudflareWebDomainDrift({
+      environmentSpec: environmentSpecSchema.parse({
+        hosting: { provider: 'aws', region: 'us-east-1' },
+        domain: 'app.example.com',
+        dns: { provider: 'cloudflare', zone: { id: 'a'.repeat(32), name: 'example.com', accountId: 'b'.repeat(32) }, policy: { proxy: 'on' } },
+      }),
+    });
+    expect(sslDrift.checks).toHaveLength(1);
+    expect(sslDrift.checks[0]?.sslMode).toBe('unknown');
+    expect(sslDrift.warnings).toHaveLength(1);
+    expect(sslDrift.warnings[0]).toContain('SSL/TLS drift check unavailable');
+    expect(sslDrift.diagnostics?.[0]).toMatchObject({ category: 'execution', provider: 'cloudflare', httpStatus: 503, providerCode: '5003' });
+
+    // 10. Interrupted HTTP 200 body (ECONNRESET) preserves network category + causeCode
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      json: async () => { throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' }); },
+    } as unknown as Response)));
+    const bodyResetErr = await cr.readProviderLogs({
+      environment: {
+        ...crEnv,
+        platformBindings: { ...crEnv.platformBindings, services: { web: { serviceId: 'demo-web' } } },
+      },
+      serviceName: 'web',
+      limit: 10,
+    }).then(() => null, (e: unknown) => e);
+    expect(bodyResetErr).toBeInstanceOf(FailureDiagnosticError);
+    expect((bodyResetErr as FailureDiagnosticError).diagnostic).toMatchObject({
+      category: 'network',
+      provider: 'cloudrun',
+      causeCode: 'ECONNRESET',
+    });
+
+    // 11a. Cloud Run error body > 500 chars still parses providerCode from full JSON
+    const longMsg = 'x'.repeat(600);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: { message: longMsg, status: 'RESOURCE_EXHAUSTED' } }),
+      { status: 429, headers: { 'content-type': 'application/json' } }
+    )));
+    const longStatus = await cr.getDeployStatus({
+      ...crEnv,
+      platformBindings: { ...crEnv.platformBindings, services: { web: { serviceId: 'demo-web' } } },
+    }, 'demo-web');
+    expect(longStatus.diagnostic).toMatchObject({ category: 'rate_limit', httpStatus: 429, providerCode: 'RESOURCE_EXHAUSTED' });
+
+    // 11b. Cloud Run worker-pool HTTP 503 preserves diagnostic
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: { status: 'UNAVAILABLE', message: 'Backend down' } }),
+      { status: 503, headers: { 'content-type': 'application/json' } }
+    )));
+    const wpStatus = await cr.getDeployStatus(crEnv, 'demo-worker');
+    expect(wpStatus.status).toBe('unknown');
+    expect(wpStatus.diagnostic).toMatchObject({ category: 'execution', provider: 'cloudrun', httpStatus: 503, providerCode: 'UNAVAILABLE' });
+
+    // 12. Azure token endpoint HTTP 503 preserves HTTP status and Retry-After
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(
+      JSON.stringify({ error: 'temporarily_unavailable' }),
+      { status: 503, headers: { 'content-type': 'application/json', 'retry-after': '15' } }
+    )));
+    const azTokErr = await new AzureWorkloadDiagnostics(azCreds).readDeployment(azEnv, 'web').then(() => null, (e: unknown) => e);
+    expect(azTokErr).toBeInstanceOf(FailureDiagnosticError);
+    expect((azTokErr as FailureDiagnosticError).diagnostic).toMatchObject({
+      category: 'execution',
+      provider: 'azure',
+      httpStatus: 503,
+      providerCode: 'temporarily_unavailable',
+      retryAfterSeconds: 15,
+    });
   });
 });

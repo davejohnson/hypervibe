@@ -6,6 +6,7 @@ export class RejectedCloudCredential extends Error {
 
   constructor(provider: string) {
     super(`${provider} rejected the saved deployment key. Reconnect ${provider} in Connections and retry.`);
+    this.name = 'RejectedCloudCredential';
   }
 }
 

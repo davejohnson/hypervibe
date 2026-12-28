@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import {
   classifyErrorToDiagnostic,
-  failureDiagnostic,
+  classifyResponseBodyError,
   FailureDiagnosticError,
   parseRetryAfterSeconds,
   type FailureDiagnostic,
@@ -376,12 +376,18 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     let data: CloudflareResponse<T>;
     try {
       data = (await response.json()) as CloudflareResponse<T>;
-    } catch {
-      if (!response.ok) {
-        throw new CloudflareApiError(`Cloudflare API error: HTTP ${response.status}`, response.status, [], retryAfterSeconds);
-      }
+    } catch (parseError) {
+      // Never throw CloudflareApiError on unreadable/non-JSON bodies (e.g. intermediary HTML 404),
+      // because callers treat CloudflareApiError(404) as Cloudflare-confirmed resource absence.
+      const bodyDiagnostic = classifyResponseBodyError(parseError, {
+        provider: 'cloudflare',
+        operation: 'api_request',
+        httpStatus: response.status,
+        retryAfterSeconds,
+        ok: true,
+      });
       throw new FailureDiagnosticError(
-        failureDiagnostic({ category: 'invalid_response', provider: 'cloudflare', operation: 'api_request', httpStatus: response.status }),
+        bodyDiagnostic,
         `Cloudflare returned unreadable JSON (HTTP ${response.status}).`
       );
     }
@@ -466,6 +472,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
     trafficRecords: Array<{ id: string; name: string; type: string; content: string; proxied: boolean }>;
     proxied: boolean | null;
     sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown';
+    sslDiagnostic?: FailureDiagnostic;
   }> {
     const normalizedHost = normalizedEdgeHostname(hostname);
     const scope = zoneScope?.zoneId
@@ -504,14 +511,19 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       : trafficRecords.some((record) => record.proxied === true);
 
     let sslMode: 'off' | 'flexible' | 'full' | 'strict' | 'unknown' = 'unknown';
+    let sslDiagnostic: FailureDiagnostic | undefined;
     try {
       const sslSetting = await this.request<{ id?: string; value?: string }>('GET', `/zones/${scope.zoneId}/settings/ssl`);
       const value = sslSetting.result?.value?.toLowerCase();
       if (value === 'off' || value === 'flexible' || value === 'full' || value === 'strict') {
         sslMode = value;
       }
-    } catch {
-      // Zone Settings:Read is optional on older custom tokens; keep unknown without failing.
+    } catch (error) {
+      // Zone Settings:Read may be missing or transiently unreachable; keep unknown and record why.
+      sslDiagnostic = classifyErrorToDiagnostic(error, {
+        provider: 'cloudflare',
+        operation: 'observe_domain_drift',
+      });
     }
 
     return {
@@ -524,6 +536,7 @@ export class CloudflareAdapter implements IDnsProvider, IEdgeMaintenanceAdapter,
       trafficRecords,
       proxied,
       sslMode,
+      ...(sslDiagnostic ? { sslDiagnostic } : {}),
     };
   }
 

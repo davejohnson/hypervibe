@@ -1,5 +1,5 @@
 import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
-import { classifyErrorToDiagnostic, failureDiagnostic, FailureDiagnosticError } from '../../../domain/errors/failure-diagnostic.js';
+import { classifyErrorToDiagnostic, failureDiagnostic, FailureDiagnosticError, redactDiagnostic } from '../../../domain/errors/failure-diagnostic.js';
 import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ListTasksCommand, ECSClient, type Service, type Task } from '@aws-sdk/client-ecs';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
@@ -80,8 +80,9 @@ export class AwsWorkloadDiagnostics {
   private async access(region: string, operation: 'read_logs' | 'read_deployment') {
     const auth = await awsEngineAuthentication({ ...this.connection, region }, undefined, undefined, this.onCredentialRejected).catch(error => {
       if (error instanceof RejectedCloudCredential) throw error;
+      const baseSecrets = [this.connection.secretAccessKey, this.connection.accessKeyId].filter((v): v is string => Boolean(v));
       throw new FailureDiagnosticError(
-        classifyErrorToDiagnostic(error, { provider: 'aws', operation, stage: 'auth' }),
+        redactDiagnostic(classifyErrorToDiagnostic(error, { provider: 'aws', operation, stage: 'auth' }), (text) => redactEngineOutput(text, baseSecrets)),
         'AWS deploy-role authentication failed; no workload observation was made.'
       );
     });
@@ -130,7 +131,10 @@ export class AwsWorkloadDiagnostics {
       );
     } catch (error) {
       if (error instanceof RejectedCloudCredential) throw error;
-      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'aws', operation: 'read_logs' });
+      const diagnostic = redactDiagnostic(
+        classifyErrorToDiagnostic(error, { provider: 'aws', operation: 'read_logs' }),
+        (text) => redactEngineOutput(text, access.redact)
+      );
       throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
     }
   }
@@ -231,7 +235,10 @@ export class AwsWorkloadDiagnostics {
       return { presence: 'present', runtime: serviceActivity(service, status === 'failed'), status };
     } catch (error) {
       if (error instanceof RejectedCloudCredential) throw error;
-      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'aws', operation: 'read_deployment' });
+      const diagnostic = redactDiagnostic(
+        classifyErrorToDiagnostic(error, { provider: 'aws', operation: 'read_deployment' }),
+        (text) => redactEngineOutput(text, access.redact)
+      );
       throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
     }
   }

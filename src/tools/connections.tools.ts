@@ -770,13 +770,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         if (verified.kind === 'changed') return commandError('VALIDATION', verified.error);
         if (verified.kind !== 'verified') {
           const diagnostic = 'diagnostic' in verified ? verified.diagnostic : undefined;
+          const transient = isTransientFailureDiagnostic(diagnostic);
           return commandError('PROVIDER_ERROR', verified.error ?? 'Verification failed.', {
             details: {
               connection: saved.connection,
-              ...setupDetails(provider, guidanceContext),
+              ...(transient ? {} : setupDetails(provider, guidanceContext)),
               ...(diagnostic ? { diagnostic } : {}),
             },
-            hint: verificationFailureHint(provider, diagnostic, guidanceContext, true),
+            hint: verificationFailureHint(provider, scope, diagnostic, guidanceContext, true),
           });
         }
 
@@ -827,12 +828,13 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           return commandError('VALIDATION', verified.error);
         default: {
           const diagnostic = 'diagnostic' in verified ? verified.diagnostic : undefined;
+          const transient = isTransientFailureDiagnostic(diagnostic);
           return commandError('PROVIDER_ERROR', verified.error, {
             details: {
-              ...setupDetails(provider, guidanceContext),
+              ...(transient ? {} : setupDetails(provider, guidanceContext)),
               ...(diagnostic ? { diagnostic } : {}),
             },
-            hint: verificationFailureHint(provider, diagnostic, guidanceContext, false),
+            hint: verificationFailureHint(provider, scope, diagnostic, guidanceContext, false),
           });
         }
       }
@@ -841,6 +843,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
 
   function verificationFailureHint(
     provider: string,
+    scope: string | undefined,
     diagnostic: FailureDiagnostic | undefined,
     guidanceContext: ConnectionGuidanceContext,
     savedJustNow: boolean
@@ -849,8 +852,9 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       const wait = diagnostic?.category === 'rate_limit' && diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0
         ? ` after waiting about ${diagnostic.retryAfterSeconds} seconds`
         : ' once connectivity or the provider recovers';
+      const scopeArg = scope ? ` scope=${JSON.stringify(scope)}` : '';
       const prefix = savedJustNow ? 'The connection was saved, but verification hit a transient error.' : 'Verification hit a transient error.';
-      return `${prefix} The saved credential was not proven invalid — retry hv_connections provider="${provider}" action="verify"${wait} instead of replacing credentials.`;
+      return `${prefix} The saved credential was not proven invalid — retry hv_connections provider="${provider}"${scopeArg} action="verify"${wait} instead of replacing credentials.`;
     }
     const prefix = savedJustNow
       ? `The connection was saved but failed verification. Confirm the token type and permissions, then re-run hv_connections provider="${provider}" action="verify" or action="add" with corrected credentials.`

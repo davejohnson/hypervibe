@@ -3,6 +3,7 @@ import {
   auditSafeDiagnostic,
   classifyErrorToDiagnostic,
   failureDiagnosticSchema,
+  redactDiagnostic,
   type FailureDiagnostic,
 } from '../errors/failure-diagnostic.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -13,6 +14,7 @@ import { secretManagerRegistry } from '../registry/secretmanager.registry.js';
 import { githubCiDeployPermissionProblem } from './ci-deploy.service.js';
 import { normalizeConnectionScope, type Connection } from '../entities/connection.entity.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
+import { redactSensitiveString } from '../../utils/redact-sensitive-string.js';
 
 const connectionRepo = new ConnectionRepository();
 const auditRepo = new AuditRepository();
@@ -192,21 +194,47 @@ export async function verifyConnection(provider: string, scope?: string): Promis
     collectSuppliedValues(credentials);
     return credentials;
   };
+  const scrubValue = <T>(value: T): T => {
+    const exactScrubbed = redactExactValues(value, suppliedValues);
+    const scrubPatterns = (node: unknown): unknown => {
+      if (typeof node === 'string') return redactSensitiveString(node);
+      if (Array.isArray(node)) return node.map(scrubPatterns);
+      if (node && typeof node === 'object') {
+        return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, scrubPatterns(v)]));
+      }
+      return node;
+    };
+    return scrubPatterns(exactScrubbed) as T;
+  };
+  const scrubDiagnostic = (diagnostic: FailureDiagnostic): FailureDiagnostic =>
+    redactDiagnostic(diagnostic, (text) => redactSensitiveString(redactExactValues(text, suppliedValues)));
   const finish = (outcome: Extract<VerifyConnectionOutcome, { kind: 'verified' | 'failed' | 'threw' }>,
     auditDetails?: Record<string, unknown>, enriched?: Record<string, unknown>): VerifyConnectionOutcome => {
     const status = outcome.kind === 'verified' ? 'verified' : 'failed';
+    const safeOutcome: Extract<VerifyConnectionOutcome, { kind: 'verified' | 'failed' | 'threw' }> =
+      outcome.kind !== 'verified' && outcome.diagnostic
+        ? { ...outcome, diagnostic: scrubDiagnostic(outcome.diagnostic) }
+        : outcome;
+    const safeAuditDetails = auditDetails
+      ? {
+          ...auditDetails,
+          ...('diagnostic' in safeOutcome && safeOutcome.diagnostic
+            ? { diagnostic: auditSafeDiagnostic(safeOutcome.diagnostic) }
+            : {}),
+        }
+      : undefined;
     try {
       const stored = enriched && (registeredProvider?.credentialStorage?.encode(enriched) ?? enriched);
       const encrypted = stored ? secretStore.encryptObject(stored) : connection.credentialsEncrypted;
-      const saved = connectionRepo.recordVerificationIfUnchanged(connection, status, encrypted, auditDetails && {
+      const saved = connectionRepo.recordVerificationIfUnchanged(connection, status, encrypted, safeAuditDetails && {
         action: `connection.${status}`, resourceType: 'connection', resourceId: connection.id,
-        details: redactExactValues({ provider, scope: scope || null, ...auditDetails }, suppliedValues),
+        details: scrubValue({ provider, scope: scope || null, ...safeAuditDetails }),
       });
       if (!saved) return { kind: 'changed', error: 'The connection changed during verification. Verify the current connection to refresh its status.' };
     } catch {
       return { kind: 'threw', error: 'The verification result could not be saved. Retry verification against the current connection.' };
     }
-    return redactExactValues(outcome, suppliedValues);
+    return scrubValue(safeOutcome);
   };
 
   // Secret managers verify through their own registry/adapter interface.

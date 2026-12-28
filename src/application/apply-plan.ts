@@ -5184,8 +5184,16 @@ export function rateLimitObservationBlocker(
   const structuredHit = observed.diagnostics?.find((diagnostic) => diagnostic.category === 'rate_limit');
   if (structuredHit) {
     const provider = structuredHit.provider || fallbackProvider;
-    const wait = structuredHit.retryAfterSeconds !== undefined && structuredHit.retryAfterSeconds > 0
-      ? `Wait about ${structuredHit.retryAfterSeconds} seconds, then re-run hv_plan and hv_apply.`
+    const warningDelay = observed.warnings
+      ?.map((warning) => warning.match(/try again in\s+(\d+(?:\.\d+)?)\s+seconds?/i))
+      .find((match) => Boolean(match));
+    const retrySeconds = structuredHit.retryAfterSeconds !== undefined && structuredHit.retryAfterSeconds > 0
+      ? structuredHit.retryAfterSeconds
+      : warningDelay
+        ? Math.ceil(Number(warningDelay[1]))
+        : undefined;
+    const wait = retrySeconds !== undefined && retrySeconds > 0
+      ? `Wait about ${retrySeconds} seconds, then re-run hv_plan and hv_apply.`
       : 'Wait a moment, then re-run hv_plan and hv_apply.';
     return {
       provider,

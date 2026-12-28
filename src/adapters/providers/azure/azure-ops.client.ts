@@ -1,5 +1,11 @@
 import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
-import { parseRetryAfterSeconds } from '../../../domain/errors/failure-diagnostic.js';
+import {
+  classifyHttpFailure,
+  failureDiagnostic,
+  FailureDiagnosticError,
+  parseRetryAfterSeconds,
+  sanitizeProviderCode,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { scramVerifier } from '../../../utils/scram.js';
 import crypto from 'crypto';
 import { AZURE_DATABASE_ROOTS } from './azure-database-roots.js';
@@ -50,7 +56,19 @@ export async function azureClientToken(access: AzureAccess, scope: string, fetch
     if (onCredentialRejected?.()) throw new RejectedCloudCredential('Azure');
     throw new InvalidAzureClientSecret(message);
   }
-  throw new Error(message);
+  const providerCode = sanitizeProviderCode(body.error);
+  const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+  throw new FailureDiagnosticError(
+    failureDiagnostic({
+      category: classifyHttpFailure(response.status),
+      provider: 'azure',
+      operation: 'token',
+      httpStatus: response.status,
+      ...(providerCode ? { providerCode } : {}),
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    }),
+    message
+  );
 }
 
 export interface AzureTokenProvider { get(scope: string): Promise<string>; readonly fetchImpl: typeof fetch }

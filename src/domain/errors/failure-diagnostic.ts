@@ -234,6 +234,16 @@ function validHttpStatus(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
 }
 
+function readRetryAfterHeader(headers: unknown): number | undefined {
+  if (!headers || typeof headers !== 'object') return undefined;
+  if (typeof (headers as { get?: unknown }).get === 'function') {
+    return parseRetryAfterSeconds((headers as { get: (name: string) => string | null }).get('retry-after'));
+  }
+  const map = headers as Record<string, unknown>;
+  const raw = map['retry-after'] ?? map['Retry-After'];
+  return typeof raw === 'string' ? parseRetryAfterSeconds(raw) : undefined;
+}
+
 function extractRetryAfterFromError(error: Record<string, unknown>): number | undefined {
   if (typeof error.retryAfterSeconds === 'number' && Number.isInteger(error.retryAfterSeconds)) {
     return Math.min(86400, Math.max(0, error.retryAfterSeconds));
@@ -241,16 +251,11 @@ function extractRetryAfterFromError(error: Record<string, unknown>): number | un
   if (typeof error.retryAfter === 'string') {
     return parseRetryAfterSeconds(error.retryAfter);
   }
-  const response = error.response as { headers?: { get?: (name: string) => string | null } | Record<string, unknown> } | undefined;
-  const headers = response?.headers ?? (error.headers as { get?: (name: string) => string | null } | Record<string, unknown> | undefined);
-  if (headers && typeof headers === 'object') {
-    if (typeof (headers as { get?: unknown }).get === 'function') {
-      return parseRetryAfterSeconds((headers as { get: (name: string) => string | null }).get('retry-after'));
-    }
-    const raw = (headers as Record<string, unknown>)['retry-after'] ?? (headers as Record<string, unknown>)['Retry-After'];
-    if (typeof raw === 'string') return parseRetryAfterSeconds(raw);
-  }
-  return undefined;
+  const response = error.response as { headers?: unknown } | undefined;
+  const sdkResponse = error.$response as { headers?: unknown } | undefined;
+  return readRetryAfterHeader(response?.headers)
+    ?? readRetryAfterHeader(sdkResponse?.headers)
+    ?? readRetryAfterHeader(error.headers);
 }
 
 /**
@@ -298,12 +303,18 @@ export function classifyErrorToDiagnostic(
   const retryAfterSeconds = extractRetryAfterFromError(record);
 
   let category: FailureCategory = 'unknown';
-  if (httpStatus !== undefined) {
+  if (record.rateLimited === true) {
+    category = 'rate_limit';
+  } else if (
+    providerCode
+    && /Throttling|TooManyRequests|RateLimit/i.test(providerCode)
+    && (httpStatus === undefined || httpStatus === 400 || httpStatus === 429 || httpStatus === 503)
+  ) {
+    category = 'rate_limit';
+  } else if (httpStatus !== undefined) {
     category = classifyHttpFailure(httpStatus);
   } else if (record.name === 'RejectedCloudCredential' || record.name === 'RejectedGitHubToken') {
     category = 'authorization';
-  } else if (providerCode && /Throttling|TooManyRequests|RateLimit/i.test(providerCode)) {
-    category = 'rate_limit';
   } else if (providerCode && /AccessDenied|Unauthorized|Unauthenticated|ExpiredToken|InvalidClientToken/i.test(providerCode)) {
     category = 'authorization';
   } else if (providerCode && /NotFound|NoSuchEntity|ParameterNotFound/i.test(providerCode)) {
@@ -324,6 +335,73 @@ export function classifyErrorToDiagnostic(
     ...(causeCode ? { causeCode } : {}),
     ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
     ...(summary ? { summary } : {}),
+  });
+}
+
+/**
+ * Classify a failure thrown while consuming/parsing an HTTP response body,
+ * preserving transport/timeout causes instead of misreporting them as malformed JSON.
+ */
+export function classifyResponseBodyError(
+  error: unknown,
+  context: { provider: string; operation: string; httpStatus: number; retryAfterSeconds?: number; ok: boolean }
+): FailureDiagnostic {
+  const causeCode = extractNetworkCauseCode(error);
+  if (causeCode) {
+    const category: FailureCategory = causeCode === 'ABORT_ERR'
+      ? 'cancelled'
+      : TIMEOUT_CAUSE_CODES.has(causeCode)
+        ? 'timeout'
+        : 'network';
+    return failureDiagnostic({
+      category,
+      provider: normalizeProviderId(context.provider),
+      operation: normalizeOperationOrStage(context.operation, 'operation'),
+      httpStatus: context.httpStatus,
+      causeCode,
+      ...(context.retryAfterSeconds !== undefined ? { retryAfterSeconds: context.retryAfterSeconds } : {}),
+    });
+  }
+  return failureDiagnostic({
+    category: !context.ok ? classifyHttpFailure(context.httpStatus) : 'invalid_response',
+    provider: normalizeProviderId(context.provider),
+    operation: normalizeOperationOrStage(context.operation, 'operation'),
+    httpStatus: context.httpStatus,
+    ...(context.retryAfterSeconds !== undefined ? { retryAfterSeconds: context.retryAfterSeconds } : {}),
+  });
+}
+
+/**
+ * Scrub a FailureDiagnostic through a redaction function. Drops providerCode or
+ * addresses if redaction modifies them so echoed secrets never survive in structured fields.
+ */
+export function redactDiagnostic(
+  diagnostic: FailureDiagnostic,
+  redact: (text: string) => string
+): FailureDiagnostic {
+  const safeProviderCode = diagnostic.providerCode !== undefined && redact(diagnostic.providerCode) === diagnostic.providerCode
+    ? diagnostic.providerCode
+    : undefined;
+  const safeSummary = diagnostic.summary !== undefined
+    ? boundDiagnosticSummary(redact(diagnostic.summary))
+    : undefined;
+  const safeAddresses = diagnostic.addresses
+    ? diagnostic.addresses.filter((entry) => redact(entry.address) === entry.address)
+    : undefined;
+  return failureDiagnostic({
+    category: diagnostic.category,
+    provider: diagnostic.provider,
+    operation: diagnostic.operation,
+    ...(diagnostic.stage ? { stage: diagnostic.stage } : {}),
+    ...(diagnostic.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+    ...(safeProviderCode ? { providerCode: safeProviderCode } : {}),
+    ...(diagnostic.causeCode ? { causeCode: diagnostic.causeCode } : {}),
+    ...(diagnostic.exitCode !== undefined ? { exitCode: diagnostic.exitCode } : {}),
+    ...(diagnostic.interrupted ? { interrupted: diagnostic.interrupted } : {}),
+    ...(diagnostic.truncated ? { truncated: diagnostic.truncated } : {}),
+    ...(diagnostic.retryAfterSeconds !== undefined ? { retryAfterSeconds: diagnostic.retryAfterSeconds } : {}),
+    ...(safeAddresses && safeAddresses.length > 0 ? { addresses: safeAddresses } : {}),
+    ...(safeSummary ? { summary: safeSummary } : {}),
   });
 }
 

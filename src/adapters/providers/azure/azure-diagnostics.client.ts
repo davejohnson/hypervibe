@@ -2,9 +2,11 @@ import type { Environment } from '../../../domain/entities/environment.entity.js
 import {
   classifyErrorToDiagnostic,
   classifyHttpFailure,
+  classifyResponseBodyError,
   failureDiagnostic,
   FailureDiagnosticError,
   parseRetryAfterSeconds,
+  redactDiagnostic,
   sanitizeProviderCode,
 } from '../../../domain/errors/failure-diagnostic.js';
 import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
@@ -132,14 +134,14 @@ export class AzureWorkloadDiagnostics {
       let body: { error?: unknown; tables?: Array<{ name?: string; columns?: Array<{ name: string }>; rows?: unknown[][] }> };
       try {
         body = await response.json() as typeof body;
-      } catch {
+      } catch (parseError) {
         throw new FailureDiagnosticError(
-          failureDiagnostic({
-            category: !response.ok ? classifyHttpFailure(response.status) : 'invalid_response',
+          classifyResponseBodyError(parseError, {
             provider: 'azure',
             operation: 'read_logs',
             httpStatus: response.status,
-            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+            retryAfterSeconds,
+            ok: response.ok,
           }),
           `Azure log query failed or returned unreadable JSON (HTTP ${response.status}).`
         );
@@ -180,7 +182,10 @@ export class AzureWorkloadDiagnostics {
       return { logs, window: { since, until } };
     } catch (error) {
       if (error instanceof RejectedCloudCredential) throw error;
-      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'azure', operation: 'read_logs' });
+      const diagnostic = redactDiagnostic(
+        classifyErrorToDiagnostic(error, { provider: 'azure', operation: 'read_logs' }),
+        (text) => redactEngineOutput(text, this.secrets)
+      );
       throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), this.secrets));
     }
   }
@@ -255,7 +260,10 @@ export class AzureWorkloadDiagnostics {
         : properties.provisioningState === 'Succeeded' && current.provisioningState === 'Provisioned' && current.healthState === 'Healthy' && properties.latestReadyRevisionName === revisionName ? 'ready' : 'unknown' };
     } catch (error) {
       if (error instanceof RejectedCloudCredential) throw error;
-      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'azure', operation: 'read_deployment' });
+      const diagnostic = redactDiagnostic(
+        classifyErrorToDiagnostic(error, { provider: 'azure', operation: 'read_deployment' }),
+        (text) => redactEngineOutput(text, this.secrets)
+      );
       throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), this.secrets));
     }
   }

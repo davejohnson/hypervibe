@@ -93,6 +93,26 @@ export interface GitHubActionsVariable {
   updated_at?: string;
 }
 
+function gitHubRateLimitDetails(
+  status: number,
+  headers: Headers,
+  message: string
+): { rateLimited: boolean; retryAfterSeconds?: number } {
+  const retryAfterHeader = parseRetryAfterSeconds(headers.get('retry-after'));
+  const remaining = headers.get('x-ratelimit-remaining');
+  const resetHeader = headers.get('x-ratelimit-reset');
+  const rateLimited = status === 429
+    || (status === 403 && (remaining === '0' || retryAfterHeader !== undefined || /rate limit/i.test(message)));
+  if (!rateLimited) return { rateLimited: false };
+  if (retryAfterHeader !== undefined) return { rateLimited: true, retryAfterSeconds: retryAfterHeader };
+  if (remaining === '0' && resetHeader && /^\d+$/.test(resetHeader.trim())) {
+    const resetEpoch = Number(resetHeader.trim());
+    const delta = Math.max(0, Math.min(86400, resetEpoch - Math.floor(Date.now() / 1000)));
+    return { rateLimited: true, retryAfterSeconds: delta };
+  }
+  return { rateLimited: true };
+}
+
 function isGitHubNotFound(error: unknown): error is GitHubApiError {
   return error instanceof GitHubApiError && error.status === 404;
 }
@@ -170,8 +190,14 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       } catch {
         // Ignore JSON parse errors
       }
-      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
-      throw new GitHubApiError(errorMessage, response.status, documentationUrl, retryAfterSeconds);
+      const rateLimit = gitHubRateLimitDetails(response.status, response.headers, errorMessage);
+      throw new GitHubApiError(
+        errorMessage,
+        response.status,
+        documentationUrl,
+        rateLimit.retryAfterSeconds,
+        rateLimit.rateLimited ? true : undefined
+      );
     }
 
     if (responseOptions?.expectedStatus !== undefined && response.status !== responseOptions.expectedStatus) {
@@ -244,16 +270,16 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         } catch {
           // Ignore JSON parse errors.
         }
-        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+        const rateLimit = gitHubRateLimitDetails(response.status, response.headers, errorMessage);
         return {
           success: false,
           error: errorMessage,
           diagnostic: failureDiagnostic({
-            category: classifyHttpFailure(response.status),
+            category: rateLimit.rateLimited ? 'rate_limit' : classifyHttpFailure(response.status),
             provider: 'github',
             operation: 'verify',
             httpStatus: response.status,
-            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+            ...(rateLimit.retryAfterSeconds !== undefined ? { retryAfterSeconds: rateLimit.retryAfterSeconds } : {}),
           }),
         };
       }

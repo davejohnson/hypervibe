@@ -197,6 +197,12 @@ export async function observeCloudflareWebDomainDrift(params: {
       warnings.push(
         `Cloudflare SSL/TLS drift for ${observed.zoneName}: zone encryption mode is "${observed.sslMode}" instead of "Full" or "Full (strict)", which causes redirect loops or broken HTTPS when proxied. Change SSL/TLS encryption mode at ${observed.sslUrl}.`
       );
+    } else if (observed.sslMode === 'unknown' && observed.sslDiagnostic && !warnedSslZones.has(observed.zoneId)) {
+      warnedSslZones.add(observed.zoneId);
+      diagnostics.push(observed.sslDiagnostic);
+      warnings.push(
+        `Cloudflare SSL/TLS drift check unavailable for ${observed.zoneName} (${driftDiagnosticLabel(observed.sslDiagnostic)}). Zone encryption mode could not be verified; unrelated operations are not blocked.`
+      );
     }
   }
 
