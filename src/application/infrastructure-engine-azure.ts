@@ -872,7 +872,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const secretActions = secrets.actions;
 
   const engine = await engineFor();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   const domainObservations: Record<string, CloudDomainObservation> = {};
   const domainPlan = await planAzureDomain(context, params, engine, false, domainObservations);
   if (domainPlan) return domainPlan;
@@ -1044,7 +1044,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   const pending = await azureScheduledTeardownPending(context);
   if (pending) return { blocked: [pending] };
   const engine = await engineFor();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   const domainPlan = await planAzureDomain(context, params, engine, true);
   if (domainPlan) return domainPlan;
   const environmentSpec = spec.environments[environmentName]!;

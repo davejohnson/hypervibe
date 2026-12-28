@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { OpenTofuEngine } from '../engine.js';
 import { classifyCloudOrgPolicyDiagnostics } from '../gcp-org-diagnostics.js';
 import { verifyEngineVersion } from '../runner.js';
+import { ensureEngineBinary } from '../install.js';
 import { configurationDigest, engineStatePaths, ensureEngineStateDirectories, fileDigest } from '../workspace.js';
 import { OPENTOFU_VERSION } from '../versions.js';
 import { ConvergeExecutor, engineSegmentActionResult } from '../../../../domain/plan/converge.executor.js';
@@ -13,7 +14,9 @@ import { SqliteAdapter } from '../../../db/sqlite.adapter.js';
 import { ProjectRepository } from '../../../db/repositories/project.repository.js';
 import { EnvironmentRepository } from '../../../db/repositories/environment.repository.js';
 import { RunRepository } from '../../../db/repositories/run.repository.js';
-import { recordEnginePlan } from '../../../../application/engine-shared.js';
+import { openTofuEngine, recordEnginePlan } from '../../../../application/engine-shared.js';
+import { sharedDatabase } from '../../../../application/shared-database/index.js';
+import { sharedServerLabels } from '../../../../application/shared-database/server.js';
 import { commandError, redactCommandEnvelope } from '../../../../application/results.js';
 import type { EngineActionSegment, EngineSegmentResult } from '../../../../domain/ports/infrastructure-engine.port.js';
 import type { PlanAction } from '../../../../domain/plan/plan.types.js';
@@ -88,7 +91,7 @@ describe('OpenTofu structured failure diagnostics (PR 1 boundary regressions)', 
     for (const testCase of cases) {
       const engine = new OpenTofuEngine({ binary: 'fake', cipher: {} as never, dataDir: directory });
       const boundary = engine as unknown as { prepare(): Promise<unknown>; run(command: { kind: string }): Promise<unknown> };
-      vi.spyOn(boundary, 'prepare').mockResolvedValue({ ok: true, directory: fs.mkdtempSync(path.join(directory, 'plan-')), env: {}, redact: [] });
+      vi.spyOn(boundary, 'prepare').mockImplementation(async () => ({ ok: true, directory: fs.mkdtempSync(path.join(directory, 'plan-')), env: {}, redact: [] }));
       vi.spyOn(boundary, 'run').mockResolvedValue(testCase.runResult);
 
       const planned = await engine.plan({
@@ -167,12 +170,12 @@ describe('OpenTofu structured failure diagnostics (PR 1 boundary regressions)', 
     const { state, segment } = setupSavedPlan('multi-addr-1', [webAddr, workerAddr]);
     const engine = new OpenTofuEngine({ binary: 'fake', cipher: {} as never, dataDir: directory });
     const boundary = engine as unknown as { prepare(): Promise<unknown>; run(command: { kind: string }): Promise<unknown> };
-    vi.spyOn(boundary, 'prepare').mockResolvedValue({
+    vi.spyOn(boundary, 'prepare').mockImplementation(async () => ({
       ok: true,
       directory: fs.mkdtempSync(path.join(directory, 'apply-')),
       env: {},
       redact: [secretCanary],
-    });
+    }));
 
     const applyLines = [
       JSON.stringify({ type: 'apply_complete', hook: { resource: { addr: webAddr }, action: 'update' } }),
@@ -393,5 +396,301 @@ describe('OpenTofu structured failure diagnostics (PR 1 boundary regressions)', 
       SqliteAdapter.resetInstance();
       fs.rmSync(dbDir, { recursive: true, force: true });
     }
+  });
+
+  it('scrubs secret-shaped addresses, tolerates unusual network-interrupted addresses, and avoids false HTTP status matches', async () => {
+    const secretCanary = 'ghp_canarySecretToken1234567890abcdefghij';
+    const secretAddr = `aws_ssm_parameter.items["${secretCanary}"]`;
+    const emailAddr = 'aws_iam_user.users["user@example.com"]';
+    const webAddr = 'google_cloud_run_v2_service.web';
+    const { state, segment } = setupSavedPlan('review-regressions-1', [webAddr, emailAddr]);
+    const engine = new OpenTofuEngine({ binary: 'fake', cipher: {} as never, dataDir: directory });
+    const boundary = engine as unknown as { prepare(): Promise<unknown>; run(command: { kind: string }): Promise<unknown> };
+    vi.spyOn(boundary, 'prepare').mockImplementation(async () => ({
+      ok: true,
+      directory: fs.mkdtempSync(path.join(directory, 'apply-')),
+      env: {},
+      redact: [secretCanary],
+    }));
+
+    // 1. False HTTP status check on plan(): line 403 / worker-404 must NOT become httpStatus 403/404
+    vi.spyOn(boundary, 'run').mockResolvedValueOnce({
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Error: Invalid expression on main.tf.json line 403 for resource worker-404',
+    });
+    const plannedLine = await engine.plan({
+      backend: { provider: 'gcp', engine: 'opentofu', capabilities: ['hosting'], providerRequirements: {} } as never,
+      configuration: { files: {}, resources: {} },
+      auth: { env: {}, redact: [] },
+      state,
+      planId: 'plan-line-403',
+    });
+    expect(plannedLine.ok).toBe(false);
+    if (plannedLine.ok) throw new Error('expected failure');
+    expect(plannedLine.diagnostic).toMatchObject({ category: 'execution', stage: 'plan' });
+    expect(plannedLine.diagnostic?.httpStatus).toBeUndefined();
+
+    // 2. Apply with secret-shaped address, unusual email address interrupted by network timeout, and explicit 403 on web
+    const applyLines = [
+      JSON.stringify({ type: 'apply_start', hook: { resource: { addr: emailAddr }, action: 'create' } }),
+      JSON.stringify({ type: 'apply_errored', hook: { resource: { addr: webAddr }, action: 'update' } }),
+      JSON.stringify({
+        type: 'diagnostic',
+        diagnostic: { severity: 'error', address: webAddr, summary: 'googleapi: Error 403: Permission denied' },
+      }),
+      JSON.stringify({
+        type: 'diagnostic',
+        diagnostic: { severity: 'error', address: secretAddr, summary: 'Error updating secret parameter' },
+      }),
+    ].join('\n');
+
+    vi.spyOn(boundary, 'run').mockImplementation(async (command) => {
+      if (command.kind === 'show-plan') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            resource_changes: [
+              { address: webAddr, type: 'google_cloud_run_v2_service', change: { actions: ['update'], before: {}, after: {} } },
+              { address: emailAddr, type: 'aws_iam_user', change: { actions: ['create'], before: null, after: {} } },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      if (command.kind === 'show-state') {
+        return { exitCode: 0, stdout: JSON.stringify({ values: { root_module: { resources: [] } } }), stderr: '' };
+      }
+      if (command.kind === 'apply') {
+        return { exitCode: null, interrupted: 'timeout', stdout: applyLines, stderr: 'context deadline exceeded' };
+      }
+      throw new Error(`Unexpected command ${command.kind}`);
+    });
+
+    const applied = await engine.apply({
+      backend: { provider: 'gcp', providerRequirements: {} } as never,
+      auth: { env: {}, redact: [secretCanary] },
+      state,
+      planId: 'review-regressions-1',
+      segment,
+      approvedAddresses: [webAddr, emailAddr],
+    });
+
+    // Secret-shaped address must never leak into keys or addresses
+    expect(JSON.stringify(applied)).not.toContain(secretCanary);
+    expect(applied.addressDiagnostics?.[secretAddr]).toBeUndefined();
+    // Web's explicit 403 must remain authorization/403 rather than being overwritten with timeout
+    expect(applied.addressDiagnostics?.[webAddr]?.[0]).toMatchObject({
+      category: 'authorization',
+      httpStatus: 403,
+    });
+    expect(applied.addressDiagnostics?.[webAddr]?.[0]?.interrupted).toBeUndefined();
+    // Unusual emailAddr did not throw during network interruption and post-apply show-state still completed
+    expect(applied.outcomes[emailAddr]).toBe('unknown');
+    expect(applied.structuredDiagnostics?.some((d) => d.category === 'timeout')).toBe(true);
+  });
+
+  it('distinguishes malformed show-plan JSON from plan review rejections, bounds repeated errors, and avoids duplicate unsupported/missing addresses', async () => {
+    const state = { provider: 'gcp' as const, projectId: 'demo', environmentId: 'staging', partition: 'environment' as const };
+    const backend = { provider: 'gcp', engine: 'opentofu', capabilities: ['hosting'], providerRequirements: {} } as never;
+    const engine = new OpenTofuEngine({ binary: 'fake', cipher: {} as never, dataDir: directory });
+    const boundary = engine as unknown as { prepare(): Promise<unknown>; run(command: { kind: string }): Promise<unknown> };
+    vi.spyOn(boundary, 'prepare').mockImplementation(async () => ({ ok: true, directory: fs.mkdtempSync(path.join(directory, 'plan-')), env: {}, redact: [] }));
+
+    // Malformed show-plan JSON -> invalid_response even with verifyPlannedChanges
+    vi.spyOn(boundary, 'run').mockImplementation(async (command) => {
+      if (command.kind === 'plan') return { exitCode: 2, stdout: '', stderr: '' };
+      if (command.kind === 'show-plan') return { exitCode: 0, stdout: '{corrupt-json', stderr: '' };
+      throw new Error(`Unexpected ${command.kind}`);
+    });
+    const badJson = await engine.plan({
+      backend,
+      configuration: { files: {}, resources: {} },
+      auth: { env: {}, redact: [] },
+      state,
+      planId: 'bad-json-1',
+      verifyPlannedChanges: () => true,
+    });
+    expect(badJson.ok).toBe(false);
+    if (badJson.ok) throw new Error('expected failure');
+    expect(badJson.diagnostic).toMatchObject({ category: 'invalid_response', stage: 'plan inspection' });
+
+    // Valid show-plan JSON rejected by verifyPlannedChanges -> drift at plan review
+    vi.spyOn(boundary, 'run').mockImplementation(async (command) => {
+      if (command.kind === 'plan') return { exitCode: 2, stdout: '', stderr: '' };
+      if (command.kind === 'show-plan') return { exitCode: 0, stdout: JSON.stringify({ resource_changes: [] }), stderr: '' };
+      throw new Error(`Unexpected ${command.kind}`);
+    });
+    const rejected = await engine.plan({
+      backend,
+      configuration: { files: {}, resources: {} },
+      auth: { env: {}, redact: [] },
+      state,
+      planId: 'review-reject-1',
+      verifyPlannedChanges: () => false,
+    });
+    expect(rejected.ok).toBe(false);
+    if (rejected.ok) throw new Error('expected failure');
+    expect(rejected.diagnostic).toMatchObject({ category: 'drift', stage: 'plan review' });
+
+    // Unsupported approved address is not duplicated as missing on saved-plan mismatch
+    const rogueAddr = 'google_sql_database_instance.rogue';
+    const { segment: mismatchSeg } = setupSavedPlan('unsupported-once-1', [rogueAddr]);
+    vi.spyOn(boundary, 'run').mockImplementation(async (command) => {
+      if (command.kind === 'show-plan') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            resource_changes: [
+              { address: rogueAddr, type: 'google_sql_database_instance', change: { actions: ['delete', 'create', 'update'], before: {}, after: {} } },
+            ],
+          }),
+          stderr: '',
+        };
+      }
+      throw new Error(`Unexpected ${command.kind}`);
+    });
+    const mismatch = await engine.apply({
+      backend,
+      auth: { env: {}, redact: [] },
+      state,
+      planId: 'unsupported-once-1',
+      segment: mismatchSeg,
+      approvedAddresses: [rogueAddr],
+    });
+    expect(mismatch.structuredDiagnostics?.[0]?.addresses).toEqual([
+      expect.objectContaining({ address: rogueAddr, reason: 'unsupported' }),
+    ]);
+
+    // Bounding repeated errors on a single address caps list and sets truncated: true
+    const floodAddr = 'google_cloud_run_v2_service.web';
+    const { segment: floodSeg } = setupSavedPlan('flood-1', [floodAddr]);
+    const floodLines = Array.from({ length: 40 }, (_, i) => JSON.stringify({
+      type: 'diagnostic',
+      diagnostic: { severity: 'error', address: floodAddr, summary: `Error variant ${i} failed` },
+    })).join('\n');
+    vi.spyOn(boundary, 'run').mockImplementation(async (command) => {
+      if (command.kind === 'show-plan') {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            resource_changes: [{ address: floodAddr, type: 'google_cloud_run_v2_service', change: { actions: ['update'], before: {}, after: {} } }],
+          }),
+          stderr: '',
+        };
+      }
+      if (command.kind === 'show-state') return { exitCode: 0, stdout: JSON.stringify({ values: { root_module: { resources: [] } } }), stderr: '' };
+      if (command.kind === 'apply') return { exitCode: 1, stdout: floodLines, stderr: '' };
+      throw new Error(`Unexpected ${command.kind}`);
+    });
+    const flooded = await engine.apply({
+      backend,
+      auth: { env: {}, redact: [] },
+      state,
+      planId: 'flood-1',
+      segment: floodSeg,
+      approvedAddresses: [floodAddr],
+    });
+    expect(flooded.addressDiagnostics?.[floodAddr]?.length).toBeLessThanOrEqual(10);
+    expect(flooded.addressDiagnostics?.[floodAddr]?.some((d) => d.truncated === true)).toBe(true);
+  });
+
+  it('keeps shared segment diagnostics without leaking another address failure, and forwards version & shared-database diagnostics', async () => {
+    const webAddr = 'google_cloud_run_v2_service.web';
+    const workerAddr = 'google_cloud_run_v2_service.worker';
+    const webAction = makeAction('service:web', 'web', [webAddr]);
+    const workerAction = makeAction('service:worker', 'worker', [workerAddr]);
+    const baseSegment: EngineActionSegment = {
+      id: 'opentofu:seg-2',
+      engine: 'opentofu',
+      addresses: [webAddr, workerAddr],
+      providerVersions: {},
+      engineVersion: OPENTOFU_VERSION,
+      planDigest: 'abc',
+      configurationDigest: 'def',
+    };
+    const webDiag = failureDiagnosticSchema.parse({
+      category: 'authorization',
+      provider: 'opentofu',
+      operation: 'apply',
+      stage: 'apply',
+      httpStatus: 403,
+      addresses: [{ address: webAddr, reason: 'failed' }],
+    });
+    const stateDiag = failureDiagnosticSchema.parse({
+      category: 'execution',
+      provider: 'opentofu',
+      operation: 'apply',
+      stage: 'state inspection',
+      summary: 'OpenTofu state inspection failed',
+    });
+    const segResult: EngineSegmentResult = {
+      outcomes: { [webAddr]: 'failed', [workerAddr]: 'not_started' },
+      diagnostics: ['403 on web', 'state inspection failed'],
+      structuredDiagnostics: [webDiag, stateDiag],
+      addressDiagnostics: { [webAddr]: [webDiag] },
+    };
+
+    const webRes = engineSegmentActionResult(webAction, { ...baseSegment, addresses: [webAddr] }, segResult);
+    const workerRes = engineSegmentActionResult(workerAction, { ...baseSegment, addresses: [workerAddr] }, segResult);
+    // Web gets both its own 403 and the shared state inspection diagnostic
+    expect(webRes.data?.diagnostics).toEqual([webDiag, stateDiag]);
+    // Worker gets ONLY the shared state inspection diagnostic, NOT web's 403
+    expect(workerRes.data?.diagnostics).toEqual([stateDiag]);
+
+    // ensureEngineBinary & openTofuEngine forward version diagnostic when binary check fails
+    const badBinary = path.join(directory, 'bad-tofu-init');
+    fs.writeFileSync(badBinary, '#!/bin/sh\necho "not-json"\n', { mode: 0o755 });
+    const prevOverride = process.env.HYPERVIBE_TOFU_BINARY;
+    process.env.HYPERVIBE_TOFU_BINARY = badBinary;
+    try {
+      const bin = await ensureEngineBinary();
+      expect(bin.ok).toBe(false);
+      if (bin.ok) throw new Error('expected binary failure');
+      expect(bin.diagnostic).toMatchObject({ category: 'invalid_response', provider: 'opentofu', stage: 'version' });
+
+      const opened = await openTofuEngine();
+      expect('blocked' in opened).toBe(true);
+      if (!('blocked' in opened)) throw new Error('expected blocked engine');
+      expect(opened.diagnostic).toMatchObject({ category: 'invalid_response', provider: 'opentofu', stage: 'version' });
+    } finally {
+      if (prevOverride === undefined) delete process.env.HYPERVIBE_TOFU_BINARY;
+      else process.env.HYPERVIBE_TOFU_BINARY = prevOverride;
+    }
+
+    // sharedDatabase.planServerRemoval forwards engine plan diagnostic
+    const planDiag = failureDiagnosticSchema.parse({
+      category: 'authorization',
+      provider: 'opentofu',
+      operation: 'plan',
+      stage: 'plan',
+      httpStatus: 403,
+    });
+    const removal = await sharedDatabase.planServerRemoval({
+      project: { id: 'proj-1', name: 'demo' },
+      gcpProjectId: 'demo-gcp',
+      region: 'us-central1',
+      recorded: [],
+      cloud: {
+        listServers: async () => ({
+          state: 'listed',
+          servers: [{
+            instanceName: 'hv-demo-shared-1',
+            region: 'us-central1',
+            runnable: true,
+            deletionProtection: false,
+            majorVersion: 16,
+            labels: sharedServerLabels({ projectId: 'proj-1', gcpProjectId: 'demo-gcp', region: 'us-central1' }),
+          }],
+        }),
+      } as never,
+      engine: {
+        plan: async () => ({ ok: false, error: 'googleapi: Error 403', diagnostic: planDiag }),
+        apply: async () => { throw new Error('unexpected apply'); },
+      },
+    });
+    expect('blocked' in removal).toBe(true);
+    if (!('blocked' in removal)) throw new Error('expected blocked removal');
+    expect(removal.diagnostic).toEqual(planDiag);
   });
 });

@@ -3,6 +3,7 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
+import type { FailureDiagnostic } from '../../../domain/errors/failure-diagnostic.js';
 import { ensurePrivateDirectory, getDataDir } from '../../storage/paths.js';
 import { verifyEngineVersion } from './runner.js';
 import { currentEnginePlatform, OPENTOFU_ARCHIVE_SHA256, OPENTOFU_VERSION } from './versions.js';
@@ -19,13 +20,13 @@ export function engineHome(): string {
  * anything is unpacked; a mismatch fails closed. HYPERVIBE_TOFU_BINARY
  * overrides the location but must still be exactly the pinned version.
  */
-export async function ensureEngineBinary(): Promise<{ ok: true; binary: string } | { ok: false; error: string }> {
+export async function ensureEngineBinary(): Promise<{ ok: true; binary: string } | { ok: false; error: string; diagnostic?: FailureDiagnostic }> {
   const override = process.env.HYPERVIBE_TOFU_BINARY?.trim();
   const binDir = path.join(engineHome(), 'bin', OPENTOFU_VERSION);
   const binary = override || path.join(binDir, 'tofu');
   if (fs.existsSync(binary)) {
     const version = await verifyEngineVersion(binary, path.dirname(binary));
-    return version.ok ? { ok: true, binary } : { ok: false, error: version.error };
+    return version.ok ? { ok: true, binary } : { ok: false, error: version.error, ...(version.diagnostic ? { diagnostic: version.diagnostic } : {}) };
   }
   if (override) return { ok: false, error: 'HYPERVIBE_TOFU_BINARY does not point at an existing file.' };
 
@@ -49,7 +50,7 @@ export async function ensureEngineBinary(): Promise<{ ok: true; binary: string }
     await execFileAsync('unzip', ['-q', '-o', archivePath, 'tofu', '-d', staging]);
     fs.chmodSync(path.join(staging, 'tofu'), 0o755);
     const version = await verifyEngineVersion(path.join(staging, 'tofu'), staging);
-    if (!version.ok) return { ok: false, error: version.error };
+    if (!version.ok) return { ok: false, error: version.error, ...(version.diagnostic ? { diagnostic: version.diagnostic } : {}) };
     fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
     try {
       fs.renameSync(path.join(staging, 'tofu'), binary);

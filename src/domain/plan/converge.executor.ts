@@ -848,23 +848,41 @@ export type EngineSegmentHandler = (
   context: ActionExecutionContext
 ) => Promise<EngineSegmentResult>;
 
+const MAX_ACTION_DIAGNOSTICS = 20;
+
 /** Collapses per-address engine outcomes into one truthful action result. */
 export function engineSegmentActionResult(action: PlanAction, segment: EngineActionSegment, result: EngineSegmentResult): ActionResult {
   const outcomes = segment.addresses.map((address) => result.outcomes[address] ?? 'not_started');
   const diagnostics = result.diagnostics.join('\n') || undefined;
   const succeeded = outcomes.every((outcome) => outcome === 'succeeded');
-  const perAddressDiagnostics: FailureDiagnostic[] = [];
-  if (!succeeded && result.addressDiagnostics) {
-    for (const address of segment.addresses) {
-      const entries = result.addressDiagnostics[address];
-      if (entries?.length) perAddressDiagnostics.push(...entries);
+  const actionDiagnostics: FailureDiagnostic[] = [];
+  if (!succeeded) {
+    const addressSet = new Set(segment.addresses);
+    const seen = new Set<string>();
+    const addDiagnostic = (diag: FailureDiagnostic) => {
+      if (actionDiagnostics.length >= MAX_ACTION_DIAGNOSTICS) return;
+      const key = `${diag.category}|${diag.stage ?? ''}|${diag.providerCode ?? ''}|${diag.httpStatus ?? ''}|${diag.summary ?? ''}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      actionDiagnostics.push(diag);
+    };
+    if (result.addressDiagnostics) {
+      for (const address of segment.addresses) {
+        const entries = result.addressDiagnostics[address];
+        if (entries?.length) {
+          for (const entry of entries) addDiagnostic(entry);
+        }
+      }
+    }
+    // Keep genuinely shared segment-wide failures (no resource address, or matching this action's addresses)
+    // without leaking another resource's specific failure onto an unrelated action.
+    for (const segDiag of result.structuredDiagnostics ?? []) {
+      const addresses = segDiag.addresses;
+      if (!addresses || addresses.length === 0 || addresses.some((entry) => addressSet.has(entry.address))) {
+        addDiagnostic(segDiag);
+      }
     }
   }
-  const actionDiagnostics = succeeded
-    ? []
-    : perAddressDiagnostics.length > 0
-      ? perAddressDiagnostics
-      : (result.structuredDiagnostics ?? []);
   const data: Record<string, unknown> = {
     engineSegment: segment.id,
     outcomes: Object.fromEntries(segment.addresses.map((a, i) => [a, outcomes[i]])),

@@ -78,6 +78,18 @@ interface ParsedTofuDiagnosticEvent {
   detail?: string;
 }
 
+const MAX_DIAGNOSTICS_PER_ADDRESS = 10;
+const MAX_DIAGNOSTIC_ADDRESS_BUCKETS = 50;
+
+/**
+ * Only allow resource addresses that match strict syntax AND contain neither
+ * exact supplied secret values nor secret-shaped patterns (OWASP A09).
+ */
+function safeDiagnosticAddress(address: unknown, redact: string[]): string | undefined {
+  if (typeof address !== 'string' || !isValidFailureAddress(address)) return undefined;
+  return redactEngineOutput(address, redact) === address ? address : undefined;
+}
+
 function parseTofuErrorEvents(stdout: string, redact: string[]): ParsedTofuDiagnosticEvent[] {
   const events: ParsedTofuDiagnosticEvent[] = [];
   for (const line of stdout.split('\n')) {
@@ -89,9 +101,7 @@ function parseTofuErrorEvents(stdout: string, redact: string[]): ParsedTofuDiagn
       if (event.type === 'diagnostic' && event.diagnostic?.severity === 'error') {
         const summary = redactEngineOutput(event.diagnostic.summary ?? '', redact);
         const detail = event.diagnostic.detail ? redactEngineOutput(event.diagnostic.detail, redact) : undefined;
-        const address = typeof event.diagnostic.address === 'string' && isValidFailureAddress(event.diagnostic.address)
-          ? event.diagnostic.address
-          : undefined;
+        const address = safeDiagnosticAddress(event.diagnostic.address, redact);
         events.push({ ...(address ? { address } : {}), summary, ...(detail ? { detail } : {}) });
       }
     } catch { /* not a JSON diagnostic event */ }
@@ -100,8 +110,7 @@ function parseTofuErrorEvents(stdout: string, redact: string[]): ParsedTofuDiagn
 }
 
 function extractHttpStatusFromText(text: string): number | undefined {
-  const match = /\b(?:Error|HTTP|status(?:\s+code)?|StatusCode)\s*[:=]?\s*(401|403|404|408|409|429|500|502|503|504)\b/i.exec(text)
-    ?? /\b(401|403|404|429|500|502|503|504)\b/.exec(text);
+  const match = /\b(?:googleapi:\s*Error|HTTP(?:\/\d(?:\.\d)?)?|status(?:\s+code)?|StatusCode|Error\s+Code)\s*[:=]?\s*(401|403|404|408|409|429|500|502|503|504)\b/i.exec(text);
   return match ? Number(match[1]) : undefined;
 }
 
@@ -261,20 +270,40 @@ export class OpenTofuEngine {
       fs.rmSync(directory, { recursive: true, force: true });
       return failure('init', init, redact);
     }
-    if (projectState?.lineage && await projectStateLineage(this.options.binary, { directory, env }).catch(() => null) !== projectState.lineage) {
-      fs.rmSync(directory, { recursive: true, force: true });
-      return {
-        ok: false,
-        stage: 'project state',
-        error: 'The cloud state is missing or its lineage differs from the committed project binding. Check the versioned project store before planning changes.',
-        diagnostic: failureDiagnostic({
-          category: 'drift',
-          provider: 'opentofu',
-          operation: 'project state',
+    if (projectState?.lineage) {
+      let observedLineage: string | null;
+      try {
+        observedLineage = await projectStateLineage(this.options.binary, { directory, env });
+      } catch {
+        fs.rmSync(directory, { recursive: true, force: true });
+        return {
+          ok: false,
           stage: 'project state',
-          summary: 'Cloud state is missing or its lineage differs from the committed project binding.',
-        }),
-      };
+          error: 'The cloud state is missing or its lineage differs from the committed project binding. Check the versioned project store before planning changes.',
+          diagnostic: failureDiagnostic({
+            category: 'execution',
+            provider: 'opentofu',
+            operation: 'project state',
+            stage: 'project state',
+            summary: 'Cloud state lineage could not be read from the project store.',
+          }),
+        };
+      }
+      if (observedLineage !== projectState.lineage) {
+        fs.rmSync(directory, { recursive: true, force: true });
+        return {
+          ok: false,
+          stage: 'project state',
+          error: 'The cloud state is missing or its lineage differs from the committed project binding. Check the versioned project store before planning changes.',
+          diagnostic: failureDiagnostic({
+            category: 'drift',
+            provider: 'opentofu',
+            operation: 'project state',
+            stage: 'project state',
+            summary: 'Cloud state is missing or its lineage differs from the committed project binding.',
+          }),
+        };
+      }
     }
     return { ok: true, directory, env, redact };
   }
@@ -545,14 +574,46 @@ export class OpenTofuEngine {
           }),
         };
       }
+      let planDocument: { format_version?: unknown };
+      let parsed: ReturnType<typeof parseEnginePlan>;
+      try {
+        // Output from the runner has the supplied secrets redacted. Neither values nor
+        // errors from a private review may cross the engine result boundary.
+        const decoded = JSON.parse(shown.stdout) as { format_version?: unknown };
+        if (
+          !decoded
+          || typeof decoded !== 'object'
+          || (decoded.format_version !== undefined
+            && (typeof decoded.format_version !== 'string' || !decoded.format_version.startsWith('1.')))
+        ) {
+          throw new Error('invalid plan shape');
+        }
+        planDocument = decoded;
+        parsed = parseEnginePlan(shown.stdout);
+      } catch {
+        return {
+          ok: false,
+          stage: 'plan inspection',
+          error: 'OpenTofu did not return a valid machine-readable plan for review.',
+          diagnostic: failureDiagnostic({
+            category: 'invalid_response',
+            provider: 'opentofu',
+            operation: 'plan',
+            stage: 'plan inspection',
+            summary: 'OpenTofu plan inspection output was not valid JSON.',
+          }),
+        };
+      }
       if (params.verifyPlannedChanges) {
+        let verified = false;
         try {
-          // Output from the runner has the supplied secrets redacted. Neither values nor
-          // errors from a private review may cross the engine result boundary.
-          const document = JSON.parse(shown.stdout) as { format_version?: unknown };
-          if (typeof document?.format_version !== 'string' || !document.format_version.startsWith('1.')
-              || params.verifyPlannedChanges(document) !== true) throw new Error();
+          if (typeof planDocument.format_version === 'string' && planDocument.format_version.startsWith('1.')) {
+            verified = params.verifyPlannedChanges(planDocument) === true;
+          }
         } catch {
+          verified = false;
+        }
+        if (!verified) {
           return {
             ok: false,
             stage: 'plan review',
@@ -567,7 +628,6 @@ export class OpenTofuEngine {
           };
         }
       }
-      const parsed = parseEnginePlan(shown.stdout);
 
       const paths = engineStatePaths(params.state, this.options.dataDir);
       const recovered = params.retirementScope && this.options.appliedDeclarations && !params.destroy
@@ -701,7 +761,8 @@ export class OpenTofuEngine {
     if (unapprovedDeclared.length > 0) {
       const msg = 'Not every change in the saved engine plan was approved; partial engine applies are not supported. Re-run hv_plan.';
       const addressEntries: FailureAddressEntry[] = unapprovedDeclared
-        .filter(isValidFailureAddress)
+        .map((address) => safeDiagnosticAddress(address, params.auth.redact))
+        .filter((address): address is string => Boolean(address))
         .slice(0, 50)
         .map((address) => ({ address, reason: 'unapproved' }));
       return notStarted(msg, driftDiagnostic('plan verification', msg, addressEntries));
@@ -717,14 +778,28 @@ export class OpenTofuEngine {
         const inspected = failure('plan inspection', shown, prepared.redact);
         return notStarted(inspected.error, inspected.diagnostic);
       }
-      const parsed = parseEnginePlan(shown.stdout);
+      let parsed: ReturnType<typeof parseEnginePlan>;
+      try {
+        parsed = parseEnginePlan(shown.stdout);
+      } catch {
+        const msg = 'OpenTofu did not return a valid machine-readable plan for review.';
+        return notStarted(msg, failureDiagnostic({
+          category: 'invalid_response',
+          provider: 'opentofu',
+          operation: 'apply',
+          stage: 'plan inspection',
+          summary: msg,
+        }));
+      }
       const mutatingChanges = parsed.changes.filter((change) => change.action !== 'noop');
       const mutations = mutatingChanges.map((change) => change.address);
       const mutationSet = new Set(mutations);
+      const unsupportedSet = new Set(parsed.unsupported);
       if (parsed.unsupported.length || mutations.length !== approved.size || mutations.some((address) => !approved.has(address))) {
         const diffAddresses: FailureAddressEntry[] = [];
         const addDiff = (entry: FailureAddressEntry) => {
-          if (diffAddresses.length < 50 && isValidFailureAddress(entry.address)) diffAddresses.push(entry);
+          const safeAddr = safeDiagnosticAddress(entry.address, prepared.redact);
+          if (diffAddresses.length < 50 && safeAddr) diffAddresses.push({ ...entry, address: safeAddr });
         };
         for (const unsupported of parsed.unsupported) {
           addDiff({ address: unsupported, reason: 'unsupported' });
@@ -735,7 +810,7 @@ export class OpenTofuEngine {
           }
         }
         for (const address of approved) {
-          if (!mutationSet.has(address)) {
+          if (!mutationSet.has(address) && !unsupportedSet.has(address)) {
             addDiff({ address, reason: 'missing' });
           }
         }
@@ -760,7 +835,8 @@ export class OpenTofuEngine {
         try { settleAttempt = startCreateAttempt(paths.root, guarded, params.planId); }
         catch {
           const msg = 'An earlier create may have allocated this resource. Verify its cloud identity and recover the saved setup before another create.';
-          return notStarted(msg, driftDiagnostic('create guard', msg, isValidFailureAddress(guarded) ? [{ address: guarded, reason: 'failed' }] : undefined));
+          const safeGuarded = safeDiagnosticAddress(guarded, prepared.redact);
+          return notStarted(msg, driftDiagnostic('create guard', msg, safeGuarded ? [{ address: safeGuarded, reason: 'failed' }] : undefined));
         }
       }
       const applied = await this.run({ kind: 'apply', planFile: 'saved.tfplan' }, prepared.directory, prepared.env, prepared.redact);
@@ -769,9 +845,32 @@ export class OpenTofuEngine {
       const diagnostics: string[] = [];
       const structuredDiagnostics: FailureDiagnostic[] = [];
       const addressDiagnostics: Record<string, FailureDiagnostic[]> = {};
-      const recordAddressDiagnostic = (address: string, diagnostic: FailureDiagnostic) => {
-        if (!isValidFailureAddress(address)) return;
-        addressDiagnostics[address] = [...(addressDiagnostics[address] ?? []), diagnostic];
+      const addressDiagnosticKeys = new Map<string, Set<string>>();
+      const recordAddressDiagnostic = (rawAddress: string, diagnostic: FailureDiagnostic) => {
+        const address = safeDiagnosticAddress(rawAddress, prepared.redact);
+        if (!address) return;
+        let list = addressDiagnostics[address];
+        if (!list) {
+          if (Object.keys(addressDiagnostics).length >= MAX_DIAGNOSTIC_ADDRESS_BUCKETS) return;
+          list = [];
+          addressDiagnostics[address] = list;
+        }
+        const dedupeKey = `${diagnostic.category}|${diagnostic.httpStatus ?? ''}|${diagnostic.providerCode ?? ''}|${diagnostic.summary ?? ''}`;
+        let seen = addressDiagnosticKeys.get(address);
+        if (!seen) {
+          seen = new Set<string>();
+          addressDiagnosticKeys.set(address, seen);
+        }
+        if (seen.has(dedupeKey)) return;
+        if (list.length >= MAX_DIAGNOSTICS_PER_ADDRESS) {
+          const last = list[list.length - 1]!;
+          if (!last.truncated) {
+            list[list.length - 1] = failureDiagnostic({ ...last, truncated: true });
+          }
+          return;
+        }
+        seen.add(dedupeKey);
+        list.push(diagnostic);
       };
       const succeeded = applied.exitCode === 0 && !applied.interrupted;
       const unsaved = path.join(prepared.directory, 'errored.tfstate');
@@ -799,10 +898,12 @@ export class OpenTofuEngine {
           if (!event.address) continue;
           namedAddresses.add(event.address);
           const combined = `${event.summary}${event.detail ? ` (${event.detail})` : ''}`;
-          const isNetInterrupted = interruptedNetworkAddresses.has(event.address);
-          const classified = isNetInterrupted
+          // Classify each explicit provider error on its own evidence rather than
+          // overwriting it with a process-wide timeout or another event's network error.
+          const eventIsNetwork = NETWORK_ERROR.test(event.summary);
+          const classified = eventIsNetwork
             ? { category: 'network' as const }
-            : classifyTofuErrorText(combined, { interrupted: applyInterrupted }, 'apply');
+            : classifyTofuErrorText(combined, { interrupted: undefined }, 'apply');
           recordAddressDiagnostic(event.address, failureDiagnostic({
             category: classified.category,
             provider: 'opentofu',
@@ -811,22 +912,22 @@ export class OpenTofuEngine {
             ...(classified.httpStatus !== undefined ? { httpStatus: classified.httpStatus } : {}),
             ...(classified.providerCode ? { providerCode: classified.providerCode } : {}),
             ...(typeof applied.exitCode === 'number' ? { exitCode: applied.exitCode } : {}),
-            ...(applyInterrupted ? { interrupted: applyInterrupted } : {}),
             ...(applied.truncated ? { truncated: true as const } : {}),
-            addresses: [{ address: event.address, reason: isNetInterrupted ? 'network_interrupted' : 'failed' }],
+            addresses: [{ address: event.address, reason: eventIsNetwork ? 'network_interrupted' : 'failed' }],
             ...(boundDiagnosticSummary(event.summary) ? { summary: boundDiagnosticSummary(event.summary) } : {}),
           }));
         }
-        for (const address of interruptedNetworkAddresses) {
-          if (namedAddresses.has(address)) continue;
-          recordAddressDiagnostic(address, failureDiagnostic({
+        for (const rawAddress of interruptedNetworkAddresses) {
+          const safeAddress = safeDiagnosticAddress(rawAddress, prepared.redact);
+          if (!safeAddress || namedAddresses.has(safeAddress)) continue;
+          recordAddressDiagnostic(safeAddress, failureDiagnostic({
             category: 'network',
             provider: 'opentofu',
             operation: 'apply',
             stage: 'apply',
             ...(typeof applied.exitCode === 'number' ? { exitCode: applied.exitCode } : {}),
             ...(applyInterrupted ? { interrupted: applyInterrupted } : {}),
-            addresses: [{ address, reason: 'network_interrupted' }],
+            addresses: [{ address: safeAddress, reason: 'network_interrupted' }],
             summary: 'The network connection dropped during the apply.',
           }));
         }

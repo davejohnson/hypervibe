@@ -673,7 +673,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     awsAppDatabaseEnvironments(ctx, project, spec).every(name => name === environmentName));
   const clusterAction = context.shared.placement === 'dedicated' ? 'database:cluster' : 'shared:database';
   const engine = await openTofuEngine();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   const planId = crypto.randomUUID();
   const planned = await engine.plan({ backend: awsEngineBackend, configuration: built.configuration, auth: context.auth, state: context.state, planId, destroy: true });
   if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
@@ -849,7 +849,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   const engine = await openTofuEngine();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   // The database server is planned independently of the workloads and image build.
   const sharedPlanId = crypto.randomUUID();
   let sharedActions: PlanAction[] = [];

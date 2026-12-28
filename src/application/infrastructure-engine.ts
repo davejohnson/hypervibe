@@ -1045,13 +1045,19 @@ export function boundEngine(auth: EngineContext['auth']): SharedDatabaseEngine {
   return {
     async plan(configuration, state, planId, review, destroy) {
       const engine = await openTofuEngine();
-      if ('blocked' in engine) return { ok: false, error: engine.blocked };
+      if ('blocked' in engine) return { ok: false, error: engine.blocked, ...(engine.diagnostic ? { diagnostic: engine.diagnostic } : {}) };
       const planned = await engine.plan({ backend: gcpEngineBackend, configuration, auth, state, planId, verifyPlannedChanges: review, ...(destroy ? { destroy } : {}) });
-      return planned.ok ? planned : { ok: false, error: redactEngineOutput(planned.error, auth.redact) };
+      return planned.ok ? planned : { ok: false, error: redactEngineOutput(planned.error, auth.redact), ...(planned.diagnostic ? { diagnostic: planned.diagnostic } : {}) };
     },
     async apply(state, planId, segment, review) {
       const engine = await openTofuEngine();
-      if ('blocked' in engine) return { outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'not_started' as const])), diagnostics: [engine.blocked] };
+      if ('blocked' in engine) {
+        return {
+          outcomes: Object.fromEntries(segment.addresses.map((address) => [address, 'not_started' as const])),
+          diagnostics: [engine.blocked],
+          ...(engine.diagnostic ? { structuredDiagnostics: [engine.diagnostic] } : {}),
+        };
+      }
       const outcome = await engine.apply({ backend: gcpEngineBackend, auth, state, planId, segment, approvedAddresses: segment.addresses, verifySavedPlan: review });
       return { ...outcome, diagnostics: outcome.diagnostics.map((line) => redactEngineOutput(line, auth.redact)) };
     },
@@ -1462,7 +1468,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     others: ctx.repos.environments.findByProjectId(project.id).filter((other) => other.id !== context.environment.id)
       .map((other) => ({ environment: other.name, binding: (other.platformBindings as { engine?: EngineBinding }).engine })),
   });
-  if (placed && 'blocked' in placed) return { blocked: [placed.blocked] };
+  if (placed && 'blocked' in placed) return { blocked: [placed.blocked], ...(placed.diagnostic ? { diagnostics: [placed.diagnostic] } : {}) };
   const boundDatabase = placed ? undefined : gcpDatabaseLocation(context.gcpProjectId, engineBinding);
   // An instance not recorded yet is one this environment is about to own, so it gets the defaults.
   const database = boundDatabase ?? gcpDatabaseLocation(context.gcpProjectId, { database: {
@@ -1749,7 +1755,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   }
 
   const engine = await openTofuEngine();
-  if ('blocked' in engine) return { blocked: [engine.blocked] };
+  if ('blocked' in engine) return { blocked: [engine.blocked], ...(engine.diagnostic ? { diagnostics: [engine.diagnostic] } : {}) };
   const boundServiceEntries = (context.environment.platformBindings as { services?: Record<string, { serviceId?: string; workerPoolName?: string }> }).services ?? {};
   const boundServices = Object.keys(boundServiceEntries);
   const retainedQueueWorkers = boundServices.filter((name) => Boolean(boundServiceEntries[name]?.serviceId)

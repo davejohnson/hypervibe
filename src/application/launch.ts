@@ -382,7 +382,19 @@ async function runLaunch(ctx: CommandContext, params: {
         message: 'The infrastructure apply lost its connection. Continue with this same planId and its approved confirmActions so the saved operation can be checked.', receipts: [] };
     }
     if (applied.kind === 'blocked') return { status: 'blocked', message: applied.reason };
-    if (applied.result.error) return { status: 'blocked', message: applied.result.error };
+    if (applied.result.error) {
+      const diagnostics = applied.result.receipts.flatMap((receipt) => {
+        const list = (receipt.data as { diagnostics?: unknown } | undefined)?.diagnostics;
+        return Array.isArray(list) ? list : [];
+      });
+      return {
+        status: 'blocked',
+        message: applied.result.error,
+        ...(applied.result.receipts.length || diagnostics.length
+          ? { details: { receipts: applied.result.receipts, ...(diagnostics.length ? { diagnostics } : {}) } }
+          : {}),
+      };
+    }
     const receipts = applied.result.receipts;
     const failed = receipts.find((receipt) => receipt.status === 'failed' || receipt.status === 'blocked');
     if (failed) return { status: 'blocked', message: failed.error ?? failed.message ?? `${failed.actionId} did not complete.`, details: receipts };
