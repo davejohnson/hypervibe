@@ -1,5 +1,5 @@
 import type { ReviewArtifact } from '../adapters/storage/local-review-catalog.js';
-import type { PlanReport } from '../domain/plan/plan-report.js';
+import { clientPermission, type PlanReport } from '../domain/plan/plan-report.js';
 import { hydratePlanReport, resolveActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { lightToneFor, onlyPullRequestFiles, proposedActions, renderPlanActions, renderPlanFacts, renderPlanNotices, renderPlanOverview, renderPlanTarget, repositoryPullRequestReview } from './plan-report-html.js';
 import { describePlanAction } from './plan-action-copy.js';
@@ -218,7 +218,12 @@ export function renderReviewDetail(item: ReviewArtifact, home: string, path: str
     ? describePlanAction(sole, lightToneFor(report), report) : undefined;
   const rename = report?.setupPurpose === 'google-project-rename' && single && sole?.type === 'update';
   const repositoryOnly = item.kind === 'plan' && sole?.kind === 'repo' && sole.provider === 'github' && soleFiles?.length;
-  const title = repositoryOnly ? 'Review changes to ' + sole.name : single?.title ?? item.title;
+  const pair = pending.map(clientPermission);
+  const clients = pair.length === 2 && pair[0] && pair[1] && pair[0].key === pair[1].key && pair[0].kind !== pair[1].kind
+    && pending[0].type === pending[1].type && (pending[0].type === 'create' || pending[0].type === 'destroy');
+  const title = repositoryOnly ? 'Review changes to ' + sole.name : clients
+    ? (pending[0].type === 'create' ? 'Allow' : 'Remove') + ' desktop sign-in and worker health checks'
+    : single?.title ?? item.title;
   const time = timeTag(item.createdAt);
   const saved = time ? `<dl class="review-meta"><div><dt>Saved</dt><dd>${time}</dd></div></dl>` : '';
   const details = item.details.length ? `<section class="evidence"><h2>${item.kind === 'access' ? 'Requested access' : item.kind === 'result' ? 'Recorded outcome' : 'Plan summary'}</h2>

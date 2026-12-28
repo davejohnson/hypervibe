@@ -19,6 +19,10 @@ function desired(web: Record<string, unknown>) {
 }
 
 it('limits Google browser access to an explicitly private Cloud Run web service', () => {
+  const client = { clientId: '123-desktop.apps.googleusercontent.com', worker: 'sibling' };
+  for (const worker of ['sibling', 'web', 'missing', 'constructor']) {
+    expect(spec({ public: false, gcpIap: true, healthCheckPath: '/api/health', gcpIapClients: { ...client, worker } }).success).toBe(false);
+  }
   for (const service of [{}, { public: true }, { public: false, workloadKind: 'worker' }]) {
     expect(spec({ ...service, gcpIap: true }).success).toBe(false);
   }

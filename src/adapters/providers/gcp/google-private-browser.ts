@@ -16,7 +16,7 @@ const googleBrowserTarget = z.object({
   provider: z.literal('cloudrun'), projectId: z.string().regex(/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/),
   environmentId: z.string().regex(/^[a-z]+-[a-z0-9]+[0-9]$/), services: z.record(z.string(), z.unknown()),
 });
-type Target = { projectId: string; region: string; service: string; binding: z.infer<typeof binding> };
+export type Target = { projectId: string; region: string; service: string; binding: z.infer<typeof binding> };
 
 export function browserTarget(value: unknown, projectId: string, region: string, service: string): Target {
   const target = googleBrowserTarget.parse(value);
@@ -65,7 +65,11 @@ async function readPolicy(token: string, url: string, iap: boolean) {
   return policy.parse(await response.json()).bindings ?? [];
 }
 
-export async function observeBrowserAccess(token: string, target: Target, number: string, email: string, mode: 'prepare' | 'grant' | 'revoke') {
+export function iapServiceName(target: Target, number: string) {
+  return 'projects/' + number + '/iap_web/cloud_run-' + target.region + '/services/' + target.binding.serviceId;
+}
+
+export async function observeBrowserPolicy(token: string, target: Target, number: string, mode: 'prepare' | 'grant' | 'revoke') {
   const { projectId, region, service, binding } = target;
   const name = 'projects/' + projectId + '/locations/' + region + '/services/' + binding.serviceId;
   const observed = await cloudRunGet(token, projectId, region, binding.serviceId);
@@ -79,14 +83,19 @@ export async function observeBrowserAccess(token: string, target: Target, number
     if (observed.value.invokerIamDisabled || grants.some(g => g.members.some(publicMember))) {
       throw new Error('Make the web service private before enabling Google browser access.');
     }
-    if (mode === 'prepare') return;
+    if (mode === 'prepare') return [];
     if (observed.value.iapEnabled !== true || !grants.some(g => !g.condition && g.role === 'roles/run.invoker'
       && g.members.includes('serviceAccount:service-' + number + '@gcp-sa-iap.iam.gserviceaccount.com'))) {
       throw new Error('Apply the private web service plan and verify Google sign-in is enabled before granting access.');
     }
   }
-  const url = 'https://iap.googleapis.com/v1/projects/' + number + '/iap_web/cloud_run-' + region + '/services/' + binding.serviceId;
+  const url = 'https://iap.googleapis.com/v1/' + iapServiceName(target, number);
   const grants = await readPolicy(token, url, true);
   if (mode === 'grant' && grants.some(g => g.members.some(publicMember))) throw new Error('Google reports broad browser access. Review that policy first.');
+  return grants;
+}
+
+export async function observeBrowserAccess(token: string, target: Target, number: string, email: string, mode: 'prepare' | 'grant' | 'revoke') {
+  const grants = await observeBrowserPolicy(token, target, number, mode);
   return grants.some(g => g.role === role && !g.condition && g.members.includes('user:' + email));
 }

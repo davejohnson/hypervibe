@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { browserPermissionKey, makePlanReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
+import { browserPermissionKey, clientPermission, makePlanReport, type PlanReport, type SetupAccess } from '../../domain/plan/plan-report.js';
+import { z } from 'zod';
 import { extractPlanReviewFacts, hydratePlanReport } from '../../domain/plan/plan-review-facts.js';
 import { iapAccessKey } from '../providers/gcp/google-private-browser.js';
 import { redactExactValues } from '../../utils/redact-exact-values.js';
@@ -30,6 +31,19 @@ function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+const signInSettings = z.object({
+  name: z.string().regex(/^projects\/\d+\/iap_web\/cloud_run-[a-z]+-[a-z0-9]+[0-9]\/services\/[a-z][a-z0-9-]{0,61}[a-z0-9]$/),
+  access_settings: z.tuple([z.object({ oauth_settings: z.tuple([z.object({
+    programmatic_clients: z.tuple([z.string().regex(/^\d+-[a-z0-9-]+\.apps\.googleusercontent\.com$/)]),
+  }).strict()]) }).strict()]),
+}).strict();
+const healthGrant = z.object({
+  project: z.string(), location: z.string(), cloud_run_service_name: z.string(),
+  role: z.literal('roles/iap.httpsResourceAccessor'), member: z.string().startsWith('serviceAccount:'),
+  condition: z.tuple([z.object({ title: z.literal('HypervibeHealthCheck'),
+    expression: z.string().regex(/^request\.path == "\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*"$/) }).strict()]),
+}).strict();
+
 /** Join the reviewed addresses to their actual grants. A resource label alone is not evidence of access. */
 export function setupAccess(report: PlanReport, configuration: unknown): Map<string, SetupAccess> {
   const details = new Map<string, SetupAccess>();
@@ -53,6 +67,20 @@ export function setupAccess(report: PlanReport, configuration: unknown): Map<str
       || action.addresses.length !== 1 || !address) continue;
     const mapping = record(mappings[address]);
     if (mapping.actionId !== action.id || mapping.name !== action.name || mapping.kind !== action.kind) continue;
+    const client = clientPermission(action);
+    if (client) {
+      const setting = signInSettings.safeParse(record(resources.google_iap_settings)[client.key]);
+      const permission = healthGrant.safeParse(record(resources.google_iap_web_cloud_run_service_iam_member)[client.key]);
+      if (!setting.success || !permission.success) continue;
+      const { project: owner, location: region, cloud_run_service_name: target, member, condition, role } = permission.data;
+      const account = member.slice('serviceAccount:'.length);
+      const id = setting.data.access_settings[0].oauth_settings[0].programmatic_clients[0];
+      if (owner !== project || !localAccount(account) ||
+          setting.data.name !== 'projects/' + id.split('-')[0] + '/iap_web/cloud_run-' + region + '/services/' + target) continue;
+      details.set(action.id, client.kind === 'desktop' ? { kind: 'desktop', account: id, target, region }
+        : { kind: 'probe', account, target, region, role, path: condition[0].expression.split('"')[1] });
+      continue;
+    }
     const browser = browserPermissionKey(action);
     if (browser) {
       const google = record(record(files['provider.tf.json']).provider).google;

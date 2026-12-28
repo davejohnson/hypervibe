@@ -100,6 +100,10 @@ export const serviceSpecSchema = z.object({
   }).default('web'),
   gcpRuntimeIdentity: z.literal('dedicated').optional(),
   gcpIap: z.literal(true).optional(),
+  gcpIapClients: z.object({
+    clientId: z.string().max(255).regex(/^[0-9]+-[a-z0-9-]+\.apps\.googleusercontent\.com$/),
+    worker: z.string().min(1),
+  }).strict().optional(),
   /** Only these stored app secrets reach this account. Resource connections and federation have their own targets. */
   gcpRuntimeAppSecrets: z.array(applicationEnvVarNameSchema).refine(keys => new Set(keys).size === keys.length,
     'Each app secret may be selected only once.').optional(),
@@ -2346,6 +2350,15 @@ export const environmentSpecSchema = z.preprocess((environment) => withDefaultDa
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: [...(problem.path ?? [])], message: problem.message });
   }
   for (const [serviceName, service] of Object.entries(environment.services)) {
+    if (service.gcpIapClients) {
+      const worker = service.gcpIapClients.worker;
+      const pool = Object.hasOwn(environment.services, worker) && environment.services[worker];
+      if (!service.gcpIap || !service.healthCheckPath || !/^\/[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(service.healthCheckPath)
+          || !pool || pool.workloadKind !== 'worker' || pool.onDemand || pool.gcpRuntimeIdentity) {
+        ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'gcpIapClients'],
+          message: 'Select a private Google sign-in service with a simple health path and a worker pool using this project’s runtime account.' });
+      }
+    }
     if (service.gcpIap && (environment.hosting.provider !== 'cloudrun' || !environment.hosting.gcpProjectId
         || service.workloadKind !== 'web' || service.public !== false || service.onDemand || environment.googleHttpsLoadBalancer)) {
       ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['services', serviceName, 'gcpIap'],

@@ -112,7 +112,9 @@ function projectAccess() {
   return { check, calls, browser, select, signIn, project, user, respond, ctx, shop, answer, login, spec };
 }
 
-function privateBrowser() {
+const oauthClient = '123-test.apps.googleusercontent.com';
+const runtime = 'hypervibe-runtime@shop-test.iam.gserviceaccount.com';
+function privateBrowser(clientId?: string) {
   const { ctx, shop, signIn, user, project, select } = projectAccess();
   signIn();
   const projectId = project.projectId;
@@ -120,13 +122,18 @@ function privateBrowser() {
   const serviceId = 'web-test';
   const service = { serviceId, resourceUid: 'initial', environmentLabel: 'test' };
   const { spec } = new SpecStore().replace(shop, { version: 1, project: shop.name, environments: {
-    test: { hosting: { provider: 'cloudrun', region, gcpProjectId: projectId }, services: { web: { public: false, gcpIap: true } } },
+    test: { hosting: { provider: 'cloudrun', region, gcpProjectId: projectId }, services: {
+      web: { public: false, gcpIap: true, ...(clientId && { healthCheckPath: '/api/health', gcpIapClients: { clientId, worker: 'worker' } }) },
+      ...(clientId && { worker: { workloadKind: 'worker', workerPaused: true, startCommand: 'python worker.py' } }),
+    } },
   } });
   const env = ctx.repos.environments.create({ projectId: shop.id, name: 'test', platformBindings: {
-    projectId, provider: 'cloudrun', environmentId: region, services: { web: service },
+    projectId, provider: 'cloudrun', environmentId: region, services: { web: service,
+      ...(clientId && { worker: { workerPoolName: 'worker-test', resourceUid: 'pool', environmentLabel: 'test' } }) },
   } });
   ctx.repos.projects.updatePolicies(shop.id, old => ({ ...old.policies, gcpProjectPreparations: {
-    [projectId]: { gcpProjectId: projectId, version: 'v2', preparedAt: '2026-01-01', deployServiceAccountEmail: 'deploy@example.org' },
+    [projectId]: { gcpProjectId: projectId, version: 'v2', preparedAt: '2026-01-01', deployServiceAccountEmail: 'deploy@example.org',
+      runtimeServiceAccountEmail: runtime },
   } }));
   const saved = new Map<string, setup.GcpProjectSetupContribution['configuration']>();
   saved.set('bootstrap', { files: {}, resources: { 'google_project.hypervibe': { actionId: 'project', kind: 'project', name: projectId } } });
@@ -145,18 +152,27 @@ function privateBrowser() {
     terminalCondition: { state: 'CONDITION_SUCCEEDED' }, iapEnabled: true, invokerIamDisabled: false };
   const invoker = { role: 'roles/run.invoker', members: ['serviceAccount:service-123@gcp-sa-iap.iam.gserviceaccount.com'] };
   const members: string[] = [];
+  const pool = { ...web, uid: 'pool', name: name.replace('services/web-test', 'workerPools/worker-test'),
+    labels: { ...web.labels, 'hv-service': 'worker' }, generation: '1', observedGeneration: '1', template: { serviceAccount: runtime } };
+  const settings: Record<string, unknown> = {};
+  const grants: unknown[] = [];
   const onApply = (effect: () => void) => { commit = effect; };
   const request = vi.fn(async (url: string, init: RequestInit) => {
     expect(new Headers(init.headers).get('Authorization')).toBe('Bearer token-42-first');
     if (url === 'https://www.googleapis.com/oauth2/v2/userinfo') return Response.json(user);
     if (url === 'https://cloudresourcemanager.googleapis.com/v3/projects/shop-test') return Response.json(project);
     if (url === 'https://run.googleapis.com/v2/' + name) return Response.json(web);
+    if (url === 'https://run.googleapis.com/v2/' + pool.name) return Response.json(pool);
+    if (url === 'https://iap.googleapis.com/v1/projects/123/iap_web/cloud_run-us-west1/services/web-test:iapSettings') {
+      expect(init.redirect).toBe('error');
+      return Response.json(settings);
+    }
     if (url === 'https://run.googleapis.com/v2/' + name + ':getIamPolicy?options.requestedPolicyVersion=3') {
       return Response.json({ etag: 'one', bindings: [invoker] });
     }
     if (url === 'https://iap.googleapis.com/v1/projects/123/iap_web/cloud_run-us-west1/services/web-test:getIamPolicy') {
       expect(init.method).toBe('POST');
-      return Response.json({ etag: 'two', bindings: [{ role: 'roles/iap.httpsResourceAccessor', members }] });
+      return Response.json({ etag: 'two', bindings: [{ role: 'roles/iap.httpsResourceAccessor', members }, ...grants] });
     }
     throw new Error('Unexpected provider call');
   });
@@ -165,8 +181,109 @@ function privateBrowser() {
   const call = (iapAccess: string, extra = {}) => commands.execute('hv_connections', {
     project: shop.name, provider: 'cloudrun', action: 'prepare', environment: 'test', service: 'web', iapAccess, ...extra,
   });
-  return { call, web, user, project, run, saved, env, region, spec, request, members, select, planId, finish, invoker, onApply };
+  return { call, web, user, project, run, saved, env, region, spec, request, members, select, planId, finish, invoker, onApply,
+    pool, settings, grants, ctx, shop };
 }
+
+const allowedClient = { oauthSettings: { programmaticClients: [oauthClient] } };
+const workerGrant = { role: 'roles/iap.httpsResourceAccessor', members: ['serviceAccount:' + runtime],
+  condition: { title: 'HypervibeHealthCheck', expression: 'request.path == "/api/health"' } };
+
+it('refuses to carry a saved grant over to a same-name replacement web service', async () => {
+  const { call, settings, grants, onApply, planId, ctx, env, web } = privateBrowser(oauthClient);
+  onApply(() => { settings.accessSettings = allowedClient; grants.push(workerGrant); });
+  expect(await call('grant-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: true });
+  web.uid = 'replacement';
+  ctx.repos.environments.updatePlatformBindings(env.id, { ...env.platformBindings, services: {
+    ...env.platformBindings.services as object,
+    web: { serviceId: 'web-test', resourceUid: web.uid, environmentLabel: 'test' },
+  } });
+  expect(await call('revoke-clients')).toMatchObject({ ok: false });
+  expect(await call('grant-clients')).toMatchObject({ ok: false });
+});
+
+it('can remove saved access when the worker is gone and the spec no longer requests the grant', async () => {
+  const { call, settings, grants, onApply, planId, pool, spec, shop, run } = privateBrowser(oauthClient);
+  onApply(() => { settings.accessSettings = allowedClient; grants.push(workerGrant); });
+  expect(await call('grant-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: true });
+  pool.uid = 'another';
+  expect(await call('revoke-clients')).toMatchObject({ ok: true });
+  delete spec.environments.test.services.web.gcpIapClients;
+  delete spec.environments.test.services.worker;
+  new SpecStore().replace(shop, spec);
+  expect(await call('revoke-clients')).toMatchObject({ ok: true });
+  expect(run.mock.calls.at(-1)![0].allowDestroyAddresses).toHaveLength(2);
+  onApply(() => { delete settings.accessSettings; grants.pop(); });
+  expect(await call('revoke-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: true });
+});
+
+it('reviews one private client and a path-limited worker, verifies both and revokes only those two resources', async () => {
+  const { call, run, settings, grants, onApply, planId, env, region, project, members } = privateBrowser(oauthClient);
+  members.push('user:team@example.org');
+  expect(await call('grant-clients')).toMatchObject({ ok: true, data: { planId } });
+  const preview = run.mock.calls[0]![0];
+  expect(preview.authorizationPolicy).toBe('browser_only');
+  const config = preview.contribution.configuration;
+  const resources = JSON.parse(JSON.stringify(config.files['project-setup.tf.json'])).resource;
+  expect(Object.values(resources.google_iap_settings)).toEqual([{
+    name: 'projects/123/iap_web/cloud_run-us-west1/services/web-test',
+    access_settings: [{ oauth_settings: [{ programmatic_clients: [oauthClient] }] }],
+  }]);
+  expect(Object.values(resources.google_iap_web_cloud_run_service_iam_member)).toEqual([{
+    project: project.projectId, location: region, cloud_run_service_name: 'web-test', role: workerGrant.role,
+    member: workerGrant.members[0], condition: [workerGrant.condition],
+  }]);
+  onApply(() => { settings.accessSettings = allowedClient; grants.push(workerGrant); });
+  expect(await call('grant-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: true, data: { applied: true } });
+  expect(browserAccessBlocker(env, project.projectId, region)).toBeTruthy();
+  settings.applicationSettings = { cookieDomain: 'another' };
+  expect(await call('revoke-clients')).toMatchObject({ ok: false });
+  delete settings.applicationSettings;
+  expect(await call('revoke-clients')).toMatchObject({ ok: true });
+  expect(run.mock.calls.at(-1)![0].allowDestroyAddresses).toEqual(Object.keys(config.resources));
+  onApply(() => { delete settings.accessSettings; grants.pop(); });
+  expect(await call('revoke-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: true, data: { applied: true } });
+  expect(browserAccessBlocker(env, project.projectId, region)).toBeUndefined();
+});
+
+it('refuses foreign settings, broader access, unowned grants, worker replacement and stale identities before planning', async () => {
+  const { call, run, pool, settings, grants, web } = privateBrowser(oauthClient);
+  const blocked = async () => expect(await call('grant-clients')).toMatchObject({ ok: false });
+  await expect(call('revoke-clients')).resolves.toMatchObject({ ok: false });
+  settings.accessSettings = allowedClient;
+  await blocked();
+  settings.accessSettings = { oauthSettings: { programmaticClients: ['unrelated'] } };
+  await blocked();
+  delete settings.accessSettings;
+  grants.push(workerGrant);
+  await blocked();
+  grants.pop();
+  pool.uid = 'replacement';
+  await blocked();
+  pool.uid = 'pool';
+  pool.template.serviceAccount = 'different@shop-test.iam.gserviceaccount.com';
+  await blocked();
+  pool.template.serviceAccount = runtime;
+  web.invokerIamDisabled = true;
+  await blocked();
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('does not let a different Google project supply the Desktop client', async () => {
+  const { call, run } = privateBrowser('456-test.apps.googleusercontent.com');
+  expect(await call('grant-clients')).toMatchObject({ ok: false });
+  expect(run).not.toHaveBeenCalled();
+});
+
+it('rejects an incomplete apply and allows a reviewed repair of the owned pair', async () => {
+  const { call, planId, settings, onApply, grants, finish } = privateBrowser(oauthClient);
+  onApply(() => { settings.accessSettings = allowedClient; });
+  expect(await call('grant-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: false });
+  expect(finish).toHaveBeenCalledWith(false);
+  expect(await call('grant-clients')).toMatchObject({ ok: true });
+  onApply(() => { grants.push(workerGrant); });
+  expect(await call('grant-clients', { gcpSetupPlanId: planId })).toMatchObject({ ok: true });
+});
 
 it('prepares only the API and its service identity before a separate private service plan', async () => {
   const { call, web, run, saved, env, project, region, spec } = privateBrowser();

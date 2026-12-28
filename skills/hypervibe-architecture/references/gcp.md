@@ -13,6 +13,17 @@ Google user permission to open that service. Keep the app's own authorization.
 Review service-to-service callers first because IAP changes caller identity.
 This path has offline provider validation only.
 
+For [programmatic access](https://docs.cloud.google.com/iap/docs/authentication-howto),
+`gcpIapClients` pairs one project-local Desktop OAuth client ID with a
+same-environment worker pool. The browser review accepts the client for this
+service and grants the project's runtime account a
+[path condition](https://docs.cloud.google.com/iap/docs/cloud-iap-context-aware-access-howto)
+for its health check. The condition does not restrict the query string.
+Require a simple, safe endpoint. The client ID alone does not establish
+the application type or ownership. Confirm both before approval. Revoke this
+pair before removing the worker or site. Existing unrelated service settings
+block the change because removal resets the service's sign-in settings.
+
 ## Cost baseline and compute shapes (`us-central1` reference)
 
 Google Cloud offers the lowest zero-traffic floor for quiet apps because both
