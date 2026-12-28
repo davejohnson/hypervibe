@@ -212,6 +212,13 @@ CLI/MCP explanations, approvals and errors:
   Keep costs, access, recipients and consequences visible beside the action.
   A plan with one change should name it in the heading. Omit counts of unchanged
   resources and put the full action list in the plan details.
+- **Keep approvals about this decision.** Show what changes now, for whom,
+  what it costs and what could go wrong. Leave optional setup questions and
+  follow-up commands with the agent. Keep new or uncertain risks visible.
+  Even expanded details and exported plans should name the action directly,
+  such as “Grant the app permission to read files.” Keep execution logs and
+  engine narration in the audit record. Test the whole rendered review,
+  including disclosures, against both saved and newly generated plans.
 - **Explain failures from evidence.** Say what worked, what remains incomplete
   and the supported next action. Unknown does not mean absent or permission
   denied. A retry or administrator invitation must address the observed failure.

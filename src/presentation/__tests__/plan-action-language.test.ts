@@ -17,6 +17,102 @@ const beforeApproval = (html: string) => text(html.slice(0, html.indexOf('id="ap
 const row = (html: string, id: string) => text(html.split('data-action="' + id + '"')[1]!.split('<summary>')[1]!.split('</summary>')[0]!);
 
 describe('explaining plan actions to an app builder', () => {
+  it('preserves recipient addresses and resource names that happen to contain an engine name', () => {
+    const input = report([step('update', 'service', 'opentofu', {
+      reason: 'OpenTofu will update google_cloud_run_v2_service.opentofu. Google Cloud will email opentofu@example.test.',
+    })], { warnings: ['Access is moving to Team OpenTofu.'] });
+    for (const html of [decision(input), renderPlanReportHtml(input)]) {
+      expect(text(html)).toContain('opentofu@example.test');
+      expect(text(html)).toContain('Update google_cloud_run_v2_service.opentofu.');
+      expect(text(html)).toContain('Access is moving to Team OpenTofu.');
+      expect(text(html)).not.toContain('OpenTofu will');
+    }
+  });
+
+  it('keeps the agent’s monitoring follow-up off a saved browser approval and its export', () => {
+    const warnings = [
+      'Post Office (staging) — Would you like incident emails when problems start and end? HTTP alerts start at three server errors per service in five minutes. Google may charge for monitoring. Choose a team inbox that can appear in the repository, or keep current settings. Delivery starts only after approval.',
+      'Runtime monitoring has no dedicated health signal for Google sign-in for web, release command, secrets.',
+      'After the infrastructure settles, run hv_plan again and review the Google project monitoring changes for the applied resource identities. Apply its saved plan with hv_apply.',
+    ];
+    const input = report([step('create', 'service', 'Google sign-in for web', {
+      id: 'iap-invoker:web', resource: { kind: 'service', provider: 'gcp', name: 'Google sign-in for web' },
+      reason: 'OpenTofu will create google_cloud_run_v2_service_iam_member.web_iap.',
+      diff: [
+        { field: 'google_cloud_run_v2_service_iam_member.web_iap.member', from: 'resource absent', to: 'unknown' },
+        { field: 'google_cloud_run_v2_service_iam_member.web_iap.role', from: 'resource absent', to: 'permission to invoke this service' },
+      ],
+      requiresConfirm: true,
+    })], { scope: 'infrastructure-engine', warnings });
+    for (const html of [decision(input), renderPlanReportHtml(input)]) {
+      expect(text(html)).not.toMatch(/Check before you approve|incident emails|dedicated health signal|hv_plan|hv_apply|OpenTofu|Infrastructure engine/i);
+      expect(text(html)).toContain('Add permission for Google sign-in on “web”');
+      expect(text(html)).toContain('The plan does not identify the account receiving access.');
+      expect(text(html)).not.toContain('resource absent');
+      expect(html).toContain('No separate alerts for Google sign-in for web, release command, secrets.');
+    }
+    expect(beforeApproval(decision(input))).not.toContain('No separate alerts');
+    expect(input.warnings).toEqual(warnings);
+    expect(input.actions[0]?.reason).toContain('OpenTofu will create');
+    const risk = 'This change starts sending incident emails to a new address and can incur charges.';
+    const extra = warnings[2] + ' Existing alerts will be deleted.';
+    const caution = beforeApproval(decision({ ...input, warnings: [...warnings, risk, extra] }));
+    expect(caution).toContain(risk);
+    expect(caution).toContain('Existing alerts will be deleted.');
+    expect(caution).not.toMatch(/hv_plan|hv_apply/);
+    const backup = 'Runtime monitoring has no dedicated health signal for backup completion, secrets.';
+    expect(beforeApproval(decision({ ...input, warnings: [backup] }))).toContain('No separate alerts for backup completion, secrets.');
+  });
+
+  it('names a sign-in change without guessing whether the saved plan enables it', () => {
+    const web = step('update', 'service', 'web', {
+      resource: { kind: 'service', provider: 'gcp', name: 'web' },
+      reason: 'OpenTofu will update google_cloud_run_v2_service.web.',
+      diff: [{ field: 'google_cloud_run_v2_service.iap_enabled' },
+        { field: 'google_cloud_run_v2_service.web.iap_enabled', from: 'existing access rule', to: 'access rule changed, details not reviewed' }],
+    });
+    const page = decision(report([web]));
+    expect(beforeApproval(page)).toContain('Change Google sign-in for “web”');
+    expect(beforeApproval(page)).toContain('The plan does not say whether sign-in will be required.');
+    expect(text(page)).not.toMatch(/OpenTofu|Update the service that runs the app/);
+  });
+
+  it('explains the service permission and both directions of the Google sign-in change', () => {
+    const grant = step('create', 'service', 'Google sign-in for web', {
+      id: 'iap-invoker:web', resource: { kind: 'service', provider: 'gcp', name: 'Google sign-in for web' },
+      reason: 'OpenTofu will create google_cloud_run_v2_service_iam_member.web_iap.',
+      diff: [
+        { field: 'google_cloud_run_v2_service_iam_member.web_iap.member', from: 'resource absent', to: 'Google sign-in service' },
+        { field: 'google_cloud_run_v2_service_iam_member.web_iap.role', from: 'resource absent', to: 'permission to invoke this service' },
+      ],
+    });
+    const web = (to: string) => step('update', 'service', 'web', {
+      resource: { kind: 'service', provider: 'gcp', name: 'web' },
+      reason: 'OpenTofu will update google_cloud_run_v2_service.web.',
+      diff: [{ field: 'google_cloud_run_v2_service.web.iap_enabled', from: 'existing access rule', to }],
+    });
+    const preview = beforeApproval(decision(report([grant, web('Google sign-in required')])));
+    expect(preview).toContain('Google’s sign-in service can forward requests to this app.');
+    expect(preview).toContain('Visitors will need to sign in with an approved Google account.');
+    expect(preview).not.toMatch(/resource absent|unknown|OpenTofu|permission to invoke/);
+    expect(beforeApproval(decision(report([web('Google sign-in turned off')])))).toContain('Google will no longer check visitors');
+  });
+
+  it.each(['gcp', 'aws', 'azure'])('keeps %s operations and data loss visible without narrating the engine in any disclosure', provider => {
+    const reason = 'OpenTofu will create db.new, delete db.old. This removes the existing database copy archive.';
+    const input = report([step('replace', 'database', 'postgres', { resource: { provider, kind: 'database', name: 'postgres' },
+      reason, billable: true, dataBearing: true, requiresConfirm: true })]);
+    for (const html of [decision(input), renderPlanReportHtml(input)]) {
+      expect(text(html)).not.toMatch(/OpenTofu|Engine operation/i);
+      expect(text(html)).toMatch(/create db.new/i);
+      expect(text(html)).toMatch(/delete db.old/i);
+      expect(text(html)).toContain('This removes the existing database copy archive.');
+      expect(text(html)).toMatch(/charges/i);
+    }
+    expect(beforeApproval(decision(input))).toContain('This removes the existing database copy archive.');
+    expect(input.actions[0]?.requiresConfirm).toBe(true);
+  });
+
   it('shows one first-step service as a plain change, then the approve button, with no counts or provider IDs', () => {
     const reason = "Create only this environment's empty web instance under accepted service bd3d9221-aefa-4668-871c-e3fd029a6a01; preserve other environments";
     const warning = 'Using API_KEY from the shared .env. Check it is right for "staging".';

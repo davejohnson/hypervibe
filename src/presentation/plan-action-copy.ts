@@ -190,14 +190,13 @@ export function monitoringFacts(lines: string[], detailed: boolean) {
       : /^(Monitor |Its server CPU )/.test(line) ? 'Resources' : 'Monitoring';
     facts[label].push(line);
   }
-  if (!detailed) {
-    facts.Access = facts.Access.map(line => {
-      const grant = /^Grant (\S+) roles\/monitoring\.viewer, read-only, so hv_status can read the state of these alert policies\.$/.exec(line);
-      if (!grant) return line;
-      const repeated = operations.some(op => op.verb === 'create' && op.name === 'serviceAccount:' + grant[1] + ' roles/monitoring.viewer');
-      return 'Give ' + (repeated ? 'the deployment account' : grant[1]) + ' read-only access to Cloud Monitoring so Hypervibe can check alert status.';
-    });
-  }
+  facts.Access = facts.Access.map(line => {
+    const grant = /^Grant (\S+) roles\/monitoring\.viewer, read-only, so hv_status can read the state of these alert policies\.$/.exec(line);
+    if (!grant) return line;
+    if (detailed) return 'Grant ' + grant[1] + ' roles/monitoring.viewer so Hypervibe can check alert status (read-only).';
+    const repeated = operations.some(op => op.verb === 'create' && op.name === 'serviceAccount:' + grant[1] + ' roles/monitoring.viewer');
+    return 'Give ' + (repeated ? 'the deployment account' : grant[1]) + ' read-only access to Cloud Monitoring so Hypervibe can check alert status.';
+  });
   return { facts, operations };
 }
 
@@ -315,8 +314,22 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     ? (action.fieldChanges ?? []).filter(change => change !== 'Change access from existing access rule to resource absent.')
     : action.fieldChanges ?? [];
   const changes = describedChanges.filter(change => !(grant && change === addedAccessChange)
+    && !(change === 'Change access from resource absent to permission to invoke this service.'
+      && describedChanges.includes('Change access from resource absent to Google sign-in service.'))
     && !(read && change === 'Change access from resource absent to permission to read this secret.'))
     .map(change => {
+      if (change === 'Change access from resource absent to Google sign-in service.'
+        && describedChanges.includes('Change access from resource absent to permission to invoke this service.')) {
+        return 'Google’s sign-in service can forward requests to this app. This grants no one browser access.';
+      }
+      if (cloud?.title && action.fields.some(field => /^google_cloud_run_v2_service\.\w+\.iap_enabled$/.test(field))
+        && change === 'Change access from existing access rule to access rule changed, details not reviewed.') {
+        return 'The plan does not say whether sign-in will be required.';
+      }
+      if (change === 'Change access from resource absent to unknown.' && action.provider === 'gcp'
+        && action.fields.some(field => /^google_cloud_run_v2_service_iam_member\.\w+\.member$/.test(field))) {
+        return 'The plan does not identify the account receiving access.';
+      }
       if (bucketGrant && change === 'Change access from resource absent to permission to read and write objects.') {
         return 'This allows the account to read, create, update and delete files.';
       }

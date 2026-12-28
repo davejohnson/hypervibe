@@ -356,6 +356,7 @@ describe('the review page states each fact once', () => {
       expect(preview).toContain('No closing email');
       expect(count(preview, 'hypervibe-deploy@hv-example-prod.iam.gserviceaccount.com')).toBe(1);
       expect(preview).not.toContain('hv_status');
+      expect(html).not.toMatch(/\bhv_(?:status|plan|apply)\b|OpenTofu/i);
       expect(preview).not.toContain('Enable monitoring.googleapis.com');
       expect(preview).toContain('monitoring.googleapis.com');
       expect(count(preview, 'incur charges')).toBe(1);
@@ -499,7 +500,8 @@ describe('the review page states each fact once', () => {
 
   it('keeps the plan\'s kind and creation time in that same small line on a saved report file, which has no such heading', () => {
     const html = renderPlanReportHtml(engine);
-    expect(html).toMatch(/<p class="where"><span>Infrastructure engine<\/span><span>Google Cloud project <a [^>]*>hv-billforge-prod-012d0f4e<\/a><\/span><span>Created <time /);
+    expect(html).toMatch(/<p class="where"><span>Deployment plan<\/span><span>Google Cloud project <a [^>]*>hv-billforge-prod-012d0f4e<\/a><\/span><span>Created <time /);
+    expect(html).not.toContain('Infrastructure engine');
     expect(html).not.toContain('<dt>Scope</dt>');
     expect(count(html, '<time ')).toBe(1);
   });
