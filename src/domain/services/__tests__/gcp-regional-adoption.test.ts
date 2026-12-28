@@ -127,7 +127,7 @@ describe('legacy engine regional setup adoption', () => {
     expect(imports['google_storage_bucket_iam_member.build_source']).toBeUndefined();
     expect(imports[projectIamAddress('serviceAccount:' + runtime, 'roles/cloudsql.client')]).toBeDefined();
     f.setAccess('present');
-    expect(await runCloudPrepare({ ...f.params, confirm: true, gcpSetupPlanId: preview.planId as string })).toMatchObject({ success: false });
+    expect(await runCloudPrepare({ ...f.params, authorization: { mode: 'explicit_confirm', planId: preview.planId as string } })).toMatchObject({ success: false });
     expect(f.apply).not.toHaveBeenCalled();
   });
   it.each(['unknown', 'unsupported-version'] as const)('cannot propose new grants with %s bucket policy evidence', async access => {
@@ -191,7 +191,7 @@ describe('legacy engine regional setup adoption', () => {
   it('confirms the unchanged saved import artifact without replanning', async () => {
     const f = fixture(); const preview = await runCloudPrepare(f.params);
     expect(preview.success, String(preview.error)).toBe(true);
-    const confirmed = await runCloudPrepare({ ...f.params, confirm: true });
+    const confirmed = await runCloudPrepare({ ...f.params, authorization: { mode: 'explicit_confirm' } });
     expect(confirmed.success, String(confirmed.error)).toBe(true);
     expect(f.plan).toHaveBeenCalledOnce(); expect(f.apply).toHaveBeenCalledOnce();
     expect(f.apply.mock.calls[0]![0].planId).toBe(preview.planId);
@@ -254,7 +254,7 @@ describe('legacy engine regional setup adoption', () => {
     const f = fixture(); const preview = await runCloudPrepare(f.params);
     expect(preview.success, String(preview.error)).toBe(true);
     f.setCondition('foreign');
-    const confirmed = await runCloudPrepare({ ...f.params, confirm: true });
+    const confirmed = await runCloudPrepare({ ...f.params, authorization: { mode: 'explicit_confirm' } });
     expect(confirmed.success).toBe(false);
     expect(f.plan).toHaveBeenCalledOnce(); expect(f.apply).not.toHaveBeenCalled();
   });

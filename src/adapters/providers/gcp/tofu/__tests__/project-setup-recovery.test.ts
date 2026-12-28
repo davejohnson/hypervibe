@@ -37,7 +37,7 @@ async function partialApply(generation: 'current' | 'november' = 'current') {
   expect(setupDataDigest(config)).toBe(generation === 'november' ? '9aeeb58e10864d2cdf11ee01fd0ca1fc9815690b67862632768df1cba6f600af'
     : '0f364d9ff0ae5bebfa8dc88bfe22be8b7fc8c40f866853f6c0381822a0cdaa26');
   const params: GcpProjectSetupParams = { projectId: state.projectId, gcpProjectId: projectId, dataDir,
-    auth: { env: {}, redact: [] }, contribution: { id: 'bootstrap', configuration: config } };
+    auth: { env: {}, redact: [] }, authorization: { mode: 'preview' }, contribution: { id: 'bootstrap', configuration: config } };
   let applied = false;
   let tainted = true;
   const resource = { address, mode: 'managed', type: 'google_project', name: 'hypervibe', provider_name: 'registry.opentofu.org/hashicorp/google',
@@ -84,7 +84,7 @@ async function partialApply(generation: 'current' | 'november' = 'current') {
   const run = (overrides: Partial<GcpProjectSetupParams> = {}) => executeGcpProjectSetup(gcpSetupBackend, { ...params, ...overrides }, { engine });
   const previous = await run();
   expect(previous.success).toBe(true);
-  expect((await run({ confirm: true })).success).toBe(false);
+  expect((await run({ authorization: { mode: 'explicit_confirm' } })).success).toBe(false);
   const observedUnlinkedProject = { projectId, projectNumber, scope: 'fixture/scope' };
   return { previous, engine, resource, resources, paths, observedUnlinkedProject, rawChange,
     preview: (overrides: Partial<GcpProjectSetupParams> = {}) => run({ observedUnlinkedProject, ...overrides }),
@@ -111,10 +111,10 @@ describe('recovery after a protected Google project was created before billing w
     expect(plan).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'update', billable: true }] });
     const approved = configuredBootstrapProject(f.engine.plan.mock.lastCall![0].configuration);
     expect(approved).toEqual({ ...configuredBootstrapProject(f.engine.plan.mock.calls[0]![0].configuration), billing_account: payer });
-    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: f.previous.planId })).success).toBe(false);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: plan.planId })).success).toBe(false);
+    expect((await f.preview({ contribution, authorization: { mode: 'explicit_confirm', planId: f.previous.planId } })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: plan.planId } })).success).toBe(false);
     expect(f.engine.apply).toHaveBeenCalledTimes(1);
-    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: plan.planId })).success).toBe(true);
+    expect((await f.preview({ contribution, authorization: { mode: 'explicit_confirm', planId: plan.planId } })).success).toBe(true);
   });
 
   it.each(['current', 'november'] as const)('can choose a new payer after retrying the rejected one on a %s project', async generation => {
@@ -123,7 +123,7 @@ describe('recovery after a protected Google project was created before billing w
     const retry = await f.preview({ recoverProjectState: token });
     expect(retry.success).toBe(true);
     f.engine.apply.mockResolvedValueOnce({ outcomes: { [address]: 'failed' }, diagnostics: ['Billing account refused'] });
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: retry.planId } })).success).toBe(false);
     // Early installations kept the recovery identity only in the saved preview.
     if (generation === 'november') fs.unlinkSync(path.join(f.paths.root, 'bootstrap-billing-recovery.json'));
 
@@ -135,17 +135,17 @@ describe('recovery after a protected Google project was created before billing w
       { observedUnlinkedProject: undefined }, { observedUnlinkedProject: undefined, observedLinkedProject: linked },
       { observedUnlinkedProject: { ...f.observedUnlinkedProject, projectNumber: '999' } },
       { contribution: { ...contribution, configuration: bootstrap(payer, 'Another project name') } },
-      { recoverProjectState: token }, { confirm: true, gcpSetupPlanId: retry.planId },
+      { recoverProjectState: token }, { authorization: { mode: 'explicit_confirm' as const, planId: retry.planId } },
     ]) {
       expect((await f.preview({ contribution, ...override })).success).toBe(false);
     }
     const next = await f.preview({ contribution });
     expect(next).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'update', billable: true }] });
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
-    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: retry.planId })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: retry.planId } })).success).toBe(false);
+    expect((await f.preview({ contribution, authorization: { mode: 'explicit_confirm', planId: retry.planId } })).success).toBe(false);
     expect(f.engine.apply).toHaveBeenCalledTimes(2);
     expect(f.engine.recoverTaintedResource).toHaveBeenCalledTimes(1);
-    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: next.planId })).success).toBe(true);
+    expect((await f.preview({ contribution, authorization: { mode: 'explicit_confirm', planId: next.planId } })).success).toBe(true);
 
     // A later ordinary setup must not rediscover the superseded payer.
     f.rawChange.before.billing_account = payer;
@@ -205,12 +205,12 @@ describe('recovery after a protected Google project was created before billing w
       f.setNextAction('noop');
       throw new Error('The billing update response was lost.');
     });
-    expect((await f.preview({ contribution, confirm: true, gcpSetupPlanId: billing.planId })).success).toBe(false);
-    expect((await f.preview({ ...linked, confirm: true, gcpSetupPlanId: billing.planId })).success).toBe(false);
+    expect((await f.preview({ contribution, authorization: { mode: 'explicit_confirm', planId: billing.planId } })).success).toBe(false);
+    expect((await f.preview({ ...linked, authorization: { mode: 'explicit_confirm', planId: billing.planId } })).success).toBe(false);
     expect(f.engine.apply).toHaveBeenCalledTimes(2);
     const remaining = await f.preview(linked);
     expect(remaining).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'noop' }] });
-    expect((await f.preview({ ...linked, confirm: true, gcpSetupPlanId: remaining.planId })).success).toBe(true);
+    expect((await f.preview({ ...linked, authorization: { mode: 'explicit_confirm', planId: remaining.planId } })).success).toBe(true);
   });
 
   it('previews a local repair, requires exact authorization, and produces a separate in-place billing preview', async () => {
@@ -220,7 +220,7 @@ describe('recovery after a protected Google project was created before billing w
     expect(offer.success).toBe(false);
     expect(f.engine.recoverTaintedResource).not.toHaveBeenCalled();
     const recoverProjectState = offer.projectRecovery!.token;
-    expect((await f.preview({ confirm: true, recoverProjectState })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm' }, recoverProjectState })).success).toBe(false);
     expect((await f.preview({ recoverProjectState, observedUnlinkedProject: { ...f.observedUnlinkedProject, scope: 'changed' } })).success).toBe(false);
     expect(f.engine.recoverTaintedResource).not.toHaveBeenCalled();
     const preview = await f.preview({ recoverProjectState });
@@ -265,18 +265,18 @@ describe('recovery after a protected Google project was created before billing w
     const f = await partialApply();
     const { token } = (await f.preview()).projectRecovery!;
     const billing = await f.preview({ recoverProjectState: token });
-    expect((await f.preview({ confirm: true })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm' } })).success).toBe(false);
     expect(billing).toMatchObject({ success: true, requiresPlanId: true, actions: [{ type: 'update', billable: true }] });
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: f.previous.planId })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: f.previous.planId } })).success).toBe(false);
     const again = await f.preview();
     expect(again.requiresPlanId).toBe(true);
     expect(again.planId).not.toBe(billing.planId);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: billing.planId })).success).toBe(false);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: again.planId, observedUnlinkedProject: undefined })).success).toBe(false);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: again.planId,
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: billing.planId } })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: again.planId }, observedUnlinkedProject: undefined })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: again.planId },
       observedUnlinkedProject: { ...f.observedUnlinkedProject, projectNumber: '999' } })).success).toBe(false);
     expect(f.engine.apply).toHaveBeenCalledTimes(1);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: again.planId })).success).toBe(true);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: again.planId } })).success).toBe(true);
     expect(f.engine.apply).toHaveBeenCalledTimes(2);
   });
 
@@ -301,7 +301,7 @@ describe('recovery after a protected Google project was created before billing w
     expect((await f.preview({ observedUnlinkedProject: undefined })).success).toBe(false);
     const current = await f.preview();
     expect(current).toMatchObject({ success: true, requiresPlanId: true });
-    expect((await f.preview({ confirm: true })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm' } })).success).toBe(false);
     expect(f.engine.apply).toHaveBeenCalledTimes(1);
   });
 
@@ -321,9 +321,9 @@ describe('recovery after a protected Google project was created before billing w
     const onlyDownstream = { observedUnlinkedProject: undefined, observedLinkedProject: linked };
     const remaining = await f.preview(onlyDownstream);
     expect(remaining).toMatchObject({ success: true, requiresPlanId: true });
-    expect((await f.preview({ ...onlyDownstream, confirm: true })).success).toBe(false);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: remaining.planId })).success).toBe(false);
-    expect((await f.preview({ ...onlyDownstream, confirm: true, gcpSetupPlanId: remaining.planId })).success).toBe(true);
+    expect((await f.preview({ ...onlyDownstream, authorization: { mode: 'explicit_confirm' } })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: remaining.planId } })).success).toBe(false);
+    expect((await f.preview({ ...onlyDownstream, authorization: { mode: 'explicit_confirm', planId: remaining.planId } })).success).toBe(true);
   });
 
   it('blocks a legacy manifest-only confirmation and resumes the first plan-bound preview format', async () => {
@@ -341,8 +341,8 @@ describe('recovery after a protected Google project was created before billing w
     // First-generation previews predate the dedicated recovery marker and used the manifest digest.
     fs.unlinkSync(path.join(f.paths.root, 'bootstrap-billing-recovery.json'));
     fs.writeFileSync(file, JSON.stringify({ ...preview, baseline: legacyBaseline }));
-    expect((await f.preview({ confirm: true })).success).toBe(false);
-    expect((await f.preview({ confirm: true, gcpSetupPlanId: review.planId })).success).toBe(true);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm' } })).success).toBe(false);
+    expect((await f.preview({ authorization: { mode: 'explicit_confirm', planId: review.planId } })).success).toBe(true);
   });
 
   it('blocks an unreadable recovery binding if normalization outran preview publication', async () => {

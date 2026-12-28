@@ -31,7 +31,7 @@ it('requires a saved preparation preview before any infrastructure mutation', as
     return new Response('{}', { status: 403 });
   }));
   const result = await runCloudPrepare({ project, provider: 'cloudrun', gcpProjectId: 'setup-boundary',
-    deployServiceAccountEmail: 'hypervibe-deploy@setup-boundary.iam.gserviceaccount.com', adminAccessToken: 'private-admin-token', confirm: true });
+    deployServiceAccountEmail: 'hypervibe-deploy@setup-boundary.iam.gserviceaccount.com', adminAccessToken: 'private-admin-token', authorization: { mode: 'explicit_confirm' } });
   expect(result.success).toBe(false);
   expect(writes).toEqual([]);
   expect(result.error).toMatch(/preview/i);

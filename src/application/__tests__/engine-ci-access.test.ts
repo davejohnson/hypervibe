@@ -21,11 +21,11 @@ describe('GCP CI infrastructure ownership', () => {
       return new Response(JSON.stringify({ name: 'projects/123456789', projectId: 'example-project', state: 'ACTIVE' }), { status: 200 });
     }));
     const result = await grantCiReleaseAccess({ projectId: 'local-project', adminToken: 'synthetic-token', gcpProjectId: 'example-project',
-      repository: 'owner/app', repositoryId: '1234', releases: [{ environmentName: 'production', branch: 'main', autoDeploy: false }], runtimeServiceAccountEmail: 'runtime@example-project.iam.gserviceaccount.com', confirm: false } as Parameters<typeof grantCiReleaseAccess>[0]);
+      repository: 'owner/app', repositoryId: '1234', releases: [{ environmentName: 'production', branch: 'main', autoDeploy: false }], runtimeServiceAccountEmail: 'runtime@example-project.iam.gserviceaccount.com', authorization: { mode: 'preview' } });
     expect(requests.filter(({ method }) => method !== 'GET')).toEqual([]);
     expect(result).toMatchObject({ planId: 'reviewed-ci-plan', htmlPath: '/reports/reviewed-ci-plan.html' });
     expect(runGcpProjectSetup).toHaveBeenCalledWith(expect.objectContaining({
-      projectId: 'local-project', gcpProjectId: 'example-project', confirm: false,
+      projectId: 'local-project', gcpProjectId: 'example-project', authorization: { mode: 'preview' },
       contribution: expect.objectContaining({ id: 'ci-release' }),
     }));
     const configuration = vi.mocked(runGcpProjectSetup).mock.calls.at(-1)![0].contribution.configuration;

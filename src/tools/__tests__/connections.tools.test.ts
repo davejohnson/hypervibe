@@ -132,12 +132,13 @@ describe('hv_connections', () => {
     vi.spyOn(cloudPrepare, 'getDefaultAdminAccessToken').mockResolvedValue('private-test-token');
     vi.spyOn(GcpBootstrapClient.prototype, 'getProject').mockResolvedValue({ name: 'projects/12345', projectId, state: 'ACTIVE' });
     const state = vi.spyOn(GcpBootstrapClient.prototype, 'getServiceState').mockResolvedValue('DISABLED');
-    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ confirm, observeRecaptchaApiEnabled }) => {
-      if (confirm) {
+    const run = vi.spyOn(gcpSetup, 'runGcpProjectSetup').mockImplementation(async ({ authorization, observeRecaptchaApiEnabled }) => {
+      const confirmed = authorization.mode !== 'preview';
+      if (confirmed) {
         state.mockResolvedValueOnce('ENABLED');
         expect(await observeRecaptchaApiEnabled!()).toBe(true);
       }
-      return { success: true, mode: confirm ? 'confirm' : 'preview', planId, requiresPlanId: true };
+      return { success: true, mode: confirmed ? 'confirm' : 'preview', planId, requiresPlanId: true };
     });
     const client = await makeClient();
     const input = { project: project.name, action: 'prepare', provider: 'google-recaptcha', scope: 'example/sample-app#gcp:' + projectId };
@@ -150,7 +151,7 @@ describe('hv_connections', () => {
       const preview = await client.call('hv_connections', input);
       expect(preview).toMatchObject({ ok: true, confirmation: { retryInput: { ...input, gcpSetupPlanId: planId } } });
       const wanted = 'recaptchaenterprise.googleapis.com';
-      expect(run).toHaveBeenCalledWith(expect.objectContaining({ confirm: false, gcpProjectId: projectId,
+      expect(run).toHaveBeenCalledWith(expect.objectContaining({ authorization: { mode: 'preview' }, authorizationPolicy: 'browser_only', gcpProjectId: projectId,
         contribution: { id: 'recaptcha-api', configuration: expect.objectContaining({
           resources: { 'google_project_service.recaptchaenterprise_googleapis_com': expect.any(Object) },
           files: expect.any(Object),
@@ -162,7 +163,7 @@ describe('hv_connections', () => {
       });
       const applied = await client.call('hv_connections', preview.confirmation.retryInput);
       expect(applied.ok).toBe(true);
-      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, gcpSetupPlanId: planId, requireBrowserApproval: true }));
+      expect(run).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'browser_approval', planId }, authorizationPolicy: 'browser_only' }));
       expect(state).toHaveBeenLastCalledWith(projectId, wanted);
       expect(JSON.stringify(applied)).not.toContain('private-test-token');
       state.mockResolvedValue('ENABLED');
@@ -701,7 +702,7 @@ describe('hv_connections', () => {
       gcpProjectId: undefined,
       scope: undefined,
       billingAccountName: undefined,
-      confirm: undefined,
+      authorization: { mode: 'preview' },
     });
     await t.close();
   });
@@ -741,7 +742,7 @@ describe('hv_connections', () => {
       vi.mocked(runGcpBootstrap).mockResolvedValue(freshPreview);
       const preview = await t.call('hv_connections', retryCall);
       expect(preview.data.planId).toBe('fresh-preview');
-      expect(runGcpBootstrap).toHaveBeenLastCalledWith(expect.objectContaining({ recoverProjectState, confirm: undefined }));
+      expect(runGcpBootstrap).toHaveBeenLastCalledWith(expect.objectContaining({ recoverProjectState, authorization: { mode: 'preview' } }));
       expect(preview.hint).toContain('omit recoverProjectState');
       expect(preview.hint).toContain('--gcp-setup-plan-id fresh-preview');
       expect(preview.confirmation.retryInput).toEqual(confirmCall);
@@ -755,7 +756,7 @@ describe('hv_connections', () => {
       });
       expect(cli).toBe(0);
       expect(output.join(' ')).toContain('--recover-project-state ' + recoverProjectState);
-      expect(runGcpBootstrap).toHaveBeenLastCalledWith(expect.objectContaining({ gcpProjectId: input.gcpProjectId, recoverProjectState, confirm: undefined }));
+      expect(runGcpBootstrap).toHaveBeenLastCalledWith(expect.objectContaining({ gcpProjectId: input.gcpProjectId, recoverProjectState, authorization: { mode: 'preview' } }));
       vi.mocked(runGcpBootstrap).mockResolvedValueOnce(freshPreview).mockResolvedValueOnce({ success: true, mode: 'confirm' });
       const prompt = vi.fn(async () => true);
       const reviewed = await runCli(['connections', '--input', '-'], {
@@ -765,7 +766,7 @@ describe('hv_connections', () => {
       expect(reviewed).toBe(0);
       expect(prompt).toHaveBeenCalledWith(expect.stringContaining('fresh-preview'));
       const last = vi.mocked(runGcpBootstrap).mock.lastCall![0];
-      expect(last).toMatchObject({ gcpSetupPlanId: 'fresh-preview', confirm: true, gcpProjectId: input.gcpProjectId });
+      expect(last).toMatchObject({ authorization: { mode: 'explicit_confirm', planId: 'fresh-preview' }, gcpProjectId: input.gcpProjectId });
       expect(last).not.toHaveProperty('recoverProjectState');
       vi.mocked(runGcpBootstrap).mockClear().mockResolvedValue(freshPreview);
       prompt.mockClear();
@@ -790,7 +791,7 @@ describe('hv_connections', () => {
         gcpProjectId: 'example-project', region: 'europe-west1', adminAuth: 'default', billingAccountName: 'billingAccounts/AAAAAA-BBBBBB-CCCCCC' });
       expect(result.ok).toBe(true);
       expect(result.data.planId).toBe('saved-project-plan');
-      expect(runGcpBootstrap).toHaveBeenCalledWith(expect.objectContaining({ region: 'europe-west1', billingAccountName: 'billingAccounts/AAAAAA-BBBBBB-CCCCCC', confirm: undefined }));
+      expect(runGcpBootstrap).toHaveBeenCalledWith(expect.objectContaining({ region: 'europe-west1', billingAccountName: 'billingAccounts/AAAAAA-BBBBBB-CCCCCC', authorization: { mode: 'preview' } }));
     } finally { await t.close(); }
   });
 
@@ -867,7 +868,7 @@ describe('hv_connections', () => {
       project,
       gcpProjectId: 'vibe-project',
       billingAccountName: 'billingAccounts/AAAAAA-BBBBBB-CCCCCC',
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     }));
     await t.close();
   });
@@ -968,8 +969,8 @@ describe('hv_connections', () => {
       prepare.mockResolvedValueOnce({ success: true, mode: 'confirm' });
       const applied = await client.call('hv_connections', preview.confirmation.retryInput);
       expect(applied.ok, applied.error?.message).toBe(true);
-      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, requireBrowserApproval: true,
-        recaptchaAccess: 'assessments', adminAuth: 'default', environmentProjectId: 'web-app-project', gcpSetupPlanId: planId }));
+      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'browser_approval', planId },
+        recaptchaAccess: 'assessments', adminAuth: 'default', environmentProjectId: 'web-app-project' }));
     } finally { prepare.mockRestore(); await client.close(); }
   });
 
@@ -992,8 +993,8 @@ describe('hv_connections', () => {
       prepare.mockResolvedValueOnce({ success: true, mode: 'confirm' });
       const applied = await client.call('hv_connections', preview.confirmation.retryInput);
       expect(applied.ok, applied.error?.message).toBe(true);
-      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ confirm: true, requireBrowserApproval: true,
-        environmentProjectId: 'web-app-project', gcpSetupPlanId: planId }));
+      expect(prepare).toHaveBeenLastCalledWith(expect.objectContaining({ authorization: { mode: 'browser_approval', planId },
+        environmentProjectId: 'web-app-project' }));
     } finally { prepare.mockRestore(); await client.close(); }
   });
 

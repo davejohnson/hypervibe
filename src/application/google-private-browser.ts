@@ -3,6 +3,7 @@ import { GcpBootstrapClient } from '../adapters/providers/gcp/gcp-bootstrap.clie
 import { currentGoogleLogin } from '../adapters/providers/gcp/google-operator-login.js';
 import { browserTarget, iapAccessKey, iapMembership, iapPreparation, observeBrowserAccess } from '../adapters/providers/gcp/google-private-browser.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
+import { PREVIEW_AUTHORIZATION, type SetupAuthorization } from '../domain/plan/setup-authorization.js';
 import type { EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import { getCloudPreparation } from '../domain/services/cloud-prepare.js';
@@ -32,7 +33,7 @@ export function browserAccessBlocker(environment: Environment, projectId: string
 }
 
 export async function preparePrivateBrowser(ctx: CommandContext, project: string, environment: string,
-  service: string, action: 'prepare' | 'grant' | 'revoke', planId?: string) {
+  service: string, action: 'prepare' | 'grant' | 'revoke', authorization: SetupAuthorization = PREVIEW_AUTHORIZATION) {
   const { owner, projectId, declared, selected } = googleAccessTarget(ctx, project, environment);
   const web = declared?.services[service];
   if (!selected || !declared?.hosting.gcpProjectId || (action !== 'revoke' && (web?.workloadKind !== 'web' || web.public !== false
@@ -84,13 +85,14 @@ export async function preparePrivateBrowser(ctx: CommandContext, project: string
     authenticationScope: canonicalJsonSha256({ operator: login.identity, number, environment: selected.id, target, action }),
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: projectId }, redact: [token] },
     ...(action === 'revoke' && { allowDestroyAddresses: [grant.address] }),
-    confirm: Boolean(planId), ...(planId && { gcpSetupPlanId: planId, requireBrowserApproval: true }),
+    authorization,
+    authorizationPolicy: 'browser_only',
     verifyBrowserAccess: async () => setup ? await client.getServiceState(projectId, 'iap.googleapis.com') === 'ENABLED'
       : await observe() === adding,
   });
   if (!result.success) throw new HvError('PROVIDER_ERROR', result.error ?? 'Google browser access setup failed.');
   const subject = owner.name + ' / ' + environment + ' / ' + service;
-  if (!planId) {
+  if (authorization.mode === 'preview') {
     if (!result.planId) throw new HvError('PROVIDER_ERROR', 'Google browser setup did not return a saved review.');
     const message = setup ? 'Prepare Google sign-in for ' + subject + ' in ' + projectId + '? This enables the Identity-Aware Proxy API and its Google identity. It grants no browser access.'
       : (adding ? 'Allow the signed-in Google account to open ' : 'Remove the signed-in Google account’s direct access to ')

@@ -28,6 +28,7 @@ import { googleBucketBackupRecords as savedRecords } from './gcp-bucket-backup-r
 import { backupAccessAddress, backupAccessContribution, backupAccessScopes, googleBackupPlanMismatch, matchesManagedProjectStorage,
   projectStorageDefinition, storageDefinitionCondition, type BackupAccessReview } from '../adapters/providers/gcp/tofu/backup-archive-access.js';
 import { composeGcpProjectConfiguration, getGcpProjectSetupContributions, runGcpProjectSetup, type GcpProjectSetupParams } from '../domain/services/gcp-project-setup.service.js';
+import { PREVIEW_AUTHORIZATION } from '../domain/plan/setup-authorization.js';
 import { ConvergeExecutor } from '../domain/plan/converge.executor.js';
 import { googleBackupAccessDescriptorSchema } from '../domain/plan/bucket-backup-plan.contract.js';
 import type { PlanAction } from '../domain/plan/plan.types.js';
@@ -119,7 +120,7 @@ export function reviewGoogleBucketBackupPlan(document: unknown, addresses: strin
     && change.type === change.address.split('.')[0] && equal(change.change.actions, [Object.hasOwn(owned, change.address) ? 'no-op' : 'create'])) && !selected.size;
 }
 
-interface AccessStage { environmentId: string; storageName: string; setup: GcpProjectSetupParams; review: BackupAccessReview }
+interface AccessStage { environmentId: string; storageName: string; setup: Omit<GcpProjectSetupParams, 'authorization' | 'authorizationPolicy'>; review: BackupAccessReview }
 async function reviewApplicationAccess(exposure: GoogleBackupRuntimeExposure, project: Project, token: string, environmentId: string,
   verify: () => Promise<boolean>): Promise<AccessStage> {
   const { source, archiveName } = exposure.program;
@@ -246,7 +247,7 @@ export async function planGcpBucketBackups(ctx: CommandContext, params: EnginePl
   const plan = await planCloudBucketBackups(ctx, params, 'gcp', prepareWithGoogleAccount(value => { stage = value; }, reason => { mismatch = reason; }));
   if (mismatch && 'blocked' in plan) return { blocked: [mismatch] };
   if (!stage) return plan;
-  const setup = await runGcpProjectSetup(stage.setup);
+  const setup = await runGcpProjectSetup({ ...stage.setup, authorization: PREVIEW_AUTHORIZATION, authorizationPolicy: 'plan_bound' });
   if (!setup.success || !setup.planId) return { blocked: [setup.error ?? 'Could not review the original Google application storage permission.'] };
   const descriptor = accessDescriptor(stage, setup.planId);
   return recordEnginePlan({ projectId: params.project.id, environmentId: stage.environmentId, environmentName: params.environmentName,
@@ -272,7 +273,7 @@ export async function applyGcpBucketBackups(ctx: CommandContext, params: EngineA
     const result = await executor.execute({ planRunId: params.planId, currentSpecRevision: params.specRevision, confirmActions: params.confirmActions,
       handler: async action => {
         if (action.id !== id) return { success: false, message: 'The saved application access action changed.' };
-        const outcome = await runGcpProjectSetup({ ...selected.setup, confirm: true, gcpSetupPlanId: descriptor.setupPlanId });
+        const outcome = await runGcpProjectSetup({ ...selected.setup, authorization: { mode: 'explicit_confirm', planId: descriptor.setupPlanId }, authorizationPolicy: 'plan_bound' });
         return { success: outcome.success, message: outcome.success ? 'The original Google storage grant now excludes the backup archive. Run hv_plan with scope=backups to review its daily job.' : outcome.error ?? 'The Google storage restriction could not be verified.' };
       } });
     return { kind: 'executed' as const, envName, result };

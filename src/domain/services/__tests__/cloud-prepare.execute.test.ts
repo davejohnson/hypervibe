@@ -195,7 +195,11 @@ describe('runCloudPrepare', () => {
     const observation = checked.workerAccessObservation as { allPresent: boolean; checks: { status: string }[] };
     expect(observation.allPresent).toBe(false);
     expect(observation.checks.map(item => item.status)).toEqual(Array(6).fill('unknown'));
-    for (const options of [{ confirm: true }, { gcpSetupPlanId: 'previous-plan' }, { gcsAccess: 'lifecycle' as const }]) {
+    for (const options of [
+      { authorization: { mode: 'explicit_confirm' as const } },
+      { authorization: { mode: 'browser_approval' as const, planId: 'previous-plan' } },
+      { gcsAccess: 'lifecycle' as const },
+    ]) {
       expect(await runCloudPrepare({ ...input, ...options })).toMatchObject({ success: false });
     }
     const authFailure = await runCloudPrepare({ ...input, adminAccessToken: undefined,
@@ -228,8 +232,9 @@ describe('runCloudPrepare', () => {
   it.each([true, false])('retries a failed Google login as a new preview without transferring approval (selected=%s)', async selected => {
     const project = seedProject();
     if (selected) vi.stubEnv('GOOGLE_APPLICATION_CREDENTIALS', '/private/session-file.json');
-    const failed = await runCloudPrepare({ project, provider: 'cloudrun', region: 'us-west1', confirm: true,
-      adminAuth: 'default', gcpSetupPlanId: 'previous-plan',
+    const failed = await runCloudPrepare({ project, provider: 'cloudrun', region: 'us-west1',
+      authorization: { mode: 'explicit_confirm', planId: 'previous-plan' },
+      adminAuth: 'default',
       defaultAdminAccessTokenProvider: async () => { throw new Error('Could not load the default credentials'); } });
     expect(failed.success).toBe(false);
     expect(setup).not.toHaveBeenCalled();
@@ -240,7 +245,7 @@ describe('runCloudPrepare', () => {
     expect(credentialExample).toBe(`hv_connections project="${project.name}" provider="cloudrun" action="prepare" region="us-west1"`);
     const preview = await runCloudPrepare({ ...retryCall, project, defaultAdminAccessTokenProvider: async () => 'renewed' });
     expect(preview).toMatchObject({ success: true, mode: 'preview', requiresConfirmation: true });
-    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ confirm: false }));
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ authorization: { mode: 'preview' } }));
     expect(setup.mock.calls[0][0]).not.toHaveProperty('gcpSetupPlanId');
   });
 
@@ -452,7 +457,7 @@ describe('runCloudPrepare', () => {
     const preview = await runCloudPrepare(input);
     expect(preview.plan).toMatchObject({ frontendAccess: 'lifecycle', enableApis: ['certificatemanager.googleapis.com', 'compute.googleapis.com'],
       grantRoles: ['roles/certificatemanager.owner','roles/compute.loadBalancerAdmin'], runtimeGrantRoles: [] });
-    for (const extra of [{ environmentProjectId: undefined }, { deployServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL }, { runtimeServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL }, { confirm: true }, { confirm: true, gcpSetupPlanId: 'unused' }]) {
+    for (const extra of [{ environmentProjectId: undefined }, { deployServiceAccountEmail: RUNTIME_SERVICE_ACCOUNT_EMAIL }, { runtimeServiceAccountEmail: DEPLOY_SERVICE_ACCOUNT_EMAIL }, { authorization: { mode: 'explicit_confirm' as const } }, { authorization: { mode: 'explicit_confirm' as const, planId: 'unused' } }]) {
       const refused = await runCloudPrepare({ ...input, ...extra });
       expect(refused).toMatchObject({ success: false, error: expect.stringMatching(/browser approval|saved deployment identity/) });
     }
@@ -508,7 +513,7 @@ describe('runCloudPrepare', () => {
 
   it('requires admin credentials when confirming', async () => {
     const project = seedProject();
-    const payload = await runCloudPrepare({ project, provider: 'cloudrun', confirm: true });
+    const payload = await runCloudPrepare({ project, provider: 'cloudrun', authorization: { mode: 'explicit_confirm' } });
     expect(payload.success).toBe(false);
     expect(String(payload.error)).toContain('adminAuth="default"');
 
@@ -516,7 +521,7 @@ describe('runCloudPrepare', () => {
       project,
       provider: 'cloudrun',
       queueAccess: 'remove',
-      confirm: true,
+      authorization: { mode: 'explicit_confirm' },
     });
     expect(cleanup.requiredAdminPermissions).toEqual([
       'resourcemanager.projects.getIamPolicy',
@@ -526,8 +531,8 @@ describe('runCloudPrepare', () => {
   it('sends only the selected add-on to the saved project setup boundary', async () => {
     const project = seedProject();
     await runCloudPrepare({ project, provider: 'cloudrun', gcsAccess: 'inspect', adminAccessToken: 'private-admin-token' });
-    const submitted = setup.mock.lastCall?.[0] as { confirm: boolean; contribution: { id: string; configuration: { files: unknown; resources: unknown } }; auth: { env: unknown } };
-    expect(submitted.confirm).toBe(false);
+    const submitted = setup.mock.lastCall?.[0] as { authorization: { mode: string }; contribution: { id: string; configuration: { files: unknown; resources: unknown } }; auth: { env: unknown } };
+    expect(submitted.authorization).toEqual({ mode: 'preview' });
     expect(submitted.contribution.id).toBe('prepare-gcs-inspect');
     expect(JSON.stringify(submitted.contribution)).toContain('roles/storage.viewer');
     expect(JSON.stringify(submitted.contribution)).not.toContain('roles/pubsub.editor');
@@ -539,7 +544,7 @@ describe('runCloudPrepare', () => {
     const fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
     const project = seedProject();
-    const result = await runCloudPrepare({ project, provider: 'cloudrun', gcsAccess: 'inspect', adminAccessToken: 'private-admin-token', confirm: true });
+    const result = await runCloudPrepare({ project, provider: 'cloudrun', gcsAccess: 'inspect', adminAccessToken: 'private-admin-token', authorization: { mode: 'explicit_confirm' } });
     expect(result).toMatchObject({ success: false, error: 'Preview the exact setup again.' });
     expect(fetchMock).not.toHaveBeenCalled();
     expect(new ProjectRepository().findById(project.id)?.policies.cloudPreparation).toBeUndefined();
@@ -556,7 +561,7 @@ describe('runCloudPrepare', () => {
       throw new Error(`Unexpected request ${url}`);
     }));
     const project = seedProject();
-    const result = await runCloudPrepare({ project, provider: 'cloudrun', gcsAccess: 'inspect', adminAccessToken: 'private-admin-token', confirm: true });
+    const result = await runCloudPrepare({ project, provider: 'cloudrun', gcsAccess: 'inspect', adminAccessToken: 'private-admin-token', authorization: { mode: 'explicit_confirm' } });
     expect(result.success).toBe(converged);
     expect(requests.filter(({ method, url }) => method && method !== 'GET' && !url.endsWith(':getIamPolicy'))).toEqual([]);
     expect(Boolean(new ProjectRepository().findById(project.id)?.policies.cloudPreparation)).toBe(converged);
@@ -588,7 +593,7 @@ describe('runCloudPrepare', () => {
       throw new Error(`Unexpected request ${url}`);
     }));
     const result = await runCloudPrepare({ project, provider: 'cloudrun', environmentProjectId: dedicatedId,
-      gcpProjectId: dedicatedId, deployServiceAccountEmail: email, confirm: true, gcsAccess: 'inspect', adminAccessToken: 'test-token' });
+      gcpProjectId: dedicatedId, deployServiceAccountEmail: email, authorization: { mode: 'explicit_confirm' }, gcsAccess: 'inspect', adminAccessToken: 'test-token' });
     expect(result.success, String(result.error)).toBe(true);
     const updated = projects.findById(project.id)!;
     expect(getCloudPreparation(updated, 'cloudrun')).toMatchObject(legacy);
@@ -621,7 +626,9 @@ describe('runCloudPrepare', () => {
   it('previews only the assessment role for the saved runtime and requires the approved plan', async () => {
     const project = assessmentProject();
     const input = { project, provider: 'cloudrun', environmentName: 'live', environmentProjectId: project.name, recaptchaAccess: 'assessments' as const };
-    for (const other of [{ confirm: true }, { confirm: true, gcpSetupPlanId: 'unapproved' },
+    for (const other of [
+      { authorization: { mode: 'explicit_confirm' as const } },
+      { authorization: { mode: 'explicit_confirm' as const, planId: 'unapproved' } },
       { environmentProjectId: undefined }, { deployServiceAccountEmail: assessmentDeploy },
       { runtimeServiceAccountEmail: assessmentRuntime }, { queueAccess: 'lifecycle' as const },
       { vertexAiAccess: 'user' as const }]) {
@@ -634,7 +641,7 @@ describe('runCloudPrepare', () => {
       grantRoles: [], revokeRoles: [], runtimeGrantRoles: ['roles/recaptchaenterprise.agent'],
       runtimeRevokeRoles: [], enableApis: [], runtimeServiceAccountGrantRoles: [],
     } });
-    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ confirm: false,
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ authorization: { mode: 'preview' }, authorizationPolicy: 'browser_only',
       contribution: expect.objectContaining({ id: 'prepare-recaptcha-assessments' }) }));
   });
 
@@ -655,7 +662,7 @@ describe('runCloudPrepare', () => {
   it('reports only verified assessment access and never reports a working form', async () => {
     const project = assessmentProject();
     const input = { project, provider: 'cloudrun', environmentName: 'live', environmentProjectId: project.name,
-      recaptchaAccess: 'assessments' as const, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: 'saved-setup', adminAuth: 'default' as const };
+      recaptchaAccess: 'assessments' as const, authorization: { mode: 'browser_approval' as const, planId: 'saved-setup' }, adminAuth: 'default' as const };
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (url.endsWith(':getIamPolicy')) return Response.json({ etag: 'project', version: 1,
         bindings: [{ role: 'roles/recaptchaenterprise.agent', members: ['serviceAccount:' + assessmentRuntime] }] });

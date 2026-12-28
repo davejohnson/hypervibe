@@ -12,7 +12,7 @@
  *   - GET      /v1/organizations/me
  *   - GET      /v1/organizations/workspaces?include_default=true
  *   - GET/POST /v1/organizations/service_accounts
- *   - POST     /v1/organizations/service_accounts/{id}/workspaces
+ *   - GET/POST /v1/organizations/service_accounts/{id}/workspaces
  *   - GET/POST /v1/organizations/federation_issuers
  *   - GET/POST /v1/organizations/federation_rules
  */
@@ -435,20 +435,24 @@ export async function provisionAnthropicWorkloadIdentity(params: {
     }
   };
 
-  async function listPaginated<T extends { id: string }>(pathBase: string, extraQuery = ''): Promise<T[]> {
+  async function listPaginated<T>(pathBase: string): Promise<T[]> {
     const items: T[] = [];
-    let afterId: string | undefined;
+    // Organization workspaces use IDs. WIF resources use opaque page tokens.
+    const byId = pathBase === '/organizations/workspaces';
+    const query = new URLSearchParams({ limit: '100' });
+    if (byId) query.set('include_default', 'true');
     for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
-      const sep = extraQuery ? `&${extraQuery}` : '';
-      const afterQuery = afterId ? `&after_id=${encodeURIComponent(afterId)}` : '';
-      const res = await call<{ data?: T[]; has_more?: boolean; last_id?: string | null }>(
-        `${pathBase}?limit=100${sep}${afterQuery}`
+      const res = await call<{ data?: T[]; has_more?: boolean; last_id?: string | null; next_page?: string | null }>(
+        `${pathBase}?${query}`
       );
       if (!Array.isArray(res.data)) throw new Error('Anthropic returned an incomplete list.');
       items.push(...res.data);
-      if (!res.has_more) return items;
-      if (!res.last_id || !res.data.length) break;
-      afterId = res.last_id;
+      if (byId ? res.has_more === false : res.next_page === null) return items;
+      const cursor = byId ? res.last_id : res.next_page;
+      if ((byId && res.has_more !== true) || typeof cursor !== 'string' || !cursor) {
+        throw new Error('Anthropic returned an incomplete list.');
+      }
+      query.set(byId ? 'after_id' : 'page', cursor);
     }
     throw new Error('Hypervibe could not check every Anthropic page. No further setup was attempted.');
   }
@@ -461,8 +465,7 @@ export async function provisionAnthropicWorkloadIdentity(params: {
 
   // 2. Resolve target workspace (include_default=true is required so Default Workspace appears)
   const workspaces = (await listPaginated<{ id: string; name?: string; archived_at?: string | null }>(
-    '/organizations/workspaces',
-    'include_default=true'
+    '/organizations/workspaces'
   )).filter((w) => !w.archived_at);
   if (workspaces.length === 0) {
     throw new Error('No active Anthropic workspaces were found in this organization.');
@@ -483,10 +486,13 @@ export async function provisionAnthropicWorkloadIdentity(params: {
     throw new Error(`This Anthropic organization has multiple workspaces (${choices}). Pass scope="<wrkspc_id>" to pick one.`);
   }
 
+  if (!workspace.id) throw new Error('Anthropic did not return the selected workspace ID.');
   const rules = (await listPaginated<{
     id: string;
     issuer_id?: string;
-    workspace_id?: string;
+    workspace_id?: string | null;
+    workspace_ids: string[];
+    applies_to_all_workspaces: boolean;
     oauth_scope?: string;
     archived_at?: string | null;
     target?: { type?: string; service_account_id?: string };
@@ -502,34 +508,68 @@ export async function provisionAnthropicWorkloadIdentity(params: {
 
   // 3. Reuse or create the developer service account
   const saSlug = oidcResourceSlug('hypervibe', resourceTarget(params.projectName, params.target, resolved.targetSlug));
-  const serviceAccounts = (await listPaginated<{ id: string; name?: string; archived_at?: string | null }>(
-    '/organizations/service_accounts'
-  )).filter((sa) => !sa.archived_at);
+  type ServiceAccount = { id: string; name: string; organization_role: string; archived_at?: string | null };
+  const serviceAccounts = (await listPaginated<ServiceAccount>('/organizations/service_accounts'))
+    .filter((sa) => !sa.archived_at);
   let serviceAccount = serviceAccounts.find((sa) => sa.name === saSlug);
   let createdServiceAccount = false;
   if (!serviceAccount) {
-    serviceAccount = await call<{ id: string; name: string }>('/organizations/service_accounts', 'POST', {
+    serviceAccount = await call<ServiceAccount>('/organizations/service_accounts', 'POST', {
       name: saSlug,
       organization_role: 'developer',
       description: `Keyless service account created by Hypervibe for ${params.projectName}`,
     });
     createdServiceAccount = true;
   }
-  if (workspace.name?.toLowerCase() !== 'default workspace') {
-    try {
-      await call(
-        `/organizations/service_accounts/${encodeURIComponent(serviceAccount.id)}/workspaces`,
-        'POST',
-        { workspace_id: workspace.id }
-      );
-    } catch (err) {
-      // HTTP 409 means the service account is already a member of this workspace.
-      if ((err as { status?: number }).status !== 409) throw err;
+  if (!serviceAccount.id || serviceAccount.name !== saSlug || serviceAccount.organization_role !== 'developer' || serviceAccount.archived_at) {
+    throw new Error('Hypervibe could not verify the Anthropic developer service account.');
+  }
+
+  // A membership can also activate pre-existing rules from other issuers.
+  let issuerObj = matchingIssuers[0];
+  const workspaceRules = rules.filter(r => {
+    if (r.target?.service_account_id !== serviceAccount.id) return false;
+    if (typeof r.applies_to_all_workspaces !== 'boolean' || !Array.isArray(r.workspace_ids)) {
+      throw new Error('Anthropic did not confirm which workspaces a federation rule can access.');
+    }
+    return r.applies_to_all_workspaces || r.workspace_ids.includes(workspace.id) || r.workspace_id === workspace.id;
+  });
+  let rule: { id: string } | undefined = workspaceRules.find(
+    (r) => issuerObj && r.issuer_id === issuerObj.id
+      && !r.applies_to_all_workspaces
+      && (r.workspace_ids.length ? r.workspace_ids.length === 1 && r.workspace_ids[0] === workspace.id : r.workspace_id === workspace.id)
+      && r.oauth_scope === 'workspace:developer'
+      && r.target?.type === 'service_account'
+      && (r.match?.audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE) === resolved.audience
+      && !r.match?.subject_prefix
+      && !r.match?.condition
+      && sameStringRecord(r.match?.claims, resolved.claims)
+  );
+
+  // POST replaces an existing role. Check membership first, including the implicit default workspace.
+  type Membership = { service_account_id: string; workspace_id: string; workspace_role: string; implicit?: boolean | null };
+  const membershipsPath = `/organizations/service_accounts/${encodeURIComponent(serviceAccount.id)}/workspaces`;
+  const memberships = await listPaginated<Membership>(membershipsPath);
+  if (memberships.some(m => m.service_account_id !== serviceAccount.id || !m.workspace_id)) {
+    throw new Error('Anthropic returned an unexpected workspace membership.');
+  }
+  const current = memberships.find(m => m.workspace_id === workspace.id);
+  const role = 'workspace_developer';
+  if (current) {
+    if (current.workspace_role !== role && !(current.implicit === true && current.workspace_role === 'workspace_user')) {
+      throw new Error('The Anthropic service account already has a different workspace role. Review it in Claude Console. Hypervibe left it unchanged.');
+    }
+  } else {
+    if (workspaceRules.some(r => r !== rule)) {
+      throw new Error('Adding this service account to the workspace could enable another federation rule. Review its rules in Claude Console first.');
+    }
+    const added = await call<Membership>(membershipsPath, 'POST', { workspace_id: workspace.id, workspace_role: role });
+    if (added.service_account_id !== serviceAccount.id || added.workspace_id !== workspace.id || added.workspace_role !== role) {
+      throw new Error('Anthropic did not confirm the requested workspace membership. Check the service account in Claude Console.');
     }
   }
 
   // 4. Reuse or create the OIDC federation issuer
-  let issuerObj = matchingIssuers[0];
   let createdIssuer = false;
   if (!issuerObj) {
     issuerObj = await call<{ id: string }>('/organizations/federation_issuers', 'POST', {
@@ -540,17 +580,7 @@ export async function provisionAnthropicWorkloadIdentity(params: {
     createdIssuer = true;
   }
 
-  // 5. Reuse or create the federation rule (explicitly omits event_name: push so manual verification works)
-  let rule = rules.find(
-    (r) => r.issuer_id === issuerObj.id
-      && r.workspace_id === workspace.id && r.oauth_scope === 'workspace:developer'
-      && r.target?.type === 'service_account'
-      && r.target?.service_account_id === serviceAccount.id
-      && (r.match?.audience ?? ANTHROPIC_WIF_DEFAULT_AUDIENCE) === resolved.audience
-      && !r.match?.subject_prefix
-      && !r.match?.condition
-      && sameStringRecord(r.match?.claims, resolved.claims)
-  );
+  // 5. Create a missing rule without pinning event_name to push so manual verification works.
   let createdRule = false;
   if (!rule) {
     rule = await call<{ id: string }>('/organizations/federation_rules', 'POST', {

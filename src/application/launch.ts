@@ -33,6 +33,8 @@ import type { Project } from '../domain/entities/project.entity.js';
 import { effectiveBranchCiAutoDeploy, type ProjectSpec, type EnvironmentSpec } from '../domain/spec/spec.schema.js';
 import { requiresActionConfirmation, type PlanAction } from '../domain/plan/plan.types.js';
 import { ConvergeExecutor, type ActionReceipt } from '../domain/plan/converge.executor.js';
+import { isConfirmedAuthorization } from '../domain/plan/setup-authorization.js';
+import { resolveLaunchSetupAuthorization } from './setup-authorization.js';
 import { runGcpBootstrap } from '../domain/services/gcp-bootstrap.service.js';
 import { runCloudPrepare } from '../domain/services/cloud-prepare.execute.js';
 import { connectCloudflareInBrowser, type LocalConnectResult } from './local-connect-page.js';
@@ -294,7 +296,7 @@ async function runLaunch(ctx: CommandContext, params: {
 
   const prepared = environmentSpec.hosting.provider === 'azure' ? await prepareAzureLaunch(params, approvedAccess)
     : environmentSpec.hosting.provider === 'aws' ? await prepareAwsLaunch(ctx, params, approvedAccess)
-      : await prepareGcpLaunch(ctx, params, environmentSpec, approvedAccess, resourceAccess);
+      : await prepareGcpLaunch(ctx, params, environmentSpec, resourceAccess);
   if (prepared) return prepared;
   if (cloud) {
     const dnsAccess = await prepareLaunchDns(ctx, params, environmentSpec);
@@ -463,12 +465,8 @@ async function prepareLaunchDns(ctx: CommandContext, params: Parameters<typeof r
 }
 
 /** Google Cloud project, region, DNS and add-on access. Returns a stop point, or undefined once everything is in place. */
-function browserAccessPlan(params: { browserAccess?: string; gcpSetupPlanId?: string }, access: string) {
-  if (params.gcpSetupPlanId && params.browserAccess === access) return { gcpSetupPlanId: params.gcpSetupPlanId, requireBrowserApproval: true };
-}
-
 async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof runLaunch>[1], environmentSpec: EnvironmentSpec,
-  approvedAccess: Set<string>, resourceAccess: Array<{ id: string; label: string }>): Promise<LaunchResult | undefined> {
+  resourceAccess: Array<{ id: string; label: string }>): Promise<LaunchResult | undefined> {
   // 1. Select billing, then review and approve the exact project setup plan.
   const targetProjectId = gcpEnvironmentProject(params.spec, params.environmentName,
     name => ctx.repos.environments.findByProjectAndName(params.project.id, name)?.platformBindings);
@@ -513,13 +511,18 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
         ...(preview.orgPolicyPreflight ? { orgPolicyPreflight: preview.orgPolicyPreflight } : {}),
       };
     }
-    const setupPlanId = !params.browserAccess || params.browserAccess === 'gcp-setup' ? params.gcpSetupPlanId : undefined;
-    const browserSetup = Boolean(setupPlanId) && !approvedAccess.has('gcp-setup');
-    const setupApproved = approvedAccess.has('gcp-setup') || browserSetup;
-    const setup = await runGcpBootstrap({ ...bootstrapTarget, region, project: params.project, spec: params.spec, preflightEnvironment: params.environmentName, gcpProjectId: target, billingAccountName: params.billingAccountName, confirm: setupApproved,
+    const setupAuth = resolveLaunchSetupAuthorization(params, 'gcp-setup');
+    const setupApproved = isConfirmedAuthorization(setupAuth);
+    const setup = await runGcpBootstrap({
+      ...bootstrapTarget,
+      region,
+      project: params.project,
+      spec: params.spec,
+      preflightEnvironment: params.environmentName,
+      gcpProjectId: target,
+      billingAccountName: params.billingAccountName,
       addons: bootstrapAddons,
-      ...(setupPlanId ? { gcpSetupPlanId: setupPlanId } : {}),
-      ...(browserSetup && { requireBrowserApproval: true }),
+      authorization: setupAuth,
     });
     if (!setup.success) return {
       status: 'blocked', message: String(setup.error ?? 'GCP setup failed.'), details: setup,
@@ -551,10 +554,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
   // A connected project can host several environments in different regions.
   // Each regional repository belongs to retained project-shared engine state.
   if (!isCloudPreparedForRegion(ctx.repos.projects.findById(params.project.id) ?? params.project, region, environmentProjectId)) {
-    const browser = browserAccessPlan(params, 'gcp-region');
-    const confirm = Boolean(browser) || approvedAccess.has('gcp-region');
+    const regionAuth = resolveLaunchSetupAuthorization(params, 'gcp-region');
+    const confirm = isConfirmedAuthorization(regionAuth);
     const prepared = await runCloudPrepare({ ...preparationTarget, project: params.project, provider: 'cloudrun',
-      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), region, adminAuth: 'default', confirm, ...browser });
+      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), region, adminAuth: 'default', authorization: regionAuth });
     if (!prepared.success) return { status: 'blocked', message: String(prepared.error ?? 'Regional Google Cloud setup failed.'), details: prepared };
     if (!confirm) return { status: 'needs_access', accessId: 'gcp-region',
       access: `Prepare build resources in ${region} using this saved OpenTofu plan. Shared resources in other regions are retained.`, grants: prepared };
@@ -565,8 +568,9 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
     if (secretScopeBlocker) return { status: 'blocked', message: secretScopeBlocker };
     const deploy = adapter.engineDeploymentIdentity();
     const accountEnvironment = environment ?? ctx.repos.environments.create({ projectId: params.project.id, name: params.environmentName });
+    const runtimeAuth = resolveLaunchSetupAuthorization(params, 'gcp-runtime');
     const setup = await prepareGcpEnvironmentRuntime(ctx, params.project, accountEnvironment, environmentSpec, connection.projectId, deploy,
-      browserAccessPlan(params, 'gcp-runtime')?.gcpSetupPlanId);
+      runtimeAuth.mode === 'browser_approval' ? runtimeAuth : undefined);
     if (!setup.success) return { status: 'blocked', message: setup.error ?? 'Google Cloud runtime setup failed.' };
     if (!('ready' in setup)) return { status: 'needs_access', accessId: 'gcp-runtime',
       access: `Give ${params.environmentName} its own Google Cloud account for running the app.`, grants: { ...setup },
@@ -624,10 +628,10 @@ async function prepareGcpLaunch(ctx: CommandContext, params: Parameters<typeof r
       if (access.state === 'ready') continue;
       if (access.state === 'blocked') return { status: 'blocked', message: access.message };
     } else if (request.ready(ctx.repos.projects.findById(params.project.id) ?? params.project, environmentProjectId)) continue;
-    const browser = browserAccessPlan(params, request.id);
-    const confirm = Boolean(browser) || approvedAccess.has(request.id);
+    const accessAuth = resolveLaunchSetupAuthorization(params, request.id);
+    const confirm = isConfirmedAuthorization(accessAuth);
     const result = await runCloudPrepare({ ...preparationTarget, region, project: params.project, provider: 'cloudrun',
-      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', confirm, ...browser });
+      gcpProjectId: targetProjectId ?? await scopedGcpProjectId(params.project), ...request.options, adminAuth: 'default', authorization: accessAuth });
     if (!result.success) return { status: 'blocked', message: String(result.error ?? 'Google Cloud access setup failed.'), details: result };
     if (!confirm) return { status: 'needs_access', accessId: request.id, access: request.description, grants: result };
     if (request.id === 'storage-s3') {
@@ -820,12 +824,12 @@ async function ensureCiRelease(ctx: CommandContext, params: Parameters<typeof ru
       runtimeServiceAccountEmail: context.runtimeServiceAccountEmail, ...(scoped && { scoped }) };
     const trust = gcpReleaseTrust(repositoryId, repository, releases, scoped);
     const { transferredFrom, recordedIdentities, transferredEnvironments } = reviewedReleaseOwners(ctx, access);
-    const browser = browserAccessPlan(params, 'ci-release');
-    if (browser || transferredFrom || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
-      const confirm = Boolean(browser) || params.approveAccess?.includes('ci-release') === true;
+    const ciAuth = resolveLaunchSetupAuthorization(params, 'ci-release');
+    if (ciAuth.mode === 'browser_approval' || transferredFrom || !ci || ci.trust !== trust || !matchesAppliedCiReleaseAccess(access, ci)) {
+      const confirm = isConfirmedAuthorization(ciAuth);
       const granted = await grantCiReleaseAccess({
         ...access, transferredFrom, recordedIdentities, verifyPublishedWorkflows: () => verifyPublishedGcpWorkflows(github.adapter, repository, observed.default_branch, recordedIdentities),
-        projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), confirm, ...browser,
+        projectName: params.project.name, adminToken: await getDefaultAdminAccessToken(), authorization: ciAuth,
       });
       if (!confirm && !granted.ciReleaseAlreadyCurrent) return {
         status: 'needs_access', accessId: 'ci-release',

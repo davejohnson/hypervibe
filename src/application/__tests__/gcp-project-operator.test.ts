@@ -136,7 +136,7 @@ it('opens the cloned Google environment with the teammate’s Google identity an
   // Exercise real preparation member selection, stopping before administrator access.
   const prepare = googleSignIn.runCloudPrepare;
   const regionPreparation = vi.spyOn(googleSignIn,'runCloudPrepare').mockImplementation(params =>
-    prepare({ ...params, confirm:true, adminAuth:undefined }));
+    prepare({ ...params, authorization: { mode: 'explicit_confirm' }, adminAuth:undefined }));
   const launched = await launchEnvironment(ctx,{project,spec,specRevision:1,environmentName:'staging'});
   expect(launched).toMatchObject({status:'blocked',message:expect.stringContaining('deploy service account email')});
   expect(launched).not.toHaveProperty('details.plan');

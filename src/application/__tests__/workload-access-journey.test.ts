@@ -381,7 +381,7 @@ describe('cross-cloud workload-access lifecycle journey', () => {
       environmentName: 'staging',
       gcpProjectId,
       adminToken: async () => 'unused-token',
-      confirmation: { confirm: false },
+      authorization: { mode: 'preview' },
       dependencies: {
         setup: async () => {
           setupCalled = true;

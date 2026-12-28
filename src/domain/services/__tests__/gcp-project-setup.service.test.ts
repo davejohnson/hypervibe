@@ -25,6 +25,7 @@ function contribution(name: string): EngineConfiguration {
 function parameters(name: string): GcpProjectSetupParams {
   return { projectId: 'local-project', gcpProjectId: 'example-project', dataDir: directory,
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: 'secret' }, redact: ['secret'] },
+    authorization: { mode: 'preview' },
     contribution: { id: name, configuration: contribution(name) } };
 }
 function engine() {
@@ -47,7 +48,7 @@ describe('one saved project setup plan', () => {
       const params = { ...base, contribution: { id: 'iap-api', configuration }, verifyBrowserAccess: async () => verified };
       const preview = await runGcpProjectSetup(params, { engine: managed });
       if (!preview.success) throw new Error(preview.error);
-      const result = await runGcpProjectSetup({ ...params, confirm: true, gcpSetupPlanId: preview.planId }, { engine: managed });
+      const result = await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm', planId: preview.planId } }, { engine: managed });
       expect(result.success).toBe(verified);
       expect(read()).toEqual(verified ? configuration : undefined);
     }
@@ -65,7 +66,7 @@ describe('one saved project setup plan', () => {
         ...(remove && { allowDestroyAddresses: [grant.address] }) };
       const plan = await runGcpProjectSetup(params, { engine: managed });
       if (!plan.success) throw new Error(plan.error);
-      return runGcpProjectSetup({ ...params, confirm: true, gcpSetupPlanId: plan.planId }, { engine: managed });
+      return runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm', planId: plan.planId } }, { engine: managed });
     };
     expect((await change(false, true)).success).toBe(true);
     const generate = managed.plan.getMockImplementation();
@@ -138,7 +139,7 @@ describe('one saved project setup plan', () => {
     const directoryOfPlan = path.dirname(preview.htmlPath!);
     const intent = fs.readdirSync(directoryOfPlan).find(file => /^setup-[a-f0-9]{64}\.json$/.test(file))!;
     const native = JSON.parse(fs.readFileSync(path.join(directoryOfPlan, intent), 'utf8'));
-    const confirm = { ...params, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: id };
+    const confirm = { ...params, authorization: { mode: 'browser_approval' as const, planId: id } };
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
     const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, id, native);
     recordReviewApproval(directory, id, digest, digest, () => true);
@@ -177,7 +178,7 @@ describe('one saved project setup plan', () => {
     const saved = JSON.parse(fs.readFileSync(path.join(plans, intent), 'utf8'));
     const digest = reviewDigest('setup', params.projectId, params.gcpProjectId, id, saved);
     recordReviewApproval(directory, id, digest, digest, () => true);
-    const confirm = { ...params, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: id,
+    const confirm = { ...params, authorization: { mode: 'browser_approval' as const, planId: id },
       observeRecaptchaApiEnabled: async () => enabled };
 
     const write = reviewJournal.recordSetupReviewExecution;
@@ -191,7 +192,7 @@ describe('one saved project setup plan', () => {
     } finally { interrupted.mockRestore(); }
 
     expect(enabled).toBe(true);
-    expect(await runGcpProjectSetup({ ...confirm, gcpSetupPlanId: 'setup-incorrect' }, { engine: managed })).toMatchObject({ success: false });
+    expect(await runGcpProjectSetup({ ...confirm, authorization: { mode: 'browser_approval', planId: 'setup-incorrect' } }, { engine: managed })).toMatchObject({ success: false });
     enabled = false;
     expect(await runGcpProjectSetup(confirm, { engine: managed })).toMatchObject({ success: false });
     expect(managed.apply).toHaveBeenCalledTimes(1);
@@ -212,19 +213,19 @@ describe('one saved project setup plan', () => {
     const html = fs.readFileSync(reportPath, 'utf8');
     expect(html).toContain('access:storage');
     expect(html).not.toContain('GOOGLE_OAUTH_ACCESS_TOKEN');
-    const confirmed = await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed });
+    const confirmed = await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed });
     expect(confirmed).toMatchObject({ success: true, planId: preview.planId, htmlPath: reportPath });
     expect(fs.readFileSync(reportPath, 'utf8')).toBe(html);
     expect(managed.plan).toHaveBeenCalledTimes(1);
     expect(managed.apply).toHaveBeenCalledWith(expect.objectContaining({ planId: preview.planId, approvedAddresses: ['google_project_iam_member.storage'] }));
-    expect((await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed })).success).toBe(false);
+    expect((await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed })).success).toBe(false);
     expect(managed.apply).toHaveBeenCalledTimes(1);
   });
   it('rejects confirmation with changed scope before planning or applying', async () => {
     const managed = engine();
     const params = parameters('storage');
     await runGcpProjectSetup(params, { engine: managed });
-    const result = await runGcpProjectSetup({ ...params, gcpProjectId: 'other-project', confirm: true }, { engine: managed });
+    const result = await runGcpProjectSetup({ ...params, gcpProjectId: 'other-project', authorization: { mode: 'explicit_confirm' } }, { engine: managed });
     expect(result.success).toBe(false);
     expect(managed.plan).toHaveBeenCalledTimes(1);
     expect(managed.apply).not.toHaveBeenCalled();
@@ -235,7 +236,7 @@ describe('one saved project setup plan', () => {
     const first = await runGcpProjectSetup(params, { engine: managed });
     const second = await runGcpProjectSetup(params, { engine: managed });
     expect(first.planId).not.toBe(second.planId);
-    expect((await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed })).planId).toBe(second.planId);
+    expect((await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed })).planId).toBe(second.planId);
     for (const preview of [first, second]) {
       fs.writeFileSync(preview.htmlPath!, 'damaged');
       const reopened = findSavedSetupReport(params.projectId, params.gcpProjectId, preview.planId!, 'renamed project', directory);
@@ -245,7 +246,7 @@ describe('one saved project setup plan', () => {
     expect(findSavedSetupReport('other', params.gcpProjectId, first.planId!, undefined, directory)).toBeUndefined();
     expect(findSavedSetupReport(params.projectId, 'other-project', first.planId!, undefined, directory)).toBeUndefined();
     expect(findSavedSetupReport(params.projectId, params.gcpProjectId, '../' + first.planId, undefined, directory)).toBeUndefined();
-    expect((await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed })).success).toBe(false);
+    expect((await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed })).success).toBe(false);
     expect(managed.plan).toHaveBeenCalledTimes(2);
     expect(managed.apply).toHaveBeenCalledTimes(1);
   });
@@ -314,11 +315,11 @@ describe('one saved project setup plan', () => {
     fs.writeFileSync(unrelated, 'original');
     fs.unlinkSync(preview.htmlPath!);
     fs.symlinkSync(unrelated, preview.htmlPath!);
-    expect((await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed })).success).toBe(false);
+    expect((await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed })).success).toBe(false);
     expect(fs.readFileSync(unrelated, 'utf8')).toBe('original');
     expect(managed.apply).not.toHaveBeenCalled();
     fs.unlinkSync(preview.htmlPath!);
-    const retried = await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed });
+    const retried = await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed });
     expect(retried).toMatchObject({ success: true, planId: preview.planId });
     expect(managed.plan).toHaveBeenCalledTimes(1);
   });
@@ -333,7 +334,7 @@ describe('one saved project setup plan', () => {
       return plan(input);
     });
     expect((await runGcpProjectSetup(params, { engine: managed })).success).toBe(false);
-    const confirmed = await runGcpProjectSetup({ ...params, confirm: true }, { engine: managed });
+    const confirmed = await runGcpProjectSetup({ ...params, authorization: { mode: 'explicit_confirm' } }, { engine: managed });
     expect(confirmed).toMatchObject({ success: true, planId: first.planId });
     expect(managed.apply).toHaveBeenCalledOnce();
   });
@@ -351,7 +352,7 @@ describe('one saved project setup plan', () => {
     if (!grant) throw new Error('Missing grant');
     grant.name = 'user:private@example.org roles/storage.admin';
     await runGcpProjectSetup(storage, { engine: managed });
-    await runGcpProjectSetup({ ...storage, confirm: true }, { engine: managed });
+    await runGcpProjectSetup({ ...storage, authorization: { mode: 'explicit_confirm' } }, { engine: managed });
     const result = await runGcpProjectSetup(parameters('queue'), { engine: managed });
     expect(result.success).toBe(false);
     expect(result.error).toContain('create google_project_iam_member.storage');
@@ -417,8 +418,8 @@ describe('one saved project setup plan', () => {
     const second = parameters('queue');
     await runGcpProjectSetup(first, { engine: managed });
     await runGcpProjectSetup(second, { engine: managed });
-    await runGcpProjectSetup({ ...second, confirm: true }, { engine: managed });
-    expect((await runGcpProjectSetup({ ...first, confirm: true }, { engine: managed })).success).toBe(false);
+    await runGcpProjectSetup({ ...second, authorization: { mode: 'explicit_confirm' } }, { engine: managed });
+    expect((await runGcpProjectSetup({ ...first, authorization: { mode: 'explicit_confirm' } }, { engine: managed })).success).toBe(false);
     expect(managed.apply).toHaveBeenCalledTimes(1);
   });
 });

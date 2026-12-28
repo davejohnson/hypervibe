@@ -135,7 +135,7 @@ function privateBrowser() {
   const finish = vi.fn((ok: boolean) => ok);
   let commit: (() => void) | undefined;
   const run = vi.spyOn(setup, 'runGcpProjectSetup').mockImplementation(async params => {
-    if (!params.confirm) return { success: true, mode: 'preview', planId };
+    if (params.authorization.mode === 'preview') return { success: true, mode: 'preview', planId };
     commit?.();
     saved.set(params.contribution.id, params.contribution.configuration);
     return { success: finish(await params.verifyBrowserAccess?.() === true), mode: 'confirm', planId };
@@ -175,7 +175,8 @@ it('prepares only the API and its service identity before a separate private ser
   expect(blocked()).toMatch(/prepare/);
   expect(await call('prepare')).toMatchObject({ ok: true });
   const setup = run.mock.calls[0]?.[0];
-  expect(setup?.confirm).toBe(false);
+  expect(setup?.authorization).toEqual({ mode: 'preview' });
+  expect(setup?.authorizationPolicy).toBe('browser_only');
   expect(Object.keys(setup?.contribution.configuration.resources ?? {})).toEqual([
     'google_project_service.iap_googleapis_com', 'google_project_service_identity.iap_googleapis_com',
   ]);
@@ -191,15 +192,19 @@ it('limits browser approval to the signed-in person and exact service and checks
   expect(await call('grant')).toMatchObject({ ok: true, data: { planId } });
   const preview = run.mock.calls[0]?.[0];
   if (!preview) throw new Error('Missing preview');
-  expect(preview.confirm).toBe(false);
+  expect(preview.authorization).toEqual({ mode: 'preview' });
+  expect(preview.authorizationPolicy).toBe('browser_only');
   expect(Object.keys(preview.contribution.configuration.resources)).toHaveLength(1);
   const config = JSON.stringify(preview.contribution.configuration.files);
   expect(config).toContain('"member":"user:team@example.org"');
   expect(config).toContain('"cloud_run_service_name":"web-test"');
   expect(config).not.toContain('token-42-first');
   expect(await call('grant', { gcpSetupPlanId: planId })).toMatchObject({ ok: false });
-  expect(run.mock.calls[1]?.[0]).toMatchObject({ confirm: true, requireBrowserApproval: true, gcpSetupPlanId: planId,
-    authenticationScope: preview.authenticationScope });
+  expect(run.mock.calls[1]?.[0]).toMatchObject({
+    authorization: { mode: 'browser_approval', planId },
+    authorizationPolicy: 'browser_only',
+    authenticationScope: preview.authenticationScope,
+  });
   expect(finish).toHaveBeenCalledWith(false);
   members.push('user:team@example.org');
   expect(browserAccessBlocker(env, project.projectId, region)).toMatch(/Revoke/);

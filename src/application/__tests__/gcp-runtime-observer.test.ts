@@ -34,8 +34,9 @@ beforeEach(() => {
   scope = { provider: 'cloudrun', projectId: 'hv-test-project', environmentId: 'us-central1', services: { api: { serviceId: 'web-v2' }, daily: { jobName: 'daily-902' } } };
   vi.mocked(getGcpProjectSetupContribution).mockImplementation(() => previous);
   setup.mockImplementation(async (params) => {
-    if (params.confirm) previous = params.contribution.configuration;
-    return { success: true, mode: params.confirm ? 'confirm' : 'preview', planId: 'reviewed', actions: [] };
+    const confirmed = params.authorization.mode !== 'preview';
+    if (confirmed) previous = params.contribution.configuration;
+    return { success: true, mode: confirmed ? 'confirm' : 'preview', planId: 'reviewed', actions: [] };
   });
 });
 
@@ -256,7 +257,7 @@ it('adds reviewed email to an existing dashboard, rotates it and removes only th
   env.alarmEmail = 'ops@example.org';
   const preview = await planGcpRuntimeObserver(context, params);
   expect(preview).toMatchObject({ requiresConfirm: true, reason: expect.stringContaining('ops@example.org') });
-  expect(input().confirm).toBe(false);
+  expect(input().authorization).toEqual({ mode: 'preview' });
   expect(record).toHaveBeenCalledTimes(1);
   const address = channel();
   if (!address) throw new Error('Missing email channel');
@@ -312,7 +313,7 @@ it('upgrades a 0.1.53 worker dashboard with only the reviewed memory alert', asy
     requiresConfirm: true, reason: expect.stringContaining('out-of-memory'),
   });
   const review = setup.mock.lastCall?.[0];
-  expect(review?.confirm).toBe(false);
+  expect(review?.authorization).toEqual({ mode: 'preview' });
   expect(review?.allowDestroyAddresses).toEqual([]);
   expect(review?.contribution.configuration).toMatchObject(original);
   const added = Object.entries(review?.contribution.configuration.resources ?? {})
@@ -341,7 +342,7 @@ it('previews without forwarding launch approval and permits an empty, never-appl
   const params = { project, spec: selected, environmentName: 'dev', approveAccess: ['runtime-observer'], gcpSetupPlanId: 'prior-review' };
   const preview = await planGcpRuntimeObserver(context, params);
   expect(preview).toMatchObject({ requiresConfirm: true });
-  expect(setup.mock.lastCall![0].confirm).toBe(false);
+  expect(setup.mock.lastCall![0].authorization).toEqual({ mode: 'preview' });
   expect(previous).toBeUndefined();
   selected.environments.dev!.services = {};
   scope = {};
