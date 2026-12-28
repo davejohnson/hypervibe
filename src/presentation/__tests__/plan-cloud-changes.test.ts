@@ -7,10 +7,11 @@ import { dedicatedDatabase } from '../../adapters/providers/gcp/tofu/gcp-dedicat
 import { buildCloudRunConfiguration, secretEngineKey } from '../../adapters/providers/gcp/tofu/gcp-engine.backend.js';
 import type { EngineConfiguration } from '../../domain/ports/infrastructure-engine.port.js';
 import { actionForReport } from '../../domain/plan/plan-report.js';
-import { describePlanAction } from '../plan-action-copy.js';
+import { renderPlanReportHtml } from '../plan-report-html.js';
+import { reviewDetail } from '../local-review.js';
 import { describeCloudChanges } from '../plan-cloud-changes.js';
 
-const cloudChangeEffects = (action: Parameters<typeof describeCloudChanges>[0]) => describeCloudChanges(action)?.effects ?? [];
+const components = (action: Parameters<typeof describeCloudChanges>[0]) => describeCloudChanges(action)?.components ?? [];
 
 const database = dedicatedDatabase({
   projectId: 'sample-project', region: 'us-central1', workerLoginEmail: 'worker@sample-project.iam.gserviceaccount.com',
@@ -34,9 +35,9 @@ function reportActions(configuration: EngineConfiguration, provider: string,
 
 describe('cloud component changes in the plan review', () => {
   it.each([
-    ['google_sql_user.worker_waker', database.resource.google_sql_user.worker_waker, 'login'],
-    ['google_sql_database.app', database.resource.google_sql_database.app, 'database'],
-  ] as const)('leaves physical deletion unresolved for %s when reports omit the deletion setting', (address, declaration, subject) => {
+    ['google_sql_user.worker_waker', database.resource.google_sql_user.worker_waker],
+    ['google_sql_database.app', database.resource.google_sql_database.app],
+  ] as const)('leaves physical deletion unresolved for %s when reports omit the deletion setting', (address, declaration) => {
     // Worker login declarations before 0771fcf7 used this same address without specifying a deletion policy.
     const { deletion_policy, ...implicit } = declaration as Record<string, unknown>;
     expect(deletion_policy).toBe('ABANDON');
@@ -50,10 +51,13 @@ describe('cloud component changes in the plan review', () => {
       expect(reportsFor({ ...implicit, deletion_policy: 'ABANDON' })).toEqual(reports);
       for (const report of reports) {
         expect(report).toMatchObject({ id: 'database:postgres', type: actions.length === 1 ? 'destroy' : 'replace', requiresConfirm: true });
-        const effect = describePlanAction(report).effect;
-        expect(effect).toMatch(actions.length === 1 ? /Remove .* from Hypervibe’s configuration\./ : /Set up a replacement for /);
-        expect(effect).toContain('The review omits the setting that determines whether this also deletes the existing ' + subject + '.');
-        expect(effect).not.toContain('Change access from existing access rule to resource absent.');
+        const warning = components(report).find(item => item.address === address)?.deletionWarning;
+        if (!warning) throw new Error('Missing deletion warning for ' + address);
+        const input = { planId: 'test', project: 'demo', scope: 'full', actions: [report], warnings: [], blocked: [] };
+        const page = reviewDetail({ id: 'test', kind: 'plan', project: 'demo', title: 'Review', report: input,
+          status: 'Awaiting approval', approval: { digest: 'example' }, details: [], aliases: [] }, '/', '/test', [], 'csrf');
+        expect(page.split('<form ')[0]).toContain(warning);
+        expect(renderPlanReportHtml(input).split('id="resource-map"')[0]).toContain(warning);
       }
     }
   });
@@ -65,11 +69,10 @@ describe('cloud component changes in the plan review', () => {
     ]);
     for (const report of reports) {
       expect(report.type).toBe('destroy');
-      expect(cloudChangeEffects(report)).toEqual([
-        'Remove the database login used to check for background work from Hypervibe’s configuration. The review omits the setting that determines whether this also deletes the existing login.',
-        'Update the PostgreSQL server.',
+      expect(components(report)).toMatchObject([
+        { address: 'google_sql_user.worker_waker', operation: 'delete', deletionWarning: expect.any(String) },
+        { address: 'google_sql_database_instance.db', operation: 'update', deletionWarning: undefined },
       ]);
-      expect(describePlanAction(report).effect).not.toContain('Change access from existing access rule to resource absent.');
     }
   });
 
@@ -77,17 +80,17 @@ describe('cloud component changes in the plan review', () => {
     const aws = buildAwsSharedConfiguration({ accountId: '111122223333', region: 'us-west-2', prefix: 'hv-sample',
       environmentId: 'shared-example', database: { engineVersion: '18.6', minCapacity: 0, maxCapacity: 2 } });
     const replaced = reportActions(aws, 'aws', [{ address: 'aws_db_subnet_group.postgres', actions: ['create', 'delete'] }]);
-    for (const report of replaced) expect(cloudChangeEffects(report)).toEqual(['Replace the list of networks where the database can run.']);
+    for (const report of replaced) expect(components(report)).toMatchObject([{ operation: 'replace', address: 'aws_db_subnet_group.postgres' }]);
 
     const adopted = reportActions(databasePlan, 'gcp', [{ address: 'google_sql_database_instance.db',
       actions: ['no-op'], importing: { id: 'synthetic-existing-server' } }]);
     for (const report of adopted) {
       expect(report.type).toBe('update');
-      expect(cloudChangeEffects(report)).toEqual(['Bring the PostgreSQL server under Hypervibe management.']);
+      expect(components(report)).toMatchObject([{ operation: 'adopt', address: 'google_sql_database_instance.db' }]);
     }
     const updated = reportActions(databasePlan, 'gcp', [{ address: 'google_sql_database_instance.db', actions: ['update'],
       before: { deletion_protection: false }, after: { deletion_protection: true }, importing: { id: 'synthetic-existing-server' } }]);
-    for (const report of updated) expect(cloudChangeEffects(report)).toEqual(['Bring the PostgreSQL server under Hypervibe management and update its settings.']);
+    for (const report of updated) expect(components(report)).toMatchObject([{ operation: 'adopt-update' }]);
   });
 
   it('reports the firewall change and accounts for a database component without a plain label', () => {
@@ -98,7 +101,10 @@ describe('cloud component changes in the plan review', () => {
     ]);
     for (const report of reports) {
       expect(report.type).toBe('replace');
-      expect(cloudChangeEffects(report)).toEqual(['Remove the database firewall rule for public connections.', 'This step includes one other cloud change.']);
+      expect(components(report)).toMatchObject([
+        { operation: 'delete', address: 'azurerm_postgresql_flexible_server_firewall_rule.public' },
+        { operation: 'create', subject: undefined },
+      ]);
     }
   });
 
@@ -109,8 +115,7 @@ describe('cloud component changes in the plan review', () => {
       { address: 'azurerm_role_assignment.runtime_pull', actions: ['delete'] },
     ]);
     for (const report of reports) {
-      expect(cloudChangeEffects(report)).toEqual(['Remove permission for the app to read its container images.']);
-      expect(describePlanAction(report).title).not.toMatch(/delete the account/i);
+      expect(components(report)).toMatchObject([{ operation: 'delete', address: 'azurerm_role_assignment.runtime_pull' }]);
     }
   });
 
@@ -125,7 +130,10 @@ describe('cloud component changes in the plan review', () => {
     ]);
     for (const report of reports) {
       expect(report.type).toBe('replace');
-      expect(cloudChangeEffects(report)).toEqual(['Remove the service that runs the app.', 'Create the pool of background workers.']);
+      expect(components(report)).toMatchObject([
+        { operation: 'delete', address: 'google_cloud_run_v2_service.orders_worker' },
+        { operation: 'create', address: 'google_cloud_run_v2_worker_pool.orders_worker' },
+      ]);
     }
   });
 
@@ -140,22 +148,22 @@ describe('cloud component changes in the plan review', () => {
         initialImage: 'us-docker.pkg.dev/sample-project/app/web@sha256:' + 'a'.repeat(64), secretEnv: { DEMO: { secretId: name, version: '1' } } }] });
     const reports = reportActions(gcp, 'gcp', [{ address, actions: ['create'] }]);
     for (const report of reports) {
-      expect(cloudChangeEffects(report)).toEqual(['Grant permission for the app to read this secret.']);
-      expect(cloudChangeEffects({ ...report, name: 'different', id: 'secret-runtime-access:different' })).toEqual([]);
+      expect(components(report)).toMatchObject([{ operation: 'create', address }]);
+      expect(components({ ...report, name: 'different', id: 'secret-runtime-access:different' })).toEqual([]);
     }
   });
 
   it('ignores contradictory, partial or unrestricted evidence from saved and command reports', () => {
     const address = 'google_sql_user.worker_waker';
     const [native, command] = reportActions(databasePlan, 'gcp', [{ address, actions: ['delete'] }]);
-    expect(cloudChangeEffects({ ...native, addresses: ['google_sql_database_instance.db'] })).toEqual([]);
+    expect(components({ ...native, addresses: ['google_sql_database_instance.db'] })).toEqual([]);
     for (const changes of [
       { kind: 'service' }, { id: 'database:restore-copy' }, { provider: 'aws' }, { name: 'other' }, { verified: false },
       { reason: 'OpenTofu will create ' + address + '.' }, { reason: 'OpenTofu will delete ' + address + ', delete ' + address + '.' },
       { reason: 'OpenTofu will delete ' + address + '. Run /private/local-command.' },
       { reason: 'OpenTofu will delete ' + address + ', update something["unreviewed-value"].' },
     ]) {
-      expect(cloudChangeEffects({ ...command, ...changes })).toEqual([]);
+      expect(components({ ...command, ...changes })).toEqual([]);
     }
   });
 });

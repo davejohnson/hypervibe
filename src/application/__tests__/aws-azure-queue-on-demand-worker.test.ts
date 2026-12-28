@@ -169,7 +169,7 @@ describe('Azure queue-triggered on-demand workers (mode: "on-demand")', () => {
     expect(bindings.worker?.resourceType).toBe('container-app');
   });
 
-  it('reports honest $0 idle cost with 240s HTTP cap note, no continuous warning, and plain-language plan labels', () => {
+  it('reports honest $0 idle cost with 240s HTTP cap note, no continuous warning, and the planned worker resources', () => {
     const env = azureSpec.environments.staging!;
     expect(continuousWorkerWarnings(env)).toEqual([]);
     const review = azureCostReview(env, 'staging', azureSpec);
@@ -183,7 +183,9 @@ describe('Azure queue-triggered on-demand workers (mode: "on-demand")', () => {
       addresses: ['azurerm_container_app.worker', 'azurerm_container_app_job.worker_fallback'],
       reason: 'OpenTofu will create azurerm_container_app.worker, create azurerm_container_app_job.worker_fallback.',
     });
-    expect(described?.effects).toContain('Create the 5-minute fallback schedule for waking the worker.');
+    expect(described?.components).toContainEqual(expect.objectContaining({
+      operation: 'create', address: 'azurerm_container_app_job.worker_fallback', subject: expect.any(String),
+    }));
   });
 });
 
@@ -317,7 +319,7 @@ describe('AWS queue-triggered on-demand workers (mode: "on-demand")', () => {
     });
   });
 
-  it('reports honest $0 idle cost, no continuous warning, and plain-language plan labels', () => {
+  it('reports honest $0 idle cost, no continuous warning, and the planned worker resources', () => {
     const env = awsSpec.environments.staging!;
     expect(continuousWorkerWarnings(env)).toEqual([]);
     const review = awsCostReview(env, 'staging', awsSpec);
@@ -369,8 +371,9 @@ describe('AWS queue-triggered on-demand workers (mode: "on-demand")', () => {
       addresses: ['aws_ecs_task_definition.worker', 'aws_sfn_state_machine.worker_wake', 'aws_scheduler_schedule.worker_fallback'],
       reason: 'OpenTofu will create aws_ecs_task_definition.worker, create aws_sfn_state_machine.worker_wake, create aws_scheduler_schedule.worker_fallback.',
     });
-    expect(described?.effects).toContain('Create the Step Functions wake doorbell for the worker.');
-    expect(described?.effects).toContain('Create the 5-minute fallback schedule for waking the worker.');
+    for (const address of ['aws_sfn_state_machine.worker_wake', 'aws_scheduler_schedule.worker_fallback']) {
+      expect(described?.components).toContainEqual(expect.objectContaining({ operation: 'create', address, subject: expect.any(String) }));
+    }
   });
 
   it('passes POSIX sh syntax checks and safely defaults PORT without OpenTofu ${} interpolation', () => {

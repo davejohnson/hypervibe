@@ -10,7 +10,7 @@ import { LocalReviewCatalog } from '../../adapters/storage/local-review-catalog.
 import { findSavedSetupReport, saveSetupReport } from '../../adapters/storage/gcp-setup-report.js';
 import { recordReviewApproval, reviewDigest } from '../../adapters/storage/review-authorization.js';
 import { reviewDetail } from '../../presentation/local-review.js';
-import { grantCiReleaseAccess } from '../infrastructure-engine-ci.js';
+import { grantCiReleaseAccess, previewCiReleaseAccess } from '../infrastructure-engine-ci.js';
 import { buildCiReleaseConfiguration, ciTrustCondition } from '../../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 
 const access = {
@@ -92,9 +92,17 @@ describe('browser consent for Google Cloud release access', () => {
     expect(findSavedSetupReport(access.projectId, access.gcpProjectId, id, undefined, directory)).toBeDefined();
     const item = catalog.get(id)!;
     const html = reviewDetail(item, '/', '/reviews/' + id, [], 'csrf');
-    expect(html).toContain('owner/app/.github/workflows/hypervibe-release-production.yml on main, environment production (manual only)');
-    expect(html).toContain('owner/app/.github/workflows/hypervibe-release-staging.yml on release/staging, environment staging (push or manual)');
-    expect(html).toContain('GitHub repository owner/app (ID 1234)');
+    const decision = html.split('<form ')[0];
+    expect(decision).toContain(access.repositoryId);
+    for (const scope of access.releases) {
+      const grant = (autoDeploy: boolean) => previewCiReleaseAccess(access.gcpProjectId, access.repository,
+        access.runtimeServiceAccountEmail, [{ ...scope, autoDeploy }]).grants[0];
+      const requested = grant(scope.autoDeploy);
+      expect(requested).toContain(scope.branch);
+      expect(requested).toContain(scope.environmentName + '.yml');
+      expect(decision).toContain(requested);
+      expect(decision).not.toContain(grant(!scope.autoDeploy));
+    }
     expect(html).toContain(access.runtimeServiceAccountEmail);
     expect(html).not.toContain(access.adminToken);
     catalog.approve(id, item.approval!.digest);
