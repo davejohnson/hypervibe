@@ -48,7 +48,14 @@ or dashboard steps.
    domain was requested. Never infer purpose from free-text environment names.
    Use any branch to edit setup, but use the published branch's current commit
    before changing production.
-2. **Plan and review.** Express desired state via `hv_spec`, then run `hv_plan`
+2. **Choose the release path.** For an existing manual environment, an explicit
+   request such as “deploy foobar to GCP” authorizes that code release. Call
+   `hv_deploy` with `env="foobar"`, `cloud="gcp"` and saved settings. Use
+   `confirm=true` on the first call for an explicitly approved protected
+   release. Verify with `hv_health`. For managed CI follow the reviewed
+   workflow. Keep separate project approvals for migrations, costs and access.
+   Stop on a destination mismatch. Never convert a release into a migration.
+   **For infrastructure changes**, express desired state via `hv_spec`, then run `hv_plan`
    (prefer `compact=true` for routine `hv_plan`/`hv_apply`/`hv_deploy`/`hv_status`).
    Present chosen resources, practical changes, zero-traffic cost estimates
    (noting unknown/shared costs), and any consequential actions in plain words,

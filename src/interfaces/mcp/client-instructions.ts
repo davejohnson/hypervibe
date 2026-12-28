@@ -14,7 +14,7 @@ const CLAUDE_CORE = [
   'Explain outcomes plainly. Always name the service selected. Ask only for missing access, ambiguous services or ownership/billing, external secrets or consequential approvals. Require merge reviews only on explicit request. Never expose secrets or ask users to invent generated keys.',
   'For missing connections, use the returned connectionSetup and supported bootstrap. Present its exact proposed scope and required approval before changes. Missing or unknown access blocks dependent work; never treat it as proof that a resource is absent.',
   'Forms: hv_connections action="describe" with provider/scope and initialized project. New key only: check setupDocsUrl for current prefill. Keep the complete query string, including name and description. Never use browser automation for credentials or secrets. No secrets in URLs or chat.',
-  'For managed deployments use hv_ci_status, hv_ci_trigger and verification tools. agentInstruction gives facts and limits; within them, decide what serves the user. Report briefly, no internals. Report actual evidence and partial outcomes honestly.',
+  'Explicitly authorized manual release: hv_deploy with env and requested cloud, confirm=true if protected, then hv_health. Respect separate approvals. Managed CI: hv_ci_status and hv_ci_trigger. Report verified results and gaps.',
   'Show the plan and reviewUrl. When waitForApproval is present, call hv_review_wait and follow its instruction. Resume on approval without a chat reply. Read hypervibe://guidance and the installed skill.',
 ].join('\n');
 
