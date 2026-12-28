@@ -210,7 +210,7 @@ async function planAzureHostname(context: AzureEngineContext, params: EnginePlan
   const state = targetState(context, params.spec.environments[params.environmentName]!, scope.domain);
   const planned = await engine.plan({ backend: azureDomainBackend, configuration: azureDomainConfiguration(scope, context.connection, desired, read.native.siblings),
     auth: context.auth, state, planId });
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   if (planned.blockers.length) return { blocked: planned.blockers };
   if (!planned.actions.some(a => a.type !== 'noop')) {
     if (!retiring || !prior) return;

@@ -880,7 +880,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const sharedPlanId = crypto.randomUUID();
   const sharedInput = buildAzureSharedInput(spec, context, members, bindings);
   const sharedPlanned = await engine.plan({ backend: azureEngineBackend, ...reviewAzureSharedMonitoring(buildAzureSharedConfiguration(sharedInput), sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
-  if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
+  if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)], ...(sharedPlanned.diagnostic ? { diagnostics: [sharedPlanned.diagnostic] } : {}) };
   if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
   // No default version: a server Azure would really create needs one recorded by every environment that will use it.
   const serverVersionProblem = (actions: PlanAction[], names: string[]) => actions.some((action) => actionCreates(action, 'azurerm_postgresql_flexible_server.postgres'))
@@ -904,7 +904,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const buildInput = buildAzureEngineInput(spec, environmentName, context, { secretKeys: [...keys.all, ...keys.build].filter((key) => !secrets.unset?.includes(key)) });
   const buildPlanId = crypto.randomUUID();
   const buildPlanned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureBuildConfiguration(buildInput), auth: context.auth, state: context.buildState, planId: buildPlanId });
-  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)] };
+  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)], ...(buildPlanned.diagnostic ? { diagnostics: [buildPlanned.diagnostic] } : {}) };
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   const dedicatedVersionProblem = serverVersionProblem(buildPlanned.actions, [environmentName]);
   if (dedicatedVersionProblem) return { blocked: [dedicatedVersionProblem] };
@@ -945,7 +945,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
   const retirementScope = { provider: 'azure' as const, subscriptionId: context.connection.subscriptionId, resourceGroup: context.connection.resourceGroup, prefix: context.prefix };
   let planId = crypto.randomUUID();
   let planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, retirementScope });
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
   // An apply interrupted after Azure created a role assignment leaves it unrecorded; take it over instead of colliding.
   const leftovers = await leftoverRoleAssignments(context, input, planned.actions);
@@ -954,7 +954,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
     input = { ...input, adoptRoleAssignments: leftovers.adopt };
     planId = crypto.randomUUID();
     planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, retirementScope });
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
     if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
   }
   // A service this plan creates has no release of its own. Started from the last release's image it fails when its
@@ -970,7 +970,7 @@ export async function planAzureInfrastructureEngine(ctx: CommandContext, params:
       images: Object.fromEntries(starting.map(name => [name, freshImage])) }), retireSpendWarning: input.retireSpendWarning, ...(input.adoptRoleAssignments ? { adoptRoleAssignments: input.adoptRoleAssignments } : {}) };
     planId = crypto.randomUUID();
     planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, retirementScope });
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
     if (planned.blockers.length) return { blocked: azureEnvironmentPlanBlockers(planned.blockers) };
     buildActions = [{
       id: 'build:image', type: 'create', verified: true, resource: { kind: 'service', name: 'image', provider: 'azure' },
@@ -1054,7 +1054,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
   const planId = crypto.randomUUID();
   input.retireSpendWarning = !input.spendWarning && new ProjectSpecRepository().hadSpendWarning(context.environment.projectId, environmentName, 'azure');
   const planned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureEnvironmentConfiguration(input), auth: context.auth, state: context.state, planId, destroy: true });
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   if (planned.blockers.length) return { blocked: planned.blockers };
   const subscriptionId = context.connection.subscriptionId;
   const destroying = planned.actions.filter((action) => action.type !== 'noop');
@@ -1069,7 +1069,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
 
   const buildPlanId = crypto.randomUUID();
   const buildPlanned = await engine.plan({ backend: azureEngineBackend, configuration: buildAzureBuildConfiguration({ ...input, ...(keys.build[0] ? { packageTokenKey: keys.build[0] } : {}) }), auth: context.auth, state: context.buildState, planId: buildPlanId, destroy: true });
-  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)] };
+  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)], ...(buildPlanned.diagnostic ? { diagnostics: [buildPlanned.diagnostic] } : {}) };
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   const buildActions = withDependencies(buildPlanned.actions.filter((action) => action.type !== 'noop'), changing(environmentActions));
 
@@ -1092,7 +1092,7 @@ export async function planAzureTeardown(ctx: CommandContext, params: {
     const sharedPlanned = await engine.plan({ backend: azureEngineBackend,
       ...reviewAzureSharedMonitoring(next, sharedInput, remaining.length ? new Set(retiredAddresses) : undefined),
       auth: context.auth, state: context.shared.state, planId: sharedPlanId, ...(!remaining.length ? { destroy: true } : {}) });
-    if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
+    if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)], ...(sharedPlanned.diagnostic ? { diagnostics: [sharedPlanned.diagnostic] } : {}) };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
     sharedActions = withDependencies(sharedPlanned.actions.filter((action) => action.type !== 'noop'), [...changing(environmentActions), ...changing(buildActions)]);
     if (!remaining.length) {

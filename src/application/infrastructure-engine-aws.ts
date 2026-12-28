@@ -676,12 +676,12 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
   if ('blocked' in engine) return { blocked: [engine.blocked] };
   const planId = crypto.randomUUID();
   const planned = await engine.plan({ backend: awsEngineBackend, configuration: built.configuration, auth: context.auth, state: context.state, planId, destroy: true });
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   if (planned.blockers.length) return { blocked: planned.blockers };
   for (const review of built.domainReviews) describeAwsAliasChange(planned.actions, review);
   const buildPlanId = crypto.randomUUID();
   const buildPlanned = await engine.plan({ backend: awsEngineBackend, configuration: built.buildConfiguration, auth: context.auth, state: context.buildState, planId: buildPlanId, destroy: true });
-  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)] };
+  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)], ...(buildPlanned.diagnostic ? { diagnostics: [buildPlanned.diagnostic] } : {}) };
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   let sharedPlanned: Awaited<ReturnType<typeof engine.plan>> | undefined;
   const sharedPlanId = crypto.randomUUID();
@@ -689,7 +689,7 @@ export async function planAwsTeardown(ctx: CommandContext, params: {
     const sharedInput = await awsSharedInputFor(context, spec, [environmentName]);
     if ('blocked' in sharedInput) return sharedInput;
     sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId, destroy: true });
-    if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
+    if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)], ...(sharedPlanned.diagnostic ? { diagnostics: [sharedPlanned.diagnostic] } : {}) };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
   }
 
@@ -858,7 +858,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     const sharedInput = await awsSharedInputFor(context, spec, tenants);
     if ('blocked' in sharedInput) return sharedInput;
     const sharedPlanned = await engine.plan({ backend: awsEngineBackend, configuration: buildAwsSharedConfiguration(sharedInput), auth: context.auth, state: context.shared.state, planId: sharedPlanId });
-    if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)] };
+    if (!sharedPlanned.ok) return { blocked: [redactEngineOutput(sharedPlanned.error, context.auth.redact)], ...(sharedPlanned.diagnostic ? { diagnostics: [sharedPlanned.diagnostic] } : {}) };
     if (sharedPlanned.blockers.length) return { blocked: sharedPlanned.blockers };
     // No default version: a cluster AWS would really create needs one recorded by every environment that will use it.
     if (sharedPlanned.actions.some((action) => actionCreates(action, 'aws_rds_cluster.postgres'))) {
@@ -873,7 +873,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   // 1. Registry and build project (their own state, applied first).
   const buildPlanId = crypto.randomUUID();
   const buildPlanned = await engine.plan({ backend: awsEngineBackend, configuration: built.buildConfiguration, auth: context.auth, state: context.buildState, planId: buildPlanId });
-  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)] };
+  if (!buildPlanned.ok) return { blocked: [redactEngineOutput(buildPlanned.error, context.auth.redact)], ...(buildPlanned.diagnostic ? { diagnostics: [buildPlanned.diagnostic] } : {}) };
   if (buildPlanned.blockers.length) return { blocked: buildPlanned.blockers };
   const buildChanging = buildPlanned.actions.filter((action) => action.type !== 'noop').map((action) => action.id);
   // 2. The first image.
@@ -882,7 +882,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
   const planWorkloads = (files: typeof configuration) => engine.plan({ backend: awsEngineBackend, configuration: files, auth: context.auth, state: context.state, planId,
     retirementScope: { provider: 'aws', accountId: context.connection.accountId, region: context.connection.region, prefix: context.prefix } });
   let planned = await planWorkloads(configuration);
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   // A service that has never started has no release of its own. Created from the last release's image it cannot
   // start when its code is newer than that release, and no release is accepted while it is missing. So it is built
   // from the commit being planned. Every service that already runs keeps its image, and the release record is not changed.
@@ -902,7 +902,7 @@ export async function planAwsInfrastructureEngine(ctx: CommandContext, params: {
     if ('blocked' in rebuilt) return { blocked: rebuilt.blocked! };
     planId = crypto.randomUUID();
     planned = await planWorkloads(rebuilt.configuration);
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   }
   // 2. The image: the first one, or the one a service that has never started is created from.
   const building = commit ?? fresh;

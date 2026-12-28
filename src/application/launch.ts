@@ -340,7 +340,11 @@ async function runLaunch(ctx: CommandContext, params: {
       if (planned.suggestedDns && hostname) return { status: 'needs_dns', hostname,
         dns: planned.suggestedDns, ...(planned.suggestedDnsEntries && { hostnames: planned.suggestedDnsEntries }),
         message: planned.blocked.join(' ') };
-      return { status: 'blocked', message: planned.blocked.join('\n') };
+      return {
+        status: 'blocked',
+        message: planned.blocked.join('\n'),
+        ...(planned.diagnostics?.length ? { details: { diagnostics: planned.diagnostics } } : {}),
+      };
     }
     const pending = planned.actions.filter(action => action.type !== 'noop');
     const onlyCertificate = pending.length > 0 && pending.every(action => action.metadata?.operation === 'gcpDomainReady');

@@ -846,7 +846,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         const planned = await planSharedDatabaseRemoval(ctx, { project, specRevision: saved.revision, ...(env?.trim() ? { environmentName: env.trim() } : {}) });
         if ('blocked' in planned) {
           return commandError('VALIDATION', 'Removing the shared database server is blocked.', {
-            details: { blocked: planned.blocked },
+            details: {
+              blocked: planned.blocked,
+              ...(planned.diagnostics?.length ? { diagnostics: planned.diagnostics } : {}),
+            },
             next: ['hv_plan'],
           });
         }
@@ -962,7 +965,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
           const planned = await cloud.planBucketBackups(ctx, { project, spec: routingSpec!.spec,
             specRevision: routingSpec!.revision, environmentName: routingEnvironment });
           if ('blocked' in planned) return commandError('VALIDATION', 'Daily bucket backup setup is blocked.',
-            { details: { blocked: planned.blocked }, next: ['hv_plan'] });
+            {
+              details: {
+                blocked: planned.blocked,
+                ...(planned.diagnostics?.length ? { diagnostics: planned.diagnostics } : {}),
+              },
+              next: ['hv_plan'],
+            });
           const changes = planned.actions.filter(action => action.type !== 'noop');
           const nativeBackups = changes.length === 0
             ? await engineBackupStatus(project, retainedEnvironment, selected) : undefined;
@@ -1056,7 +1065,10 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
               : 'Use hv_spec to save suggestedDns for the returned hostname, preserving all other routes. Run hv_plan again and show the exact traffic change for separate approval.' },
           });
           return commandError('VALIDATION', 'The infrastructure plan is blocked.', {
-            details: { blocked: planned.blocked },
+            details: {
+              blocked: planned.blocked,
+              ...(planned.diagnostics?.length ? { diagnostics: planned.diagnostics } : {}),
+            },
             next: ['hv_spec', 'hv_connections'],
           });
         }

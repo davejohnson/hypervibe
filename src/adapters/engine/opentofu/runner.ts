@@ -1,3 +1,8 @@
+import {
+  extractNetworkCauseCode,
+  failureDiagnostic,
+  type FailureDiagnostic,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { projectStateLineageSchema } from '../../../domain/spec/project-engine-state.js';
 import { createHash } from 'node:crypto';
 import { canonicalJsonSha256 } from '../../../lib/canonical-json.js';
@@ -259,7 +264,10 @@ function binaryFingerprint(binary: string): string | undefined {
 }
 
 /** Confirms the binary is exactly the pinned release before any lifecycle use. */
-export async function verifyEngineVersion(binary: string, workingDirectory: string): Promise<{ ok: true } | { ok: false; error: string }> {
+export async function verifyEngineVersion(
+  binary: string,
+  workingDirectory: string
+): Promise<{ ok: true } | { ok: false; error: string; diagnostic: FailureDiagnostic }> {
   const fingerprint = binaryFingerprint(binary);
   if (fingerprint && verifiedBinaryFingerprints.get(binary) === fingerprint) {
     return { ok: true };
@@ -268,17 +276,70 @@ export async function verifyEngineVersion(binary: string, workingDirectory: stri
   try {
     result = await runTofu({ kind: 'version' }, { binary, workingDirectory, env: {}, redact: [], timeoutMs: 30_000 });
   } catch (error) {
-    return { ok: false, error: `OpenTofu could not be started: ${error instanceof Error ? error.message : String(error)}` };
+    const causeCode = extractNetworkCauseCode(error);
+    return {
+      ok: false,
+      error: `OpenTofu could not be started: ${error instanceof Error ? error.message : String(error)}`,
+      diagnostic: failureDiagnostic({
+        category: 'execution',
+        provider: 'opentofu',
+        operation: 'version',
+        stage: 'version',
+        ...(causeCode ? { causeCode } : {}),
+        summary: 'OpenTofu binary could not be started.',
+      }),
+    };
   }
-  if (result.exitCode !== 0) return { ok: false, error: 'OpenTofu version check failed.' };
+  if (result.exitCode !== 0) {
+    const category = result.interrupted === 'timeout'
+      ? 'timeout'
+      : result.interrupted === 'cancelled'
+        ? 'cancelled'
+        : 'execution';
+    return {
+      ok: false,
+      error: 'OpenTofu version check failed.',
+      diagnostic: failureDiagnostic({
+        category,
+        provider: 'opentofu',
+        operation: 'version',
+        stage: 'version',
+        ...(result.exitCode !== null ? { exitCode: result.exitCode } : {}),
+        ...(result.interrupted ? { interrupted: result.interrupted } : {}),
+        ...(result.truncated ? { truncated: true as const } : {}),
+        summary: 'OpenTofu version check failed.',
+      }),
+    };
+  }
   try {
     const parsed = JSON.parse(result.stdout) as { terraform_version?: string };
     if (parsed.terraform_version !== OPENTOFU_VERSION) {
-      return { ok: false, error: `OpenTofu ${parsed.terraform_version ?? 'unknown'} is installed; Hypervibe requires exactly ${OPENTOFU_VERSION}.` };
+      return {
+        ok: false,
+        error: `OpenTofu ${parsed.terraform_version ?? 'unknown'} is installed; Hypervibe requires exactly ${OPENTOFU_VERSION}.`,
+        diagnostic: failureDiagnostic({
+          category: 'drift',
+          provider: 'opentofu',
+          operation: 'version',
+          stage: 'version',
+          summary: `OpenTofu version mismatch (expected ${OPENTOFU_VERSION}).`,
+        }),
+      };
     }
     if (fingerprint) verifiedBinaryFingerprints.set(binary, fingerprint);
     return { ok: true };
   } catch {
-    return { ok: false, error: 'OpenTofu version output was not machine-readable.' };
+    return {
+      ok: false,
+      error: 'OpenTofu version output was not machine-readable.',
+      diagnostic: failureDiagnostic({
+        category: 'invalid_response',
+        provider: 'opentofu',
+        operation: 'version',
+        stage: 'version',
+        ...(result.truncated ? { truncated: true as const } : {}),
+        summary: 'OpenTofu version output was not valid JSON.',
+      }),
+    };
   }
 }

@@ -98,7 +98,7 @@ export async function planCloudBucketBackups(ctx: CommandContext, params: Engine
     environmentId = target.environmentId;
     const planId = randomUUID();
     const planned = await engine.plan({ ...target, planId, verifyPlannedChanges: raw => readReviewedChanges(target, raw) });
-    if (!planned.ok) return { blocked: [planned.error] };
+    if (!planned.ok) return { blocked: [planned.error], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
     if (planned.blockers.length) return { blocked: planned.blockers };
     if (planned.unmanagedDeletes.length || planned.actions.some(action => action.type === 'destroy' || action.type === 'replace')) {
       return { blocked: ['The file backup plan would remove or replace existing resources. Preserve the archive and review its ownership.'] };

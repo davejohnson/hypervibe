@@ -1878,7 +1878,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     planId = crypto.randomUUID();
     planned = await planEnvironment();
   }
-  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+  if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   // A create for something that already exists means engine state lost track of it (for example,
   // an apply interrupted mid-create). Adopt it only with proof it is ours; otherwise block.
   const leftovers = await findOwnLeftovers(token, context, environmentName, planned.actions, databaseSpec && !placed && checkCreatingInstance ? instanceName : undefined,
@@ -1887,7 +1887,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
   if (leftovers.databaseInstance || leftovers.buckets.length) {
     planId = crypto.randomUUID();
     planned = await planEnvironment(leftovers);
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   }
   // Queues, services and buckets recorded only in engine state are Hypervibe's own: the state belongs to this
   // environment alone. They get there when queue bindings were not yet recorded, or when an apply was cut off
@@ -1902,7 +1902,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     boundServices.push(...strayServices);
     planId = crypto.randomUUID();
     planned = await planEnvironment(leftovers);
-    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)] };
+    if (!planned.ok) return { blocked: [redactEngineOutput(planned.error, context.auth.redact)], ...(planned.diagnostic ? { diagnostics: [planned.diagnostic] } : {}) };
   }
   if (planned.blockers.length) return { blocked: planned.blockers };
   if ((host || protectedHost) && (planned.unmanagedDeletes.some(a => a.startsWith('google_sql_')) || planned.actions.some(action =>
@@ -1965,7 +1965,7 @@ export async function planGcpInfrastructureEngine(ctx: CommandContext, params: {
     imageRepository = { planId: crypto.randomUUID(), state: imageRepositoryState(project.id, context.region, environmentProjectId) };
     const repositoryPlanned = await engine.plan({ backend: gcpEngineBackend, configuration: imageRepositoryConfiguration(context.gcpProjectId, context.region),
       auth: context.auth, state: imageRepository.state, planId: imageRepository.planId });
-    if (!repositoryPlanned.ok) return { blocked: [redactEngineOutput(repositoryPlanned.error, context.auth.redact)] };
+    if (!repositoryPlanned.ok) return { blocked: [redactEngineOutput(repositoryPlanned.error, context.auth.redact)], ...(repositoryPlanned.diagnostic ? { diagnostics: [repositoryPlanned.diagnostic] } : {}) };
     if (repositoryPlanned.blockers.length) return { blocked: repositoryPlanned.blockers };
     imageRepositoryActions = repositoryPlanned.actions.filter((action) => action.type !== 'noop');
     if (!imageRepositoryActions.length) imageRepository = undefined;
