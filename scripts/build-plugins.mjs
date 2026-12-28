@@ -2,7 +2,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'rolldown';
 
 const root = new URL('../', import.meta.url);
-const FIRST_PARTY_PLUGINS = ['testmail'];
+const FIRST_PARTY_PLUGINS = ['testmail', 'gcp-gpu'];
 
 export async function buildPlugins() {
   await Promise.all(

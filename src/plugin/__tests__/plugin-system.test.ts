@@ -176,7 +176,7 @@ describe('Hypervibe plugin system', () => {
   });
 
   it('rejects invalid apiVersion, reserved connection names, unsafe env keys, bad schemas, and collisions', () => {
-    expect(() => registerPlugin({ ...makeDummyPlugin(), apiVersion: 2 as never })).toThrow('Unsupported plugin apiVersion');
+    expect(() => registerPlugin({ ...makeDummyPlugin(), apiVersion: 99 as never })).toThrow('Unsupported plugin apiVersion');
 
     // Built-in provider, secret manager, and connect-only reserved names
     for (const reserved of ['sendgrid', 'aws-secrets', 'stripe-projects', 'openai', 'anthropic']) {

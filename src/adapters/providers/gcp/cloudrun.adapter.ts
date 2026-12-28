@@ -492,6 +492,58 @@ export class CloudRunAdapter implements
   }
 
   /**
+   * Mints a short-lived Google OIDC identity token scoped to `audience` for
+   * authenticated health probes against private (`public: false`) Cloud Run services.
+   */
+  async engineIdToken(audience: string): Promise<string> {
+    const onCredentialRejected = this.onCredentialRejected;
+    if (this.operatorToken) {
+      const email = this.engineDeploymentIdentity();
+      const accessToken = await this.getAccessToken();
+      const response = await fetchWithRetry(
+        `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${encodeURIComponent(email)}:generateIdToken`,
+        {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ audience, includeEmail: true }),
+        },
+        4,
+        true,
+      );
+      if (!response.ok) {
+        throw new Error(`could not mint OIDC identity token for private health check (HTTP ${response.status}).`);
+      }
+      const token = ((await response.json()) as { token?: string }).token;
+      if (!token) throw new Error('IAM Credentials returned no OIDC identity token for private health check.');
+      return token;
+    }
+    if (!this.serviceAccountCreds?.private_key) {
+      throw new Error('no service account credentials are available to mint an OIDC identity token.');
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const jwt = await this.createJwt({ alg: 'RS256', typ: 'JWT' }, {
+      iss: this.serviceAccountCreds.client_email,
+      sub: this.serviceAccountCreds.client_email,
+      aud: 'https://oauth2.googleapis.com/token',
+      iat: now,
+      exp: now + 600,
+      target_audience: audience,
+    }, this.serviceAccountCreds.private_key);
+    const response = await fetchWithRetry('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: jwt }),
+    }, 4, true);
+    if (!response.ok) {
+      const err = await googleTokenError(response, onCredentialRejected);
+      throw new Error(`could not mint OIDC identity token: ${err.message}`);
+    }
+    const idToken = ((await response.json()) as { id_token?: string }).id_token;
+    if (!idToken) throw new Error('Google OAuth returned no OIDC identity token for private health check.');
+    return idToken;
+  }
+
+  /**
    * OpenTofu engine integration only: a short-lived token limited to Google
    * Site Verification, used to prove domain ownership as the deployment identity.
    */

@@ -15,6 +15,8 @@ import type {
 import type { GcpDatabaseConnection } from './gcp-database-connection.js';
 import { workloadsOnNamedDatabase, type GcpWorkloadDatabase } from './gcp-workload-database.js';
 import { dedicatedDatabase, dedicatedDatabaseConnection, dedicatedDatabaseImports, type GcpCloudSqlInput } from './gcp-dedicated-database.js';
+import { getPluginServiceExtension, recommendedPluginPackageForExtension } from '../../../../plugin/registry.js';
+import type { PluginGcpCloudRunServicePatch } from '../../../../plugin/types.js';
 
 /**
  * GCP half of the OpenTofu engine integration. Everything Google-specific
@@ -117,6 +119,8 @@ export interface GcpCloudRunServiceInput {
   public: boolean;
   iap?: true;
   healthCheckPath?: string;
+  /** Declarative plugin service extensions (validated fail-closed against installed plugins). */
+  extensions?: Record<string, Record<string, unknown>>;
 }
 
 export interface GcpCloudRunEngineInput {
@@ -378,7 +382,183 @@ function assertImmutableImage(image: string): void {
   }
 }
 
-function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServiceInput, connection: GcpDatabaseConnection | undefined): Record<string, unknown> {
+const EXTENSION_ACCELERATOR_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const EXTENSION_TIMEOUT_PATTERN = /^([1-9][0-9]*)s$/;
+const EXTENSION_LIMIT_KEY_PATTERN = /^[a-z0-9.-]+\/[a-z0-9-]+$/;
+const EXTENSION_INVOKER_KEY_PATTERN = /^[a-z0-9_]{1,32}$/;
+const EXTENSION_INVOKER_MEMBER_PATTERN = /^(?:serviceAccount|user|group):[^\s]+@[^\s]+\.[^\s]+$/;
+
+interface ResolvedGcpServiceExtensions {
+  templateNodeSelector?: Array<{ accelerator: string }>;
+  gpuZonalRedundancyDisabled?: boolean;
+  timeout?: string;
+  resourceLimits: Record<string, string>;
+  cpuIdle?: boolean;
+  startupProbe?: {
+    initial_delay_seconds?: number;
+    period_seconds?: number;
+    timeout_seconds?: number;
+    failure_threshold?: number;
+  };
+  invokers: Array<{ iamKey: string; actionId: string; member: string; displayName: string }>;
+  costAttributes: string[];
+}
+
+function resolveGcpServiceExtensions(
+  input: GcpCloudRunEngineInput,
+  service: GcpCloudRunServiceInput,
+  serviceKey: string,
+): ResolvedGcpServiceExtensions {
+  const result: ResolvedGcpServiceExtensions = {
+    resourceLimits: {},
+    invokers: [],
+    costAttributes: [],
+  };
+  const entries = Object.entries(service.extensions ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  if (entries.length === 0) return result;
+
+  const seenInvokerKeys = new Set<string>();
+  for (const [extName, rawConfig] of entries) {
+    const registered = getPluginServiceExtension(extName);
+    if (!registered) {
+      const pkg = recommendedPluginPackageForExtension(extName);
+      throw new Error(
+        `Service ${service.logicalName} declares extension "${extName}", which is not provided by any installed Hypervibe plugin. Install it with "hypervibe plugin add ${pkg}" before planning or applying.`
+      );
+    }
+    const { extension } = registered;
+    if (!extension.hostingProviders.includes('cloudrun') || !extension.gcpCloudRun) {
+      throw new Error(`Service extension "${extName}" on service ${service.logicalName} does not support Cloud Run infrastructure generation.`);
+    }
+    if (service.workload !== 'web') {
+      throw new Error(`Service extension "${extName}" on service ${service.logicalName} applies only to Cloud Run web services.`);
+    }
+    const config = extension.configSchema.parse(rawConfig);
+    const patch: PluginGcpCloudRunServicePatch = extension.gcpCloudRun({
+      projectId: input.projectId,
+      region: input.region,
+      serviceKey,
+      logicalName: service.logicalName,
+      resourceName: service.resourceName,
+      workload: service.workload,
+      public: service.public,
+      cpu: service.cpu,
+      memory: service.memory,
+      minInstances: service.minInstances,
+      maxInstances: service.maxInstances,
+      concurrency: service.concurrency,
+      alwaysOn: service.alwaysOn,
+      healthCheckPath: service.healthCheckPath,
+      config,
+    });
+    if (patch.template?.node_selector) {
+      if (!Array.isArray(patch.template.node_selector) || patch.template.node_selector.length === 0) {
+        throw new Error(`Service extension "${extName}" returned an empty node_selector.`);
+      }
+      for (const selector of patch.template.node_selector) {
+        if (!EXTENSION_ACCELERATOR_PATTERN.test(selector.accelerator)) {
+          throw new Error(`Service extension "${extName}" returned an invalid accelerator "${selector.accelerator}".`);
+        }
+      }
+      result.templateNodeSelector = patch.template.node_selector.map((s) => ({ accelerator: s.accelerator }));
+    }
+    if (patch.template?.gpu_zonal_redundancy_disabled !== undefined) {
+      if (typeof patch.template.gpu_zonal_redundancy_disabled !== 'boolean') {
+        throw new Error(`Service extension "${extName}" returned a non-boolean gpu_zonal_redundancy_disabled.`);
+      }
+      result.gpuZonalRedundancyDisabled = patch.template.gpu_zonal_redundancy_disabled;
+    }
+    if (patch.template?.timeout !== undefined) {
+      const match = EXTENSION_TIMEOUT_PATTERN.exec(patch.template.timeout);
+      const secs = match ? Number(match[1]) : 0;
+      if (!match || secs < 1 || secs > 3600) {
+        throw new Error(`Service extension "${extName}" returned an invalid Cloud Run timeout "${patch.template.timeout}".`);
+      }
+      result.timeout = patch.template.timeout;
+    }
+    if (patch.container?.resourceLimits) {
+      for (const [limitKey, limitVal] of Object.entries(patch.container.resourceLimits)) {
+        if (limitKey === 'cpu' || limitKey === 'memory' || !EXTENSION_LIMIT_KEY_PATTERN.test(limitKey)) {
+          throw new Error(`Service extension "${extName}" returned disallowed resource limit key "${limitKey}".`);
+        }
+        if (typeof limitVal !== 'string' || !/^[1-9][0-9]*$/.test(limitVal)) {
+          throw new Error(`Service extension "${extName}" returned invalid resource limit value "${limitVal}" for "${limitKey}".`);
+        }
+        result.resourceLimits[limitKey] = limitVal;
+      }
+    }
+    if (patch.container?.cpuIdle !== undefined) {
+      if (typeof patch.container.cpuIdle !== 'boolean') {
+        throw new Error(`Service extension "${extName}" returned a non-boolean cpuIdle.`);
+      }
+      result.cpuIdle = patch.container.cpuIdle;
+    }
+    if (patch.container?.startupProbe) {
+      const probe = patch.container.startupProbe;
+      const merged: NonNullable<ResolvedGcpServiceExtensions['startupProbe']> = {};
+      if (probe.initialDelaySeconds !== undefined) {
+        if (!Number.isInteger(probe.initialDelaySeconds) || probe.initialDelaySeconds < 0 || probe.initialDelaySeconds > 240) {
+          throw new Error(`Service extension "${extName}" returned invalid startupProbe.initialDelaySeconds.`);
+        }
+        merged.initial_delay_seconds = probe.initialDelaySeconds;
+      }
+      if (probe.periodSeconds !== undefined) {
+        if (!Number.isInteger(probe.periodSeconds) || probe.periodSeconds < 1 || probe.periodSeconds > 240) {
+          throw new Error(`Service extension "${extName}" returned invalid startupProbe.periodSeconds.`);
+        }
+        merged.period_seconds = probe.periodSeconds;
+      }
+      if (probe.timeoutSeconds !== undefined) {
+        if (!Number.isInteger(probe.timeoutSeconds) || probe.timeoutSeconds < 1 || probe.timeoutSeconds > 240) {
+          throw new Error(`Service extension "${extName}" returned invalid startupProbe.timeoutSeconds.`);
+        }
+        merged.timeout_seconds = probe.timeoutSeconds;
+      }
+      if (probe.failureThreshold !== undefined) {
+        if (!Number.isInteger(probe.failureThreshold) || probe.failureThreshold < 1 || probe.failureThreshold > 60) {
+          throw new Error(`Service extension "${extName}" returned invalid startupProbe.failureThreshold.`);
+        }
+        merged.failure_threshold = probe.failureThreshold;
+      }
+      result.startupProbe = merged;
+    }
+    if (patch.invokerMembers) {
+      const extSafeKey = extName.replace(/[^a-z0-9]/g, '_');
+      for (const invoker of patch.invokerMembers) {
+        if (!EXTENSION_INVOKER_KEY_PATTERN.test(invoker.key)) {
+          throw new Error(`Service extension "${extName}" returned an invalid invoker key "${invoker.key}".`);
+        }
+        if (!EXTENSION_INVOKER_MEMBER_PATTERN.test(invoker.member)) {
+          throw new Error(`Service extension "${extName}" returned an invalid or overly broad invoker member "${invoker.member}".`);
+        }
+        const iamKey = `${serviceKey}_ext_${extSafeKey}_${invoker.key}`;
+        if (seenInvokerKeys.has(iamKey)) {
+          throw new Error(`Service extension "${extName}" declared duplicate invoker key "${invoker.key}".`);
+        }
+        seenInvokerKeys.add(iamKey);
+        result.invokers.push({
+          iamKey,
+          actionId: `service-invoker:${service.logicalName}:${extName}:${invoker.key}`,
+          member: invoker.member,
+          displayName: invoker.displayName.trim() || `Private invoker for ${service.logicalName}`,
+        });
+      }
+    }
+    if (patch.costAttributes) {
+      for (const attr of patch.costAttributes) {
+        if (typeof attr === 'string' && attr.trim()) result.costAttributes.push(attr.trim());
+      }
+    }
+  }
+  return result;
+}
+
+function serviceResource(
+  input: GcpCloudRunEngineInput,
+  service: GcpCloudRunServiceInput,
+  connection: GcpDatabaseConnection | undefined,
+  resolvedExtensions?: ResolvedGcpServiceExtensions,
+): Record<string, unknown> {
   assertImmutableImage(service.initialImage);
   if (!service.runtimeServiceAccountEmail.endsWith(`@${input.projectId}.iam.gserviceaccount.com`)) {
     throw new Error(`Runtime identity for ${service.logicalName} must belong to project ${input.projectId}.`);
@@ -447,19 +627,32 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     env.push({ name: 'CLOUD_SQL_CONNECTION_NAME', value: connection.connectionName });
     env.push({ name: 'PGHOST', value: `/cloudsql/${connection.connectionName}` });
   }
+  const startupProbeConfig = !isWorker && service.healthCheckPath
+    ? [{
+      http_get: [{ path: service.healthCheckPath }],
+      failure_threshold: resolvedExtensions?.startupProbe?.failure_threshold ?? 10,
+      period_seconds: resolvedExtensions?.startupProbe?.period_seconds ?? 3,
+      ...(resolvedExtensions?.startupProbe?.initial_delay_seconds !== undefined
+        ? { initial_delay_seconds: resolvedExtensions.startupProbe.initial_delay_seconds } : {}),
+      ...(resolvedExtensions?.startupProbe?.timeout_seconds !== undefined
+        ? { timeout_seconds: resolvedExtensions.startupProbe.timeout_seconds } : {}),
+    }]
+    : undefined;
   const container: Record<string, unknown> = {
     image: service.initialImage,
     ...(isWorker ? {} : { ports: [{ container_port: service.port ?? 8080 }] }),
     resources: [{
-      limits: { cpu: service.cpu ?? '1', memory: service.memory ?? '512Mi' },
-      // CPU is released between requests unless the service must keep working in the background.
-      cpu_idle: !isWorker && !service.alwaysOn,
+      limits: {
+        cpu: service.cpu ?? '1',
+        memory: service.memory ?? '512Mi',
+        ...(resolvedExtensions?.resourceLimits ?? {}),
+      },
+      // CPU is released between requests unless the service must keep working in the background or an extension sets cpuIdle.
+      cpu_idle: resolvedExtensions?.cpuIdle ?? (!isWorker && !service.alwaysOn),
     }],
     ...(env.length ? { env } : {}),
     ...(wired ? { volume_mounts: [{ name: 'cloudsql', mount_path: '/cloudsql' }] } : {}),
-    ...(!isWorker && service.healthCheckPath ? {
-      startup_probe: [{ http_get: [{ path: service.healthCheckPath }], failure_threshold: 10, period_seconds: 3 }],
-    } : {}),
+    ...(startupProbeConfig ? { startup_probe: startupProbeConfig } : {}),
   };
   return {
     name: service.resourceName,
@@ -474,7 +667,13 @@ function serviceResource(input: GcpCloudRunEngineInput, service: GcpCloudRunServ
     template: [{
       service_account: service.runtimeServiceAccountEmail,
       ...(isQueueWorker ? { timeout: WORKER_DRAIN_TIMEOUT, max_instance_request_concurrency: 1 }
-        : service.concurrency !== undefined ? { max_instance_request_concurrency: service.concurrency } : {}),
+        : {
+          ...(resolvedExtensions?.timeout ? { timeout: resolvedExtensions.timeout } : {}),
+          ...(service.concurrency !== undefined ? { max_instance_request_concurrency: service.concurrency } : {}),
+        }),
+      ...(resolvedExtensions?.templateNodeSelector ? { node_selector: resolvedExtensions.templateNodeSelector } : {}),
+      ...(resolvedExtensions?.gpuZonalRedundancyDisabled !== undefined
+        ? { gpu_zonal_redundancy_disabled: resolvedExtensions.gpuZonalRedundancyDisabled } : {}),
       ...(configureScaling ? { scaling: [{
         min_instance_count: minInstances,
         ...(maxInstances !== undefined ? { max_instance_count: maxInstances } : {}),
@@ -785,8 +984,27 @@ export function buildCloudRunConfiguration(given: GcpCloudRunEngineInput): Engin
       }
       continue;
     }
-    services[key] = serviceResource(input, service, connection);
+    const resolvedExtensions = resolveGcpServiceExtensions(input, service, key);
+    if (resolvedExtensions.costAttributes.length > 0) {
+      mapping.costAttributes = [...new Set([...(mapping.costAttributes ?? []), ...resolvedExtensions.costAttributes])];
+    }
+    services[key] = serviceResource(input, service, connection, resolvedExtensions);
     resources[`google_cloud_run_v2_service.${key}`] = mapping;
+    for (const invoker of resolvedExtensions.invokers) {
+      iam[invoker.iamKey] = {
+        project: input.projectId,
+        location: input.region,
+        name: `\${google_cloud_run_v2_service.${key}.name}`,
+        role: 'roles/run.invoker',
+        member: invoker.member,
+      };
+      resources[`google_cloud_run_v2_service_iam_member.${invoker.iamKey}`] = {
+        actionId: invoker.actionId,
+        kind: 'service',
+        name: invoker.displayName,
+        requiresConfirm: true,
+      };
+    }
     if (service.iap) {
       iam[key + '_iap'] = {
         project: input.projectId, location: input.region, name: '${google_cloud_run_v2_service.' + key + '.name}',

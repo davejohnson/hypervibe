@@ -8,10 +8,14 @@ import {
 } from '../registry/provider.registry.js';
 import { devOpsProviderRegistry } from '../registry/devops.registry.js';
 import { canonicalJsonSha256 } from '../../lib/canonical-json.js';
+import {
+  getPluginServiceExtension,
+  recommendedPluginPackageForExtension,
+} from '../../plugin/registry.js';
 
 export interface ProviderSpecIssue {
   environment: string;
-  field: 'hosting.capabilities' | 'hosting.provider' | 'services.workloadKind' | 'services.volume' | 'database.provider' | 'database.engine' | 'cache.provider' | 'cache.engine' | 'storage.provider' | 'queues' | 'devops.code.provider' | 'devops.ci.provider';
+  field: 'hosting.capabilities' | 'hosting.provider' | 'services.workloadKind' | 'services.volume' | 'services.extensions' | 'database.provider' | 'database.engine' | 'cache.provider' | 'cache.engine' | 'storage.provider' | 'queues' | 'devops.code.provider' | 'devops.ci.provider';
   provider: string;
   service?: string;
   workloadKind?: WorkloadKind;
@@ -132,6 +136,114 @@ function queueConfigurationIssues(params: {
   return issues;
 }
 
+function serviceExtensionIssues(params: {
+  environment: string;
+  environmentSpec: EnvironmentSpec;
+}): ProviderSpecIssue[] {
+  const issues: ProviderSpecIssue[] = [];
+  const hostingProvider = params.environmentSpec.hosting.provider;
+  for (const [serviceName, serviceSpec] of Object.entries(params.environmentSpec.services)) {
+    const extensions = serviceSpec.extensions;
+    if (!extensions) continue;
+    for (const [extName, rawConfig] of Object.entries(extensions)) {
+      const basePath = `environments.${params.environment}.services.${serviceName}.extensions.${extName}`;
+      const registered = getPluginServiceExtension(extName);
+      if (!registered) {
+        const pkg = recommendedPluginPackageForExtension(extName);
+        issues.push({
+          environment: params.environment,
+          field: 'services.extensions',
+          provider: hostingProvider,
+          service: serviceName,
+          capability: 'hosting',
+          reason: 'missing-plugin-extension',
+          configuration: {
+            path: basePath,
+            message: `Service "${serviceName}" in environment "${params.environment}" declares extension "${extName}", which is not provided by any installed Hypervibe plugin.`,
+            hint: `Install the plugin with "hypervibe plugin add ${pkg}" before planning, applying, or deploying, or remove ${basePath} from the spec.`,
+          },
+          available: [],
+        });
+        continue;
+      }
+      const { extension } = registered;
+      if (!(extension.hostingProviders as readonly string[]).includes(hostingProvider)) {
+        issues.push({
+          environment: params.environment,
+          field: 'services.extensions',
+          provider: hostingProvider,
+          service: serviceName,
+          capability: 'hosting',
+          configuration: {
+            path: basePath,
+            message: `Service extension "${extName}" on service "${serviceName}" does not support hosting provider "${hostingProvider}" in environment "${params.environment}".`,
+            hint: `Supported hosting providers for "${extName}": ${extension.hostingProviders.join(', ')}.`,
+          },
+          available: [...extension.hostingProviders],
+        });
+        continue;
+      }
+      const parsed = extension.configSchema.safeParse(rawConfig);
+      if (!parsed.success) {
+        const first = parsed.error.issues[0];
+        const suffix = first?.path.length ? `.${first.path.join('.')}` : '';
+        issues.push({
+          environment: params.environment,
+          field: 'services.extensions',
+          provider: hostingProvider,
+          service: serviceName,
+          capability: 'hosting',
+          configuration: {
+            path: `${basePath}${suffix}`,
+            message: `Invalid configuration for extension "${extName}" on service "${serviceName}" in environment "${params.environment}": ${first?.message ?? 'invalid value'}.`,
+            hint: `Fix ${basePath}${suffix} and retry hv_spec.`,
+          },
+          available: [],
+        });
+        continue;
+      }
+      const extraIssues = extension.validateService?.({
+        environmentName: params.environment,
+        environmentSpec: params.environmentSpec,
+        serviceName,
+        serviceSpec,
+        config: parsed.data,
+      }) ?? [];
+      for (const extra of extraIssues) {
+        issues.push({
+          environment: params.environment,
+          field: 'services.extensions',
+          provider: hostingProvider,
+          service: serviceName,
+          capability: 'hosting',
+          configuration: {
+            path: extra.path ? `${basePath}.${extra.path}` : basePath,
+            message: extra.message,
+            hint: extra.hint ?? `Adjust ${basePath} or service "${serviceName}" settings and retry hv_spec.`,
+          },
+          available: [],
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+export function firstMissingServiceExtensionFailure(
+  spec: ProjectSpec,
+  environment?: string
+): ProviderSpecValidationFailure | undefined {
+  const environments = environment === undefined
+    ? Object.entries(spec.environments)
+    : Object.entries(spec.environments).filter(([name]) => name === environment);
+  for (const [envName, envSpec] of environments) {
+    const missing = serviceExtensionIssues({ environment: envName, environmentSpec: envSpec })
+      .find((issue) => issue.reason === 'missing-plugin-extension');
+    if (missing) return providerSpecValidationFailure(missing);
+  }
+  return undefined;
+}
+
 /**
  * Validate installed provider capabilities after structural Zod parsing.
  * Keeping registry lookup out of the schema lets vendor modules self-register
@@ -179,6 +291,7 @@ export function validateProjectSpecProviders(spec: ProjectSpec, environment?: st
     ? Object.entries(spec.environments)
     : Object.entries(spec.environments).filter(([name]) => name === environment);
   for (const [environment, environmentSpec] of environments) {
+    issues.push(...serviceExtensionIssues({ environment, environmentSpec }));
     const engineProblems = isEngineManaged(environmentSpec) ? engineEnvironmentProblems(spec, environment) : [];
     for (const message of engineProblems) {
       issues.push({

@@ -54,6 +54,7 @@ export async function runPluginCli(
         const capabilities = [
           ...(plugin.providers?.length ? [`providers: ${plugin.providers.join(', ')}`] : []),
           ...(plugin.logSources?.length ? [`logs: ${plugin.logSources.join(', ')}`] : []),
+          ...(plugin.serviceExtensions?.length ? [`extensions: ${plugin.serviceExtensions.join(', ')}`] : []),
         ].join('; ');
         const state = plugin.error ? `ERROR (${plugin.error})` : plugin.loaded ? `v${plugin.version}` : 'disabled';
         io.writeOut(`${plugin.name} (${state})${capabilities ? ` — ${capabilities}` : ''}\n`);
@@ -75,6 +76,7 @@ export async function runPluginCli(
         source: installed.source,
         providers: (installed.plugin.providers ?? []).map((p) => p.name),
         logSources: (installed.plugin.logSources ?? []).map((s) => s.name),
+        serviceExtensions: (installed.plugin.serviceExtensions ?? []).map((e) => e.name),
       };
       if (json) {
         io.writeOut(`${JSON.stringify({ ok: true, plugin: summary }, null, 2)}\n`);
@@ -82,6 +84,7 @@ export async function runPluginCli(
         io.writeOut(`Installed plugin ${summary.name} v${summary.version}.\n`);
         if (summary.providers.length) io.writeOut(`  Providers: ${summary.providers.join(', ')}\n`);
         if (summary.logSources.length) io.writeOut(`  hv_logs sources: ${summary.logSources.join(', ')}\n`);
+        if (summary.serviceExtensions.length) io.writeOut(`  Service extensions: ${summary.serviceExtensions.join(', ')}\n`);
       }
       return 0;
     }

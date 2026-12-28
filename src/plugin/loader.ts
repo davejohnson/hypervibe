@@ -430,6 +430,7 @@ export function getPluginInventory(dataDir = getDataDir()) {
         description: plugin.description,
         providers: (plugin.providers ?? []).map((p) => p.name),
         logSources: (plugin.logSources ?? []).map((s) => s.name),
+        serviceExtensions: (plugin.serviceExtensions ?? []).map((e) => e.name),
       } : {}),
       ...(error ? { error } : {}),
     };

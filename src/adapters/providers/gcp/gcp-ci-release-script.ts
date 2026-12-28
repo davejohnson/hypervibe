@@ -60,9 +60,20 @@ if (isJob && process.env.HYPERVIBE_RUN_JOB === '1') {
   process.exit(0);
 }
 if (!isJob && healthPath) {
-  const response = await fetch(new URL(healthPath, after.uri));
-  // Mirrors healthCheckFailed in release-health.ts: a declared path on a public service must answer below 400.
-  if (response.status >= (process.env.HYPERVIBE_HEALTH_STRICT === '1' ? 400 : 500)) throw new Error(healthPath + ' returned HTTP ' + response.status);
+  const headers = {};
+  const authSa = process.env.HYPERVIBE_HEALTH_AUTH_SA;
+  if (authSa) {
+    const idRes = await call('https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/' + encodeURIComponent(authSa) + ':generateIdToken', {
+      method: 'POST', body: JSON.stringify({ audience: after.uri, includeEmail: true }),
+    });
+    if (!idRes.ok) throw new Error('Could not mint OIDC identity token for ' + healthPath + ' (HTTP ' + idRes.status + ')');
+    const idToken = (await idRes.json()).token;
+    if (!idToken) throw new Error('IAM Credentials returned no OIDC identity token for ' + healthPath);
+    headers.Authorization = 'Bearer ' + idToken;
+  }
+  const response = await fetch(new URL(healthPath, after.uri), authSa ? { headers } : undefined);
+  // Mirrors healthCheckFailed in release-health.ts: a declared path on a public service, or an authenticated private probe, must answer below 400.
+  if (response.status >= ((process.env.HYPERVIBE_HEALTH_STRICT === '1' || Boolean(authSa)) ? 400 : 500)) throw new Error(healthPath + ' returned HTTP ' + response.status);
   console.log('Health ' + healthPath + ': HTTP ' + response.status);
 }
 // The receipt can identify this instance even when the Cloud Run name is reused.

@@ -13,10 +13,13 @@ import {
 } from '../domain/services/connection-roles.js';
 import { isProviderOnlyDeployEnvKey } from '../domain/services/deploy-env-file.js';
 import {
-  HYPERVIBE_PLUGIN_API_VERSION,
+  SUPPORTED_PLUGIN_API_VERSIONS,
   type HypervibePlugin,
+  type HypervibePluginApiVersion,
   type HypervibePluginLogSource,
   type HypervibePluginProvider,
+  type HypervibePluginServiceExtension,
+  type PluginHostingProvider,
 } from './types.js';
 
 /** Built-in hv_connections providers that are not in providerRegistry (connect-only or secret managers). */
@@ -69,7 +72,10 @@ export interface PluginLoadFailure {
 const registeredPlugins = new Map<string, RegisteredPluginRecord>();
 const pluginLogSources = new Map<string, { source: HypervibePluginLogSource; pluginName: string; allowedProviders: ReadonlySet<string> }>();
 const pluginConnectHandlers = new Map<string, { provider: HypervibePluginProvider; pluginName: string; allowedProviders: ReadonlySet<string> }>();
+const pluginServiceExtensions = new Map<string, { extension: HypervibePluginServiceExtension; pluginName: string }>();
 const loadFailures: PluginLoadFailure[] = [];
+
+const VALID_EXTENSION_HOSTING_PROVIDERS = new Set<PluginHostingProvider>(['cloudrun', 'aws', 'azure', 'railway']);
 
 /**
  * Convert a plugin log-source option schema into an optional, default-free schema
@@ -108,8 +114,13 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
     throw new Error('Plugin module must export a HypervibePlugin object.');
   }
   const candidate = plugin as Record<string, unknown>;
-  if (candidate.apiVersion !== HYPERVIBE_PLUGIN_API_VERSION) {
-    throw new Error(`Unsupported plugin apiVersion "${String(candidate.apiVersion)}". Expected ${HYPERVIBE_PLUGIN_API_VERSION}.`);
+  if (
+    typeof candidate.apiVersion !== 'number'
+    || !(SUPPORTED_PLUGIN_API_VERSIONS as readonly number[]).includes(candidate.apiVersion)
+  ) {
+    throw new Error(
+      `Unsupported plugin apiVersion "${String(candidate.apiVersion)}". Supported versions: ${SUPPORTED_PLUGIN_API_VERSIONS.join(', ')}.`
+    );
   }
   if (typeof candidate.name !== 'string' || !candidate.name.trim()) {
     throw new Error('Plugin must declare a non-empty name.');
@@ -119,6 +130,10 @@ function validatePluginShape(plugin: unknown): asserts plugin is HypervibePlugin
   }
   if (typeof candidate.description !== 'string' || !candidate.description.trim()) {
     throw new Error(`Plugin "${candidate.name}" must declare a non-empty description.`);
+  }
+  const apiVersion = candidate.apiVersion as HypervibePluginApiVersion;
+  if (Array.isArray(candidate.serviceExtensions) && candidate.serviceExtensions.length > 0 && apiVersion < 2) {
+    throw new Error(`Plugin "${candidate.name}" declares serviceExtensions which requires apiVersion 2.`);
   }
 }
 
@@ -131,6 +146,7 @@ export function registerPlugin(plugin: HypervibePlugin): void {
 
   const providers = plugin.providers ?? [];
   const logSources = plugin.logSources ?? [];
+  const serviceExtensions = plugin.serviceExtensions ?? [];
   const providerNames = new Set<string>();
   for (const provider of providers) {
     if (!/^[a-z][a-z0-9-]{0,31}$/.test(provider.name)) {
@@ -179,6 +195,28 @@ export function registerPlugin(plugin: HypervibePlugin): void {
       assertMcpRepresentableSchema(name, optName, optSchema);
       existingPluginOptions.add(optName);
     }
+  }
+
+  const serviceExtensionNames = new Set<string>();
+  for (const ext of serviceExtensions) {
+    if (!/^[a-z][a-z0-9-]{0,31}$/.test(ext.name)) {
+      throw new Error(`Plugin "${name}" declared invalid service extension name "${ext.name}".`);
+    }
+    if (serviceExtensionNames.has(ext.name) || pluginServiceExtensions.has(ext.name)) {
+      throw new Error(`Plugin "${name}" service extension "${ext.name}" conflicts with an already registered extension.`);
+    }
+    if (!Array.isArray(ext.hostingProviders) || ext.hostingProviders.length === 0) {
+      throw new Error(`Plugin "${name}" service extension "${ext.name}" must declare at least one hosting provider.`);
+    }
+    for (const provider of ext.hostingProviders) {
+      if (!VALID_EXTENSION_HOSTING_PROVIDERS.has(provider)) {
+        throw new Error(`Plugin "${name}" service extension "${ext.name}" declared unsupported hosting provider "${String(provider)}".`);
+      }
+    }
+    if (!(ext.configSchema instanceof z.ZodType)) {
+      throw new Error(`Plugin "${name}" service extension "${ext.name}" configSchema must be a Zod schema created with the provided SDK.`);
+    }
+    serviceExtensionNames.add(ext.name);
   }
 
   const allowedProviders: ReadonlySet<string> = providerNames;
@@ -231,6 +269,9 @@ export function registerPlugin(plugin: HypervibePlugin): void {
   for (const logSource of logSources) {
     pluginLogSources.set(logSource.name, { source: logSource, pluginName: name, allowedProviders });
   }
+  for (const ext of serviceExtensions) {
+    pluginServiceExtensions.set(ext.name, { extension: ext, pluginName: name });
+  }
 
   registeredPlugins.set(name, { plugin, allowedProviders });
 }
@@ -246,6 +287,9 @@ export function unregisterPlugin(name: string): boolean {
   }
   for (const logSource of existing.plugin.logSources ?? []) {
     pluginLogSources.delete(logSource.name);
+  }
+  for (const ext of existing.plugin.serviceExtensions ?? []) {
+    pluginServiceExtensions.delete(ext.name);
   }
   registeredPlugins.delete(name);
   return true;
@@ -284,6 +328,20 @@ export function getPluginLogSource(name: string) {
 
 export function getPluginConnectHandler(providerName: string) {
   return pluginConnectHandlers.get(providerName);
+}
+
+export function getPluginServiceExtensions(): Array<{ extension: HypervibePluginServiceExtension; pluginName: string }> {
+  return [...pluginServiceExtensions.values()];
+}
+
+export function getPluginServiceExtension(name: string) {
+  return pluginServiceExtensions.get(name);
+}
+
+export function recommendedPluginPackageForExtension(extensionName: string): string {
+  const registered = pluginServiceExtensions.get(extensionName);
+  if (registered?.extension.packageName) return registered.extension.packageName;
+  return `@hypervibe/plugin-${extensionName}`;
 }
 
 export function pluginGuidanceSection(): string | undefined {

@@ -121,7 +121,11 @@ import { planStripeEnvironmentSync } from '../domain/services/stripe-env.service
 import { planEmail } from '../domain/services/email-plan.service.js';
 import { inspectDomainSecurity } from '../domain/services/domain-security.service.js';
 import { inspectWebhookReadiness } from '../domain/services/webhook-readiness.service.js';
-import { firstProviderSpecValidationFailure, introducedProviderSpecValidationFailure } from '../domain/services/provider-spec-validation.js';
+import {
+  firstMissingServiceExtensionFailure,
+  firstProviderSpecValidationFailure,
+  introducedProviderSpecValidationFailure,
+} from '../domain/services/provider-spec-validation.js';
 import { buildManagedDatabaseEnvVars } from '../domain/services/database-env.js';
 import { buildCacheEnvVarsFromComponent } from '../domain/services/cache-env.js';
 import type { ObservedState } from '../domain/ports/observe.port.js';
@@ -522,6 +526,13 @@ export function registerCoreTools(commands: CommandRegistrar, ctx: CommandContex
         if (!result) {
           return commandError('NOT_FOUND', `Project "${project.name}" has no spec yet.`, {
             hint: 'Define one by calling hv_spec with spec input.',
+          });
+        }
+        const missingExtension = firstMissingServiceExtensionFailure(result.spec);
+        if (missingExtension) {
+          return commandError('UNSUPPORTED', missingExtension.message, {
+            hint: missingExtension.hint,
+            details: missingExtension.details,
           });
         }
         const gitRemoteUrl = project.gitRemoteUrl ?? result.spec.gitRemoteUrl ?? null;
