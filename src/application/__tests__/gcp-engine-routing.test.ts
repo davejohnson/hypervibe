@@ -50,6 +50,79 @@ function fixture(provider: 'railway' | 'cloudrun' | 'aws' | 'azure', engineChoic
 }
 
 describe('GCP engine public routing', () => {
+  it.each([['cloudrun', 'gcp'], ['aws', 'aws'], ['azure', 'azure']] as const)('releases a named %s environment once with its saved settings', async (provider, cloud) => {
+    const f = fixture(provider);
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    f.release.mockResolvedValue({ applyRunId: 'release', results: [{ service: 'web', status: 'released', message: 'Running' }] });
+    const result = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', cloud, includeEnvFile: false });
+    expect(result).toMatchObject({ ok: true, data: { environment: 'staging', status: 'succeeded' }, next: ['hv_health'] });
+    expect(f.release).toHaveBeenCalledOnce();
+    expect(f.infrastructure).not.toHaveBeenCalled();
+    expect(f.plan).not.toHaveBeenCalled();
+  });
+
+  it.each(['railway', 'aws', 'azure'] as const)('refuses a Google release to %s before planning or deploying', async provider => {
+    const f = fixture(provider);
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    const result = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', cloud: 'gcp', confirm: true });
+    expect(result).toMatchObject({ ok: false, error: { code: 'VALIDATION', message: expect.stringContaining('staging') } });
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.plan).not.toHaveBeenCalled();
+    expect(f.infrastructure).not.toHaveBeenCalled();
+  });
+
+  it.each([['cloudrun', 'gcp'], ['aws', 'aws'], ['azure', 'azure']] as const)('directs a %s branch release to the reviewed workflow', async (provider, cloud) => {
+    const f = fixture(provider);
+    const spec = projectSpecSchema.parse({ ...f.spec, gitRemoteUrl: 'https://github.com/example/app',
+      environments: { staging: { ...f.spec.environments.staging, deploy: { strategy: 'branch', trigger: 'ci', branch: 'main' } } } });
+    new ProjectSpecRepository().insert(f.project.id, 1, spec);
+    for (const route of [{ cloud, includeEnvFile: false }, {}]) {
+      const result = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', confirm: true, ...route });
+      expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'continue' },
+        error: { details: { suggestedCall: { command: 'hv_ci_status', input: { project: f.project.name } } } } });
+    }
+    expect(f.release).not.toHaveBeenCalled();
+    expect(f.infrastructure).not.toHaveBeenCalled();
+  });
+
+  it('retains the protected deployment gate and releases exactly once with confirmation', async () => {
+    const f = fixture('cloudrun');
+    f.ctx.repos.projects.updatePolicies(f.project.id, () => ({ protectedEnvironments: ['staging'] }));
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    const input = { project: f.project.name, env: 'staging', cloud: 'gcp' };
+    expect(await f.commands.execute('hv_deploy', input)).toMatchObject({ ok: false, error: { code: 'CONFIRM_REQUIRED' } });
+    expect(f.release).not.toHaveBeenCalled();
+    await f.commands.execute('hv_deploy', { ...input, confirm: true });
+    expect(f.release).toHaveBeenCalledOnce();
+  });
+
+  it('refuses a conflicting saved binding even when the requested cloud matches the spec', async () => {
+    const f = fixture('cloudrun');
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    f.ctx.repos.environments.create({ projectId: f.project.id, name: 'staging', platformBindings: { provider: 'aws' } });
+    const result = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', cloud: 'gcp', confirm: true });
+    expect(result).toMatchObject({ ok: false, agentInstruction: { action: 'ask_user' }, error: { details: { boundProvider: 'aws' } } });
+    expect(f.release).not.toHaveBeenCalled();
+  });
+
+  it('honors an explicit opt-out from local settings on an existing manual release', async () => {
+    const f = fixture('cloudrun');
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    const result = await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', includeEnvFile: false });
+    expect(result.error?.message).toBe('ENGINE_RELEASE_REACHED');
+    expect(f.release).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a named cloud release separate from runtime configuration changes', async () => {
+    const f = fixture('cloudrun');
+    new ProjectSpecRepository().insert(f.project.id, 1, f.spec);
+    for (const input of [{ includeEnvFile: true }, { envFile: '.env' }, { envVars: { FOO: 'bar' } }, { secretRefs: {} }]) {
+      expect(await f.commands.execute('hv_deploy', { project: f.project.name, env: 'staging', cloud: 'gcp', ...input }))
+        .toMatchObject({ ok: false, error: { code: 'VALIDATION' } });
+    }
+    expect(f.release).not.toHaveBeenCalled();
+  });
+
   it('blocks Cloud SQL aliases that take managed settings and lets an owner repair a saved spec', async () => {
     const f = fixture('cloudrun');
     const keys = [

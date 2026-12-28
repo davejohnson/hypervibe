@@ -1,4 +1,5 @@
 import { commandEnvironment, infrastructurePlanCall } from '../application/command-environment.js';
+import { cloudEngineFor } from '../application/cloud-engines.js';
 import { isEngineManaged, releaseEngineServices } from '../application/infrastructure-engine.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import { progressCall } from '../application/run-progress.js';
@@ -130,20 +131,21 @@ function rollbackResponse(result: Awaited<ReturnType<typeof executeRollback>>, p
 export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandContext): void {
   commands.register(
     'hv_deploy',
-    'Deploy services to an environment (requires a spec; protected environments require confirm=true). Direct/manual deploys build and apply a plan; native branch deploys with push-deploy paused release the branch tip SHA with saved settings; managed-CI environments must dispatch through hv_ci_trigger (or pass redeployCurrent=true here to redeploy the running image with updated settings). Hypervibe-owned secrets are generated automatically; external secrets accept chat-safe secretRefs only.',
+    'Release code to an existing environment. For a direct Google Cloud, AWS or Azure release, pass the named env and cloud and use saved settings. An explicit owner request for that exact release supplies deployment approval. Protected environments still require confirm=true. Verify with hv_health. Use hv_launch for initial infrastructure setup. Managed CI uses hv_ci_trigger. Native branch deploys with push-deploy paused use the branch tip and saved settings.',
     {
       project: projectField,
       env: envField,
+      cloud: z.enum(['gcp', 'aws', 'azure']).optional().describe('When the user names a cloud, require that exact destination. Never switches providers or creates infrastructure.'),
       services: z.array(z.string()).optional().describe('Specific services to deploy (default: all).'),
       envVars: z.record(z.string(), z.string()).optional().describe('One-off env var overrides encrypted in the stored plan (win over .env and spec).'),
       envFile: z.string().optional().describe('Local .env file to load as encrypted deploy input (follows spec envFile policy).'),
-      includeEnvFile: z.boolean().optional().describe('Set false to skip default repo .env deploy input.'),
+      includeEnvFile: z.boolean().optional().describe('Set false to skip local .env input. Google Cloud, AWS and Azure already use saved settings only.'),
       secretRefs: z.record(z.string(), z.string()).optional().describe('Chat-safe references for delegated secret slots (never raw secret values).'),
       resumeRunId: z.string().uuid().optional().describe('Resume an interrupted single-web-service Google Cloud release from its apply ID (skips build and migration).'),
       redeployCurrent: z.boolean().optional().describe('Managed CI only: redeploy the running image unchanged so saved settings take effect.'),
       confirm: confirmField,
     },
-    wrapCommandHandler(async ({ project: projectRef, env, services, envVars, envFile, includeEnvFile, secretRefs, redeployCurrent, resumeRunId, confirm }) => {
+    wrapCommandHandler(async ({ project: projectRef, env, cloud, services, envVars, envFile, includeEnvFile, secretRefs, redeployCurrent, resumeRunId, confirm }) => {
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
 
       // Deploys are plan-gated: the spec is the source of truth for what runs.
@@ -176,9 +178,18 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
         });
       }
 
-      // Resolve environment, auto-creating it if missing (same as legacy deploy).
-      const environment = ctx.repos.environments.findByProjectAndName(project.id, envName)
-        ?? ctx.repos.environments.create({ projectId: project.id, name: envName });
+      const saved = ctx.repos.environments.findByProjectAndName(project.id, envName);
+      if (cloud) {
+        const engine = cloudEngineFor(specResult.spec, envName);
+        const bound = saved?.platformBindings.provider;
+        if (engine?.id !== cloud || (bound && bound !== engine.hostingProvider)) {
+          return commandError('VALIDATION', `The saved destination for "${envName}" does not match ${cloud}. Nothing was deployed.`, {
+            details: { environment: envName, requestedCloud: cloud, configuredProvider: envSpec.hosting.provider, boundProvider: bound },
+            agentInstruction: { action: 'ask_user', message: 'Explain the destination mismatch. Ask which environment the user wants. Do not change providers or drop the cloud check.' },
+          });
+        }
+      }
+      const environment = saved ?? ctx.repos.environments.create({ projectId: project.id, name: envName });
 
       assertConfirmed(project, environment, confirm, 'hv_deploy');
 
@@ -197,9 +208,15 @@ export function registerHvDeployTools(commands: CommandRegistrar, ctx: CommandCo
       }
 
       if (isEngineManaged(envSpec)) {
-        const supplied = [envVars, envFile, includeEnvFile, secretRefs].some((value) => value !== undefined);
+        const supplied = includeEnvFile === true || [envVars, envFile, secretRefs].some((value) => value !== undefined);
         if (supplied) {
           return commandError('VALIDATION', 'OpenTofu-managed environments take runtime configuration from the spec and Hypervibe-owned secrets, not deploy inputs.', { next: ['hv_spec'] });
+        }
+        if (!resumeRunId && envSpec.deploy?.strategy === 'branch') {
+          return commandError('VALIDATION', `"${envName}" releases through its saved workflow. No local release started.`, {
+            ...continueWith({ command: 'hv_ci_status', input: { project: project.name }, doing: `checking the release workflow for ${envName}` }),
+            hint: 'Check for an existing run for this commit before dispatching. Use hv_ci_trigger only for the authorized environment, commit and services. Keep promotion requirements and verify the result with hv_health.',
+          });
         }
         const sourceDirectory = localRepositoryFor(project, specResult.source);
         const released = await releaseEngineServices(ctx, {

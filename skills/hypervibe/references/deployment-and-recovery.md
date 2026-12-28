@@ -27,7 +27,16 @@ write local environment files.
 
 ## Deploy or promote a release
 
-Use `hv_deploy` for a plan-gated direct/manual deployment. For managed CI, use
+For an existing manual environment, use `hv_deploy` directly with the named
+environment and the requested `cloud` (`gcp`, `aws` or `azure`). This checks
+the destination. Keep the saved settings. The owner's explicit direction
+to release that code there counts once. Supply `confirm=true` for that
+protected release. A preview, a question or a different approval does not
+authorize a release. Preserve any separate migration, cost and access gates.
+If the target differs, stop. If setup is missing, explain what the initial
+launch requires before starting it. Verify with `hv_health`.
+
+For managed CI, use
 `hv_ci_status` to identify the reviewed workflow, `hv_ci_trigger` to dispatch it,
 and `hv_ci_status` to monitor the result. Verify service health after a successful
 release. Do not dispatch or inspect managed CI through a code-host connector,
