@@ -159,7 +159,7 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
       purpose: z.string().max(160).optional().describe('action="connect": short phrase after "so it can" shown on the connect page.'),
       environment: z.string().optional().describe('Filter view="requirements", select the Google Cloud environment for google-project-access, bootstrap or prepare, or label the connect page.'),
       service: z.string().trim().min(1).optional().describe('Select the Cloud Run service for private browser access or keyless OpenAI or Anthropic setup.'),
-      iapAccess: z.enum(['prepare', 'grant', 'revoke']).optional().describe('Cloud Run prepare with project, environment and service. Prepare Google sign-in, or grant or revoke browser access for the project’s signed-in Google account. Each change needs its saved review.'),
+      iapAccess: z.enum(['prepare', 'grant', 'revoke', 'grant-clients', 'revoke-clients']).optional().describe('Cloud Run prepare with project, environment and service. Prepare Google sign-in, grant or revoke the signed-in person’s access, or review the configured desktop client and worker health check with grant-clients or revoke-clients. Each change needs its own browser approval.'),
       setupPreviewId: z.string().uuid().optional().describe('Approved AWS or Azure setup preview ID.'),
       awsAccountId: z.string().regex(/^\d{12}$/).optional().describe('12-digit AWS account ID for approved connect or remove-project.'),
       azureSubscriptionId: z.string().uuid().optional().describe('Azure subscription UUID for connect or remove-project confirmation.'),

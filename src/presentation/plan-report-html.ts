@@ -1,6 +1,6 @@
 import { isReportRepositoryPath, reportSiteHostname } from '../domain/plan/plan-report.js';
 import { createHash } from 'node:crypto';
-import { browserPermissionKey, planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { browserPermissionKey, clientPermission, planIdMeta, planReviewTitle, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { PlanNotice } from '../domain/plan/plan-notices.js';
 import { resolveActionReviewFacts, type ReviewedRepositoryFile } from '../domain/plan/plan-review-facts.js';
 import type { PlanActionType } from '../domain/plan/plan.types.js';
@@ -185,7 +185,7 @@ function accessOverview(report: PlanReport, pending: PlanReportAction[]) {
       || !simpleCreateEngineReason
       || facts.fieldChanges.some(change => !isAddedAccessRule(change))) return;
     const grant = action.setupAccess;
-    if (grant?.kind === 'browser') return;
+    if (grant?.kind === 'browser' || grant?.kind === 'desktop' || grant?.kind === 'probe') return;
     if (!grant || grant.kind === 'account') continue;
     if (grant.kind === 'service' && grant.target !== account.account) return;
     if (grant.role === 'roles/cloudsql.client' && grant.account !== account.account) return;
@@ -428,9 +428,10 @@ function actionRow(action: PlanReportAction, index: number, group: MapGroup, ind
   const details = copy.read ? [
     fact('Service', escape(copy.read.service)), fact('Permission', 'Read secret values'),
   ].join('') : access ? [
-    fact(access.kind === 'account' ? 'New account' : 'Granted to', escape(access.account)),
-    access.kind !== 'account' && fact('Google role', escape(access.role)),
-    fact('Applies to', escape(access.kind === 'service' || access.kind === 'browser' ? access.target : report.target ?? '')),
+    fact(access.kind === 'account' ? 'New account' : access.kind === 'desktop' ? 'Client ID' : 'Granted to', escape(access.account)),
+    'role' in access && fact('Google role', escape(access.role)),
+    fact('Applies to', escape('target' in access ? access.target : report.target ?? '')),
+    access.kind === 'probe' && fact('Path', escape(access.path)),
     access.kind === 'project' && access.condition && fact('Limit', 'Project permissions only'),
   ].filter(Boolean).join('') : name;
   return `<li id="action-${index}" class="action-row" data-action="${escape(action.id)}" data-type="${escape(type)}" data-group="${group.index}" data-requires-confirmation="${action.requiresConfirm}">${anchor}
@@ -544,7 +545,7 @@ export function renderPlanTarget(report: PlanReport): string {
     fact('Environment', report.environment ? escape(report.environment) : undefined),
     fact('Website', hostname ? `<a href="https://${hostname}" target="_blank" rel="noopener noreferrer">${hostname}</a>` : undefined),
     fact('Cloud', host ? cloudLabel(host, true) : undefined),
-    fact('Google project ID', renameId ? escape(renameId) : browser && report.target ? escape(report.target) : undefined),
+    fact('Google project ID', renameId ? escape(renameId) : (browser || pending.some(clientPermission)) && report.target ? escape(report.target) : undefined),
     fact('Google account', browser ? escape(browser.account) : undefined),
     fact('Service', browser ? escape(browser.target) : undefined),
     fact('Region', browser ? escape(browser.region) : undefined),

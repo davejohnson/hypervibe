@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { browserTarget, iapMembership } from '../../adapters/providers/gcp/google-private-browser.js';
+import { privateClients } from '../../adapters/providers/gcp/google-private-clients.js';
 import { setupAccess, setupReport } from '../../adapters/storage/gcp-setup-report.js';
 import type { PlanReport } from '../../domain/plan/plan-report.js';
 import { describePlanAction } from '../plan-action-copy.js';
@@ -35,6 +36,28 @@ function reviewPage(report: PlanReport, source: unknown) {
 const heading = (html: string) => html.match(/<h1>([^<]+)<\/h1>/)?.[1];
 
 describe('Google setup approvals', () => {
+  it('gets both client recipients from the service configuration, never from the review labels', () => {
+    const target = browserTarget({ provider: 'cloudrun', projectId: project, environmentId: 'us-west1',
+      services: { web: { serviceId: service, resourceUid: 'uid', environmentLabel: 'staging' } } }, project, 'us-west1', 'web');
+    const clientId = '123-test.apps.googleusercontent.com';
+    const runtime = 'hypervibe-runtime@' + project + '.iam.gserviceaccount.com';
+    const { configuration } = privateClients(target, '123', { healthCheckPath: '/health', gcpIapClients: { clientId, worker: 'jobs' } },
+      { workerPoolName: 'jobs-staging', resourceUid: 'worker', environmentLabel: 'staging' }, runtime);
+    const report = fixture().report;
+    report.actions = Object.entries(configuration.resources).map(([address, mapping]) => ({
+      ...report.actions[0], name: mapping.name, id: mapping.actionId, addresses: [address], fields: [address + '.access'],
+    }));
+    const grants = setupAccess(report, configuration);
+    expect([...grants.values()]).toMatchObject([{ account: clientId, target: service }, { account: runtime, target: service, path: '/health' }]);
+    const html = reviewPage(report, configuration);
+    for (const recipient of [clientId, runtime, '/health', project]) expect(html.split('<form ')[0]).toContain(recipient);
+    const file = JSON.parse(JSON.stringify(configuration.files['project-setup.tf.json']));
+    const key = Object.keys(file.resource.google_iap_settings)[0];
+    file.resource.google_iap_settings[key].access_settings[0].oauth_settings[0].programmatic_clients.push('unreviewed');
+    delete file.resource.google_iap_web_cloud_run_service_iam_member[key].condition;
+    configuration.files['project-setup.tf.json'] = file;
+    expect(setupAccess(report, configuration).size).toBe(0);
+  });
   it.each([
     ['google_project_iam_member', 'grant', 'project'], ['google_service_account_iam_member', 'grant', 'ci'],
     ['google_storage_bucket_iam_member', 'grant', 'storage'], ['google_project_service_identity', 'create', 'project'],

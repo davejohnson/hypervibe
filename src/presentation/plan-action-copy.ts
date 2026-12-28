@@ -1,6 +1,6 @@
 import { ABSENT, CHANGED, EXISTING, googleSignIn } from '../domain/plan/access-review.js';
 import { secretEngineKey } from '../domain/plan/engine-resource-keys.js';
-import { browserPermissionKey, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { browserPermissionKey, clientPermission, type PlanReport, type PlanReportAction } from '../domain/plan/plan-report.js';
 import type { ReviewedFieldChange } from '../domain/plan/plan-report-fields.js';
 import { resolveActionReviewFacts, type ActionReviewFacts, type MonitoringReviewFacts } from '../domain/plan/plan-review-facts.js';
 import { gcpServiceIdentityEmail } from '../domain/services/gcp-secret-scope.js';
@@ -125,6 +125,15 @@ export function googleAccessCopy(action: PlanReportAction, report?: PlanContext)
   const access = action.setupAccess;
   const target = report?.cloudTarget;
   if (!access || !report || target?.provider !== 'gcp' || action.provider !== 'gcp' || action.type !== 'create' || !action.verified) return;
+  if (access.kind === 'desktop' || access.kind === 'probe') {
+    if (clientPermission(action)?.kind !== access.kind) return;
+    const site = access.target + ' in ' + access.region;
+    return access.kind === 'desktop'
+      ? { actor: access.account, operation: 'Sign in to ' + site, title: 'Allow desktop sign-in',
+        effect: 'Confirm ' + access.account + ' is your desktop client for ' + site + '. Users still need Google access.' }
+      : { actor: access.account, operation: 'Check ' + access.path, title: 'Allow worker health checks',
+        effect: 'This grants access only to ' + access.path + ' on ' + site + ' for every service using ' + access.account + '.' };
+  }
   if (access.kind === 'browser') {
     if (!browserPermissionKey(action)) return;
     const multiple = report.actions?.some(other => other !== action && other.type !== 'noop');
@@ -342,6 +351,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
   if (!specific && !rename && setupResource(action)) {
     push(action.name + '.');
     if (browserPermissionKey(action) && action.type === 'destroy') push('Other permissions may still allow sign-in.');
+    if (clientPermission(action)?.kind === 'desktop' && action.type === 'destroy') push('This does not sign users out of Google.');
   }
   const verifiedSingleSecretGrant = Boolean(
     read
@@ -361,7 +371,7 @@ export function describePlanAction(action: PlanReportAction, lightTone = false, 
     change.kind === 'access' && change.from === ABSENT && change.to === 'permission to invoke this service');
   const routine = lightTone && action.verified && !action.billable && !action.dataBearing && !action.requiresConfirm;
   const keptChanges = describedChanges.filter(change => !(grant && isAddedAccessRule(change))
-    && !(action.type === 'destroy' && browserPermissionKey(action) && isRemovedAccessRule(change))
+    && !(action.type === 'destroy' && (browserPermissionKey(action) || clientPermission(action)) && isRemovedAccessRule(change))
     && !(hasGoogleSignInAgent && change.kind === 'access' && change.from === ABSENT && change.to === 'permission to invoke this service')
     && !(read && change.kind === 'access' && change.from === ABSENT && change.to === 'permission to read this secret'));
   const formatChange = (change: ReviewedFieldChange, applyPlain: boolean): DescribedFact => {

@@ -201,6 +201,28 @@ original project and login. Never make the service public to work around a
 failed sign-in. Provider configuration has been validated locally. Live access
 still needs verification.
 
+### Desktop sign-in and worker checks on the same private site
+
+Use this only when the app already checks its own users or device pairing.
+Start with a dedicated Google Desktop OAuth client in the site's project.
+Only its public ID belongs in Hypervibe. Keep the downloaded file on the
+tester’s workstation. Confirm the project and client type with its owner.
+
+1. On the private web service, set `gcpIapClients` with `clientId` and the
+   logical `worker` service name. Check `healthCheckPath` serves only a health
+   response. Every workload sharing the worker's runtime account will gain
+   access to that path. Google still checks the user's permission to enter.
+2. Use the same project, environment, service and command as the browser
+   review with `iapAccess="grant-clients"`. Check the client, account and path
+   together. Use only that review's approved `gcpSetupPlanId`. This step
+   does not deploy the app or start the worker.
+3. Verify Google access and denial, app pairing and the health probe separately.
+   If only one change succeeds, inspect Google's current state and preview the
+   remaining change. Stop on different client settings or a changed worker.
+4. To undo, keep the original configuration and use `iapAccess="revoke-clients"`
+   before changing the worker, client or path. Verify both removals. Human
+   browser access is managed separately.
+
 ## Externally issued credentials
 
 Use the exact credential kind, role, scope, required permissions, setup links,

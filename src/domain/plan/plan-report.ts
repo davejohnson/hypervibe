@@ -17,6 +17,8 @@ import { dnsHostnameSchema } from '../spec/dns.schema.js';
 export type SetupAccess =
   | { kind: 'account'; account: string; service: string; environment: string }
   | { kind: 'browser'; account: string; role: 'roles/iap.httpsResourceAccessor'; target: string; region: string }
+  | { kind: 'desktop'; account: string; target: string; region: string }
+  | { kind: 'probe'; account: string; role: 'roles/iap.httpsResourceAccessor'; target: string; region: string; path: string }
   | { kind: 'project'; account: string; role: string; condition?: string }
   | { kind: 'service'; account: string; role: string; target: string };
 
@@ -53,6 +55,14 @@ export function browserPermissionKey(action: PlanReportAction): string | undefin
   if (action.provider !== 'gcp' || action.kind !== 'project' || action.addresses.length !== 1 ||
       !address || action.id !== 'project-setup:' + address) return;
   return /^google_iap_web_cloud_run_service_iam_member\.(iap_[a-f0-9]{24})$/.exec(address)?.[1];
+}
+
+export function clientPermission(action: PlanReportAction) {
+  const [address] = action.addresses;
+  if (action.provider !== 'gcp' || action.kind !== 'project' || action.addresses.length !== 1 ||
+      !address || action.id !== 'project-setup:' + address) return;
+  const match = /^(google_iap_settings|google_iap_web_cloud_run_service_iam_member)\.(iap_clients_[a-f0-9]{24})$/.exec(address);
+  if (match) return { key: match[2], kind: match[1] === 'google_iap_settings' ? 'desktop' as const : 'probe' as const };
 }
 
 /**

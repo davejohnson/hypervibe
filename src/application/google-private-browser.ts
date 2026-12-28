@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import { GcpBootstrapClient } from '../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { currentGoogleLogin } from '../adapters/providers/gcp/google-operator-login.js';
+import { clientGrantId, privateClients, retainsClientTarget, savedPrivateClients } from '../adapters/providers/gcp/google-private-clients.js';
 import { browserTarget, iapAccessKey, iapMembership, iapPreparation, observeBrowserAccess } from '../adapters/providers/gcp/google-private-browser.js';
 import type { Environment } from '../domain/entities/environment.entity.js';
 import { PREVIEW_AUTHORIZATION, type SetupAuthorization } from '../domain/plan/setup-authorization.js';
@@ -24,7 +25,14 @@ export function browserAccessBlocker(environment: Environment, projectId: string
     }
   }
   for (const [name, binding] of existing) {
-    if (desired?.services[name]?.gcpIap || typeof binding?.serviceId !== 'string') continue;
+    if (typeof binding?.serviceId !== 'string') continue;
+    const web = desired?.services[name];
+    const clients = getGcpProjectSetupContribution(environment.projectId, projectId, clientGrantId(region, binding.serviceId));
+    if (clients && Object.keys(clients.resources).length &&
+        !retainsClientTarget(clients, web, web?.gcpIapClients && existing.get(web.gcpIapClients.worker), binding.resourceUid)) {
+      return 'Revoke private client access for ' + name + ' with hv_connections iapAccess="revoke-clients" before changing its client, worker or health path.';
+    }
+    if (web?.gcpIap) continue;
     const grant = getGcpProjectSetupContribution(environment.projectId, projectId, iapAccessKey(region, binding.serviceId));
     if (grant && Object.keys(grant.resources).length) {
       return 'Revoke the Google browser grant for ' + name + ' with hv_connections iapAccess="revoke" before removing browser access or the service.';
@@ -33,16 +41,19 @@ export function browserAccessBlocker(environment: Environment, projectId: string
 }
 
 export async function preparePrivateBrowser(ctx: CommandContext, project: string, environment: string,
-  service: string, action: 'prepare' | 'grant' | 'revoke', authorization: SetupAuthorization = PREVIEW_AUTHORIZATION) {
+  service: string, action: 'prepare' | 'grant' | 'revoke' | 'grant-clients' | 'revoke-clients', authorization: SetupAuthorization = PREVIEW_AUTHORIZATION) {
   const { owner, projectId, declared, selected } = googleAccessTarget(ctx, project, environment);
   const web = declared?.services[service];
-  if (!selected || !declared?.hosting.gcpProjectId || (action !== 'revoke' && (web?.workloadKind !== 'web' || web.public !== false
-      || (action === 'grant' && !web.gcpIap) || declared.googleHttpsLoadBalancer))) {
+  const adding = action === 'grant' || action === 'grant-clients';
+  const setup = action === 'prepare';
+  if (!selected || !declared?.hosting.gcpProjectId || ((adding || setup) && (web?.workloadKind !== 'web' || web.public !== false
+      || (adding && !web.gcpIap) || declared.googleHttpsLoadBalancer))) {
     throw new HvError('VALIDATION', 'Select a deployed private Cloud Run web service. Enable gcpIap before granting browser access.');
   }
   const target = browserTarget(selected.platformBindings, projectId, declared.hosting.region ?? 'us-central1', service);
   const retained = (key: string) => getGcpProjectSetupContribution(owner.id, projectId, key);
-  const deploy = getCloudPreparation(owner, 'cloudrun', projectId)?.deployServiceAccountEmail;
+  const preparation = getCloudPreparation(owner, 'cloudrun', projectId);
+  const deploy = preparation?.deployServiceAccountEmail;
   if (!deploy || !retained('bootstrap')?.resources['google_project.hypervibe']) {
     throw new HvError('VALIDATION', 'Use the original Hypervibe setup for this Google project.');
   }
@@ -58,15 +69,31 @@ export async function preparePrivateBrowser(ctx: CommandContext, project: string
       || google.state !== 'ACTIVE' || !/^(organizations|folders)\/\d+$/.test(google.parent ?? '')) {
     throw new HvError('VALIDATION', 'Google must confirm the signed-in person and an active project in a Google organization.');
   }
-  const observe = () => observeBrowserAccess(token, target, number, account, action);
-  const present = await observe();
-  const adding = action === 'grant';
-  const setup = action === 'prepare';
-  const grant = iapMembership(target, account, false);
+  if (action === 'grant-clients' && !web?.gcpIapClients) {
+    throw new HvError('VALIDATION', 'Set gcpIapClients on the private web service before reviewing client access.');
+  }
+  const bindings = selected.platformBindings.services;
+  const clients = action === 'revoke-clients' ? savedPrivateClients(target, number, retained(clientGrantId(target.region, target.binding.serviceId)))
+    : action === 'grant-clients' && web?.gcpIapClients ? privateClients(target, number, web,
+    new Map(Object.entries(bindings && typeof bindings === 'object' ? bindings : {})).get(web.gcpIapClients.worker),
+    preparation?.runtimeServiceAccountEmail) : undefined;
+  const observe = async () => {
+    if (clients) {
+      const actual = await clients.observe(token, adding);
+      return { present: actual.client || actual.worker, matches: actual.client === adding && actual.worker === adding };
+    }
+    const present = await observeBrowserAccess(token, target, number, account, setup ? 'prepare' : adding ? 'grant' : 'revoke');
+    return { present, matches: present === adding };
+  };
+  const { present } = await observe();
+  const grant = clients ?? iapMembership(target, account, false);
   const existing = retained(grant.id);
-  const owned = Boolean(existing?.resources[grant.address]);
-  if (!setup && owned && canonicalJsonSha256(existing) !== canonicalJsonSha256(grant.configuration)) {
-    throw new HvError('VALIDATION', 'The existing browser access belongs to another account or service. Keep its grant in place.');
+  const owned = Boolean(existing && Object.keys(existing.resources).length);
+  if (!setup && existing && owned && (clients
+    ? canonicalJsonSha256(existing.files) !== canonicalJsonSha256(clients.configuration.files)
+      || canonicalJsonSha256(Object.keys(existing.resources).sort()) !== canonicalJsonSha256(Object.keys(clients.configuration.resources).sort())
+    : canonicalJsonSha256(existing) !== canonicalJsonSha256(grant.configuration))) {
+    throw new HvError('VALIDATION', 'The saved access targets a different account, service or client. Keep its grant in place.');
   }
   if (!setup && !owned && (present || !adding)) {
     throw new HvError('VALIDATION', 'This permission is not managed by Hypervibe. It will not be adopted or removed.');
@@ -82,19 +109,23 @@ export async function preparePrivateBrowser(ctx: CommandContext, project: string
     : { id: grant.id, configuration: adding ? grant.configuration : iapMembership(target, account, true).configuration };
   const result = await runGcpProjectSetup({
     projectId: owner.id, projectName: owner.name, gcpProjectId: projectId, contribution,
-    authenticationScope: canonicalJsonSha256({ operator: login.identity, number, environment: selected.id, target, action }),
+    authenticationScope: canonicalJsonSha256({ operator: login.identity, number, environment: selected.id, target, action,
+      ...(clients && { clients: clients.configuration }) }),
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: projectId }, redact: [token] },
-    ...(action === 'revoke' && { allowDestroyAddresses: [grant.address] }),
+    ...(!setup && !adding && { allowDestroyAddresses: Object.keys(grant.configuration.resources) }),
     authorization,
     authorizationPolicy: 'browser_only',
     verifyBrowserAccess: async () => setup ? await client.getServiceState(projectId, 'iap.googleapis.com') === 'ENABLED'
-      : await observe() === adding,
+      : (await observe()).matches,
   });
   if (!result.success) throw new HvError('PROVIDER_ERROR', result.error ?? 'Google browser access setup failed.');
   const subject = owner.name + ' / ' + environment + ' / ' + service;
   if (authorization.mode === 'preview') {
     if (!result.planId) throw new HvError('PROVIDER_ERROR', 'Google browser setup did not return a saved review.');
     const message = setup ? 'Prepare Google sign-in for ' + subject + ' in ' + projectId + '? This enables the Identity-Aware Proxy API and its Google identity. It grants no browser access.'
+      : clients ? (adding ? 'Allow desktop sign-in and worker health checks for ' : 'Remove desktop sign-in and worker health checks for ')
+        + subject + ' in ' + projectId + '? Google access is still required. ' + (adding ? 'Confirm this is your desktop client. Hypervibe cannot verify its type. ' : '') + clients.clientId
+        + '. The health check covers ' + clients.path + ' for every service using ' + clients.runtime + '.'
       : (adding ? 'Allow the signed-in Google account to open ' : 'Remove the signed-in Google account’s direct access to ')
         + subject + ' in ' + projectId + '? Other Google permissions and the app’s own sign-in stay in place.';
     return { projectId, message, planId: result.planId, htmlPath: result.htmlPath, actions: result.actions };

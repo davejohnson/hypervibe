@@ -1,4 +1,4 @@
-import { browserPermissionKey, type PlanReportAction } from '../domain/plan/plan-report.js';
+import { browserPermissionKey, clientPermission, type PlanReportAction } from '../domain/plan/plan-report.js';
 import { resolveActionReviewFacts } from '../domain/plan/plan-review-facts.js';
 
 export const lanes = ['Project setup', 'Identity and access', 'Public entry', 'App services', 'Data and storage', 'Outside services'] as const;
@@ -121,6 +121,9 @@ export function setupResource(action: PlanReportAction): SetupResource | undefin
     lane: lanes[1], title, icon: 'key', subject, operation: type?.endsWith('_member') ? 'permission' : undefined,
   });
   if (browserPermissionKey(action)) return access('Browser access', 'browser access');
+  const client = clientPermission(action);
+  if (client?.kind === 'desktop') return access('Desktop sign-in', 'desktop sign-in settings');
+  if (client?.kind === 'probe') return access('Worker health checks', 'health check access');
   switch (type) {
     case 'google_project_service': return { lane: lanes[0], title: 'Cloud APIs', icon: 'api', operation: 'api', subject: 'a Google Cloud API' };
     case 'google_storage_bucket': return { lane: 'Data and storage', title: 'Storage', icon: 'storage', subject: 'a storage bucket' };
