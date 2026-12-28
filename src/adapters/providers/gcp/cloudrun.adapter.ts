@@ -102,6 +102,7 @@ function verifiedWorkerPool(value: unknown, target: NonNullable<ParsedHostingBin
 interface CloudRunService {
   name: string;
   uid: string;
+  deleteTime?: string;
   generation: number | string;
   observedGeneration?: number | string;
   reconciling?: boolean;
@@ -141,6 +142,7 @@ interface CloudRunService {
 interface CloudRunJob {
   name?: string;
   uid?: string;
+  deleteTime?: string;
   etag?: string;
   generation?: string;
   observedGeneration?: string;
@@ -721,11 +723,15 @@ export class CloudRunAdapter implements
         this.configureTarget({ region: boundRegion });
       }
       const token = await this.getAccessToken();
-      const targetBinding = Object.values(bindings.services ?? {}).find((binding) => (
+      const matches = Object.values(bindings.services ?? {}).filter((binding) => (
         binding.serviceId === deploymentId
         || binding.jobName === deploymentId
         || binding.schedulerJobName === deploymentId
       ));
+      const targetBinding = matches[0];
+      if (matches.length > 1 || targetBinding?.releaseIdentityUnknown || (bindings.projectId && bindings.projectId !== this.credentials.projectId)) {
+        return { status: 'unknown', reason: 'The original Cloud Run workload cannot be identified.' };
+      }
       // Background workers run as worker pools: no URL, readiness from the pool's own condition.
       const pools = Object.entries(bindings.services ?? {}).filter(([, binding]) => binding.workerPoolName === deploymentId);
       const workerPool = pools[0];
@@ -776,12 +782,14 @@ export class CloudRunAdapter implements
       if (scheduledTarget) {
         const schedulerJobName = targetBinding?.schedulerJobName ?? deploymentId;
         const schedulerJob = await this.getCloudSchedulerJob(schedulerJobName, token);
-        return schedulerJob
+        const schedule = schedulerJob
           ? schedulerStatus(schedulerJob, schedulerJobName)
           : {
             status: 'unknown',
             reason: `Cloud Scheduler job ${schedulerJobName} is absent in region ${this.credentials.region}.`,
           };
+        if (!targetBinding?.resourceUid || schedule.status !== 'deployed') return schedule;
+        if (!targetBinding.jobName) return { status: 'unknown', reason: 'The original Cloud Run job name is missing.' };
       }
 
       if (jobTarget) {
@@ -793,16 +801,13 @@ export class CloudRunAdapter implements
             reason: `Cloud Run job ${jobName} is absent in region ${this.credentials.region}.`,
           };
         }
-        const pinnedUid = typeof (targetBinding as { resourceUid?: unknown } | undefined)?.resourceUid === 'string'
-          ? (targetBinding as { resourceUid: string }).resourceUid
-          : undefined;
-        if (pinnedUid && job.uid !== pinnedUid) {
+        if (!this.matchesDeployment(job, 'jobs', jobName, targetBinding?.resourceUid)) {
           return {
             status: 'unknown',
             reason: `Cloud Run job ${jobName} does not match its recorded resource identity.`,
           };
         }
-        const readiness = this.cloudRunJobReadiness(job);
+        const readiness = this.cloudRunReadiness(job);
         if (readiness.ready) {
           return { status: 'deployed' };
         }
@@ -812,9 +817,12 @@ export class CloudRunAdapter implements
         return { status: 'deploying' };
       }
 
-      const service = await this.getService(deploymentId);
+      const service = await this.getCloudRunService(deploymentId, token);
       if (service) {
-        const readiness = this.cloudRunServiceReadiness(service);
+        if (!this.matchesDeployment(service, 'services', deploymentId, targetBinding?.resourceUid)) {
+          return { status: 'unknown', reason: `Cloud Run service ${deploymentId} does not match its recorded resource identity.` };
+        }
+        const readiness = this.cloudRunReadiness(service, Boolean(targetBinding?.resourceUid));
         const status = readiness.ready ? 'deployed' : readiness.error ? 'failed' : 'deploying';
 
         return {
@@ -823,7 +831,7 @@ export class CloudRunAdapter implements
           ...(readiness.error ? { reason: readiness.error } : {}),
         };
       }
-      if (serviceTarget) {
+      if (serviceTarget || targetBinding?.resourceUid) {
         return {
           status: 'unknown',
           reason: `Cloud Run service ${deploymentId} is absent in region ${this.credentials.region}.`,
@@ -833,7 +841,7 @@ export class CloudRunAdapter implements
       // Legacy bindings may not identify the resource type. Probe remaining
       // Cloud Run shapes only after the service lookup confirms absence.
       const job = await this.getCloudRunJob(deploymentId, token);
-      const jobReadiness = this.cloudRunJobReadiness(job);
+      const jobReadiness = this.cloudRunReadiness(job);
       if (jobReadiness.ready) return { status: 'deployed' };
       if (jobReadiness.error) return { status: 'failed', reason: jobReadiness.error };
       const schedulerJob = await this.getCloudSchedulerJob(deploymentId, token);
@@ -1105,6 +1113,12 @@ export class CloudRunAdapter implements
       }
       if (binding.resourceType === 'scheduledJob' || target.kind === 'jobs') {
         const jobName = target.resource;
+        if (binding.releaseIdentityUnknown || binding.resourceUid) {
+          const job = await this.getCloudRunJob(jobName, token);
+          if (binding.releaseIdentityUnknown || !job || !this.matchesDeployment(job, 'jobs', jobName, binding.resourceUid)) {
+            throw new Error(`Cloud Run job ${jobName} does not match its recorded resource identity.`);
+          }
+        }
         const executions = await this.listCloudRunJobExecutions(jobName, token, limit);
         for (const execution of executions) {
           deployments.push({
@@ -1121,9 +1135,13 @@ export class CloudRunAdapter implements
 
       const serviceId = target.resource;
       const service = await this.getCloudRunService(serviceId, token);
+      if (binding.releaseIdentityUnknown || (binding.resourceUid && !service)
+        || (service && !this.matchesDeployment(service, 'services', serviceId, binding.resourceUid))) {
+        throw new Error(`Cloud Run service ${serviceId} does not match its recorded resource identity.`);
+      }
       const revisions = await this.listCloudRunRevisions(serviceId, token, limit);
       if (revisions.length === 0) {
-        const readiness = this.cloudRunServiceReadiness(service);
+        const readiness = this.cloudRunReadiness(service, Boolean(binding.resourceUid));
         deployments.push({
           id: serviceId,
           status: readiness.ready ? 'deployed' : readiness.error ? 'failed' : 'unknown',
@@ -1134,7 +1152,7 @@ export class CloudRunAdapter implements
         continue;
       }
       for (const revision of revisions) {
-        const readiness = this.cloudRunServiceReadiness({
+        const readiness = this.cloudRunReadiness({
           name: revision.name ?? serviceId,
           uid: '',
           generation: '',
@@ -1188,7 +1206,7 @@ export class CloudRunAdapter implements
     } catch { return {}; }
   }
 
-  private observedServiceDeployment(service: CloudRunService): Pick<ObservedService, 'deployment'> {
+  private observedServiceDeployment(service: CloudRunService, ready: boolean): Pick<ObservedService, 'deployment'> {
     const prefix = `${service.name}/revisions/`;
     const revisionId = (id: unknown): string | undefined => typeof id === 'string' && id.length > 0
       ? id.startsWith(prefix) && !id.slice(prefix.length).includes('/') ? id
@@ -1199,7 +1217,7 @@ export class CloudRunAdapter implements
     const traffic = service.trafficStatuses;
     const known = Array.isArray(traffic) && traffic.every(target => revisionId(target.revision)
       && (target.percent === undefined || Number.isInteger(target.percent) && target.percent >= 0 && target.percent <= 100));
-    return { deployment: { id, status: this.cloudRunServiceReadiness(service).ready ? 'ready' : 'unknown',
+    return { deployment: { id, status: ready ? 'ready' : 'unknown',
       ...(known ? { activeDeploymentIds: [...new Set(traffic!.filter(target => (target.percent ?? 0) > 0 || Boolean(target.tag)).map(target => revisionId(target.revision)!))].sort(), activeDeploymentCoverage: 'traffic' as const } : {}),
     } };
   }
@@ -1326,13 +1344,15 @@ export class CloudRunAdapter implements
       const liveUid = typeof liveService.uid === 'string' && liveService.uid.trim().length > 0
         && liveService.uid === liveService.uid.trim() ? liveService.uid : undefined;
       const boundUid = bindingKey ? serviceBindings[bindingKey]?.resourceUid : undefined;
-      const identityKnown = liveUid !== undefined && (boundUid === undefined || boundUid === liveUid);
+      const matchesOriginal = this.matchesDeployment(liveService, 'services', externalId, boundUid)
+        && !(bindingKey && serviceBindings[bindingKey]?.releaseIdentityUnknown);
+      const identityKnown = liveUid !== undefined && matchesOriginal;
       if (!identityKnown) {
         serviceObservationKnown = false;
         warnings.push(`Cloud Run workload ${externalId} has a missing or different provider lifetime identity.`);
       }
       const container = this.primaryContainer(liveService);
-      const readiness = this.cloudRunServiceReadiness(liveService);
+      const readiness = this.cloudRunReadiness(liveService, Boolean(boundUid));
       const startCommand = this.containerStartCommand(container);
       const healthCheckPath = container?.startupProbe?.httpGet?.path ?? container?.livenessProbe?.httpGet?.path;
       const releaseCommandHash = liveService.annotations?.[CLOUD_RUN_RELEASE_COMMAND_HASH_ANNOTATION];
@@ -1375,7 +1395,7 @@ export class CloudRunAdapter implements
           ...(cacheNetwork ? { cacheNetwork } : {}),
         },
         ...this.observedEnvFromContainer(container),
-        ...this.observedServiceDeployment(liveService),
+        ...(matchesOriginal ? this.observedServiceDeployment(liveService, readiness.ready) : {}),
         status: !identityKnown ? 'unknown' : readiness.ready ? 'running' : readiness.error ? 'failed' : 'unknown',
         maintenance: {
           state: !identityKnown ? 'unknown' : liveService.scaling?.scalingMode === 'MANUAL'
@@ -1421,11 +1441,13 @@ export class CloudRunAdapter implements
       }
 
       const container = this.primaryJobContainer(liveJob);
-      const readiness = this.cloudRunJobReadiness(liveJob);
+      const readiness = this.cloudRunReadiness(liveJob);
       const startCommand = this.containerStartCommand(container);
       const pendingActivation = bindingKey ? serviceBindings[bindingKey]?.scheduleActivation : undefined;
       const boundUid = bindingKey ? serviceBindings[bindingKey]?.resourceUid : undefined;
-      if (boundUid && liveJob.uid !== boundUid) {
+      const identityKnown = this.matchesDeployment(liveJob, 'jobs', externalId, boundUid)
+        && !(bindingKey && serviceBindings[bindingKey]?.releaseIdentityUnknown);
+      if (!identityKnown) {
         serviceObservationKnown = false;
         warnings.push(`Scheduled workload ${externalId} has a different provider lifetime identity.`);
       }
@@ -1451,8 +1473,8 @@ export class CloudRunAdapter implements
           ...(cacheNetwork ? { cacheNetwork } : {}),
         },
         ...this.observedEnvFromContainer(container),
-        ...await this.observedJobDeployment(liveJob, token),
-        status: scheduleActivationPending && !schedulerJob ? 'empty' : readiness.ready ? 'running' : readiness.error ? 'failed' : 'unknown',
+        ...(identityKnown ? await this.observedJobDeployment(liveJob, token) : {}),
+        status: !identityKnown ? 'unknown' : scheduleActivationPending && !schedulerJob ? 'empty' : readiness.ready ? 'running' : readiness.error ? 'failed' : 'unknown',
         maintenance: {
           state: schedulerJob?.state === 'PAUSED'
             ? 'suspended'
@@ -2344,7 +2366,7 @@ export class CloudRunAdapter implements
       if (completion.includes('fail') || completion.includes('cancel') || completion.includes('timeout')) return 'failed';
       return completion;
     }
-    const readiness = this.cloudRunJobReadiness({
+    const readiness = this.cloudRunReadiness({
       name: execution.name,
       generation: '',
       observedGeneration: '',
@@ -3082,8 +3104,15 @@ export class CloudRunAdapter implements
     return await response.json() as CloudRunService;
   }
 
-  private cloudRunServiceReadiness(service: CloudRunService | null): { ready: boolean; error?: string } {
-    if (!service) {
+  private matchesDeployment(resource: CloudRunService | CloudRunJob, collection: 'services' | 'jobs', id: string, uid?: string): boolean {
+    const expected = `projects/${this.credentials?.projectId}/locations/${this.credentials?.region}/${collection}/${id}`;
+    if (resource.deleteTime) return false;
+    if (uid) return resource.name === expected && resource.uid === uid;
+    return resource.name === id || resource.name === expected;
+  }
+
+  private cloudRunReadiness(service: CloudRunService | CloudRunJob | null, requireGeneration = false): { ready: boolean; error?: string } {
+    if (!service || service.deleteTime) {
       return { ready: false };
     }
 
@@ -3091,7 +3120,8 @@ export class CloudRunAdapter implements
     const state = condition?.state ?? condition?.status;
     const succeeded = state === 'CONDITION_SUCCEEDED' || state === 'True';
     const failed = state === 'CONDITION_FAILED' || state === 'False';
-    const generationsMatch = !service.generation || !service.observedGeneration || String(service.generation) === String(service.observedGeneration);
+    const generationsMatch = (!requireGeneration || Boolean(service.generation))
+      && String(service.generation ?? '') === String(service.observedGeneration ?? '');
 
     if (succeeded && generationsMatch && service.reconciling !== true) {
       return { ready: true };
@@ -3100,10 +3130,6 @@ export class CloudRunAdapter implements
     if (failed && service.reconciling !== true) {
       const reason = condition?.reason ? `${condition.reason}: ` : '';
       return { ready: false, error: `${reason}${condition?.message ?? 'Ready condition failed'}` };
-    }
-
-    if (!condition && service.uri) {
-      return { ready: true };
     }
 
     return { ready: false };
@@ -3161,7 +3187,7 @@ export class CloudRunAdapter implements
   private async waitForCloudRunJobReady(jobName: string, token: string): Promise<CloudRunJob> {
     for (let attempt = 0; attempt < 60; attempt++) {
       const job = await this.getCloudRunJob(jobName, token);
-      const readiness = this.cloudRunJobReadiness(job);
+      const readiness = this.cloudRunReadiness(job);
       if (readiness.ready) {
         return job!;
       }
@@ -3200,29 +3226,6 @@ export class CloudRunAdapter implements
     }
 
     return await response.json() as CloudRunJob;
-  }
-
-  private cloudRunJobReadiness(job: CloudRunJob | null): { ready: boolean; error?: string } {
-    if (!job) {
-      return { ready: false };
-    }
-
-    const condition = job.terminalCondition ?? job.conditions?.find((entry) => entry.type === 'Ready');
-    const state = condition?.state ?? condition?.status;
-    const succeeded = state === 'CONDITION_SUCCEEDED' || state === 'True';
-    const failed = state === 'CONDITION_FAILED' || state === 'False';
-    const generationsMatch = !job.generation || !job.observedGeneration || job.generation === job.observedGeneration;
-
-    if (succeeded && generationsMatch && job.reconciling !== true) {
-      return { ready: true };
-    }
-
-    if (failed && job.reconciling !== true) {
-      const reason = condition?.reason ? `${condition.reason}: ` : '';
-      return { ready: false, error: `${reason}${condition?.message ?? 'Ready condition failed'}` };
-    }
-
-    return { ready: false };
   }
 
   private formatError(error: unknown): string {
@@ -3319,8 +3322,8 @@ export class CloudRunAdapter implements
           ? Boolean(actual) && Object.entries(expected).every(([key, value]) => preserves(value, actual[key]))
           : expected === actual || actual === undefined && [false, 0, ''].includes(expected);
       if (!preserves({ ...template, containers }, afterTemplate)) throw new Error();
-      const beforeDeployment = job ? undefined : this.observedServiceDeployment(current).deployment?.id;
-      const afterDeployment = job ? undefined : this.observedServiceDeployment(after).deployment?.id;
+      const beforeDeployment = job ? undefined : this.observedServiceDeployment(current, this.cloudRunReadiness(current, true).ready).deployment?.id;
+      const afterDeployment = job ? undefined : this.observedServiceDeployment(after, this.cloudRunReadiness(after, true).ready).deployment?.id;
       return { success: true, message: 'Selected Cloud Run credential configuration verified; runtime and application use require separate evidence.', data: {
         credentialValueEvidence: 'readback', credentialUpdateActivation: job ? 'deferred' : 'provider-rollout',
         serviceId: id, resourceUid: current.uid, configurationUpdated: true, runtimeRolloutRequired: true,
@@ -3349,7 +3352,7 @@ export class CloudRunAdapter implements
     const resourceName = `projects/${this.credentials.projectId}/locations/${this.credentials.region}/services/${serviceName}`;
     for (let attempt = 0; attempt < 120; attempt++) {
       const service = await this.getCloudRunService(serviceName, token);
-      const readiness = this.cloudRunServiceReadiness(service);
+      const readiness = this.cloudRunReadiness(service);
       if (readiness.ready) {
         if (service?.name !== resourceName) {
           throw new Error(

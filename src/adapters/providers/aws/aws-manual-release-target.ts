@@ -30,6 +30,17 @@ export async function observeAwsExpressIdentity(target: Pick<AwsReleaseTarget, '
   return { service, owner, createdAt: service.createdAt.toISOString() };
 }
 
+export async function observeAwsServiceIdentity(target: Pick<AwsReleaseTarget, 'region' | 'credentials'>, bound: EngineWorkloadBinding) {
+  if (!bound.clusterArn || !bound.ownerEnvironmentId) throw new Error(refused);
+  const ecs = new ECSClient({ region: target.region, credentials: target.credentials, maxAttempts: 1 });
+  const result = await ecs.send(new DescribeServicesCommand({ cluster: bound.clusterArn, services: [bound.serviceId], include: ['TAGS'] }));
+  const service = result.services?.[0];
+  if (result.failures?.length || result.services?.length !== 1 || service?.serviceArn !== bound.serviceId
+    || service.clusterArn !== bound.clusterArn || service.status !== 'ACTIVE' || !service.createdAt
+    || taggedOwner(service.tags) !== bound.ownerEnvironmentId) throw new Error(refused);
+  return { createdAt: service.createdAt.toISOString() };
+}
+
 /** A retained task revision or an applied service creation time ties the release to its native workload. */
 export async function inspectAwsManualWorkload(input: {
   target: AwsReleaseTarget; environment: Environment; spec: ProjectSpec; name: string; resource: string; expectedOwner?: string;
@@ -65,7 +76,8 @@ export async function inspectAwsManualWorkload(input: {
     const found = await ecs.send(new DescribeServicesCommand({ cluster: clusterArn, services: [serviceArn], include: ['TAGS'] }));
     const live = found.services?.[0];
     if (found.failures?.length || found.services?.length !== 1 || live?.serviceArn !== serviceArn || live.clusterArn !== clusterArn
-      || live.status !== 'ACTIVE' || taskDefinitionIdentity(live.taskDefinition)?.familyArn !== recorded.familyArn || taggedOwner(live.tags) !== owner) throw new Error(refused);
+      || live.status !== 'ACTIVE' || taskDefinitionIdentity(live.taskDefinition)?.familyArn !== recorded.familyArn || taggedOwner(live.tags) !== owner
+      || (bound.resourceCreatedAt && live.createdAt?.toISOString() !== bound.resourceCreatedAt)) throw new Error(refused);
     currentId = live.taskDefinition!;
   } else {
     const scheduleName = queueOnDemand ? `${resource}-fallback` : resource;
@@ -85,5 +97,5 @@ export async function inspectAwsManualWorkload(input: {
   if (!id || taskDefinitionIdentity(id)?.familyArn !== recorded.familyArn || (type === 'ecs-service' && id !== currentId)
     || taggedOwner(current.tags) !== owner || task?.status !== 'ACTIVE' || task.taskRoleArn !== role || task.executionRoleArn !== role
     || !task.containerDefinitions?.some(container => container.name === 'app')) throw new Error(refused);
-  return { owner, exact: { taskDefinitionArn: id, clusterArn, ...(type === 'ecs-service' ? { serviceArn } : {}) } };
+  return { owner, exact: { taskDefinitionArn: id, clusterArn, ...(type === 'ecs-service' ? { serviceArn, expectedCreatedAt: bound.resourceCreatedAt } : {}) } };
 }

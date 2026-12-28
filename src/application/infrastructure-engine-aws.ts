@@ -15,7 +15,7 @@ import { newWorkloadImageNote } from '../domain/plan/new-workload-image-note.js'
 import { monitorsEnvironment } from '../domain/spec/runtime-observation.js';
 import { clearEngineCiBinding, recordEngineCiBindings } from './engine-ci-bindings.js';
 import { recordEngineWorkloadBindings } from './engine-workload-bindings.js';
-import { observeAwsExpressIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
+import { observeAwsExpressIdentity, observeAwsServiceIdentity } from '../adapters/providers/aws/aws-manual-release-target.js';
 import { projectAwsWorkloadBindings } from '../adapters/providers/aws/aws-diagnostics.client.js';
 import { commonEngineProblems, environmentDomains, routeEnvironment } from '../domain/services/infrastructure-engine-selection.js';
 import { reviewRegions } from '../domain/services/scaling-availability.service.js';
@@ -1224,18 +1224,22 @@ export async function applyAwsInfrastructureEngine(ctx: CommandContext, params: 
     const recorded = await recordEngineWorkloadBindings(ctx, engine, { environment: context.environment, backend: awsEngineBackend,
       auth: context.auth, state: context.state, provider: 'aws', projectId: context.connection.accountId, environmentId: context.connection.region,
       desiredServices: result.success ? Object.keys(environmentSpec.services) : undefined, appliedActions: document.actions,
-      readCreation: async (name, bound) => {
-        if (bound.resourceType !== 'ecs-express') return undefined;
-        if (bound.ownerEnvironmentId !== context.environment.id) throw new Error('Unexpected applied Express owner.');
-        const { createdAt } = await observeAwsExpressIdentity({ region: context.connection.region, credentials: context.credentials }, bound);
-        return { address: `aws_ecs_express_gateway_service.${awsKey(name)}`, createdAt };
-      },
+      readCreation: (name, bound) => appliedAwsServiceCreation(context, name, bound),
       project: (state) => projectAwsWorkloadBindings(state, params.spec.environments[environmentName]!.services, { includeReleaseOwner: true, accountId: context.connection.accountId, region: context.connection.region }) });
     if (!recorded.ok) return { kind: 'executed', envName: environmentName, result: { ...result, success: false, error: recorded.error } };
   }
   await recordEngineCiBindings(ctx, engine, { provider: 'aws', context, spec: params.spec, environmentName,
     succeeded: Boolean(result.success && result.applyRunId && !(document.engine as { teardown?: boolean }).teardown) });
   return { kind: 'executed', envName: environmentName, result };
+}
+
+export async function appliedAwsServiceCreation(context: Pick<AwsEngineContext, 'connection' | 'environment' | 'credentials'>, name: string, bound: EngineWorkloadBinding) {
+  if (bound.resourceType !== 'ecs-express' && bound.resourceType !== 'ecs-service') return undefined;
+  if (bound.ownerEnvironmentId !== context.environment.id) throw new Error('Unexpected applied ECS owner.');
+  const express = bound.resourceType === 'ecs-express';
+  const read = express ? observeAwsExpressIdentity : observeAwsServiceIdentity;
+  const { createdAt } = await read({ region: context.connection.region, credentials: context.credentials }, bound);
+  return { address: `${express ? 'aws_ecs_express_gateway_service' : 'aws_ecs_service'}.${awsKey(name)}`, createdAt };
 }
 
 /** The local commit an infrastructure plan builds when the environment has no image yet. */

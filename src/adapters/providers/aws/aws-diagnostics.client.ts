@@ -9,6 +9,7 @@ import type { AwsEngineCredentials } from './aws-engine.adapter.js';
 import { awsEngineAuthentication } from './tofu/aws-engine.backend.js';
 import { awsKey } from './tofu/aws-engine.config.js';
 import { ecsWorkerRolloutStatus, taskDefinitionIdentity, matchesTaskDefinitionFamily } from './aws-task-identity.js';
+import { observeAwsExpressIdentity } from './aws-manual-release-target.js';
 
 /** Parses an ECS service ARN into its cluster ARN. */
 const clusterOfService = (serviceArn: string): string | undefined => {
@@ -117,6 +118,10 @@ export class AwsWorkloadDiagnostics {
         const r = await ecs.send(new DescribeServicesCommand({ cluster: b.clusterArn, services: [b.serviceId] }));
         if (r.failures?.some((f) => f.arn === b.serviceId && f.reason === 'MISSING') && !r.services?.length) return { presence: 'absent', status: 'failed', reason: 'AWS reports that the bound web service is missing.' };
         if (r.failures?.length || r.services?.length !== 1 || r.services[0]?.serviceArn !== b.serviceId || r.services[0].clusterArn !== b.clusterArn) throw new Error('AWS did not confirm the exact web service identity.');
+        // Apply records the Express gateway's creation time, not the backing ECS service's.
+        if (b.resourceCreatedAt && (await observeAwsExpressIdentity(access.options, b)).createdAt !== b.resourceCreatedAt) {
+          return { presence: 'unknown', status: 'unknown', reason: 'The AWS web service has a different creation time.' };
+        }
         const service = r.services[0]; const primary = service.deployments?.filter((d) => d.status === 'PRIMARY');
         if (primary?.length !== 1) return { presence: 'present', status: 'unknown', reason: 'No unique primary deployment was observed.' };
         const settled = service.status === 'ACTIVE' && service.pendingCount === 0 && typeof service.desiredCount === 'number' && service.desiredCount > 0 && service.runningCount === service.desiredCount;
@@ -178,6 +183,9 @@ export class AwsWorkloadDiagnostics {
       const r = await ecs.send(new DescribeServicesCommand({ cluster: b.clusterArn, services: [b.serviceId] }));
       if (r.failures?.some((f) => f.arn === b.serviceId && f.reason === 'MISSING') && !r.services?.length) return { presence: 'absent', status: 'failed', reason: 'AWS reports that the bound ECS service is missing.' };
       if (r.failures?.length || r.services?.length !== 1 || r.services[0]?.serviceArn !== b.serviceId || r.services[0].clusterArn !== b.clusterArn) throw new Error('AWS did not confirm the exact ECS service identity.');
+      if (b.resourceCreatedAt && r.services[0].createdAt?.toISOString() !== b.resourceCreatedAt) {
+        return { presence: 'unknown', status: 'unknown', reason: 'AWS did not confirm the original service creation time.' };
+      }
       const service = r.services[0]; const primary = service.deployments?.filter((d) => d.status === 'PRIMARY');
       if (primary?.length !== 1) return { presence: 'present', status: 'unknown', reason: 'No unique primary ECS deployment was observed.' };
       const latest = primary[0]!;

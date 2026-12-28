@@ -733,6 +733,62 @@ it('rejects a runtime service account from a different GCP project', async () =>
     expect(body.filter).toContain('severity>=WARNING');
   });
 
+  it('only attributes current readiness to the recorded Cloud Run service', async () => {
+    const adapter = new CloudRunAdapter();
+    await adapter.connectProjectOperator('gcp-project', 'us-central1', 'deploy@gcp-project.iam.gserviceaccount.com',
+      'runtime@gcp-project.iam.gserviceaccount.com', async () => ({ token: 'test', expiresAt: Date.now() + 300_000 }));
+    const now = new Date();
+    const environment: Environment = { id: 'env-prod', name: 'production', projectId: 'project', createdAt: now, updatedAt: now,
+      platformBindings: { provider: 'cloudrun', projectId: 'gcp-project', environmentId: 'us-central1',
+        services: { web: { serviceId: 'my-web', resourceUid: 'original', workloadKind: 'web' } } } };
+    const ready = { name: 'projects/gcp-project/locations/us-central1/services/my-web', uid: 'original',
+      generation: '2', observedGeneration: '2', terminalCondition: { state: 'CONDITION_SUCCEEDED' }, uri: 'https://web.example.com' };
+    let service: Record<string, unknown> = ready;
+    vi.stubGlobal('fetch', async (input: string) => {
+      if (input.endsWith('/services/my-web')) return Response.json(service);
+      throw new Error('Unexpected Cloud Run request');
+    });
+    const health = () => adapter.getDeployStatus(environment, 'my-web');
+    expect(await health()).toMatchObject({ status: 'deployed', url: ready.uri });
+    for (const change of [{ uid: 'replacement' }, { uid: undefined }, { name: ready.name + '-other' }, { deleteTime: '2026-10-25T00:00:00Z' }]) {
+      service = { ...ready, ...change };
+      expect.soft(await health(), JSON.stringify(change)).toEqual({ status: 'unknown', reason: expect.any(String) });
+    }
+    for (const change of [{ reconciling: true }, { observedGeneration: '1' }, { observedGeneration: undefined }, { generation: undefined, observedGeneration: undefined },
+      { terminalCondition: undefined }, { terminalCondition: undefined, reconciling: true }]) {
+      service = { ...ready, ...change };
+      expect.soft((await health()).status, JSON.stringify(change)).toBe('deploying');
+    }
+    service = { ...ready, terminalCondition: { state: 'CONDITION_FAILED' } };
+    expect((await health()).status).toBe('failed');
+  });
+
+  it('checks the actual scheduled job even if the scheduler is enabled', async () => {
+    const adapter = new CloudRunAdapter();
+    await adapter.connectProjectOperator('gcp-project', 'us-central1', 'deploy@gcp-project.iam.gserviceaccount.com',
+      'runtime@gcp-project.iam.gserviceaccount.com', async () => ({ token: 'test', expiresAt: Date.now() + 300_000 }));
+    const now = new Date();
+    const environment: Environment = { id: 'env-prod', name: 'production', projectId: 'project', createdAt: now, updatedAt: now,
+      platformBindings: { provider: 'cloudrun', projectId: 'gcp-project', environmentId: 'us-central1',
+        services: { daily: { jobName: 'daily', resourceType: 'scheduledJob', schedulerJobName: 'schedule', resourceUid: 'original' } } } };
+    const job = { name: 'projects/gcp-project/locations/us-central1/jobs/daily', uid: 'original',
+      generation: '3', observedGeneration: '3', terminalCondition: { state: 'CONDITION_SUCCEEDED' } };
+    let current: Record<string, unknown> = job;
+    vi.stubGlobal('fetch', async (input: string) => {
+      if (input.endsWith('/jobs/schedule')) return Response.json({ state: 'ENABLED' });
+      if (input.endsWith('/jobs/daily')) return Response.json(current);
+      if (input.includes('/jobs/daily/executions')) return Response.json({ executions: [] });
+      throw new Error('Unexpected request');
+    });
+    const check = () => adapter.getDeployStatus(environment, 'daily');
+    expect((await check()).status).toBe('deployed');
+    current = { ...job, observedGeneration: undefined };
+    expect.soft((await check()).status).toBe('deploying');
+    current = { ...job, uid: 'replacement' };
+    expect.soft((await check()).status).toBe('unknown');
+    await expect(adapter.listDeployments(environment, 'daily')).rejects.toThrow(/identity/);
+  });
+
   async function poolInventory() {
     const adapter = new CloudRunAdapter();
     await adapter.connectProjectOperator('gcp-project', 'us-central1', 'deploy@gcp-project.iam.gserviceaccount.com',

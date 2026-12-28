@@ -1,4 +1,6 @@
 import { registerCoreTools } from '../core.tools.js';
+import { appliedAwsServiceCreation } from '../../application/infrastructure-engine-aws.js';
+import { projectAwsWorkloadBindings } from '../../adapters/providers/aws/aws-diagnostics.client.js';
 import { boundHostingServices } from '../../domain/services/hosting-env.service.js';
 import { CommandRegistry } from '../../application/commands.js';
 import { createToolContext } from '../../application/context.js';
@@ -220,7 +222,65 @@ it('correlates a scheduled ECS execution to its exact cluster and current task d
   expect(health.state).toBe('failed'); expect(requests.find((r) => r.target.endsWith('DescribeTasks'))?.body).toEqual({ cluster: clusterArn, tasks: [taskArn] });
 });
 
-function azureTransport(options: { replicas?: number; queryError?: boolean; resourceMissing?: boolean; readDenied?: boolean; mismatchedIdentity?: boolean; job?: boolean; jobStatus?: string; nextLink?: string } = {}) {
+it('records the applied ECS worker creation time and refuses a same-ARN replacement on the next health read', async () => {
+  const { project, environment } = fixture('aws');
+  const region = 'eu-west-1';
+  const tags = { 'managed-by': 'hypervibe', 'hv-environment': environment.id };
+  const taskDefinition = `arn:aws:ecs:eu-west-1:${account}:task-definition/exact-staging-web:3`;
+  const services = projectAwsWorkloadBindings({ values: { root_module: { resources: [
+    { address: 'aws_ecs_cluster.main', values: { arn: webCluster } },
+    { address: 'aws_ecs_service.worker', values: { id: webArn, tags_all: tags } },
+    { address: 'aws_ecs_task_definition.worker', values: { arn: taskDefinition } },
+  ] } } }, { worker: { workloadKind: 'worker' } }, { accountId: account, region, includeReleaseOwner: true });
+  const worker = services.worker;
+  if (!worker) throw new Error('Expected the worker in the state projection');
+  let createdAt = 1767225600;
+  awsTransport(r => r.target.endsWith('DescribeServices') ? { data: { services: [{
+    serviceArn: webArn, clusterArn: webCluster, createdAt, status: 'ACTIVE', desiredCount: 1, runningCount: 1,
+    pendingCount: 0, taskDefinition, tags: Object.entries(tags).map(([key, value]) => ({ key, value })),
+    deployments: [{ status: 'PRIMARY', rolloutState: 'COMPLETED', taskDefinition }],
+  }] } } : undefined);
+  const identity = await appliedAwsServiceCreation({ environment, connection: { region, accountId: account },
+    credentials: { accessKeyId: 'fixture', secretAccessKey: 'fixture', sessionToken: 'fixture' } }, 'worker', worker);
+  expect(identity).toEqual({ address: 'aws_ecs_service.worker', createdAt: '2026-01-01T00:00:00.000Z' });
+  const saved = new EnvironmentRepository().updatePlatformBindings(environment.id, { services: { worker: { ...worker, resourceCreatedAt: identity?.createdAt } } });
+  if (!saved) throw new Error('The worker binding was not saved');
+  const health = () => collectProjectDeploymentHealth({ project, environments: [saved], desiredServiceNamesByEnvironment: { staging: ['worker'] } });
+  expect((await health()).state).toBe('healthy');
+  createdAt += 20;
+  expect((await health()).state).toBe('unknown');
+});
+
+it.each(['ecs-express', 'ecs-service', 'container-app', 'container-job'])('withholds health and runtime counts from a replacement %s', async resourceType => {
+  const aws = resourceType.startsWith('ecs-');
+  const { project, environment } = fixture(aws ? 'aws' : 'azure');
+  const createdAt = '2026-01-01T00:00:00.000Z';
+  const job = resourceType === 'container-job';
+  const taskDefinition = `arn:aws:ecs:eu-west-1:${account}:task-definition/exact-staging-web:3`;
+  const binding = aws
+    ? { region: 'eu-west-1', serviceId: webArn, clusterArn: webCluster, taskDefinitionArn: taskDefinition }
+    : { region: 'northeurope', serviceId: job ? appId.replace('/containerApps/', '/jobs/') : appId, managedEnvironmentId };
+  const service = { ...binding, resourceType, resourceCreatedAt: createdAt, workloadKind: job ? 'cron' : resourceType === 'ecs-service' ? 'worker' : 'web' };
+  if (aws) {
+    awsTransport(r => {
+      if (r.target.endsWith('DescribeExpressGatewayService')) return { data: { service: { serviceArn: webArn,
+        status: { statusCode: 'ACTIVE' }, createdAt: Date.parse(createdAt) / 1000,
+        tags: [{ key: 'managed-by', value: 'hypervibe' }, { key: 'hv-environment', value: sub }] } } };
+      if (r.target.endsWith('DescribeServices')) return { data: { services: [{ serviceArn: webArn, clusterArn: webCluster,
+        createdAt: Date.parse(createdAt) / 1000, taskDefinition, status: 'ACTIVE', desiredCount: 1, runningCount: 1, pendingCount: 0,
+        deployments: [{ status: 'PRIMARY', rolloutState: 'COMPLETED', taskDefinition }] }] } };
+    });
+  } else azureTransport({ job, jobStatus: 'Succeeded', replicas: 1, createdAt });
+  const read = (resourceCreatedAt: string) => collectProjectDeploymentHealth({ project,
+    environments: [{ ...environment, platformBindings: { ...environment.platformBindings, services: { web: { ...service, resourceCreatedAt } } } }],
+    desiredServiceNamesByEnvironment: { staging: ['web'] } });
+  expect((await read(createdAt)).state).toBe('healthy');
+  const changed = await read('2025-01-01T00:00:00.000Z');
+  expect(changed.state).toBe('unknown');
+  expect(changed.environments[0]?.services[0]).not.toHaveProperty('runtime');
+});
+
+function azureTransport(options: { createdAt?: string; replicas?: number; queryError?: boolean; resourceMissing?: boolean; readDenied?: boolean; mismatchedIdentity?: boolean; job?: boolean; jobStatus?: string; nextLink?: string } = {}) {
   const calls: string[] = []; const nativeId = options.job ? appId.replace('/containerApps/', '/jobs/') : appId;
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {
     calls.push(url);
@@ -231,7 +291,8 @@ function azureTransport(options: { replicas?: number; queryError?: boolean; reso
     if (options.readDenied) return Response.json({ error: { message: 'synthetic-token' } }, { status: 403 });
     if (options.resourceMissing) return Response.json({}, { status: 404 });
     if (url.includes('/revisions/')) return Response.json({ id: `${nativeId}/revisions/current`, properties: { replicas: options.replicas, active: true, provisioningState: 'Provisioned', healthState: 'Healthy', runningState: 'Running' } });
-    return Response.json({ id: options.mismatchedIdentity ? `${nativeId}-other` : nativeId, location: 'northeurope', properties: { configuration: { activeRevisionsMode: 'Single' }, environmentId: managedEnvironmentId, template: { containers: [{ name: 'app', image: 'registry/app@sha256:exact' }] }, provisioningState: 'Succeeded', latestRevisionName: 'current', latestReadyRevisionName: 'current' } });
+    return Response.json({ id: options.mismatchedIdentity ? `${nativeId}-other` : nativeId, location: 'northeurope',
+      systemData: { createdAt: options.createdAt }, properties: { configuration: { activeRevisionsMode: 'Single' }, environmentId: managedEnvironmentId, template: { containers: [{ name: 'app', image: 'registry/app@sha256:exact' }] }, provisioningState: 'Succeeded', latestRevisionName: 'current', latestReadyRevisionName: 'current' } });
   }));
   return calls;
 }
