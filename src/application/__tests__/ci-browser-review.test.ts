@@ -68,7 +68,7 @@ describe('browser consent for Google Cloud release access', () => {
     const configuration = buildCiReleaseConfiguration({ ...access, projectId: access.gcpProjectId, projectNumber: '456' });
     const params = { projectId: access.projectId, gcpProjectId: access.gcpProjectId, auth: { env: {}, redact: [] },
       contribution: { id: 'ci-release', configuration }, ciReleaseAccess: ['Move previous/app to owner/app'],
-      ciReleaseAdoptionDigest: 'a'.repeat(64), ciReleaseTransfer: move };
+      ciReleaseAdoptionDigest: 'a'.repeat(64), ciReleaseTransfer: move, authorization: { mode: 'preview' as const } };
     expect(await setup.runGcpProjectSetup({ ...params, ciReleaseTransfer: { ...move, before: 'other' } }))
       .toMatchObject({ success: false, error: expect.stringContaining('only the GitHub deployment rule') });
     const preview = await setup.runGcpProjectSetup(params);
@@ -76,7 +76,7 @@ describe('browser consent for Google Cloud release access', () => {
     const catalog = new LocalReviewCatalog(directory);
     const item = catalog.get(preview.planId)!;
     catalog.approve(preview.planId, item.approval!.digest);
-    const confirm = { ...params, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: preview.planId };
+    const confirm = { ...params, authorization: { mode: 'browser_approval' as const, planId: preview.planId } };
     expect(await setup.runGcpProjectSetup({ ...confirm, ciReleaseAdoptionDigest: 'b'.repeat(64) })).toMatchObject({ success: false });
     expect(apply).not.toHaveBeenCalled();
     expect(await setup.runGcpProjectSetup(confirm)).toMatchObject({ success: true });
@@ -98,7 +98,7 @@ describe('browser consent for Google Cloud release access', () => {
     expect(html).toContain(access.runtimeServiceAccountEmail);
     expect(html).not.toContain(access.adminToken);
     catalog.approve(id, item.approval!.digest);
-    const confirm = { ...access, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: id };
+    const confirm = { ...access, authorization: { mode: 'browser_approval' as const, planId: id } };
     await expect(grantCiReleaseAccess({ ...confirm, releases: [{...access.releases[0]!, autoDeploy: true}] })).rejects.toThrow();
     expect(apply).not.toHaveBeenCalled();
     expect(await grantCiReleaseAccess(confirm)).toMatchObject({ success: true, planId: id });
@@ -119,8 +119,8 @@ describe('browser consent for Google Cloud release access', () => {
     // A receipt recorded by an older local viewer must also be refused at execution.
     const digest = reviewDigest('setup', access.projectId, access.gcpProjectId, id, legacy);
     recordReviewApproval(directory, id, digest, digest, () => true);
-    await expect(grantCiReleaseAccess({ ...access, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: id })).rejects.toThrow();
+    await expect(grantCiReleaseAccess({ ...access, authorization: { mode: 'browser_approval', planId: id } })).rejects.toThrow();
     expect(apply).not.toHaveBeenCalled();
-    expect(await grantCiReleaseAccess({ ...access, confirm: true })).toMatchObject({ success: true, planId: id });
+    expect(await grantCiReleaseAccess({ ...access, authorization: { mode: 'explicit_confirm' } })).toMatchObject({ success: true, planId: id });
   });
 });

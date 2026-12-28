@@ -1,4 +1,5 @@
 import { GCP_REVIEWED_ACCESS } from '../application/launch.js';
+import { validateLaunchSetupAuthorizationInputs } from '../application/setup-authorization.js';
 import { saveMigrationVerification } from '../application/migration-verification-receipt.js';
 import { GCP_PROJECT_ID_PATTERN } from '../domain/services/gcp-environment-target.js';
 import { z } from 'zod';
@@ -52,10 +53,13 @@ export function registerHvMigrateTools(commands: CommandRegistrar, ctx: CommandC
       if (cutover && backupReviewId && (confirmCutover || options.planId || options.confirmActions)) {
         return commandError('VALIDATION', 'The earlier approval required backup coverage. Review the current cutover with cutover=true alone, then confirm the displayed steps.');
       }
-      if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
-      if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
-        return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
-      }
+      const authError = validateLaunchSetupAuthorizationInputs({
+        browserAccess,
+        approveAccess,
+        gcpSetupPlanId,
+        billingAccountName,
+      });
+      if (authError) return commandError('VALIDATION', authError);
       const project = ctx.resolveProjectOrThrow({ project: projectRef, readOnly: true });
       const store = new SpecStore();
       const specResult = store.getForInspection(project);

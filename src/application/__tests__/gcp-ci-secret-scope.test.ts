@@ -197,7 +197,8 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
       ciReleaseServiceAccountEmail: ciReleaseIdentity(GCP_PROJECT_ID), runtimeExcludedSecretIds: [],
       identities: [{ ...baseSecretScope.identities[1]!, excludedSecretIds: [] }] });
     const preview = await setup.runGcpProjectSetup({ projectId: PROJECT_ID, projectName: 'Example', gcpProjectId: GCP_PROJECT_ID,
-      contribution: { id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration }, auth: { env: {}, redact: [] } });
+      contribution: { id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration }, auth: { env: {}, redact: [] },
+      authorization: { mode: 'preview' } });
     const catalog = new LocalReviewCatalog(directory);
     if (!preview.planId || !preview.htmlPath) throw new Error('Expected a saved setup report');
     const item = catalog.get(preview.planId);
@@ -248,8 +249,8 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     const preview = await grantCiReleaseAccess({ ...baseAccess, observeSecretScope: observe });
     const catalog = new LocalReviewCatalog(directory);
     catalog.approve(preview.planId!, catalog.get(preview.planId!)!.approval!.digest);
-    const applied = await grantCiReleaseAccess({ ...baseAccess, confirm: true, requireBrowserApproval: true,
-      gcpSetupPlanId: preview.planId!, observeSecretScope: observe });
+    const applied = await grantCiReleaseAccess({ ...baseAccess, authorization: { mode: 'browser_approval', planId: preview.planId! },
+      observeSecretScope: observe });
     expect(applied.success).toBe(true);
     expect(observe).toHaveBeenCalledWith(baseAccess.adminToken, expect.objectContaining({ accountIds }));
     expect(readVerifiedSecretScope(PROJECT_ID, GCP_PROJECT_ID, directory)?.accountIds).toEqual(accountIds);
@@ -292,7 +293,7 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     // Approve and apply.
     catalog.approve(preview.planId!, item.approval!.digest);
     const applied = await grantCiReleaseAccess({
-      ...baseAccess, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: preview.planId!,
+      ...baseAccess, authorization: { mode: 'browser_approval', planId: preview.planId! },
       observeSecretScope: observe,
     });
     expect(applied.success).toBe(true);
@@ -345,7 +346,7 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     catalog.approve(preview.planId!, item.approval!.digest);
 
     await expect(grantCiReleaseAccess({
-      ...baseAccess, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: preview.planId!,
+      ...baseAccess, authorization: { mode: 'browser_approval', planId: preview.planId! },
       observeSecretScope: async () => ['Unexpected project policy binding.'],
     })).rejects.toThrow(/Unexpected project policy binding/);
 
@@ -379,7 +380,7 @@ describe('GCP CI release access with existing per-service secret scoping', () =>
     catalog.approve(preview.planId!, item.approval!.digest);
 
     const applied = await grantCiReleaseAccess({
-      ...baseAccess, confirm: true, requireBrowserApproval: true, gcpSetupPlanId: preview.planId!,
+      ...baseAccess, authorization: { mode: 'browser_approval', planId: preview.planId! },
       observeSecretScope: observe,
     });
     expect(applied.success).toBe(true);

@@ -25,6 +25,11 @@ import path from 'path';
 import { buildCiReleaseConfiguration, CI_RELEASE_PROJECT_ROLES, ciReleaseIdentity, ciWorkloadIdentityProvider, scopedCiId, scopedCiContribution } from '../adapters/providers/gcp/tofu/gcp-ci.backend.js';
 import { reviewCiIdentityAdoption, verifyScopedReleaseBoundary, type RecordedCiIdentity } from '../adapters/providers/gcp/gcp-ci-identity-adoption.js';
 import { configurationDigest } from '../adapters/engine/opentofu/workspace.js';
+import {
+  isConfirmedAuthorization,
+  PREVIEW_AUTHORIZATION,
+  type SetupAuthorization,
+} from '../domain/plan/setup-authorization.js';
 import { getGcpProjectSetupContribution, getVerifiedGcpCiRelease, runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import { GCP_SECRET_SCOPE_CONTRIBUTION } from '../domain/services/gcp-secret-scope.js';
 import { buildSecretScopeConfiguration, readSecretScopeInput, type SecretScopeSetupInput } from '../adapters/providers/gcp/tofu/secret-scope-setup.js';
@@ -126,15 +131,15 @@ export function matchesAppliedCiReleaseAccess(access: CiReleaseAccess,
 export async function grantCiReleaseAccess(params: CiReleaseAccess & {
   projectName?: string;
   adminToken: string;
-  confirm?: boolean;
-  gcpSetupPlanId?: string;
-  requireBrowserApproval?: boolean;
+  authorization?: SetupAuthorization;
   recordedIdentities?: RecordedCiIdentity[];
   transferredFrom?: string;
   verifyPublishedWorkflows?: () => Promise<string>;
   /** Test seam for live limited-secret IAM verification after apply. */
   observeSecretScope?: (token: string, input: SecretScopeSetupInput) => Promise<string[]>;
 }) {
+  const authorization = params.authorization ?? PREVIEW_AUTHORIZATION;
+  const confirming = isConfirmedAuthorization(authorization);
   const response = await readGcpProject(params.adminToken, params.gcpProjectId);
   if (!response.ok) throw new Error(`Could not read the GCP project (HTTP ${response.status}).`);
   const body = await response.json() as { name?: string; projectId?: string; state?: string };
@@ -182,17 +187,16 @@ export async function grantCiReleaseAccess(params: CiReleaseAccess & {
     auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: params.adminToken }, redact: [params.adminToken] },
     contribution: { id: contributionId, configuration },
     ...(secretScopeUpdate && { extraContributions: [{ id: GCP_SECRET_SCOPE_CONTRIBUTION, configuration: secretScopeUpdate.configuration }] }),
-    confirm: params.confirm, ...adoption,
+    authorization, ...adoption,
     ciReleaseAccess: [
       `GitHub repository ${params.repository} (ID ${params.repositoryId}).`,
       ...(params.transferredFrom ? [`Update Google’s deployment rule from ${params.transferredFrom} to ${params.repository}. Keep the same repository ID, workflows, branches and triggers.`] : []),
       ...(adoption.legacy ? ['Google currently trusts workflows by repository name. Approval restricts that trust to this numeric repository ID and the listed release workflows.'] : []),
       ...previewCiReleaseAccess(params.gcpProjectId, params.repository, params.runtimeServiceAccountEmail, params.releases, params.scoped, secretScopeIdentities).grants,
     ],
-    ...(params.gcpSetupPlanId && { gcpSetupPlanId: params.gcpSetupPlanId, requireBrowserApproval: params.requireBrowserApproval }),
   });
   if (!result.success) throw new Error(result.error ?? 'CI infrastructure setup did not complete.');
-  if (secretScopeUpdate?.verifyAfterApply && (params.confirm || result.ciReleaseAlreadyCurrent)) {
+  if (secretScopeUpdate?.verifyAfterApply && (confirming || result.ciReleaseAlreadyCurrent)) {
     const unverified = await (params.observeSecretScope ?? observeSecretScope)(params.adminToken, secretScopeUpdate.input);
     if (unverified.length) {
       throw new Error(`The Google Cloud access change was applied but limited-secret access could not be verified: ${unverified.join(' ')} Preview the service identity setup again.`);

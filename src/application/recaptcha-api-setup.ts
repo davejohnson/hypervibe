@@ -2,6 +2,11 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { GcpBootstrapClient } from '../adapters/providers/gcp/gcp-bootstrap.client.js';
 import { gcpProjectResourceKey } from '../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import type { Project } from '../domain/entities/project.entity.js';
+import {
+  isConfirmedAuthorization,
+  PREVIEW_AUTHORIZATION,
+  type SetupAuthorization,
+} from '../domain/plan/setup-authorization.js';
 import { getDefaultAdminAccessToken } from '../domain/services/cloud-prepare.execute.js';
 import { runGcpProjectSetup } from '../domain/services/gcp-project-setup.service.js';
 import { scopedRecaptchaProject } from '../domain/spec/recaptcha.js';
@@ -9,8 +14,13 @@ import { HvError } from './results.js';
 
 const service = 'recaptchaenterprise.googleapis.com';
 
-export async function prepareRecaptchaApi(project: Project, scope: string, planId?: string) {
+export async function prepareRecaptchaApi(
+  project: Project,
+  scope: string,
+  authorization: SetupAuthorization = PREVIEW_AUTHORIZATION
+) {
   const gcpProjectId = scopedRecaptchaProject(scope)!;
+  const confirming = isConfirmedAuthorization(authorization);
   const token = await getDefaultAdminAccessToken();
   const google = new GcpBootstrapClient({
     accessToken: token, sleep,
@@ -23,7 +33,7 @@ export async function prepareRecaptchaApi(project: Project, scope: string, planI
     if (state !== 'ENABLED' && state !== 'DISABLED') throw new HvError('PROVIDER_ERROR', 'Google did not confirm whether the reCAPTCHA API is enabled.');
     return state === 'ENABLED';
   };
-  if (!planId && await observeRecaptchaApiEnabled()) return { gcpProjectId, enabled: true as const };
+  if (!confirming && await observeRecaptchaApiEnabled()) return { gcpProjectId, enabled: true as const };
 
   const name = gcpProjectResourceKey(service);
   const address = 'google_project_service.' + name;
@@ -37,10 +47,11 @@ export async function prepareRecaptchaApi(project: Project, scope: string, planI
       },
       resources: { [address]: { actionId: 'project-setup:' + address, kind: 'project', name: 'Enable the Google reCAPTCHA API' } },
     } },
-    confirm: Boolean(planId), ...(planId && { gcpSetupPlanId: planId, requireBrowserApproval: true }),
+    authorization,
+    authorizationPolicy: 'browser_only',
     observeRecaptchaApiEnabled,
   });
   if (!setup.success) throw new HvError('PROVIDER_ERROR', setup.error ?? 'Google reCAPTCHA API setup failed.');
-  if (!planId) return { gcpProjectId, planId: setup.planId, htmlPath: setup.htmlPath, actions: setup.actions };
+  if (!confirming) return { gcpProjectId, planId: setup.planId, htmlPath: setup.htmlPath, actions: setup.actions };
   return { gcpProjectId, enabled: true as const };
 }

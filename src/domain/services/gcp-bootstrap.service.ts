@@ -4,6 +4,12 @@ import { runGcpProjectRename } from './gcp-project-rename.service.js';
 import { proposedGcpProjectId } from '../spec/gcp-environment-defaults.js';
 import { buildGcpAddonContribution, buildGcpBootstrapConfiguration } from '../../adapters/providers/gcp/tofu/gcp-setup.backend.js';
 import { GCP_PROJECT_ID_PATTERN, gcpConnectionScope } from './gcp-environment-target.js';
+import {
+  authorizationPlanId,
+  isConfirmedAuthorization,
+  PREVIEW_AUTHORIZATION,
+  type SetupAuthorization,
+} from '../plan/setup-authorization.js';
 import { getGcpProjectSetupContribution, runGcpProjectSetup } from './gcp-project-setup.service.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -190,17 +196,18 @@ export async function runGcpBootstrap(
     scope?: string;
     billingAccountName?: string;
     recoverProjectState?: string;
-    gcpSetupPlanId?: string;
-    requireBrowserApproval?: boolean;
+    authorization?: SetupAuthorization;
     region?: string;
     spec?: ProjectSpec;
     preflightEnvironment?: string;
     addons?: readonly GcpBootstrapAddon[];
-    confirm?: boolean;
   },
   dependencyOverrides: Partial<GcpBootstrapDependencies> = {}
 ): Promise<GcpBootstrapResult> {
-  const mode = params.confirm === true ? 'confirm' : 'preview';
+  const authorization = params.authorization ?? PREVIEW_AUTHORIZATION;
+  const confirming = isConfirmedAuthorization(authorization);
+  const submittedPlanId = authorizationPlanId(authorization);
+  const mode = confirming ? 'confirm' : 'preview';
   const dependencies = { ...defaultDependencies, ...dependencyOverrides };
   const repository = resolveExactRepositoryScope(params.scope, params.project.gitRemoteUrl);
   const projectId = resolveBootstrapProjectId(params, repository.success ? repository.value : undefined);
@@ -246,13 +253,13 @@ export async function runGcpBootstrap(
     || params.gcpProjectDisplayName !== params.gcpProjectDisplayName.trim())) {
     return { success: false, mode, scope, error: 'Choose a Google project display name of 4–30 letters, numbers, hyphens, spaces, quotation marks or exclamation points, with no leading or trailing spaces.' };
   }
-  if (params.gcpProjectDisplayName !== undefined && mode === 'confirm' && !params.gcpSetupPlanId) {
+  if (params.gcpProjectDisplayName !== undefined && mode === 'confirm' && !submittedPlanId) {
     return { success: false, mode, scope, error: 'Confirm the requested Google project display name with the exact gcpSetupPlanId from its preview.' };
   }
-  if (params.gcpSetupPlanId !== undefined && (mode !== 'confirm' || !params.gcpSetupPlanId.trim() || params.recoverProjectState !== undefined)) {
+  if (submittedPlanId !== undefined && (!submittedPlanId.trim() || params.recoverProjectState !== undefined)) {
     return { success: false, mode, scope, error: 'Use gcpSetupPlanId only when confirming the cloud plan shown by a bootstrap preview.' };
   }
-  if (params.recoverProjectState !== undefined && (params.confirm === true || !params.recoverProjectState.trim()
+  if (params.recoverProjectState !== undefined && (confirming || !params.recoverProjectState.trim()
     || !params.gcpProjectId || !params.billingAccountName?.trim())) {
     return { success: false, mode, scope, error: 'Project recovery requires the exact project ID, billing account and recovery reference from the preview. Omit confirm to request a local repair and a fresh plan.' };
   }
@@ -292,13 +299,13 @@ export async function runGcpBootstrap(
     if (params.gcpProjectDisplayName !== undefined) {
       if (!params.billingAccountName) {
         if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
-        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, authorization,
           retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
       }
       preloadedProject = await client.getProject(projectId.value);
       if (preloadedProject !== null) {
         if (!params.gcpProjectId || params.recoverProjectState) throw new Error('Rename an existing Google project with its exact gcpProjectId after billing recovery is complete.');
-        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, mode,
+        return await runGcpProjectRename({ ...params, projectId: projectId.value, displayName: params.gcpProjectDisplayName, scope, authorization,
           retryCall: bootstrapPreviewRetry(params.project.name, projectId.value, params).retryCall }, client, accessToken, dependencies.setupProject);
       }
     }
@@ -402,14 +409,13 @@ export async function runGcpBootstrap(
         ...(params.environmentProjectId ? { authenticationScope: scope } : {}),
         bootstrapConnection: { scope, deploymentAccount: serviceAccountEmail }, reviewAfterVerification: true,
         ...(capabilityBreakdown.length > 0 ? { bootstrapCapabilityAccess: capabilityBreakdown } : {}),
-        ...(params.requireBrowserApproval && { requireBrowserApproval: true }),
         ...(observedUnlinkedProject ? { observedUnlinkedProject } : {}),
         ...(observedLinkedProject ? { observedLinkedProject } : {}),
         ...(params.recoverProjectState ? { recoverProjectState: params.recoverProjectState } : {}),
-        ...(params.gcpSetupPlanId ? { gcpSetupPlanId: params.gcpSetupPlanId } : {}),
         contribution: { id: 'bootstrap', configuration },
         ...(extraContributions.length > 0 ? { extraContributions } : {}),
-        confirm: mode === 'confirm' });
+        authorization,
+        ...(extraContributions.length > 0 ? { authorizationPolicy: 'plan_bound' as const } : {}), });
       setupReview = infrastructure;
       if (!infrastructure.success) {
         const recovery = infrastructure.projectRecovery;

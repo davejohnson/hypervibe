@@ -87,7 +87,7 @@ it('blocks the infrastructure preview on missing key-create permission and offer
   expect(await f.plan()).toMatchObject({ blocked: [expect.stringContaining(permission)] });
   expect(f.enginePlan).not.toHaveBeenCalled();
   expect(await f.launch()).toMatchObject({ status: 'needs_access', accessId: 'storage-s3', grants: { planId: 'review-access' } });
-  expect(f.prepare).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: projectId, gcsAccess: 's3', confirm: false }));
+  expect(f.prepare).toHaveBeenCalledWith(expect.objectContaining({ environmentProjectId: projectId, gcsAccess: 's3', authorization: { mode: 'preview' } }));
   f.setIam(() => Response.json({ permissions: [permission] }));
   expect(await f.plan()).toMatchObject({ actions: expect.arrayContaining([expect.objectContaining({ id: 'storage-s3-key:documents', verified: true })]) });
   expect(await f.launch()).toMatchObject({ status: 'ready', phase: 'prepare' });
@@ -115,7 +115,7 @@ it('verifies the effective permission after a reviewed grant before reporting pr
     return { success: true, mode: 'applied' };
   });
   expect(await f.launch(['storage-s3'])).toMatchObject({ status: 'ready', phase: 'prepare' });
-  expect(f.prepare).toHaveBeenLastCalledWith(expect.objectContaining({ environmentProjectId: projectId, gcsAccess: 's3', confirm: true }));
+  expect(f.prepare).toHaveBeenLastCalledWith(expect.objectContaining({ environmentProjectId: projectId, gcsAccess: 's3', authorization: { mode: 'explicit_confirm' } }));
 });
 
 it('rechecks permission before executing an already reviewed plan', async () => {

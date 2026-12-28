@@ -1,4 +1,10 @@
 import { isSignInWaitingError, operatorLogin, signInNeeded } from '../../lib/operator-login.js';
+import {
+  isConfirmedAuthorization,
+  PREVIEW_AUTHORIZATION,
+  requiresBrowserApproval,
+  type SetupAuthorization,
+} from '../plan/setup-authorization.js';
 import type { GoogleProjectOperator } from '../spec/project-engine-state.js';
 import { reviewGcpPreparationAdoption } from './gcp-preparation-adoption.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
@@ -157,12 +163,10 @@ export async function runCloudPrepare(params: {
   workerAccess?: WorkerPrepareAccess;
   frontendAccess?: 'lifecycle';
   budgetAccess?: true;
-  gcpSetupPlanId?: string;
-  requireBrowserApproval?: boolean;
+  authorization?: SetupAuthorization;
   workerOperator?: GoogleProjectOperator;
   recaptchaOperator?: GoogleProjectOperator;
   defaultAdminAccessTokenProvider?: () => Promise<string>;
-  confirm?: boolean;
 }): Promise<Record<string, unknown> & { success: boolean }> {
   const {
     project,
@@ -179,8 +183,9 @@ export async function runCloudPrepare(params: {
     queueAccess,
     vertexAiAccess, recaptchaAccess,
     workerAccess, budgetAccess, frontendAccess,
-    confirm = false,
   } = params;
+  const authorization = params.authorization ?? PREVIEW_AUTHORIZATION;
+  const confirm = isConfirmedAuthorization(authorization);
 
   const profile = getCloudPrepareProfile(provider);
   if (!profile) {
@@ -193,14 +198,14 @@ export async function runCloudPrepare(params: {
         vertexAiAccess || workerAccess || budgetAccess || frontendAccess) {
       return { success: false, error: 'Review reCAPTCHA access separately for the saved Cloud Run runtime identity.' };
     }
-    if (confirm && (!params.requireBrowserApproval || !params.gcpSetupPlanId)) {
+    if (confirm && !requiresBrowserApproval(authorization)) {
       return { success: false, error: 'Use the saved browser approval to grant reCAPTCHA access.' };
     }
   }
   if (frontendAccess && (!params.environmentProjectId || !params.environmentName || deployServiceAccountEmail || runtimeServiceAccountEmail)) {
     return { success: false, error: 'Select the Cloud Run environment and use its saved deployment identity for HTTPS frontend access.' };
   }
-  if (frontendAccess && confirm && (!params.requireBrowserApproval || !params.gcpSetupPlanId)) {
+  if (frontendAccess && confirm && !requiresBrowserApproval(authorization)) {
     return { success: false, error: 'Apply HTTPS frontend access using the saved browser approval for this project.' };
   }
   const operator = params.workerOperator;
@@ -229,7 +234,7 @@ export async function runCloudPrepare(params: {
     return { success: false, error: 'The Google identities saved for this environment and its connection differ. Check the connection before granting reCAPTCHA access.' };
   }
 
-  if (workerAccess === 'check' && (confirm || params.gcpSetupPlanId || params.requireBrowserApproval ||
+  if (workerAccess === 'check' && (confirm ||
       gcsAccess || queueAccess || vertexAiAccess || memorystoreAccess || budgetAccess)) {
     return { success: false, error: 'Check worker access separately. Omit confirmation, saved plans and other preparation options.' };
   }
@@ -430,9 +435,8 @@ export async function runCloudPrepare(params: {
     if (adoption) configuration = adoption.configuration;
     const setup = await runGcpProjectSetup({ projectId: project.id, projectName: project.name, gcpProjectId: resolved.gcpProjectId,
       auth: { env: { GOOGLE_OAUTH_ACCESS_TOKEN: token, GOOGLE_PROJECT: resolved.gcpProjectId }, redact: [token] },
-      contribution: { id: contributionId, configuration }, confirm, reviewAfterVerification: true,
-      ...(params.gcpSetupPlanId && { gcpSetupPlanId: params.gcpSetupPlanId }),
-      ...(params.requireBrowserApproval && { requireBrowserApproval: true }),
+      contribution: { id: contributionId, configuration }, authorization, reviewAfterVerification: true,
+      ...((frontendAccess || recaptchaAccess) && { authorizationPolicy: 'browser_only' as const }),
       ...(adoption ? { allowImportAddresses: adoption.allowImportAddresses, existingResourceAddresses: adoption.existingResourceAddresses } : {}),
       ...(removalOnly ? { allowDestroyAddresses: [
         ...revokeRoles.map((role) => projectIamAddress(member, role)),

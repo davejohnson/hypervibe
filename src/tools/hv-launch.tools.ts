@@ -4,6 +4,7 @@ import { residencyWarnings } from '../application/data-residency.js';
 import { z } from 'zod';
 import { LocalReviewCatalog } from '../adapters/storage/local-review-catalog.js';
 import { localRepositoryFor } from '../application/local-repository.js';
+import { validateLaunchSetupAuthorizationInputs } from '../application/setup-authorization.js';
 import type { CommandRegistrar } from '../application/commands.js';
 import type { CommandContext } from '../application/context.js';
 import { GCP_REVIEWED_ACCESS, LAUNCH_ACCESS_IDS, launchEnvironment } from '../application/launch.js';
@@ -36,18 +37,16 @@ export function registerHvLaunchTools(commands: CommandRegistrar, ctx: CommandCo
         .describe('Exact confirmActions from a needs_confirmation result, passed only after the user approved them.'),
     },
     wrapCommandHandler(async ({ project: projectRef, env, stopAfter, billingAccountName, gcpSetupPlanId, browserAccess, azureSubscriptionId, awsAccountId, setupPreviewId, planId, confirmActions, approveAccess }) => {
-      if (approveAccess?.includes('ci-release')) return commandError('VALIDATION', 'Share the saved CI release access review with the owner and wait for their browser approval.');
-      if (browserAccess === 'ci-release' && stopAfter && stopAfter !== 'ci-workflow') {
-        return commandError('VALIDATION', 'This browser approval is for preparing the release workflow. Continue with stopAfter=ci-workflow.');
-      }
-      if (browserAccess && (!gcpSetupPlanId || approveAccess?.length)) return commandError('VALIDATION', 'Pass the exact gcpSetupPlanId with browserAccess, omitting approveAccess.');
-      if (browserAccess && browserAccess !== 'ci-release' && gcpSetupPlanId
-        && new LocalReviewCatalog().get(gcpSetupPlanId)?.report?.ciReleaseAccess?.length) {
-        return commandError('VALIDATION', 'This saved review is for CI release access. Continue with browserAccess=ci-release.');
-      }
-      if (gcpSetupPlanId && (!browserAccess || browserAccess === 'gcp-setup') && !billingAccountName) {
-        return commandError('VALIDATION', 'Use gcpSetupPlanId with the billing account selected for this saved setup.');
-      }
+      const authError = validateLaunchSetupAuthorizationInputs({
+        browserAccess,
+        approveAccess,
+        gcpSetupPlanId,
+        billingAccountName,
+        stopAfter,
+        disallowChatCiRelease: true,
+        isCiReleaseReport: (id) => Boolean(new LocalReviewCatalog().get(id)?.report?.ciReleaseAccess?.length),
+      });
+      if (authError) return commandError('VALIDATION', authError);
       const project = ctx.resolveProjectOrThrow({ project: projectRef });
       const specResult = new SpecStore().get(project);
       if (!specResult) throw noSpec(project.name);
