@@ -1,4 +1,13 @@
 import { googleTokenError } from './google-key-rejection.js';
+import {
+  classifyErrorToDiagnostic,
+  classifyHttpFailure,
+  failureDiagnostic,
+  FailureDiagnosticError,
+  parseRetryAfterSeconds,
+  sanitizeProviderCode,
+  type FailureDiagnostic,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { cloudRunGet } from './gcp-cloud-run.client.js';
 import { retainedGoogleWorkloadOwner, workerPoolEvidence } from './gcp-workload-owner.js';
 import { readGcpProjectNumber } from './gcp-data.client.js';
@@ -689,7 +698,7 @@ export class CloudRunAdapter implements
     };
   }
 
-  async verify(): Promise<{ success: boolean; error?: string; email?: string; warning?: string }> {
+  async verify(): Promise<{ success: boolean; error?: string; email?: string; warning?: string; diagnostic?: FailureDiagnostic }> {
     if (!this.credentials || !this.serviceAccountCreds) {
       return { success: false, error: 'Not connected. Call connect() first.' };
     }
@@ -706,6 +715,16 @@ export class CloudRunAdapter implements
       );
       if (!runResponse.ok) {
         const text = await runResponse.text();
+        const providerCode = this.parseGoogleApiErrorCode(text);
+        const retryAfterSeconds = parseRetryAfterSeconds(runResponse.headers.get('retry-after'));
+        const diagnostic = failureDiagnostic({
+          category: classifyHttpFailure(runResponse.status),
+          provider: 'cloudrun',
+          operation: 'verify',
+          httpStatus: runResponse.status,
+          ...(providerCode ? { providerCode } : {}),
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        });
         if (runResponse.status === 403) {
           return {
             success: false,
@@ -714,11 +733,13 @@ export class CloudRunAdapter implements
               `Review and apply the GCP setup plan to grant roles/run.admin deployment access for serviceAccount:${this.serviceAccountCreds.client_email} on project ${projectId}.`,
               `Original error: ${text}`,
             ].join(' '),
+            diagnostic,
           };
         }
         return {
           success: false,
           error: `Cloud Run Admin API probe failed: ${runResponse.status} ${text}`,
+          diagnostic,
         };
       }
 
@@ -736,7 +757,11 @@ export class CloudRunAdapter implements
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      return { success: false, error: message };
+      return {
+        success: false,
+        error: message,
+        diagnostic: classifyErrorToDiagnostic(error, { provider: 'cloudrun', operation: 'verify' }),
+      };
     }
   }
 
@@ -760,7 +785,7 @@ export class CloudRunAdapter implements
   async getDeployStatus(
     environment: Environment,
     deploymentId: string
-  ): Promise<{ status: string; url?: string; reason?: string }> {
+  ): Promise<{ status: string; url?: string; reason?: string; diagnostic?: FailureDiagnostic }> {
     if (!this.credentials) {
       return {
         status: 'unknown',
@@ -907,6 +932,7 @@ export class CloudRunAdapter implements
       return {
         status: 'unknown',
         reason: `Cloud Run deployment observation failed for ${deploymentId}: ${this.formatError(error)}`,
+        diagnostic: classifyErrorToDiagnostic(error, { provider: 'cloudrun', operation: 'read_deployment' }),
       };
     }
   }
@@ -969,7 +995,11 @@ export class CloudRunAdapter implements
       });
       return { logs };
     } catch (error) {
-      throw new Error(redactExactValues(error instanceof Error ? error.message : String(error), sensitive));
+      const redacted = redactExactValues(error instanceof Error ? error.message : String(error), sensitive);
+      throw new FailureDiagnosticError(
+        classifyErrorToDiagnostic(error, { provider: 'cloudrun', operation: 'read_logs' }),
+        redacted
+      );
     }
   }
 
@@ -2105,14 +2135,48 @@ export class CloudRunAdapter implements
     // An empty entries.list page can still carry a continuation. Keep the same
     // filter and page size until the requested tail is full or the search ends.
     for (let page = 0; page < 20; page++) {
-      const response = await fetch('https://logging.googleapis.com/v2/entries:list', {
-        method: 'POST', signal, headers: { Authorization: `Bearer ${params.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...query, pageToken }),
-      });
-      if (!response.ok) throw new Error(this.cloudLoggingErrorMessage(response.status, await response.text()));
-      const body = await response.json() as { entries?: CloudLoggingEntry[]; nextPageToken?: string };
+      let response: Response;
+      try {
+        response = await fetch('https://logging.googleapis.com/v2/entries:list', {
+          method: 'POST', signal, headers: { Authorization: `Bearer ${params.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ...query, pageToken }),
+        });
+      } catch (error) {
+        throw new FailureDiagnosticError(
+          classifyErrorToDiagnostic(error, { provider: 'cloudrun', operation: 'read_logs' }),
+          `Cloud Logging request failed: ${this.formatError(error)}`
+        );
+      }
+      if (!response.ok) {
+        const text = await response.text();
+        const providerCode = this.parseGoogleApiErrorCode(text);
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+        throw new FailureDiagnosticError(
+          failureDiagnostic({
+            category: classifyHttpFailure(response.status),
+            provider: 'cloudrun',
+            operation: 'read_logs',
+            httpStatus: response.status,
+            ...(providerCode ? { providerCode } : {}),
+            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          }),
+          this.cloudLoggingErrorMessage(response.status, text, providerCode)
+        );
+      }
+      let body: { entries?: CloudLoggingEntry[]; nextPageToken?: string };
+      try {
+        body = await response.json() as { entries?: CloudLoggingEntry[]; nextPageToken?: string };
+      } catch {
+        throw new FailureDiagnosticError(
+          failureDiagnostic({ category: 'invalid_response', provider: 'cloudrun', operation: 'read_logs', httpStatus: response.status }),
+          'Cloud Logging returned unreadable JSON.'
+        );
+      }
       if (!body || typeof body !== 'object' || Array.isArray(body) || (body.entries !== undefined && !Array.isArray(body.entries))) {
-        throw new Error('Cloud Logging returned an unreadable entry list.');
+        throw new FailureDiagnosticError(
+          failureDiagnostic({ category: 'invalid_response', provider: 'cloudrun', operation: 'read_logs' }),
+          'Cloud Logging returned an unreadable entry list.'
+        );
       }
       for (const entry of body.entries ?? []) {
         if (params.until && params.since) {
@@ -2161,10 +2225,25 @@ export class CloudRunAdapter implements
     return { success: false, error: this.cloudLoggingErrorMessage(response.status, text) };
   }
 
-  private cloudLoggingErrorMessage(status: number, text: string): string {
-    const denied = status === 403 && /PERMISSION_DENIED|Permission denied for all log views|logging\.views\.access/i.test(text);
+  private parseGoogleApiErrorCode(text: string): string | undefined {
+    try {
+      const parsed = JSON.parse(text) as { error?: { status?: unknown; code?: unknown } };
+      const raw = typeof parsed?.error?.status === 'string'
+        ? parsed.error.status
+        : typeof parsed?.error?.code === 'string'
+          ? parsed.error.code
+          : undefined;
+      return sanitizeProviderCode(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private cloudLoggingErrorMessage(status: number, text: string, providerCode?: string): string {
+    const code = providerCode ?? this.parseGoogleApiErrorCode(text);
+    const denied = status === 403 && (code === 'PERMISSION_DENIED' || /PERMISSION_DENIED|Permission denied for all log views|logging\.views\.access/i.test(text));
     if (!denied) {
-      return `Cloud Logging API error: ${status} ${text}`;
+      return `Cloud Logging API error: HTTP ${status}${code ? ` (${code})` : ''}.`;
     }
 
     const email = this.serviceAccountCreds?.client_email;
@@ -2175,7 +2254,6 @@ export class CloudRunAdapter implements
       'Cloud Run deploys can continue, but logs_service will fail until the Cloud Run connection service account has Cloud Logging read access.',
       'Required roles: roles/logging.viewer and roles/logging.viewAccessor.',
       `Review and apply the GCP setup plan with hv_connections action="prepare" for ${member} on project ${projectId}.`,
-      `Original error: ${text}`,
     ].join(' ');
   }
 
@@ -3107,7 +3185,19 @@ export class CloudRunAdapter implements
     }
     if (!response.ok) {
       const text = (await response.text()).slice(0, 500);
-      throw new Error(`Cloud Scheduler API error: ${response.status}${text ? ` ${text}` : ''}`);
+      const providerCode = this.parseGoogleApiErrorCode(text);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      throw new FailureDiagnosticError(
+        failureDiagnostic({
+          category: classifyHttpFailure(response.status),
+          provider: 'cloudrun',
+          operation: 'read_deployment',
+          httpStatus: response.status,
+          ...(providerCode ? { providerCode } : {}),
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        }),
+        `Cloud Scheduler API error: ${response.status}${text ? ` ${text}` : ''}`
+      );
     }
 
     return await response.json() as CloudSchedulerJob;
@@ -3150,7 +3240,19 @@ export class CloudRunAdapter implements
     if (response.status === 404) return null;
     if (!response.ok) {
       const text = (await response.text()).slice(0, 500);
-      throw new Error(`Cloud Run service observation failed: ${response.status}${text ? ` ${text}` : ''}`);
+      const providerCode = this.parseGoogleApiErrorCode(text);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      throw new FailureDiagnosticError(
+        failureDiagnostic({
+          category: classifyHttpFailure(response.status),
+          provider: 'cloudrun',
+          operation: 'read_deployment',
+          httpStatus: response.status,
+          ...(providerCode ? { providerCode } : {}),
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        }),
+        `Cloud Run service observation failed: ${response.status}${text ? ` ${text}` : ''}`
+      );
     }
 
     return await response.json() as CloudRunService;
@@ -3274,7 +3376,19 @@ export class CloudRunAdapter implements
     }
     if (!response.ok) {
       const text = (await response.text()).slice(0, 500);
-      throw new Error(`Cloud Run Jobs API error: ${response.status}${text ? ` ${text}` : ''}`);
+      const providerCode = this.parseGoogleApiErrorCode(text);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      throw new FailureDiagnosticError(
+        failureDiagnostic({
+          category: classifyHttpFailure(response.status),
+          provider: 'cloudrun',
+          operation: 'read_deployment',
+          httpStatus: response.status,
+          ...(providerCode ? { providerCode } : {}),
+          ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+        }),
+        `Cloud Run Jobs API error: ${response.status}${text ? ` ${text}` : ''}`
+      );
     }
 
     return await response.json() as CloudRunJob;

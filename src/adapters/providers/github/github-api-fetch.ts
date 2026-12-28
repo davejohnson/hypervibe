@@ -2,7 +2,8 @@ export class GitHubApiError extends Error {
   constructor(
     message: string,
     readonly status: number,
-    readonly documentationUrl?: string
+    readonly documentationUrl?: string,
+    readonly retryAfterSeconds?: number
   ) {
     super(message);
     this.name = 'GitHubApiError';

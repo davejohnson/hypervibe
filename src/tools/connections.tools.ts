@@ -26,6 +26,7 @@ import { getPluginConnectHandler } from '../plugin/registry.js';
 import { createPluginConnectContext } from '../plugin/runtime-context.js';
 import { aiOidcGuidance, connectAiOidcForProject } from '../application/ai-oidc-setup.js';
 import { saveConnection, verifyConnection, deleteConnection } from '../domain/services/connection-ops.service.js';
+import { isTransientFailureDiagnostic, type FailureDiagnostic } from '../domain/errors/failure-diagnostic.js';
 import { normalizeConnectionScope } from '../domain/entities/connection.entity.js';
 import { parseSecretRef } from '../domain/ports/secretmanager.port.js';
 import {
@@ -768,9 +769,14 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
         const verified = saved.verification ?? await verifyConnection(provider, scope);
         if (verified.kind === 'changed') return commandError('VALIDATION', verified.error);
         if (verified.kind !== 'verified') {
+          const diagnostic = 'diagnostic' in verified ? verified.diagnostic : undefined;
           return commandError('PROVIDER_ERROR', verified.error ?? 'Verification failed.', {
-            details: { connection: saved.connection, ...setupDetails(provider, guidanceContext) },
-            hint: `The connection was saved but failed verification. Confirm the token type and permissions, then re-run hv_connections provider="${provider}" action="verify" or action="add" with corrected credentials. ${formatConnectionGuidance(provider, guidanceContext)}`,
+            details: {
+              connection: saved.connection,
+              ...setupDetails(provider, guidanceContext),
+              ...(diagnostic ? { diagnostic } : {}),
+            },
+            hint: verificationFailureHint(provider, diagnostic, guidanceContext, true),
           });
         }
 
@@ -819,14 +825,38 @@ export function registerConnectionsTools(commands: CommandRegistrar, ctx: Comman
           return commandError('UNSUPPORTED', verified.error);
         case 'changed':
           return commandError('VALIDATION', verified.error);
-        default:
+        default: {
+          const diagnostic = 'diagnostic' in verified ? verified.diagnostic : undefined;
           return commandError('PROVIDER_ERROR', verified.error, {
-            details: setupDetails(provider, guidanceContext),
-            hint: `Confirm the token type and permissions, then re-run hv_connections provider="${provider}" action="add" with corrected credentials. ${formatConnectionGuidance(provider, guidanceContext)}`,
+            details: {
+              ...setupDetails(provider, guidanceContext),
+              ...(diagnostic ? { diagnostic } : {}),
+            },
+            hint: verificationFailureHint(provider, diagnostic, guidanceContext, false),
           });
+        }
       }
     })
   );
+
+  function verificationFailureHint(
+    provider: string,
+    diagnostic: FailureDiagnostic | undefined,
+    guidanceContext: ConnectionGuidanceContext,
+    savedJustNow: boolean
+  ): string {
+    if (isTransientFailureDiagnostic(diagnostic)) {
+      const wait = diagnostic?.category === 'rate_limit' && diagnostic.retryAfterSeconds !== undefined && diagnostic.retryAfterSeconds > 0
+        ? ` after waiting about ${diagnostic.retryAfterSeconds} seconds`
+        : ' once connectivity or the provider recovers';
+      const prefix = savedJustNow ? 'The connection was saved, but verification hit a transient error.' : 'Verification hit a transient error.';
+      return `${prefix} The saved credential was not proven invalid — retry hv_connections provider="${provider}" action="verify"${wait} instead of replacing credentials.`;
+    }
+    const prefix = savedJustNow
+      ? `The connection was saved but failed verification. Confirm the token type and permissions, then re-run hv_connections provider="${provider}" action="verify" or action="add" with corrected credentials.`
+      : `Confirm the token type and permissions, then re-run hv_connections provider="${provider}" action="add" with corrected credentials.`;
+    return `${prefix} ${formatConnectionGuidance(provider, guidanceContext)}`;
+  }
 
   async function listConnections(project: Project | null, guidanceContext: ConnectionGuidanceContext) {
       const connections = ctx.repos.connections.findAll().map((c) => ({

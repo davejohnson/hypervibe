@@ -1,4 +1,11 @@
 import { gitHubApiFetch, GitHubApiError, RejectedGitHubToken } from './github-api-fetch.js';
+import {
+  classifyErrorToDiagnostic,
+  classifyHttpFailure,
+  failureDiagnostic,
+  parseRetryAfterSeconds,
+  type FailureDiagnostic,
+} from '../../../domain/errors/failure-diagnostic.js';
 import { workflowProgress } from './github-actions-progress.js';
 export { GitHubApiError } from './github-api-fetch.js';
 import type { GitHubCodeScanningReader, GitHubRepositoryInfo } from '../../../domain/ports/github-scanning.port.js';
@@ -70,6 +77,7 @@ export interface GitHubVerifyResult {
   id?: number;
   login?: string;
   scopes?: string[];
+  diagnostic?: FailureDiagnostic;
 }
 
 export interface GitHubLabel {
@@ -162,7 +170,8 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
       } catch {
         // Ignore JSON parse errors
       }
-      throw new GitHubApiError(errorMessage, response.status, documentationUrl);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      throw new GitHubApiError(errorMessage, response.status, documentationUrl, retryAfterSeconds);
     }
 
     if (responseOptions?.expectedStatus !== undefined && response.status !== responseOptions.expectedStatus) {
@@ -235,7 +244,18 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         } catch {
           // Ignore JSON parse errors.
         }
-        throw new Error(errorMessage);
+        const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+        return {
+          success: false,
+          error: errorMessage,
+          diagnostic: failureDiagnostic({
+            category: classifyHttpFailure(response.status),
+            provider: 'github',
+            operation: 'verify',
+            httpStatus: response.status,
+            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          }),
+        };
       }
       const user = await response.json() as GitHubUser;
       const scopes = (response.headers.get('x-oauth-scopes') ?? '')
@@ -244,7 +264,11 @@ export class GitHubAdapter implements GitHubWorkflowPublicationPort, RollbackHis
         .filter(Boolean);
       return { success: true, login: user.login, ...(typeof user.id === 'number' ? { id: user.id } : {}), ...(scopes.length > 0 ? { scopes } : {}) };
     } catch (error) {
-      return { success: false, error: error instanceof Error ? error.message : String(error) };
+      return {
+        success: false,
+        error: error instanceof Error ? error.message : String(error),
+        diagnostic: classifyErrorToDiagnostic(error, { provider: 'github', operation: 'verify' }),
+      };
     }
   }
 

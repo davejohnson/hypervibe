@@ -1,3 +1,4 @@
+import { classifyErrorToDiagnostic, type FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import { collaborationCanonicalEnvironment, repositoryEnvironmentGuidance, repositoryOwnershipIssue } from '../spec/repository-environment.js';
 import {
   nextStepNotice,
@@ -328,7 +329,7 @@ export class PlanService {
       ...Object.values(environmentSpec.storage ?? {}).map((storage) => storage.provider),
       ...Object.values(storageBindings).map((binding) => binding.provider),
     ].filter((value): value is string => typeof value === 'string' && value.length > 0)));
-    const unknownObservation = (message: string): { observed: ObservedState; warnings: string[] } => {
+    const unknownObservation = (message: string, diagnostic?: FailureDiagnostic): { observed: ObservedState; warnings: string[] } => {
       const bindings = parseHostingBindings(environment);
       return {
         observed: {
@@ -354,9 +355,14 @@ export class PlanService {
           },
           partial: true,
           warnings: [message],
+          ...(diagnostic ? { diagnostics: [diagnostic] } : {}),
         },
         warnings: [message],
       };
+    };
+    const pushObservedDiagnostic = (target: ObservedState, diagnostic: FailureDiagnostic): void => {
+      const list = target.diagnostics ?? (target.diagnostics = []);
+      if (list.length < 50) list.push(diagnostic);
     };
     const adapterResult = await adapterFactory.getProviderAdapter(provider, project, undefined, { environment, hosting: environmentSpec.hosting });
     if (!adapterResult.success || !adapterResult.adapter) {
@@ -370,7 +376,8 @@ export class PlanService {
       await adapter.configureTarget?.({ region: environmentSpec.hosting.region });
     } catch (error) {
       return unknownObservation(
-        `Cannot configure ${provider} hosting target: ${error instanceof Error ? error.message : String(error)}. Mutations are blocked.`
+        `Cannot configure ${provider} hosting target: ${error instanceof Error ? error.message : String(error)}. Mutations are blocked.`,
+        classifyErrorToDiagnostic(error, { provider, operation: 'observe_hosting' })
       );
     }
     if (!adapter.capabilities.supportsObserve || typeof adapter.observe !== 'function') {
@@ -543,6 +550,7 @@ export class PlanService {
           } catch (error) {
             observed.partial = true;
             observed.warnings.push(`Database observation failed: ${error instanceof Error ? error.message : String(error)}`);
+            pushObservedDiagnostic(observed, classifyErrorToDiagnostic(error, { provider: dbProvider, operation: 'observe_database' }));
           }
         } else {
           observed.partial = true;
@@ -625,6 +633,7 @@ export class PlanService {
           } catch (error) {
             observed.partial = true;
             observed.warnings.push(`Cache observation failed: ${error instanceof Error ? error.message : String(error)}`);
+            pushObservedDiagnostic(observed, classifyErrorToDiagnostic(error, { provider: cacheProvider, operation: 'observe_cache' }));
           }
         } else {
           observed.partial = true;
@@ -738,6 +747,7 @@ export class PlanService {
             providerComplete = false;
             observed.partial = true;
             observed.warnings.push(`Storage observation failed (${storageProvider}): ${error instanceof Error ? error.message : String(error)}`);
+            pushObservedDiagnostic(observed, classifyErrorToDiagnostic(error, { provider: storageProvider, operation: 'observe_storage' }));
           }
         }
         observed.completeness.storageByProvider![storageProvider] = providerComplete
@@ -786,7 +796,7 @@ export class PlanService {
       return { observed, warnings };
     } catch (error) {
       const message = `Observation failed (${provider}): ${error instanceof Error ? error.message : String(error)}. Mutations that require proof of absence are blocked.`;
-      return unknownObservation(message);
+      return unknownObservation(message, classifyErrorToDiagnostic(error, { provider, operation: 'observe_hosting' }));
     }
   }
 

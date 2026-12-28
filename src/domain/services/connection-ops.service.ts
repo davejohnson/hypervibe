@@ -1,4 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
+import {
+  auditSafeDiagnostic,
+  classifyErrorToDiagnostic,
+  failureDiagnosticSchema,
+  type FailureDiagnostic,
+} from '../errors/failure-diagnostic.js';
 import { ConnectionRepository } from '../../adapters/db/repositories/connection.repository.js';
 import { AuditRepository } from '../../adapters/db/repositories/audit.repository.js';
 import { getSecretStore } from '../../adapters/secrets/secret-store.js';
@@ -147,8 +153,8 @@ export type VerifyConnectionOutcome =
   | { kind: 'unknown_provider'; error: string }
   | { kind: 'changed'; error: string }
   | { kind: 'verified'; message: string; data: Record<string, unknown> }
-  | { kind: 'failed'; error: string }
-  | { kind: 'threw'; error: string };
+  | { kind: 'failed'; error: string; diagnostic?: FailureDiagnostic }
+  | { kind: 'threw'; error: string; diagnostic?: FailureDiagnostic };
 
 /**
  * Verify a stored provider connection by instantiating its adapter and
@@ -217,15 +223,20 @@ export async function verifyConnection(provider: string, scope?: string): Promis
           data: { ...(result.identity ? { identity: result.identity } : {}) },
         }, {});
       }
+      const parsedDiag = failureDiagnosticSchema.safeParse((result as { diagnostic?: unknown }).diagnostic);
+      const diagnostic = parsedDiag.success ? parsedDiag.data : undefined;
       return finish({
         kind: 'failed',
         error: result.error ?? 'Verification failed',
-      });
+        ...(diagnostic ? { diagnostic } : {}),
+      }, diagnostic ? { diagnostic: auditSafeDiagnostic(diagnostic) } : undefined);
     } catch (error) {
+      const diagnostic = classifyErrorToDiagnostic(error, { provider, operation: 'verify' });
       return finish({
         kind: 'threw',
         error: error instanceof Error ? error.message : String(error),
-      });
+        diagnostic,
+      }, { diagnostic: auditSafeDiagnostic(diagnostic) });
     }
   }
 
@@ -262,6 +273,7 @@ export async function verifyConnection(provider: string, scope?: string): Promis
         workspaceId?: string;
         workspaces?: Array<{ id: string; name?: string }>;
         tokenKind?: 'user' | 'account' | 'unknown';
+        diagnostic?: unknown;
       }>
     }).verify(scope || undefined);
 
@@ -307,10 +319,19 @@ export async function verifyConnection(provider: string, scope?: string): Promis
       }, { email: result.email, accountId: result.accountId, version: result.version }, enriched);
     } else {
       const errorMsg = `${registeredProvider.metadata.displayName} verification failed: ${result.error}.`;
-      return finish({ kind: 'failed', error: errorMsg }, { reason: result.error });
+      const parsedDiag = failureDiagnosticSchema.safeParse(result.diagnostic);
+      const diagnostic = parsedDiag.success ? parsedDiag.data : undefined;
+      return finish(
+        { kind: 'failed', error: errorMsg, ...(diagnostic ? { diagnostic } : {}) },
+        { reason: result.error, ...(diagnostic ? { diagnostic: auditSafeDiagnostic(diagnostic) } : {}) }
+      );
     }
   } catch (error) {
-    return finish({ kind: 'threw', error: `Verification failed: ${error}.` }, { error: String(error) });
+    const diagnostic = classifyErrorToDiagnostic(error, { provider, operation: 'verify' });
+    return finish(
+      { kind: 'threw', error: `Verification failed: ${error}.`, diagnostic },
+      { error: String(error), diagnostic: auditSafeDiagnostic(diagnostic) }
+    );
   }
 }
 

@@ -192,3 +192,163 @@ export class FailureDiagnosticError extends Error {
     this.diagnostic = failureDiagnostic(diagnostic);
   }
 }
+
+const GENERIC_ERROR_NAMES = new Set([
+  'Error',
+  'TypeError',
+  'RangeError',
+  'SyntaxError',
+  'URIError',
+  'ReferenceError',
+  'EvalError',
+  'DOMException',
+  'AbortError',
+  'TimeoutError',
+  'HvError',
+  'GitHubApiError',
+  'CloudflareApiError',
+  'FailureDiagnosticError',
+  'ProviderLogsReadError',
+  'RejectedCloudCredential',
+  'RejectedGitHubToken',
+]);
+
+const TIMEOUT_CAUSE_CODES = new Set<NetworkCauseCode>([
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+function normalizeProviderId(provider: string): string {
+  const cleaned = provider.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '-').replace(/^[^a-z0-9]+/, '').slice(0, 48);
+  return cleaned || 'unknown';
+}
+
+function normalizeOperationOrStage(value: string, fallback: string): string {
+  const cleaned = value.trim().toLowerCase().replace(/[^a-z0-9_ -]/g, '_').replace(/^[^a-z]+/, '').slice(0, 64);
+  return cleaned || fallback;
+}
+
+function validHttpStatus(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599 ? value : undefined;
+}
+
+function extractRetryAfterFromError(error: Record<string, unknown>): number | undefined {
+  if (typeof error.retryAfterSeconds === 'number' && Number.isInteger(error.retryAfterSeconds)) {
+    return Math.min(86400, Math.max(0, error.retryAfterSeconds));
+  }
+  if (typeof error.retryAfter === 'string') {
+    return parseRetryAfterSeconds(error.retryAfter);
+  }
+  const response = error.response as { headers?: { get?: (name: string) => string | null } | Record<string, unknown> } | undefined;
+  const headers = response?.headers ?? (error.headers as { get?: (name: string) => string | null } | Record<string, unknown> | undefined);
+  if (headers && typeof headers === 'object') {
+    if (typeof (headers as { get?: unknown }).get === 'function') {
+      return parseRetryAfterSeconds((headers as { get: (name: string) => string | null }).get('retry-after'));
+    }
+    const raw = (headers as Record<string, unknown>)['retry-after'] ?? (headers as Record<string, unknown>)['Retry-After'];
+    if (typeof raw === 'string') return parseRetryAfterSeconds(raw);
+  }
+  return undefined;
+}
+
+/**
+ * Classify an unknown thrown error into a strictly validated FailureDiagnostic
+ * without retaining raw Error objects, raw cause chains, or unredacted messages.
+ */
+export function classifyErrorToDiagnostic(
+  error: unknown,
+  context: { provider: string; operation: string; stage?: string; summary?: string }
+): FailureDiagnostic {
+  if (error instanceof FailureDiagnosticError) {
+    return error.diagnostic;
+  }
+
+  const provider = normalizeProviderId(context.provider);
+  const operation = normalizeOperationOrStage(context.operation, 'operation');
+  const stage = context.stage ? normalizeOperationOrStage(context.stage, 'stage') : undefined;
+  const summary = boundDiagnosticSummary(context.summary);
+  const causeCode = extractNetworkCauseCode(error);
+
+  const record = error && typeof error === 'object' ? error as Record<string, unknown> : {};
+  const metadata = record.$metadata && typeof record.$metadata === 'object'
+    ? record.$metadata as Record<string, unknown>
+    : undefined;
+  const response = record.response && typeof record.response === 'object'
+    ? record.response as Record<string, unknown>
+    : undefined;
+
+  const httpStatus = validHttpStatus(record.httpStatus)
+    ?? validHttpStatus(record.status)
+    ?? validHttpStatus(record.statusCode)
+    ?? validHttpStatus(metadata?.httpStatusCode)
+    ?? validHttpStatus(response?.status);
+
+  const providerCodes = Array.isArray(record.providerCodes) ? record.providerCodes : undefined;
+  const firstNumericCode = providerCodes?.find((code) => typeof code === 'number' && Number.isInteger(code));
+  const rawProviderCode = typeof record.providerCode === 'string'
+    ? record.providerCode
+    : firstNumericCode !== undefined
+      ? String(firstNumericCode)
+      : typeof record.name === 'string' && !GENERIC_ERROR_NAMES.has(record.name)
+        ? record.name
+        : undefined;
+  const providerCode = sanitizeProviderCode(rawProviderCode);
+  const retryAfterSeconds = extractRetryAfterFromError(record);
+
+  let category: FailureCategory = 'unknown';
+  if (httpStatus !== undefined) {
+    category = classifyHttpFailure(httpStatus);
+  } else if (record.name === 'RejectedCloudCredential' || record.name === 'RejectedGitHubToken') {
+    category = 'authorization';
+  } else if (providerCode && /Throttling|TooManyRequests|RateLimit/i.test(providerCode)) {
+    category = 'rate_limit';
+  } else if (providerCode && /AccessDenied|Unauthorized|Unauthenticated|ExpiredToken|InvalidClientToken/i.test(providerCode)) {
+    category = 'authorization';
+  } else if (providerCode && /NotFound|NoSuchEntity|ParameterNotFound/i.test(providerCode)) {
+    category = 'not_found';
+  } else if (causeCode) {
+    if (causeCode === 'ABORT_ERR') category = 'cancelled';
+    else if (TIMEOUT_CAUSE_CODES.has(causeCode)) category = 'timeout';
+    else category = 'network';
+  }
+
+  return failureDiagnostic({
+    category,
+    provider,
+    operation,
+    ...(stage ? { stage } : {}),
+    ...(httpStatus !== undefined ? { httpStatus } : {}),
+    ...(providerCode ? { providerCode } : {}),
+    ...(causeCode ? { causeCode } : {}),
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    ...(summary ? { summary } : {}),
+  });
+}
+
+/** True when a failure diagnostic indicates transient connectivity, throttling, timeout, or upstream 5xx. */
+export function isTransientFailureDiagnostic(diagnostic: FailureDiagnostic | undefined): boolean {
+  if (!diagnostic) return false;
+  if (diagnostic.category === 'network' || diagnostic.category === 'timeout' || diagnostic.category === 'rate_limit') {
+    return true;
+  }
+  return diagnostic.category === 'execution'
+    && diagnostic.httpStatus !== undefined
+    && diagnostic.httpStatus >= 500
+    && diagnostic.httpStatus <= 599;
+}
+
+/** Code-only subset of a FailureDiagnostic safe for durable audit records. */
+export function auditSafeDiagnostic(diagnostic: FailureDiagnostic): Record<string, unknown> {
+  return {
+    category: diagnostic.category,
+    provider: diagnostic.provider,
+    operation: diagnostic.operation,
+    ...(diagnostic.stage ? { stage: diagnostic.stage } : {}),
+    ...(diagnostic.httpStatus !== undefined ? { httpStatus: diagnostic.httpStatus } : {}),
+    ...(diagnostic.providerCode ? { providerCode: diagnostic.providerCode } : {}),
+    ...(diagnostic.causeCode ? { causeCode: diagnostic.causeCode } : {}),
+    ...(diagnostic.retryAfterSeconds !== undefined ? { retryAfterSeconds: diagnostic.retryAfterSeconds } : {}),
+  };
+}

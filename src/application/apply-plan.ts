@@ -5180,7 +5180,20 @@ export function rateLimitObservationBlocker(
   observed: ObservedState | null | undefined,
   fallbackProvider: string
 ): { provider: string; reason: string } | undefined {
-  if (!observed?.partial || !observed.warnings?.length) return undefined;
+  if (!observed?.partial) return undefined;
+  const structuredHit = observed.diagnostics?.find((diagnostic) => diagnostic.category === 'rate_limit');
+  if (structuredHit) {
+    const provider = structuredHit.provider || fallbackProvider;
+    const wait = structuredHit.retryAfterSeconds !== undefined && structuredHit.retryAfterSeconds > 0
+      ? `Wait about ${structuredHit.retryAfterSeconds} seconds, then re-run hv_plan and hv_apply.`
+      : 'Wait a moment, then re-run hv_plan and hv_apply.';
+    return {
+      provider,
+      reason: `Provider ${provider} API rate limit exceeded (HTTP 429). ${wait} Live infrastructure was not modified.`,
+    };
+  }
+  if (!observed.warnings?.length) return undefined;
+  // Fallback for unmigrated/frozen providers (such as Railway) that emit only warning prose.
   const hit = observed.warnings.find((warning) =>
     /(?:Code:\s*429|"status":\s*429|\bHTTP\s+429\b|\bstatus\s+429\b|rate limit exceeded|too many requests)/i.test(warning)
   );

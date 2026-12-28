@@ -1,6 +1,7 @@
 import { createHash } from 'crypto';
 import type { Environment } from '../entities/environment.entity.js';
 import type { Component } from '../entities/component.entity.js';
+import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 
 /**
  * Live infrastructure state read back from a provider — the "observe" half of
@@ -292,9 +293,11 @@ export interface ObservedState {
      */
     storageByProvider?: Record<string, 'complete' | 'unknown'>;
   };
-  /** True when one or more sub-queries failed; see warnings. */
+  /** True when one or more sub-queries failed; see warnings and diagnostics. */
   partial: boolean;
   warnings: string[];
+  /** Optional bounded, redacted diagnostics for failed or incomplete observations. */
+  diagnostics?: FailureDiagnostic[];
   /** Multi-provider observation of the environment maintenance boundary. */
   maintenance?: EnvironmentMaintenanceObservation;
 }

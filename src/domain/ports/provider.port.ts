@@ -1,6 +1,7 @@
 import type { Environment } from '../entities/environment.entity.js';
 import type { Service } from '../entities/service.entity.js';
 import type { Component, ComponentType } from '../entities/component.entity.js';
+import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import type { EnvironmentTaskOptions, IHostingAdapter } from './hosting.port.js';
 
 export interface Receipt {
@@ -196,6 +197,7 @@ export interface VerifyResult {
   error?: string;
   email?: string;
   warning?: string;
+  diagnostic?: FailureDiagnostic;
 }
 
 /** Authentication, inspection and operational access do not imply infrastructure ownership. */
@@ -245,7 +247,7 @@ export interface IProviderAdapter {
   getDeployStatus?(
     environment: Environment,
     deploymentId: string
-  ): Promise<{ status: string; url?: string; reason?: string }>;
+  ): Promise<{ status: string; url?: string; reason?: string; diagnostic?: FailureDiagnostic }>;
 
   /**
    * Run a one-off command in a deployed service environment. Implementations

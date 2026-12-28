@@ -1,4 +1,5 @@
 import type { Environment } from '../entities/environment.entity.js';
+import type { FailureDiagnostic } from '../errors/failure-diagnostic.js';
 import { hostingWorkloadTarget } from './hosting.port.js';
 
 /** Read-only deployment evidence. Present does not imply healthy or successful execution. */
@@ -14,6 +15,7 @@ export interface WorkloadDeploymentObservation {
   status: string;
   reason?: string;
   url?: string;
+  diagnostic?: FailureDiagnostic;
 }
 export interface WorkloadDiagnostics {
   readDeployment(environment: Environment, serviceName: string): Promise<WorkloadDeploymentObservation>;

@@ -1,4 +1,5 @@
 import { observeManagedEngineDatabase } from '../domain/services/engine-database-access.service.js';
+import { classifyErrorToDiagnostic } from '../domain/errors/failure-diagnostic.js';
 import type { CommandContext } from './context.js';
 import { HvError } from './results.js';
 import {
@@ -975,8 +976,12 @@ export async function inspectProvider(
     };
   } catch (error) {
     if (error instanceof HvError) throw error;
+    const diagnostic = classifyErrorToDiagnostic(error, { provider: providerName, operation: 'inspect' });
     throw new HvError('PROVIDER_ERROR', `${registered.metadata.displayName} inspection failed.`, {
-      details: { reason: error instanceof Error ? error.message : String(error) },
+      details: {
+        reason: error instanceof Error ? error.message : String(error),
+        diagnostic,
+      },
       hint: 'Check the recorded connection scope and provider read permissions before retrying.',
     });
   } finally {

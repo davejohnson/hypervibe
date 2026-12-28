@@ -1,4 +1,5 @@
 import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
+import { classifyErrorToDiagnostic, failureDiagnostic, FailureDiagnosticError } from '../../../domain/errors/failure-diagnostic.js';
 import { CloudWatchLogsClient, FilterLogEventsCommand } from '@aws-sdk/client-cloudwatch-logs';
 import { DescribeServicesCommand, DescribeTaskDefinitionCommand, DescribeTasksCommand, ListTasksCommand, ECSClient, type Service, type Task } from '@aws-sdk/client-ecs';
 import type { Environment } from '../../../domain/entities/environment.entity.js';
@@ -76,15 +77,18 @@ export class AwsWorkloadDiagnostics {
     for (const arn of [b.clusterArn, b.taskDefinitionArn]) if (arn && !arn.startsWith(`arn:aws:ecs:${b.region}:${this.connection.accountId}:`)) throw new Error('ECS binding scope is inconsistent.');
     return b;
   }
-  private async access(region: string) {
+  private async access(region: string, operation: 'read_logs' | 'read_deployment') {
     const auth = await awsEngineAuthentication({ ...this.connection, region }, undefined, undefined, this.onCredentialRejected).catch(error => {
       if (error instanceof RejectedCloudCredential) throw error;
-      throw new Error('AWS deploy-role authentication failed; no workload observation was made.');
+      throw new FailureDiagnosticError(
+        classifyErrorToDiagnostic(error, { provider: 'aws', operation, stage: 'auth' }),
+        'AWS deploy-role authentication failed; no workload observation was made.'
+      );
     });
     return { options: { region, maxAttempts: 1, credentials: { accessKeyId: auth.env.AWS_ACCESS_KEY_ID!, secretAccessKey: auth.env.AWS_SECRET_ACCESS_KEY!, sessionToken: auth.env.AWS_SESSION_TOKEN! } }, redact: [...auth.redact, auth.env.AWS_ACCESS_KEY_ID!, this.connection.accessKeyId] };
   }
   async readProviderLogs(request: ProviderRuntimeLogsRequest): Promise<ProviderRuntimeLogsResult> {
-    const b = this.binding(request.environment, request.serviceName); const access = await this.access(b.region);
+    const b = this.binding(request.environment, request.serviceName); const access = await this.access(b.region, 'read_logs');
     try {
       if (!b.logGroup || !b.logStreamPrefix) throw new Error('The exact workload log destination is missing from engine state.');
       const client = new CloudWatchLogsClient(access.options); const logs: ProviderRuntimeLogsResult['logs'] = []; const seen = new Set<string>(); let nextToken: string | undefined;
@@ -93,23 +97,45 @@ export class AwsWorkloadDiagnostics {
       const endTime = Date.now(); const startTime = endTime - 24 * 60 * 60_000;
       for (let page = 0; page < 20; page++) {
         const result = await client.send(new FilterLogEventsCommand({ logGroupName: b.logGroup, ...(b.logStreamPrefix ? { logStreamNamePrefix: b.logStreamPrefix } : {}), startTime, endTime, limit: 500, ...(nextToken ? { nextToken } : {}) }));
-        if (!Array.isArray(result.events)) throw new Error('CloudWatch did not return a readable log event list.');
+        if (!Array.isArray(result.events)) {
+          throw new FailureDiagnosticError(
+            failureDiagnostic({ category: 'invalid_response', provider: 'aws', operation: 'read_logs' }),
+            'CloudWatch did not return a readable log event list.'
+          );
+        }
         for (const event of result.events) {
-          if (typeof event.timestamp !== 'number' || !Number.isFinite(event.timestamp) || typeof event.message !== 'string') throw new Error('CloudWatch returned a malformed log event.');
+          if (typeof event.timestamp !== 'number' || !Number.isFinite(event.timestamp) || typeof event.message !== 'string') {
+            throw new FailureDiagnosticError(
+              failureDiagnostic({ category: 'invalid_response', provider: 'aws', operation: 'read_logs' }),
+              'CloudWatch returned a malformed log event.'
+            );
+          }
           const message = redactEngineOutput(event.message, access.redact);
           logs.push({ timestamp: new Date(event.timestamp).toISOString(), severity: '', message: message.slice(0, 4096), ...(message.length > 4096 ? { truncated: true as const } : {}) });
         }
         // FilterLogEvents sorts oldest first; never silently present the first page as a tail.
         logs.splice(0, Math.max(0, logs.length - limit));
         if (!result.nextToken) return { logs, window: { since: new Date(startTime).toISOString(), until: new Date(endTime).toISOString() } };
-        if (seen.has(result.nextToken)) throw new Error('CloudWatch repeated a pagination token; the log read is incomplete.');
+        if (seen.has(result.nextToken)) {
+          throw new FailureDiagnosticError(
+            failureDiagnostic({ category: 'invalid_response', provider: 'aws', operation: 'read_logs' }),
+            'CloudWatch repeated a pagination token; the log read is incomplete.'
+          );
+        }
         seen.add(result.nextToken); nextToken = result.nextToken;
       }
-      throw new Error('CloudWatch log read exceeded 20 pages within the last 24 hours; the result is incomplete.');
-    } catch (error) { throw new Error(redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact)); }
+      throw new FailureDiagnosticError(
+        failureDiagnostic({ category: 'invalid_response', provider: 'aws', operation: 'read_logs', truncated: true }),
+        'CloudWatch log read exceeded 20 pages within the last 24 hours; the result is incomplete.'
+      );
+    } catch (error) {
+      if (error instanceof RejectedCloudCredential) throw error;
+      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'aws', operation: 'read_logs' });
+      throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
+    }
   }
   async readDeployment(environment: Environment, serviceName: string): Promise<WorkloadDeploymentObservation> {
-    const b = this.binding(environment, serviceName); const access = await this.access(b.region);
+    const b = this.binding(environment, serviceName); const access = await this.access(b.region, 'read_deployment');
     try {
       const ecs = new ECSClient(access.options);
       if (b.resourceType === 'ecs-express') {
@@ -120,7 +146,12 @@ export class AwsWorkloadDiagnostics {
         if (r.failures?.length || r.services?.length !== 1 || r.services[0]?.serviceArn !== b.serviceId || r.services[0].clusterArn !== b.clusterArn) throw new Error('AWS did not confirm the exact web service identity.');
         // Apply records the Express gateway's creation time, not the backing ECS service's.
         if (b.resourceCreatedAt && (await observeAwsExpressIdentity(access.options, b)).createdAt !== b.resourceCreatedAt) {
-          return { presence: 'unknown', status: 'unknown', reason: 'The AWS web service has a different creation time.' };
+          return {
+            presence: 'unknown',
+            status: 'unknown',
+            reason: 'The AWS web service has a different creation time.',
+            diagnostic: failureDiagnostic({ category: 'drift', provider: 'aws', operation: 'read_deployment' }),
+          };
         }
         const service = r.services[0]; const primary = service.deployments?.filter((d) => d.status === 'PRIMARY');
         if (primary?.length !== 1) return { presence: 'present', status: 'unknown', reason: 'No unique primary deployment was observed.' };
@@ -184,7 +215,12 @@ export class AwsWorkloadDiagnostics {
       if (r.failures?.some((f) => f.arn === b.serviceId && f.reason === 'MISSING') && !r.services?.length) return { presence: 'absent', status: 'failed', reason: 'AWS reports that the bound ECS service is missing.' };
       if (r.failures?.length || r.services?.length !== 1 || r.services[0]?.serviceArn !== b.serviceId || r.services[0].clusterArn !== b.clusterArn) throw new Error('AWS did not confirm the exact ECS service identity.');
       if (b.resourceCreatedAt && r.services[0].createdAt?.toISOString() !== b.resourceCreatedAt) {
-        return { presence: 'unknown', status: 'unknown', reason: 'AWS did not confirm the original service creation time.' };
+        return {
+          presence: 'unknown',
+          status: 'unknown',
+          reason: 'AWS did not confirm the original service creation time.',
+          diagnostic: failureDiagnostic({ category: 'drift', provider: 'aws', operation: 'read_deployment' }),
+        };
       }
       const service = r.services[0]; const primary = service.deployments?.filter((d) => d.status === 'PRIMARY');
       if (primary?.length !== 1) return { presence: 'present', status: 'unknown', reason: 'No unique primary ECS deployment was observed.' };
@@ -194,7 +230,9 @@ export class AwsWorkloadDiagnostics {
       const status = ecsWorkerRolloutStatus(service, latest);
       return { presence: 'present', runtime: serviceActivity(service, status === 'failed'), status };
     } catch (error) {
-      throw new Error(redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
+      if (error instanceof RejectedCloudCredential) throw error;
+      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'aws', operation: 'read_deployment' });
+      throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), access.redact));
     }
   }
 }

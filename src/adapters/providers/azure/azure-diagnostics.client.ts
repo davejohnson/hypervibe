@@ -1,4 +1,13 @@
 import type { Environment } from '../../../domain/entities/environment.entity.js';
+import {
+  classifyErrorToDiagnostic,
+  classifyHttpFailure,
+  failureDiagnostic,
+  FailureDiagnosticError,
+  parseRetryAfterSeconds,
+  sanitizeProviderCode,
+} from '../../../domain/errors/failure-diagnostic.js';
+import { RejectedCloudCredential } from '../../../domain/errors/rejected-cloud-credential.js';
 import type { ProviderRuntimeLogsRequest, ProviderRuntimeLogsResult } from '../../../domain/ports/provider-logs.port.js';
 import { stateResources, stateString, workloadBinding, workloadOwnerTag, type EngineWorkloadBinding, type WorkloadDeploymentObservation } from '../../../domain/ports/workload-diagnostics.port.js';
 import { redactEngineOutput } from '../../engine/opentofu/runner.js';
@@ -48,16 +57,42 @@ export class AzureWorkloadDiagnostics {
       || !/^[a-zA-Z0-9-]+$/.test(b.managedEnvironmentId.slice(`${prefix}managedEnvironments/`.length))) throw new Error('The workload binding does not match the connected Azure subscription and resource group.');
     return b;
   }
-  private async get(id: string) {
+  private azureHttpFailure(
+    status: number,
+    body: Record<string, unknown>,
+    operation: 'read_logs' | 'read_deployment',
+    retryAfterSeconds?: number
+  ) {
+    const providerCode = sanitizeProviderCode(record(body.error).code);
+    return failureDiagnostic({
+      category: classifyHttpFailure(status),
+      provider: 'azure',
+      operation,
+      httpStatus: status,
+      ...(providerCode ? { providerCode } : {}),
+      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    });
+  }
+  private async get(id: string, operation: 'read_logs' | 'read_deployment') {
     const token = await this.tokens.get(AZURE_SCOPES.arm); this.secrets.push(token);
     const r = await azureRest(this.tokens, AZURE_SCOPES.arm, 'GET', `${ARM}${id}?${APPS_API}`);
     if (r.status === 404) return undefined;
-    if (r.status !== 200) throw new Error(`Azure resource observation failed (HTTP ${r.status}).`);
-    if (typeof r.body.id !== 'string' || r.body.id.toLowerCase() !== id.toLowerCase()) throw new Error('Azure returned a different or missing native resource identity.');
+    if (r.status !== 200) {
+      throw new FailureDiagnosticError(
+        this.azureHttpFailure(r.status, r.body, operation, r.retryAfterSeconds),
+        `Azure resource observation failed (HTTP ${r.status}).`
+      );
+    }
+    if (typeof r.body.id !== 'string' || r.body.id.toLowerCase() !== id.toLowerCase()) {
+      throw new FailureDiagnosticError(
+        failureDiagnostic({ category: 'invalid_response', provider: 'azure', operation }),
+        'Azure returned a different or missing native resource identity.'
+      );
+    }
     return r.body;
   }
-  private async workload(b: EngineWorkloadBinding) {
-    const resource = await this.get(b.serviceId);
+  private async workload(b: EngineWorkloadBinding, operation: 'read_logs' | 'read_deployment') {
+    const resource = await this.get(b.serviceId, operation);
     if (resource) {
       const properties = record(resource.properties);
       const environmentId = properties.environmentId ?? properties.managedEnvironmentId;
@@ -69,9 +104,14 @@ export class AzureWorkloadDiagnostics {
   async readProviderLogs(request: ProviderRuntimeLogsRequest): Promise<ProviderRuntimeLogsResult> {
     try {
       const b = this.binding(request.environment, request.serviceName);
-      if (!await this.workload(b)) throw new Error('Azure reports that the exact bound workload is absent; this is not an empty log result.');
+      if (!await this.workload(b, 'read_logs')) {
+        throw new FailureDiagnosticError(
+          failureDiagnostic({ category: 'not_found', provider: 'azure', operation: 'read_logs', httpStatus: 404 }),
+          'Azure reports that the exact bound workload is absent; this is not an empty log result.'
+        );
+      }
       if (!b.workspaceId || !/^[0-9a-f-]{36}$/i.test(b.workspaceId)) throw new Error('The exact Log Analytics workspace identity is missing.');
-      const env = await this.get(b.managedEnvironmentId!);
+      const env = await this.get(b.managedEnvironmentId!, 'read_logs');
       const config = record(record(record(env?.properties).appLogsConfiguration).logAnalyticsConfiguration);
       if (config.customerId !== b.workspaceId) throw new Error('Azure did not confirm the bound Log Analytics workspace.');
       const scope = 'https://api.loganalytics.io/.default'; const token = await this.tokens.get(scope); this.secrets.push(token);
@@ -88,27 +128,74 @@ export class AzureWorkloadDiagnostics {
         "project TimeGenerated, Message=Log_s, Severity=tostring(column_ifexists('LogLevel_s', ''))"].join(' | ');
       const until = new Date().toISOString(); const since = new Date(Date.parse(until) - 24 * 60 * 60_000).toISOString();
       const response = await this.tokens.fetchImpl(`https://api.loganalytics.azure.com/v1/workspaces/${b.workspaceId}/query`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ query, timespan: `${since}/${until}` }), signal: AbortSignal.timeout(30_000) });
-      const body = await response.json() as { error?: unknown; tables?: Array<{ name?: string; columns?: Array<{ name: string }>; rows?: unknown[][] }> };
-      if (!response.ok || body.error) throw new Error(`Azure log query failed or returned partial data (HTTP ${response.status}).`);
+      const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get('retry-after'));
+      let body: { error?: unknown; tables?: Array<{ name?: string; columns?: Array<{ name: string }>; rows?: unknown[][] }> };
+      try {
+        body = await response.json() as typeof body;
+      } catch {
+        throw new FailureDiagnosticError(
+          failureDiagnostic({
+            category: !response.ok ? classifyHttpFailure(response.status) : 'invalid_response',
+            provider: 'azure',
+            operation: 'read_logs',
+            httpStatus: response.status,
+            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          }),
+          `Azure log query failed or returned unreadable JSON (HTTP ${response.status}).`
+        );
+      }
+      if (!response.ok || body.error) {
+        const providerCode = sanitizeProviderCode(record(body.error).code);
+        throw new FailureDiagnosticError(
+          failureDiagnostic({
+            category: !response.ok ? classifyHttpFailure(response.status) : 'invalid_response',
+            provider: 'azure',
+            operation: 'read_logs',
+            httpStatus: response.status,
+            ...(providerCode ? { providerCode } : {}),
+            ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+          }),
+          `Azure log query failed or returned partial data (HTTP ${response.status}).`
+        );
+      }
       const table = body.tables?.find((t) => t.name === 'PrimaryResult');
       const columns = ['TimeGenerated', 'Message', 'Severity'].map((name) => table?.columns?.findIndex((c) => c.name === name) ?? -1);
-      if (!table || !Array.isArray(table.rows) || columns.some((c) => c < 0)) throw new Error('Azure log query did not return the requested result table.');
+      if (!table || !Array.isArray(table.rows) || columns.some((c) => c < 0)) {
+        throw new FailureDiagnosticError(
+          failureDiagnostic({ category: 'invalid_response', provider: 'azure', operation: 'read_logs' }),
+          'Azure log query did not return the requested result table.'
+        );
+      }
       const logs = table.rows.slice(0, limit).map((row) => {
         const [timestamp, message, severity] = columns.map((i) => row[i]);
-        if (typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp)) || typeof message !== 'string' || typeof severity !== 'string') throw new Error('Azure returned a malformed log row.');
+        if (typeof timestamp !== 'string' || !Number.isFinite(Date.parse(timestamp)) || typeof message !== 'string' || typeof severity !== 'string') {
+          throw new FailureDiagnosticError(
+            failureDiagnostic({ category: 'invalid_response', provider: 'azure', operation: 'read_logs' }),
+            'Azure returned a malformed log row.'
+          );
+        }
         const safeMessage = redactEngineOutput(message, this.secrets);
         return { timestamp, message: safeMessage.slice(0, 4096), ...(safeMessage.length > 4096 ? { truncated: true as const } : {}), severity: redactEngineOutput(severity, this.secrets).slice(0, 80) };
       }).reverse();
       return { logs, window: { since, until } };
-    } catch (error) { throw new Error(redactEngineOutput(error instanceof Error ? error.message : String(error), this.secrets)); }
+    } catch (error) {
+      if (error instanceof RejectedCloudCredential) throw error;
+      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'azure', operation: 'read_logs' });
+      throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), this.secrets));
+    }
   }
   async readDeployment(environment: Environment, serviceName: string): Promise<WorkloadDeploymentObservation> {
     try {
-      const b = this.binding(environment, serviceName); const resource = await this.workload(b);
+      const b = this.binding(environment, serviceName); const resource = await this.workload(b, 'read_deployment');
       if (!resource) return { presence: 'absent', status: 'failed', reason: 'Azure reports that the bound workload is missing.' };
       if ((b.resourceCreatedAt && azureWorkloadCreatedAt(resource) !== b.resourceCreatedAt)
         || (b.ownerEnvironmentId && workloadOwnerTag(resource.tags) !== b.ownerEnvironmentId)) {
-        return { presence: 'unknown', status: 'unknown', reason: 'Azure did not confirm the original workload creation time and owner.' };
+        return {
+          presence: 'unknown',
+          status: 'unknown',
+          reason: 'Azure did not confirm the original workload creation time and owner.',
+          diagnostic: failureDiagnostic({ category: 'drift', provider: 'azure', operation: 'read_deployment' }),
+        };
       }
       const properties = record(resource.properties);
       if (properties.provisioningState === 'Failed' || properties.provisioningState === 'Canceled') return { presence: 'present', status: 'failed' };
@@ -118,7 +205,14 @@ export class AzureWorkloadDiagnostics {
         for (let page = 0; url && page < 10; page++) {
           if (seen.has(url) || !url.startsWith(`${base}?`)) throw new Error('Azure execution pagination left the exact job scope or repeated a page.');
           seen.add(url); const r = await azureRest(this.tokens, AZURE_SCOPES.arm, 'GET', url);
-          if (r.status !== 200 || !Array.isArray(r.body.value)) throw new Error('Azure did not return readable job execution history.');
+          if (r.status !== 200 || !Array.isArray(r.body.value)) {
+            throw new FailureDiagnosticError(
+              r.status !== 200
+                ? this.azureHttpFailure(r.status, r.body, 'read_deployment', r.retryAfterSeconds)
+                : failureDiagnostic({ category: 'invalid_response', provider: 'azure', operation: 'read_deployment' }),
+              'Azure did not return readable job execution history.'
+            );
+          }
           for (const raw of r.body.value) {
             const execution = record(raw);
             const executionId = typeof execution.id === 'string' ? execution.id : typeof execution.name === 'string' && /^[a-zA-Z0-9-]+$/.test(execution.name) ? `${b.serviceId}/executions/${execution.name}` : undefined;
@@ -148,7 +242,7 @@ export class AzureWorkloadDiagnostics {
       }
       const revisionName = properties.latestRevisionName;
       if (typeof revisionName !== 'string' || !/^[a-z0-9-]+$/.test(revisionName)) return { presence: 'present', status: 'unknown', reason: 'Azure has not reported the current revision identity.' };
-      const revision = await this.get(`${b.serviceId}/revisions/${revisionName}`); const current = record(revision?.properties);
+      const revision = await this.get(`${b.serviceId}/revisions/${revisionName}`, 'read_deployment'); const current = record(revision?.properties);
       const failed = current.healthState === 'Unhealthy' || current.provisioningState === 'Failed' || current.runningState === 'Failed';
       // A single revision can prove an app-wide count only in single-revision mode after cutover.
       const single = record(properties.configuration).activeRevisionsMode === 'Single' && properties.latestReadyRevisionName === revisionName
@@ -159,6 +253,10 @@ export class AzureWorkloadDiagnostics {
         : replicas === 0 ? 'idle' : 'running', ...(counted ? { running: replicas } : {}) };
       return { presence: 'present', runtime, status: current.healthState === 'Unhealthy' || current.provisioningState === 'Failed' || current.runningState === 'Failed' ? 'failed'
         : properties.provisioningState === 'Succeeded' && current.provisioningState === 'Provisioned' && current.healthState === 'Healthy' && properties.latestReadyRevisionName === revisionName ? 'ready' : 'unknown' };
-    } catch (error) { throw new Error(redactEngineOutput(error instanceof Error ? error.message : String(error), this.secrets)); }
+    } catch (error) {
+      if (error instanceof RejectedCloudCredential) throw error;
+      const diagnostic = classifyErrorToDiagnostic(error, { provider: 'azure', operation: 'read_deployment' });
+      throw new FailureDiagnosticError(diagnostic, redactEngineOutput(error instanceof Error ? error.message : String(error), this.secrets));
+    }
   }
 }
